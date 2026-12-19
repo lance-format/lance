@@ -146,12 +146,19 @@ A delete can rebase over an overlapping DataReplacement with `data_change` set t
 values used by the delete predicate and the physical row offsets used by the deletion vector. For each fragment the
 delete updates, the rebased transaction uses the current data files.
 
-These operations conflict with delete but can potentially be rebased. The deletion
-masks from the two operations will be merged. However, if both operations modified
-the same rows, then the conflict becomes a retryable conflict.
+These operations conflict with delete but can potentially be rebased. Two Deletes
+may merge their deletion vectors; overlapping rows are a retryable conflict for
+every other pair of operations.
 
-- Delete
-- Update
+- Delete: two Deletes that modify the same fragment may merge their deletion
+  vectors even when both delete the same rows. The merged vector must be the
+  union of the two, so each row appears once. A Delete keeps the fragment when the
+  fragment remains in the manifest with a deletion vector, even if that vector
+  covers every row. If the union covers every physical row, the rebased Delete may
+  remove the fragment. An implementation may return a retryable conflict instead.
+- Update: a Delete and an Update that modified the same rows must not merge. The
+  conflict is retryable, because the Update may have moved or changed the rows the
+  Delete predicate selected on.
 
 ### Overwrite
 
@@ -451,6 +458,12 @@ are rebaseable conflicts with Update:
 
 - Delete
 - Update
+
+An Update must not merge with a concurrent Delete or Update that modified the same
+rows; the conflict is retryable. An Update writes the new version of each row it
+changes into a new fragment. Rebased over a Delete of that row, it would bring a
+deleted row back. Over another Update, the row would appear twice, once per Update.
+Two Deletes may merge; see [Delete Compatibility](#delete-compatibility).
 
 ### UpdateConfig
 
@@ -881,8 +894,9 @@ The `TransactionRebase` structure tracks the state necessary to rebase a transac
 When a concurrent transaction is detected, the rebase process:
 
 1. Compares fragment modifications to determine if there is overlap
-2. For Delete/Update operations, compares `affected_rows` to detect whether the same rows were modified
-3. Merges deletion vectors when both transactions delete rows from the same fragment
+2. On overlapping rows, applies the [Delete Compatibility](#delete-compatibility) and
+   [Update Compatibility](#update-compatibility) rules
+3. Merges deletion vectors when both transactions delete rows from the same fragment, including rows both delete
 4. Accumulates fragment reuse index updates when concurrent Rewrites change fragment IDs
 5. Modifies the transaction if rebasable, or returns a retryable/incompatible conflict error
 
@@ -890,7 +904,7 @@ When a concurrent transaction is detected, the rebase process:
 
 #### Rebasable Conflict Example
 
-The following diagram illustrates a rebasable conflict where two Delete operations modify different rows in the same fragment:
+The following diagram illustrates a rebasable conflict where two Delete operations modify overlapping rows in the same fragment:
 
 ```mermaid
 gitGraph
@@ -901,7 +915,7 @@ gitGraph
     checkout writer-a
     commit id: "Delete rows 100-199" tag: "read_version=2"
     checkout writer-b
-    commit id: "Delete rows 500-599" tag: "read_version=2"
+    commit id: "Delete rows 150-249" tag: "read_version=2"
     checkout main
     merge writer-a tag: "v3"
     checkout writer-b
@@ -914,8 +928,8 @@ In this scenario:
 
 - Writer A deletes rows 100-199 and successfully commits version 3
 - Writer B attempts to commit but detects version 3 exists
-- Writer B's transaction is rebasable because it only modified deletion vectors (not data files) and `affected_rows` do not overlap
-- Writer B rebases by merging Writer A's deletion vector with its own, write it to storage
+- Writer B's transaction is rebasable because it only modified deletion vectors (not data files); rows 150-199 are already deleted by Writer A, and deleting them again is a no-op
+- Writer B rebases by merging Writer A's deletion vector with its own, writing it to storage
 - Writer B successfully commits version 4
 
 #### Retryable Conflict Example
