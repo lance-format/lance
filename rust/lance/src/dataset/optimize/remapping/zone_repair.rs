@@ -6,10 +6,12 @@
 use std::{collections::HashMap, sync::Arc};
 
 use arrow_schema::DataType;
+use datafusion::physical_plan::SendableRecordBatchStream;
 use lance_core::cache::LanceCache;
 use lance_core::datatypes::Schema;
 use lance_index::scalar::bloomfilter::{
     BloomFilterIndex, BloomFilterScanSummary, merge_bloomfilter_indices,
+    merge_bloomfilter_indices_with_new_data, read_bloomfilter_file_info,
     read_bloomfilter_scan_summary,
 };
 use lance_index::scalar::lance_format::LanceIndexStore;
@@ -374,6 +376,40 @@ fn replacement_metadata(
     }
 }
 
+async fn scan_replacement_fragments(
+    dataset: &Dataset,
+    column: &str,
+    refreshed: &RoaringBitmap,
+) -> Result<(SendableRecordBatchStream, HashMap<u64, u64>)> {
+    let fragments = refreshed
+        .iter()
+        .map(|id| {
+            dataset
+                .get_fragment(id as usize)
+                .map(|fragment| fragment.metadata().clone())
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| Error::internal("Missing zoned repair fragment"))?;
+    let physical_rows = fragments
+        .iter()
+        .map(|fragment| {
+            fragment
+                .physical_rows
+                .map(|rows| (fragment.id, rows as u64))
+        })
+        .collect::<Option<HashMap<_, _>>>()
+        .ok_or_else(|| Error::internal("Missing physical row count for zoned repair"))?;
+    let scan = scan_training_data(
+        dataset,
+        column,
+        &TrainingCriteria::new(TrainingOrdering::Addresses).with_row_addr(),
+        Some(TrainingRows::Fragments(fragments)),
+        TrainingScanOptions::with_expected_rows(physical_rows.values().sum()),
+    )
+    .await?;
+    Ok((scan, physical_rows))
+}
+
 /// A current ZoneMap can write the retained zones and the repaired fragments
 /// as one file, preserving the cold-open fanout of the replaced segment.
 async fn repair_current_zonemap(
@@ -388,36 +424,11 @@ async fn repair_current_zonemap(
         .field_by_id(reference.fields[0])
         .ok_or_else(|| Error::internal("Missing ZoneMap repair field"))?;
     let column = dataset.schema().field_path(field.id)?;
-    let fragments = refreshed
-        .iter()
-        .map(|id| {
-            dataset
-                .get_fragment(id as usize)
-                .map(|fragment| fragment.metadata().clone())
-        })
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| Error::internal("Missing ZoneMap repair fragment"))?;
-    let physical_rows = fragments
-        .iter()
-        .map(|fragment| {
-            fragment
-                .physical_rows
-                .map(|rows| (fragment.id, rows as u64))
-        })
-        .collect::<Option<HashMap<_, _>>>()
-        .ok_or_else(|| Error::internal("Missing physical row count for ZoneMap repair"))?;
     let replaced: Vec<_> = (zones.calculate_included_frags().await? - kept)
         .into_iter()
         .map(u64::from)
         .collect();
-    let scan = scan_training_data(
-        dataset,
-        &column,
-        &TrainingCriteria::new(TrainingOrdering::Addresses).with_row_addr(),
-        Some(TrainingRows::Fragments(fragments)),
-        TrainingScanOptions::with_expected_rows(physical_rows.values().sum()),
-    )
-    .await?;
+    let (scan, physical_rows) = scan_replacement_fragments(dataset, &column, refreshed).await?;
     let base = ZoneMapSegmentBase::Update(zones);
     let reused = ReusedZones::new(base.keeps_null_positions());
     let uuid = Uuid::new_v4();
@@ -440,6 +451,42 @@ async fn repair_current_zonemap(
         kept | refreshed,
         created,
     ))
+}
+
+/// Keep repaired Bloom filters in their source segment's replacement. A
+/// separate tail file adds cold opens and divides warm probing across handles.
+async fn repair_current_bloom_filter(
+    dataset: &Dataset,
+    reference: &IndexMetadata,
+    filters: &BloomFilterIndex,
+    kept: &RoaringBitmap,
+    refreshed: &RoaringBitmap,
+    added_summary_bytes: u64,
+) -> Result<Option<IndexMetadata>> {
+    if !reference
+        .total_size_bytes()
+        .is_some_and(|size| size.saturating_add(added_summary_bytes) <= MAX_SOURCE_INDEX_BYTES)
+    {
+        return Ok(None);
+    }
+    let source = LanceIndexStore::from_dataset_for_existing(dataset, reference).await?;
+    if !read_bloomfilter_file_info(&source).await?.has_null_rows {
+        // Keep newly trained exact null membership distinct from legacy zones.
+        return Ok(None);
+    }
+    let column = dataset.schema().field_path(reference.fields[0])?;
+    let (scan, _) = scan_replacement_fragments(dataset, &column, refreshed).await?;
+    let uuid = Uuid::new_v4();
+    let store = LanceIndexStore::from_dataset_for_new(dataset, &uuid)?;
+    let created = merge_bloomfilter_indices_with_new_data(&[(filters, kept)], scan, &store).await?;
+    Ok(Some(replacement_metadata(
+        dataset,
+        reference,
+        uuid,
+        &store,
+        kept | refreshed,
+        created,
+    )))
 }
 
 /// Publish from the snapshot used to derive coverage. In particular, a drop
@@ -507,35 +554,63 @@ async fn replace_segment(
     if kept.is_empty() && refreshed.is_empty() {
         return Ok(());
     }
-    if !refreshed.is_empty()
-        && Box::pin(TrainingBudget::new(
+    let added_summary_bytes = if refreshed.is_empty() {
+        0
+    } else {
+        let budget = Box::pin(TrainingBudget::new(
             dataset,
             source,
             raw.as_ref(),
             MAX_TRAINING_ROWS,
         ))
-        .await?
-        .is_none_or(|mut budget| !refreshed.iter().all(|id| budget.admit(dataset, id)))
-    {
-        log::debug!(
-            "Zoned repair cannot bound this training scope for {}",
-            source.uuid
-        );
-        return Ok(());
-    }
+        .await?;
+        let Some(budget) = budget.and_then(|mut budget| {
+            refreshed
+                .iter()
+                .all(|id| budget.admit(dataset, id))
+                .then_some(budget)
+        }) else {
+            log::debug!(
+                "Zoned repair cannot bound this training scope for {}",
+                source.uuid
+            );
+            return Ok(());
+        };
+        MAX_NEW_SUMMARY_BYTES - budget.summary_bytes_left
+    };
     // Retained metadata can describe a clustering scope. Keep repaired
     // descendants separate when the old segment has such annotations.
-    let incoming = if source.clustering_id.is_none()
+    let single_file = if source.clustering_id.is_none()
         && source.metadata.is_empty()
         && !kept.is_empty()
         && !refreshed.is_empty()
-        && let Some(zones) = raw.as_any().downcast_ref::<ZoneMapIndex>()
-        && zones.version() == ZoneMapIndexVersion::CURRENT
     {
-        let repaired = Box::pin(repair_current_zonemap(
-            dataset, source, zones, &kept, &refreshed,
-        ))
-        .await?;
+        if let Some(zones) = raw.as_any().downcast_ref::<ZoneMapIndex>()
+            && zones.version() == ZoneMapIndexVersion::CURRENT
+        {
+            Some(
+                Box::pin(repair_current_zonemap(
+                    dataset, source, zones, &kept, &refreshed,
+                ))
+                .await?,
+            )
+        } else if let Some(filters) = raw.as_any().downcast_ref::<BloomFilterIndex>() {
+            Box::pin(repair_current_bloom_filter(
+                dataset,
+                source,
+                filters,
+                &kept,
+                &refreshed,
+                added_summary_bytes,
+            ))
+            .await?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let incoming = if let Some(repaired) = single_file {
         drop(raw);
         vec![repaired]
     } else {

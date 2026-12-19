@@ -3934,9 +3934,7 @@ mod tests {
             }
             let after = segments_named(&dataset, "i_idx").await;
             assert!(!after.iter().any(|segment| segment.uuid == original.uuid));
-            if index_type == IndexType::ZoneMap {
-                assert_eq!(after.len(), before.len());
-            }
+            assert_eq!(after.len(), before.len());
             assert!(
                 before
                     .iter()
