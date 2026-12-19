@@ -154,6 +154,8 @@ struct Did {
     /// The (fragment, field) pairs it wrote new base values for, which
     /// tombstone every overlay on them as they land.
     superseded_overlays: HashSet<(u64, i32)>,
+    /// Committed fragments whose deletion file changed.
+    modified_deletions: HashSet<u64>,
     /// Committed fields it removed from the schema.
     removed_fields: HashSet<i32>,
     /// Added a field. Every field it removed then counts as replaced, as by a
@@ -695,6 +697,7 @@ impl Footprint {
     pub(super) fn add_deletions(&mut self, fragment: u64) {
         self.require_fragment(fragment);
         self.touch(Part::Deletions(fragment));
+        self.did.modified_deletions.insert(fragment);
     }
 
     /// Record that this transaction deletes `fragment` outright. Concurrent

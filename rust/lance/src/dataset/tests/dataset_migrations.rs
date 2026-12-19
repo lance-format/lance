@@ -59,6 +59,7 @@ async fn test_v0_7_5_migration() {
 
     // Assert num rows, deletions, and physical rows are all correct.
     let dataset = Dataset::open(&test_uri).await.unwrap();
+    assert_eq!(dataset.uuid(), None);
     // A v0.7.5 deletion file has no explicit path.
     let deletion_file = dataset.get_fragments()[0]
         .metadata()
@@ -89,11 +90,14 @@ async fn test_v0_7_5_migration() {
     let batches = RecordBatchIterator::new(vec![Ok(batch)], schema.clone());
     let write_params = WriteParams {
         mode: WriteMode::Append,
+        enable_table_uuid: true,
         ..Default::default()
     };
     let dataset = Dataset::write(batches, &test_uri, Some(write_params))
         .await
         .unwrap();
+    // The creation option cannot assign an identity to an existing table.
+    assert_eq!(dataset.uuid(), None);
 
     // Assert num rows, deletions, and physical rows are all correct.
     assert_eq!(dataset.count_rows(None).await.unwrap(), 95);

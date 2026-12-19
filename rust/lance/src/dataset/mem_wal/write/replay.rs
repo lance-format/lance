@@ -284,6 +284,7 @@ pub(super) async fn replay_memtable_from_wal(
                         active = make_memtable(generation, global_end, None)?;
                     }
 
+                    active.record_oldest_write_millis(entry.last_modified_millis);
                     active.insert_batches_only(batches).await?;
                     if entry.generation.is_some() {
                         last_replayed_generation = entry.generation;

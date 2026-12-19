@@ -426,6 +426,11 @@ pub struct ObjectStore {
     // Preserve provenance through known store layers. A custom provider can
     // replace `inner` directly without clearing the native S3 lister.
     native_s3_lister_backend: Option<std::sync::Weak<dyn OSObjectStore>>,
+    // Set when constructed by a built-in physical provider; cleared if `inner` is replaced.
+    builtin_physical_store: Option<(
+        providers::BuiltinPhysicalStoreKind,
+        std::sync::Weak<dyn OSObjectStore>,
+    )>,
     // Provider-owned native directory operations for rooted local stores.
     local_dir_operations: Option<Arc<dyn LocalDirOperations>>,
     // A delete-only view of marker keys, bound to the selected physical store.
@@ -1453,6 +1458,7 @@ impl ObjectStore {
                 opendal_path_encoding: None,
                 commit_handler_type: None,
                 native_s3_lister_backend: None,
+                builtin_physical_store: None,
                 local_dir_operations: None,
                 directory_store: None,
                 local_fsync: false,
@@ -2120,6 +2126,23 @@ impl ObjectStore {
             native_s3_lister_backend.then(|| Arc::downgrade(&self.inner));
     }
 
+    /// Built-in physical backend kind when `inner` still comes from a built-in local or cloud provider.
+    #[doc(hidden)]
+    pub fn builtin_physical_store_kind(&self) -> Option<providers::BuiltinPhysicalStoreKind> {
+        self.builtin_physical_store
+            .as_ref()
+            .filter(|(_, inner)| inner.ptr_eq(&Arc::downgrade(&self.inner)))
+            .map(|(kind, _)| *kind)
+    }
+
+    pub(crate) fn set_builtin_physical_store(
+        &mut self,
+        builtin_physical_store: Option<providers::BuiltinPhysicalStoreKind>,
+    ) {
+        self.builtin_physical_store =
+            builtin_physical_store.map(|kind| (kind, Arc::downgrade(&self.inner)));
+    }
+
     /// Apply a [`WrappingObjectStore`] to the file, external-blob, directory-removal,
     /// and paginated listing views.
     ///
@@ -2129,6 +2152,7 @@ impl ObjectStore {
         let uses_opendal_path_encoding = self.uses_opendal_path_encoding();
         let commit_handler_type = self.commit_handler_type();
         let native_s3_lister_backend = self.has_native_s3_lister();
+        let builtin_physical_store = self.builtin_physical_store_kind();
         let external = self
             .external_blob_inner
             .as_ref()
@@ -2151,6 +2175,7 @@ impl ObjectStore {
             .take()
             .and_then(|lister| wrapper.wrap_paginated(&self.store_prefix, lister));
         self.set_native_s3_lister(native_s3_lister_backend && self.paginated_lister.is_some());
+        self.set_builtin_physical_store(builtin_physical_store);
     }
 
     /// Derive an external-blob read view without reopening the provider.
@@ -2438,11 +2463,37 @@ impl ObjectStore {
     /// conditional PUT is enabled. Multipart uploads use the existing writer.
     #[doc(hidden)]
     pub async fn create_new_data_file(&self, path: &Path) -> Result<Box<dyn Writer>> {
+        self.create_new_data_file_with_pending_collector(path, None)
+            .await
+    }
+
+    /// Open a writer for a generated dataset data-file path, optionally binding
+    /// a [`crate::object_writer::PendingSinglePutCollector`] directly to the
+    /// created [`ObjectWriter`] without ambient task-local state.
+    #[doc(hidden)]
+    pub async fn create_new_data_file_with_pending_collector(
+        &self,
+        path: &Path,
+        pending_single_puts: Option<crate::object_writer::PendingSinglePutCollector>,
+    ) -> Result<Box<dyn Writer>> {
         if matches!(self.scheme(), "s3" | "s3+ddb")
             && self.selected_mutation_backend() == Some(MutationBackend::ETag)
         {
-            let writer = ObjectWriter::new(self, path).await?;
-            return Ok(Box::new(writer.with_single_put_mode(PutMode::Create)));
+            let mut writer = ObjectWriter::new(self, path)
+                .await?
+                .with_single_put_mode(PutMode::Create);
+            if let Some(collector) = pending_single_puts {
+                writer = writer.with_pending_single_put_collector(collector);
+            }
+            return Ok(Box::new(writer));
+        }
+        if let Some(collector) = pending_single_puts
+            && !(self.scheme == "file" && self.has_direct_local_paths())
+        {
+            let writer = ObjectWriter::new(self, path)
+                .await?
+                .with_pending_single_put_collector(collector);
+            return Ok(Box::new(writer));
         }
         self.create(path).await
     }
@@ -4278,6 +4329,7 @@ impl ObjectStore {
             opendal_path_encoding: None,
             commit_handler_type: None,
             native_s3_lister_backend: None,
+            builtin_physical_store: None,
             local_dir_operations: None,
             directory_store: None,
             local_fsync: false,

@@ -1624,11 +1624,13 @@ def test_scan_blob(tmp_path, dataset_with_blobs):
 
 
 def test_blob_extension_write_inline(tmp_path):
-    table = pa.table({"blob": lance.blob_array([b"foo", b"bar"])})
+    batch = pa.record_batch([pa.array([1, 2])], names=["feature"])
+    table = pa.table({"blob": lance.blob_array([b"foo", batch.serialize()])})
     ds = lance.write_dataset(
         table,
         tmp_path / "test_ds_v2",
         data_storage_version="2.2",
+        max_rows_per_file=1,
     )
 
     desc = ds.to_table(columns=["blob"]).column("blob").chunk(0)
@@ -1637,6 +1639,8 @@ def test_blob_extension_write_inline(tmp_path):
     blobs = ds.take_blobs("blob", indices=[0, 1])
     with blobs[0] as f:
         assert f.read() == b"foo"
+    with blobs[1] as f:
+        assert pa.ipc.read_record_batch(f, batch.schema) == batch
 
 
 def test_complete_blob_schema_survives_create(tmp_path):
@@ -1719,6 +1723,25 @@ def test_complete_blob_rows_reject_invalid_ranges(tmp_path, use_uri, position, s
             data_storage_version="2.2",
             allow_external_blob_outside_bases=True,
         )
+
+
+def test_mem_wal_rejects_overflowing_blob_range_before_freeze(tmp_path):
+    ds = lance.write_dataset(
+        _complete_blob_table([0], [b"base"]),
+        tmp_path / "ds",
+        data_storage_version="2.2",
+    )
+    ds.initialize_mem_wal()
+    uri = (tmp_path / "source.bin").as_uri()
+    invalid = Blob.from_uri(uri, position=2**64 - 1, size=1)
+    with ds.mem_wal_writer(str(uuid.uuid4()), max_memtable_rows=2) as writer:
+        writer.put(_complete_blob_table([1], [b"pending"]))
+        generation = writer.memtable_stats()["generation"]
+        with pytest.raises(OSError, match="range overflows u64"):
+            writer.put(_complete_blob_table([2, 3], [b"data", invalid]))
+        assert writer.memtable_stats()["generation"] == generation
+        valid = Blob.from_uri(uri, position=2**64 - 2, size=1)
+        writer.put(_complete_blob_table([2], [valid]))
 
 
 @pytest.mark.parametrize("mode", ["reference", "ingest"])
@@ -3446,6 +3469,7 @@ def _lazy_blob_values(dataset):
     [
         pytest.param([b"", b"payload", None], False, id="leading_empty"),
         pytest.param([b"", b"", b""], False, id="all_empty"),
+        pytest.param([None, None, None], False, id="all_null"),
         pytest.param(
             [b"payload", b"", None, b"tail", b""],
             False,
@@ -3465,6 +3489,7 @@ def test_blob_v2_lazy_preserves_empty_and_null(tmp_path, values, has_sidecar):
         pa.Table.from_arrays([lance.blob_array(values)], schema=schema),
         dataset_path,
         data_storage_version="2.2",
+        max_rows_per_file=2,
     )
 
     descriptions = dataset.to_table(columns=["blob"]).column("blob").to_pylist()

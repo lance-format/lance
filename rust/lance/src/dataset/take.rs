@@ -590,6 +590,24 @@ impl TakeBuilder {
         })
     }
 
+    /// Create a new `TakeBuilder` for taking by physical row address with a projection request.
+    pub fn try_new_from_address_projection(
+        dataset: Arc<Dataset>,
+        addresses: Vec<u64>,
+        projection: ProjectionRequest,
+    ) -> Result<Self> {
+        let output = build_take_output(dataset.manifest.clone(), projection)?;
+        Ok(Self {
+            dataset,
+            rows: TakeRows::Addresses(addresses),
+            output,
+            with_row_address: false,
+            ignore_deletions: false,
+            missing_row_policy: MissingRowPolicy::Ignore,
+            io_parallelism: None,
+        })
+    }
+
     /// Adds row addresses to the output
     pub fn with_row_address(mut self, with_row_address: bool) -> Self {
         self.with_row_address = with_row_address;
@@ -3181,5 +3199,74 @@ mod test {
         assert_eq!(i_values(&default), [5, 0, 2, 5, 3]);
         assert_eq!(strict, default);
         assert_eq!(strict_reads, default_reads);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_take_by_addresses_builder(#[values(false, true)] enable_stable_row_ids: bool) {
+        let dataset = deleted_row_dataset(enable_stable_row_ids).await;
+        let addrs: Vec<u64> = [5u64, 0, 2, 5, 3]
+            .into_iter()
+            .map(|i| u64::from(RowAddress::new_from_parts((i / 3) as u32, (i % 3) as u32)))
+            .collect();
+
+        // Schema projection preserves request order and duplicates.
+        let batch = dataset
+            .take_by_addresses_builder(&addrs, dataset.schema().clone())
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(i_values(&batch), [5, 0, 2, 5, 3]);
+
+        // SQL expression projection also works via take_by_addresses_builder.
+        let expr_batch = dataset
+            .take_by_addresses_builder(&addrs, ProjectionRequest::from_sql([("doubled", "i * 2")]))
+            .unwrap()
+            .with_missing_row_policy(MissingRowPolicy::Error)
+            .execute()
+            .await
+            .unwrap();
+        let doubled = expr_batch
+            .column_by_name("doubled")
+            .unwrap()
+            .as_primitive::<arrow_array::types::Int32Type>()
+            .values()
+            .to_vec();
+        assert_eq!(doubled, [10, 0, 4, 10, 6]);
+
+        // Empty selection returns an empty batch with the projected schema.
+        let empty = dataset
+            .take_by_addresses_builder(&[], dataset.schema().clone())
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(empty.num_rows(), 0);
+        assert_eq!(empty.schema().fields().len(), batch.schema().fields().len());
+
+        // Deleted physical address (fragment 0, offset 1 -> i = 1) is omitted under Ignore
+        // and rejected under Error.
+        let deleted_addr = u64::from(RowAddress::new_from_parts(0, 1));
+        let with_deleted = [addrs[1], deleted_addr, addrs[2]];
+        let ignored = dataset
+            .take_by_addresses_builder(&with_deleted, dataset.schema().clone())
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(i_values(&ignored), [0, 2]);
+
+        let strict_err = dataset
+            .take_by_addresses_builder(&with_deleted, dataset.schema().clone())
+            .unwrap()
+            .with_missing_row_policy(MissingRowPolicy::Error)
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(strict_err, Error::InvalidInput { .. }),
+            "{strict_err}"
+        );
     }
 }

@@ -14,6 +14,7 @@ use std::sync::Arc;
 use arrow_row::{RowConverter, SortField};
 use arrow_schema::{DataType, Schema as ArrowSchema, SchemaRef, SortOptions};
 use datafusion::common::DFSchema;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRewriter};
 use datafusion::functions::utils::make_scalar_function;
 use datafusion::functions_aggregate::{
     self,
@@ -24,6 +25,7 @@ use datafusion::functions_aggregate::{
     sum::Sum,
 };
 use datafusion::logical_expr::{Expr, col, lit};
+use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 use datafusion_expr::execution_props::ExecutionProps;
@@ -41,7 +43,10 @@ use crate::{Error, Result};
 use super::Scanner;
 
 mod accumulators;
+mod ordered_collection;
 mod tuple_count;
+
+use ordered_collection::OrderedCollection;
 
 /// Aggregate expression from Substrait or DataFusion.
 #[derive(Debug, Clone)]
@@ -337,14 +342,14 @@ impl AggregateExprBuilder<true> {
     }
 }
 
-// COUNT(DISTINCT) collects each group's bytes in a single Arrow array. The
-// union can exceed the 32-bit offset limit even when every split fits.
-fn wide_count_type(input: &DataType) -> Option<DataType> {
+// A group can exceed the 32-bit offset limit for values or ordering keys
+// even when each input batch fits.
+fn wide_state_type(input: &DataType) -> Option<DataType> {
     match input {
         DataType::Utf8 => Some(DataType::LargeUtf8),
         DataType::Binary => Some(DataType::LargeBinary),
         DataType::Dictionary(keys, values) => {
-            wide_count_type(values).map(|wide| DataType::Dictionary(keys.clone(), Box::new(wide)))
+            wide_state_type(values).map(|wide| DataType::Dictionary(keys.clone(), Box::new(wide)))
         }
         _ => None,
     }
@@ -375,7 +380,7 @@ fn nested_sort_key(key: Sort, data_type: DataType, mode: AggregateMode) -> Resul
     if contains_union(&data_type) {
         if mode == AggregateMode::Partial {
             return Err(Error::not_supported(format!(
-                "FIRST_VALUE and LAST_VALUE split sort keys cannot contain Arrow unions: {data_type}"
+                "aggregate split sort keys cannot contain Arrow unions: {data_type}"
             )));
         }
         return Ok(key);
@@ -404,6 +409,20 @@ fn nested_sort_key(key: Sort, data_type: DataType, mode: AggregateMode) -> Resul
     );
     // Direction and null placement are already encoded in the bytes.
     Ok(encode.call(vec![key.expr]).sort(true, false))
+}
+
+// The scanner builds physical expressions without running DataFusion's logical
+// analyzer. Coerce scalar operands bottom-up, leaving aggregate signatures and
+// the requirement for a Boolean FILTER to the scanner.
+fn coerce_scalar_inputs(expr: &Expr, schema: &DFSchema) -> Result<Expr> {
+    let mut rewriter = TypeCoercionRewriter::new(schema);
+    Ok(expr
+        .clone()
+        .transform_up(|expr| match expr {
+            Expr::AggregateFunction(_) => Ok(Transformed::no(expr)),
+            _ => rewriter.f_up(expr),
+        })?
+        .data)
 }
 
 impl Scanner {
@@ -438,8 +457,9 @@ impl Scanner {
             .iter()
             .map(|expr| {
                 let name = expr.schema_name().to_string();
+                let expr = coerce_scalar_inputs(expr, &df_schema)?;
                 let physical_expr = create_physical_expr(
-                    expr,
+                    &expr,
                     &df_schema,
                     &ExecutionProps::default(),
                     &PhysicalPlanningContext::default(),
@@ -475,21 +495,14 @@ impl Scanner {
         input_schema: &SchemaRef,
         mode: AggregateMode,
     ) -> Result<(Arc<AggregateFunctionExpr>, Option<Arc<dyn PhysicalExpr>>)> {
-        let mut coerced_expr = self.coerce_aggregate_expr(expr, df_schema, mode)?;
+        let inputs = coerce_scalar_inputs(expr, df_schema)?;
+        let mut coerced_expr = self.coerce_aggregate_expr(&inputs, df_schema, mode)?;
 
-        // Name and display the aggregate the way the deprecated
-        // `create_aggregate_expr_and_maybe_filter` did, so plans and their
-        // output column names stay the same.
-        let (name, human_display) = match &coerced_expr {
-            Expr::Alias(alias) => (
-                Some(alias.name.clone()),
-                coerced_expr.human_display().to_string(),
-            ),
-            Expr::AggregateFunction(_) => (
-                Some(coerced_expr.schema_name().to_string()),
-                coerced_expr.human_display().to_string(),
-            ),
-            _ => (None, String::new()),
+        // DataFusion includes casts in FILTER and ORDER BY when formatting
+        // aggregate names. Keep implicit casts out of the output schema.
+        let name = match expr {
+            Expr::Alias(alias) => alias.name.clone(),
+            _ => expr.schema_name().to_string(),
         };
         let execution_props = ExecutionProps::default();
         let planning_ctx = PhysicalPlanningContext::default();
@@ -517,44 +530,65 @@ impl Scanner {
                         .data_type(input_schema)?;
                 }
                 agg.params.order_by.clear();
-            } else if func.is::<FirstValue>() || func.is::<LastValue>() {
-                // DataFusion's FIRST/LAST accumulators deduplicate physical keys
+            } else if func.is::<FirstValue>()
+                || func.is::<LastValue>()
+                || (func.is::<OrderedCollection>() && !agg.params.distinct)
+            {
+                // DataFusion's ordered accumulators deduplicate physical keys
                 // in LexOrdering, but the input arrays and state fields keep
                 // duplicates. Keep the first occurrence with its sort options.
                 let mut seen = HashSet::with_capacity(agg.params.order_by.len());
                 let mut keys = Vec::with_capacity(agg.params.order_by.len());
-                for key in agg.params.order_by.drain(..) {
+                for mut key in agg.params.order_by.drain(..) {
+                    let data_type = key.expr.get_type(df_schema)?;
+                    let collection = func.is::<OrderedCollection>();
+                    if data_type.is_nested()
+                        || (collection && matches!(data_type, DataType::Dictionary(..)))
+                    {
+                        key = nested_sort_key(key, data_type, mode)?;
+                    }
+                    // A worker materializes all keys for a group in one array.
+                    // Widen before deduplication since an explicit cast in the
+                    // next key can now be identical to this key.
+                    if collection
+                        && mode == AggregateMode::Partial
+                        && let Some(wide) = wide_state_type(&key.expr.get_type(df_schema)?)
+                    {
+                        key.expr = key.expr.cast_to(&wide, df_schema)?;
+                    }
                     let expr = create_physical_expr(
                         &key.expr,
                         df_schema,
                         &execution_props,
                         &planning_ctx,
                     )?;
-                    let data_type = expr.data_type(input_schema)?;
                     if seen.insert(expr) {
-                        keys.push(if data_type.is_nested() {
-                            nested_sort_key(key, data_type, mode)?
-                        } else {
-                            key
-                        });
+                        keys.push(key);
                     }
                 }
                 agg.params.order_by = keys;
             }
         }
-        let mut builder = LoweredAggregateBuilder::new(
+        let lowered = LoweredAggregateBuilder::new(
             &coerced_expr,
             df_schema,
             input_schema.as_ref(),
             &execution_props,
             &planning_ctx,
         )
-        .with_human_display(human_display);
-        if let Some(name) = name {
-            builder = builder.with_name(name);
+        .with_human_display(expr.human_display().to_string())
+        .with_name(name)
+        .build()?;
+        if lowered.aggregate.fun().inner().is::<OrderedCollection>()
+            && lowered.aggregate.is_distinct()
+        {
+            let args = lowered.aggregate.expressions();
+            if !matches!(lowered.aggregate.order_bys(), [key] if key.expr.eq(&args[0])) {
+                return Err(Error::invalid_input(format!(
+                    "aggregate {expr} with DISTINCT requires ORDER BY on the value expression alone"
+                )));
+            }
         }
-
-        let lowered = builder.build()?;
         // Grouped aggregation downcasts its filter directly to a BooleanArray.
         if let Some(filter) = &lowered.filter {
             let ty = filter.data_type(input_schema)?;
@@ -596,6 +630,7 @@ impl Scanner {
                 let func = &agg_func.func;
                 let args = &agg_func.params.args;
 
+                let collection = OrderedCollection::for_aggregate(agg_func, expr)?;
                 if args.is_empty() {
                     if agg_func.params.distinct {
                         return Err(Error::invalid_input(format!(
@@ -641,7 +676,15 @@ impl Scanner {
                     .collect::<std::result::Result<_, _>>()?;
 
                 let mut function = func.clone();
-                if let [input] = coerced_fields.as_slice() {
+                if let Some(collection) = collection {
+                    OrderedCollection::validate_value(
+                        expr,
+                        &coerced_fields[0],
+                        mode,
+                        agg_func.params.distinct,
+                    )?;
+                    function = Arc::new(AggregateUDF::from(collection));
+                } else if let [input] = coerced_fields.as_slice() {
                     let ty = input.data_type();
                     // DataFusion 55 computes a decimal average by dividing by
                     // 10^scale. A negative scale makes that divisor zero.
@@ -661,7 +704,7 @@ impl Scanner {
                     if mode == AggregateMode::Partial
                         && agg_func.params.distinct
                         && func.inner().is::<Count>()
-                        && let Some(wide) = wide_count_type(ty)
+                        && let Some(wide) = wide_state_type(ty)
                     {
                         coerced_args[0] = coerced_args[0].clone().cast_to(&wide, schema)?;
                     }
@@ -747,7 +790,7 @@ mod tests {
         let plain = count(col("x"));
         let ordered = plain
             .clone()
-            .order_by(vec![col("t").sort(true, false)])
+            .order_by(vec![(col("t") + lit(1_i64)).sort(true, false)])
             .build()?;
         let names = [
             plain.schema_name().to_string(),

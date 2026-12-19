@@ -51,15 +51,13 @@ async fn test_plan_upsert() {
     assert_plan_node_equals(
         plan,
         "MergeInsert: on=[key], when_matched=UpdateAll, when_not_matched=InsertAll, when_not_matched_by_source=Keep
-  CoalescePartitionsExec
-    ProjectionExec: expr=[_rowid@0 as _rowid, _rowaddr@1 as _rowaddr, value@2 as value, key@3 as key, __merge_source_sentinel@4 as __merge_source_sentinel, CASE WHEN _rowaddr@1 IS NULL THEN 2 WHEN _rowaddr@1 IS NOT NULL THEN 1 ELSE 0 END as __action]
-      HashJoinExec: mode=Partitioned, join_type=Right, on=[(key@0, key@1)], projection=[_rowid@1, _rowaddr@2, value@3, key@4, __merge_source_sentinel@5]
-        RepartitionExec: partitioning=Hash([key@0], ...), input_partitions=1
-          LanceRead: uri=..., projection=[key], num_fragments=1, range_before=None, range_after=None, \
-          row_id=true, row_addr=true, full_filter=--, refine_filter=--
-        RepartitionExec: partitioning=Hash([key@1], ...), input_partitions=1
-          ProjectionExec: expr=[value@0 as value, key@1 as key, true as __merge_source_sentinel]
-            StreamingTableExec: partition_sizes=1, projection=[value, key]"
+  ProjectionExec: expr=[value@0 as value, key@1 as key, __merge_source_sentinel@2 as __merge_source_sentinel, _rowid@3 as _rowid, _rowaddr@4 as _rowaddr, CASE WHEN _rowaddr@4 IS NULL THEN 2 WHEN _rowaddr@4 IS NOT NULL THEN 1 ELSE 0 END as __action]
+    HashJoinExec: mode=CollectLeft, join_type=Left, on=[(key@1, key@0)], projection=[value@0, key@1, __merge_source_sentinel@2, _rowid@4, _rowaddr@5]
+      ProjectionExec: expr=[value@0 as value, key@1 as key, true as __merge_source_sentinel]
+        StreamingTableExec: partition_sizes=1, projection=[value, key]
+      CooperativeExec
+        LanceRead: uri=..., projection=[key], num_fragments=1, range_before=None, range_after=None, \
+        row_id=true, row_addr=true, full_filter=--, refine_filter=--"
     ).await.unwrap();
 }
 
@@ -73,14 +71,10 @@ async fn test_plan_upsert() {
 /// past the 1 MiB byte threshold too, so the target cannot be collected on
 /// either count. That leaves the source: a materialized one reports exact
 /// statistics and fits under the threshold, so `JoinSelection` swaps it onto
-/// the build side and rewrites `Right` into `Left`. A one-shot stream reports
-/// `Absent` for everything, neither side qualifies for `CollectLeft`, and the
-/// plan falls back to a partitioned join whose build side is still the target.
-///
-/// The one-shot provider used below stands in for every non-materialized
-/// source: `stream_source_to_provider` sends the default path through
-/// `spilling_table_provider`, which also hands back a `StreamingTable` and so
-/// reports the same absent statistics.
+/// the build side and rewrites `Right` into `Left`. A small one-shot stream is
+/// planned as `execute` runs it: against a target this large the planner probes
+/// it into an in-memory table, whose exact statistics make it the build side
+/// too.
 ///
 /// This is about which side is buffered, not about how much the target reads.
 /// The target scan projects `other` either way, because the row-rewrite fill
@@ -127,9 +121,8 @@ async fn test_plan_join_build_side_follows_source_statistics() {
     let ds = Arc::new(Dataset::write(target, "memory://", None).await.unwrap());
 
     // Partial schema: the source omits `other`, so the row-rewrite fill makes
-    // the target scan read it. In the streaming half below, where the target is
-    // the build side, that means it is held for every buffered row. This test
-    // asserts which side is the build side, not the projection.
+    // the target scan read it. This test asserts which side is the build side,
+    // not the projection.
     let source = record_batch!(
         ("key", UInt32, [0, 1, 2, 3]),
         ("value", UInt32, [10, 11, 12, 13])
@@ -180,18 +173,16 @@ async fn test_plan_join_build_side_follows_source_statistics() {
     let (build, probe) = sides(join);
     assert_eq!(
         (*join.partition_mode(), *join.join_type()),
-        (PartitionMode::Partitioned, JoinType::Right),
-        "the target is past the collect threshold and the source reports no statistics, \
-             so neither side qualifies and both are hash-repartitioned. build side was:\n{build}"
+        (PartitionMode::CollectLeft, JoinType::Left),
+        "the probed stream has exact statistics, so it builds. build side was:\n{build}"
     );
     assert!(
-        build.contains("LanceRead"),
-        "the target stays the build side, so every one of its rows is \
-             buffered:\n{build}"
+        build.contains("DataSourceExec") && !build.contains("LanceRead"),
+        "the probed source must be the collected side:\n{build}"
     );
     assert!(
-        probe.contains("StreamingTableExec"),
-        "the source stays the probe side:\n{probe}"
+        probe.contains("LanceRead"),
+        "the target must be the probe side:\n{probe}"
     );
 
     let stream = RecordBatchStreamAdapter::new(source.schema(), stream::iter([Ok(source)]));
@@ -334,9 +325,11 @@ async fn test_source_stats_uses_optimized_target_projection(
             one_shot_provider(Box::pin(stream)).unwrap(),
             SourceProviderMode::OneShot,
             None,
+            BuildSideChoice::Auto,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .plan;
     assert_eq!(polls.load(Ordering::Relaxed), u32::from(should_probe));
     let rendered = datafusion::physical_plan::displayable(plan.as_ref())
         .indent(true)
@@ -668,12 +661,18 @@ async fn test_plan_join_build_side_uses_measured_widths() {
     let cold_plan = new_job().create_plan(materialized()).await.unwrap();
     let cold_join = find_hash_join(cold_plan.as_ref()).expect("cold plan must have a hash join");
     let (cold_build, _) = sides(cold_join);
+    // The fill projects the variable-width `payload` from the target, whose
+    // build size is unknown before reading, so the source is the build side
+    // even while the cold seed makes the target look smaller.
     assert_eq!(
         (*cold_join.partition_mode(), *cold_join.join_type()),
-        (PartitionMode::CollectLeft, JoinType::Right),
-        "the seed makes the target look smaller than the source:\n{cold_build}"
+        (PartitionMode::CollectLeft, JoinType::Left),
+        "an unknown-size target must not be the build side:\n{cold_build}"
     );
-    assert!(cold_build.contains("LanceRead"), "{cold_build}");
+    assert!(
+        cold_build.contains("DataSourceExec") && !cold_build.contains("LanceRead"),
+        "{cold_build}"
+    );
 
     ds.scan()
         .try_into_stream()
@@ -903,14 +902,12 @@ async fn test_fast_path_update_only() {
     assert_plan_node_equals(
         plan,
         "MergeInsert: on=[key], when_matched=UpdateAll, when_not_matched=DoNothing, when_not_matched_by_source=Keep
-  CoalescePartitionsExec
-    ProjectionExec: expr=[_rowid@0 as _rowid, _rowaddr@1 as _rowaddr, value@2 as value, key@3 as key, __merge_source_sentinel@4 as __merge_source_sentinel, CASE WHEN _rowaddr@1 IS NOT NULL THEN 1 ELSE 0 END as __action]
-      HashJoinExec: mode=Partitioned, join_type=Inner, on=[(key@0, key@1)], projection=[_rowid@1, _rowaddr@2, value@3, key@4, __merge_source_sentinel@5]
-        RepartitionExec: partitioning=Hash([key@0], ...), input_partitions=1
-          LanceRead: uri=..., projection=[key], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=true, full_filter=--, refine_filter=--
-        RepartitionExec...
-          ProjectionExec: expr=[value@0 as value, key@1 as key, true as __merge_source_sentinel]
-            StreamingTableExec: partition_sizes=1, projection=[value, key]"
+  ProjectionExec: expr=[value@0 as value, key@1 as key, __merge_source_sentinel@2 as __merge_source_sentinel, _rowid@3 as _rowid, _rowaddr@4 as _rowaddr, CASE WHEN _rowaddr@4 IS NOT NULL THEN 1 ELSE 0 END as __action]
+    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(key@1, key@0)], projection=[value@0, key@1, __merge_source_sentinel@2, _rowid@4, _rowaddr@5]
+      ProjectionExec: expr=[value@0 as value, key@1 as key, true as __merge_source_sentinel]
+        StreamingTableExec: partition_sizes=1, projection=[value, key]
+      CooperativeExec
+        LanceRead: uri=..., projection=[key], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=true, full_filter=--, refine_filter=--"
     ).await.unwrap();
 }
 
@@ -952,14 +949,12 @@ async fn test_fast_path_conditional_update() {
     assert_plan_node_equals(
         plan,
         "MergeInsert: on=[key], when_matched=UpdateIf(source.value > 20), when_not_matched=DoNothing, when_not_matched_by_source=Keep
-  CoalescePartitionsExec
-    ProjectionExec: expr=[_rowid@0 as _rowid, _rowaddr@1 as _rowaddr, value@2 as value, key@3 as key, __merge_source_sentinel@4 as __merge_source_sentinel, CASE WHEN _rowaddr@1 IS NOT NULL AND value@2 > 20 THEN 1 ELSE 0 END as __action]
-      HashJoinExec: mode=Partitioned, join_type=Inner, on=[(key@0, key@1)], projection=[_rowid@1, _rowaddr@2, value@3, key@4, __merge_source_sentinel@5]
-        RepartitionExec: partitioning=Hash([key@0], ...), input_partitions=1
-          LanceRead: uri=..., projection=[key], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=true, full_filter=--, refine_filter=--
-        RepartitionExec...
-          ProjectionExec: expr=[value@0 as value, key@1 as key, true as __merge_source_sentinel]
-            StreamingTableExec: partition_sizes=1, projection=[value, key]"
+  ProjectionExec: expr=[value@0 as value, key@1 as key, __merge_source_sentinel@2 as __merge_source_sentinel, _rowid@3 as _rowid, _rowaddr@4 as _rowaddr, CASE WHEN _rowaddr@4 IS NOT NULL AND value@0 > 20 THEN 1 ELSE 0 END as __action]
+    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(key@1, key@0)], projection=[value@0, key@1, __merge_source_sentinel@2, _rowid@4, _rowaddr@5]
+      ProjectionExec: expr=[value@0 as value, key@1 as key, true as __merge_source_sentinel]
+        StreamingTableExec: partition_sizes=1, projection=[value, key]
+      CooperativeExec
+        LanceRead: uri=..., projection=[key], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=true, full_filter=--, refine_filter=--"
     ).await.unwrap();
 }
 
@@ -1010,14 +1005,12 @@ async fn test_fast_path_find_or_create() {
     assert_plan_node_equals(
         plan,
         "MergeInsert: on=[key], when_matched=DoNothing, when_not_matched=InsertAll, when_not_matched_by_source=Keep
-  CoalescePartitionsExec
-    ProjectionExec: expr=[_rowid@0 as _rowid, _rowaddr@1 as _rowaddr, value@2 as value, key@3 as key, __merge_source_sentinel@4 as __merge_source_sentinel, CASE WHEN _rowaddr@1 IS NULL THEN 2 ELSE 0 END as __action]
-      HashJoinExec: mode=Partitioned, join_type=Right, on=[(key@0, key@1)], projection=[_rowid@1, _rowaddr@2, value@3, key@4, __merge_source_sentinel@5]
-        RepartitionExec: partitioning=Hash([key@0], ...), input_partitions=1
-          LanceRead: uri=..., projection=[key], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=true, full_filter=--, refine_filter=--
-        RepartitionExec...
-          ProjectionExec: expr=[value@0 as value, key@1 as key, true as __merge_source_sentinel]
-            StreamingTableExec: partition_sizes=1, projection=[value, key]"
+  ProjectionExec: expr=[value@0 as value, key@1 as key, __merge_source_sentinel@2 as __merge_source_sentinel, _rowid@3 as _rowid, _rowaddr@4 as _rowaddr, CASE WHEN _rowaddr@4 IS NULL THEN 2 ELSE 0 END as __action]
+    HashJoinExec: mode=CollectLeft, join_type=Left, on=[(key@1, key@0)], projection=[value@0, key@1, __merge_source_sentinel@2, _rowid@4, _rowaddr@5]
+      ProjectionExec: expr=[value@0 as value, key@1 as key, true as __merge_source_sentinel]
+        StreamingTableExec: partition_sizes=1, projection=[value, key]
+      CooperativeExec
+        LanceRead: uri=..., projection=[key], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=true, full_filter=--, refine_filter=--"
     )
     .await
     .unwrap();

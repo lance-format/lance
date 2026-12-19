@@ -1946,6 +1946,21 @@ pub trait MiniBlockDecompressor: std::fmt::Debug + Send + Sync {
         None
     }
 
+    /// Byte width of each fixed-width value when [`Self::decompress_single_fixed`]
+    /// is supported and produces a flat [`DataBlock::FixedWidth`] with
+    /// `bits_per_value == bytes * 8` and default [`crate::data::BlockInfo`].
+    fn single_fixed_value_bytes(&self) -> Option<usize> {
+        None
+    }
+
+    /// Whether repeated [`Self::decompress_single_fixed`] calls within one chunk avoid
+    /// per-row prefix accumulation over earlier rows. Codecs with prefix-sum chunk modes
+    /// (such as non-zero-width delta encoding) return `false` for those chunks so multi-row
+    /// takes fall back to [`Self::decompress_range`].
+    fn single_fixed_is_random_access(&self, _buffers: &[&[u8]]) -> bool {
+        true
+    }
+
     /// Physical width in bits when this decompressor is an `IntegerMiniBlockDecompressor`.
     fn integer_bitpacking_width(&self) -> Option<u32> {
         None

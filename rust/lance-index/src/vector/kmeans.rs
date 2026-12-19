@@ -2214,6 +2214,19 @@ impl KMeans {
         k: usize,
         params: &KMeansParams,
     ) -> arrow::error::Result<Self> {
+        // Without a centroid, an iteration or a run, training has nothing to
+        // return, so reject these before they panic or yield an empty model.
+        if k == 0 {
+            return Err(ArrowError::InvalidArgumentError(
+                "KMeans: k must be greater than 0".to_string(),
+            ));
+        }
+        if params.max_iters == 0 || params.redos == 0 {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "KMeans: max_iters and redos must be greater than 0, got max_iters={} and redos={}",
+                params.max_iters, params.redos
+            )));
+        }
         let n = data.len();
         if n < k {
             return Err(ArrowError::InvalidArgumentError(format!(
@@ -3062,6 +3075,27 @@ mod tests {
                 assert!(e.to_string().contains("smaller than"));
             }
         }
+    }
+
+    #[rstest]
+    #[case::zero_k(0, 10, 1, "k must be greater than 0")]
+    #[case::zero_max_iters(2, 0, 1, "max_iters=0")]
+    #[case::zero_redos(2, 10, 0, "redos=0")]
+    fn test_kmeans_rejects_zero_k_iters_or_redos(
+        #[case] k: usize,
+        #[case] max_iters: u32,
+        #[case] redos: usize,
+        #[case] message: &str,
+    ) {
+        let data = FixedSizeListArray::try_new_from_values(
+            Float32Array::from((0..16).map(|v| v as f32).collect::<Vec<_>>()),
+            2,
+        )
+        .unwrap();
+        let params = KMeansParams::new(None, max_iters, redos, DistanceType::L2);
+        let error = KMeans::new_with_params(&data, k, &params).unwrap_err();
+        assert!(matches!(error, ArrowError::InvalidArgumentError(_)));
+        assert!(error.to_string().contains(message), "{error}");
     }
 
     #[test]

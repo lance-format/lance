@@ -40,7 +40,7 @@ use tracing::instrument;
 use uuid::Uuid;
 
 use crate::dataset::index::LanceIndexStoreExt;
-use crate::dataset::transaction::{Operation, ReadVersionState, Transaction};
+use crate::dataset::transaction::{Operation, ReadVersionState, Transaction, TransactionBuilder};
 use crate::dataset::write::{CommitBuilder, CommitDecision, PreparedCommit};
 use crate::index::api::{DatasetIndexExt, IndexSegment, IndexSegmentStatistics, IntoIndexSegment};
 use crate::index::append;
@@ -58,7 +58,8 @@ use crate::index::provenance::{
     in_local_optimize_scope, normalize_staged_coverage_with_built, normalize_staged_publication,
     plain_fts_coverage_requires_verification, prune_stale_segment_coverage, record_built_coverage,
     record_written_coverage, remap_merged_segment_coverage, replay_staged_segments,
-    restore_staged_v0_sources, validate_srid_merge_sources, with_local_optimize_coverage,
+    restore_staged_v0_sources, sources_built_on_snapshot, validate_srid_merge_sources,
+    with_local_optimize_coverage,
 };
 use crate::index::scalar::{
     self, IndexDetails, SCALAR_INDEX_PLUGIN_REGISTRY, index_details_type_matches,
@@ -400,6 +401,8 @@ impl Dataset {
             .map(|segment| segment.dataset_version)
             .min()
             .unwrap_or(self.manifest.version);
+        let built_on_this_snapshot =
+            sources_built_on_snapshot(self, &source_segments, local_built_indices).await?;
         let field_id = *source_segments[0].fields.first().ok_or_else(|| {
             Error::invalid_input(format!(
                 "CreateIndex: segment {} is missing field ids",
@@ -693,6 +696,14 @@ impl Dataset {
                 }
             } else if has_srid_fri && (all_zonemap || all_bloomfilter) {
                 // Merged zones can retain earlier boundaries.
+                record_built_coverage(self, &merged_segment).await?;
+            } else if built_on_this_snapshot
+                && merged_segment.dataset_version == self.manifest.version
+                && !in_local_optimize_scope()
+            {
+                // Inputs all proven built on this snapshot make the merge equivalent
+                // to a direct build here, so record it like one; its commit
+                // then need not walk the history since.
                 record_built_coverage(self, &merged_segment).await?;
             } else {
                 record_written_coverage(self, &merged_segment).await?;
@@ -1859,6 +1870,15 @@ impl DatasetIndexExt for Dataset {
     }
 
     async fn drop_index(&mut self, name: &str) -> Result<()> {
+        self.drop_index_with_transaction_properties(name, None)
+            .await
+    }
+
+    async fn drop_index_with_transaction_properties(
+        &mut self,
+        name: &str,
+        transaction_properties: Option<HashMap<String, String>>,
+    ) -> Result<()> {
         // Removal never opens the index, so an index this build cannot read is
         // still droppable - and has to be, since it is otherwise unremovable.
         let indices = load_all_indices_by_name(self, name).await?;
@@ -1866,14 +1886,15 @@ impl DatasetIndexExt for Dataset {
             return Err(Error::index_not_found(format!("name={}", name)));
         }
 
-        let transaction = Transaction::new(
+        let transaction = TransactionBuilder::new(
             self.manifest.version,
             Operation::CreateIndex {
                 new_indices: vec![],
                 removed_indices: indices.clone(),
             },
-            None,
-        );
+        )
+        .transaction_properties(transaction_properties.map(Arc::new))
+        .build();
 
         self.apply_commit(transaction, &Default::default(), &Default::default())
             .await?;
@@ -2118,10 +2139,24 @@ impl DatasetIndexExt for Dataset {
         column: &str,
         segments: Vec<impl IntoIndexSegment + Send>,
     ) -> Result<()> {
+        self.commit_existing_index_segments_with_transaction_properties(
+            index_name, column, segments, None,
+        )
+        .await
+    }
+
+    async fn commit_existing_index_segments_with_transaction_properties(
+        &mut self,
+        index_name: &str,
+        column: &str,
+        segments: Vec<impl IntoIndexSegment + Send>,
+        transaction_properties: Option<HashMap<String, String>>,
+    ) -> Result<()> {
         let segments = segments
             .into_iter()
             .map(IntoIndexSegment::into_index_segment)
             .collect::<Result<Vec<_>>>()?;
+        let transaction_properties = transaction_properties.map(Arc::new);
         let commit_config = CommitConfig::default();
         let budget = commit_attempt_budget(&commit_config);
         let attempts = std::sync::atomic::AtomicU32::new(0);
@@ -2137,9 +2172,11 @@ impl DatasetIndexExt for Dataset {
                         std::sync::atomic::Ordering::Relaxed,
                     );
                     let segments = segments.clone();
+                    let transaction_properties = transaction_properties.clone();
                     async move {
-                        let (transaction, requires_unchanged_version) =
+                        let (mut transaction, requires_unchanged_version) =
                             decide_segment_commit(&dataset, index_name, column, segments).await?;
+                        transaction.transaction_properties = transaction_properties;
                         let prepared = PreparedCommit::new(transaction);
                         if requires_unchanged_version {
                             Ok(CommitDecision::PinnedToReadVersion(prepared))

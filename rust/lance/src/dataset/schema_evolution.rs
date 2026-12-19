@@ -1521,8 +1521,8 @@ pub(super) async fn alter_columns(
 /// underlying storage. In order to remove the data, you must subsequently
 /// call `compact_files` to rewrite the data without the removed columns and
 /// then call `cleanup_old_versions` to remove the old files.
-/// The schema a [`drop_columns`] of `columns` would project to, with every
-/// validation that drop performs and no mutation of its own.
+/// The schema a [`drop_columns`] of `columns` would project to, validated
+/// against the manifest without modifying the dataset.
 ///
 /// Split out for a caller that must not write anything until the whole
 /// projection is known to be valid against this revision: approximating the
@@ -1530,8 +1530,8 @@ pub(super) async fn alter_columns(
 /// removes the struct, and a field whose data files disagree on metadata
 /// semantics is refused outright.
 ///
-/// The one check left to [`drop_columns`] is its refusal to drop a primary key
-/// column on a table with a MemWAL attached, which needs an index read.
+/// [`drop_columns`] also checks the MemWAL index before committing.
+/// It refuses to drop primary keys or columns used for sharding.
 pub fn plan_drop_columns(dataset: &Dataset, columns: &[&str]) -> Result<Schema> {
     lance_table::format::plan_drop_columns(dataset.manifest.as_ref(), columns)
 }
@@ -1902,6 +1902,81 @@ mod test {
         assert!(dataset.schema().field("value").is_none());
     }
 
+    #[tokio::test]
+    async fn initialize_mem_wal_after_a_concurrent_drop() -> Result<()> {
+        let mut dataset = gen_batch()
+            .col("id", array::step::<Int32Type>())
+            .col("tenant", array::step::<Int32Type>())
+            .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(1))
+            .await?;
+        let mut stale = dataset.clone();
+        dataset.drop_columns(&["tenant"]).await?;
+
+        let error = stale
+            .initialize_mem_wal()
+            .identity_sharding("tenant")
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(
+            error.to_string().contains("MemWAL sharding spec"),
+            "{error}"
+        );
+        assert_eq!(
+            dataset.latest_version_id().await?,
+            dataset.version().version
+        );
+
+        // The same stale snapshot can still shard by a surviving column.
+        stale
+            .initialize_mem_wal()
+            .identity_sharding("id")
+            .execute()
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn drop_columns_on_a_mem_wal_table_preserves_sharding_sources() -> Result<()> {
+        let mut dataset = gen_batch()
+            .col("id", array::step::<Int32Type>())
+            .col(
+                "context",
+                array::rand_struct(ArrowFields::from(vec![ArrowField::new(
+                    "tenant",
+                    DataType::Int32,
+                    true,
+                )])),
+            )
+            .col("unused", array::step::<Int32Type>())
+            .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(1))
+            .await?;
+        dataset
+            .initialize_mem_wal()
+            .bucket_sharding("context.tenant", 4)
+            .execute()
+            .await?;
+        dataset
+            .alter_columns(&[ColumnAlteration::new("context.tenant".into()).rename("org".into())])
+            .await?;
+
+        let version = dataset.version().version;
+        let error = dataset
+            .drop_columns(&["unused", "context"])
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains("context.org"), "{error}");
+        assert!(
+            error.to_string().contains("MemWAL sharding spec"),
+            "{error}"
+        );
+        assert_eq!(dataset.latest_version_id().await?, version);
+        dataset.drop_columns(&["unused"]).await?;
+        Ok(())
+    }
+
     /// What the MemWAL guard refuses, and what it lets through.
     ///
     /// A retype and a genuine tightening are refused. Restating `nullable:
@@ -2061,6 +2136,7 @@ mod test {
     use super::*;
     use arrow_schema::Fields as ArrowFields;
     use lance_core::utils::tempfile::TempStrDir;
+    use lance_datagen::{array, gen_batch};
     use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
     use lance_index::{IndexType, optimize::OptimizeOptions, scalar::ScalarIndexParams};
     use lance_table::format::{BasePath, DataFile};
@@ -7132,6 +7208,133 @@ mod test {
         let metrics = compact_files(&mut dataset, Default::default(), None).await?;
         assert_eq!(metrics.fragments_removed, 2);
         assert_eq!(metrics.fragments_added, 1);
+        assert_eq!(dataset.scan().try_into_batch().await?, expected);
+        dataset.validate().await?;
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_cast_nested_columns_with_swapped_names(
+        #[values(LanceFileVersion::V2_0, LanceFileVersion::Stable)]
+        data_storage_version: LanceFileVersion,
+        #[values(false, true)] reverse_alterations: bool,
+    ) -> Result<()> {
+        let children = record_batch!(
+            ("first", Int32, [Some(12), None, Some(34)]),
+            ("second", Int32, [Some(98), Some(76), None]),
+            ("untouched", Int32, [1, 2, 3])
+        )?;
+        let batch = RecordBatch::try_from_iter(vec![(
+            "parent",
+            Arc::new(StructArray::from(children)) as ArrayRef,
+        )])?;
+        let test_dir = TempStrDir::default();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            &test_dir,
+            Some(WriteParams {
+                data_storage_version: Some(data_storage_version),
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        assert_eq!(dataset.fragments().len(), 2);
+
+        let mut alterations = [
+            ColumnAlteration::new("parent.first".into())
+                .rename("second".into())
+                .cast_to(DataType::Int64),
+            ColumnAlteration::new("parent.second".into())
+                .rename("first".into())
+                .cast_to(DataType::Int64),
+        ];
+        if reverse_alterations {
+            alterations.reverse();
+        }
+        dataset.alter_columns(&alterations).await?;
+
+        let expected = record_batch!(
+            ("second", Int64, [Some(12), None, Some(34)]),
+            ("first", Int64, [Some(98), Some(76), None]),
+            ("untouched", Int32, [1, 2, 3])
+        )?;
+        let expected = RecordBatch::try_from_iter(vec![(
+            "parent",
+            Arc::new(StructArray::from(expected)) as ArrayRef,
+        )])?;
+        let dataset = Dataset::open(&test_dir).await?;
+        assert_eq!(dataset.version().version, 2);
+        assert_eq!(dataset.scan().try_into_batch().await?, expected);
+        dataset.validate().await?;
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::list("list")]
+    #[case::large_list("large")]
+    #[tokio::test]
+    async fn test_cast_list_struct_columns_with_swapped_names(#[case] layout: &str) -> Result<()> {
+        let wrap = |children: RecordBatch| -> ArrayRef {
+            let item = Arc::new(ArrowField::new(
+                "item",
+                DataType::Struct(children.schema().fields().clone()),
+                true,
+            ));
+            let values: ArrayRef = Arc::new(StructArray::from(children));
+            let nulls = Some(arrow_buffer::NullBuffer::from(vec![true, false, true]));
+            match layout {
+                "list" => Arc::new(ListArray::new(
+                    item,
+                    OffsetBuffer::from_lengths([2, 0, 1]),
+                    values,
+                    nulls,
+                )),
+                "large" => Arc::new(arrow_array::LargeListArray::new(
+                    item,
+                    OffsetBuffer::from_lengths([2, 0, 1]),
+                    values,
+                    nulls,
+                )),
+                _ => unreachable!(),
+            }
+        };
+        let children = record_batch!(
+            ("first", Int32, [Some(12), Some(34), None]),
+            ("second", Int32, [Some(98), None, Some(76)]),
+            ("untouched", Int32, [1, 2, 3])
+        )?;
+        let batch = RecordBatch::try_from_iter([("parent", wrap(children))])?;
+        let test_dir = TempStrDir::default();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            &test_dir,
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::Stable),
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        dataset
+            .alter_columns(&[
+                ColumnAlteration::new("parent.item.second".into())
+                    .rename("first".into())
+                    .cast_to(DataType::Int64),
+                ColumnAlteration::new("parent.item.first".into())
+                    .rename("second".into())
+                    .cast_to(DataType::Int64),
+            ])
+            .await?;
+        let expected = record_batch!(
+            ("second", Int64, [Some(12), Some(34), None]),
+            ("first", Int64, [Some(98), None, Some(76)]),
+            ("untouched", Int32, [1, 2, 3])
+        )?;
+        let expected = RecordBatch::try_from_iter([("parent", wrap(expected))])?;
+        let dataset = Dataset::open(&test_dir).await?;
+        assert_eq!(dataset.version().version, 2);
         assert_eq!(dataset.scan().try_into_batch().await?, expected);
         dataset.validate().await?;
         Ok(())

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use arrow_array::types::{Int32Type, UInt64Type};
@@ -12,18 +12,20 @@ use arrow_array::{
 use arrow_schema::Field;
 use lance::dataset::cleanup::CleanupPolicy;
 use lance::dataset::optimize::{CompactionOptions, compact_files};
-use lance::dataset::scanner::ColumnOrdering;
+use lance::dataset::scanner::{ColumnOrdering, MaterializationStyle};
 use lance::dataset::{MergeInsertBuilder, UpdateBuilder, WhenMatched, WhenNotMatched, WriteParams};
 use lance::index::{DatasetIndexExt, vector::VectorIndexParams};
 use lance::{Dataset, Error, Result};
 use lance_arrow::RecordBatchExt;
-use lance_core::utils::tempfile::TempStrDir;
+use lance_core::utils::{address::RowAddress, tempfile::TempStrDir};
+use lance_datagen::{BatchCount, RowCount, array, gen_batch};
 use lance_index::{
     IndexType,
     optimize::OptimizeOptions,
     scalar::{FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams},
 };
 use lance_linalg::distance::MetricType;
+use lance_select::RowAddrTreeMap;
 use rstest::rstest;
 
 fn rows(batch: &RecordBatch) -> Vec<(i32, i32)> {
@@ -354,5 +356,60 @@ async fn stable_row_ids_search_covers_indexed_and_flat_rows_after_compaction(
     assert_eq!(stats["num_indexed_rows"], 22);
     assert_eq!(stats["num_unindexed_rows"], 0);
     query(&dataset, 22, false).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stable_row_stream_reads_only_matching_deletions() -> Result<()> {
+    let dir = TempStrDir::default();
+    let reader = gen_batch()
+        .col("i", array::step::<Int32Type>())
+        .col("payload", array::step::<Int32Type>())
+        .into_reader_rows(RowCount::from(16), BatchCount::from(64));
+    let mut dataset = Dataset::write(
+        reader,
+        dir.as_str(),
+        Some(WriteParams {
+            max_rows_per_file: 16,
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await?;
+    dataset.delete("i % 16 = 0").await?;
+    assert_eq!(dataset.fragments().len(), 64);
+    assert!(
+        dataset
+            .fragments()
+            .iter()
+            .all(|f| f.deletion_file.is_some())
+    );
+
+    // Reopen with a cold cache. Only the first stage knows the physical address.
+    let dataset = Dataset::open(&dir).await?;
+    let store = dataset.object_store(None).await?;
+    store.io_stats_incremental();
+    let batch = dataset
+        .scan()
+        .with_physical_row_addr_prefilter(RowAddrTreeMap::from_iter([u64::from(
+            RowAddress::new_from_parts(32, 1),
+        )]))
+        .filter("i > 0")?
+        .materialization_style(MaterializationStyle::AllLate)
+        .project(&["payload"])?
+        .try_into_batch()
+        .await?;
+    assert_eq!(
+        batch["payload"].as_primitive::<Int32Type>().values(),
+        &[513]
+    );
+    let files = store
+        .io_stats_snapshot()
+        .requests
+        .into_iter()
+        .map(|request| request.path)
+        .filter(|path| path.as_ref().contains("_deletions/"))
+        .collect::<HashSet<_>>();
+    assert_eq!(files.len(), 1);
     Ok(())
 }

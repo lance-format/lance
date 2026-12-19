@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str;
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -50,7 +50,8 @@ use lance::dataset::scanner::{
 };
 use lance::dataset::statistics::{DataStatistics, DatasetStatisticsExt};
 use lance::dataset::{
-    ColumnAlteration, MissingRowPolicy, ProjectionRequest, validate_dataset_root_for_drop,
+    ColumnAlteration, MissingRowPolicy, ProjectionRequest, TakeBuilder,
+    validate_dataset_root_for_drop,
 };
 use lance::dataset::{CommitBuilder, NewColumnTransform, WriteDestination};
 use lance::dataset::{
@@ -61,6 +62,7 @@ use lance::dataset::{
     transaction::{Operation, Transaction},
 };
 use lance::index::vector::utils::get_vector_type;
+use lance::index::vector::vector_index_row_addrs_to_row_ids;
 use lance::index::{
     DatasetIndexExt, DatasetIndexInternalExt, IndexScanStatisticsOptions, vector::VectorIndexParams,
 };
@@ -369,6 +371,7 @@ impl Dataset {
         versions: Option<Vec<u64>>,
         keep_one_micros: Option<(i64, i64)>,
         policy_json: Option<String>,
+        unverified_min_age: Option<std::time::Duration>,
     ) -> lance_core::Result<lance::dataset::cleanup::CleanupOperation<'_>> {
         let mut builder = CleanupPolicyBuilder::default();
         if let Some(v) = older_than_micros
@@ -395,6 +398,14 @@ impl Dataset {
             builder = builder.versions(v)?;
         }
         let mut operation = self.ds.cleanup(builder.build());
+        if let Some(age) = unverified_min_age {
+            if delete_unverified == Some(true) {
+                return Err(lance::Error::invalid_input(
+                    "unverified_min_age cannot be combined with delete_unverified=True",
+                ));
+            }
+            operation = operation.with_unverified_min_age(age);
+        }
         if let Some((value, age)) = keep_one_micros {
             let period = std::time::Duration::from_micros(u64::try_from(value).map_err(|_| {
                 lance::Error::invalid_input(format!(
@@ -436,6 +447,7 @@ fn cutoff_before_now(age_micros: i64, name: &str) -> lance_core::Result<DateTime
 fn cleanup_stats(stats: lance::dataset::cleanup::RemovalStats) -> CleanupStats {
     CleanupStats {
         bytes_removed: stats.bytes_removed,
+        bytes_removed_is_estimate: stats.bytes_removed_is_estimate,
         old_versions: stats.old_versions,
         data_files_removed: stats.data_files_removed,
         transaction_files_removed: stats.transaction_files_removed,
@@ -543,6 +555,12 @@ fn cleanup_explanation(
             .collect(),
         warnings: explanation.warnings,
     }
+}
+
+/// Whether `value` names a version number: a Python `int` or another integer
+/// type, such as a NumPy integer, that converts through `__index__`.
+fn is_version_number(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    Ok(value.cast::<PyInt>().is_ok() || value.hasattr(intern!(value.py(), "__index__"))?)
 }
 
 /// Extract a version number, raising `ValueError` instead of `OverflowError`
@@ -735,7 +753,7 @@ impl Dataset {
     #[allow(clippy::too_many_arguments)]
     #[allow(deprecated)]
     #[new]
-    #[pyo3(signature=(uri, version=None, block_size=None, index_cache_size=None, metadata_cache_size=None, commit_handler=None, storage_options=None, manifest=None, metadata_cache_size_bytes=None, index_cache_size_bytes=None, read_params=None, session=None, namespace_client=None, table_id=None, namespace_client_managed_versioning=false, base_store_params=None))]
+    #[pyo3(signature=(uri, version=None, block_size=None, index_cache_size=None, metadata_cache_size=None, commit_handler=None, storage_options=None, manifest=None, metadata_cache_size_bytes=None, index_cache_size_bytes=None, read_params=None, session=None, namespace_client=None, table_id=None, namespace_client_managed_versioning=false, base_store_params=None, *, caller_option_keys=None))]
     fn new(
         py: Python,
         uri: String,
@@ -754,6 +772,7 @@ impl Dataset {
         table_id: Option<Vec<String>>,
         namespace_client_managed_versioning: bool,
         base_store_params: Option<HashMap<String, HashMap<String, String>>>,
+        caller_option_keys: Option<HashSet<String>>,
     ) -> PyResult<Self> {
         let mut params = ReadParams::default();
         if let Some(metadata_cache_size_bytes) = metadata_cache_size_bytes {
@@ -790,7 +809,7 @@ impl Dataset {
         let mut builder = DatasetBuilder::from_uri(&uri).with_read_params(params);
 
         if let Some(ver) = version {
-            if ver.cast::<PyInt>().is_ok() {
+            if is_version_number(&ver)? {
                 builder = builder.with_version(extract_version_number(&ver)?);
             } else if let Ok(v) = ver.cast::<PyString>() {
                 let t: &str = &v.to_string_lossy();
@@ -854,7 +873,8 @@ impl Dataset {
                     tid.clone(),
                     &table_uri,
                 )
-                .infer_error()?;
+                .infer_error()?
+                .with_caller_option_keys(caller_option_keys.unwrap_or_default());
                 let commit_handler: Arc<dyn CommitHandler> =
                     Arc::new(ExternalManifestCommitHandler {
                         external_manifest_store: Arc::new(external_store),
@@ -1265,6 +1285,35 @@ impl Dataset {
             })
     }
 
+    #[getter]
+    fn snapshot_identity(&self) -> Option<String> {
+        self.ds
+            .snapshot_identity()
+            .map(|identity| identity.to_string())
+    }
+
+    #[pyo3(signature = (query, *, index_name = None))]
+    fn fts_global_statistics<'py>(
+        &self,
+        py: Python<'py>,
+        query: PyFullTextQuery,
+        index_name: Option<String>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let dataset = self.ds.clone();
+        let query = FullTextSearchQuery::new_query(query.inner);
+        let statistics = rt()
+            .block_on(Some(py), async move {
+                let mut scanner = dataset.scan();
+                scanner.full_text_search(query)?;
+                if let Some(index_name) = index_name {
+                    scanner.with_fts_index_name(index_name)?;
+                }
+                scanner.fts_global_statistics().await
+            })?
+            .infer_error()?;
+        Ok(PyBytes::new(py, &statistics))
+    }
+
     /// Remap row addresses across compactions still recorded in the
     /// fragment-reuse index. Rows a compaction dropped become null. The index
     /// retains only recent rounds (older ones are pruned as index remap catches
@@ -1316,6 +1365,36 @@ impl Dataset {
             .map(|id| id.and_then(|_| addrs.next().flatten()))
             .collect();
         Ok(PyArrowType(result.to_data()))
+    }
+
+    /// Translate the identifiers a vector index stores into live row ids,
+    /// exactly as a search's hits are translated. An identifier whose row has
+    /// been deleted, or whose fragment is gone, comes back as null, since no
+    /// search reports such a row either. For an index that stores row ids the
+    /// input is returned unchanged.
+    fn vector_index_row_addrs_to_row_ids(
+        &self,
+        py: Python,
+        index_name: String,
+        row_addrs: PyArrowType<ArrayData>,
+    ) -> PyResult<PyArrowType<ArrayData>> {
+        let array = make_array(row_addrs.0);
+        let row_addrs = array
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "row addresses must be uint64, got {}",
+                    array.data_type()
+                ))
+            })?;
+        let ids = rt()
+            .block_on(
+                Some(py),
+                vector_index_row_addrs_to_row_ids(self.ds.as_ref(), &index_name, row_addrs.iter()),
+            )?
+            .infer_error()?;
+        Ok(PyArrowType(UInt64Array::from_iter(ids).to_data()))
     }
 
     fn serialized_manifest(&self, py: Python) -> Py<PyAny> {
@@ -1901,54 +1980,37 @@ impl Dataset {
         ignore_deletions: bool,
         missing_row_policy: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let missing_row_policy = match missing_row_policy {
-            "ignore" => MissingRowPolicy::Ignore,
-            "error" => MissingRowPolicy::Error,
-            value => {
-                return Err(PyValueError::new_err(format!(
-                    "missing_row_policy must be one of 'ignore' or 'error', got '{value}'"
-                )));
-            }
-        };
+        let missing_row_policy = parse_missing_row_policy(missing_row_policy)?;
         let row_ids = extract_take_row_ids(row_indices)?;
-        let projection = match (columns, columns_with_transform) {
-            (Some(_), Some(_)) => {
-                return Err(PyValueError::new_err(
-                    "Cannot specify both columns and columns_with_transform",
-                ));
-            }
-            (Some(columns), None) => {
-                ProjectionRequest::try_from_columns(columns, self_.ds.schema())
-                    .map_err(|err| PyValueError::new_err(err.to_string()))
-            }
-            (None, Some(sql_exprs)) => Ok(ProjectionRequest::from_sql(sql_exprs)),
-            (None, None) => Ok(ProjectionRequest::from_schema(self_.ds.schema().clone())),
-        }?;
-
+        let projection = build_take_projection(self_.ds.schema(), columns, columns_with_transform)?;
         let builder = self_
             .ds
             .take_builder(&row_ids, projection)
             .infer_error()?
             .with_ignore_deletions(ignore_deletions)
             .with_missing_row_policy(missing_row_policy);
-        let result = rt().block_on(Some(self_.py()), builder.execute())?;
-        // Default takes keep their historical OSError; the opt-in strict
-        // policy reports invalid input, including missing rows, as ValueError.
-        // A deleted row in an output that needs one row per address fails the
-        // take with NotSupported, which strict mode also reports as missing.
-        let batch = match missing_row_policy {
-            MissingRowPolicy::Ignore => {
-                result.map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?
-            }
-            MissingRowPolicy::Error => match result {
-                Err(err @ lance::Error::NotSupported { .. }) => {
-                    return Err(PyValueError::new_err(err.to_string()));
-                }
-                result => result.infer_error()?,
-            },
-        };
+        execute_take_builder(self_.py(), builder, missing_row_policy)
+    }
 
-        batch.to_pyarrow(self_.py())
+    #[pyo3(signature=(row_addrs, columns = None, columns_with_transform = None, ignore_deletions = false, missing_row_policy = "ignore"))]
+    fn take_row_addrs<'py>(
+        self_: PyRef<'py, Self>,
+        row_addrs: &Bound<'py, PyAny>,
+        columns: Option<Vec<String>>,
+        columns_with_transform: Option<Vec<(String, String)>>,
+        ignore_deletions: bool,
+        missing_row_policy: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let missing_row_policy = parse_missing_row_policy(missing_row_policy)?;
+        let addrs = extract_take_row_ids(row_addrs)?;
+        let projection = build_take_projection(self_.ds.schema(), columns, columns_with_transform)?;
+        let builder = self_
+            .ds
+            .take_by_addresses_builder(&addrs, projection)
+            .infer_error()?
+            .with_ignore_deletions(ignore_deletions)
+            .with_missing_row_policy(missing_row_policy);
+        execute_take_builder(self_.py(), builder, missing_row_policy)
     }
 
     fn take_blobs(
@@ -2469,6 +2531,10 @@ impl Dataset {
             .collect()
     }
 
+    fn uuid(&self) -> Option<String> {
+        self.ds.uuid().map(|id| id.to_string())
+    }
+
     /// Fetches the currently checked out version of the dataset.
     fn version(&self) -> PyResult<u64> {
         Ok(self.ds.version_id())
@@ -2623,7 +2689,7 @@ impl Dataset {
     }
 
     /// Cleanup old versions from the dataset
-    #[pyo3(signature = (older_than_micros = None, retain_versions = None, delete_unverified = None, error_if_tagged_old_versions = None, delete_rate_limit = None, versions = None, delete_concurrency = None, keep_one_micros = None, policy_json = None))]
+    #[pyo3(signature = (older_than_micros = None, retain_versions = None, delete_unverified = None, error_if_tagged_old_versions = None, delete_rate_limit = None, versions = None, delete_concurrency = None, keep_one_micros = None, policy_json = None, unverified_min_age = None))]
     #[allow(clippy::too_many_arguments)]
     fn cleanup_old_versions(
         &self,
@@ -2636,6 +2702,7 @@ impl Dataset {
         delete_concurrency: Option<usize>,
         keep_one_micros: Option<(i64, i64)>,
         policy_json: Option<String>,
+        unverified_min_age: Option<std::time::Duration>,
     ) -> PyResult<CleanupStats> {
         // A negative age is rejected inside the cleanup operation.
         let before_timestamp = older_than_micros
@@ -2655,6 +2722,7 @@ impl Dataset {
                         versions,
                         keep_one_micros,
                         policy_json,
+                        unverified_min_age,
                     )
                     .await?;
                 if let Some(value) = delete_concurrency {
@@ -2724,7 +2792,7 @@ impl Dataset {
 
     /// Explain cleanup old versions from the dataset without deleting files
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (older_than_micros = None, retain_versions = None, delete_unverified = None, error_if_tagged_old_versions = None, delete_rate_limit = None, versions = None, include_files = false, max_files = 1000, keep_one_micros = None, policy_json = None))]
+    #[pyo3(signature = (older_than_micros = None, retain_versions = None, delete_unverified = None, error_if_tagged_old_versions = None, delete_rate_limit = None, versions = None, include_files = false, max_files = 1000, keep_one_micros = None, policy_json = None, unverified_min_age = None))]
     fn explain_cleanup_old_versions(
         &self,
         older_than_micros: Option<i64>,
@@ -2737,6 +2805,7 @@ impl Dataset {
         max_files: usize,
         keep_one_micros: Option<(i64, i64)>,
         policy_json: Option<String>,
+        unverified_min_age: Option<std::time::Duration>,
     ) -> PyResult<CleanupExplanation> {
         let _ = delete_rate_limit; // Retained in the signature for existing callers.
         // A negative age is rejected inside the cleanup operation.
@@ -2757,6 +2826,7 @@ impl Dataset {
                         versions,
                         keep_one_micros,
                         policy_json,
+                        unverified_min_age,
                     )
                     .await?;
                 operation
@@ -3031,18 +3101,28 @@ impl Dataset {
         Ok(())
     }
 
-    fn cleanup_frag_reuse_index(&mut self, py: Python<'_>) -> PyResult<()> {
+    #[pyo3(signature = (*, commit_message = None))]
+    fn cleanup_frag_reuse_index(
+        &mut self,
+        py: Python<'_>,
+        commit_message: Option<String>,
+    ) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
+        let props = commit_message
+            .map(|message| HashMap::from([(LANCE_COMMIT_MESSAGE_KEY.to_string(), message)]));
         rt().block_on(
             Some(py),
-            lance::dataset::index::frag_reuse::cleanup_frag_reuse_index(&mut new_self),
+            lance::dataset::index::frag_reuse::cleanup_frag_reuse_index_with_transaction_properties(
+                &mut new_self,
+                props,
+            ),
         )?
         .infer_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
 
-    #[pyo3(signature = (columns, index_type, name = None, replace = None, train = None, storage_options = None, kwargs = None))]
+    #[pyo3(signature = (columns, index_type, name = None, replace = None, train = None, storage_options = None, kwargs = None, *, commit_message = None))]
     #[allow(clippy::too_many_arguments)]
     fn create_index(
         &mut self,
@@ -3053,6 +3133,7 @@ impl Dataset {
         train: Option<bool>,
         storage_options: Option<HashMap<String, String>>,
         kwargs: Option<&Bound<PyDict>>,
+        commit_message: Option<String>,
     ) -> PyResult<PyLance<IndexMetadata>> {
         // An external encoder can release Python while it reads a pinned snapshot.
         if let Some(kwargs) = kwargs
@@ -3304,6 +3385,11 @@ impl Dataset {
 
         // Add fragment_ids and index_uuid support
         let has_fragment_ids = fragment_ids.is_some();
+        if has_fragment_ids && commit_message.is_some() {
+            return Err(PyValueError::new_err(
+                "commit_message cannot be set when fragment_ids is provided because fragment-level index builds are uncommitted; pass commit_message to commit_existing_index_segments instead.",
+            ));
+        }
         if let Some(fragment_ids) = fragment_ids {
             builder = builder.fragments(fragment_ids);
         }
@@ -3312,6 +3398,12 @@ impl Dataset {
         }
         if let Some(progress_handler) = progress_handler.as_ref() {
             builder = builder.progress(progress_handler.progress.clone());
+        }
+        if let Some(message) = commit_message {
+            builder = builder.transaction_properties(HashMap::from([(
+                LANCE_COMMIT_MESSAGE_KEY.to_string(),
+                message,
+            )]));
         }
 
         use std::future::IntoFuture;
@@ -3348,27 +3440,39 @@ impl Dataset {
         Ok(PyLance(merged))
     }
 
+    #[pyo3(signature = (index_name, column, segments, *, commit_message = None))]
     fn commit_existing_index_segments(
         &mut self,
         index_name: &str,
         column: &str,
         segments: &Bound<'_, PyAny>,
+        commit_message: Option<String>,
     ) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
         let segments = extract_index_segments(segments)?;
+        let props = commit_message
+            .map(|message| HashMap::from([(LANCE_COMMIT_MESSAGE_KEY.to_string(), message)]));
         rt().block_on(
             None,
-            new_self.commit_existing_index_segments(index_name, column, segments),
+            new_self.commit_existing_index_segments_with_transaction_properties(
+                index_name, column, segments, props,
+            ),
         )?
         .infer_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
 
-    fn drop_index(&mut self, name: &str) -> PyResult<()> {
+    #[pyo3(signature = (name, *, commit_message = None))]
+    fn drop_index(&mut self, name: &str, commit_message: Option<String>) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
-        rt().block_on(None, new_self.drop_index(name))?
-            .infer_error()?;
+        let props = commit_message
+            .map(|message| HashMap::from([(LANCE_COMMIT_MESSAGE_KEY.to_string(), message)]));
+        rt().block_on(
+            None,
+            new_self.drop_index_with_transaction_properties(name, props),
+        )?
+        .infer_error()?;
         self.ds = Arc::new(new_self);
 
         Ok(())
@@ -3521,21 +3625,13 @@ impl Dataset {
     }
 
     /// Get a snapshot of current IO statistics without resetting counters
-    fn io_stats_snapshot(&self) -> PyResult<IoStats> {
-        let object_store = rt()
-            .block_on(None, self.ds.object_store(None))?
-            .infer_error()?;
-        let stats = object_store.io_stats_snapshot();
-        Ok(IoStats::from_lance(stats))
+    fn io_stats_snapshot(&self) -> IoStats {
+        IoStats::from_lance(self.ds.io_stats_snapshot())
     }
 
     /// Get incremental IO statistics for this dataset
-    fn io_stats_incremental(&self) -> PyResult<IoStats> {
-        let object_store = rt()
-            .block_on(None, self.ds.object_store(None))?
-            .infer_error()?;
-        let stats = object_store.io_stats_incremental();
-        Ok(IoStats::from_lance(stats))
+    fn io_stats_incremental(&self) -> IoStats {
+        IoStats::from_lance(self.ds.io_stats_incremental())
     }
 
     #[staticmethod]
@@ -3574,7 +3670,7 @@ impl Dataset {
 
     #[allow(clippy::too_many_arguments)]
     #[staticmethod]
-    #[pyo3(signature = (dest, operation, read_version = None, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, commit_message = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, base_store_params = None))]
+    #[pyo3(signature = (dest, operation, read_version = None, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, commit_message = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, base_store_params = None, enable_table_uuid = false))]
     fn commit(
         dest: PyWriteDest,
         operation: &Bound<'_, PyAny>,
@@ -3591,6 +3687,7 @@ impl Dataset {
         namespace_client_managed_versioning: bool,
         commit_timeout: Option<std::time::Duration>,
         base_store_params: Option<HashMap<String, HashMap<String, String>>>,
+        enable_table_uuid: bool,
     ) -> PyResult<Self> {
         let transaction = operation
             .py()
@@ -3620,13 +3717,14 @@ impl Dataset {
             commit_timeout,
             None,
             base_store_params,
+            enable_table_uuid,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     #[allow(deprecated)]
     #[staticmethod]
-    #[pyo3(signature = (dest, transaction, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, append_idempotency_property = None, base_store_params = None))]
+    #[pyo3(signature = (dest, transaction, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, append_idempotency_property = None, base_store_params = None, enable_table_uuid = false))]
     fn commit_transaction(
         dest: PyWriteDest,
         transaction: &Bound<'_, PyAny>,
@@ -3642,6 +3740,7 @@ impl Dataset {
         commit_timeout: Option<std::time::Duration>,
         append_idempotency_property: Option<String>,
         base_store_params: Option<HashMap<String, HashMap<String, String>>>,
+        enable_table_uuid: bool,
     ) -> PyResult<Self> {
         let base_store_params =
             crate::storage_options::base_store_params_from_options(base_store_params);
@@ -3750,6 +3849,7 @@ impl Dataset {
             .map(WriteDestination::Dataset)
             .unwrap_or_else(|| dest.as_dest());
         let mut builder = CommitBuilder::new(destination)
+            .enable_table_uuid(enable_table_uuid)
             .enable_v2_manifest_paths(enable_v2_manifest_paths.unwrap_or(true))
             .with_detached(detached.unwrap_or(false))
             .with_max_retries(max_retries.unwrap_or(20))
@@ -4394,15 +4494,16 @@ impl Dataset {
                 return Err(PyValueError::new_err("Index has no fields"));
             }
 
-            let schema = self.ds.schema();
-            let field = schema
-                .field_by_id(idx_meta.fields[0])
-                .ok_or_else(|| PyValueError::new_err("Failed to resolve index field"))?;
-            let column_name = &field.name;
+            // A nested column is only found by its full path, not its leaf name.
+            let column = self
+                .ds
+                .schema()
+                .field_path(idx_meta.fields[0])
+                .map_err(|_| PyValueError::new_err("Failed to resolve index field"))?;
 
             let vindex = self
                 .ds
-                .open_vector_index(column_name, &idx_meta.uuid, &NoOpMetricsCollector)
+                .open_vector_index(&column, &idx_meta.uuid, &NoOpMetricsCollector)
                 .await
                 .infer_error()?;
 
@@ -5225,7 +5326,7 @@ struct IndexProgressHandler {
 }
 
 fn parse_explicit_ref(reference: Bound<PyAny>) -> PyResult<Ref> {
-    if reference.cast::<PyInt>().is_ok() {
+    if is_version_number(&reference)? {
         Ok(extract_version_number(&reference)?.into())
     } else if let Ok(tag_name) = reference.cast::<PyString>() {
         let tag: &str = &tag_name.to_string_lossy();
@@ -5675,6 +5776,57 @@ fn prepare_vector_index_params(
             .insert("lancedb.accelerator".to_string(), acc.to_string());
     }
     Ok(params)
+}
+
+fn parse_missing_row_policy(missing_row_policy: &str) -> PyResult<MissingRowPolicy> {
+    match missing_row_policy {
+        "ignore" => Ok(MissingRowPolicy::Ignore),
+        "error" => Ok(MissingRowPolicy::Error),
+        value => Err(PyValueError::new_err(format!(
+            "missing_row_policy must be one of 'ignore' or 'error', got '{value}'"
+        ))),
+    }
+}
+
+fn build_take_projection(
+    schema: &lance_core::datatypes::Schema,
+    columns: Option<Vec<String>>,
+    columns_with_transform: Option<Vec<(String, String)>>,
+) -> PyResult<ProjectionRequest> {
+    match (columns, columns_with_transform) {
+        (Some(_), Some(_)) => Err(PyValueError::new_err(
+            "Cannot specify both columns and columns_with_transform",
+        )),
+        (Some(columns), None) => ProjectionRequest::try_from_columns(columns, schema)
+            .map_err(|err| PyValueError::new_err(err.to_string())),
+        (None, Some(sql_exprs)) => Ok(ProjectionRequest::from_sql(sql_exprs)),
+        (None, None) => Ok(ProjectionRequest::from_schema(schema.clone())),
+    }
+}
+
+fn execute_take_builder<'py>(
+    py: Python<'py>,
+    builder: TakeBuilder,
+    missing_row_policy: MissingRowPolicy,
+) -> PyResult<Bound<'py, PyAny>> {
+    let result = rt().block_on(Some(py), builder.execute())?;
+    // Default takes keep their historical OSError; the opt-in strict
+    // policy reports invalid input, including missing rows, as ValueError.
+    // A deleted row in an output that needs one row per address fails the
+    // take with NotSupported, which strict mode also reports as missing.
+    let batch = match missing_row_policy {
+        MissingRowPolicy::Ignore => {
+            result.map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?
+        }
+        MissingRowPolicy::Error => match result {
+            Err(err @ lance::Error::NotSupported { .. }) => {
+                return Err(PyValueError::new_err(err.to_string()));
+            }
+            result => result.infer_error()?,
+        },
+    };
+
+    batch.to_pyarrow(py)
 }
 
 #[cfg(test)]

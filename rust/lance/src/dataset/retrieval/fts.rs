@@ -12,7 +12,7 @@ use lance_index::{
         InvertedIndex, MemBM25Scorer, PreparedBm25Query,
         builder::ScoredDoc,
         prepare_bm25_query_with_operator,
-        query::{FtsSearchParams, Operator, Tokens, uses_fuzzy_expansion},
+        query::{FtsSearchParams, Operator, Tokens},
         tokenizer::DocumentGranularity,
     },
 };
@@ -23,8 +23,7 @@ use uuid::Uuid;
 
 use crate::dataset::SnapshotIdentity;
 use crate::dataset::rowids::{
-    live_row_addr_to_row_id_lookup, translate_addr_treemap_to_row_ids,
-    translate_row_id_plain_mask_to_row_addrs,
+    DomainMask, live_row_addr_to_row_id_lookup, translate_addr_treemap_to_row_ids,
 };
 use crate::index::scalar::inverted::{load_segments, resolve_named_fts_index};
 use crate::index::{DatasetIndexExt, prefilter::DatasetPreFilter, visibility::IndexVisibility};
@@ -303,9 +302,9 @@ impl ResolvedFtsTarget {
         global_scorer: Option<Arc<MemBM25Scorer>>,
         metrics: &dyn MetricsCollector,
     ) -> Result<PreparedBm25Query> {
-        if global_scorer.is_some() && uses_fuzzy_expansion(params.fuzziness) {
+        if global_scorer.is_some() && params.expands_vocabulary() {
             return Err(Error::invalid_input(
-                "a scorer alone does not specify the canonical fuzzy vocabulary",
+                "a scorer alone does not specify the canonical fuzzy or prefix vocabulary",
             ));
         }
         let indices: Vec<_> = self
@@ -384,42 +383,19 @@ pub async fn search_prepared_fts_segments(
     let stable_row_ids = dataset.manifest.uses_stable_row_ids();
     let posting_domain = target.posting_domain();
 
-    let filter = match (filter, filter_domain, posting_domain, stable_row_ids) {
-        (Some(filter), MaskDomain::RowAddress, MaskDomain::RowId, true) => {
-            let dataset = dataset.clone();
-            Some(
-                async move {
-                    let mask = filter.await?;
-                    let ids = match mask.as_ref() {
-                        RowAddrMask::AllowList(rows) => RowAddrMask::from_allowed(
-                            translate_addr_treemap_to_row_ids(&dataset, rows).await?,
-                        ),
-                        RowAddrMask::BlockList(rows) => RowAddrMask::from_block(
-                            translate_addr_treemap_to_row_ids(&dataset, rows).await?,
-                        ),
-                    };
-                    Ok(Arc::new(ids))
-                }
-                .boxed(),
-            )
+    let filter = filter.map(|filter| {
+        let dataset = dataset.clone();
+        async move {
+            let mask = filter.await?;
+            DomainMask {
+                mask,
+                domain: filter_domain,
+            }
+            .into_domain(&dataset, posting_domain)
+            .await
         }
-        (Some(filter), MaskDomain::RowId, MaskDomain::RowAddress, true) => {
-            let dataset = dataset.clone();
-            Some(
-                async move {
-                    let mask = filter.await?;
-                    let addrs = translate_row_id_plain_mask_to_row_addrs(
-                        &dataset,
-                        Arc::unwrap_or_clone(mask),
-                    )
-                    .await?;
-                    Ok(Arc::new(addrs))
-                }
-                .boxed(),
-            )
-        }
-        (filter, _, _, _) => filter,
-    };
+        .boxed()
+    });
 
     let metadata: Vec<IndexMetadata> = target
         .segments
@@ -427,14 +403,14 @@ pub async fn search_prepared_fts_segments(
         .map(|segment| segment.metadata.clone())
         .collect();
     let mut prefilter = if let Some(scope) = &target.indexed_fragments {
-        DatasetPreFilter::new_restricted_to_fragments_in_domain(
+        DatasetPreFilter::new_restricted_to_fragments(
             dataset.clone(),
             scope.clone(),
             filter,
             target.address_domain,
         )
     } else {
-        DatasetPreFilter::new_with_filter_future_in_domain(
+        DatasetPreFilter::new_with_filter_future(
             dataset.clone(),
             &metadata,
             filter,

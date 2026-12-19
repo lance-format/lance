@@ -595,6 +595,101 @@ async fn test_dictionary_encode_float64() {
 }
 
 #[rstest::rstest]
+#[case::int32(DataType::Int32)]
+#[case::uint32(DataType::UInt32)]
+#[case::float32(DataType::Float32)]
+#[case::date32(DataType::Date32)]
+#[case::time32_second(DataType::Time32(arrow_schema::TimeUnit::Second))]
+#[tokio::test]
+async fn test_dictionary_encode_32bit_types(#[case] data_type: DataType) {
+    use crate::constants::STRUCTURAL_ENCODING_META_KEY;
+    use crate::testing::{TestCases, check_round_trip_encoding_of_data};
+    use arrow_array::{
+        ArrayRef, Date32Array, Float32Array, Int32Array, Time32SecondArray, UInt32Array,
+    };
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    // Low cardinality with poor RLE opportunity (cycle of 3).
+    let array: ArrayRef = match &data_type {
+        DataType::Int32 => Arc::new(Int32Array::from_iter_values(
+            (0..1000).map(|i| [10i32, 20, 30][i % 3]),
+        )),
+        DataType::UInt32 => Arc::new(UInt32Array::from_iter_values(
+            (0..1000).map(|i| [10u32, 20, 30][i % 3]),
+        )),
+        DataType::Float32 => Arc::new(Float32Array::from_iter_values(
+            (0..1000).map(|i| [0.1f32, 0.2, 0.3][i % 3]),
+        )),
+        DataType::Date32 => Arc::new(Date32Array::from_iter_values(
+            (0..1000).map(|i| [100i32, 200, 300][i % 3]),
+        )),
+        DataType::Time32(arrow_schema::TimeUnit::Second) => Arc::new(
+            Time32SecondArray::from_iter_values((0..1000).map(|i| [100i32, 200, 300][i % 3])),
+        ),
+        other => panic!("unexpected 32-bit test type: {other:?}"),
+    };
+
+    let metadata = HashMap::from([(
+        STRUCTURAL_ENCODING_META_KEY.to_string(),
+        STRUCTURAL_ENCODING_MINIBLOCK.to_string(),
+    )]);
+
+    let test_cases = TestCases::default()
+        .with_u32_structural_encodings()
+        .with_batch_size(1000)
+        .with_range(0..1000)
+        .with_indices(vec![0, 1, 10, 999])
+        .with_expected_encoding("dictionary");
+
+    check_round_trip_encoding_of_data(vec![array], &test_cases, metadata).await;
+}
+
+#[rstest::rstest]
+#[case::int32(false)]
+#[case::float32(true)]
+#[tokio::test]
+async fn test_high_cardinality_32bit_skips_dictionary(#[case] is_float: bool) {
+    use crate::constants::STRUCTURAL_ENCODING_META_KEY;
+
+    let array: ArrayRef = if is_float {
+        Arc::new(Float32Array::from_iter_values(
+            (0..2000).map(|i| i as f32 * 0.5),
+        ))
+    } else {
+        Arc::new(arrow_array::Int32Array::from_iter_values(0..2000))
+    };
+    let metadata = HashMap::from([(
+        STRUCTURAL_ENCODING_META_KEY.to_string(),
+        STRUCTURAL_ENCODING_MINIBLOCK.to_string(),
+    )]);
+    let field = ArrowField::new("test", array.data_type().clone(), false).with_metadata(metadata);
+    for encoding in [TestEncoding::StructuralU32, TestEncoding::StructuralSparse] {
+        let page = encode_first_page(field.clone(), array.clone(), encoding).await;
+        match &page.description {
+            PageEncoding::Structural(_) => {
+                assert!(
+                    miniblock_layout(&page).dictionary.is_none(),
+                    "high-cardinality 32-bit page must not dictionary encode under {encoding:?}"
+                );
+            }
+            PageEncoding::Planar(layout) => {
+                let pb23::value_plane::Codec::Chunked(chunked) =
+                    layout.values.as_ref().unwrap().codec.as_ref().unwrap()
+                else {
+                    panic!("expected chunked planar page");
+                };
+                assert!(
+                    chunked.dictionary.is_none(),
+                    "high-cardinality 32-bit planar page must not dictionary encode"
+                );
+            }
+            other => panic!("unexpected page encoding: {other:?}"),
+        }
+    }
+}
+
+#[rstest::rstest]
 #[case::dense(false)]
 #[case::nullable(true)]
 #[tokio::test]
@@ -975,6 +1070,12 @@ fn create_test_fixed_data_block(
 
     assert_eq!(bits_per_value % 8, 0);
     let data = match bits_per_value {
+        16 => {
+            let values = (0..num_values)
+                .map(|i| (i % cardinality) as u16)
+                .collect::<Vec<_>>();
+            crate::buffer::LanceBuffer::reinterpret_vec(values)
+        }
         32 => {
             let values = (0..num_values)
                 .map(|i| (i % cardinality) as u32)
@@ -1207,8 +1308,37 @@ fn test_should_not_dictionary_encode_unsupported_bits() {
 
     assert!(
         result.is_none(),
-        "Should not use dictionary encode for unsupported bit width"
+        "Should not use dictionary encode for 32-bit values under LegacyU16"
     );
+
+    let low_card_32 = create_test_fixed_data_block(1000, 10, 32);
+    for policy in [
+        DictionaryEncodingPolicy::LegacyU32,
+        DictionaryEncodingPolicy::BoundedU32,
+        DictionaryEncodingPolicy::Planar,
+    ] {
+        assert!(
+            PrimitiveStructuralEncoder::should_dictionary_encode(&low_card_32, &field, policy)
+                .is_some(),
+            "Should allow 32-bit dictionary encoding under {policy:?}"
+        );
+    }
+
+    let block_16 = create_test_fixed_data_block(1000, 10, 16);
+    let field_16 =
+        LanceField::try_from(&arrow_schema::Field::new("test", DataType::Int16, false)).unwrap();
+    for policy in [
+        DictionaryEncodingPolicy::LegacyU16,
+        DictionaryEncodingPolicy::LegacyU32,
+        DictionaryEncodingPolicy::BoundedU32,
+        DictionaryEncodingPolicy::Planar,
+    ] {
+        assert!(
+            PrimitiveStructuralEncoder::should_dictionary_encode(&block_16, &field_16, policy)
+                .is_none(),
+            "Should not use dictionary encode for 16-bit values under {policy:?}"
+        );
+    }
 }
 
 #[rstest::rstest]
@@ -2573,6 +2703,33 @@ async fn test_dictionary_round_trip_variable_width_with_nulls_and_tricky_keys() 
     }
 }
 
+/// 32-bit values with nulls, including the extremes, round-trip through the
+/// fixed-width dictionary encoder.
+#[tokio::test]
+async fn test_dictionary_round_trip_u32_with_nulls() {
+    use arrow_array::UInt32Array;
+
+    let keys = [0u32, 1, u32::MAX, 1 << 31, 0xdead_beef];
+    let values: Vec<Option<u32>> = (0..10_000)
+        .map(|i| (i % 13 != 0).then(|| keys[(i * 3 + i / 7) % keys.len()]))
+        .collect();
+    let test_cases = TestCases::default()
+        .with_u32_structural_encodings()
+        .with_batch_size(1000)
+        .with_range(0..1000)
+        .with_indices(vec![0, 1, 13, 26, 5_000, 9_999])
+        .with_expected_encoding("dictionary");
+    check_round_trip_encoding_of_data(
+        vec![Arc::new(UInt32Array::from(values)) as ArrayRef],
+        &test_cases,
+        HashMap::from([(
+            STRUCTURAL_ENCODING_META_KEY.to_string(),
+            STRUCTURAL_ENCODING_MINIBLOCK.to_string(),
+        )]),
+    )
+    .await;
+}
+
 /// 64-bit values with nulls, including the extremes, round-trip through the
 /// fixed-width dictionary encoder.
 #[tokio::test]
@@ -3214,7 +3371,7 @@ async fn test_planar_parallel_single_column_round_trip(
             let values: Vec<f32> = (0..2304 * 1024)
                 .map(|i| {
                     let v = i as u32;
-                    f32::from_bits(0x3f80_0000 | ((v & 0x3fff) << 8))
+                    f32::from_bits(0x3f80_0000 | (v & 0x3f_ffff))
                 })
                 .collect();
             Arc::new(Float32Array::from(values))

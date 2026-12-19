@@ -489,6 +489,21 @@ pub trait DatasetIndexExt {
     /// Upon finish, a new dataset version is generated.
     async fn drop_index(&mut self, name: &str) -> Result<()>;
 
+    /// Drop indices by name with optional transaction properties.
+    async fn drop_index_with_transaction_properties(
+        &mut self,
+        name: &str,
+        transaction_properties: Option<HashMap<String, String>>,
+    ) -> Result<()> {
+        if transaction_properties.is_some() {
+            return Err(Error::not_supported(
+                "drop_index_with_transaction_properties is not supported by this dataset implementation"
+                    .to_owned(),
+            ));
+        }
+        self.drop_index(name).await
+    }
+
     /// Prewarm an index by name.
     ///
     /// This will load the index into memory and cache it.
@@ -732,6 +747,24 @@ pub trait DatasetIndexExt {
         column: &str,
         segments: Vec<impl IntoIndexSegment + Send>,
     ) -> Result<()>;
+
+    /// Commit existing index segments with optional transaction properties.
+    async fn commit_existing_index_segments_with_transaction_properties(
+        &mut self,
+        index_name: &str,
+        column: &str,
+        segments: Vec<impl IntoIndexSegment + Send>,
+        transaction_properties: Option<HashMap<String, String>>,
+    ) -> Result<()> {
+        if transaction_properties.is_some() {
+            return Err(Error::not_supported(
+                "commit_existing_index_segments_with_transaction_properties is not supported by this dataset implementation"
+                    .to_owned(),
+            ));
+        }
+        self.commit_existing_index_segments(index_name, column, segments)
+            .await
+    }
 
     async fn read_index_partition(
         &self,
