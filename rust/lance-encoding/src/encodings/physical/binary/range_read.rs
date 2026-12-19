@@ -230,78 +230,6 @@ impl PreparedBinaryValue {
     }
 }
 
-#[cfg(test)]
-mod full_zip_tests {
-    use std::sync::Mutex;
-
-    use futures::future::{BoxFuture, ready};
-
-    use super::*;
-    use crate::format::metadata::{CompressiveEncoding, Flat, FullZipLayout, PageLayout, Variable};
-
-    #[derive(Debug)]
-    struct RecordingIo {
-        bytes: Bytes,
-        requests: Mutex<Vec<Range<u64>>>,
-    }
-
-    impl EncodingsIo for RecordingIo {
-        fn submit_request(
-            &self,
-            ranges: Vec<Range<u64>>,
-            _priority: u64,
-        ) -> BoxFuture<'static, Result<Vec<Bytes>>> {
-            let buffers = ranges
-                .iter()
-                .map(|range| self.bytes.slice(range.start as usize..range.end as usize))
-                .collect();
-            self.requests.lock().unwrap().extend(ranges);
-            Box::pin(ready(Ok(buffers)))
-        }
-    }
-
-    #[tokio::test]
-    async fn plain_full_zip_sizes_one_binary_value_without_reading_it() {
-        let io = Arc::new(RecordingIo {
-            bytes: Bytes::from_static(b"\x04\0\0\0abcd"),
-            requests: Mutex::default(),
-        });
-        let page = PageInfo {
-            num_rows: 1,
-            priority: 0,
-            encoding: PageLayout {
-                layout: Some(Layout::FullZipLayout(FullZipLayout {
-                    details: Some(Details::BitsPerOffset(32)),
-                    num_items: 1,
-                    num_visible_items: 1,
-                    value_compression: Some(CompressiveEncoding {
-                        compression: Some(Compression::Variable(Box::new(Variable {
-                            offsets: Some(Box::new(CompressiveEncoding {
-                                compression: Some(Compression::Flat(Flat { bits_per_value: 64 })),
-                            })),
-                        }))),
-                    }),
-                    layers: vec![RepDefLayer::RepdefAllValidItem as i32],
-                    ..Default::default()
-                })),
-            }
-            .into(),
-            buffer_offsets_and_sizes: Arc::from([(0, 8)]),
-        };
-        let value = PreparedBinaryValue::try_from_plain_full_zip(&page, io.clone())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(value.len(), 4);
-        assert_eq!(*io.requests.lock().unwrap(), vec![0..4]);
-        assert_eq!(
-            value.read_slices(&[2..4]).await.unwrap(),
-            vec![Bytes::from_static(b"cd")]
-        );
-        assert_eq!(*io.requests.lock().unwrap(), vec![0..4, 6..8]);
-    }
-}
-
 impl BinaryMiniBlockDecompressor {
     pub(crate) async fn prepare_value(
         &self,
@@ -444,5 +372,77 @@ impl BinaryMiniBlockDecompressor {
             io: io.clone(),
             priority,
         }))
+    }
+}
+
+#[cfg(test)]
+mod full_zip_tests {
+    use std::sync::Mutex;
+
+    use futures::future::{BoxFuture, ready};
+
+    use super::*;
+    use crate::format::metadata::{CompressiveEncoding, Flat, FullZipLayout, PageLayout, Variable};
+
+    #[derive(Debug)]
+    struct RecordingIo {
+        bytes: Bytes,
+        requests: Mutex<Vec<Range<u64>>>,
+    }
+
+    impl EncodingsIo for RecordingIo {
+        fn submit_request(
+            &self,
+            ranges: Vec<Range<u64>>,
+            _priority: u64,
+        ) -> BoxFuture<'static, Result<Vec<Bytes>>> {
+            let buffers = ranges
+                .iter()
+                .map(|range| self.bytes.slice(range.start as usize..range.end as usize))
+                .collect();
+            self.requests.lock().unwrap().extend(ranges);
+            Box::pin(ready(Ok(buffers)))
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_full_zip_sizes_one_binary_value_without_reading_it() {
+        let io = Arc::new(RecordingIo {
+            bytes: Bytes::from_static(b"\x04\0\0\0abcd"),
+            requests: Mutex::default(),
+        });
+        let page = PageInfo {
+            num_rows: 1,
+            priority: 0,
+            encoding: PageLayout {
+                layout: Some(Layout::FullZipLayout(FullZipLayout {
+                    details: Some(Details::BitsPerOffset(32)),
+                    num_items: 1,
+                    num_visible_items: 1,
+                    value_compression: Some(CompressiveEncoding {
+                        compression: Some(Compression::Variable(Box::new(Variable {
+                            offsets: Some(Box::new(CompressiveEncoding {
+                                compression: Some(Compression::Flat(Flat { bits_per_value: 64 })),
+                            })),
+                        }))),
+                    }),
+                    layers: vec![RepDefLayer::RepdefAllValidItem as i32],
+                    ..Default::default()
+                })),
+            }
+            .into(),
+            buffer_offsets_and_sizes: Arc::from([(0, 8)]),
+        };
+        let value = PreparedBinaryValue::try_from_plain_full_zip(&page, io.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(value.len(), 4);
+        assert_eq!(*io.requests.lock().unwrap(), vec![0..4]);
+        assert_eq!(
+            value.read_slices(&[2..4]).await.unwrap(),
+            vec![Bytes::from_static(b"cd")]
+        );
+        assert_eq!(*io.requests.lock().unwrap(), vec![0..4, 6..8]);
     }
 }
