@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use crate::index::provenance::STAGED_COVERAGE_FILE;
-use crate::utils::test::copy_test_data_to_tmp;
+use lance::index::test_util::STAGED_COVERAGE_FILE;
+use lance::utils::test::copy_test_data_to_tmp;
 use lance_index::scalar::inverted::METADATA_FILE;
 
 async fn write_staged_publication_fixture(uri: &str) -> Dataset {
@@ -22,7 +22,7 @@ async fn write_staged_publication_fixture(uri: &str) -> Dataset {
 }
 
 async fn clean_intervening_config_version(uri: &str, build_version: u64) -> Dataset {
-    use crate::dataset::cleanup::CleanupPolicyBuilder;
+    use lance::dataset::cleanup::CleanupPolicyBuilder;
 
     let mut latest = Dataset::open(uri).await.unwrap();
     latest
@@ -65,7 +65,7 @@ async fn test_fts_rejects_staging_only_segment() {
     let mut dataset = write_staged_publication_fixture("memory://").await;
     let mut segment = stage_fts_fragment(&mut dataset, 0).await;
     let directory = dataset.indices_dir().join(segment.uuid.to_string());
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state().object_store;
     // Recreate the v15 worker layout without a build receipt or root metadata.
     store
         .delete(&directory.clone().join(STAGED_COVERAGE_FILE))
@@ -109,11 +109,11 @@ async fn test_fts_accepts_legacy_segment_root() {
     let dataset = Dataset::open(&dir.path_str()).await.unwrap();
     let uuid = dataset.load_indices().await.unwrap()[0].uuid;
     let directory = dataset.indices_dir().join(uuid.to_string());
-    let files = list_index_files_with_sizes(&dataset.table_state.object_store, &directory)
+    let files = list_index_files_with_sizes(&dataset.table_state().object_store, &directory)
         .await
         .unwrap();
     assert!(!files.iter().any(|file| file.path == METADATA_FILE));
-    crate::index::scalar::inverted::validate_segment_root(uuid, &files).unwrap();
+    lance::index::test_util::validate_segment_root(uuid, &files).unwrap();
 }
 
 #[tokio::test]
@@ -133,7 +133,7 @@ async fn test_fts_rejects_missing_posting_at_build_version() {
         .unwrap();
     let directory = dataset.indices_dir().join(segment.uuid.to_string());
     dataset
-        .table_state
+        .table_state()
         .object_store
         .delete(&directory.join(posting.path.as_str()))
         .await
@@ -163,7 +163,7 @@ async fn test_proven_fts_rejects_same_size_file_replacement(#[case] advance_vers
     let segment = stage_fts_fragment(&mut build, 0).await;
     let directory = build.indices_dir().join(segment.uuid.to_string());
     let path = directory.join(lance_index::scalar::inverted::METADATA_FILE);
-    let store = &build.table_state.object_store;
+    let store = &build.table_state().object_store;
     let mut bytes = store.read_one_all(&path).await.unwrap().to_vec();
     bytes[0] ^= 1;
     store.put(&path, &bytes).await.unwrap();
@@ -189,8 +189,8 @@ async fn test_proven_fts_rejects_same_size_file_replacement(#[case] advance_vers
 
 #[tokio::test]
 async fn test_fts_without_file_identity_cannot_restore_v0_staged_coverage() {
-    use crate::dataset::optimize::{CompactionOptions, compact_files};
-    use crate::index::loading::DatasetIndexInternalExt;
+    use lance::dataset::optimize::{CompactionOptions, compact_files};
+    use lance::index::DatasetIndexInternalExt;
     use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
     use lance_index::metrics::NoOpMetricsCollector;
 
@@ -217,7 +217,7 @@ async fn test_fts_without_file_identity_cannot_restore_v0_staged_coverage() {
             Ok(meta)
         }),
     );
-    let store = Arc::make_mut(&mut table.table_state.object_store);
+    let store = Arc::make_mut(&mut table.table_state_mut().object_store);
     store.inner = Arc::new(ProxyObjectStore::new(
         store.inner.clone(),
         Arc::new(std::sync::Mutex::new(policy)),
@@ -232,7 +232,7 @@ async fn test_fts_without_file_identity_cannot_restore_v0_staged_coverage() {
     let directory = table.indices_dir().join(uuid.to_string());
     let receipt = directory.clone().join(STAGED_COVERAGE_FILE);
     let before = table
-        .table_state
+        .table_state()
         .object_store
         .read_one_all(&receipt)
         .await
@@ -261,7 +261,7 @@ async fn test_fts_without_file_identity_cannot_restore_v0_staged_coverage() {
         .await
         .unwrap();
     let after = table
-        .table_state
+        .table_state()
         .object_store
         .read_one_all(&receipt)
         .await
@@ -269,7 +269,7 @@ async fn test_fts_without_file_identity_cannot_restore_v0_staged_coverage() {
     assert_eq!(before, after, "publication must preserve the build receipt");
     assert!(
         table
-            .table_state
+            .table_state()
             .object_store
             .exists(&directory.join(lance_index::scalar::inverted::METADATA_FILE))
             .await

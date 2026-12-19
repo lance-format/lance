@@ -38,6 +38,9 @@ mod scan_statistics;
 pub(crate) mod segment;
 pub(crate) mod segment_coverage;
 mod statistics;
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub mod test_util;
 pub mod vector;
 pub(crate) mod visibility;
 

@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use super::released_in_place::{scanned_matches, segment_answers};
 use crate::dataset::overlay::overlaid_fragments;
-use crate::index::tests::support::raw_manifest_indices;
+use crate::index::test_util::support::raw_manifest_indices;
 
 const BTREE: &str = "i_idx";
 const TEXT: &str = "text_idx";

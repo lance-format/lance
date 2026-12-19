@@ -113,7 +113,7 @@ fn legacy_type_name(index_uri: &str, index_type_hint: Option<&str>) -> String {
     }
 }
 
-pub(super) struct IndexDescriptionImpl {
+pub struct IndexDescriptionImpl {
     name: String,
     field_ids: Vec<u32>,
     segments: Vec<IndexMetadata>,
@@ -151,7 +151,7 @@ pub(super) fn empty_fragment_bitmap_has_unknown_coverage(metadata: &IndexMetadat
 }
 
 impl IndexDescriptionImpl {
-    pub(super) async fn try_new(segments: Vec<IndexMetadata>, dataset: &Dataset) -> Result<Self> {
+    pub async fn try_new(segments: Vec<IndexMetadata>, dataset: &Dataset) -> Result<Self> {
         if segments.is_empty() {
             return Err(Error::index("Index metadata is empty".to_string()));
         }

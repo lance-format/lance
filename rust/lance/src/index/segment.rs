@@ -335,7 +335,7 @@ pub(crate) fn index_is_usable(index: &IndexMetadata) -> bool {
 /// [`ScalarIndexPlugin::current_minor_version`](lance_index::scalar::registry::ScalarIndexPlugin::current_minor_version);
 /// vector indices are at minor version 0.
 pub fn current_minor_version(segment: &IndexMetadata) -> Option<u32> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     if let Some(minor_version) = test_minor_version::get(segment) {
         return Some(minor_version);
     }
@@ -381,7 +381,7 @@ pub(crate) fn written_minor_version_for_segment(
     index_version: i32,
     details: &Arc<prost_types::Any>,
 ) -> u32 {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     if let Some(minor_version) = test_minor_version::get_version(index_version) {
         return minor_version;
     }
@@ -453,7 +453,7 @@ pub(crate) fn merged_minor_version<'a>(
 }
 
 /// Lets a test advance the minor version its own thread writes.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 pub(crate) mod test_minor_version {
     use std::cell::Cell;
 

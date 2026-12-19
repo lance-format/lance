@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use crate::index::tests::support::*;
+use crate::index::test_util::support::*;
 
 use std::collections::HashMap;
 use std::sync::Arc;

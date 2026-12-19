@@ -2,9 +2,9 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use crate::dataset::CommitBuilder;
-use crate::dataset::optimize::{CompactionOptions, compact_files};
-use crate::dataset::transaction::{Operation, Transaction};
+use lance::dataset::CommitBuilder;
+use lance::dataset::optimize::{CompactionOptions, compact_files};
+use lance::dataset::transaction::{Operation, Transaction};
 use lance_table::transaction::action::{Action, AddIndexSegment, CompositeOperation, UserStep};
 
 async fn write_scalar_fixture(uri: &str, stable_row_ids: bool) -> Dataset {
@@ -213,7 +213,7 @@ async fn test_index_segment_builder_skips_manifest_collision_and_frag_reuse_for_
         .unwrap();
     assert_eq!(
         segment.fragment_bitmap(),
-        fallible.table_state.fragment_bitmap.as_ref()
+        fallible.table_state().fragment_bitmap.as_ref()
     );
 }
 

@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use super::support::*;
 use super::*;
-use crate::dataset::WriteDestination;
-use crate::dataset::transaction::DataOverlayGroup;
-use crate::index::IndexScanStatistics;
-use crate::index::frag_reuse_reader::tests::{
+use chrono::DateTime;
+use lance::dataset::WriteDestination;
+use lance::dataset::transaction::DataOverlayGroup;
+use lance::index::IndexScanStatistics;
+use lance::index::frag_reuse_reader::test_util::{
     fixture, install, persist_fixture, prepare_partition,
 };
-use crate::index::vector::details::vector_index_details;
-use chrono::DateTime;
+use lance::index::test_util::support::*;
+use lance::index::test_util::vector_index_details;
 use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use lance_core::{ROW_ADDR, utils::address::RowAddress};
 use lance_file::version::LanceFileVersion;
@@ -40,7 +40,7 @@ async fn test_bitmap_index_statistics_minimal_io_via_dataset() {
 
     let mut dataset = Dataset::write(reader, &test_dir, None).await.unwrap();
     let io_tracker = dataset
-        .table_state
+        .table_state()
         .object_store
         .as_ref()
         .io_tracker()
@@ -69,7 +69,7 @@ async fn test_bitmap_index_statistics_minimal_io_via_dataset() {
         .join(index_meta.uuid.to_string())
         .join(BITMAP_LOOKUP_NAME);
     let meta = dataset
-        .table_state
+        .table_state()
         .object_store
         .stat(&lookup_path)
         .await
@@ -960,7 +960,7 @@ async fn test_scalar_index_create_does_not_list_files() {
         .await
         .unwrap();
     let io_tracker = dataset
-        .table_state
+        .table_state()
         .object_store
         .as_ref()
         .io_tracker()
@@ -1022,7 +1022,7 @@ async fn test_vector_index_create_does_not_list_files() {
         .await
         .unwrap();
     let io_tracker = dataset
-        .table_state
+        .table_state()
         .object_store
         .as_ref()
         .io_tracker()
@@ -1052,8 +1052,8 @@ async fn test_vector_index_create_does_not_list_files() {
 
 #[tokio::test]
 async fn test_index_file_sizes_through_lifecycle() {
-    use crate::dataset::WriteDestination;
-    use crate::dataset::optimize::{CompactionOptions, compact_files, remapping};
+    use lance::dataset::WriteDestination;
+    use lance::dataset::optimize::{CompactionOptions, compact_files, remapping};
     use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 
     // Create initial dataset with columns for different index types
@@ -1232,7 +1232,7 @@ async fn test_btree_index_iops() {
 
     // Reset IO stats before query
     let _ = dataset
-        .table_state
+        .table_state()
         .object_store
         .as_ref()
         .io_stats_incremental();
@@ -1249,7 +1249,7 @@ async fn test_btree_index_iops() {
 
     // Verify IOPs - should be minimal (no HEAD requests)
     let stats = dataset
-        .table_state
+        .table_state()
         .object_store
         .as_ref()
         .io_stats_incremental();
@@ -1307,7 +1307,7 @@ async fn test_bitmap_index_iops() {
 
     // Reset IO stats before query
     let _ = dataset
-        .table_state
+        .table_state()
         .object_store
         .as_ref()
         .io_stats_incremental();
@@ -1324,7 +1324,7 @@ async fn test_bitmap_index_iops() {
 
     // Verify IOPs
     let stats = dataset
-        .table_state
+        .table_state()
         .object_store
         .as_ref()
         .io_stats_incremental();
@@ -1387,7 +1387,7 @@ async fn test_inverted_index_iops() {
 
     // Reset IO stats before query
     let _ = dataset
-        .table_state
+        .table_state()
         .object_store
         .as_ref()
         .io_stats_incremental();
@@ -1408,7 +1408,7 @@ async fn test_inverted_index_iops() {
     // eager path, but constant and only on the first query (prewarm or a
     // warm cache serve it with zero IO).
     let stats = dataset
-        .table_state
+        .table_state()
         .object_store
         .as_ref()
         .io_stats_incremental();
@@ -1486,7 +1486,7 @@ async fn test_ivf_pq_index_iops() {
 
     // Reset IO stats before query
     let _ = dataset
-        .table_state
+        .table_state()
         .object_store
         .as_ref()
         .io_stats_incremental();
@@ -1506,7 +1506,7 @@ async fn test_ivf_pq_index_iops() {
 
     // Verify IOPs
     let stats = dataset
-        .table_state
+        .table_state()
         .object_store
         .as_ref()
         .io_stats_incremental();
@@ -2397,7 +2397,7 @@ async fn test_index_scan_statistics_reads_only_pinned_manifest(
     let delta = uuid_for_coverage(&[0, 1]);
     let version = dataset.manifest.version;
     let (tracked, requests) = observe_scan_requests(&dataset);
-    dataset.index_cache.clear().await;
+    dataset.index_cache().clear().await;
     for detailed in [false, true, false] {
         requests.lock().unwrap().clear();
         let stats = tracked
@@ -2510,7 +2510,7 @@ async fn test_index_scan_statistics_tagged_empty_segment(
     let original = raw_manifest_indices(&dataset).await;
     let version = dataset.manifest().version;
     let (tracked, requests) = observe_scan_requests(&dataset);
-    tracked.index_cache.clear().await;
+    tracked.index_cache().clear().await;
 
     let defaults = IndexScanStatisticsOptions::default();
     let scalar_only = tracked
@@ -2637,7 +2637,7 @@ async fn test_index_scan_statistics_released_vector_marker() {
     let index = manifest_index(&dataset, "vec_idx").await;
     let (tracked, requests) = observe_scan_requests(&dataset);
     let options = IndexScanStatisticsOptions::default();
-    dataset.index_cache.clear().await;
+    dataset.index_cache().clear().await;
     for warm in [false, true] {
         if warm {
             assert_eq!(
@@ -2695,7 +2695,7 @@ async fn test_index_scan_statistics_fragment_reuse(#[case] unsupported_version: 
         true,
     )
     .await;
-    let mut indices = crate::index::loading::load_all_indices(&dataset)
+    let mut indices = lance::index::test_util::load_all_indices(&dataset)
         .await
         .unwrap()
         .as_ref()
@@ -2709,7 +2709,7 @@ async fn test_index_scan_statistics_fragment_reuse(#[case] unsupported_version: 
         data_index.index_version = unsupported_version;
     }
     persist_fixture(&mut dataset, indices).await;
-    dataset.index_cache.clear().await;
+    dataset.index_cache().clear().await;
     let (tracked, requests) = observe_scan_requests(&dataset);
 
     let default = IndexScanStatisticsOptions::default();
@@ -2944,7 +2944,7 @@ async fn test_index_scan_statistics_json_target_metadata() {
         ],
     )
     .await;
-    dataset.index_cache.clear().await;
+    dataset.index_cache().clear().await;
     let (tracked, requests) = observe_scan_requests(&dataset);
     for (warm, detail) in [(false, false), (true, false), (true, true)] {
         if warm {
@@ -3217,7 +3217,7 @@ async fn test_index_scan_statistics_legacy_ivf(
         .await
         .unwrap();
     let (tracked, requests) = observe_scan_requests(&dataset);
-    dataset.index_cache.clear().await;
+    dataset.index_cache().clear().await;
     let options = IndexScanStatisticsOptions::default();
     for warm in [false, true] {
         if warm {
@@ -3510,7 +3510,7 @@ async fn test_index_scan_statistics_vector_registered_aliases() {
     };
     for url in aliases {
         persist_fixture(&mut dataset, vec![declare(original.clone(), url)]).await;
-        dataset.index_cache.clear().await;
+        dataset.index_cache().clear().await;
         let (tracked, requests) = observe_scan_requests(&dataset);
         for warm in [false, true] {
             if warm {
@@ -3669,7 +3669,7 @@ async fn test_index_scan_statistics_minhash_registered_identity() {
     };
     for url in [canonical.as_str(), alias] {
         persist_fixture(&mut dataset, vec![declare(url)]).await;
-        dataset.index_cache.clear().await;
+        dataset.index_cache().clear().await;
         let (tracked, requests) = observe_scan_requests(&dataset);
         for (warm, detail) in [(false, false), (true, false), (true, true)] {
             if warm {
@@ -3713,7 +3713,7 @@ async fn test_index_scan_statistics_minhash_registered_identity() {
     let count = scan.index_entry_count.unwrap();
     assert_eq!(
         count.unit,
-        crate::index::IndexScanEntryUnit::MinHashSignature
+        lance::index::IndexScanEntryUnit::MinHashSignature
     );
     assert_eq!(count.count, 2);
     persist_fixture(&mut dataset, vec![foreign]).await;
@@ -4095,7 +4095,7 @@ async fn test_index_scan_statistics_native_scalar_summaries() {
     );
     let entries = btree.index_entry_count.unwrap();
     assert_eq!(entries.count, 4);
-    assert_eq!(entries.unit, crate::index::IndexScanEntryUnit::BTreeRow);
+    assert_eq!(entries.unit, lance::index::IndexScanEntryUnit::BTreeRow);
     assert_eq!(btree.segments[0].index_entry_count, Some(entries));
     assert_eq!(
         scalar(btree).min,

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use super::support::*;
 use super::*;
+use lance::index::test_util::support::*;
 
 #[tokio::test]
 async fn test_drop_index() {
@@ -467,8 +467,8 @@ async fn test_shallow_clone_with_index() {
 
 #[tokio::test]
 async fn test_initialize_indices() {
-    use crate::dataset::Dataset;
     use arrow_array::types::Float32Type;
+    use lance::dataset::Dataset;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_datagen::{BatchCount, RowCount, array};
     use lance_index::scalar::{InvertedIndexParams, ScalarIndexParams};
@@ -615,8 +615,8 @@ async fn test_initialize_indices() {
 
 #[tokio::test]
 async fn test_initialize_indices_with_missing_field() {
-    use crate::dataset::Dataset;
     use arrow_array::types::Int32Type;
+    use lance::dataset::Dataset;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_datagen::{BatchCount, RowCount, array};
     use lance_index::scalar::ScalarIndexParams;
@@ -674,7 +674,7 @@ async fn test_initialize_indices_with_missing_field() {
 /// the target rejects a target that can hold the index perfectly well.
 #[tokio::test]
 async fn test_initialize_index_ignores_carried_columns() {
-    use crate::dataset::Dataset;
+    use lance::dataset::Dataset;
     use lance_index::scalar::ScalarIndexParams;
 
     let source_data = gen_batch()
@@ -696,7 +696,7 @@ async fn test_initialize_index_ignores_carried_columns() {
         .unwrap();
 
     // No creation API writes a covering declaration yet, so commit one.
-    crate::utils::test::covering::declare_covering(&mut source, "a", "carried").await;
+    lance::utils::test::covering::declare_covering(&mut source, "a", "carried").await;
     let index_name = source.load_indices().await.unwrap()[0].name.clone();
 
     // The target holds the keyed column only -- exactly what the rebuild
@@ -724,9 +724,9 @@ async fn test_initialize_index_ignores_carried_columns() {
 
 #[tokio::test]
 async fn test_initialize_single_index() {
-    use crate::dataset::Dataset;
-    use crate::index::vector::VectorIndexParams;
     use arrow_array::types::{Float32Type, Int32Type};
+    use lance::dataset::Dataset;
+    use lance::index::vector::VectorIndexParams;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_datagen::{BatchCount, RowCount, array};
     use lance_index::scalar::ScalarIndexParams;
@@ -1901,10 +1901,9 @@ async fn test_commit_existing_index_segments_rejects_partial_index_type_change()
     assert!(error.to_string().contains("missing current fragments [1]"));
     assert_eq!(dataset.manifest.version, committed_version);
 
-    let committed =
-        crate::index::scalar_logical::load_named_scalar_segments(&dataset, "id", index_name)
-            .await
-            .unwrap();
+    let committed = lance::index::test_util::load_named_scalar_segments(&dataset, "id", index_name)
+        .await
+        .unwrap();
     assert_eq!(committed.len(), 2);
     assert!(committed.iter().all(|segment| {
         segment
@@ -2617,7 +2616,7 @@ async fn test_committing_a_segment_beside_an_unsupported_index_replaces_it() {
     // overlap branch rather than the empty-bitmap shortcut. Set by hand
     // because training it would take 40 MB of the shared pool to sort ten
     // rows - see `dataset_with_an_index_from_a_newer_build`.
-    segment.fragment_bitmap = Some(dataset.table_state.fragment_bitmap.as_ref().clone());
+    segment.fragment_bitmap = Some(dataset.table_state().fragment_bitmap.as_ref().clone());
     dataset
         .commit_existing_index_segments("id_idx", "id", vec![segment])
         .await
@@ -2658,7 +2657,7 @@ async fn test_committing_a_segment_on_disjoint_fragments_keeps_the_existing_one(
     // See `dataset_with_an_index_from_a_newer_build` for why nothing here trains.
     let untrained = manifest_index(&dataset, "id_idx").await;
     let mut existing = untrained.clone();
-    existing.fragment_bitmap = Some(dataset.table_state.fragment_bitmap.as_ref().clone());
+    existing.fragment_bitmap = Some(dataset.table_state().fragment_bitmap.as_ref().clone());
     dataset
         .apply_commit(
             Transaction::new(
@@ -2687,7 +2686,7 @@ async fn test_committing_a_segment_on_disjoint_fragments_keeps_the_existing_one(
     )
     .await
     .unwrap();
-    let appended = dataset.table_state.fragment_bitmap.as_ref() - &covered;
+    let appended = dataset.table_state().fragment_bitmap.as_ref() - &covered;
     assert!(!appended.is_empty());
 
     let mut segment = dataset
@@ -2771,7 +2770,7 @@ async fn test_committing_a_plain_segment_beside_a_covered_unsupported_one_is_rej
     )
     .await
     .unwrap();
-    let appended = dataset.table_state.fragment_bitmap.as_ref() - &covered_fragments;
+    let appended = dataset.table_state().fragment_bitmap.as_ref() - &covered_fragments;
     assert!(!appended.is_empty());
 
     let btree_params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
@@ -2802,7 +2801,7 @@ async fn test_committing_a_plain_segment_beside_a_covered_unsupported_one_is_rej
 /// too, or they get exactly the silent drop it exists to abolish.
 #[tokio::test]
 async fn test_casting_a_column_with_an_unsupported_index_is_rejected() {
-    use crate::dataset::ColumnAlteration;
+    use lance::dataset::ColumnAlteration;
 
     let test_dir = tempfile::tempdir().unwrap();
     let test_uri = test_dir.path().to_str().unwrap();
@@ -2869,8 +2868,8 @@ async fn test_validate_sees_an_unsupported_index() {
 /// carries the index list forward exactly as an attached one does.
 #[tokio::test]
 async fn test_a_detached_commit_does_not_erase_an_unsupported_index() {
-    use crate::dataset::InsertBuilder;
-    use crate::dataset::write::CommitBuilder;
+    use lance::dataset::InsertBuilder;
+    use lance::dataset::write::CommitBuilder;
 
     let test_dir = tempfile::tempdir().unwrap();
     let test_uri = test_dir.path().to_str().unwrap();
@@ -3084,8 +3083,8 @@ async fn test_compaction_defers_fragments_an_unsupported_index_covers(
 /// fragments of this same shape through `compact_files`.
 #[tokio::test]
 async fn test_committing_a_compaction_an_unsupported_index_covers_is_rejected() {
-    use crate::dataset::index::DatasetIndexRemapperOptions;
-    use crate::dataset::optimize::{CompactionPlan, TaskData, commit_compaction};
+    use lance::dataset::index::DatasetIndexRemapperOptions;
+    use lance::dataset::optimize::{CompactionPlan, TaskData, commit_compaction};
 
     let test_dir = tempfile::tempdir().unwrap();
     let test_uri = test_dir.path().to_str().unwrap();
@@ -3226,8 +3225,8 @@ async fn test_covering_bits_follow_the_committed_declarations(
     assert_eq!(covering_bits(&dataset), (expected, expected));
     assert_eq!(row_addr_fence(&dataset), stable_row_ids);
     let stored = read_manifest_indexes(
-        &dataset.table_state.object_store,
-        &dataset.table_state.manifest_location,
+        &dataset.table_state().object_store,
+        &dataset.table_state().manifest_location,
         &dataset.manifest,
     )
     .await
@@ -3290,8 +3289,8 @@ async fn test_commit_existing_index_segments_reads_keys_like_the_manifest(
     }
     committed.unwrap();
     let stored = read_manifest_indexes(
-        &dataset.table_state.object_store,
-        &dataset.table_state.manifest_location,
+        &dataset.table_state().object_store,
+        &dataset.table_state().manifest_location,
         &dataset.manifest,
     )
     .await
@@ -3357,8 +3356,8 @@ async fn test_commit_existing_index_segments_accepts_one_index_in_both_layouts()
         .unwrap();
 
     let stored = read_manifest_indexes(
-        &dataset.table_state.object_store,
-        &dataset.table_state.manifest_location,
+        &dataset.table_state().object_store,
+        &dataset.table_state().manifest_location,
         &dataset.manifest,
     )
     .await
@@ -3411,8 +3410,8 @@ async fn test_commit_existing_index_segments_retains_a_sibling_in_the_other_layo
     }
     committed.unwrap();
     let stored = read_manifest_indexes(
-        &dataset.table_state.object_store,
-        &dataset.table_state.manifest_location,
+        &dataset.table_state().object_store,
+        &dataset.table_state().manifest_location,
         &dataset.manifest,
     )
     .await
@@ -3460,9 +3459,9 @@ async fn test_retry_stores_the_winners_suffix_entry_as_its_keys() {
     assert_eq!(covering_bits(&dataset), (covering, covering));
 
     let reader = dataset
-        .table_state
+        .table_state()
         .object_store
-        .open(&dataset.table_state.manifest_location.path)
+        .open(&dataset.table_state().manifest_location.path)
         .await
         .unwrap();
     let section: lance_table::format::pb::IndexSection =
@@ -3484,8 +3483,8 @@ async fn test_retry_stores_the_winners_suffix_entry_as_its_keys() {
     );
 
     let decoded = read_manifest_indexes(
-        &dataset.table_state.object_store,
-        &dataset.table_state.manifest_location,
+        &dataset.table_state().object_store,
+        &dataset.table_state().manifest_location,
         &dataset.manifest,
     )
     .await
@@ -3578,8 +3577,8 @@ async fn test_shallow_clone_keeps_the_independent_covering_contract() {
     let covering = FLAG_COVERED_INDEX_METADATA | FLAG_INDEPENDENT_COVERING_FIELDS;
     assert_eq!(covering_bits(&cloned), (covering, covering));
     let stored = read_manifest_indexes(
-        &cloned.table_state.object_store,
-        &cloned.table_state.manifest_location,
+        &cloned.table_state().object_store,
+        &cloned.table_state().manifest_location,
         &cloned.manifest,
     )
     .await

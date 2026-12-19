@@ -894,7 +894,7 @@ fn sources_with_fresh_destinations(
 mod tests {
     use super::*;
     use crate::index::DatasetIndexExt;
-    use crate::index::tests::support::write_two_int_column_dataset;
+    use crate::index::test_util::support::write_two_int_column_dataset;
     use crate::utils::test::stage_index_segments;
     use lance_index::IndexType;
     use lance_index::frag_reuse::{FragDigest, FragReuseGroup, FragReuseIndexDetails};

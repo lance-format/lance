@@ -217,6 +217,3 @@ impl BatchRowIdRemapper for LocalFragmentBatchRemapper {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;
