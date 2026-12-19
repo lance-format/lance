@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
+use futures::FutureExt;
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
 use lance_index::metrics::NoOpMetricsCollector;
@@ -16,7 +19,7 @@ use lance_table_runtime::commit::{CommitHooks, CommitIndexHook, CommitLifecycleH
 use object_store::path::Path;
 use roaring::RoaringBitmap;
 
-use crate::dataset::cleanup::auto_cleanup_hook;
+use crate::dataset::cleanup::auto_cleanup_prepare;
 use crate::dataset::index::frag_reuse::derive_superseded_segments;
 use crate::index::field_dependencies::input_field_ids;
 use crate::index::frag_reuse_reader::segment_supports_batch_remapping;
@@ -30,6 +33,55 @@ use crate::index::vector::details::{infer_missing_vector_details, needs_vector_d
 use crate::index::vector::ivf::validate_committed_vector_segments;
 use crate::utils::temporal::timestamp_to_nanos;
 use crate::{Dataset, session::Session};
+
+/// Caps how long [`LanceCommitHook::after_commit`] blocks the triggering
+/// write on automatic cleanup's read-only `explain` pass (the same manifest
+/// and object-store-prefix listing `execute` does, but never deleting
+/// anything). A fast pass (the common case) still finishes inline within
+/// this budget. A slow one -- e.g. listing a long manifest history on a
+/// throttled or high-latency object store -- is cancelled instead of
+/// holding the caller's `add`/`delete` call for as long as it takes, even
+/// when nothing ends up removed. That no-op case is what the reported hang
+/// was spent on, so bounding just this read-only pass already fixes it.
+///
+/// This budget never applies to the destructive `execute` step: once
+/// `explain` finds something removable, `execute` always runs to completion
+/// before `after_commit` returns, however long that takes. A delete request
+/// already submitted to the object store backend cannot be reliably
+/// cancelled client-side, so cutting it off partway through risks deleting a
+/// file after a later operation (e.g. a `restore`) has republished a
+/// reference to it, underneath a write that already returned successfully.
+///
+/// Shortened under `#[cfg(test)]` so tests can exercise the cancellation path
+/// with an injected delay of tens of milliseconds instead of real seconds.
+#[cfg(not(test))]
+#[allow(clippy::redundant_pub_crate)] // re-exported crate-wide in `io::commit` for tests
+pub(crate) const AUTO_CLEANUP_INLINE_BUDGET: Duration = Duration::from_secs(5);
+#[cfg(test)]
+#[allow(clippy::redundant_pub_crate)]
+pub(crate) const AUTO_CLEANUP_INLINE_BUDGET: Duration = Duration::from_millis(200);
+
+/// Tables with an auto-cleanup pass currently running, keyed by base table
+/// URI. Bounds ownership of automatic cleanup to at most one in-flight pass
+/// per table: if one commit's cleanup is still running (within its own
+/// inline budget) when another commit lands on the same table -- from a
+/// concurrent writer -- the second commit leaves cleanup to the pass already
+/// running rather than starting a second, uncoordinated sweep over the same
+/// manifest history.
+#[allow(clippy::redundant_pub_crate)] // re-exported crate-wide in `io::commit` for tests
+pub(crate) static CLEANUP_IN_FLIGHT: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Removes a table from [`CLEANUP_IN_FLIGHT`] when dropped, including on
+/// panic, so a cleanup task that fails unexpectedly can never permanently
+/// block future cleanups for that table.
+struct CleanupInFlightGuard(String);
+
+impl Drop for CleanupInFlightGuard {
+    fn drop(&mut self) {
+        CLEANUP_IN_FLIGHT.lock().unwrap().remove(&self.0);
+    }
+}
 
 pub struct LanceCommitHook {
     session: Arc<Session>,
@@ -253,10 +305,75 @@ impl CommitLifecycleHook for LanceCommitHook {
     }
 
     async fn after_commit(&self, table: &Table, manifest: &Manifest) {
-        match auto_cleanup_hook(&self.dataset(table), manifest).await {
-            Ok(Some(stats)) => log::info!("Auto cleanup triggered: {:?}", stats),
+        let dataset = self.dataset(table);
+        let table_uri = dataset.uri().to_string();
+        {
+            let mut in_flight = CLEANUP_IN_FLIGHT.lock().unwrap();
+            if !in_flight.insert(table_uri.clone()) {
+                log::debug!(
+                    "Skipping auto cleanup after commit: a cleanup is already in flight \
+                     for table {}",
+                    table_uri
+                );
+                return;
+            }
+        }
+        let _guard = CleanupInFlightGuard(table_uri);
+        // `auto_cleanup_prepare` only parses the dataset's `lance.auto_cleanup`
+        // manifest config; it does not touch the object store, so it is not
+        // worth bounding on its own.
+        let operation = match auto_cleanup_prepare(&dataset, manifest).await {
+            Ok(Some(operation)) => operation,
+            Ok(None) => return,
+            Err(e) => {
+                log::warn!(
+                    "Auto cleanup failed to prepare after a successful commit: {}",
+                    e
+                );
+                return;
+            }
+        };
+        // `explain` does the same listing as `execute` but never deletes
+        // anything, so it is safe to bound and cancel: dropping it on
+        // timeout below only discards a read-only answer. Only the listing
+        // this reuses -- not any delete -- is what the reported hang (even
+        // with nothing to remove) was spent on, so bounding it here already
+        // fixes that case, before anything destructive is ever considered.
+        let explanation =
+            match tokio::time::timeout(AUTO_CLEANUP_INLINE_BUDGET, operation.explain()).await {
+                Ok(Ok(explanation)) => explanation,
+                Ok(Err(e)) => {
+                    log::warn!(
+                        "Auto cleanup failed to prepare after a successful commit: {}",
+                        e
+                    );
+                    return;
+                }
+                Err(_) => {
+                    log::warn!(
+                        "Auto cleanup did not finish listing within {:?} of a successful commit; \
+                     skipping cleanup for this commit instead of blocking the write on it",
+                        AUTO_CLEANUP_INLINE_BUDGET
+                    );
+                    return;
+                }
+            };
+        if explanation.candidate_files.is_empty() && !explanation.candidate_files_truncated {
+            return;
+        }
+        // Something is eligible for removal: run the real, destructive pass
+        // (which re-lists and re-evaluates against the dataset's current
+        // state) to completion unconditionally, however long it takes. A
+        // delete request already submitted to the object store backend
+        // cannot be reliably cancelled client-side, so cutting it off
+        // partway through risks deleting a file after a later operation
+        // (e.g. a `restore`) has republished a reference to it, underneath
+        // a write that already returned successfully.
+        //
+        // Bound the cleanup future's type depth in commit callers.
+        match operation.execute().boxed().await {
+            Ok(stats) => log::info!("Auto cleanup triggered: {:?}", stats),
             Err(e) => log::warn!("Auto cleanup failed after a successful commit: {}", e),
-            _ => {}
         }
     }
 
