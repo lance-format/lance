@@ -2,3 +2,60 @@
 # workflow artifact and to Codecov Test Analytics.
 [profile.ci.junit]
 path = "junit.xml"
+
+# Tests should finish well within a second (see AGENTS.md). Locally a test
+# over 10s is only flagged SLOW, since developer machines vary; the `ci`
+# profile kills it, so new slow tests fail CI instead of accumulating.
+[profile.default]
+slow-timeout = "10s"
+
+[profile.ci]
+slow-timeout = { period = "10s", terminate-after = 1 }
+
+# Tests that already exceeded 6s in CI when the timeout was introduced. They
+# keep nextest's previous 60s SLOW warning and are never killed. This list
+# only shrinks: make a test faster and remove it here, never add to it.
+[[profile.default.overrides]]
+filter = '''
+  binary_id(lance) & test(/^dataset::mem_wal::memtable::scanner::builder::tests::memtable_filter_indexes_answer_like_reading_every_row(::|$)/) |
+  binary_id(lance) & test(/^dataset::merge_join::tests::test_merge_list_boolean_reproducer_bounded_hash_and_external(::|$)/) |
+  binary_id(lance) & test(/^dataset::merge_join::tests::test_merge_list_boolean_reproducer_flushes_bounded_encoder_pages(::|$)/) |
+  binary_id(lance) & test(/^dataset::optimize::tests::vector::test_ivf_hnsw_defer_compaction_with_deletions(::|$)/) |
+  binary_id(lance) & test(/^dataset::optimize::tests::vector::test_ivf_hnsw_physical_remap_after_deferred_deletions_repairs_graph(::|$)/) |
+  binary_id(lance) & test(/^dataset::optimize::tests::vector::test_ivf_hnsw_sq_defer_compaction_merge_only(::|$)/) |
+  binary_id(lance) & test(/^dataset::tests::dataset_read_budget::test_budgeted_reads_of_any_batch_size(::|$)/) |
+  binary_id(lance) & test(/^dataset::tests::dataset_read_budget::test_many_concurrent_budgeted_reads(::|$)/) |
+  binary_id(lance) & test(/^dataset::write::merge_insert::job::tests::plans::test_source_stats_conflict_retry(::|$)/) |
+  binary_id(lance) & test(/^index::append::tests::test_optimize_dot_pq_encodes_appended_rows_like_the_build(::|$)/) |
+  binary_id(lance) & test(/^index::optimize::tests::test_vector_retrain(::|$)/) |
+  binary_id(lance) & test(/^index::prefilter::lookup::tests::prepared_mask_keeps_large_domains_in_roaring(::|$)/) |
+  binary_id(lance) & test(/^index::scalar::inverted::tests::test_merge_segments_streams_multi_partition_without_index_cache_growth(::|$)/) |
+  binary_id(lance) & test(/^index::scalar::tests::test_bitmap_12mib_key_constrained_e2e_single_and_multi_fragment_spill_merge(::|$)/) |
+  binary_id(lance) & test(/^index::tests::create::test_index_over_no_vectors_trains_once_they_arrive(::|$)/) |
+  binary_id(lance) & test(/^index::vector::builder::tests::optimize_split_drops_reindexed_rows_old_entries_in_unaffected_partitions(::|$)/) |
+  binary_id(lance) & test(/^index::vector::builder::tests::optimize_split_reindexes_exchanged_multivector_subvectors(::|$)/) |
+  binary_id(lance) & test(/^index::vector::ivf::v2::tests::test_create_ivf_hnsw_rq(::|$)/) |
+  binary_id(lance) & test(/^index::vector::utils::tests::test_maybe_sample_training_data_sparse_large_multivector_rows(::|$)/) |
+  binary_id(lance) & test(/^io::commit::dynamodb::test::test_concurrent_commits_are_okay(::|$)/) |
+  binary_id(lance) & test(/^io::exec::knn::tests::test_dataset_too_small(::|$)/) |
+  binary_id(lance-file) & test(/^reader::single_get::tests::test_near_cap_65536_colocated_footer_and_page_count(::|$)/) |
+  binary_id(lance-index) & test(/^scalar::inverted::builder::memory_tests::test_finalize_staged_partitions_caps_merge_tasks_and_overlaps_copies(::|$)/) |
+  binary_id(lance-index) & test(/^vector::bq::scan_tests::sign_stage_matches_full_store(::|$)/) |
+  binary_id(lance-index) & test(/^vector::hnsw::builder::tests::sparse_separated_cluster_bounds_basic_search_work(::|$)/) |
+  binary_id(lance-index) & test(/^vector::hnsw::remap::tests::test_repair_recall_stays_with_rebuild(::|$)/) |
+  binary_id(lance-index) & test(/^vector::pq::builder::tests::test_build_trains_l2_codebook_with_emeans_close_to_lloyd(::|$)/) |
+  binary_id(lance-io) & test(/^scheduler::tests::test_split_coalesce(::|$)/) |
+  binary_id(lance-namespace-impls) & test(/^rest_adapter::tests::conformance::test_rest_spec_conformance(::|$)/) |
+  binary_id(lance::bitmap_12mib_spill_merge) & test(/^test_bitmap_and_json_bitmap_12mib_keys_spill_intermediate_merge_e2e(::|$)/) |
+  binary_id(lance::integration_tests) & test(/^query::primitives::test_query_date(::|$)/) |
+  binary_id(lance::integration_tests) & test(/^query::primitives::test_query_float(::|$)/) |
+  binary_id(lance::integration_tests) & test(/^query::primitives::test_query_float_special_values(::|$)/) |
+  binary_id(lance::integration_tests) & test(/^query::primitives::test_query_integer(::|$)/) |
+  binary_id(lance::integration_tests) & test(/^query::primitives::test_query_timestamp(::|$)/) |
+  binary_id(lance::integration_tests) & test(/^query::vectors::test_query_prefilter_date(::|$)/) |
+  binary_id(lance::integration_tests) & test(/^scalar_merge::wide_merge_with_limited_descriptors(::|$)/) |
+  binary_id(lance::resource_tests) & test(/^resource_test::vector::test_nullable_fragment_sampling_memory_stays_bounded(::|$)/) |
+  binary_id(lance::scalar_index_spill) & test(/^test_btree_training_sort_spill_merge_fits_pool(::|$)/) |
+  binary_id(lance::scan_scheduler_deadlock) & test(/^test_compact_multi_file_fragments_with_two_wide_columns_does_not_deadlock(::|$)/)
+'''
+slow-timeout = "60s"
