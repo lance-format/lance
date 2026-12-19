@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use bytes::{Bytes, BytesMut};
 use futures::{FutureExt, future::BoxFuture};
-use lance_core::utils::request_planner::RequestPlanner;
-use lance_core::utils::tokio::spawn;
+use lance_core::{
+    Error,
+    utils::{memory::MemoryReserver, request_planner::RequestPlanner, tokio::spawn},
+};
 use lance_encoding::EncodingsIo;
 use lance_io::scheduler::FileScheduler;
 
@@ -16,6 +18,21 @@ use super::reader::DEFAULT_READ_CHUNK_SIZE;
 /// small enough that a task holds its runtime thread for well under a
 /// millisecond.
 const REASSEMBLY_COPY_BYTES: usize = 1024 * 1024;
+const ENCODING_REASSEMBLY: &str = "encoding I/O reassembly";
+/// Headroom for the buffer owner, pool registration, and copy future bookkeeping.
+const REASSEMBLY_CONTROL_BYTES: usize = 1024;
+
+struct ReassembledBuffer {
+    // Drop the buffer before returning its allowance.
+    bytes: Vec<u8>,
+    _reservation: Box<dyn Send + Sync>,
+}
+
+impl AsRef<[u8]> for ReassembledBuffer {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
 
 /// Copies a range's chunks into one buffer, in pieces on the current runtime.
 ///
@@ -27,9 +44,63 @@ const REASSEMBLY_COPY_BYTES: usize = 1024 * 1024;
 /// copying ahead of the decoder would let scans read without bound. The
 /// pieces skip the CPU pool, where they would queue behind the batches an
 /// index build is computing on while that computation waits for this data.
-async fn concat_chunks(chunks: Vec<Bytes>) -> lance_core::Result<Bytes> {
-    let total_size = chunks.iter().map(Bytes::len).sum();
-    if tokio::runtime::Handle::try_current().is_err() {
+async fn concat_chunks(
+    chunks: Vec<Bytes>,
+    range: Range<u64>,
+    memory_reserver: Option<&dyn MemoryReserver>,
+) -> lance_core::Result<Bytes> {
+    let total_size = chunks
+        .iter()
+        .try_fold(0usize, |total, chunk| total.checked_add(chunk.len()))
+        .ok_or_else(|| {
+            Error::invalid_input(format!("encoding I/O chunk lengths overflow for {range:?}"))
+        })?;
+    if Some(total_size as u64) != range.end.checked_sub(range.start) {
+        return Err(Error::internal(format!(
+            "Encoding I/O returned {total_size} bytes for range {range:?}"
+        )));
+    }
+    if total_size > isize::MAX as usize {
+        return Err(Error::invalid_input(format!(
+            "encoding I/O range {range:?} exceeds the contiguous allocation limit: requested_bytes={total_size}"
+        )));
+    }
+
+    let on_tokio = tokio::runtime::Handle::try_current().is_ok();
+    if let Some(pool) = memory_reserver {
+        let reservation_bytes = total_size
+            .checked_add(size_of::<ReassembledBuffer>() + REASSEMBLY_CONTROL_BYTES)
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "encoding I/O reassembly reservation overflow: requested_bytes={total_size}"
+                ))
+            })?;
+        // The source backings are still charged while admitting the copy.
+        let reservation = pool.reserve(ENCODING_REASSEMBLY, reservation_bytes)?;
+        let mut combined = ReassembledBuffer {
+            bytes: Vec::with_capacity(total_size),
+            _reservation: reservation,
+        };
+        let mut until_yield = REASSEMBLY_COPY_BYTES;
+        // The awaiting future owns the partial copy, so cancellation frees it.
+        for chunk in chunks {
+            let mut remaining = chunk.as_ref();
+            while !remaining.is_empty() {
+                let (piece, rest) = remaining.split_at(until_yield.min(remaining.len()));
+                combined.bytes.extend_from_slice(piece);
+                remaining = rest;
+                until_yield -= piece.len();
+                if until_yield == 0 {
+                    if on_tokio && combined.bytes.len() < total_size {
+                        tokio::task::yield_now().await;
+                    }
+                    until_yield = REASSEMBLY_COPY_BYTES;
+                }
+            }
+        }
+        return Ok(Bytes::from_owner(combined));
+    }
+    if !on_tokio {
         let mut combined = Vec::with_capacity(total_size);
         for chunk in &chunks {
             combined.extend_from_slice(chunk);
@@ -149,7 +220,7 @@ impl EncodingsIo for LanceEncodingsIo {
 
     fn submit_request_or_sync(
         &self,
-        ranges: Vec<std::ops::Range<u64>>,
+        ranges: Vec<Range<u64>>,
         priority: u64,
     ) -> lance_encoding::SubmittedIoRequest {
         let read_chunk_size = self.effective_read_chunk_size();
@@ -185,7 +256,7 @@ impl EncodingsIo for LanceEncodingsIo {
 
     fn submit_request(
         &self,
-        ranges: Vec<std::ops::Range<u64>>,
+        ranges: Vec<Range<u64>>,
         priority: u64,
     ) -> BoxFuture<'static, lance_core::Result<Vec<bytes::Bytes>>> {
         if let Some(invalid) = ranges.iter().find(|range| range.start > range.end) {
@@ -239,6 +310,11 @@ impl EncodingsIo for LanceEncodingsIo {
             }
         }
 
+        let memory_reserver = if needs_reassembly {
+            self.scheduler.memory_reserver()
+        } else {
+            None
+        };
         let fut = self.scheduler.submit_request(split_ranges, priority);
 
         async move {
@@ -262,7 +338,7 @@ impl EncodingsIo for LanceEncodingsIo {
             }
 
             let mut reassembled = Vec::with_capacity(ranges.len());
-            for (range, chunks) in ranges.iter().zip(results) {
+            for (range, chunks) in ranges.into_iter().zip(results) {
                 if chunks.is_empty() {
                     if range.start == range.end {
                         reassembled.push(bytes::Bytes::new());
@@ -278,7 +354,7 @@ impl EncodingsIo for LanceEncodingsIo {
                     continue;
                 }
 
-                reassembled.push(concat_chunks(chunks).await?);
+                reassembled.push(concat_chunks(chunks, range, memory_reserver.as_deref()).await?);
             }
             Ok(reassembled)
         }
@@ -288,11 +364,275 @@ impl EncodingsIo for LanceEncodingsIo {
 
 #[cfg(test)]
 mod tests {
-    use lance_io::utils::CachedFileSize;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use lance_core::{Error, utils::memory::MemoryReserver};
+    use lance_encoding::SubmittedIoRequest;
+    use lance_io::{
+        object_store::ObjectStore,
+        scheduler::{ScanScheduler, SchedulerConfig},
+        utils::CachedFileSize,
+    };
 
     use super::*;
     use crate::testing::FsFixture;
     use rstest::rstest;
+
+    const POOL_CAPACITY: usize = 64 * 1024;
+    const TEST_DATA: [u8; 64] =
+        *b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz+/";
+
+    #[derive(Debug)]
+    struct CopyAdmission {
+        before: usize,
+        requested: usize,
+        accepted: bool,
+    }
+
+    #[derive(Debug)]
+    struct RecordingReserver {
+        capacity: usize,
+        used: Arc<AtomicUsize>,
+        copies: Mutex<Vec<CopyAdmission>>,
+        scheduler_copies: AtomicUsize,
+    }
+
+    impl RecordingReserver {
+        fn new(capacity: usize) -> Self {
+            Self {
+                capacity,
+                used: Arc::default(),
+                copies: Mutex::default(),
+                scheduler_copies: AtomicUsize::default(),
+            }
+        }
+    }
+
+    struct Charge {
+        used: Arc<AtomicUsize>,
+        bytes: usize,
+    }
+
+    impl Drop for Charge {
+        fn drop(&mut self) {
+            self.used.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
+
+    impl MemoryReserver for RecordingReserver {
+        fn reserve(&self, stage: &str, bytes: usize) -> lance_core::Result<Box<dyn Send + Sync>> {
+            let result = self
+                .used
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                    used.checked_add(bytes)
+                        .filter(|next| *next <= self.capacity)
+                });
+            if stage == ENCODING_REASSEMBLY {
+                self.copies.lock().unwrap().push(CopyAdmission {
+                    before: match result {
+                        Ok(before) | Err(before) => before,
+                    },
+                    requested: bytes,
+                    accepted: result.is_ok(),
+                });
+            }
+            if stage == "scheduler read reassembly" {
+                self.scheduler_copies.fetch_add(1, Ordering::Relaxed);
+            }
+            result.map_err(|used| {
+                Error::execution(format!(
+                    "{stage}: requested_bytes={bytes}, used_bytes={used}, limit={}",
+                    self.capacity
+                ))
+            })?;
+            Ok(Box::new(Charge {
+                used: self.used.clone(),
+                bytes,
+            }))
+        }
+    }
+
+    async fn accounted_reader(
+        pool: &Arc<RecordingReserver>,
+        lite: bool,
+        data: &[u8],
+        read_chunk_size: u64,
+    ) -> (
+        lance_core::utils::tempfile::TempObjFile,
+        Arc<ScanScheduler>,
+        LanceEncodingsIo,
+    ) {
+        let path = lance_core::utils::tempfile::TempObjFile::default();
+        let store =
+            Arc::new(ObjectStore::local().with_max_iop_size_for_test(2 * data.len() as u64));
+        store.put(&path, data).await.unwrap();
+        let scheduler = ScanScheduler::new(
+            store,
+            SchedulerConfig {
+                use_lite_scheduler: Some(lite),
+                ..SchedulerConfig::new(64 * 1024)
+            },
+        )
+        .with_memory_reserver(pool.clone())
+        .unwrap();
+        let file = scheduler
+            .open_file(&path, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+        let io = LanceEncodingsIo::new(file).with_read_chunk_size(read_chunk_size);
+        (path, scheduler, io)
+    }
+
+    #[rstest]
+    #[case::standard(false)]
+    #[case::lite(true)]
+    #[tokio::test]
+    async fn charged_encoding_reassembly_retains_slices(#[case] lite: bool) {
+        let pool = Arc::new(RecordingReserver::new(POOL_CAPACITY));
+        let (_file, scheduler, io) = accounted_reader(&pool, lite, &TEST_DATA, 16).await;
+        let baseline = pool.used.load(Ordering::Acquire);
+        let SubmittedIoRequest::Pending(read) =
+            io.submit_request_or_sync(vec![3..54, 54..54, 54..61], 0)
+        else {
+            panic!("a split range must use asynchronous I/O");
+        };
+        let output = read.await.unwrap();
+        assert_eq!(output, [&TEST_DATA[3..54], &[][..], &TEST_DATA[54..61]]);
+        assert_eq!(pool.scheduler_copies.load(Ordering::Relaxed), 0);
+
+        let copy = output[0].clone();
+        let slice = copy.slice(5..8);
+        let single = output[2].clone();
+        drop((output, io, scheduler));
+        let both = pool.used.load(Ordering::Acquire);
+        assert_eq!(single.as_ref(), &TEST_DATA[54..61]);
+        drop(single);
+        assert_eq!(slice.as_ref(), &TEST_DATA[8..11]);
+        let retained = pool.used.load(Ordering::Acquire);
+        assert!(retained >= 51, "retained destination charge was {retained}");
+        assert!(both >= retained + 7);
+        let copies = pool.copies.lock().unwrap();
+        let [admission] = copies.as_slice() else {
+            panic!("expected one encoding copy, got {copies:?}");
+        };
+        assert!(admission.accepted);
+        assert!(admission.before >= baseline + 51);
+        assert_eq!(retained, admission.requested);
+        drop(copy);
+        assert_eq!(pool.used.load(Ordering::Acquire), retained);
+        drop(slice);
+        assert_eq!(pool.used.load(Ordering::Acquire), 0);
+        drop(
+            pool.reserve("reuse pool after slice", POOL_CAPACITY)
+                .unwrap(),
+        );
+    }
+
+    #[rstest]
+    #[case::standard(false)]
+    #[case::lite(true)]
+    #[tokio::test]
+    async fn encoding_reassembly_refuses_copy_and_retries_after_release(#[case] lite: bool) {
+        // A destination of this size leaves room for local I/O task control
+        // when the competing consumer makes the copy too large for the pool.
+        let data = vec![3; 16 * 1024];
+        let pool = Arc::new(RecordingReserver::new(POOL_CAPACITY));
+        let (_file, scheduler, io) = accounted_reader(&pool, lite, &data, 4096).await;
+        let baseline = pool.used.load(Ordering::Acquire);
+        let range = 3..data.len() as u64 - 2;
+        let submit = || io.submit_request(vec![range.clone()], 0);
+        drop(submit().await.unwrap());
+        assert_eq!(pool.used.load(Ordering::Acquire), baseline);
+        let (before, requested) = {
+            let copies = pool.copies.lock().unwrap();
+            let [admission] = copies.as_slice() else {
+                panic!("expected one encoding copy, got {copies:?}");
+            };
+            assert!(admission.accepted);
+            (admission.before, admission.requested)
+        };
+        let competing_bytes = POOL_CAPACITY - (before + requested) + 1;
+        let competing = pool.reserve("competing scan", competing_bytes).unwrap();
+        let error = submit().await.unwrap_err();
+        assert!(matches!(error, Error::Execution { .. }), "{error}");
+        assert!(error.to_string().contains(ENCODING_REASSEMBLY), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("requested_bytes={requested}")),
+            "{error}"
+        );
+        {
+            let copies = pool.copies.lock().unwrap();
+            let refused = &copies[1];
+            assert!(!refused.accepted);
+            assert_eq!(refused.before, before + competing_bytes);
+            assert_eq!(refused.requested, requested);
+        }
+        assert_eq!(
+            pool.used.load(Ordering::Acquire),
+            baseline + competing_bytes
+        );
+
+        drop(competing);
+        let output = submit().await.unwrap();
+        assert_eq!(output, [&data[3..data.len() - 2]]);
+        assert_eq!(pool.used.load(Ordering::Acquire), baseline + requested);
+        assert_eq!(pool.scheduler_copies.load(Ordering::Relaxed), 0);
+        drop((io, scheduler, output));
+        assert_eq!(pool.used.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_encoding_reassembly_releases_sources_and_partial_copy() {
+        let pool = RecordingReserver::new(4 * REASSEMBLY_COPY_BYTES);
+        let source = |size| {
+            let reservation = pool.reserve("encoding test source backing", size).unwrap();
+            Bytes::from_owner(ReassembledBuffer {
+                bytes: vec![1; size],
+                _reservation: reservation,
+            })
+        };
+        let chunks = vec![source(REASSEMBLY_COPY_BYTES + 1), source(19)];
+        let length = REASSEMBLY_COPY_BYTES + 20;
+        let mut copy = Box::pin(concat_chunks(chunks, 0..length as u64, Some(&pool)));
+        assert!(futures::poll!(copy.as_mut()).is_pending());
+        {
+            let copies = pool.copies.lock().unwrap();
+            let [admission] = copies.as_slice() else {
+                panic!("expected one encoding copy, got {copies:?}");
+            };
+            assert!(admission.accepted);
+            assert_eq!(admission.before, length);
+            assert_eq!(
+                pool.used.load(Ordering::Acquire),
+                length + admission.requested
+            );
+        }
+        drop(copy);
+        assert_eq!(pool.used.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn encoding_reassembly_checks_length_before_admission() {
+        let pool = RecordingReserver::new(POOL_CAPACITY);
+        let error = concat_chunks(
+            vec![Bytes::from_static(b"one"), Bytes::from_static(b"two")],
+            3..10,
+            Some(&pool),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, Error::Internal { .. }), "{error}");
+        assert!(
+            error.to_string().contains("6 bytes for range 3..10"),
+            "{error}"
+        );
+        assert!(pool.copies.lock().unwrap().is_empty());
+    }
 
     /// A registry with the opt-in `file+direct` scheme registered (Linux only).
     /// `file+direct` is deliberately absent from the default registry.

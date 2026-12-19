@@ -116,6 +116,7 @@ impl Scanner {
             fragment_id_column: None,
             scan_stats_callback: None,
             strict_batch_size: false,
+            strict_batch_memory_accounting: false,
             file_reader_options,
             aggregate: None,
             legacy_with_row_addr: false,
@@ -893,6 +894,32 @@ impl Scanner {
     /// [`ReadParams::file_reader_options`](crate::dataset::ReadParams::file_reader_options).
     pub fn strict_batch_size(&mut self, strict_batch_size: bool) -> &mut Self {
         self.strict_batch_size = strict_batch_size;
+        self
+    }
+
+    /// Account for local scan buffers and strict batch formation in the execution pool.
+    ///
+    /// This experimental option requires [`Self::strict_batch_size`] and a session
+    /// read budget. It supports plain native local Lance 2.2 scans of Int32 and
+    /// Int64 columns, including nulls. The session budget selects and schedules
+    /// read units and allows query-shared overdraft. The execution pool charges
+    /// local I/O buffers, decoded batch backing, and strict batch copies. Both
+    /// allowances can account for the same read in their own counters.
+    ///
+    /// If the execution pool cannot admit a reservation, the scan returns a
+    /// capacity error even when the session allows overdraft. Drop the failed
+    /// stream and release competing reservations before starting a new scan.
+    /// This option does not bound peak decoder workspace or guarantee progress
+    /// with downstream operators sharing the execution pool.
+    ///
+    /// ```
+    /// # fn configure(scanner: &mut lance::dataset::scanner::Scanner) {
+    /// scanner.strict_batch_size(true).with_strict_batch_memory_accounting(true);
+    /// # }
+    /// ```
+    #[doc(hidden)]
+    pub fn with_strict_batch_memory_accounting(&mut self, enabled: bool) -> &mut Self {
+        self.strict_batch_memory_accounting = enabled;
         self
     }
 

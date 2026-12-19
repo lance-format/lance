@@ -48,7 +48,8 @@ use lance_core::utils::address::RowAddress;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{ROW_ADDR, ROW_ID, ROW_OFFSET};
 use lance_datafusion::exec::{
-    LanceExecutionOptions, StrictBatchSizeExec, analyze_plan, execute_plan, into_single_partition,
+    LanceExecutionOptions, StrictBatchSizeExec, analyze_plan, execute_accounted_scan, execute_plan,
+    into_single_partition,
 };
 use lance_datafusion::projection::inlinable_derived_columns;
 use lance_file::version::ConcreteFileVersion;
@@ -71,6 +72,7 @@ use crate::io::exec::{
 };
 use crate::{Dataset, Error, Result};
 
+use super::accounted::supplies_accounted_batches;
 use super::aggregate::AggregateExpr;
 use super::sort_view::{bound_sort_input, sort_with_byte_views};
 use super::source::TakeOperation;
@@ -399,10 +401,9 @@ impl Scanner {
                     Some(cap),
                 )),
             };
-            Ok(DatasetRecordBatchStream::new(execute_plan(
-                plan,
-                self.execution_options(),
-            )?))
+            Ok(DatasetRecordBatchStream::new(
+                self.execute_scan_plan(plan, self.execution_options())?,
+            ))
         }
         .boxed()
     }
@@ -418,7 +419,19 @@ impl Scanner {
             options.execution_stats_callback = self.scan_stats_callback.clone();
         }
 
-        execute_plan(plan, options)
+        self.execute_scan_plan(plan, options)
+    }
+
+    fn execute_scan_plan(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        options: LanceExecutionOptions,
+    ) -> Result<SendableRecordBatchStream> {
+        if self.strict_batch_memory_accounting {
+            execute_accounted_scan(plan, options)
+        } else {
+            execute_plan(plan, options)
+        }
     }
 
     pub(crate) fn execution_options(&self) -> LanceExecutionOptions {
@@ -1275,6 +1288,7 @@ impl Scanner {
         }
         log::trace!("creating scanner plan");
         self.validate_options()?;
+        let accounted_scan = self.accounted_scan()?;
         if let Some(rows) = &self.physical_row_addr_prefilter {
             crate::dataset::fragment_slice::validate_physical_rows(&self.dataset, rows).await?;
         }
@@ -1654,11 +1668,18 @@ impl Scanner {
             .as_ref()
             .and_then(|ordering| Self::ordering_in_output(ordering, &final_projection));
 
+        if let Some(accounted) = &accounted_scan {
+            plan = accounted.mark_read(plan.as_ref())?;
+        }
         plan = Arc::new(DFProjectionExec::try_new(final_projection, plan)?);
 
-        // If requested, apply a strict batch size to the final output
         if self.strict_batch_size {
-            plan = Arc::new(StrictBatchSizeExec::new(plan, self.get_batch_size()));
+            let strict = StrictBatchSizeExec::new(plan, self.get_batch_size());
+            plan = Arc::new(if accounted_scan.is_some() {
+                strict.with_accounted_input(supplies_accounted_batches)
+            } else {
+                strict
+            });
         }
 
         // Fold in measured widths before any rule reads statistics off the plan.

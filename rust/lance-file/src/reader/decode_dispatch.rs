@@ -8,8 +8,9 @@ use lance_core::{Result, cache::LanceCache};
 use lance_encoding::{
     EncodingsIo,
     decoder::{
-        ColumnInfo, DecoderConfig, DecoderPlugins, FilterExpression, ReadBatchTask, RequestedRows,
-        SchedulerDecoderConfig, schedule_and_decode_with_v20_pool_budget,
+        ColumnInfo, DecodeResources, DecoderConfig, DecoderPlugins, FilterExpression,
+        ReadBatchTask, RequestedRows, SchedulerDecoderConfig, schedule_and_decode_with_resources,
+        schedule_and_decode_with_v20_pool_budget,
     },
 };
 use log::debug;
@@ -136,6 +137,7 @@ impl FileReader {
         decoder_config: DecoderConfig,
         batch_size_bytes: Option<u64>,
         v20_codec_pool_budget: Option<u64>,
+        resources: Option<DecodeResources>,
     ) -> Result<BoxStream<'static, ReadBatchTask>> {
         let num_rows = ranges.iter().map(|r| r.end - r.start).sum::<u64>();
         debug!(
@@ -162,6 +164,18 @@ impl FileReader {
 
         let requested_rows = RequestedRows::Ranges(ranges);
 
+        if let Some(resources) = resources {
+            return schedule_and_decode_with_resources(
+                column_infos,
+                requested_rows,
+                filter,
+                projection.column_indices,
+                projection.schema,
+                config,
+                resources,
+            )
+            .await;
+        }
         schedule_and_decode_with_v20_pool_budget(
             column_infos,
             requested_rows,

@@ -26,7 +26,9 @@ use arrow_select::concat::concat_batches;
 use bytes::Bytes;
 use futures::{StreamExt, prelude::stream::TryStreamExt};
 use lance_arrow::{BLOB_META_KEY, RecordBatchExt};
-use lance_core::{ArrowResult, cache::LanceCache, datatypes::Schema};
+use lance_core::{
+    ArrowResult, cache::LanceCache, datatypes::Schema, utils::memory::MemoryReserver,
+};
 use lance_datagen::{ArrayGeneratorExt, BatchCount, ByteCount, RowCount, array, gen_batch};
 use lance_encoding::decoder::DecoderConfig;
 use lance_encoding::format::pb23::{self, compressive_encoding::Compression};
@@ -37,8 +39,8 @@ use lance_encoding::{
         STRUCTURAL_ENCODING_SPARSE,
     },
     decoder::{
-        DecodeBatchScheduler, DecoderPlugins, EncodedBatchLayout, FilterExpression, PageEncoding,
-        ReadBatchTask, decode_batch,
+        DecodeBatchScheduler, DecodeResources, DecoderPlugins, EncodedBatchLayout,
+        FilterExpression, PageEncoding, ReadBatchTask, decode_batch,
     },
     encoder::{EncodedBatch, EncodingOptions, encode_batch},
     encodings::logical::primitive::miniblock::MAX_MINIBLOCK_VALUES,
@@ -53,7 +55,10 @@ use std::{
     collections::{BTreeMap, HashMap},
     pin::Pin,
     process::Command,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 use tokio::sync::mpsc;
 
@@ -4689,10 +4694,25 @@ async fn test_reused_reader_keeps_decoded_byte_budget_for_zstd_miniblocks() {
 }
 
 #[rstest]
+#[case::v2_2(ConcreteFileVersion::V2_2, false)]
+#[case::v2_3(ConcreteFileVersion::V2_3, false)]
+#[case::accounted_v2_2(ConcreteFileVersion::V2_2, true)]
 #[tokio::test]
 async fn unit_pages_merge_padding_but_skip_unprojected_payload(
-    #[values(ConcreteFileVersion::V2_2, ConcreteFileVersion::V2_3)] version: ConcreteFileVersion,
+    #[case] version: ConcreteFileVersion,
+    #[case] is_accounted: bool,
 ) {
+    #[derive(Debug, Default)]
+    struct DecodeTaskReservations(AtomicUsize);
+
+    impl MemoryReserver for DecodeTaskReservations {
+        fn reserve(&self, stage: &str, _bytes: usize) -> lance_core::Result<Box<dyn Send + Sync>> {
+            assert_eq!(stage, "structural decode task control");
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(()))
+        }
+    }
+
     let fs = FsFixture::default();
     let input = gen_batch()
         .col("a", array::rand::<Float32Type>())
@@ -4748,13 +4768,18 @@ async fn unit_pages_merge_padding_but_skip_unprojected_payload(
     let mut reader = reader.with_io_stats(stats.recorder());
     reader.enable_unit_pages(budget.clone(), max_iop_size);
     let expected = input.project(&[0, 1, 3]).unwrap();
-    for start in [0, 225] {
+    let reservations = Arc::new(DecodeTaskReservations::default());
+    let resources = is_accounted.then(|| DecodeResources::new(reservations.clone(), Arc::new(())));
+    // More than one batch per unit selects spawned decode with the default policy.
+    let batch_size = if is_accounted { 128 } else { 225 };
+    for (unit, start) in [0, 225].into_iter().enumerate() {
         let batches = reader
-            .read_tasks(
+            .read_tasks_with_resources(
                 ReadBatchParams::Ranges(Arc::from([start..start + 225])),
-                225,
+                batch_size,
                 None,
                 FilterExpression::no_filter(),
+                resources.clone(),
             )
             .await
             .unwrap()
@@ -4763,7 +4788,15 @@ async fn unit_pages_merge_padding_but_skip_unprojected_payload(
             .try_collect::<Vec<_>>()
             .await
             .unwrap();
-        assert_eq!(batches, [expected.slice(start as usize, 225)]);
+        assert_eq!(batches.len(), if is_accounted { 2 } else { 1 });
+        assert_eq!(
+            concat_batches(&expected.schema(), &batches).unwrap(),
+            expected.slice(start as usize, 225)
+        );
+        assert_eq!(
+            reservations.0.load(Ordering::Relaxed),
+            if is_accounted { 2 * (unit + 1) } else { 0 }
+        );
         assert_eq!(budget.reserved_bytes(), padded);
         let io = stats.snapshot();
         // One read on either side of the payload, shared across both units.

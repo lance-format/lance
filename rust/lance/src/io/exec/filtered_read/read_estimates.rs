@@ -33,6 +33,11 @@ impl FilteredReadExec {
         rebuilt
     }
 
+    pub(super) fn carry_read_state(&self, mut rebuilt: Self) -> Self {
+        rebuilt.accounted_batch_size = self.accounted_batch_size;
+        self.carry_read_estimates(rebuilt)
+    }
+
     /// Returns this node with widths measured by earlier reads folded in.
     ///
     /// Separate from [`Self::try_new`] because reading them is async. The plan and
@@ -41,6 +46,7 @@ impl FilteredReadExec {
         Self {
             dataset: self.dataset.clone(),
             options: self.options.clone(),
+            accounted_batch_size: self.accounted_batch_size,
             decoded_column_widths: self.decoded_column_widths.clone(),
             bytes_per_row: estimated_bytes_per_row(
                 self.schema().as_ref(),

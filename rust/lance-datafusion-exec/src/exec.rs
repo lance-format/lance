@@ -1040,11 +1040,26 @@ pub fn execute_plan_with_context(
 pub struct StrictBatchSizeExec {
     input: Arc<dyn ExecutionPlan>,
     batch_size: usize,
+    /// A verifier enables accounted batching. Absent for ordinary row batching.
+    accounted_input: Option<fn(&dyn ExecutionPlan) -> bool>,
 }
 
 impl StrictBatchSizeExec {
     pub fn new(input: Arc<dyn ExecutionPlan>, batch_size: usize) -> Self {
-        Self { input, batch_size }
+        Self {
+            input,
+            batch_size,
+            accounted_input: None,
+        }
+    }
+
+    /// Account for retained scan inputs and copied output in the execution pool.
+    /// The verifier checks the current input, including after plan reconstruction.
+    /// The execution context must carry the scan's operation resource adapter.
+    #[doc(hidden)]
+    pub fn with_accounted_input(mut self, check: fn(&dyn ExecutionPlan) -> bool) -> Self {
+        self.accounted_input = Some(check);
+        self
     }
 }
 
@@ -1078,9 +1093,17 @@ impl ExecutionPlan for StrictBatchSizeExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+        let [input]: [Arc<dyn ExecutionPlan>; 1] =
+            children.try_into().map_err(|children: Vec<_>| {
+                DataFusionError::Plan(format!(
+                    "StrictBatchSizeExec requires exactly one input, got {}",
+                    children.len()
+                ))
+            })?;
         Ok(Arc::new(Self {
-            input: children[0].clone(),
+            input,
             batch_size: self.batch_size,
+            accounted_input: self.accounted_input,
         }))
     }
 
@@ -1089,9 +1112,30 @@ impl ExecutionPlan for StrictBatchSizeExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> datafusion_common::Result<SendableRecordBatchStream> {
+        let pool =
+            if let Some(check) = self.accounted_input {
+                if !check(self.input.as_ref()) {
+                    return Err(Error::not_supported(
+                        "strict batch input cannot supply accounted scan batches",
+                    )
+                    .into());
+                }
+                crate::resources::flat_batch_allowance(self.schema().as_ref(), 0)?;
+                Some(crate::resources::DataFusionMemoryReserver::from_context(&context)?
+                .ok_or_else(|| Error::invalid_input(
+                    "strict batch memory accounting requires an accounted scan TaskContext"
+                ))?)
+            } else {
+                None
+            };
         let stream = self.input.execute(partition, context)?;
         let schema = stream.schema();
         let stream = StrictBatchSizeStream::new(stream, self.batch_size);
+        let stream = if let Some(pool) = pool {
+            stream.with_memory_reserver(pool)?
+        } else {
+            stream
+        };
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
     }
 

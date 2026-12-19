@@ -549,7 +549,7 @@ async fn warmed_decoded_width_still_probes_a_skewed_tail() {
     let mut probe = splitter.next_unit(&reader, &scan).await.unwrap().unwrap();
     let probe_rows = probe.rows();
     assert!(probe_rows <= PROBE_UNIT_ROWS);
-    let reservation = scan.admission().reserve_unit(&mut probe).await;
+    let reservation = scan.admission().reserve_unit(&mut probe).await.unwrap();
     let mut batches = reader
         .with_io_stats(reservation.clone())
         .read_ranges(probe.ranges.into(), batch_size)
@@ -2668,7 +2668,7 @@ async fn fullzip_row_index_is_charged_until_decoder_drop(#[case] indexed: bool) 
         decoded_bytes: 256,
         unknown_bytes: 0,
     };
-    let unit = scan.admission().reserve(4, estimate).await;
+    let unit = scan.admission().reserve(4, estimate).await.unwrap();
     let mut batches = reader
         .with_io_stats(unit.clone())
         .read_ranges(Arc::from([0..4]), 2)
@@ -4953,7 +4953,7 @@ async fn compressed_narrow_page_charges_only_aligned_buffers_between_units() {
     let (_, io) = with_io_stats(&ds, async {
         let mut offset = 0;
         for mut unit in units {
-            let reservation = scan.admission().reserve_unit(&mut unit).await;
+            let reservation = scan.admission().reserve_unit(&mut unit).await.unwrap();
             let mut batches = reader
                 .with_io_stats(reservation.clone())
                 .read_ranges(unit.ranges.into(), 1024)
