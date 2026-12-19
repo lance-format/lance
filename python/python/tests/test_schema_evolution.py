@@ -554,6 +554,153 @@ def test_alter_columns(tmp_path: Path):
         dataset.alter_columns({"path": "x"})
 
 
+@pytest.mark.parametrize("data_storage_version", ["2.1", "2.2"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_alter_columns_tightens_child_under_null_structs(
+    tmp_path: Path, data_storage_version: str, nested: bool
+):
+    def struct_type(nullable):
+        leaf = pa.struct(
+            [pa.field("value", pa.int64(), nullable=nullable), ("label", pa.string())]
+        )
+        return pa.struct([("inner", leaf)]) if nested else leaf
+
+    values = [{"value": 1, "label": "first"}, None, {"value": 3}]
+    path = "value"
+    if nested:
+        values = [
+            {"inner": values[0]},
+            None,
+            {"inner": values[2]},
+            {"inner": None},
+        ]
+        path = "inner.value"
+
+    source = pa.table({"profile": pa.array(values, type=struct_type(True))})
+    target = pa.table({"renamed": pa.array(values, type=struct_type(False))})
+    dataset = lance.write_dataset(
+        source,
+        tmp_path / "alter",
+        data_storage_version=data_storage_version,
+        max_rows_per_file=1,
+    )
+
+    dataset.alter_columns(
+        {"path": "profile", "name": "renamed"},
+        {"path": f"profile.{path}", "nullable": False},
+    )
+    dataset = lance.dataset(tmp_path / "alter")
+    assert dataset.version == 2
+    assert dataset.schema == target.schema
+    assert dataset.to_table() == target
+    assert dataset.take([2, 1, 0]) == target.take([2, 1, 0])
+    flat = dataset.to_table(columns=[f"renamed.{path}"])
+    assert flat.column(0).to_pylist() == [1, None, 3] + ([None] if nested else [])
+    assert flat.schema.field(0).nullable
+
+    # The tightened schema should read and accept the same data as a direct write.
+    direct = lance.write_dataset(
+        target, tmp_path / "direct", data_storage_version=data_storage_version
+    )
+    assert dataset.to_table() == direct.to_table()
+    dataset.insert(target)
+    assert dataset.to_table() == pa.concat_tables([target, target])
+
+
+@pytest.mark.parametrize(
+    ("deleted_id", "expected_error"),
+    [
+        (None, r'Column "profile.value" contains NULL values'),
+        (1, "deleted rows still store NULL values"),
+    ],
+)
+def test_alter_columns_rejects_unmasked_nulls(
+    tmp_path: Path, deleted_id, expected_error
+):
+    table = pa.table(
+        {
+            "id": [0, 1, 2],
+            "profile": pa.array(
+                [None, {"value": None}, {"value": 3}],
+                type=pa.struct([("value", pa.int64())]),
+            ),
+        }
+    )
+    dataset = lance.write_dataset(table, tmp_path)
+    if deleted_id is not None:
+        dataset.delete(f"id = {deleted_id}")
+    version = dataset.version
+
+    with pytest.raises(OSError, match=expected_error):
+        dataset.alter_columns({"path": "profile.value", "nullable": False})
+    assert dataset.version == version
+    assert dataset.schema == table.schema
+
+
+@pytest.mark.parametrize("masked_in_base", [False, True])
+def test_alter_columns_checks_unmasked_nulls_beneath_overlay(
+    tmp_path: Path, enable_unstable_data_overlay_files, masked_in_base: bool
+):
+    profile_type = pa.struct([("value", pa.int64())])
+    table = pa.table(
+        {
+            "profile": pa.array(
+                [None, None if masked_in_base else {"value": None}, {"value": 3}],
+                type=profile_type,
+            )
+        }
+    )
+    dataset = lance.write_dataset(table, tmp_path)
+    fragment = dataset.get_fragment(0)
+    addr = fragment.to_table(with_row_address=True)["_rowaddr"].slice(1, 1)
+    with fragment.write_overlay(["profile"]) as writer:
+        writer.write_batch(
+            pa.table(
+                {
+                    "_rowaddr": addr,
+                    "profile": pa.array([{"value": 2}], type=profile_type),
+                }
+            )
+        )
+        group = writer.finish()
+    dataset = LanceDataset.commit(
+        dataset, lance.LanceOperation.DataOverlay([group]), read_version=dataset.version
+    )
+
+    version = dataset.version
+    alteration = {"path": "profile.value", "nullable": False}
+    if masked_in_base:
+        dataset.alter_columns(alteration)
+        assert dataset.version == version + 1
+        assert dataset.to_table()["profile"].to_pylist() == [
+            None,
+            {"value": 2},
+            {"value": 3},
+        ]
+    else:
+        with pytest.raises(OSError, match="data overlays hide NULL values"):
+            dataset.alter_columns(alteration)
+        assert dataset.version == version
+
+
+def test_alter_columns_tightens_parent_and_child_atomically(tmp_path: Path):
+    table = pa.table(
+        {
+            "profile": pa.array(
+                [{"value": 1}, None], type=pa.struct([("value", pa.int64())])
+            )
+        }
+    )
+    dataset = lance.write_dataset(table, tmp_path)
+    with pytest.raises(OSError, match=r'Column "profile" contains NULL values'):
+        dataset.alter_columns(
+            {"path": "profile.value", "nullable": False},
+            {"path": "profile", "nullable": False},
+        )
+    assert dataset.version == 1
+    assert dataset.to_table() == table
+
+
 @pytest.mark.parametrize(
     ("values", "data_type"),
     [
