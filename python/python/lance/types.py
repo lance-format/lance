@@ -265,8 +265,7 @@ def _dict_source(data_obj: dict[str, object], schema=None) -> _WriteSource:
     if _check_for_hugging_face(data_obj):
         _coerce_source.register(type(data_obj), _hugging_face_source)
         return _hugging_face_source(data_obj, schema)
-    batch = pa.RecordBatch.from_pydict(data_obj, schema=schema)
-    return _coerce_source(batch)
+    return _coerce_source(pa.Table.from_pydict(data_obj, schema=schema))
 
 
 def _fill_missing_keys(rows: list[object]) -> list[object]:
