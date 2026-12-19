@@ -3,6 +3,26 @@
 
 use super::*;
 
+#[rstest]
+#[case::no_levels_with_def(vec![], Some(vec![]), PreambleAction::Absent, 0..1)]
+#[case::no_levels_without_def(vec![], None, PreambleAction::Absent, 1..2)]
+#[case::skip_without_row_start(vec![0, 0], Some(vec![0, 0]), PreambleAction::Skip, 0..1)]
+#[case::reversed_range(vec![1, 0, 1], None, PreambleAction::Absent, std::ops::Range { start: 2, end: 1 })]
+fn test_map_range_rejects_inconsistent_levels(
+    #[case] rep: Vec<u16>,
+    #[case] def: Option<Vec<u16>>,
+    #[case] preamble_action: PreambleAction,
+    #[case] range: std::ops::Range<u64>,
+) {
+    let error =
+        DecodeMiniBlockTask::map_range(range, Some(&rep), def.as_ref(), 1, 0, 3, preamble_action)
+            .expect_err("levels that cannot hold the requested rows must be rejected");
+    assert!(
+        matches!(error, lance_core::Error::CorruptFile { .. }),
+        "unexpected error: {error:?}"
+    );
+}
+
 #[test]
 fn test_map_range() {
     // Null in the middle
@@ -22,7 +42,8 @@ fn test_map_range() {
             max_visible_def,
             total_items,
             PreambleAction::Absent,
-        );
+        )
+        .unwrap();
         assert_eq!(item_range, expected_item_range);
         assert_eq!(level_range, expected_level_range);
     };
@@ -55,7 +76,8 @@ fn test_map_range() {
             max_visible_def,
             total_items,
             PreambleAction::Absent,
-        );
+        )
+        .unwrap();
         assert_eq!(item_range, expected_item_range);
         assert_eq!(level_range, expected_level_range);
     };
@@ -83,7 +105,8 @@ fn test_map_range() {
             max_visible_def,
             total_items,
             PreambleAction::Absent,
-        );
+        )
+        .unwrap();
         assert_eq!(item_range, expected_item_range);
         assert_eq!(level_range, expected_level_range);
     };
@@ -111,7 +134,8 @@ fn test_map_range() {
             max_visible_def,
             total_items,
             PreambleAction::Absent,
-        );
+        )
+        .unwrap();
         assert_eq!(item_range, expected_item_range);
         assert_eq!(level_range, expected_level_range);
     };
@@ -139,7 +163,8 @@ fn test_map_range() {
             max_visible_def,
             total_items,
             PreambleAction::Absent,
-        );
+        )
+        .unwrap();
         assert_eq!(item_range, expected_item_range);
         assert_eq!(level_range, expected_level_range);
     };
@@ -169,7 +194,8 @@ fn test_map_range() {
             max_visible_def,
             total_items,
             PreambleAction::Take,
-        );
+        )
+        .unwrap();
         assert_eq!(item_range, expected_item_range);
         assert_eq!(level_range, expected_level_range);
     };
@@ -187,7 +213,8 @@ fn test_map_range() {
             max_visible_def,
             total_items,
             PreambleAction::Skip,
-        );
+        )
+        .unwrap();
         assert_eq!(item_range, expected_item_range);
         assert_eq!(level_range, expected_level_range);
     };
@@ -215,7 +242,8 @@ fn test_map_range() {
             max_visible_def,
             total_items,
             PreambleAction::Take,
-        );
+        )
+        .unwrap();
         assert_eq!(item_range, expected_item_range);
         assert_eq!(level_range, expected_level_range);
     };
@@ -233,7 +261,8 @@ fn test_map_range() {
             max_visible_def,
             total_items,
             PreambleAction::Skip,
-        );
+        )
+        .unwrap();
         assert_eq!(item_range, expected_item_range);
         assert_eq!(level_range, expected_level_range);
     };
@@ -259,7 +288,8 @@ fn test_map_range() {
             max_visible_def,
             total_items,
             PreambleAction::Take,
-        );
+        )
+        .unwrap();
         assert_eq!(item_range, expected_item_range);
         assert_eq!(level_range, expected_level_range);
     };
@@ -277,7 +307,8 @@ fn test_map_range() {
             max_visible_def,
             total_items,
             PreambleAction::Skip,
-        );
+        )
+        .unwrap();
         assert_eq!(item_range, expected_item_range);
         assert_eq!(level_range, expected_level_range);
     };
@@ -304,7 +335,8 @@ fn test_map_range() {
             max_visible_def,
             total_items,
             PreambleAction::Absent,
-        );
+        )
+        .unwrap();
         assert_eq!(item_range, expected_item_range);
         assert_eq!(level_range, expected_level_range);
     };
@@ -330,7 +362,8 @@ fn test_map_range() {
             max_visible_def,
             total_items,
             PreambleAction::Take,
-        );
+        )
+        .unwrap();
         assert_eq!(item_range, expected_item_range);
         assert_eq!(level_range, expected_level_range);
     };
@@ -356,7 +389,8 @@ fn test_map_range() {
             max_visible_def,
             total_items,
             PreambleAction::Skip,
-        );
+        )
+        .unwrap();
         assert_eq!(item_range, expected_item_range);
         assert_eq!(level_range, expected_level_range);
     };
@@ -1389,7 +1423,8 @@ fn test_chunk_repdef_cursor_edge_cases() {
                     *action,
                 );
                 assert_eq!(
-                    actual, expected,
+                    actual.ok(),
+                    expected.ok(),
                     "mismatch at query {idx} ({range:?}, {action:?})"
                 );
             }
@@ -1631,7 +1666,11 @@ fn test_chunk_repdef_cursor_randomized_equivalence_sweep() {
                 total_items,
                 PreambleAction::Take,
             );
-            assert_eq!(actual, expected, "case {case} leading Take mismatch");
+            assert_eq!(
+                actual.ok(),
+                expected.ok(),
+                "case {case} leading Take mismatch"
+            );
         }
 
         let mut row = 0usize;
@@ -1648,7 +1687,11 @@ fn test_chunk_repdef_cursor_randomized_equivalence_sweep() {
                     total_items,
                     base_action,
                 );
-                assert_eq!(actual, expected, "case {case} empty range mismatch");
+                assert_eq!(
+                    actual.ok(),
+                    expected.ok(),
+                    "case {case} empty range mismatch"
+                );
             }
             let gap = next_usize(&mut rng, 4);
             row = row.saturating_add(gap);
@@ -1668,7 +1711,11 @@ fn test_chunk_repdef_cursor_randomized_equivalence_sweep() {
                 total_items,
                 base_action,
             );
-            assert_eq!(actual, expected, "case {case} monotonic range mismatch");
+            assert_eq!(
+                actual.ok(),
+                expected.ok(),
+                "case {case} monotonic range mismatch"
+            );
             row = end;
         }
 
@@ -1694,7 +1741,8 @@ fn test_chunk_repdef_cursor_randomized_equivalence_sweep() {
                 action,
             );
             assert_eq!(
-                actual, expected,
+                actual.ok(),
+                expected.ok(),
                 "case {case} step {step} mixed range {range:?} ({action:?}) mismatch"
             );
         }
@@ -2060,7 +2108,8 @@ fn test_miniblock_decoded_bytes_reuses_chunk_levels_across_selections() {
                     0,
                     chunk.items_in_chunk,
                     drain_inst.preamble_action,
-                );
+                )
+                .unwrap();
                 let item_count = item_range.end - item_range.start;
                 let chunk_bytes = value_decompressor
                     .decoded_bytes_from_range(
