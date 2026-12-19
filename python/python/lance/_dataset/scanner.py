@@ -2094,9 +2094,8 @@ class LanceScanner(pa.dataset.Scanner):
         """
         if isinstance(indices, int):
             indices = [indices]
-        elif isinstance(indices, pa.Array):
-            # pyarrow Scanner.take() also accepts pa.Array; list() on one
-            # yields pyarrow Scalars, so normalize to python ints.
+        elif isinstance(indices, (pa.Array, pa.ChunkedArray)):
+            # Iterating over Arrow indices yields Scalar objects.
             indices = indices.to_pylist()
         elif (
             type(indices) is getattr(sys.modules.get("numpy"), "ndarray", None)
