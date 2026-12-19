@@ -77,6 +77,108 @@ fn push_token(tokens: &mut Vec<Token>, text: &str, offset_from: usize, offset_to
     }
 }
 
+/// Characters Korean text uses to list words, as in `보고서·기획안` or `중앙ㆍ지방`:
+/// MIDDLE DOT, KATAKANA MIDDLE DOT, and HANGUL LETTER ARAEA, which Korean
+/// keyboards offer in place of the middle dot.
+const HANGUL_LIST_SEPARATORS: [char; 3] = ['\u{00B7}', '\u{30FB}', '\u{318D}'];
+
+fn is_hangul_syllable(c: char) -> bool {
+    ('\u{AC00}'..='\u{D7A3}').contains(&c)
+}
+
+/// Find the first list separator that stands between two Hangul syllables.
+///
+/// Word segmentation keeps `보고서·기획안` together because MIDDLE DOT joins
+/// letters (as in Catalan `col·lecció`), and HANGUL LETTER ARAEA is a letter.
+/// Between Hangul syllables both separate the listed words. Returns the byte
+/// offset and length of the separator.
+fn hangul_list_separator(text: &str) -> Option<(usize, usize)> {
+    let mut chars = text.char_indices().peekable();
+    let mut previous = None;
+    while let Some((offset, c)) = chars.next() {
+        if HANGUL_LIST_SEPARATORS.contains(&c)
+            && previous.is_some_and(is_hangul_syllable)
+            && chars
+                .peek()
+                .is_some_and(|&(_, next)| is_hangul_syllable(next))
+        {
+            return Some((offset, c.len_utf8()));
+        }
+        previous = Some(c);
+    }
+    None
+}
+
+/// Find the first delimiter in `text[start..end]` in one forward pass: a
+/// simple-tokenizer delimiter when `split_on_non_alphanumeric` is set, or a
+/// Hangul list separator. Returns the byte offset and length of the delimiter.
+///
+/// Each token reads only its own characters and one character past them, so
+/// streaming a long `보고서ㆍ기획안ㆍ...` segment stays linear.
+fn next_delimiter(
+    text: &str,
+    start: usize,
+    end: usize,
+    split_on_non_alphanumeric: bool,
+) -> Option<(usize, usize)> {
+    let mut chars = text[start..end].char_indices().peekable();
+    let mut previous = None;
+    while let Some((relative, c)) = chars.next() {
+        let is_delimiter = (split_on_non_alphanumeric && !c.is_alphanumeric())
+            || (HANGUL_LIST_SEPARATORS.contains(&c)
+                && previous.is_some_and(is_hangul_syllable)
+                && chars
+                    .peek()
+                    .is_some_and(|&(_, next)| is_hangul_syllable(next)));
+        if is_delimiter {
+            return Some((start + relative, c.len_utf8()));
+        }
+        previous = Some(c);
+    }
+    None
+}
+
+fn push_segment(
+    tokens: &mut Vec<Token>,
+    text: &str,
+    offset_from: usize,
+    offset_to: usize,
+    split_on_non_alphanumeric: bool,
+) {
+    let mut part_start = offset_from;
+    while let Some((separator, length)) = hangul_list_separator(&text[part_start..offset_to]) {
+        push_part(
+            tokens,
+            text,
+            part_start,
+            part_start + separator,
+            split_on_non_alphanumeric,
+        );
+        part_start += separator + length;
+    }
+    push_part(
+        tokens,
+        text,
+        part_start,
+        offset_to,
+        split_on_non_alphanumeric,
+    );
+}
+
+fn push_part(
+    tokens: &mut Vec<Token>,
+    text: &str,
+    offset_from: usize,
+    offset_to: usize,
+    split_on_non_alphanumeric: bool,
+) {
+    if split_on_non_alphanumeric {
+        push_tokens_split_on_non_alphanumeric(tokens, text, offset_from, offset_to);
+    } else {
+        push_token(tokens, text, offset_from, offset_to);
+    }
+}
+
 fn push_tokens_split_on_non_alphanumeric(
     tokens: &mut Vec<Token>,
     text: &str,
@@ -124,11 +226,13 @@ impl Tokenizer for IcuTokenizer {
         };
 
         for offset_to in boundaries {
-            if self.split_on_non_alphanumeric {
-                push_tokens_split_on_non_alphanumeric(&mut tokens, text, offset_from, offset_to);
-            } else {
-                push_token(&mut tokens, text, offset_from, offset_to);
-            }
+            push_segment(
+                &mut tokens,
+                text,
+                offset_from,
+                offset_to,
+                self.split_on_non_alphanumeric,
+            );
             offset_from = offset_to;
         }
 
@@ -170,14 +274,14 @@ impl TokenStream for IcuStreamingTokenStream<'_> {
             let start = self.offset;
             let mut end = self.segment_end;
             self.offset = self.segment_end;
-            if self.split_on_non_alphanumeric {
-                for (relative, character) in self.text[start..end].char_indices() {
-                    if !character.is_alphanumeric() {
-                        end = start + relative;
-                        self.offset = end + character.len_utf8();
-                        break;
-                    }
-                }
+            if let Some((delimiter, length)) = next_delimiter(
+                self.text,
+                start,
+                end,
+                self.split_on_non_alphanumeric,
+            ) {
+                end = delimiter;
+                self.offset = delimiter + length;
             }
             if start == end || !self.text[start..end].chars().any(char::is_alphanumeric) {
                 continue;
@@ -244,6 +348,11 @@ mod tests {
     #[case::greek("ΟΣ ΟΣΑ Σίσυφος", false)]
     #[case::empty("", false)]
     #[case::punctuation(" !🙂__---\n", true)]
+    #[case::korean_list("보고서·기획안ㆍ품의서 col·lecció", false)]
+    #[case::korean_list_split("보고서·기획안ㆍ품의서_회의록", true)]
+    #[case::korean_list_mixed("보고서_기획안ㆍ품의서-회의록·결과", true)]
+    #[case::korean_list_edges("ㆍ보고서ㆍㆍ기획안ㆍ a·b 가·b", true)]
+    #[case::korean_list_edges_no_split("ㆍ보고서ㆍㆍ기획안ㆍ a·b 가·b", false)]
     fn test_streaming_icu_matches_owned(#[case] text: &str, #[case] split: bool) {
         let expected = collect_tokens_with_split(text, split);
         let tokenizer = if split {
@@ -349,6 +458,47 @@ mod tests {
                 .map(|token| (token.offset_from, token.offset_to, token.position))
                 .collect::<Vec<_>>(),
             vec![(0, 3, 0), (4, 7, 1), (9, 12, 2), (13, 18, 3), (19, 23, 4)]
+        );
+    }
+
+    #[test]
+    fn test_icu_tokenizer_splits_korean_word_lists() {
+        let tokens = collect_tokens("보고서·기획안 중앙ㆍ지방 ・ 서울・부산");
+
+        assert_eq!(
+            tokens
+                .iter()
+                .map(|token| token.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["보고서", "기획안", "중앙", "지방", "서울", "부산"]
+        );
+        assert_eq!(
+            tokens
+                .iter()
+                .map(|token| (token.offset_from, token.offset_to, token.position))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, 9, 0),
+                (11, 20, 1),
+                (21, 27, 2),
+                (30, 36, 3),
+                (41, 47, 4),
+                (50, 56, 5)
+            ]
+        );
+    }
+
+    #[test]
+    fn test_icu_tokenizer_keeps_middle_dot_between_other_letters() {
+        // Catalan uses MIDDLE DOT inside words, and ARAEA after a jamo is a letter.
+        let tokens = collect_tokens("col·lecció A·B ·한국 한국·");
+
+        assert_eq!(
+            tokens
+                .iter()
+                .map(|token| token.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["col·lecció", "A·B", "한국", "한국"]
         );
     }
 
