@@ -1442,7 +1442,6 @@ impl ShardWriter {
         let ReplayResult {
             active: memtable,
             next_wal_position,
-            skipped_orphans,
         } = replay_memtable_from_wal(
             object_store.clone(),
             base_path.clone(),
@@ -1477,24 +1476,16 @@ impl ShardWriter {
 
         // Publish the read cursor once, now that replay knows the tip. The
         // tailer used to write this per entry, but a tailer holds no claim;
-        // here it rides the epoch holder's normal commit path.
-        //
-        // When post-gap orphans were bridged or skipped and replay left zero
-        // unflushed batches in memory (`memtable.batch_store().is_empty()`),
-        // also advance `replay_after_wal_entry_position` through
-        // `replayed_through` (where our own epoch's fence/tail sentinel sits)
-        // so orphan-only shards never strand skipped orphans past
-        // `replay_after` and block empty-shard disable/GC indefinitely.
-        let replayed_through = seeded_next_position.saturating_sub(1);
-        let bridged_orphans = fence_result.is_some_and(|f| f.tail_position > f.fence_position);
-        let advance_replay_after =
-            (bridged_orphans || skipped_orphans) && memtable.batch_store().is_empty();
+        // here it rides the epoch holder's normal commit path. Best-effort:
+        // it is a hint for other readers, and `position_hint_seed` already
+        // tolerates it lagging behind `replay_after_wal_entry_position`.
+        // `replay_after_wal_entry_position` is strictly SSTable coverage and
+        // is never advanced here without a published SSTable.
         Self::publish_replay_cursor(
             &manifest_store,
             manifest,
             epoch,
-            replayed_through,
-            advance_replay_after,
+            seeded_next_position.saturating_sub(1),
         )
         .await?;
 
@@ -1657,34 +1648,21 @@ impl ShardWriter {
         manifest: &ShardManifest,
         epoch: u64,
         replayed_through: u64,
-        advance_replay_after: bool,
     ) -> Result<()> {
-        let needs_last_seen = replayed_through > manifest.wal_entry_position_last_seen;
-        let needs_replay_after =
-            advance_replay_after && replayed_through > manifest.replay_after_wal_entry_position;
-        if (needs_last_seen || needs_replay_after)
+        if replayed_through > manifest.wal_entry_position_last_seen
             && let Err(error) = manifest_store
                 .commit_update(epoch, |current| ShardManifest {
                     version: current.next_version(),
                     wal_entry_position_last_seen: current
                         .wal_entry_position_last_seen
                         .max(replayed_through),
-                    replay_after_wal_entry_position: if advance_replay_after {
-                        current
-                            .replay_after_wal_entry_position
-                            .max(replayed_through)
-                    } else {
-                        current.replay_after_wal_entry_position
-                    },
                     ..current.clone()
                 })
                 .await
         {
             // A successor can claim the shard after the final replay check;
-            // propagate peer-epoch fencing unconditionally, and also propagate
-            // failures when advancing `replay_after` past bridged/skipped
-            // orphans on an empty shard.
-            if error.fence_reason() == Some(FenceReason::PeerClaimedEpoch) || needs_replay_after {
+            // propagate peer-epoch fencing unconditionally.
+            if error.fence_reason() == Some(FenceReason::PeerClaimedEpoch) {
                 return Err(error);
             }
             warn!(

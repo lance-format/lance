@@ -45,8 +45,6 @@ pub(super) struct ReplayResult {
     pub(super) active: MemTable,
     /// One past the highest WAL entry position observed — the next write position.
     pub(super) next_wal_position: u64,
-    /// True if replay skipped at least one lower-epoch post-gap orphan entry.
-    pub(super) skipped_orphans: bool,
 }
 
 /// Replay a shard's WAL into memory, flushing frozen memtables as the batch store
@@ -102,11 +100,14 @@ pub(super) async fn replay_memtable_from_wal(
     let tailer = WalTailer::new(object_store, base_path, dir_id, shard_id);
 
     // Seed `max_seen_epoch` from the flushed boundary entry when `replay_after > 0`
-    // so an older-epoch post-gap orphan sitting at `replay_after + 1` can never
-    // be replayed after an earlier SSTable flush. If external/custom GC pruned
-    // `replay_after`, fall back to the highest surviving entry `<= replay_after`
-    // (e.g., a preserved fence sentinel) and fail closed if no anchor survives
-    // while higher entries exist.
+    // so an older-epoch post-gap pipelined orphan sitting at `replay_after + 1`
+    // can never be replayed after an earlier SSTable flush. If external/custom
+    // GC pruned `replay_after`, fall back to the maximum surviving epoch
+    // `<= replay_after` (e.g., a preserved fence sentinel). When no anchor
+    // survives while higher entries exist, defer failing closed until an actual
+    // `pipelined` entry is encountered so pre-upgrade / `K = 1` custom-GC shards
+    // retain existing behavior.
+    let mut missing_boundary_anchor = false;
     let mut max_seen_epoch: u64 = if manifest.replay_after_wal_entry_position > 0 {
         let boundary_pos = manifest.replay_after_wal_entry_position;
         if let Some(boundary) = tailer.read_entry(boundary_pos).await? {
@@ -133,10 +134,8 @@ pub(super) async fn replay_memtable_from_wal(
                 }
                 BoundaryEpochAnchor::EmptyPostGc => 0,
                 BoundaryEpochAnchor::MissingAnchorWithHigherEntries => {
-                    return Err(Error::io(format!(
-                        "WAL replay aborted for shard {}: boundary entry {} and all earlier epoch anchors were removed while higher WAL entries remain",
-                        shard_id, boundary_pos
-                    )));
+                    missing_boundary_anchor = true;
+                    0
                 }
             }
         }
@@ -148,7 +147,6 @@ pub(super) async fn replay_memtable_from_wal(
     let mut reader = WalReplayReader::new(&tailer, start_position, fence_position, &used_prefetch);
     let mut position = start_position;
     let mut last_valid_wal_position = manifest.replay_after_wal_entry_position;
-    let mut skipped_orphans = false;
 
     let mut active = make_memtable(base_generation, 0, None)?;
     let mut last_replayed_generation: Option<u64> = None;
@@ -183,17 +181,29 @@ pub(super) async fn replay_memtable_from_wal(
                 // so a lower-epoch post-gap orphan from a crashed pipelined
                 // predecessor never triggers false I/O errors or corrupts
                 // `last_replayed_generation` / `last_valid_wal_position`).
-                if entry.writer_epoch < max_seen_epoch {
-                    skipped_orphans = true;
-                    position = position.checked_add(1).ok_or_else(|| {
-                        Error::io(format!(
-                            "WAL position overflow during replay for shard {}",
-                            shard_id
-                        ))
-                    })?;
-                    continue;
+                //
+                // Only skip entries stamped `pipelined = true` (written with
+                // `max_in_flight_puts > 1`): pre-upgrade `K = 1` writers lacking
+                // post-discovery fencing during a rolling upgrade never set this
+                // marker, so their acknowledged writes are preserved verbatim.
+                if entry.pipelined {
+                    if missing_boundary_anchor {
+                        return Err(Error::io(format!(
+                            "WAL replay aborted for shard {}: boundary entry {} and all earlier epoch anchors were removed while pipelined WAL entry at position {} remains",
+                            shard_id, manifest.replay_after_wal_entry_position, position
+                        )));
+                    }
+                    if entry.writer_epoch < max_seen_epoch {
+                        position = position.checked_add(1).ok_or_else(|| {
+                            Error::io(format!(
+                                "WAL position overflow during replay for shard {}",
+                                shard_id
+                            ))
+                        })?;
+                        continue;
+                    }
                 }
-                max_seen_epoch = entry.writer_epoch;
+                max_seen_epoch = max_seen_epoch.max(entry.writer_epoch);
 
                 // Stop strictly at our own startup fence sentinel: any entries
                 // beyond `fence_pos` are unacknowledged post-gap orphans from a
@@ -401,7 +411,6 @@ pub(super) async fn replay_memtable_from_wal(
     Ok(ReplayResult {
         active,
         next_wal_position: position,
-        skipped_orphans,
     })
 }
 

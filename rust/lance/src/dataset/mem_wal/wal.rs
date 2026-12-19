@@ -60,6 +60,7 @@ const RESERVED_ENTRY_KEYS: &[&str] = &[
     WRITER_EPOCH_KEY,
     GENERATION_KEY,
     FENCE_SENTINEL_KEY,
+    PIPELINED_PUT_KEY,
     TARGET_GENERATION_KEY,
     TARGET_GENERATION_DIR_KEY,
     TARGET_DATA_FILE_KEY,
@@ -71,6 +72,11 @@ const TARGET_GENERATION_DIR_KEY: &str = "mem_wal_target_generation_dir";
 const TARGET_DATA_FILE_KEY: &str = "mem_wal_target_data_file";
 const TARGET_CREATOR_EPOCH_KEY: &str = "mem_wal_target_creator_epoch";
 const TARGET_BATCH_CAPACITY_KEY: &str = "mem_wal_target_batch_capacity";
+/// Marks a WAL entry written by a writer with pipelined concurrent PUTs
+/// (`max_in_flight_puts > 1`). Replay skips `entry.writer_epoch < max_seen_epoch`
+/// only for entries carrying this marker so pre-upgrade `K = 1` writers during a
+/// rolling upgrade can never have an acknowledged entry silently dropped.
+const PIPELINED_PUT_KEY: &str = "mem_wal_pipelined";
 
 /// Marks a WAL entry as a data-less fence sentinel (observability only;
 /// replay skips sentinels via their empty batch list).
@@ -1309,6 +1315,10 @@ pub struct WalReadEntry {
     /// Writer epoch recorded in the WAL entry's IPC schema metadata.
     /// Replay logic uses this to fence-check against the current epoch.
     pub writer_epoch: u64,
+    /// True if this entry was written by a pipelined (`max_in_flight_puts > 1`)
+    /// writer and may therefore appear as an unacknowledged lower-epoch
+    /// post-gap orphan after a predecessor crash.
+    pub(crate) pipelined: bool,
     pub(crate) target: Option<MemTableDataTarget>,
     /// Generation the batches belong to, when the entry records one.
     pub(crate) generation: Option<u64>,
@@ -2085,6 +2095,7 @@ impl WalTailer {
     ) -> Result<WalReadEntry> {
         let DecodedEntry {
             writer_epoch,
+            pipelined,
             target,
             generation,
             batches,
@@ -2097,6 +2108,7 @@ impl WalTailer {
             shard_id: self.shard_id,
             entry_position,
             writer_epoch,
+            pipelined,
             target,
             generation,
             last_modified_millis,
@@ -2354,7 +2366,26 @@ pub(super) fn serialize_appender_batches(
     generation: Option<u64>,
 ) -> Result<Vec<u8>> {
     let mut buffer = Vec::with_capacity(estimate_ipc_bytes(batches).min(MAX_IPC_PREALLOC_BYTES));
-    serialize_appender_batches_into(&mut buffer, batches, writer_epoch, target, generation)?;
+    serialize_appender_batches_into(
+        &mut buffer,
+        batches,
+        writer_epoch,
+        target,
+        generation,
+        false,
+    )?;
+    Ok(buffer)
+}
+
+#[cfg(test)]
+pub(super) fn serialize_pipelined_appender_batches(
+    batches: &[RecordBatch],
+    writer_epoch: u64,
+    target: Option<&MemTableDataTarget>,
+    generation: Option<u64>,
+) -> Result<Vec<u8>> {
+    let mut buffer = Vec::with_capacity(estimate_ipc_bytes(batches).min(MAX_IPC_PREALLOC_BYTES));
+    serialize_appender_batches_into(&mut buffer, batches, writer_epoch, target, generation, true)?;
     Ok(buffer)
 }
 
@@ -2364,6 +2395,7 @@ pub(super) fn serialize_appender_batches_into(
     writer_epoch: u64,
     target: Option<&MemTableDataTarget>,
     generation: Option<u64>,
+    pipelined: bool,
 ) -> Result<()> {
     let schema = batches[0].schema();
     let mut metadata = schema.metadata().clone();
@@ -2372,6 +2404,9 @@ pub(super) fn serialize_appender_batches_into(
         metadata.remove(*reserved);
     }
     metadata.insert(WRITER_EPOCH_KEY.to_string(), writer_epoch.to_string());
+    if pipelined {
+        metadata.insert(PIPELINED_PUT_KEY.to_string(), "true".to_string());
+    }
     if let Some(generation) = generation {
         metadata.insert(GENERATION_KEY.to_string(), generation.to_string());
     }
@@ -2447,6 +2482,7 @@ fn serialize_fence_sentinel(writer_epoch: u64) -> Result<Vec<u8>> {
 
 struct DecodedEntry {
     writer_epoch: u64,
+    pipelined: bool,
     target: Option<MemTableDataTarget>,
     generation: Option<u64>,
     batches: Vec<RecordBatch>,
@@ -2467,6 +2503,16 @@ fn deserialize_appender_batches(reader: impl std::io::Read) -> Result<DecodedEnt
                 WRITER_EPOCH_KEY, e
             ))
         })?;
+    let pipelined = match schema.metadata().get(PIPELINED_PUT_KEY) {
+        None => false,
+        Some(value) if value == "true" => true,
+        Some(value) => {
+            return Err(Error::io(format!(
+                "WAL entry has malformed {} metadata: {}",
+                PIPELINED_PUT_KEY, value
+            )));
+        }
+    };
     let target = target_from_metadata(schema.metadata())?;
     let generation = schema
         .metadata()
@@ -2483,6 +2529,7 @@ fn deserialize_appender_batches(reader: impl std::io::Read) -> Result<DecodedEnt
     let mut clean_metadata = schema.metadata().clone();
     clean_metadata.remove(WRITER_EPOCH_KEY);
     clean_metadata.remove(GENERATION_KEY);
+    clean_metadata.remove(PIPELINED_PUT_KEY);
     clean_metadata.remove(TARGET_GENERATION_KEY);
     clean_metadata.remove(TARGET_GENERATION_DIR_KEY);
     clean_metadata.remove(TARGET_DATA_FILE_KEY);
@@ -2502,6 +2549,7 @@ fn deserialize_appender_batches(reader: impl std::io::Read) -> Result<DecodedEnt
     }
     Ok(DecodedEntry {
         writer_epoch,
+        pipelined,
         target,
         generation,
         batches,
@@ -3811,6 +3859,7 @@ mod tests {
         let decoded = deserialize_appender_batches(Cursor::new(bytes)).unwrap();
         assert_eq!(decoded.generation, None, "the batch cannot supply one");
         assert_eq!(decoded.writer_epoch, 7, "nor speak for the writer's epoch");
+        assert!(!decoded.pipelined, "nor forge the pipelined marker");
         assert_eq!(decoded.target, None, "nor hand it a blob payload directory");
         assert_eq!(
             decoded.batches.len(),

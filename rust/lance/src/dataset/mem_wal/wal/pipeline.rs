@@ -1292,7 +1292,13 @@ impl WalFlushLoop {
         // `finish_blob_pack().await` and IPC encoding keep progressing even
         // while `WalFlushLoop` awaits `WriterState.read()`.
         let pool = Arc::clone(&self.buffer_pool);
-        self.stage1 = Some(tokio::spawn(encode_slice_future(slice, writer_epoch, pool)));
+        let pipelined = self.config.max_in_flight_puts > 1;
+        self.stage1 = Some(tokio::spawn(encode_slice_future(
+            slice,
+            writer_epoch,
+            pipelined,
+            pool,
+        )));
     }
 
     /// Decide whether to start speculative Stage-1 encoding while a single
@@ -1804,6 +1810,7 @@ impl WalFlushLoop {
 async fn encode_slice_future(
     slice: PendingSlice,
     writer_epoch: u64,
+    pipelined: bool,
     pool: Arc<WalEncodeBufferPool>,
 ) -> (Result<Option<EncodedWalSlice>>, usize) {
     let PendingSlice {
@@ -1850,6 +1857,7 @@ async fn encode_slice_future(
             writer_epoch,
             target.as_ref(),
             generation,
+            pipelined,
         )?;
         let encode_duration = encode_start.elapsed();
         // Charge the full allocated `Vec::capacity()` (not just `.len()`) so

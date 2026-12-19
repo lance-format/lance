@@ -17,6 +17,7 @@ use super::pipeline::{WalFlushLoop, WalPipelineConfig, WalPipelineMemoryBudget};
 use super::{
     TriggerWalFlush, WalAppender, WalFlushSource, WalFlusher, WalOnlyState, WalRetryConfig,
     WalTailer, WriterCursors, estimate_ipc_bytes, serialize_appender_batches,
+    serialize_pipelined_appender_batches,
 };
 use crate::dataset::mem_wal::manifest::ShardManifestStore;
 use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
@@ -1731,10 +1732,12 @@ async fn test_crash_replay_skips_post_gap_orphan_and_multi_gap_bridges_cleanly()
         ],
     )
     .unwrap();
-    let bytes1 =
-        bytes::Bytes::from(serialize_appender_batches(&[b_pos1], epoch1, None, Some(1)).unwrap());
-    let bytes4 =
-        bytes::Bytes::from(serialize_appender_batches(&[b_orphan], epoch1, None, Some(1)).unwrap());
+    let bytes1 = bytes::Bytes::from(
+        serialize_pipelined_appender_batches(&[b_pos1], epoch1, None, Some(1)).unwrap(),
+    );
+    let bytes4 = bytes::Bytes::from(
+        serialize_pipelined_appender_batches(&[b_orphan], epoch1, None, Some(1)).unwrap(),
+    );
     appender1
         .put_encoded_at_position(1, bytes1, 1, 1, false)
         .await
@@ -1797,6 +1800,10 @@ async fn test_crash_replay_skips_post_gap_orphan_and_multi_gap_bridges_cleanly()
     writer2.put(vec![b_w2]).await.unwrap();
     let entry6 = tailer.read_entry(6).await.unwrap().unwrap();
     assert_eq!(entry6.writer_epoch, 2);
+    assert!(
+        !entry6.pipelined,
+        "Phase-1 default K=1 writer must not stamp mem_wal_pipelined"
+    );
     writer2.abort().await.unwrap();
 
     // Step 4: W3 (epoch 3) reopens from replay_after == 0! Because pos=3 was
@@ -1927,6 +1934,11 @@ async fn test_zone1_serial_skips_late_orphan_and_zone2_conflict_self_poisons() {
         .unwrap()
         .unwrap();
     assert_eq!(res1.entry.unwrap().position, 4);
+    let tailer = WalTailer::new(Arc::clone(&store), base.clone(), dir_id, shard_id);
+    assert!(
+        tailer.read_entry(4).await.unwrap().unwrap().pipelined,
+        "K=4 pipelined WalFlushLoop must stamp mem_wal_pipelined=true"
+    );
 
     // Next Zone-1 write lands at pos=5 (crossing into Zone 2 at next_pos = 6).
     wal_only.push(vec![make_batch(&schema, 10, 4, 32)]);
@@ -2091,8 +2103,13 @@ async fn test_replay_boundary_seed_fallback_when_gc_prunes_replay_after() {
         WalRetryConfig::default(),
     );
     let orphan4 = bytes::Bytes::from(
-        serialize_appender_batches(&[make_batch(&schema, 777, 1, 16)], epoch1, None, Some(2))
-            .unwrap(),
+        serialize_pipelined_appender_batches(
+            &[make_batch(&schema, 777, 1, 16)],
+            epoch1,
+            None,
+            Some(2),
+        )
+        .unwrap(),
     );
     appender1
         .put_encoded_at_position(4, orphan4, 1, 1, false)
@@ -2168,9 +2185,11 @@ async fn test_standalone_wal_appender_bridges_crash_gaps_before_append() {
     );
     let b1 = make_batch(&schema, 0, 8, 64);
     let b3_orphan = make_batch(&schema, 100, 8, 64);
-    let d1 = bytes::Bytes::from(serialize_appender_batches(&[b1], epoch1, None, Some(1)).unwrap());
+    let d1 = bytes::Bytes::from(
+        serialize_pipelined_appender_batches(&[b1], epoch1, None, Some(1)).unwrap(),
+    );
     let d3 = bytes::Bytes::from(
-        serialize_appender_batches(&[b3_orphan], epoch1, None, Some(1)).unwrap(),
+        serialize_pipelined_appender_batches(&[b3_orphan], epoch1, None, Some(1)).unwrap(),
     );
     a1.put_encoded_at_position(1, d1, 1, 8, false)
         .await
@@ -2470,14 +2489,14 @@ async fn test_replay_boundary_fallback_uses_maximum_surviving_epoch_not_highest_
         .unwrap();
 
     let b2 = make_batch(&schema, 10, 4, 32);
-    let p2_orphan = serialize_appender_batches(&[b2], epoch1, None, Some(1)).unwrap();
+    let p2_orphan = serialize_pipelined_appender_batches(&[b2], epoch1, None, Some(1)).unwrap();
     store
         .put(&wal_dir.clone().join(wal_entry_filename(2)), &p2_orphan)
         .await
         .unwrap();
 
     let b4 = make_batch(&schema, 20, 4, 32);
-    let p4_orphan = serialize_appender_batches(&[b4], epoch1, None, Some(1)).unwrap();
+    let p4_orphan = serialize_pipelined_appender_batches(&[b4], epoch1, None, Some(1)).unwrap();
     store
         .put(&wal_dir.clone().join(wal_entry_filename(4)), &p4_orphan)
         .await
@@ -2521,19 +2540,20 @@ async fn test_replay_boundary_fallback_uses_maximum_surviving_epoch_not_highest_
 }
 
 #[tokio::test]
-async fn test_orphan_only_shard_takeover_advances_replay_after_for_empty_disable() {
+async fn test_orphan_only_shard_takeover_skips_orphans_without_advancing_replay_after() {
     let (store, base, _) = failing_memory_store().await;
     let shard_id = Uuid::new_v4();
     let dir_id = "dir_orphan_empty";
     let schema = test_schema();
     let manifest_store = ShardManifestStore::new(Arc::clone(&store), &base, dir_id, shard_id, 0);
 
-    // Case A: Writer 1 (epoch 1) fails at pos=1 while higher pipelined PUT lands
-    // an unacked orphan at pos=2 (`replay_after = 0`).
+    // Case A: Writer 1 (epoch 1, K=4) fails at pos=1 while higher pipelined PUT
+    // lands an unacked orphan at pos=2 (`replay_after = 0`).
     let (epoch1, _) = manifest_store.claim_epoch(0).await.unwrap();
     let wal_dir = shard_wal_path(&base, dir_id, &shard_id);
     let b_orphan = make_batch(&schema, 1, 6, 32);
-    let d_orphan = serialize_appender_batches(&[b_orphan], epoch1, None, Some(1)).unwrap();
+    let d_orphan =
+        serialize_pipelined_appender_batches(&[b_orphan], epoch1, None, Some(1)).unwrap();
     store
         .put(&wal_dir.clone().join(wal_entry_filename(2)), &d_orphan)
         .await
@@ -2561,30 +2581,19 @@ async fn test_orphan_only_shard_takeover_advances_replay_after_for_empty_disable
     assert_eq!(w2.memtable_stats().await.unwrap().row_count, 0);
     w2.close().await.unwrap();
 
-    // Manifest `replay_after_wal_entry_position` MUST advance >= 3 (past orphan
-    // pos=2) so empty-shard disable (`shard_is_empty`) sees zero unflushed data
-    // past `replay_after` without requiring a dummy user write.
+    // `replay_after_wal_entry_position` must remain 0 because no SSTable was
+    // flushed (strictly preserving SSTable coverage semantics per mem_wal.md).
     let m2 = manifest_store.refresh_latest().await.unwrap().unwrap();
-    assert!(
-        m2.replay_after_wal_entry_position >= 3,
-        "orphan-only takeover must advance replay_after >= 3, got {}",
-        m2.replay_after_wal_entry_position
+    assert_eq!(
+        m2.replay_after_wal_entry_position, 0,
+        "orphan-only takeover without SSTable flush must not mutate replay_after"
     );
     assert!(m2.sstables.is_empty());
-    let tailer = WalTailer::new(Arc::clone(&store), base.clone(), dir_id, shard_id);
-    assert!(
-        tailer
-            .read_entry(m2.replay_after_wal_entry_position + 1)
-            .await
-            .unwrap()
-            .is_none(),
-        "no WAL entries with rows may remain past replay_after on an orphan-only shard"
-    );
+    assert!(m2.wal_entry_position_last_seen >= 3);
 
-    // Case B: Prior writer bridged [pos1=e2 fence, pos2=e1 orphan, pos3=e2 tail]
-    // and crashed BEFORE advancing `replay_after` (still 0). Epoch 3 takeover
-    // skips pos=2 during replay (`skipped_orphans = true`, 0 rows) and MUST
-    // still advance `replay_after` past pos=4 without any user writes.
+    // Case B: Prior writer bridged [pos1=e2 fence, pos2=e1 pipelined orphan,
+    // pos3=e2 tail] and exited with `replay_after = 0`. Epoch 3 takeover skips
+    // pos=2 during replay (0 rows) and preserves `replay_after == 0`.
     let shard_b = Uuid::new_v4();
     let manifest_b = ShardManifestStore::new(Arc::clone(&store), &base, dir_id, shard_b, 0);
     let (e1, _) = manifest_b.claim_epoch(0).await.unwrap();
@@ -2596,7 +2605,8 @@ async fn test_orphan_only_shard_takeover_advances_replay_after_for_empty_disable
         .await
         .unwrap();
     let b_orphan_b = make_batch(&schema, 10, 4, 32);
-    let d_orphan_b = serialize_appender_batches(&[b_orphan_b], e1, None, Some(1)).unwrap();
+    let d_orphan_b =
+        serialize_pipelined_appender_batches(&[b_orphan_b], e1, None, Some(1)).unwrap();
     store
         .put(&wal_dir_b.clone().join(wal_entry_filename(2)), &d_orphan_b)
         .await
@@ -2627,9 +2637,216 @@ async fn test_orphan_only_shard_takeover_advances_replay_after_for_empty_disable
     w3.close().await.unwrap();
 
     let m3 = manifest_b.refresh_latest().await.unwrap().unwrap();
+    assert_eq!(
+        m3.replay_after_wal_entry_position, 0,
+        "takeover skipping orphans without SSTable flush must preserve replay_after == 0"
+    );
+    assert!(m3.sstables.is_empty());
+}
+
+#[tokio::test]
+async fn test_rolling_upgrade_non_pipelined_entry_after_higher_epoch_sentinel_is_replayed() {
+    let (store, base, _) = failing_memory_store().await;
+    let dir_id = "dir_rolling_upgrade";
+    let schema = test_schema();
+
+    // Shard A: Reproduces rolling-upgrade mixed-version sequence where an old
+    // K=1 `WalAppender` (epoch 1, no `mem_wal_pipelined` marker, lacking
+    // post-discovery fence check) pauses before its first append, epoch 2
+    // writes a fence sentinel at pos=1 and exits, and old epoch 1 resumes,
+    // discovers pos=2, and writes an acknowledged entry at pos=2.
+    // Epoch-3 replay MUST NOT drop that acknowledged non-pipelined entry.
+    let shard_old = Uuid::new_v4();
+    let manifest_old = ShardManifestStore::new(Arc::clone(&store), &base, dir_id, shard_old, 0);
+    let (e1, _) = manifest_old.claim_epoch(0).await.unwrap();
+    let (e2, _) = manifest_old.claim_epoch(0).await.unwrap();
+    let wal_dir_old = shard_wal_path(&base, dir_id, &shard_old);
+    let sentinel_e2 = super::serialize_fence_sentinel(e2).unwrap();
+    store
+        .put(
+            &wal_dir_old.clone().join(wal_entry_filename(1)),
+            &sentinel_e2,
+        )
+        .await
+        .unwrap();
+    let old_acked_batch = make_batch(&schema, 1, 5, 32);
+    let old_acked_bytes = serialize_appender_batches(&[old_acked_batch], e1, None, None).unwrap();
+    store
+        .put(
+            &wal_dir_old.clone().join(wal_entry_filename(2)),
+            &old_acked_bytes,
+        )
+        .await
+        .unwrap();
+
+    let w3_old = ShardWriter::open(
+        Arc::clone(&store),
+        base.clone(),
+        "memory:///",
+        ShardWriterConfig {
+            shard_id: shard_old,
+            dir_id: dir_id.to_string(),
+            durable_write: true,
+            max_wal_flush_interval: Some(Duration::from_millis(20)),
+            ..Default::default()
+        },
+        Arc::clone(&schema),
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert_eq!(w3_old.epoch(), 3);
+    assert_eq!(
+        w3_old.memtable_stats().await.unwrap().row_count,
+        5,
+        "rolling-upgrade non-pipelined entry at pos=2 must be replayed, not dropped"
+    );
+    w3_old.close().await.unwrap();
+
+    // Shard B: Same positions and epochs, EXCEPT pos=2 carries
+    // `mem_wal_pipelined = true` (from a K>1 pipelined writer). Epoch-3 replay
+    // MUST skip that unacknowledged pipelined orphan.
+    let shard_pipe = Uuid::new_v4();
+    let manifest_pipe = ShardManifestStore::new(Arc::clone(&store), &base, dir_id, shard_pipe, 0);
+    let (pe1, _) = manifest_pipe.claim_epoch(0).await.unwrap();
+    let (pe2, _) = manifest_pipe.claim_epoch(0).await.unwrap();
+    let wal_dir_pipe = shard_wal_path(&base, dir_id, &shard_pipe);
+    let sentinel_pe2 = super::serialize_fence_sentinel(pe2).unwrap();
+    store
+        .put(
+            &wal_dir_pipe.clone().join(wal_entry_filename(1)),
+            &sentinel_pe2,
+        )
+        .await
+        .unwrap();
+    let orphan_batch = make_batch(&schema, 1, 5, 32);
+    let orphan_bytes =
+        serialize_pipelined_appender_batches(&[orphan_batch], pe1, None, Some(1)).unwrap();
+    store
+        .put(
+            &wal_dir_pipe.clone().join(wal_entry_filename(2)),
+            &orphan_bytes,
+        )
+        .await
+        .unwrap();
+
+    let w3_pipe = ShardWriter::open(
+        Arc::clone(&store),
+        base.clone(),
+        "memory:///",
+        ShardWriterConfig {
+            shard_id: shard_pipe,
+            dir_id: dir_id.to_string(),
+            durable_write: true,
+            max_wal_flush_interval: Some(Duration::from_millis(20)),
+            ..Default::default()
+        },
+        Arc::clone(&schema),
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert_eq!(w3_pipe.epoch(), 3);
+    assert_eq!(
+        w3_pipe.memtable_stats().await.unwrap().row_count,
+        0,
+        "pipelined lower-epoch orphan at pos=2 must be skipped"
+    );
+    w3_pipe.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_custom_gc_pruned_boundary_allows_non_pipelined_replay_and_fails_closed_on_pipelined()
+{
+    use lance_index::mem_wal::ShardManifest;
+
+    let (store, base, _) = failing_memory_store().await;
+    let dir_id = "dir_gc_pruned_anchor";
+    let schema = test_schema();
+
+    // Shard A: Custom GC deleted `<= replay_after (2)`, leaving a normal
+    // non-pipelined entry at pos=3. Replay must succeed identically to K=1.
+    let shard_k1 = Uuid::new_v4();
+    let manifest_k1 = ShardManifestStore::new(Arc::clone(&store), &base, dir_id, shard_k1, 0);
+    let (e1, _) = manifest_k1.claim_epoch(0).await.unwrap();
+    manifest_k1
+        .commit_update(e1, |current| ShardManifest {
+            version: current.next_version(),
+            replay_after_wal_entry_position: 2,
+            wal_entry_position_last_seen: 2,
+            ..current.clone()
+        })
+        .await
+        .unwrap();
+    let wal_dir_k1 = shard_wal_path(&base, dir_id, &shard_k1);
+    let b3 = make_batch(&schema, 1, 4, 32);
+    let d3 = serialize_appender_batches(&[b3], e1, None, Some(1)).unwrap();
+    store
+        .put(&wal_dir_k1.clone().join(wal_entry_filename(3)), &d3)
+        .await
+        .unwrap();
+
+    let w_k1 = ShardWriter::open(
+        Arc::clone(&store),
+        base.clone(),
+        "memory:///",
+        ShardWriterConfig {
+            shard_id: shard_k1,
+            dir_id: dir_id.to_string(),
+            durable_write: true,
+            max_wal_flush_interval: Some(Duration::from_millis(20)),
+            ..Default::default()
+        },
+        Arc::clone(&schema),
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert_eq!(w_k1.memtable_stats().await.unwrap().row_count, 4);
+    w_k1.close().await.unwrap();
+
+    // Shard B: Custom GC deleted `<= replay_after (2)`, leaving a `pipelined`
+    // entry at pos=3. Without an epoch anchor <= 2, replay MUST fail closed.
+    let shard_pipe = Uuid::new_v4();
+    let manifest_pipe = ShardManifestStore::new(Arc::clone(&store), &base, dir_id, shard_pipe, 0);
+    let (pe1, _) = manifest_pipe.claim_epoch(0).await.unwrap();
+    manifest_pipe
+        .commit_update(pe1, |current| ShardManifest {
+            version: current.next_version(),
+            replay_after_wal_entry_position: 2,
+            wal_entry_position_last_seen: 2,
+            ..current.clone()
+        })
+        .await
+        .unwrap();
+    let wal_dir_pipe = shard_wal_path(&base, dir_id, &shard_pipe);
+    let pb3 = make_batch(&schema, 1, 4, 32);
+    let pd3 = serialize_pipelined_appender_batches(&[pb3], pe1, None, Some(1)).unwrap();
+    store
+        .put(&wal_dir_pipe.clone().join(wal_entry_filename(3)), &pd3)
+        .await
+        .unwrap();
+
+    let err = ShardWriter::open(
+        Arc::clone(&store),
+        base.clone(),
+        "memory:///",
+        ShardWriterConfig {
+            shard_id: shard_pipe,
+            dir_id: dir_id.to_string(),
+            durable_write: true,
+            max_wal_flush_interval: Some(Duration::from_millis(20)),
+            ..Default::default()
+        },
+        Arc::clone(&schema),
+        vec![],
+    )
+    .await
+    .err()
+    .expect("missing epoch anchor with pipelined entry at pos=3 must fail closed");
     assert!(
-        m3.replay_after_wal_entry_position >= 4,
-        "takeover after crashed bridge must advance replay_after >= 4, got {}",
-        m3.replay_after_wal_entry_position
+        err.to_string()
+            .contains("earlier epoch anchors were removed"),
+        "expected missing anchor error, got: {err}"
     );
 }
