@@ -190,6 +190,15 @@ pub(crate) struct TrainingScanOptions {
     io_buffer_size: Option<u64>,
 }
 
+impl TrainingScanOptions {
+    pub(crate) fn with_expected_rows(expected_rows: u64) -> Self {
+        Self {
+            expected_rows: Some(expected_rows),
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct ValueSortedTrainingBounds {
     mem_pool_size: Option<u64>,
@@ -1263,14 +1272,16 @@ pub(crate) fn fragment_pruning_has_file_size(index: &IndexMetadata) -> bool {
     })
 }
 
-pub(crate) async fn open_scalar_index_for_pruning(
+/// Open a query-visible segment from a verified listing, reusing the stored
+/// snapshot metadata to resolve fragment-reuse translation.
+pub(crate) async fn open_scalar_index_from_metadata(
     dataset: &Dataset,
     column: &str,
     index: &IndexMetadata,
     stored: &[IndexMetadata],
     shared: Option<&IndexReadSchedulers>,
+    metrics: &dyn MetricsCollector,
 ) -> Result<Arc<dyn ScalarIndex>> {
-    let metrics = &NoOpMetricsCollector;
     let resolved = super::frag_reuse::open_row_id_remapping_from_metadata(
         dataset,
         index,

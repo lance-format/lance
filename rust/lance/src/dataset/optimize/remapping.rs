@@ -41,6 +41,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
 
+mod zone_repair;
+
 pub use lance_table_runtime::optimize::remapping::{
     IgnoreRemap, IndexRemapper, RemapResult, RemappedIndex, transpose_row_addrs,
     transpose_row_ids_from_digest,
@@ -172,6 +174,31 @@ async fn remap_index(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
 
     if !should_remap {
         return Ok(());
+    }
+
+    if zone_repair::supports_repair(&curr_index_meta)
+        && let Some(bitmap) = &bitmap_after_remap
+    {
+        let live_coverage = bitmap & dataset.fragment_bitmap().as_ref();
+        let destinations: RoaringBitmap = frag_reuse_index
+            .details
+            .versions
+            .iter()
+            .filter(|version| baseline_version <= version.dataset_version)
+            .flat_map(|version| version.groups.iter())
+            .flat_map(|group| group.new_frags.iter())
+            .map(|fragment| fragment.id as u32)
+            .collect();
+        if Box::pin(zone_repair::repair_v0_segment(
+            dataset,
+            &curr_index_meta,
+            &live_coverage,
+            &destinations,
+        ))
+        .await?
+        {
+            return Ok(());
+        }
     }
 
     if let Some(bitmap) = &mut bitmap_after_remap
@@ -796,6 +823,21 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
                 "index {index_id} not found in manifest; it may have been concurrently dropped"
             ))
         })?;
+    if zone_repair::supports_repair(&curr_index_meta) {
+        let existing: Vec<_> = stored
+            .iter()
+            .filter(|index| index.name == curr_index_meta.name)
+            .cloned()
+            .collect();
+        Box::pin(zone_repair::repair_lifted_segment(
+            dataset,
+            &curr_index_meta,
+            &ledger,
+            &existing,
+        ))
+        .await?;
+        return Ok(());
+    }
     // Eligibility is decided at the plan level, before any file is read: a
     // segment the reader derives no coverage for is skipped when it will be
     // replaced anyway (withdrawn, superseded) or cannot be translated by
@@ -1092,6 +1134,7 @@ pub async fn remap_column_index(
             index_name
         )));
     }
+    let zoned_repair = tagged && segments.iter().all(zone_repair::supports_repair);
     for index in &segments {
         // The real question is "does this index belong to this column",
         // i.e. its one keyed field is `field.id`. Carried fields are
@@ -1142,6 +1185,14 @@ pub async fn remap_column_index(
             remap_index(dataset, &index.uuid).await?;
         }
     }
+    if zoned_repair {
+        Box::pin(zone_repair::repair_tagged_destinations(
+            dataset,
+            &index_name,
+            zone_repair::MAX_TRAINING_ROWS,
+        ))
+        .await?;
+    }
     Ok(())
 }
 
@@ -1162,6 +1213,121 @@ mod tests {
     use lance_index::scalar::ScalarIndexParams;
     use roaring::RoaringBitmap;
     use rstest::rstest;
+
+    #[rstest]
+    #[case::bloom_over_budget(IndexType::BloomFilter, 1_000_001, false)]
+    #[case::zonemap_over_budget(IndexType::ZoneMap, 1_000_001, false)]
+    #[case::zonemap_unbounded_endpoints(IndexType::ZoneMap, 2, true)]
+    #[tokio::test]
+    async fn zone_repair_defers_unbounded_v0_training(
+        #[case] index_type: IndexType,
+        #[case] half: usize,
+        #[case] variable_width: bool,
+    ) {
+        use crate::dataset::WriteMode;
+        use arrow_array::{ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StringArray};
+        use arrow_schema::{Field, Schema};
+
+        let make_batch = |rows: usize| {
+            let keys: ArrayRef = if variable_width {
+                Arc::new(StringArray::from_iter_values(
+                    (0..rows).map(|i| format!("{i:04096}")),
+                ))
+            } else {
+                Arc::new(Int32Array::from_iter_values(0..rows as i32))
+            };
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "i",
+                keys.data_type().clone(),
+                false,
+            )]));
+            RecordBatch::try_new(schema, vec![keys]).unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let batch = make_batch(2 * half);
+        Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            uri,
+            Some(WriteParams {
+                max_rows_per_file: 2 * half,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            uri,
+            Some(WriteParams {
+                mode: WriteMode::Append,
+                max_rows_per_file: half,
+                max_rows_per_group: half,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let kept_id = dataset.fragments()[0].id;
+        dataset
+            .create_index(
+                &["i"],
+                index_type,
+                None,
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 2 * half,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.fragments().len(), 2);
+        assert_eq!(dataset.fragments()[0].id, kept_id);
+        let before = dataset.load_index_by_name("i_idx").await.unwrap().unwrap();
+        let history = dataset
+            .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(history.index_version, 0);
+        dataset.table_state.object_store.io_stats_incremental();
+        Box::pin(remap_column_index(&mut dataset, &["i"], None))
+            .await
+            .unwrap();
+        let reads = dataset.table_state.object_store.io_stats_incremental();
+        assert!(
+            reads
+                .requests
+                .iter()
+                .all(|request| dataset.fragments().iter().all(|frag| frag
+                    .files
+                    .iter()
+                    .all(|file| !request.path.as_ref().ends_with(&file.path))))
+        );
+        let after = dataset.load_index_by_name("i_idx").await.unwrap().unwrap();
+        assert_eq!(after.uuid, before.uuid);
+        assert_eq!(after.dataset_version, before.dataset_version);
+        cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+        assert_eq!(
+            dataset
+                .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+                .await
+                .unwrap()
+                .unwrap()
+                .uuid,
+            history.uuid
+        );
+    }
 
     #[rstest]
     #[case::bloom_filter(IndexType::BloomFilter)]
@@ -1290,6 +1456,18 @@ mod tests {
         );
         let remapped = &dataset.load_indices_by_name("i_idx").await.unwrap()[0];
         assert_eq!(remapped.fragment_bitmap.as_ref(), Some(&indexed_fragments));
+        if index_type == IndexType::BloomFilter {
+            assert!(
+                crate::index::frag_reuse::open_row_id_remapping(
+                    &dataset,
+                    remapped,
+                    &NoOpMetricsCollector,
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+        }
         let remapped_params = dataset
             .open_scalar_index("i", &remapped.uuid, &NoOpMetricsCollector)
             .await
@@ -2558,26 +2736,37 @@ mod tests {
             assert!(plan.contains("ScalarIndexQuery"), "{plan}");
         }
 
-        /// A segment whose index type cannot be remapped is kept as it is on
-        /// a tagged table (queries keep translating through the reuse index),
-        /// never dropped the way the compaction path withdraws it.
+        /// Direct summaries cover a rewritten segment's whole contribution,
+        /// so the tagged trim can remove the original and its mapping.
         #[tokio::test]
         #[serial_test::serial(frag_reuse_maintenance)]
-        async fn non_remappable_segment_is_kept_on_tagged_table() {
+        async fn zone_repair_replaces_a_fully_retired_segment_at_trim() {
             let dataset = reader_tests::fixture_with_index(IndexType::ZoneMap).await;
             let mut dataset = append_two_fragments(dataset).await;
             reserve_fragments(&mut dataset, 40).await;
             let mut dataset = commit_stable_partition(dataset, &[0, 1], 10).await;
 
             let before = stored_index(&dataset, "i_idx").await;
-            let version = dataset.manifest.version;
             remap_column_index(&mut dataset, &["i"], Some("i_idx".into()))
                 .await
                 .unwrap();
-            assert_eq!(dataset.manifest.version, version, "nothing to commit");
+            let staged = segments_named(&dataset, "i_idx").await;
+            assert_eq!(staged.len(), 2);
+            assert!(staged.iter().any(|segment| segment.uuid == before.uuid));
+            cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+            assert!(
+                dataset
+                    .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
             let after = stored_index(&dataset, "i_idx").await;
-            assert_eq!(after.uuid, before.uuid);
-            assert_eq!(after.fragment_bitmap, before.fragment_bitmap);
+            assert_ne!(after.uuid, before.uuid);
+            assert_eq!(
+                after.fragment_bitmap,
+                Some(RoaringBitmap::from_iter([10, 11]))
+            );
             assert_eq!(sorted_values(&dataset, Some("i = 5")).await, vec![5]);
             assert_eq!(
                 sorted_values(&dataset, None).await,
@@ -3613,6 +3802,14 @@ mod tests {
         /// file while its stored bitmap is swapped to the destination; without
         /// it the segment is remapped eagerly under v0.
         async fn v0_compacted_fixture(uri: &str, defer: bool) -> Dataset {
+            v0_compacted_fixture_with_index(uri, defer, IndexType::Scalar).await
+        }
+
+        async fn v0_compacted_fixture_with_index(
+            uri: &str,
+            defer: bool,
+            index_type: IndexType,
+        ) -> Dataset {
             use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
             let dataset = lance_datagen::gen_batch()
                 .col("i", lance_datagen::array::step::<Int32Type>())
@@ -3624,7 +3821,7 @@ mod tests {
             dataset
                 .create_index(
                     &["i"],
-                    IndexType::Scalar,
+                    index_type,
                     Some("i_idx".into()),
                     &ScalarIndexParams::default(),
                     false,
@@ -3643,6 +3840,234 @@ mod tests {
             .await
             .unwrap();
             dataset
+        }
+
+        #[rstest::rstest]
+        #[case::zonemap(IndexType::ZoneMap)]
+        #[case::bloom_filter(IndexType::BloomFilter)]
+        #[tokio::test]
+        #[serial_test::serial(frag_reuse_maintenance)]
+        async fn zone_repair_eager_compaction_keeps_untouched_coverage(
+            #[case] index_type: IndexType,
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let uri = dir.path().to_str().unwrap();
+            let mut dataset =
+                Box::pin(v0_compacted_fixture_with_index(uri, false, index_type)).await;
+            assert!(legacy_versions(&dataset).await.is_empty());
+            let before = stored_index(&dataset, "i_idx").await;
+            let unchanged = RoaringBitmap::from_iter([0, 1]);
+            let rewritten = dataset.fragment_bitmap().as_ref() - &unchanged;
+            assert_eq!(rewritten.len(), 1);
+            assert_eq!(
+                before.fragment_bitmap.as_ref().unwrap() & dataset.fragment_bitmap().as_ref(),
+                unchanged,
+            );
+            Box::pin(dataset.optimize_indices(&lance_index::optimize::OptimizeOptions::append()))
+                .await
+                .unwrap();
+            let after = segments_named(&dataset, "i_idx").await;
+            assert!(after.iter().any(|segment| segment.uuid == before.uuid));
+            assert!(after.iter().any(|segment| segment.uuid != before.uuid
+                && segment.fragment_bitmap.as_ref() == Some(&rewritten)));
+            assert_index_matches_scan(&fresh(uri).await, (0..8).chain(100..104)).await;
+        }
+
+        #[rstest::rstest]
+        #[case::zonemap(IndexType::ZoneMap)]
+        #[case::bloom_filter(IndexType::BloomFilter)]
+        #[tokio::test]
+        #[serial_test::serial(frag_reuse_maintenance)]
+        async fn zone_repair_reuses_unaffected_data_after_lifting_v0(
+            #[case] index_type: IndexType,
+            #[values(false, true)] advanced_bitmap: bool,
+            #[values(false, true)] direct_destination: bool,
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let uri = dir.path().to_str().unwrap();
+            let dataset = Box::pin(v0_compacted_fixture_with_index(uri, true, index_type)).await;
+            let legacy = legacy_versions(&dataset).await;
+            let destination = v0_destination(&legacy[0]);
+            let (mut dataset, _) = Box::pin(upgrade_via_unindexed_partition(dataset)).await;
+            let original = stored_index(&dataset, "i_idx").await;
+            if direct_destination {
+                let staged = dataset
+                    .create_index_builder(&["i"], index_type, &ScalarIndexParams::default())
+                    .name("i_idx".into())
+                    .replace(true)
+                    .fragments(vec![destination])
+                    .execute_uncommitted()
+                    .await
+                    .unwrap();
+                dataset
+                    .commit_existing_index_segments("i_idx", "i", vec![staged])
+                    .await
+                    .unwrap();
+            }
+            if advanced_bitmap {
+                let mut indices = dataset
+                    .table_view()
+                    .to_table()
+                    .load_index_metadata()
+                    .await
+                    .unwrap()
+                    .as_ref()
+                    .clone();
+                let source = indices
+                    .iter_mut()
+                    .find(|idx| idx.uuid == original.uuid)
+                    .unwrap();
+                source.fragment_bitmap = Some([0, 1, destination].into_iter().collect());
+                source.dataset_version = legacy[0].dataset_version;
+                crate::index::frag_reuse_reader::tests::persist_fixture(&mut dataset, indices)
+                    .await;
+            }
+            let before = segments_named(&dataset, "i_idx").await;
+            let untouched_files: Vec<_> = dataset
+                .fragments()
+                .iter()
+                .filter(|fragment| matches!(fragment.id, 0 | 1))
+                .flat_map(|fragment| fragment.files.iter().map(|file| file.path.clone()))
+                .collect();
+            assert_eq!(untouched_files.len(), 2);
+            dataset.table_state.object_store.io_stats_incremental();
+            remap_column_index(&mut dataset, &["i"], Some("i_idx".into()))
+                .await
+                .unwrap();
+            let repair_io = dataset.table_state.object_store.io_stats_incremental();
+            for request in repair_io.requests {
+                assert!(
+                    untouched_files
+                        .iter()
+                        .all(|file| !request.path.as_ref().ends_with(file)),
+                    "repair reread untouched file {}",
+                    request.path
+                );
+            }
+            let after = segments_named(&dataset, "i_idx").await;
+            assert!(!after.iter().any(|segment| segment.uuid == original.uuid));
+            assert_eq!(after.len(), before.len());
+            assert!(
+                before
+                    .iter()
+                    .filter(|segment| segment.uuid != original.uuid)
+                    .all(|sibling| after.iter().any(|segment| segment.uuid == sibling.uuid))
+            );
+            cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+            assert!(legacy_versions(&dataset).await.is_empty());
+            assert_index_matches_scan(&fresh(uri).await, (0..8).chain(100..104)).await;
+        }
+
+        #[rstest::rstest]
+        #[case::zonemap(IndexType::ZoneMap)]
+        #[case::bloom_filter(IndexType::BloomFilter)]
+        #[tokio::test]
+        #[serial_test::serial(frag_reuse_maintenance)]
+        async fn zone_repair_settles_a_partition_one_destination_at_a_time(
+            #[case] index_type: IndexType,
+            #[values(false, true)] newer_sibling: bool,
+        ) {
+            use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+
+            let dir = tempfile::tempdir().unwrap();
+            let uri = dir.path().to_str().unwrap();
+            let mut dataset = lance_datagen::gen_batch()
+                .col("i", lance_datagen::array::step::<Int32Type>())
+                .into_dataset(uri, FragmentCount::from(4), FragmentRowCount::from(4))
+                .await
+                .unwrap();
+            let params = ScalarIndexParams::default();
+            for fragments in [vec![0, 2], vec![1, 3]] {
+                let segment = dataset
+                    .create_index_builder(&["i"], index_type, &params)
+                    .name("i_idx".into())
+                    .replace(true)
+                    .fragments(fragments)
+                    .execute_uncommitted()
+                    .await
+                    .unwrap();
+                dataset
+                    .commit_existing_index_segments("i_idx", "i", vec![segment])
+                    .await
+                    .unwrap();
+            }
+            let originals = segments_named(&dataset, "i_idx").await;
+            assert_eq!(originals.len(), 2);
+            reserve_fragments(&mut dataset, 20).await;
+            let mut dataset = commit_stable_partition(dataset, &[0, 1], 10).await;
+            if newer_sibling {
+                let mut indices = crate::index::loading::load_all_indices(&dataset)
+                    .await
+                    .unwrap()
+                    .as_ref()
+                    .clone();
+                let sibling = indices
+                    .iter_mut()
+                    .find(|index| index.uuid == originals[1].uuid)
+                    .unwrap();
+                sibling.index_version = i32::MAX;
+                let sibling_id = sibling.uuid.to_string();
+                reader_tests::persist_fixture(&mut dataset, indices).await;
+                let before = dataset.version_id();
+                dataset.table_state.object_store.io_stats_incremental();
+                remap_column_index(&mut dataset, &["i"], Some("i_idx".into()))
+                    .await
+                    .unwrap();
+                let reads = dataset.table_state.object_store.io_stats_incremental();
+                assert!(
+                    reads
+                        .requests
+                        .iter()
+                        .all(|r| !r.path.as_ref().contains(&sibling_id))
+                );
+                assert_eq!(dataset.version_id(), before);
+                return;
+            }
+            let first_rows = dataset
+                .get_fragment(10)
+                .unwrap()
+                .metadata()
+                .physical_rows
+                .unwrap();
+            Box::pin(super::super::zone_repair::repair_tagged_destinations(
+                &mut dataset,
+                "i_idx",
+                first_rows as u64,
+            ))
+            .await
+            .unwrap();
+            let first = segments_named(&dataset, "i_idx").await;
+            let direct = first
+                .iter()
+                .find(|segment| originals.iter().all(|old| segment.uuid != old.uuid))
+                .unwrap();
+            assert_eq!(direct.fragment_bitmap, Some(RoaringBitmap::from_iter([10])));
+            cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+            assert!(
+                dataset
+                    .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            remap_column_index(&mut dataset, &["i"], Some("i_idx".into()))
+                .await
+                .unwrap();
+            cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+            assert!(
+                dataset
+                    .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let after = segments_named(&dataset, "i_idx").await;
+            assert!(
+                originals
+                    .iter()
+                    .all(|old| after.iter().any(|new| new.uuid == old.uuid))
+            );
+            assert_index_matches_scan(&fresh(uri).await, 0..16).await;
         }
 
         /// The lifted v0 versions the reuse entry still carries (none once
