@@ -18,6 +18,7 @@ mod dataset_geo;
 mod dataset_index;
 mod dataset_io;
 mod dataset_json;
+mod dataset_map_lookup;
 mod dataset_memory_switch;
 mod dataset_merge_update;
 mod dataset_migrations;
