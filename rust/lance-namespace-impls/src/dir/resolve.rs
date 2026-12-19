@@ -39,7 +39,7 @@ impl DirectoryNamespace {
             .write_manifest_ns
             .get_or_try_init(|| async {
                 manifest::ManifestNamespace::from_directory(
-                    self.manifest_root.clone(),
+                    self.resolved_root.clone(),
                     self.storage_options.clone(),
                     self.session.clone(),
                     self.object_store.clone(),
@@ -77,7 +77,7 @@ impl DirectoryNamespace {
             .manifest_ns
             .get_or_try_init(|| async {
                 manifest::ManifestNamespace::open_from_directory(
-                    self.manifest_root.clone(),
+                    self.resolved_root.clone(),
                     self.storage_options.clone(),
                     self.session.clone(),
                     self.object_store.clone(),
@@ -308,13 +308,17 @@ impl DirectoryNamespace {
             .unwrap_or_else(|| "table id '<unknown>'".to_string())
     }
 
+    /// The URI to open the table `id` at. Unlike the location `describe_table`
+    /// returns, it does not follow the current directory when the root is relative.
     pub(super) async fn resolve_table_location(&self, id: &Option<Vec<String>>) -> Result<String> {
         let mut describe_req = DescribeTableRequest::new();
         describe_req.id = id.clone();
         describe_req.load_detailed_metadata = Some(false);
 
         // Use internal impl to avoid counting this as an external API call
-        let describe_resp = self.describe_table_impl(describe_req).await?;
+        let describe_resp = self
+            .describe_table_impl(describe_req, &self.resolved_root)
+            .await?;
 
         describe_resp.location.ok_or_else(|| {
             lance_core::Error::from(NamespaceError::TableNotFound {
@@ -771,8 +775,21 @@ impl DirectoryNamespace {
         Ok(dataset)
     }
 
+    /// The location returned to callers for a root table, under the root as given.
+    ///
+    /// Open the table at [`Self::table_open_uri`] instead: with a relative root
+    /// this one names another table after a change of directory.
     pub(super) fn table_full_uri(&self, table_name: &str) -> String {
-        format!("{}/{}.lance", self.root, table_name)
+        Self::table_uri_under(&self.root, table_name)
+    }
+
+    /// The URI to open a root table at, under the root resolved at build time.
+    pub(super) fn table_open_uri(&self, table_name: &str) -> String {
+        Self::table_uri_under(&self.resolved_root, table_name)
+    }
+
+    pub(super) fn table_uri_under(root: &str, table_name: &str) -> String {
+        format!("{root}/{table_name}.lance")
     }
 
     /// Get the object store path for a table (relative to base_path)

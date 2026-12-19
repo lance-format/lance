@@ -24,19 +24,20 @@ use lance_io::object_store::{ObjectStoreParams, ObjectStoreRegistry, uri_to_url}
 use lance_linalg::distance::MetricType;
 use lance_namespace::error::{ErrorCode, NamespaceError};
 use lance_namespace::models::{
-    BatchDeleteTableVersionsRequest, BatchDeleteTableVersionsResponse, CountTableRowsRequest,
-    CreateNamespaceRequest, CreateNamespaceResponse, CreateTableBranchRequest,
-    CreateTableIndexRequest, CreateTableRequest, CreateTableResponse, CreateTableTagRequest,
-    CreateTableVersionRequest, CreateTableVersionResponse, DeclareTableRequest,
-    DeclareTableResponse, DeleteFromTableRequest, DeleteTableBranchRequest, DeleteTableTagRequest,
-    DescribeNamespaceRequest, DescribeNamespaceResponse, DescribeTableRequest,
-    DescribeTableResponse, DescribeTableVersionRequest, DescribeTableVersionResponse,
-    DropNamespaceRequest, DropNamespaceResponse, DropTableRequest, DropTableResponse,
-    GetTableTagVersionRequest, InsertIntoTableRequest, JsonArrowDataType, JsonArrowField,
-    JsonArrowSchema, ListNamespacesRequest, ListNamespacesResponse, ListTableBranchesRequest,
-    ListTableTagsRequest, ListTableVersionsRequest, ListTableVersionsResponse, ListTablesRequest,
-    ListTablesResponse, NamespaceExistsRequest, QueryTableRequest, QueryTableRequestColumns,
-    TableExistsRequest, TableVersion, UpdateTableRequest, UpdateTableTagRequest,
+    AlterTableDropColumnsRequest, BatchDeleteTableVersionsRequest,
+    BatchDeleteTableVersionsResponse, CountTableRowsRequest, CreateNamespaceRequest,
+    CreateNamespaceResponse, CreateTableBranchRequest, CreateTableIndexRequest, CreateTableRequest,
+    CreateTableResponse, CreateTableTagRequest, CreateTableVersionRequest,
+    CreateTableVersionResponse, DeclareTableRequest, DeclareTableResponse, DeleteFromTableRequest,
+    DeleteTableBranchRequest, DeleteTableTagRequest, DescribeNamespaceRequest,
+    DescribeNamespaceResponse, DescribeTableRequest, DescribeTableResponse,
+    DescribeTableVersionRequest, DescribeTableVersionResponse, DropNamespaceRequest,
+    DropNamespaceResponse, DropTableRequest, DropTableResponse, GetTableTagVersionRequest,
+    InsertIntoTableRequest, JsonArrowDataType, JsonArrowField, JsonArrowSchema,
+    ListNamespacesRequest, ListNamespacesResponse, ListTableBranchesRequest, ListTableTagsRequest,
+    ListTableVersionsRequest, ListTableVersionsResponse, ListTablesRequest, ListTablesResponse,
+    NamespaceExistsRequest, QueryTableRequest, QueryTableRequestColumns, TableExistsRequest,
+    TableVersion, UpdateTableRequest, UpdateTableTagRequest,
 };
 use lance_namespace::schema::convert_json_arrow_schema;
 use lance_table::io::commit::{ManifestNamingScheme, VERSIONS_DIR};

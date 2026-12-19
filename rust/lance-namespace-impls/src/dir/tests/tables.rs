@@ -947,9 +947,10 @@ async fn test_drop_table_with_relative_root_ignores_concurrent_chdir() {
     assert!(second.join("db").join("t.lance").join("sentinel").exists());
 }
 
-/// A change of directory before the first write must not move the namespace:
-/// the catalog is opened lazily on that write, and with a relative root it was
-/// opened under the new directory while drops stayed under the old one.
+/// A change of directory before the first write must not move the namespace.
+/// With a relative root, the catalog, the drops and every table the namespace
+/// opens must stay under the build-time directory, also when the new directory
+/// holds a table of the same name.
 #[tokio::test]
 async fn test_relative_root_stays_put_after_chdir_before_first_write() {
     struct RestoreDir(std::path::PathBuf);
@@ -959,43 +960,103 @@ async fn test_relative_root_stays_put_after_chdir_before_first_write() {
         }
     }
 
+    let id = Some(vec!["t".to_string()]);
+    let create_request = || CreateTableRequest {
+        id: id.clone(),
+        ..Default::default()
+    };
+    let ipc_data = bytes::Bytes::from(create_non_empty_test_ipc_data());
+
     let temp_dir = TempStdDir::default();
-    let first = temp_dir.join("a");
     let second = temp_dir.join("b");
-    std::fs::create_dir_all(&first).unwrap();
-    let other_sentinel = second.join("db").join("t.lance").join("sentinel");
-    std::fs::create_dir_all(other_sentinel.parent().unwrap()).unwrap();
-    std::fs::write(&other_sentinel, b"keep").unwrap();
+    let other_root = second.join("db");
+    std::fs::create_dir_all(&other_root).unwrap();
+    DirectoryNamespaceBuilder::new(other_root.to_str().unwrap())
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap()
+        .create_table(create_request(), ipc_data.clone())
+        .await
+        .unwrap();
 
     // Restored before `temp_dir` is removed, since it is dropped first.
     let _restore = RestoreDir(std::env::current_dir().unwrap());
-    std::env::set_current_dir(&first).unwrap();
-    let namespace = DirectoryNamespaceBuilder::new("db")
-        .session(Arc::new(Session::default()))
-        .build()
-        .await
-        .unwrap();
-    // The root is kept as given, so the locations the namespace returns do not change.
-    assert_eq!(namespace.root, "db");
-    std::env::set_current_dir(&second).unwrap();
+    for manifest_enabled in [true, false] {
+        let first = temp_dir.join(format!("a_{manifest_enabled}"));
+        std::fs::create_dir_all(&first).unwrap();
+        std::env::set_current_dir(&first).unwrap();
+        let namespace = DirectoryNamespaceBuilder::new("db")
+            .session(Arc::new(Session::default()))
+            .manifest_enabled(manifest_enabled)
+            .build()
+            .await
+            .unwrap();
+        std::env::set_current_dir(&second).unwrap();
 
-    let mut create = CreateTableRequest::new();
-    create.id = Some(vec!["t".to_string()]);
-    let ipc_data = create_test_ipc_data(&create_test_schema());
-    namespace
-        .create_table(create, bytes::Bytes::from(ipc_data))
-        .await
-        .unwrap();
-    assert!(first.join("db").join("__manifest").exists());
-    assert!(first.join("db").join("t.lance").exists());
+        namespace
+            .create_table(create_request(), ipc_data.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            first.join("db").join("__manifest").exists(),
+            manifest_enabled
+        );
+        assert!(first.join("db").join("t.lance").exists());
 
-    let mut drop = DropTableRequest::new();
-    drop.id = Some(vec!["t".to_string()]);
-    namespace.drop_table(drop).await.unwrap();
+        namespace
+            .delete_from_table(DeleteFromTableRequest {
+                id: id.clone(),
+                predicate: "id = 1".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        namespace
+            .alter_table_drop_columns(AlterTableDropColumnsRequest {
+                id: id.clone(),
+                columns: vec!["name".to_string()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let table = Dataset::open(first.join("db").join("t.lance").to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(table.count_rows(None).await.unwrap(), 1);
+        assert_eq!(table.schema().fields.len(), 1);
 
-    assert!(!first.join("db").join("t.lance").exists());
-    assert!(!second.join("db").join("__manifest").exists());
-    assert!(other_sentinel.exists());
+        // The root is kept as given, so the location returned does not change,
+        // but the metadata comes from the table the namespace created.
+        let described = namespace
+            .describe_table(DescribeTableRequest {
+                id: id.clone(),
+                load_detailed_metadata: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(described.location.as_deref(), Some("db/t.lance"));
+        assert_eq!(described.version, Some(table.version().version as i64));
+
+        namespace
+            .drop_table(DropTableRequest {
+                id: id.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!first.join("db").join("t.lance").exists());
+
+        // The table of the same name under the new directory is untouched.
+        assert!(!other_root.join("__manifest").exists());
+        let other = Dataset::open(other_root.join("t.lance").to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(other.version().version, 1);
+        assert_eq!(other.count_rows(None).await.unwrap(), 2);
+        assert_eq!(other.schema().fields.len(), 2);
+    }
 }
 
 /// A `~` root names the home directory, as it does for the store, so the
@@ -1013,7 +1074,7 @@ async fn test_tilde_root_opens_the_catalog_under_the_home_directory() {
 
     let expected = Url::from_directory_path(home.join("lance-ns-tilde-test")).unwrap();
     assert_eq!(
-        namespace.manifest_root,
+        namespace.resolved_root,
         expected.as_str().trim_end_matches('/')
     );
     assert_eq!(namespace.root, "~/lance-ns-tilde-test");
