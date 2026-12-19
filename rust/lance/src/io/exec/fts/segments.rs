@@ -305,6 +305,22 @@ pub async fn open_fts_segments(
     open_fts_segments_with_partitions(dataset, column, segments, None, metrics).await
 }
 
+/// Resolve per-segment row coverage for FTS segments in their shared identity domain.
+pub(super) async fn resolve_fts_segment_coverage(
+    dataset: &Dataset,
+    segments: &[IndexMetadata],
+) -> Result<Option<SegmentCoverage>> {
+    let segment_refs = segments.iter().collect::<Vec<_>>();
+    // Without stable row ids, even segments written with a row-id label store
+    // addresses. Restrict those hits to the fragments each segment still covers.
+    let row_domain = if fts_segments_are_address_domain(dataset, segments)? {
+        SegmentRowDomain::RowAddress
+    } else {
+        SegmentRowDomain::RowId
+    };
+    SegmentCoverage::resolve(dataset, &segment_refs, row_domain).await
+}
+
 /// Like [`open_fts_segments`], optionally scoping individual segments to an
 /// explicit non-empty subset of physical postings-partition IDs.
 pub(super) async fn open_fts_segments_with_partitions(
@@ -314,15 +330,7 @@ pub(super) async fn open_fts_segments_with_partitions(
     partition_scopes: Option<&BTreeMap<Uuid, Vec<u64>>>,
     metrics: &dyn MetricsCollector,
 ) -> Result<Vec<Arc<InvertedIndex>>> {
-    let segment_refs = segments.iter().collect::<Vec<_>>();
-    // Without stable row ids, even segments written with a row-id label store
-    // addresses. Restrict those hits to the fragments each segment still covers.
-    let row_domain = if fts_segments_are_address_domain(dataset, segments)? {
-        SegmentRowDomain::RowAddress
-    } else {
-        SegmentRowDomain::RowId
-    };
-    let coverage = SegmentCoverage::resolve(dataset, &segment_refs, row_domain).await?;
+    let coverage = resolve_fts_segment_coverage(dataset, segments).await?;
     try_join_all(segments.iter().enumerate().map(|(index, segment)| {
         let coverage = coverage.as_ref().map(|coverage| (coverage, index));
         let part_ids = partition_scopes
