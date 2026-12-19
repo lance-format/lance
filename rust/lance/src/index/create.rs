@@ -29,7 +29,7 @@ use crate::{
     },
 };
 use futures::{FutureExt, future::BoxFuture};
-use lance_core::datatypes::format_field_path;
+use lance_core::datatypes::{FieldId, format_field_path};
 use lance_core::memory::ObservedOperation;
 use lance_index::progress::{IndexBuildProgress, NoopIndexBuildProgress};
 use lance_index::{IndexParams, IndexType, registry::plugin_name_from_details_url};
@@ -80,7 +80,7 @@ fn scalar_params_from_inverted(params: &InvertedIndexParams) -> Result<ScalarInd
 
 struct ResolvedSegmentTarget {
     column: String,
-    field_id: i32,
+    field_id: FieldId,
     default_name_prefix: String,
     inverted_params: Option<InvertedIndexParams>,
 }
@@ -1354,7 +1354,7 @@ impl<'a> CreateIndexBuilder<'a> {
 /// Whether `index` answers queries on `field_id` alone. An index whose
 /// declaration this build cannot resolve answers for no field, but it still
 /// holds its name.
-fn indexes_field(index: &IndexMetadata, field_id: i32) -> bool {
+fn indexes_field(index: &IndexMetadata, field_id: FieldId) -> bool {
     input_field_ids(index).is_ok_and(|inputs| inputs.as_ref() == [field_id])
 }
 

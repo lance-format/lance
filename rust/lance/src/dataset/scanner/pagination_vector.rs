@@ -2235,6 +2235,7 @@ mod tests {
     };
     use arrow_schema::{DataType, Field, Schema};
     use futures::TryStreamExt;
+    use lance_core::FieldId;
     use lance_index::scalar::ScalarIndexParams;
     use lance_index::vector::DIST_COL;
     use lance_index::vector::hnsw::builder::HnswBuildParams;
@@ -3552,7 +3553,7 @@ mod tests {
 
         // Commit overlay on fragment 1 (offsets 3 -> id=35 moved to `far`, offset 8 -> id=40 moved to `query`).
         let read_version = ds.version().version;
-        let overlay_schema = ds.schema().project_by_ids(&[1], true);
+        let overlay_schema = ds.schema().project_by_ids(&[FieldId::from(1)], true);
         let filename = "vec_overlay.lance".to_owned();
         let path = ds
             .table_state
@@ -3587,7 +3588,7 @@ mod tests {
         data_file.fields = writer
             .field_id_to_column_indices()
             .iter()
-            .map(|(fid, _)| *fid as i32)
+            .map(|(fid, _)| *fid)
             .collect::<Vec<_>>()
             .into();
         data_file.column_indices = writer

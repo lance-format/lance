@@ -318,6 +318,7 @@ mod tests {
     use datafusion::prelude::SessionContext;
     use datafusion_physical_plan::test::TestMemoryExec;
     use futures::TryStreamExt;
+    use lance_core::datatypes::FieldId;
 
     fn int_batch(ids: &[i32]) -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
@@ -328,7 +329,7 @@ mod tests {
     fn membership(ids: &[i32]) -> GenMembership {
         let store = BatchStore::with_capacity(16);
         let mut index = IndexStore::new();
-        index.enable_pk_index(&[("id".to_string(), 0)]);
+        index.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         for &id in ids {
             let b = int_batch(&[id]);
             let (bp, off, _) = store.append(b.clone()).unwrap();

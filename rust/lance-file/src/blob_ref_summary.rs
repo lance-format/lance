@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 
 use bytes::{Buf, BufMut, Bytes};
-use lance_core::datatypes::{BlobKind, Schema};
+use lance_core::datatypes::{BlobKind, FieldId, Schema};
 
 use crate::raw_section::crc32c_bytes;
 use crate::reader::{
@@ -41,7 +41,10 @@ pub(crate) fn strip(schema: &mut Schema) {
 /// Merge, overwrite or import may remap manifest IDs in `DataFile.fields`. Translate
 /// them through physical column indices before lookup, or scan if unmappable.
 /// A missing field requires a scan. An empty map proves absence of Managed references.
-pub type ManagedBlobRefSummary = BTreeMap<i32, BTreeMap<ManagedBlobObject, ManagedBlobExtent>>;
+pub type ManagedBlobRefSummary = BTreeMap<FieldId, BTreeMap<ManagedBlobObject, ManagedBlobExtent>>;
+
+/// Managed references keyed by physical column index after resolving the file schema.
+pub type ManagedBlobColumnSummary = BTreeMap<i32, BTreeMap<ManagedBlobObject, ManagedBlobExtent>>;
 
 /// Physical descriptor identity, before resolving the file's table base.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -65,7 +68,7 @@ fn physical_summary(
     schema: &Schema,
     count: u32,
     mut fields: ManagedBlobRefSummary,
-) -> Option<ManagedBlobRefSummary> {
+) -> Option<ManagedBlobColumnSummary> {
     let stored = stored_physical_fields(schema, count).ok()?;
     // Two incorrect packing markers can cancel in the total column count.
     if stored
@@ -77,11 +80,11 @@ fn physical_summary(
     let mut ids = std::collections::HashSet::new();
     if stored
         .iter()
-        .any(|field| field.id < 0 || !ids.insert(field.id))
+        .any(|field| !field.id.is_schema() || !ids.insert(field.id))
     {
         return None;
     }
-    let mut columns = ManagedBlobRefSummary::new();
+    let mut columns = ManagedBlobColumnSummary::new();
     for (index, field) in stored.into_iter().enumerate() {
         if field.is_blob_v2()
             && field.is_packed_struct()
@@ -163,7 +166,7 @@ impl FileReader {
     pub async fn read_managed_blob_columns(
         file: &FileScheduler,
         budget: usize,
-    ) -> lance_core::Result<ManagedBlobRefSummary> {
+    ) -> lance_core::Result<ManagedBlobColumnSummary> {
         let (schema, buffers, version, footer) = Self::read_schema_layout(file)
             .await
             .map_err(file_context(file))?;
@@ -223,7 +226,7 @@ impl FileReader {
     /// return None. Scan any field absent from the index.
     ///
     /// ```
-    /// # async fn example(reader: &lance_file::reader::FileReader, file_field_id: i32) -> lance_core::Result<()> {
+    /// # async fn example(reader: &lance_file::reader::FileReader, file_field_id: lance_core::FieldId) -> lance_core::Result<()> {
     /// let summary = reader.read_managed_blob_ref_summary().await?;
     /// let needs_scan = summary.as_ref().is_none_or(|fields| !fields.contains_key(&file_field_id));
     /// # Ok(()) }
@@ -246,7 +249,7 @@ pub(crate) fn encode(summary: &ManagedBlobRefSummary) -> Option<Bytes> {
     bytes.put_u32_le(0);
     bytes.put_u32_le(summary.len().try_into().ok()?);
     for (&id, objects) in summary {
-        bytes.put_i32_le(id);
+        bytes.put_i32_le(id.get());
         bytes.put_u32_le(objects.len().try_into().ok()?);
         for (object, extent) in objects {
             let kind = if object.base_id.is_some() {
@@ -279,7 +282,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<ManagedBlobRefSummary> {
     // Never reserve memory from unchecked counts or lengths.
     let mut summary = ManagedBlobRefSummary::new();
     for _ in 0..data.try_get_u32_le().ok()? {
-        let id = data.try_get_i32_le().ok()?;
+        let id = FieldId::from(data.try_get_i32_le().ok()?);
         let mut objects = BTreeMap::new();
         for _ in 0..data.try_get_u32_le().ok()? {
             let kind = BlobKind::try_from(*data.split_off_first()?).ok()?;
@@ -335,12 +338,12 @@ mod tests {
     fn physical_columns_use_only_file_local_ids() {
         let batch = record_batch!(("a", Int32, [1]), ("b", Int32, [2])).unwrap();
         let mut schema = Schema::try_from(batch.schema_ref().as_ref()).unwrap();
-        schema.fields[0].id = 1;
-        schema.fields[1].id = 0;
-        let empty = || BTreeMap::from([(0, BTreeMap::new())]);
+        schema.fields[0].id = FieldId::from(1);
+        schema.fields[1].id = FieldId::from(0);
+        let empty = || BTreeMap::from([(FieldId::from(0), BTreeMap::new())]);
         assert!(physical_summary(&schema, 1, empty()).is_none());
         assert!(physical_summary(&schema, 2, empty()).unwrap().is_empty());
-        schema.fields[0].id = 0;
+        schema.fields[0].id = FieldId::from(0);
         assert!(physical_summary(&schema, 2, empty()).is_none());
     }
 
@@ -371,7 +374,7 @@ mod tests {
                 },
             ),
         ]);
-        let summary = BTreeMap::from([(7, objects)]);
+        let summary = BTreeMap::from([(FieldId::from(7), objects)]);
         assert_eq!(encode(&summary).unwrap().as_ref(), bytes);
         assert_eq!(decode(bytes), Some(summary));
     }
@@ -429,7 +432,7 @@ mod tests {
         )
         .unwrap();
         writer.write_batch(&batch).await.unwrap();
-        let mut bytes = encode(&BTreeMap::from([(0, BTreeMap::new())]))
+        let mut bytes = encode(&BTreeMap::from([(FieldId::from(0), BTreeMap::new())]))
             .unwrap()
             .to_vec();
         assert!(decode(&bytes).is_some());
@@ -480,7 +483,10 @@ mod tests {
         .unwrap();
         writer.write_batch(&batch).await.unwrap();
         writer
-            .finish_with_managed_blob_ref_summary(&BTreeMap::from([(0, BTreeMap::new())]))
+            .finish_with_managed_blob_ref_summary(&BTreeMap::from([(
+                FieldId::from(0),
+                BTreeMap::new(),
+            )]))
             .await
             .unwrap();
         let reader = open_lance_file(&fs, Default::default(), Default::default()).await;
@@ -521,7 +527,10 @@ mod tests {
             .await
             .unwrap();
         writer
-            .finish_with_managed_blob_ref_summary(&BTreeMap::from([(0, BTreeMap::new())]))
+            .finish_with_managed_blob_ref_summary(&BTreeMap::from([(
+                FieldId::from(0),
+                BTreeMap::new(),
+            )]))
             .await
             .unwrap();
         let reader = open_lance_file(&fs, Default::default(), Default::default()).await;

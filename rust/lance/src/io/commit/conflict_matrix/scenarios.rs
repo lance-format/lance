@@ -16,7 +16,7 @@ use std::sync::Arc;
 use arrow_array::{Int32Array, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use lance_core::ROW_ADDR;
-use lance_core::datatypes::Schema as LanceSchema;
+use lance_core::datatypes::{FieldId, Schema as LanceSchema};
 use lance_core::utils::address::RowAddress;
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
@@ -681,7 +681,7 @@ fn stage_action_rename_column(dataset: &Dataset) -> Result<Staged> {
 /// The id of the field called `name`. An error rather than a panic, so a
 /// scenario staged after a concurrent rename or drop reports that it cannot be
 /// staged, which the oracle's serial run takes as nothing to compare.
-fn field_id(dataset: &Dataset, name: &str) -> Result<i32> {
+fn field_id(dataset: &Dataset, name: &str) -> Result<FieldId> {
     dataset
         .schema()
         .field(name)
@@ -743,7 +743,7 @@ async fn stage_update_rewrite_columns(
             removed_fragment_ids: vec![],
             updated_fragments: vec![fragment],
             new_fragments: vec![],
-            fields_modified: vec![field_id as u32],
+            fields_modified: vec![field_id],
             compacted_sstables: Vec::new(),
             mem_wal_dir_id: None,
             fields_for_preserving_frag_bitmap: vec![],
@@ -997,7 +997,7 @@ async fn write_file(
     data_file.fields = writer
         .field_id_to_column_indices()
         .iter()
-        .map(|(field_id, _)| *field_id as i32)
+        .map(|(field_id, _)| *field_id)
         .collect::<Vec<_>>()
         .into();
     data_file.column_indices = writer

@@ -9,6 +9,7 @@ use crate::dataset::transaction::{Operation, TransactionBuilder, UpdateMap, Upda
 use super::Dataset;
 use crate::Result;
 use futures::future::BoxFuture;
+use lance_core::datatypes::FieldId;
 use lance_core::datatypes::FieldRef;
 use lance_core::datatypes::Schema;
 
@@ -160,7 +161,7 @@ fn chain_update(earlier: UpdateMap, later: Vec<UpdateMapEntry>) -> UpdateMap {
 #[derive(Debug)]
 pub struct UpdateFieldMetadataBuilder<'a> {
     dataset: &'a mut Dataset,
-    field_metadata_updates: HashMap<i32, UpdateMap>,
+    field_metadata_updates: HashMap<FieldId, UpdateMap>,
     expected_latest_version: Option<u64>,
     transaction_properties: Option<Arc<HashMap<String, String>>>,
 }
@@ -875,7 +876,7 @@ mod tests {
         let mut new_field_meta = HashMap::new();
         new_field_meta.insert("new_key".to_string(), "new_value".to_string());
         dataset
-            .replace_field_metadata(vec![(0, new_field_meta.clone())])
+            .replace_field_metadata(vec![(FieldId::from(0), new_field_meta.clone())])
             .await
             .unwrap();
 

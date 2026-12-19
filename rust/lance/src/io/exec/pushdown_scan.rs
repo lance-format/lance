@@ -30,6 +30,7 @@ use datafusion_physical_expr::EquivalenceProperties;
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use lance_arrow::{RecordBatchExt, SchemaExt};
+use lance_core::datatypes::FieldId;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{ROW_ADDR, ROW_ADDR_FIELD, ROW_ID_FIELD};
 use lance_file::reader::FileReaderOptions;
@@ -506,7 +507,7 @@ impl FragmentScanner {
                 //    filter column, so we just load the remaining columns.
                 let predicate_field_ids = predicate_projection.field_ids();
                 let projection_field_ids = self.projection.field_ids();
-                let remaining_fields: Vec<i32> = projection_field_ids
+                let remaining_fields: Vec<FieldId> = projection_field_ids
                     .iter()
                     .copied()
                     .filter(|i| !predicate_field_ids.contains(i))
@@ -591,9 +592,9 @@ impl FragmentScanner {
         batch_sizes: &'a [usize],
         stats: &RecordBatch,
     ) -> impl Iterator<Item = Vec<(Expr, NullableInterval)>> + 'a {
-        let mut null_counts: HashMap<i32, PrimitiveArray<Int64Type>> = HashMap::new();
-        let mut min_values: HashMap<i32, Arc<dyn Array>> = HashMap::new();
-        let mut max_values: HashMap<i32, Arc<dyn Array>> = HashMap::new();
+        let mut null_counts: HashMap<FieldId, PrimitiveArray<Int64Type>> = HashMap::new();
+        let mut min_values: HashMap<FieldId, Arc<dyn Array>> = HashMap::new();
+        let mut max_values: HashMap<FieldId, Arc<dyn Array>> = HashMap::new();
 
         for field_id in predicate_projection.field_ids() {
             let field_stats = stats.column_by_name(&field_id.to_string());
@@ -729,6 +730,7 @@ impl FragmentScanner {
 
 #[cfg(test)]
 mod test {
+    use lance_core::datatypes::FieldId;
     use std::collections::HashSet;
     use std::fmt::Display;
     use std::sync::Mutex;
@@ -1181,7 +1183,12 @@ mod test {
 
         let fragments = dataset.fragments().clone();
         // [x.b, y.a]
-        let projection = Arc::new(dataset.schema().clone().project_by_ids(&[2, 4], true));
+        let projection = Arc::new(
+            dataset
+                .schema()
+                .clone()
+                .project_by_ids(&[FieldId::from(2), FieldId::from(4)], true),
+        );
 
         let predicate = col("x")
             .field("a")
@@ -1211,7 +1218,12 @@ mod test {
         assert_eq!(results[0].schema().as_ref(), expected_schema.as_ref());
 
         // Also try where projection is same as filter columns
-        let projection = Arc::new(dataset.schema().clone().project_by_ids(&[1, 5], true));
+        let projection = Arc::new(
+            dataset
+                .schema()
+                .clone()
+                .project_by_ids(&[FieldId::from(1), FieldId::from(5)], true),
+        );
         let exec = LancePushdownScanExec::try_new(
             dataset.clone(),
             fragments,
@@ -1505,10 +1517,13 @@ mod test {
             dataset.clone(),
             dataset.fragments().clone(),
             Arc::new(
-                dataset
-                    .schema()
-                    .clone()
-                    .project_by_ids(&projection_indices, true),
+                dataset.schema().clone().project_by_ids(
+                    &projection_indices
+                        .iter()
+                        .map(|index| FieldId::from(*index))
+                        .collect::<Vec<_>>(),
+                    true,
+                ),
             ),
             predicate,
             scan_config,

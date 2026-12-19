@@ -12,6 +12,7 @@ use crate::session::Session;
 use arrow_array::Int32Array;
 use datafusion::physical_plan::{ExecutionPlan, collect, displayable};
 use datafusion::prelude::SessionContext;
+use lance_core::datatypes::FieldId;
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 use lance_io::object_store::ObjectStoreParams;
@@ -486,7 +487,9 @@ async fn test_nested_btree_rejects_unverifiable_finalized_generation() {
     let index_cases: [(&str, IndexMutation); 5] = [
         ("unmatched name", |index| index.name.push_str("_other")),
         ("stale build", |index| index.dataset_version += 1),
-        ("wrong keyed field", |index| index.fields[0] += 1),
+        ("wrong keyed field", |index| {
+            index.fields[0] = FieldId::from(index.fields[0].get() + 1);
+        }),
         ("missing coverage", |index| index.fragment_bitmap = None),
         ("external index", |index| index.base_id = Some(1)),
     ];
@@ -520,18 +523,19 @@ async fn test_nested_btree_rejects_unverifiable_finalized_generation() {
             manifest.reader_feature_flags |= lance_table::feature_flags::FLAG_STABLE_ROW_IDS
         }),
         ("unmatched leaf id", |manifest, id| {
-            manifest.schema.field_by_id_mut(id).unwrap().id += 128
+            let field = manifest.schema.field_by_id_mut(id).unwrap();
+            field.id = FieldId::from(field.id.get() + 128)
         }),
         ("conflicting leaf name", |manifest, id| {
             let mut field = manifest.schema.field_by_id(id).unwrap().clone();
             field.name = "attrs.code".into();
-            field.id += 128;
+            field.id = FieldId::from(field.id.get() + 128);
             manifest.schema.fields.push(field);
         }),
     ];
     for (name, mutate) in layout_cases {
         let mut manifest = dataset.manifest().clone();
-        mutate(&mut manifest, field_id);
+        mutate(&mut manifest, field_id.into());
         assert!(
             nested
                 .generation_build_version(&dataset.with_manifest_view(Arc::new(manifest)), true)

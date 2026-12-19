@@ -4,6 +4,7 @@
 use super::super::managed_blobs::BlobDescriptorFiles;
 use super::*;
 use crate::dataset::{InsertBuilder, NewColumnTransform};
+use lance_core::datatypes::FieldId;
 use lance_table::format::{DataFile, DeletionFile, DeletionFileType};
 use lance_table::io::commit::CommitHandler;
 use lance_table::io::commit::external_manifest::{
@@ -462,9 +463,11 @@ async fn blob_descriptors_are_removed_only_when_every_file_is_gone() {
     let dataset = fixture.open().await.unwrap();
     let mut fragment = Fragment::new(9);
     for (path, field) in [("first.lance", 1), ("second.lance", 2), ("other.lance", 3)] {
-        fragment
-            .files
-            .push(DataFile::new_legacy_from_fields(path, vec![field], None));
+        fragment.files.push(DataFile::new_legacy_from_fields(
+            path,
+            vec![FieldId::from(field)],
+            None,
+        ));
         dataset
             .table_state
             .object_store
@@ -473,7 +476,7 @@ async fn blob_descriptors_are_removed_only_when_every_file_is_gone() {
             .unwrap();
     }
     async fn removed(dataset: &Dataset, fragment: &Fragment) -> bool {
-        BlobDescriptorFiles::new(dataset, fragment, &[1, 2])
+        BlobDescriptorFiles::new(dataset, fragment, &[FieldId::from(1), FieldId::from(2)])
             .removed(&dataset.table_state.object_store)
             .await
             .unwrap()
@@ -504,7 +507,7 @@ async fn blob_descriptors_are_removed_only_when_every_file_is_gone() {
     let mut deleted = Fragment::new(10);
     deleted.files.push(DataFile::new_legacy_from_fields(
         "other.lance",
-        vec![1],
+        vec![FieldId::from(1)],
         None,
     ));
     deleted.deletion_file = Some(DeletionFile {

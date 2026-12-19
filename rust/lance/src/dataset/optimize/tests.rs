@@ -55,6 +55,7 @@ use lance_arrow::{BLOB_META_KEY, FixedSizeListArrayExt};
 use lance_core::Error;
 use lance_core::ROW_ID;
 use lance_core::ROW_ID_FIELD_ID;
+use lance_core::datatypes::FieldId;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::utils::tempfile::TempStrDir;
@@ -1713,7 +1714,7 @@ async fn dataset_with_ten_small_fragments(test_uri: &str) -> Dataset {
     let dataset = commit_overlay(
         dataset,
         0,
-        &[0],
+        &[FieldId::from(0)],
         OverlayCoverage::dense(bitmap([60])),
         vec![Arc::new(Int64Array::from(vec![60_000_i64]))],
     )
@@ -1877,7 +1878,7 @@ fn bitmap(offsets: impl IntoIterator<Item = u32>) -> RoaringBitmap {
 async fn commit_overlay(
     dataset: Dataset,
     fragment_id: u64,
-    fields: &[i32],
+    fields: &[FieldId],
     coverage: OverlayCoverage,
     columns: Vec<ArrayRef>,
 ) -> Dataset {
@@ -1913,7 +1914,7 @@ async fn commit_overlay(
     data_file.fields = writer
         .field_id_to_column_indices()
         .iter()
-        .map(|(f, _)| *f as i32)
+        .map(|(f, _)| *f)
         .collect::<Vec<_>>()
         .into();
     data_file.column_indices = writer
@@ -1954,7 +1955,7 @@ async fn commit_n_overlays(mut dataset: Dataset, n: u32) -> Dataset {
         dataset = commit_overlay(
             dataset,
             0,
-            &[1],
+            &[FieldId::from(1)],
             OverlayCoverage::dense(bitmap([i])),
             vec![i32_array([Some(1000 + i as i32)])],
         )

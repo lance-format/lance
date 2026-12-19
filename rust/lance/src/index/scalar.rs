@@ -21,6 +21,7 @@ pub(crate) mod zonemap;
 
 use super::field_dependencies::input_field_ids;
 use super::frag_reuse::ResolvedRemapping;
+use super::numeric_field_ids;
 pub use inverted::{
     load_segment_details, load_segment_params, load_segments, load_segments_with_index_name,
 };
@@ -1062,7 +1063,7 @@ pub async fn load_scalar_segment_params(
                 "Scalar index {} ({}) must have one keyed field, got {:?}",
                 segment.name,
                 segment.uuid,
-                segment.keyed_fields()
+                numeric_field_ids(segment.keyed_fields())
             ))
         })?;
     let column = dataset.schema().field_path(field_id)?;
@@ -1772,7 +1773,7 @@ pub fn index_matches_criteria(
             return Err(Error::invalid_input_source(format!(
                 "An index {} on the field with id {} co-exists with other indices on the same column but was written with an older Lance version, and this is not supported.  Please retrain this index.",
                 index.name,
-                index.fields.first().unwrap_or(&0),
+                index.fields.first().map_or(0, |id| id.get()),
             ).into()));
         }
 
@@ -1884,6 +1885,7 @@ pub async fn initialize_scalar_index(
 #[cfg(test)]
 mod tests {
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+    use lance_core::datatypes::FieldId;
 
     use super::*;
     use crate::dataset::Dataset;
@@ -1930,7 +1932,7 @@ mod tests {
         lance_table::format::IndexMetadata {
             uuid: uuid::Uuid::new_v4(),
             name: name.to_string(),
-            fields: vec![field_id],
+            fields: vec![FieldId::from(field_id)],
             covering_fields: vec![],
             dataset_version: 1,
             fragment_bitmap: None,
@@ -2129,8 +2131,8 @@ mod tests {
     fn test_index_matches_criteria_covered_index() {
         let mut btree_index = make_index_metadata("btree_index", 1, Some(IndexType::BTree));
         // Keyed on field 1, carrying field 2 -- a valid trailing subset.
-        btree_index.fields = vec![1, 2];
-        btree_index.covering_fields = vec![2];
+        btree_index.fields = vec![FieldId::from(1), FieldId::from(2)];
+        btree_index.covering_fields = vec![FieldId::from(2)];
 
         let criteria = IndexCriteria {
             must_support_fts: false,
@@ -2157,7 +2159,7 @@ mod tests {
         // A genuinely composite index -- two keyed fields, no declaration --
         // stays rejected: `for_column` means the index maps to a single column.
         let mut composite = make_index_metadata("composite", 1, Some(IndexType::BTree));
-        composite.fields = vec![1, 2];
+        composite.fields = vec![FieldId::from(1), FieldId::from(2)];
         composite.covering_fields = vec![];
         let result =
             index_matches_criteria(&composite, &criteria, &[&field], false, &schema).unwrap();
@@ -2592,7 +2594,7 @@ mod tests {
         );
         assert_eq!(
             target_indices[0].fields,
-            vec![0],
+            vec![FieldId::from(0)],
             "Index should be on field 0 (id)"
         );
 
@@ -2666,7 +2668,7 @@ mod tests {
         assert_eq!(indices[0].name, "id_btree", "Index name should match");
         assert_eq!(
             indices[0].fields,
-            vec![0],
+            vec![FieldId::from(0)],
             "Index should be on field 0 (id)"
         );
 
@@ -2712,7 +2714,7 @@ mod tests {
         assert_eq!(indices[0].name, "id_btree", "Index name should match");
         assert_eq!(
             indices[0].fields,
-            vec![0],
+            vec![FieldId::from(0)],
             "Index should be on field 0 (id)"
         );
 
@@ -2811,7 +2813,7 @@ mod tests {
         );
         assert_eq!(
             target_indices[0].fields,
-            vec![0],
+            vec![FieldId::from(0)],
             "Index should be on field 0 (category)"
         );
     }
@@ -2894,7 +2896,7 @@ mod tests {
         );
         assert_eq!(
             target_indices[0].fields,
-            vec![0],
+            vec![FieldId::from(0)],
             "Index should be on field 0 (text)"
         );
 
@@ -3028,7 +3030,7 @@ mod tests {
         );
         assert_eq!(
             target_indices[0].fields,
-            vec![0],
+            vec![FieldId::from(0)],
             "Index should be on field 0 (value)"
         );
 

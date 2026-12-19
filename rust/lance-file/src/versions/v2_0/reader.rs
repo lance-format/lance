@@ -7,7 +7,7 @@ use bytes::Bytes;
 use lance_core::{
     Error, Result,
     cache::LanceCache,
-    datatypes::{Field, Schema},
+    datatypes::{Field, FieldId, Schema},
 };
 use lance_derive::async_trait;
 use lance_encoding::{
@@ -183,13 +183,12 @@ fn field_column_shape(field: &Field) -> (bool, bool) {
 
 fn append_field_ids(
     fields: &[Field],
-    field_id_to_column_index: &BTreeMap<u32, u32>,
+    field_id_to_column_index: &BTreeMap<FieldId, u32>,
     column_indices: &mut Vec<u32>,
 ) {
     for field in fields {
         let (contributes, recurse) = field_column_shape(field);
-        if contributes
-            && let Some(column_index) = field_id_to_column_index.get(&(field.id as u32)).copied()
+        if contributes && let Some(column_index) = field_id_to_column_index.get(&field.id).copied()
         {
             column_indices.push(column_index);
         }
@@ -201,7 +200,7 @@ fn append_field_ids(
 
 pub fn projection_from_field_ids(
     schema: &Schema,
-    field_id_to_column_index: &BTreeMap<u32, u32>,
+    field_id_to_column_index: &BTreeMap<FieldId, u32>,
 ) -> ReaderProjection {
     let mut column_indices = Vec::new();
     append_field_ids(

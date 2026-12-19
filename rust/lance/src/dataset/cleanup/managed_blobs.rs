@@ -6,6 +6,7 @@
 use super::{CleanupFile, CleanupFileKind, CleanupInspection, CleanupTask};
 use crate::Dataset;
 use futures::{StreamExt, TryStreamExt, stream};
+use lance_core::datatypes::FieldId;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
@@ -116,7 +117,7 @@ struct ScanSnapshot {
     dataset: Dataset,
     bases: BaseBindings,
     owner_base_ids: std::collections::BTreeSet<Option<u32>>,
-    field_ids: Vec<i32>,
+    field_ids: Vec<FieldId>,
 }
 
 struct ResolvedColumn {
@@ -124,7 +125,7 @@ struct ResolvedColumn {
     snapshot: Arc<ScanSnapshot>,
     fragment: Arc<lance_table_runtime::FileFragment>,
     file: lance_table::format::DataFile,
-    id: i32,
+    id: FieldId,
     key: ManagedScanKey,
     retained: bool,
 }
@@ -134,7 +135,7 @@ impl ScanSnapshot {
         self: &Arc<Self>,
         fragment: Arc<lance_table_runtime::FileFragment>,
         file: lance_table::format::DataFile,
-        id: i32,
+        id: FieldId,
         column: i32,
         retained: bool,
     ) -> Result<ResolvedColumn> {
@@ -322,7 +323,7 @@ impl ColumnPlan {
     }
 }
 
-fn physical_column(file: &lance_table::format::DataFile, slot: usize, id: i32) -> Result<i32> {
+fn physical_column(file: &lance_table::format::DataFile, slot: usize, id: FieldId) -> Result<i32> {
     file.column_indices
         .get(slot)
         .copied()
@@ -340,10 +341,11 @@ fn physical_column(file: &lance_table::format::DataFile, slot: usize, id: i32) -
 #[derive(Clone, Debug)]
 pub(super) struct DescriptorStore(Arc<ObjectStore>);
 
-type FileSummary = Arc<tokio::sync::OnceCell<lance_file::blob_ref_summary::ManagedBlobRefSummary>>;
+type FileSummary =
+    Arc<tokio::sync::OnceCell<lance_file::blob_ref_summary::ManagedBlobColumnSummary>>;
 pub(super) type FileSummaries = HashMap<(DescriptorStore, Path), FileSummary>;
 
-fn summary_bytes(columns: &lance_file::blob_ref_summary::ManagedBlobRefSummary) -> usize {
+fn summary_bytes(columns: &lance_file::blob_ref_summary::ManagedBlobColumnSummary) -> usize {
     columns
         .values()
         .map(|objects| {
@@ -388,7 +390,7 @@ pub(super) struct BlobDescriptorFiles {
 }
 
 impl BlobDescriptorFiles {
-    pub(super) fn new(dataset: &Dataset, fragment: &Fragment, blob_field_ids: &[i32]) -> Self {
+    pub(super) fn new(dataset: &Dataset, fragment: &Fragment, blob_field_ids: &[FieldId]) -> Self {
         let data = fragment
             .referenced_lance_files()
             .filter(|file| file.fields.iter().any(|id| blob_field_ids.contains(id)))

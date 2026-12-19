@@ -49,7 +49,7 @@ use arrow_buffer::{NullBuffer, NullBufferBuilder};
 use arrow_schema::Fields;
 use arrow_select::interleave::interleave;
 use futures::StreamExt;
-use lance_core::datatypes::{Field, Schema};
+use lance_core::datatypes::{Field, FieldId, Schema};
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Error, Result};
 use lance_file::reader::ReadEstimates;
@@ -304,10 +304,10 @@ pub struct LoadedAtomicField {
     /// Child field ids from `top_field` down to the atomic field (empty when the atomic
     /// field *is* the top-level column). Drives descending to, and splicing back, the
     /// atomic field.
-    ancestor_ids: Vec<i32>,
+    ancestor_ids: Vec<FieldId>,
     /// Paths from `top_field` to each struct ancestor of the atomic field. The
     /// fetched array carries these ancestors' validity alongside the leaf value.
-    struct_ancestor_ids: Vec<Vec<i32>>,
+    struct_ancestor_ids: Vec<Vec<FieldId>>,
     /// Projection of exactly the atomic field (its ancestor path pruned to the atomic
     /// field subtree), used to fetch the atomic field's values from the overlay file.
     fetch_projection: Arc<Schema>,
@@ -328,12 +328,12 @@ struct FetchedAtomicField {
 
 struct StructValidityCandidates {
     top_field: Arc<Field>,
-    ancestor_ids: Vec<i32>,
+    ancestor_ids: Vec<FieldId>,
     /// Per output row, the newest overlay file and the validity it supplies.
     rows: Vec<Option<(usize, bool)>>,
 }
 
-type StructValidityMap = BTreeMap<(i32, Vec<i32>), StructValidityCandidates>;
+type StructValidityMap = BTreeMap<(FieldId, Vec<FieldId>), StructValidityCandidates>;
 
 /// One overlay file that may contribute to a read, before it is opened. Opened
 /// lazily by [`resolve_overlays`], and only if the read actually touches it.
@@ -373,8 +373,8 @@ struct PlannedAtomicFieldOverlay {
 #[derive(Debug, Clone)]
 struct PlannedAtomicField {
     top_field: Arc<Field>,
-    ancestor_ids: Vec<i32>,
-    struct_ancestor_ids: Vec<Vec<i32>>,
+    ancestor_ids: Vec<FieldId>,
+    struct_ancestor_ids: Vec<Vec<FieldId>>,
     fetch_projection: Arc<Schema>,
     is_value_projected: bool,
     overlays_newest_first: Vec<PlannedAtomicFieldOverlay>,
@@ -385,8 +385,8 @@ struct PlannedAtomicField {
 
 struct EnumeratedAtomicField<'a> {
     field: &'a Field,
-    ancestor_ids: Vec<i32>,
-    struct_ancestor_ids: Vec<Vec<i32>>,
+    ancestor_ids: Vec<FieldId>,
+    struct_ancestor_ids: Vec<Vec<FieldId>>,
 }
 
 /// A fragment's overlay-resolution plan for a projection, derived from coverage
@@ -451,31 +451,31 @@ pub fn plan_overlays_for_schema(
     // shared validity.
     struct AtomicFieldInfo<'a> {
         top_field: &'a Field,
-        ancestor_ids: Vec<i32>,
-        struct_ancestor_ids: Vec<Vec<i32>>,
-        atomic_field_id: i32,
+        ancestor_ids: Vec<FieldId>,
+        struct_ancestor_ids: Vec<Vec<FieldId>>,
+        atomic_field_id: FieldId,
         is_value_projected: bool,
     }
     let mut atomic_field_infos: Vec<AtomicFieldInfo> = Vec::new();
-    let mut leaf_to_atomic_field: HashMap<i32, usize> = HashMap::new();
+    let mut leaf_to_atomic_field: HashMap<FieldId, usize> = HashMap::new();
     for projected_top in &projection.fields {
         let Some(full_top) = full_schema.field_by_id(projected_top.id) else {
             // Synthetic/system fields cannot be targeted by data overlays.
             continue;
         };
         let projected_atomic_fields = enumerate_atomic_fields(projected_top);
-        let projected_atomic_ids: BTreeSet<i32> = projected_atomic_fields
+        let projected_atomic_ids: BTreeSet<FieldId> = projected_atomic_fields
             .iter()
             .map(|atomic_field| atomic_field.field.id)
             .collect();
-        let projected_struct_ancestor_ids: BTreeSet<Vec<i32>> = projected_atomic_fields
+        let projected_struct_ancestor_ids: BTreeSet<Vec<FieldId>> = projected_atomic_fields
             .iter()
             .flat_map(|atomic_field| atomic_field.struct_ancestor_ids.iter().cloned())
             .collect();
 
         for atomic_field in enumerate_atomic_fields(full_top) {
             let is_value_projected = projected_atomic_ids.contains(&atomic_field.field.id);
-            let struct_ancestor_ids: Vec<Vec<i32>> = atomic_field
+            let struct_ancestor_ids: Vec<Vec<FieldId>> = atomic_field
                 .struct_ancestor_ids
                 .into_iter()
                 .filter(|path| projected_struct_ancestor_ids.contains(path))
@@ -501,7 +501,7 @@ pub fn plan_overlays_for_schema(
 
     // A Blob is stored under one field ID. Its logical children and the
     // requested descriptor children differ, so read the same view as the base.
-    let overlay_projection = |ids: &[i32]| {
+    let overlay_projection = |ids: &[FieldId]| {
         let mut schema = full_schema.project_by_ids(ids, true);
         for field in projection
             .fields_pre_order()
@@ -533,7 +533,7 @@ pub fn plan_overlays_for_schema(
             continue;
         }
         let file = files.len();
-        let covered_ids: Vec<i32> = covered
+        let covered_ids: Vec<FieldId> = covered
             .keys()
             .map(|&i| atomic_field_infos[i].atomic_field_id)
             .collect();
@@ -581,8 +581,8 @@ pub fn plan_overlays_for_schema(
 fn enumerate_atomic_fields(top: &Field) -> Vec<EnumeratedAtomicField<'_>> {
     fn recurse<'a>(
         field: &'a Field,
-        path: &mut Vec<i32>,
-        struct_ancestor_ids: &mut Vec<Vec<i32>>,
+        path: &mut Vec<FieldId>,
+        struct_ancestor_ids: &mut Vec<Vec<FieldId>>,
         out: &mut Vec<EnumeratedAtomicField<'a>>,
     ) {
         if field.logical_type.is_struct() && !field.is_blob_v2() {
@@ -610,7 +610,7 @@ fn enumerate_atomic_fields(top: &Field) -> Vec<EnumeratedAtomicField<'_>> {
 
 /// Collect the leaf field ids in `field`'s subtree — the ids an overlay stores for
 /// this atomic field (its own id if primitive; its item leaves if a list/map).
-fn collect_leaf_ids(field: &Field, out: &mut Vec<i32>) {
+fn collect_leaf_ids(field: &Field, out: &mut Vec<FieldId>) {
     if field.children.is_empty() || field.is_blob_v2() {
         out.push(field.id);
     } else {
@@ -623,7 +623,7 @@ fn collect_leaf_ids(field: &Field, out: &mut Vec<i32>) {
 /// Follow a path of child field ids from `field` down through nested structs, taking
 /// the corresponding child array at each step. Returns the array at the end of the
 /// path (the whole `array` when `ancestor_ids` is empty).
-fn descend_by_ids(array: &ArrayRef, field: &Field, ancestor_ids: &[i32]) -> Result<ArrayRef> {
+fn descend_by_ids(array: &ArrayRef, field: &Field, ancestor_ids: &[FieldId]) -> Result<ArrayRef> {
     let mut arr = array.clone();
     let mut fld = field;
     for &id in ancestor_ids {
@@ -663,7 +663,7 @@ fn descend_by_ids(array: &ArrayRef, field: &Field, ancestor_ids: &[i32]) -> Resu
 fn splice_by_ids(
     array: &ArrayRef,
     field: &Field,
-    ancestor_ids: &[i32],
+    ancestor_ids: &[FieldId],
     new_atomic_field: ArrayRef,
 ) -> Result<ArrayRef> {
     let Some((&id, rest)) = ancestor_ids.split_first() else {
@@ -726,7 +726,7 @@ fn mask_non_nullable_children(
 fn replace_struct_nulls_by_ids(
     array: &ArrayRef,
     field: &Field,
-    ancestor_ids: &[i32],
+    ancestor_ids: &[FieldId],
     nulls: Option<NullBuffer>,
 ) -> Result<ArrayRef> {
     let target = descend_by_ids(array, field, ancestor_ids)?;
@@ -997,7 +997,7 @@ pub async fn resolve_overlays_with_context(
 pub(crate) fn fields_served_by_overlays(
     planner: &OverlayReadPlanner,
     selection: &OverlayReadSelection,
-) -> Vec<i32> {
+) -> Vec<FieldId> {
     if selection.num_rows() == 0 {
         return Vec::new();
     }
@@ -1034,7 +1034,10 @@ pub(crate) fn fields_served_by_overlays(
 
 /// Record that the base read omitted `field_ids`, so [`merge_overlay_batch`]
 /// builds those columns from overlay values alone.
-pub(crate) fn mark_base_skipped(plans: &mut [LoadedAtomicField], field_ids: &[i32]) -> Result<()> {
+pub(crate) fn mark_base_skipped(
+    plans: &mut [LoadedAtomicField],
+    field_ids: &[FieldId],
+) -> Result<()> {
     for &field_id in field_ids {
         let plan = plans
             .iter_mut()

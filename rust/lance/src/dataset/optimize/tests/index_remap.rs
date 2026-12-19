@@ -8,6 +8,7 @@ use crate::dataset::builder::DatasetBuilder;
 use crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY;
 use crate::utils::test::FailingProxyStore;
 use lance_core::ROW_ADDR;
+use lance_core::datatypes::FieldId;
 use lance_index::scalar::btree::BTREE_LOOKUP_NAME;
 use lance_io::object_store::ObjectStoreParams;
 
@@ -1642,7 +1643,7 @@ async fn test_read_inverted_index_with_defer_index_remap_and_deletions(
                 let schema = reader.schema();
                 let declared = schema.metadata["covering_field_ids"]
                     .split(',')
-                    .map(|text| text.parse::<i32>().unwrap())
+                    .map(|text| FieldId::from(text.parse::<i32>().unwrap()))
                     .collect::<Vec<_>>();
                 let position = declared
                     .iter()

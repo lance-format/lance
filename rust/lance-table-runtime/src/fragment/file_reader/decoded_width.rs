@@ -10,7 +10,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::DataType;
 use itertools::Itertools;
 use lance_core::cache::{CacheKey, LanceCache};
-use lance_core::datatypes::{Field, Schema};
+use lance_core::datatypes::{Field, FieldId, Schema};
 use lance_core::deepsize::DeepSizeOf;
 use lance_io::ReadBatchParams;
 
@@ -262,7 +262,7 @@ impl FileWidths {
 
     /// Resolve the widths of this particular projection. The caller can use a
     /// narrower projection than the one the file was opened with.
-    pub(super) async fn load(&self, schema: &Schema) -> BTreeMap<i32, f64> {
+    pub(super) async fn load(&self, schema: &Schema) -> BTreeMap<FieldId, f64> {
         let mut widths = BTreeMap::new();
         for field in schema.fields.iter().filter(|field| may_need_width(field)) {
             let key = ColumnWidthKey(WidthProjection::new(field));

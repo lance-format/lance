@@ -181,6 +181,7 @@ mod tests {
         SetDeletionFile,
     };
     use crate::transaction::test_support::sample_index_metadata;
+    use lance_core::datatypes::FieldId;
     use rstest::rstest;
     use std::sync::Arc;
 
@@ -334,7 +335,11 @@ mod tests {
         Action::AddOverlays(AddOverlays::new_unchecked(
             Ref::Committed(fragment),
             vec![DataOverlayFile {
-                data_file: DataFile::new_legacy_from_fields("o.lance", vec![0], None),
+                data_file: DataFile::new_legacy_from_fields(
+                    "o.lance",
+                    [0].map(FieldId::from).to_vec(),
+                    None,
+                ),
                 coverage: OverlayCoverage::dense(roaring::RoaringBitmap::from_iter([0u32])),
                 committed_version: 1,
             }],
@@ -471,7 +476,7 @@ mod tests {
     #[case::source_carrying_an_overlay(
         |manifest: &mut Manifest, _: &mut Vec<Action>| {
             Arc::make_mut(&mut manifest.fragments)[0].overlays.push(DataOverlayFile {
-                data_file: DataFile::new_legacy_from_fields("o.lance", vec![0], None),
+                data_file: DataFile::new_legacy_from_fields("o.lance", [0].map(FieldId::from).to_vec(), None),
                 coverage: OverlayCoverage::dense(roaring::RoaringBitmap::from_iter([0u32])),
                 committed_version: 1,
             });

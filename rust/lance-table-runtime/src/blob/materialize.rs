@@ -24,7 +24,7 @@ use tokio::sync::Notify;
 use super::execution::{BlobEntry, ReadBlobsExecution, execute_blob_entries_with_execution};
 use super::locate::{BlobLocator, ExternalBlobSizes, StoredBlob, blob_version_from_descriptions};
 use crate::Table;
-use lance_core::datatypes::{BlobVersion, Field as LanceField, Schema};
+use lance_core::datatypes::{BlobVersion, Field as LanceField, FieldId, Schema};
 use lance_core::{Error, ROW_ADDR, Result};
 
 #[derive(Debug)]
@@ -740,7 +740,7 @@ fn estimate_blob_v2_materialized_array_bytes<'a>(
                 )));
             }
             let table = dataset;
-            let mut locator = BlobLocator::new(table, field.id as u32)
+            let mut locator = BlobLocator::new(table, field.id)
                 .with_external_sizes(std::mem::take(external_sizes));
             locator.prefetch_external_sizes(descriptions).await?;
             let mut payload_bytes = 0_u64;
@@ -862,7 +862,7 @@ fn materialize_blob_v2_binary_array<'a>(
             let descriptions = array.as_struct();
             return materialize_blob_v2_descriptors(
                 dataset,
-                field.id as u32,
+                field.id,
                 descriptions,
                 row_addrs.as_ref(),
                 context,
@@ -1003,7 +1003,7 @@ async fn materialize_blob_v2_list_array<O: OffsetSizeTrait>(
 
 async fn materialize_blob_v2_descriptors(
     dataset: &Table,
-    blob_field_id: u32,
+    blob_field_id: FieldId,
     descriptions: &StructArray,
     row_addrs: &[u64],
     context: &Arc<BlobMaterializationContext>,

@@ -513,7 +513,7 @@ async fn test_replay_refuses_reserved_file_missing_durable_field(
         .await
         .unwrap();
         let tombstone_id = generation.schema().field(TOMBSTONE).unwrap().id;
-        for id in stale.manifest().max_field_id() + 1..tombstone_id {
+        for id in stale.manifest().max_field_id().get() + 1..tombstone_id.get() {
             let pad = format!("pad_{id}");
             added.push(Field::new(&pad, DataType::Int32, true));
             batch = with_column(

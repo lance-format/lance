@@ -14,6 +14,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use lance_core::Error;
+use lance_core::datatypes::FieldId;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_index::IndexType;
 use lance_index::optimize::OptimizeOptions;
@@ -73,7 +74,7 @@ async fn write_dataset(uri: &str) -> Dataset {
 fn definition(id: u32) -> ClusteringDefinition {
     ClusteringDefinition {
         id,
-        columns: vec![0],
+        columns: vec![FieldId::from(0)],
         provider: PROVIDER.into(),
         version: 1,
     }
@@ -763,7 +764,7 @@ fn ids(dataset: &Dataset) -> Vec<u32> {
     dataset.manifest().clustering.iter().map(|d| d.id).collect()
 }
 
-fn field_ids(dataset: &Dataset) -> Vec<(String, i32)> {
+fn field_ids(dataset: &Dataset) -> Vec<(String, FieldId)> {
     dataset
         .schema()
         .fields
@@ -910,7 +911,7 @@ async fn a_refused_first_submission_activates_nothing() {
         submission(
             version,
             vec![ClusteringDefinition {
-                columns: vec![7],
+                columns: vec![FieldId::from(7)],
                 ..definition(1)
             }],
             vec![note.clone()],
@@ -2347,7 +2348,7 @@ async fn complete_list_submission_commits_definitions_and_keys_in_one_version() 
                 definition(1),
                 ClusteringDefinition {
                     id: 2,
-                    columns: vec![0],
+                    columns: vec![FieldId::from(0)],
                     provider: "org.example.other".into(),
                     version: 3,
                 },
@@ -2473,7 +2474,7 @@ async fn complete_list_keeps_current_definitions_by_identity() {
     let version = dataset.manifest().version;
 
     let changed = ClusteringDefinition {
-        columns: vec![0],
+        columns: vec![FieldId::from(0)],
         provider: "org.example.other".into(),
         ..definition(2)
     };
@@ -2514,7 +2515,7 @@ async fn complete_list_keeps_current_definitions_by_identity() {
                 definition(1),
                 definition(2),
                 ClusteringDefinition {
-                    columns: vec![7],
+                    columns: vec![FieldId::from(7)],
                     ..definition(3)
                 },
             ],

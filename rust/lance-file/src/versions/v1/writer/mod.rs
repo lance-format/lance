@@ -16,7 +16,7 @@ use arrow_schema::DataType;
 use async_recursion::async_recursion;
 use lance_arrow::*;
 use lance_core::datatypes::{
-    Encoding, Field, NullabilityComparison, Schema, SchemaCompareOptions,
+    Encoding, Field, FieldId, NullabilityComparison, Schema, SchemaCompareOptions,
     first_decimal32_or_decimal64_field,
 };
 use lance_core::{Error, Result};
@@ -95,7 +95,7 @@ pub struct FileWriterOptions {
     ///
     /// If None, will collect for all fields in the schema (that support stats).
     /// If an empty vector, will not collect any statistics.
-    pub collect_stats_for_fields: Option<Vec<i32>>,
+    pub collect_stats_for_fields: Option<Vec<FieldId>>,
 }
 
 impl<M: ManifestProvider + Send + Sync> FileWriter<M> {
@@ -621,7 +621,7 @@ impl<M: ManifestProvider + Send + Sync> FileWriter<M> {
                 }
 
                 let page_table_position = stats_page_table
-                    .write(self.object_writer.as_mut(), 0)
+                    .write(self.object_writer.as_mut(), FieldId::from(0))
                     .await?;
 
                 Ok(Some(StatisticsMetadata {
@@ -1055,7 +1055,7 @@ mod tests {
         let path = Path::from("/foo");
 
         let options = FileWriterOptions {
-            collect_stats_for_fields: Some(vec![0, 1, 5, 6]),
+            collect_stats_for_fields: Some([0, 1, 5, 6].map(FieldId::from).to_vec()),
         };
         let mut file_writer =
             FileWriter::<NotSelfDescribing>::try_new(&store, &path, schema.clone(), &options)
@@ -1115,7 +1115,10 @@ mod tests {
 
         let reader = FileReader::try_new(&store, &path, schema).await.unwrap();
 
-        let read_stats = reader.read_page_stats(&[0, 1, 5, 6]).await.unwrap();
+        let read_stats = reader
+            .read_page_stats(&[0, 1, 5, 6].map(FieldId::from))
+            .await
+            .unwrap();
         assert!(read_stats.is_some());
         let read_stats = read_stats.unwrap();
 
@@ -1204,7 +1207,11 @@ mod tests {
         writer.finish().await.unwrap();
 
         let reader = FileReader::try_new(&store, &path, schema).await.unwrap();
-        let actual = reader.read_page_stats(&[0, 1, 2]).await.unwrap().unwrap();
+        let actual = reader
+            .read_page_stats(&[0, 1, 2].map(FieldId::from))
+            .await
+            .unwrap()
+            .unwrap();
 
         let expected = stats_batch(&[
             Stats {
@@ -1357,11 +1364,11 @@ mod tests {
         let path = Path::from("test");
 
         let mut field0 = Field::try_from(&ArrowField::new("a", DataType::Int32, true)).unwrap();
-        field0.set_id(-1, &mut 0);
-        assert_eq!(field0.id, 0);
+        field0.set_id(FieldId::UNASSIGNED, &mut 0);
+        assert_eq!(field0.id, FieldId::from(0));
         let mut field2 = Field::try_from(&ArrowField::new("b", DataType::Int32, true)).unwrap();
-        field2.set_id(-1, &mut 2);
-        assert_eq!(field2.id, 2);
+        field2.set_id(FieldId::UNASSIGNED, &mut 2);
+        assert_eq!(field2.id, FieldId::from(2));
         // There is a hole at field id 1.
         let schema = Schema {
             fields: vec![field0, field2],
@@ -1393,8 +1400,8 @@ mod tests {
         file_writer.finish().await.unwrap();
 
         let page_table = file_writer.page_table;
-        assert!(page_table.get(0, 0).is_some());
-        assert!(page_table.get(2, 0).is_some());
+        assert!(page_table.get(FieldId::from(0), 0).is_some());
+        assert!(page_table.get(FieldId::from(2), 0).is_some());
     }
 
     /// The legacy writer takes any fixed-stride type, so it must reject the two

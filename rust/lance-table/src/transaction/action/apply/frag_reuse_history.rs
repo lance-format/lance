@@ -25,6 +25,7 @@ use crate::transaction::Transaction;
 use crate::transaction::action::FragReuseMapping;
 use bytes::Bytes;
 use lance_core::Error;
+use lance_core::datatypes::FieldId;
 use lance_core::utils::address::RowAddress;
 use roaring::{RoaringBitmap, RoaringTreemap};
 use std::collections::HashSet;
@@ -345,7 +346,7 @@ impl WorkingManifest {
         &mut self,
         entry: &IndexMetadata,
         ledger: Arc<FragReuseLedger>,
-        rebound_fields: Vec<(u64, Vec<u32>)>,
+        rebound_fields: Vec<(u64, Vec<FieldId>)>,
     ) {
         let lineage = TaggedLineage::new(entry, Some(ledger));
         let live: RoaringBitmap = self

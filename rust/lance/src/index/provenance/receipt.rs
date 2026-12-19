@@ -7,6 +7,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt};
+use lance_core::FieldId;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_table::format::IndexMetadata;
 use object_store::ObjectStoreExt;
@@ -16,6 +17,7 @@ use uuid::Uuid;
 
 use super::{Snapshot, indexed_data_differs, same_physical_segment, staged_v0};
 use crate::index::loading::DatasetIndexInternalExt;
+use crate::index::numeric_field_ids;
 use crate::index::segment::segment_has_inverted_details;
 use crate::{Dataset, Error, Result};
 
@@ -104,8 +106,16 @@ pub(super) struct StagedCoverageRecord {
 impl StagedCoverageRecord {
     fn matches_segment(&self, segment: &IndexMetadata) -> bool {
         self.uuid == segment.uuid
-            && self.fields == segment.fields
-            && self.covering_fields == segment.covering_fields
+            && self
+                .fields
+                .iter()
+                .copied()
+                .eq(segment.fields.iter().map(|id| id.get()))
+            && self
+                .covering_fields
+                .iter()
+                .copied()
+                .eq(segment.covering_fields.iter().map(|id| id.get()))
             && self.index_version == segment.index_version
             && (self.index_details == index_file_details(segment)
                 || self.index_details == segment.index_details.as_deref().map(hash_index_details))
@@ -146,8 +156,8 @@ fn staged_snapshot_digest(dataset: &Dataset, ids: &[u32]) -> Result<Option<Strin
         .fields_pre_order()
         .map(|field| {
             (
-                field.id,
-                field.parent_id,
+                field.id.get(),
+                field.parent_id.get(),
                 &field.name,
                 field.logical_type.as_str(),
                 field.nullable,
@@ -321,8 +331,8 @@ async fn record_built_coverage_parts(
     store: &lance_io::object_store::ObjectStore,
     directory: &object_store::path::Path,
     uuid: Uuid,
-    fields: &[i32],
-    covering_fields: &[i32],
+    fields: &[FieldId],
+    covering_fields: &[FieldId],
     index_version: i32,
     index_details: Option<&prost_types::Any>,
     dataset_version: u64,
@@ -358,8 +368,8 @@ async fn record_built_coverage_parts(
     };
     let record = StagedCoverageRecord {
         uuid,
-        fields: fields.to_vec(),
-        covering_fields: covering_fields.to_vec(),
+        fields: numeric_field_ids(fields),
+        covering_fields: numeric_field_ids(covering_fields),
         index_version,
         index_details: index_details_hash(index_details),
         snapshot_version: dataset.manifest.version,
@@ -430,7 +440,7 @@ pub(super) async fn check_staged_coverage_record(
     dataset: &Dataset,
     segment: &IndexMetadata,
     ambiguous: &RoaringBitmap,
-    indexed: &HashSet<i32>,
+    indexed: &HashSet<FieldId>,
     (record, snapshot): (StagedCoverageRecord, Option<Arc<Dataset>>),
     read_dataset: Option<&Dataset>,
     comparison: CoverageComparison,

@@ -35,7 +35,7 @@ use crate::blob::{
     blob_v2_shape_error, sidecar_path_for_data_file, validate_prepared_blob_array,
 };
 use crate::write::ExternalBlobMode;
-use lance_core::datatypes::{BlobKind, BlobV2Layout};
+use lance_core::datatypes::{BlobKind, BlobV2Layout, FieldId};
 use lance_core::{Error, Result};
 use lance_io::traits::Reader;
 use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
@@ -298,7 +298,7 @@ enum BlobWriteSource<'a> {
 
 #[derive(Clone, Debug)]
 struct BlobPreprocessField {
-    field_id: i32,
+    field_id: FieldId,
     kind: BlobPreprocessFieldKind,
 }
 

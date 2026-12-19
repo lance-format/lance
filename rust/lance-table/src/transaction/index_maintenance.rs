@@ -19,7 +19,7 @@ use crate::system_index::is_system_index;
 use crate::transaction::{
     DataReplacementGroup, Operation, RewriteGroup, RewrittenIndex, Transaction,
 };
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{FieldId, Schema};
 use lance_core::{Error, Result};
 use roaring::RoaringBitmap;
 use std::collections::{HashMap, HashSet};
@@ -35,7 +35,7 @@ enum Withdrawal<'a> {
     AllRetired,
     /// An in-place rewrite of the listed fields per live fragment; applies to
     /// the segments indexing one of those fields.
-    Columns(&'a [(u64, Vec<u32>)]),
+    Columns(&'a [(u64, Vec<FieldId>)]),
     /// A compaction whose source fragments the listed segments cannot
     /// translate through the deferred history.
     UndeferrableSegments {
@@ -96,7 +96,7 @@ impl Transaction {
         indices: &mut [IndexMetadata],
         pure_update_frag_ids: &[u64],
         original_fragment_ids: &[u64],
-        fields_for_preserving_frag_bitmap: &[u32],
+        fields_for_preserving_frag_bitmap: &[FieldId],
         original_overlaid_frags: &HashMap<u32, &Fragment>,
         schema: &Schema,
     ) -> Result<()> {
@@ -169,7 +169,7 @@ impl Transaction {
         operation: &Operation,
         schema: &Schema,
         previous_fragments: &[Fragment],
-    ) -> Vec<(u64, Vec<u32>)> {
+    ) -> Vec<(u64, Vec<FieldId>)> {
         match operation {
             Operation::Update {
                 updated_fragments,
@@ -189,12 +189,12 @@ impl Transaction {
             } => replacements
                 .iter()
                 .map(|DataReplacementGroup(fragment_id, new_file)| {
-                    let mut fields: Vec<u32> = new_file
+                    let mut fields: Vec<FieldId> = new_file
                         .schema(schema)
                         .field_ids()
                         .into_iter()
                         .chain(new_file.fields.iter().copied())
-                        .filter_map(|id| u32::try_from(id).ok())
+                        .filter(|field_id| field_id.get() >= 0)
                         .collect();
                     fields.sort_unstable();
                     fields.dedup();
@@ -222,7 +222,7 @@ impl Transaction {
     /// a struct `s` withdraws coverage from an index on `s.x` here too.
     pub fn withdraw_in_place_rewrites(
         indices: &mut Vec<IndexMetadata>,
-        rewrites: Vec<(u64, Vec<u32>)>,
+        rewrites: Vec<(u64, Vec<FieldId>)>,
         schema: &Schema,
         live: &RoaringBitmap,
         lineage: Option<&TaggedLineage>,
@@ -257,12 +257,12 @@ impl Transaction {
     /// Index maintenance must decide dependency on whole subtrees, never by
     /// exact id, or a change reported against a struct (or one of its
     /// children) misses an index on a related nested field.
-    fn index_depends_on_any(index: &IndexMetadata, field_ids: &[u32], schema: &Schema) -> bool {
+    fn index_depends_on_any(index: &IndexMetadata, field_ids: &[FieldId], schema: &Schema) -> bool {
         let dependency_fields = index.dependency_fields();
-        field_ids.iter().any(|field_id| {
-            i32::try_from(*field_id)
-                .is_ok_and(|field_id| field_affects_index(field_id, &dependency_fields, schema))
-        })
+        field_ids
+            .iter()
+            .filter(|field_id| field_id.get() >= 0)
+            .any(|field_id| field_affects_index(*field_id, &dependency_fields, schema))
     }
 
     /// Expand every rewritten field id in `rewrites` to the field and all
@@ -270,8 +270,8 @@ impl Transaction {
     /// `withdraw_rewritten_coverage` compares against index fields.
     fn expand_rewritten_fields(
         schema: &Schema,
-        rewrites: Vec<(u64, Vec<u32>)>,
-    ) -> Vec<(u64, Vec<u32>)> {
+        rewrites: Vec<(u64, Vec<FieldId>)>,
+    ) -> Vec<(u64, Vec<FieldId>)> {
         rewrites
             .into_iter()
             .map(|(fragment, fields)| (fragment, Self::with_descendants(schema, fields)))
@@ -279,25 +279,26 @@ impl Transaction {
     }
 
     /// `fields` plus every field nested under them, deduplicated.
-    pub fn with_descendants(schema: &Schema, fields: Vec<u32>) -> Vec<u32> {
+    pub fn with_descendants(schema: &Schema, fields: Vec<FieldId>) -> Vec<FieldId> {
         let mut expanded = Vec::with_capacity(fields.len());
-        for id in fields {
-            expanded.push(id);
-            let Ok(field_id) = i32::try_from(id) else {
+        for field_id in fields {
+            expanded.push(field_id);
+            if field_id.get() < 0 {
                 continue;
-            };
+            }
             let mut pending: Vec<&lance_core::datatypes::Field> = schema
                 .field_by_id(field_id)
                 .map(|field| field.children.iter().collect())
                 .unwrap_or_default();
             while let Some(child) = pending.pop() {
-                if let Ok(child_id) = u32::try_from(child.id) {
-                    expanded.push(child_id);
+                if child.id.get() >= 0 {
+                    expanded.push(child.id);
                 }
                 pending.extend(child.children.iter());
             }
         }
-        expanded.sort_unstable();
+        // Keep the ordering of the unsigned field lists carried by update transactions.
+        expanded.sort_unstable_by_key(|field_id| field_id.get() as u32);
         expanded.dedup();
         expanded
     }
@@ -347,7 +348,7 @@ impl Transaction {
         indices: &mut Vec<IndexMetadata>,
         lineage: Option<&TaggedLineage>,
         live: &RoaringBitmap,
-        rewrites: &[(u64, Vec<u32>)],
+        rewrites: &[(u64, Vec<FieldId>)],
     ) {
         Self::withdraw_coverage(indices, lineage, live, Withdrawal::Columns(rewrites));
     }
@@ -428,10 +429,11 @@ impl Transaction {
             let rewritten_for_segment: Option<Vec<u32>> = match withdrawal {
                 Withdrawal::AllRetired => None,
                 Withdrawal::Columns(rewrites) => {
-                    let indexed: HashSet<u32> = index
+                    let indexed: HashSet<FieldId> = index
                         .dependency_fields()
                         .iter()
-                        .filter_map(|field| u32::try_from(*field).ok())
+                        .copied()
+                        .filter(|field_id| field_id.get() >= 0)
                         .collect();
                     let rewritten: Vec<u32> = rewrites
                         .iter()
@@ -595,7 +597,7 @@ impl Transaction {
     pub fn prune_updated_fields_from_indices(
         indices: &mut [IndexMetadata],
         updated_fragments: &[Fragment],
-        fields_modified: &[u32],
+        fields_modified: &[FieldId],
     ) {
         if fields_modified.is_empty() {
             return;
@@ -609,24 +611,25 @@ impl Transaction {
     pub fn prune_updated_fragment_ids_from_indices(
         indices: &mut [IndexMetadata],
         fragment_ids: &RoaringBitmap,
-        fields_modified: &[u32],
+        fields_modified: &[FieldId],
     ) {
         if fields_modified.is_empty() || fragment_ids.is_empty() {
             return;
         }
         // If we modified any fields in the fragments then we need to remove those fragments
         // from the index if the index covers one of those modified fields.
-        // System fields have negative IDs and cannot be modified by a user-column
-        // rewrite. A signed comparison also avoids aliasing a large u32 to one.
+        // Update transactions carry unsigned field IDs on the wire. Values above
+        // i32::MAX must not alias reserved negative index fields.
         let fields_modified_set = fields_modified
             .iter()
-            .map(|&field_id| i64::from(field_id))
+            .copied()
+            .filter(|field_id| field_id.get() >= 0)
             .collect::<HashSet<_>>();
         for index in indices.iter_mut() {
             if index
                 .dependency_fields()
                 .iter()
-                .any(|field_id| fields_modified_set.contains(&i64::from(*field_id)))
+                .any(|field_id| fields_modified_set.contains(field_id))
                 && let Some(fragment_bitmap) = &mut index.fragment_bitmap
             {
                 *fragment_bitmap -= fragment_ids;
@@ -636,11 +639,11 @@ impl Transaction {
 
     /// Map each (non-tombstoned) field id in a fragment to the path of the data
     /// file that backs it.
-    fn fragment_field_paths(frag: &Fragment) -> HashMap<i32, &str> {
+    fn fragment_field_paths(frag: &Fragment) -> HashMap<FieldId, &str> {
         let mut map = HashMap::new();
         for file in &frag.files {
             for &field_id in file.fields.iter() {
-                if field_id >= 0 {
+                if field_id.get() >= 0 {
                     map.insert(field_id, file.path.as_str());
                 }
             }
@@ -654,7 +657,7 @@ impl Transaction {
     pub fn merge_rewritten_fields(
         prev_fragments: &[Fragment],
         new_fragments: &[Fragment],
-    ) -> Vec<(u64, Vec<u32>)> {
+    ) -> Vec<(u64, Vec<FieldId>)> {
         let prev_by_id: HashMap<u64, &Fragment> =
             prev_fragments.iter().map(|f| (f.id, f)).collect();
         // Only the first occurrence of a previous id is that fragment's merged
@@ -670,14 +673,14 @@ impl Transaction {
                 }
                 let prev_paths = Self::fragment_field_paths(prev);
                 let new_paths = Self::fragment_field_paths(new_frag);
-                let mut changed: Vec<u32> = prev_paths
+                let mut changed: Vec<FieldId> = prev_paths
                     .iter()
                     .filter(|(field_id, prev_path)| {
                         new_paths
                             .get(*field_id)
                             .is_some_and(|new_path| new_path != *prev_path)
                     })
-                    .map(|(field_id, _)| *field_id as u32)
+                    .map(|(field_id, _)| *field_id)
                     .collect();
                 changed.sort_unstable();
                 (!changed.is_empty()).then_some((new_frag.id, changed))
@@ -704,11 +707,11 @@ impl Transaction {
     ) {
         for group in groups {
             // field id -> newest overlay committed_version supplying that field
-            let mut overlaid_field_versions: HashMap<i32, u64> = HashMap::new();
+            let mut overlaid_field_versions: HashMap<FieldId, u64> = HashMap::new();
             for old_frag in &group.old_fragments {
                 for overlay in &old_frag.overlays {
                     for &field_id in overlay.data_file.fields.iter() {
-                        if field_id < 0 {
+                        if field_id.get() < 0 {
                             // Tombstoned (obsolete) overlay field: supplies nothing.
                             continue;
                         }
@@ -761,7 +764,7 @@ impl Transaction {
             existing_index
                 .dependency_fields()
                 .iter()
-                .all(|field_id| *field_id < 0 || field_ids.contains(field_id))
+                .all(|field_id| field_id.get() < 0 || field_ids.contains(field_id))
                 || is_system_index(existing_index)
         });
 
@@ -1390,7 +1393,7 @@ mod tests {
 
     #[rstest]
     #[case::missing_user_field(vec![99], false)]
-    #[case::row_id(vec![crate::format::ROW_ID_FIELD_ID], true)]
+    #[case::row_id(vec![crate::format::ROW_ID_FIELD_ID.get()], true)]
     #[case::unknown_reserved_field(vec![-100], true)]
     #[case::reserved_and_present_user_field(vec![-3, 1], true)]
     #[case::reserved_and_missing_user_field(vec![-3, 99], false)]
@@ -1406,7 +1409,7 @@ mod tests {
             create_test_index("idx2", 2, 1, Some(RoaringBitmap::from_iter([1])), false),
             create_test_index("idx3", 99, 1, Some(RoaringBitmap::from_iter([1])), false), // Field doesn't exist
         ];
-        indices[2].fields = fields;
+        indices[2].fields = fields.into_iter().map(FieldId::from).collect();
 
         Transaction::retain_relevant_indices(&mut indices, &schema, &fragments);
 
@@ -1425,7 +1428,7 @@ mod tests {
         let schema = create_nested_test_schema().project(retained_paths).unwrap();
         let mut index =
             create_test_index("external", 0, 1, Some(RoaringBitmap::from_iter([1])), false);
-        index.fields = vec![0, 1];
+        index.fields = vec![FieldId::from(0), FieldId::from(1)];
         index.index_details = Some(Arc::new(prost_types::Any {
             type_url: "type.googleapis.com/example.ExternalIndexDetails".to_string(),
             // Generic schema maintenance must not decode plugin-specific bytes.
@@ -2291,15 +2294,15 @@ mod tests {
         let mut index =
             create_test_index("idx", fields[0], 2, Some([0].into_iter().collect()), true);
         if fields.len() > 1 {
-            index.covering_fields = fields[1..].to_vec();
+            index.covering_fields = fields[1..].iter().copied().map(FieldId::from).collect();
         }
-        index.fields = fields;
+        index.fields = fields.into_iter().map(FieldId::from).collect();
         let mut indices = vec![index];
         Transaction::register_pure_rewrite_rows_update_frags_in_indices(
             &mut indices,
             &[1],
             &[0],
-            &[changed],
+            &[FieldId::from(changed as i32)],
             &HashMap::new(),
             &schema,
         )
@@ -2325,7 +2328,7 @@ mod tests {
         // parent id); fragment 5 rewrote only `s.y`.
         Transaction::withdraw_in_place_rewrites(
             &mut indices,
-            vec![(4, vec![0]), (5, vec![2])],
+            vec![(4, vec![FieldId::from(0)]), (5, vec![FieldId::from(2)])],
             &schema,
             &live,
             None,
@@ -2372,7 +2375,7 @@ mod tests {
 
         IndexMetadata {
             uuid: Uuid::new_v4(),
-            fields: vec![field_id],
+            fields: vec![FieldId::from(field_id)],
             covering_fields: vec![],
             name: name.to_string(),
             dataset_version,
@@ -2437,7 +2440,7 @@ mod tests {
 
         IndexMetadata {
             uuid: Uuid::new_v4(),
-            fields: vec![field_id],
+            fields: vec![FieldId::from(field_id)],
             covering_fields: vec![],
             name: name.to_string(),
             dataset_version: 1,
@@ -2471,7 +2474,7 @@ mod tests {
 
         // Assign field IDs
         for (i, field_id) in field_ids.iter().enumerate() {
-            lance_schema.mut_field_by_id(i as i32).unwrap().id = *field_id;
+            lance_schema.mut_field_by_id(i as i32).unwrap().id = FieldId::from(*field_id);
         }
 
         lance_schema
@@ -2494,9 +2497,9 @@ mod tests {
             let mut index =
                 create_test_index("covered", keyed, 2, Some(RoaringBitmap::from([0])), false);
             if matches!(self, Self::Suffix) {
-                index.fields.push(carried);
+                index.fields.push(FieldId::from(carried));
             }
-            index.covering_fields = vec![carried];
+            index.covering_fields = vec![FieldId::from(carried)];
             index
         }
     }
@@ -2519,7 +2522,7 @@ mod tests {
         fn marks_stale(self, index: IndexMetadata, schema: &Schema, changed: i32) -> bool {
             let mut indices = vec![index];
             let live = RoaringBitmap::from([0]);
-            let rewrites = vec![(0, vec![changed as u32])];
+            let rewrites = vec![(0, vec![FieldId::from(changed)])];
             let mut overlaid = Fragment::new(0);
             overlaid.overlays = vec![overlay_with_field(changed, 5)];
             let covers = |indices: &[IndexMetadata], fragment: u64| {
@@ -2534,7 +2537,7 @@ mod tests {
                     Transaction::prune_updated_fragment_ids_from_indices(
                         &mut indices,
                         &live,
-                        &[changed as u32],
+                        &[FieldId::from(changed)],
                     );
                     !covers(&indices, 0)
                 }
@@ -2545,7 +2548,7 @@ mod tests {
                         &mut indices,
                         &[pure_update_frag_id],
                         &[0],
-                        &[changed as u32],
+                        &[FieldId::from(changed)],
                         &HashMap::new(),
                         schema,
                     )
@@ -2594,7 +2597,7 @@ mod tests {
                 Self::RetainRelevantIndices => {
                     let remaining = schema
                         .fields_pre_order()
-                        .map(|field| field.id)
+                        .map(|field| field.id.get())
                         .filter(|field| *field != changed)
                         .collect::<Vec<_>>();
                     Transaction::retain_relevant_indices(
@@ -2645,7 +2648,7 @@ mod tests {
                         unreachable!()
                     };
                     *updated_fragments = vec![Fragment::new(0)];
-                    *fields_modified = vec![changed as u32];
+                    *fields_modified = vec![FieldId::from(changed)];
                     match update.prepare_indices(
                         Some(&manifest),
                         indices,
@@ -2725,41 +2728,116 @@ mod tests {
 #[cfg(test)]
 mod withdrawal_tests {
     use super::*;
-    use crate::transaction::test_support::{sample_index_metadata, tagged_entry};
+    use crate::format::DataFile;
+    use crate::transaction::test_support::{sample_index_metadata, sample_manifest, tagged_entry};
+    use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+    use lance_file::version::ConcreteFileVersion;
 
     fn segment(bitmap: Option<&[u32]>, fields: Vec<i32>) -> IndexMetadata {
         let mut segment = sample_index_metadata("idx");
-        segment.fields = fields;
+        segment.fields = fields.into_iter().map(FieldId::from).collect();
         segment.fragment_bitmap = bitmap.map(|ids| ids.iter().copied().collect());
         segment
     }
 
     #[rstest::rstest]
-    #[case::user_field(vec![0], vec![0], true)]
-    #[case::other_user_field(vec![1], vec![0], false)]
-    #[case::row_id(vec![-3], vec![0], false)]
-    #[case::mixed_fields(vec![-3, 0], vec![0], true)]
-    #[case::no_unsigned_alias(vec![-1], vec![u32::MAX], false)]
-    #[case::largest_field(vec![i32::MAX], vec![i32::MAX as u32], true)]
+    #[case::user_field(vec![0], vec![FieldId::from(0)], true)]
+    #[case::other_user_field(vec![1], vec![FieldId::from(0)], false)]
+    #[case::row_id(vec![-3], vec![FieldId::from(0)], false)]
+    #[case::mixed_fields(vec![-3, 0], vec![FieldId::from(0)], true)]
+    #[case::no_unsigned_alias(vec![-1], vec![FieldId::from(u32::MAX as i32)], false)]
+    #[case::no_lineage_alias(vec![-3], vec![FieldId::ROW_ID], false)]
+    #[case::no_unknown_reserved_alias(vec![-100], vec![FieldId::from(-100)], false)]
+    #[case::largest_field(vec![i32::MAX], vec![FieldId::from(i32::MAX)], true)]
     #[test]
     fn prune_updated_fields_preserves_system_fields(
         #[case] fields: Vec<i32>,
-        #[case] modified: Vec<u32>,
+        #[case] modified: Vec<FieldId>,
         #[case] is_modified: bool,
+        #[values(false, true)] tagged: bool,
     ) {
-        let mut indices = vec![segment(Some(&[0, 1, 2]), fields)];
+        let index = segment(Some(&[0, 1, 2]), fields);
+        let expected = Some(RoaringBitmap::from_iter(if is_modified {
+            vec![0, 2]
+        } else {
+            vec![0, 1, 2]
+        }));
+        let mut indices = vec![index.clone()];
         Transaction::prune_updated_fragment_ids_from_indices(
             &mut indices,
             &RoaringBitmap::from_iter([1]),
             &modified,
         );
+        assert_eq!(indices[0].fragment_bitmap, expected);
+
+        let mut indices = vec![index];
+        let history = history();
+        let tagged_lineage = tagged.then(|| lineage(&history));
+        Transaction::withdraw_in_place_rewrites(
+            &mut indices,
+            vec![(1, modified)],
+            &Schema::default(),
+            &RoaringBitmap::from_iter([0, 1, 2]),
+            tagged_lineage.as_ref(),
+        );
+        assert_eq!(indices[0].fragment_bitmap, expected);
+    }
+
+    #[rstest::rstest]
+    #[case::unassigned(-1)]
+    #[case::tombstone(-2)]
+    #[case::row_id(-3)]
+    #[case::created_at(-4)]
+    #[case::last_updated_at(-5)]
+    #[case::unknown_reserved(-100)]
+    #[case::minimum(i32::MIN)]
+    fn replacement_rewrites_only_schema_fields(#[case] reserved: i32) {
+        let replacement = DataFile::new(
+            "replacement.lance",
+            [0, reserved, i32::MAX].map(FieldId::from).to_vec(),
+            vec![0, 1, 2],
+            ConcreteFileVersion::V2_0,
+            None,
+            None,
+        );
+        let rewrites = Transaction::rewritten_physical_columns(
+            &Operation::DataReplacement {
+                replacements: vec![DataReplacementGroup(7, replacement)],
+                data_change: true,
+            },
+            &sample_manifest().schema,
+            &[],
+        );
         assert_eq!(
-            indices[0].fragment_bitmap,
-            Some(RoaringBitmap::from_iter(if is_modified {
-                vec![0, 2]
-            } else {
-                vec![0, 1, 2]
-            }))
+            rewrites,
+            vec![(7, [0, i32::MAX].map(FieldId::from).to_vec())]
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::schema_field(0, 1, vec![0, 1, -1])]
+    #[case::reserved_input(-1, 1, vec![0, -1])]
+    #[case::reserved_child(0, -3, vec![0, -1])]
+    fn descendants_preserve_unsigned_input_boundaries(
+        #[case] parent_id: i32,
+        #[case] child_id: i32,
+        #[case] expected: Vec<i32>,
+    ) {
+        let mut schema = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            "parent",
+            DataType::Struct(vec![ArrowField::new("child", DataType::Int32, true)].into()),
+            true,
+        )]))
+        .unwrap();
+        schema.fields[0].id = FieldId::from(parent_id);
+        schema.fields[0].children[0].id = FieldId::from(child_id);
+        schema.fields[0].children[0].parent_id = FieldId::from(parent_id);
+        assert_eq!(
+            Transaction::with_descendants(
+                &schema,
+                [u32::MAX as i32, 0].map(FieldId::from).to_vec(),
+            ),
+            expected.into_iter().map(FieldId::from).collect::<Vec<_>>(),
         );
     }
 
@@ -2821,7 +2899,7 @@ mod withdrawal_tests {
             &mut indices,
             Some(&lineage(&entry)),
             &live,
-            &[(4, vec![0])],
+            &[(4, vec![FieldId::from(0)])],
         );
         assert_eq!(
             indices[0].fragment_bitmap.as_ref().unwrap(),
@@ -2844,7 +2922,7 @@ mod withdrawal_tests {
             &mut indices,
             Some(&lineage(&entry)),
             &live,
-            &[(4, vec![0])],
+            &[(4, vec![FieldId::from(0)])],
         );
         assert!(
             indices[0].fragment_bitmap.as_ref().unwrap().is_empty(),
@@ -2864,7 +2942,7 @@ mod withdrawal_tests {
             &mut indices,
             Some(&lineage(&entry)),
             &live,
-            &[(4, vec![0])],
+            &[(4, vec![FieldId::from(0)])],
         );
         assert_eq!(
             indices[0].fragment_bitmap.as_ref().unwrap(),
@@ -2884,7 +2962,7 @@ mod withdrawal_tests {
             &mut indices,
             Some(&lineage(&entry)),
             &live,
-            &[(4, vec![0])],
+            &[(4, vec![FieldId::from(0)])],
         );
         assert_eq!(
             indices[0].fragment_bitmap.as_ref().unwrap(),
@@ -2902,7 +2980,7 @@ mod withdrawal_tests {
             &mut indices,
             Some(&lineage(&entry)),
             &live,
-            &[(4, vec![0])],
+            &[(4, vec![FieldId::from(0)])],
         );
         assert!(indices[0].fragment_bitmap.as_ref().unwrap().is_empty());
     }
@@ -2920,7 +2998,7 @@ mod withdrawal_tests {
             &mut indices,
             Some(&lineage(&entry)),
             &live,
-            &[(4, vec![0])],
+            &[(4, vec![FieldId::from(0)])],
         );
         assert_eq!(
             indices[0].fragment_bitmap.as_ref().unwrap(),
@@ -2948,7 +3026,7 @@ mod withdrawal_tests {
             &mut indices,
             Some(&TaggedLineage::new(&entry, None)),
             &live,
-            &[(4, vec![0])],
+            &[(4, vec![FieldId::from(0)])],
         );
         let kept = indices
             .iter()
@@ -2975,7 +3053,7 @@ mod withdrawal_tests {
             &mut indices,
             Some(&TaggedLineage::new(&entry, None)),
             &live,
-            &[(4, vec![0])],
+            &[(4, vec![FieldId::from(0)])],
         );
         assert_eq!(
             indices[0].fragment_bitmap.as_ref().unwrap(),
@@ -3029,7 +3107,7 @@ mod withdrawal_feasibility {
             &mut indices,
             Some(&walkable(&entry)),
             &live,
-            &[(1, vec![0])],
+            &[(1, vec![FieldId::from(0)])],
         );
         assert_eq!(
             coverage(&indices),
@@ -3059,7 +3137,7 @@ mod withdrawal_feasibility {
             &mut indices,
             Some(&lineage),
             &live,
-            &[(1, vec![0])],
+            &[(1, vec![FieldId::from(0)])],
         );
         assert!(
             coverage(&indices).is_empty(),
@@ -3106,7 +3184,7 @@ mod withdrawal_feasibility {
             &mut indices,
             Some(&lineage),
             &live,
-            &[(1, vec![0])],
+            &[(1, vec![FieldId::from(0)])],
         );
         assert!(
             coverage(&indices).is_empty(),
@@ -3123,7 +3201,7 @@ mod withdrawal_feasibility {
             &mut indices,
             Some(&lineage),
             &live,
-            &[(1, vec![0])],
+            &[(1, vec![FieldId::from(0)])],
         );
         assert_eq!(
             coverage(&indices),

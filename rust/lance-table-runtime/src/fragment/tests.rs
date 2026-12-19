@@ -9,7 +9,7 @@ use arrow_array::{RecordBatch, cast::AsArray, record_batch};
 use arrow_select::concat::concat_batches;
 use futures::{StreamExt, TryStreamExt};
 use lance_core::cache::LanceCache;
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{FieldId, Schema};
 use lance_core::utils::{address::RowAddress, deletion::DeletionVector};
 use lance_core::{
     Error, ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION, Result,
@@ -552,7 +552,13 @@ async fn storage_statistics_require_full_file_metadata() {
         .unwrap()
         .unwrap();
     let stats = reader.storage_stats().unwrap();
-    assert_eq!(stats.len(), 5);
+    assert_eq!(
+        stats
+            .iter()
+            .map(|(field_id, _)| *field_id)
+            .collect::<Vec<_>>(),
+        [0, 1, 2, 3, 4].map(FieldId::from),
+    );
 }
 
 mod open_cache {

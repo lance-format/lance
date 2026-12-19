@@ -1050,7 +1050,7 @@ fn validate_appended_stamp(
 #[cfg(test)]
 mod tests {
     use super::*;
-
+    use lance_core::datatypes::FieldId;
     /// The stamp is held to the comparison index maintenance makes, against
     /// the indices over the rewritten fragments only, and version numbers are
     /// never compared with one another otherwise.
@@ -1062,7 +1062,7 @@ mod tests {
         let index = |name: &str, dataset_version: u64, coverage: Option<&[u32]>| IndexMetadata {
             uuid: uuid::Uuid::new_v4(),
             name: name.to_string(),
-            fields: vec![0],
+            fields: vec![FieldId::from(0)],
             covering_fields: vec![],
             dataset_version,
             fragment_bitmap: coverage.map(|ids| ids.iter().copied().collect()),
@@ -1168,7 +1168,7 @@ mod tests {
         IndexMetadata {
             uuid,
             name: name.to_string(),
-            fields: vec![0],
+            fields: vec![FieldId::from(0)],
             covering_fields: vec![],
             dataset_version,
             fragment_bitmap: Some(frags.iter().copied().collect()),

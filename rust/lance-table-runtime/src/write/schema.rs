@@ -548,9 +548,10 @@ pub fn validate_write_input_schema(schema: &Schema, reject_system_columns: bool)
 mod tests {
     use super::*;
     use arrow_schema::Field as ArrowField;
+    use lance_core::datatypes::FieldId;
     use lance_core::{ROW_CREATED_AT_VERSION, ROW_ID, ROW_ID_FIELD_ID};
 
-    fn lance_field(name: &str, data_type: DataType, nullable: bool, id: i32) -> Field {
+    fn lance_field(name: &str, data_type: DataType, nullable: bool, id: FieldId) -> Field {
         let mut field = Field::try_from(&ArrowField::new(name, data_type, nullable)).unwrap();
         field.id = id;
         field
@@ -566,10 +567,15 @@ mod tests {
         #[case] nullable: bool,
         #[case] valid: bool,
     ) {
-        let key = lance_field("i", DataType::Int32, false, 0);
+        let key = lance_field("i", DataType::Int32, false, FieldId::from(0));
         // A user column that only shares a lineage column's name keeps its own
         // id, so it stays with the fields checked against the dataset schema.
-        let named_like_lineage = lance_field(ROW_CREATED_AT_VERSION, DataType::UInt64, true, 1);
+        let named_like_lineage = lance_field(
+            ROW_CREATED_AT_VERSION,
+            DataType::UInt64,
+            true,
+            FieldId::from(1),
+        );
         let hidden = lance_field(ROW_ID, data_type, nullable, ROW_ID_FIELD_ID);
         let schema = Schema {
             fields: vec![key.clone(), named_like_lineage.clone(), hidden.clone()],
@@ -616,7 +622,12 @@ mod tests {
         assert!(validate_write_input_schema(&empty, false).is_err());
 
         let with_system = Schema {
-            fields: vec![lance_field(ROW_ID, DataType::UInt64, false, 0)],
+            fields: vec![lance_field(
+                ROW_ID,
+                DataType::UInt64,
+                false,
+                FieldId::from(0),
+            )],
             metadata: HashMap::new(),
         };
         assert!(validate_write_input_schema(&with_system, true).is_err());

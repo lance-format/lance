@@ -13,6 +13,7 @@ use crate::frag_reuse::{
 use crate::io::deletion::read_table_deletion_file;
 
 use futures::{StreamExt, TryStreamExt};
+use lance_core::datatypes::FieldId;
 use lance_core::{Error, Result, utils::deletion::DeletionVector};
 use lance_select::{RowAddrTreeMap, RowSetOps};
 use lance_table::format::IndexMetadata;
@@ -381,7 +382,7 @@ impl<'a> TransactionRebase<'a> {
     #[track_caller]
     fn data_replacement_field_removed_err(
         &self,
-        field_id: i32,
+        field_id: FieldId,
         fragment_id: u64,
         other_transaction: &Transaction,
         other_version: u64,
@@ -468,7 +469,7 @@ fn keeps_every_field_identity(
     read: &lance_core::datatypes::Schema,
     landing: &lance_core::datatypes::Schema,
 ) -> bool {
-    let landed: HashMap<i32, &lance_core::datatypes::Field> = landing
+    let landed: HashMap<FieldId, &lance_core::datatypes::Field> = landing
         .fields_pre_order()
         .map(|field| (field.id, field))
         .collect();

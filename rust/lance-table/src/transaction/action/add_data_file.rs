@@ -7,6 +7,7 @@ use super::apply::{ApplyError, ApplyResult, WorkingManifest};
 use super::proto::required;
 use super::{FieldRef, Footprint, Ref};
 use crate::format::{DataFile, pb, pb_actions};
+use lance_core::datatypes::FieldId;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
@@ -145,36 +146,37 @@ impl AddDataFile {
             .iter()
             .map(|field| state.resolve_field(*field))
             .collect::<ApplyResult<Vec<_>>>()?;
-        let field_ids: Vec<i32> = resolved.iter().map(|id| id.get()).collect();
+        let field_ids = resolved;
+        let numeric_field_ids = field_ids.iter().map(|id| id.get()).collect::<Vec<_>>();
         let spilled_lineage = state
             .fragment_mut(fragment_id, "AddDataFile")?
             .spilled_row_lineage_field_ids();
-        for id in &resolved {
+        for id in &field_ids {
             if id.is_schema() {
                 // A column for a field the schema does not have is data no
                 // reader can see, such as one dropped earlier in the operation.
-                if state.schema().field_by_id(id.get()).is_none() {
+                if state.schema().field_by_id(*id).is_none() {
                     return Err(ApplyError::rejected(format!(
                         "AddDataFile for fragment {fragment_id} names field {id}, which does \
-                         not exist (field ids {field_ids:?})"
+                         not exist (field ids {numeric_field_ids:?})"
                     )));
                 }
             } else if id.is_row_lineage() {
                 // The column only means something to a fragment whose metadata
                 // points at it, and only a fragment added here can still be
                 // given one: a committed fragment's sequences are settled.
-                if !state.is_new_fragment(fragment_id) || !spilled_lineage.contains(&id.get()) {
+                if !state.is_new_fragment(fragment_id) || !spilled_lineage.contains(id) {
                     return Err(ApplyError::rejected(format!(
                         "AddDataFile for fragment {fragment_id} binds row lineage field {id}, \
                          but the fragment is not one this operation adds with that sequence \
-                         spilled (field ids {field_ids:?})"
+                         spilled (field ids {numeric_field_ids:?})"
                     )));
                 }
             } else {
                 return Err(ApplyError::rejected(format!(
                     "AddDataFile for fragment {fragment_id} names reserved field id {id}; a data \
                      file binds schema fields and its fragment's spilled row lineage columns \
-                     only (field ids {field_ids:?})"
+                     only (field ids {numeric_field_ids:?})"
                 )));
             }
         }
@@ -186,7 +188,7 @@ impl AddDataFile {
         // adding a child under a committed struct lists the parent too, and the
         // parent holds no values of its own unless it is packed. Re-encoding a
         // column goes through TombstoneFieldData first, which frees the slot.
-        let exclusive_fields: Vec<i32> = field_ids
+        let exclusive_fields: Vec<FieldId> = field_ids
             .iter()
             .copied()
             .filter(|id| {
@@ -220,11 +222,10 @@ impl AddDataFile {
         // A struct parent listed only to place a new child is left out, the
         // same as for index coverage below.
         if self.data_change {
-            let overlaid: Vec<u32> = exclusive_fields
-                .iter()
-                .filter_map(|id| u32::try_from(*id).ok())
-                .collect();
-            crate::format::overlay::tombstone_overlay_fields(&mut fragment.overlays, &overlaid);
+            crate::format::overlay::tombstone_overlay_fields(
+                &mut fragment.overlays,
+                &exclusive_fields,
+            );
         }
         for field_id in bound_fields.iter() {
             state.note_rebind(fragment_id, *field_id, self.data_change)?;
@@ -400,7 +401,7 @@ mod tests {
                 AddDataFile::try_new_unchecked(
                     Ref::Local(3),
                     one_column_file("data/x.lance"),
-                    vec![FieldRef::Committed(0)],
+                    vec![FieldRef::Committed(FieldId::from(0))],
                     None,
                     true,
                 )
@@ -426,7 +427,9 @@ mod tests {
         .unwrap();
         let current = apply(
             &read,
-            vec![Action::DropField(DropField::new(FieldRef::Committed(1)))],
+            vec![Action::DropField(DropField::new(FieldRef::Committed(
+                FieldId::from(1),
+            )))],
         )
         .unwrap();
         let file = |fields: &[i32]| {
@@ -437,7 +440,12 @@ mod tests {
                         column_indices: (0..).take(fields.len()).collect(),
                         ..DataFile::new_unstarted("data/new.lance", ConcreteFileVersion::V2_0)
                     },
-                    fields.iter().copied().map(FieldRef::Committed).collect(),
+                    fields
+                        .iter()
+                        .copied()
+                        .map(FieldId::from)
+                        .map(FieldRef::Committed)
+                        .collect(),
                     None,
                     true,
                 )
@@ -492,11 +500,11 @@ mod tests {
                 file.file = DataFile::new_unstarted("data/new.lance", ConcreteFileVersion::V1);
             }
         }
-        v1_append.forget_dropped_fields(&std::collections::HashSet::from([1]));
+        v1_append.forget_dropped_fields(&std::collections::HashSet::from([FieldId::from(1)]));
         assert!(land(&v1_append).is_err(), "a V1 file is not adapted");
 
         let mut append = append;
-        append.forget_dropped_fields(&std::collections::HashSet::from([1]));
+        append.forget_dropped_fields(&std::collections::HashSet::from([FieldId::from(1)]));
         let manifest = land(&append).unwrap();
         let added = manifest.fragments.last().unwrap();
         assert_eq!(
@@ -504,7 +512,7 @@ mod tests {
             1,
             "a file left binding nothing is dropped"
         );
-        assert_eq!(added.files[0].fields.as_ref(), &[0]);
+        assert_eq!(added.files[0].fields.as_ref(), &[FieldId::from(0)]);
         assert_eq!(added.files[0].column_indices.as_ref(), &[0]);
     }
 
@@ -513,13 +521,13 @@ mod tests {
     #[test]
     fn test_add_data_file_rejects_a_file_carrying_its_own_field_ids() {
         let mut file = one_column_file("data/x.lance");
-        file.fields = vec![0].into();
+        file.fields = vec![FieldId::from(0)].into();
         file.column_indices = vec![0].into();
 
         let error = AddDataFile::try_new_unchecked(
             Ref::Local(0),
             file,
-            vec![FieldRef::Committed(0)],
+            vec![FieldRef::Committed(FieldId::from(0))],
             None,
             true,
         )
@@ -613,7 +621,7 @@ mod tests {
         }))
     }
 
-    fn file_binding(fragment: Ref, field_ids: &[i32]) -> Action {
+    fn file_binding(fragment: Ref, field_ids: &[FieldId]) -> Action {
         Action::AddDataFile(
             AddDataFile::try_new_unchecked(
                 fragment,
@@ -634,15 +642,15 @@ mod tests {
     /// other negative id is a sentinel of the stored format, not a column.
     #[rstest]
     #[case::unassigned_placeholder(
-        vec![new_fragment(None), file_binding(Ref::Local(0), &[0, -1])],
+        vec![new_fragment(None), file_binding(Ref::Local(0), &[FieldId::from(0), FieldId::from(-1)])],
         Some("reserved field id -1")
     )]
     #[case::tombstone(
-        vec![new_fragment(None), file_binding(Ref::Local(0), &[0, -2])],
+        vec![new_fragment(None), file_binding(Ref::Local(0), &[FieldId::from(0), FieldId::from(-2)])],
         Some("reserved field id -2")
     )]
     #[case::unknown_negative(
-        vec![new_fragment(None), file_binding(Ref::Local(0), &[0, -6])],
+        vec![new_fragment(None), file_binding(Ref::Local(0), &[FieldId::from(0), FieldId::from(-6)])],
         Some("reserved field id -6")
     )]
     #[case::lineage_in_a_committed_fragment(
@@ -652,33 +660,33 @@ mod tests {
     #[case::lineage_the_fragment_keeps_inline(
         vec![
             new_fragment(Some(RowIdMeta::Inline(write_row_ids(&(10..20).into()).into()))),
-            file_binding(Ref::Local(0), &[0, ROW_ID_FIELD_ID]),
+            file_binding(Ref::Local(0), &[FieldId::from(0), ROW_ID_FIELD_ID]),
         ],
         Some("row lineage field -3")
     )]
     #[case::lineage_the_fragment_spills(
         vec![
             new_fragment(Some(RowIdMeta::Column)),
-            file_binding(Ref::Local(0), &[0, ROW_ID_FIELD_ID]),
+            file_binding(Ref::Local(0), &[FieldId::from(0), ROW_ID_FIELD_ID]),
         ],
         None
     )]
     #[case::lineage_in_a_file_of_its_own(
         vec![
             new_fragment(Some(RowIdMeta::Column)),
-            file_binding(Ref::Local(0), &[0]),
+            file_binding(Ref::Local(0), &[FieldId::from(0)]),
             file_binding(Ref::Local(0), &[ROW_ID_FIELD_ID]),
         ],
         None
     )]
     #[case::spilled_lineage_no_file_carries(
-        vec![new_fragment(Some(RowIdMeta::Column)), file_binding(Ref::Local(0), &[0])],
+        vec![new_fragment(Some(RowIdMeta::Column)), file_binding(Ref::Local(0), &[FieldId::from(0)])],
         Some("spills row lineage field -3 but no AddDataFile binds it")
     )]
     #[case::spilled_lineage_two_files_carry(
         vec![
             new_fragment(Some(RowIdMeta::Column)),
-            file_binding(Ref::Local(0), &[0, ROW_ID_FIELD_ID]),
+            file_binding(Ref::Local(0), &[FieldId::from(0), ROW_ID_FIELD_ID]),
             file_binding(Ref::Local(0), &[ROW_ID_FIELD_ID]),
         ],
         Some("binds row lineage field -3 in more than one data file")
@@ -736,7 +744,11 @@ mod tests {
         let result = AddDataFile::try_new_unchecked(
             Ref::Local(0),
             file,
-            field_ids.iter().copied().map(FieldRef::Committed).collect(),
+            field_ids
+                .iter()
+                .copied()
+                .map(|id| FieldRef::Committed(FieldId::from(id)))
+                .collect(),
             None,
             true,
         )
@@ -770,7 +782,7 @@ mod tests {
         let error = AddDataFile::try_new_unchecked(
             Ref::Committed(0),
             file,
-            vec![FieldRef::Committed(0)],
+            vec![FieldRef::Committed(FieldId::from(0))],
             None,
             true,
         )
@@ -792,7 +804,7 @@ mod tests {
                 AddDataFile::try_new_unchecked(
                     Ref::Committed(7),
                     one_column_file("data/x.lance"),
-                    vec![FieldRef::Committed(0)],
+                    vec![FieldRef::Committed(FieldId::from(0))],
                     None,
                     true,
                 )
@@ -810,7 +822,7 @@ mod tests {
             AddDataFile::try_new_unchecked(
                 Ref::Committed(0),
                 one_column_file("data/new.lance"),
-                vec![FieldRef::Committed(0)],
+                vec![FieldRef::Committed(FieldId::from(0))],
                 None,
                 true,
             )
@@ -851,7 +863,7 @@ mod tests {
                 AddDataFile::try_new_unchecked(
                     Ref::Committed(0),
                     one_column_file("data/x.lance"),
-                    vec![FieldRef::Committed(0)],
+                    vec![FieldRef::Committed(FieldId::from(0))],
                     None,
                     data_change,
                 )
@@ -886,12 +898,12 @@ mod tests {
             )]))
             .unwrap();
         let mut fragment = manifest.fragments[0].clone();
-        fragment.files[0].fields = vec![0, 1].into();
+        fragment.files[0].fields = [0, 1].map(FieldId::from).to_vec().into();
         fragment.files[0].column_indices = vec![-1, 0].into();
         fragment.overlays = vec![overlay_with_field(1, manifest.version)];
         manifest.fragments = Arc::new(vec![fragment]);
         let index_on_x = IndexMetadata {
-            fields: vec![1],
+            fields: vec![FieldId::from(1)],
             ..sample_index_metadata("idx")
         };
         let mut file = one_column_file("data/y.lance");
@@ -901,13 +913,14 @@ mod tests {
             &manifest,
             vec![
                 Action::AddField(
-                    AddField::new(0, added_field("y")).with_parent(FieldRef::Committed(0)),
+                    AddField::new(0, added_field("y"))
+                        .with_parent(FieldRef::Committed(FieldId::from(0))),
                 ),
                 Action::AddDataFile(
                     AddDataFile::try_new_unchecked(
                         Ref::Committed(0),
                         file,
-                        vec![FieldRef::Committed(0), FieldRef::Local(0)],
+                        vec![FieldRef::Committed(FieldId::from(0)), FieldRef::Local(0)],
                         None,
                         true,
                     )
@@ -929,7 +942,7 @@ mod tests {
             vec![
                 Action::TombstoneFieldData(TombstoneFieldData::new(
                     Ref::Committed(0),
-                    vec![FieldRef::Committed(0)],
+                    vec![FieldRef::Committed(FieldId::from(0))],
                 )),
                 add_file_for_field_zero(),
             ],
@@ -939,7 +952,7 @@ mod tests {
         let backing: Vec<&str> = next.fragments[0]
             .files
             .iter()
-            .filter(|file| file.fields.contains(&0))
+            .filter(|file| file.fields.contains(&FieldId::from(0)))
             .map(|file| file.path.as_str())
             .collect();
         assert_eq!(backing, ["data/new.lance"]);

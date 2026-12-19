@@ -15,6 +15,7 @@ use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use lance_core::ROW_ADDR;
+use lance_core::datatypes::FieldId;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::scalar::json::JsonIndex;
 use lance_index::scalar::lance_format::LanceIndexStore;
@@ -26,13 +27,14 @@ use uuid::Uuid;
 
 use crate::dataset::index::LanceIndexStoreExt;
 use crate::index::frag_reuse::{OpenPurpose, SegmentRemappingPlan, StagedRemappingPlans};
+use crate::index::numeric_field_ids;
 use crate::{Dataset, Error, Result};
 
 /// One caller-defined group of source segments being merged into a single
 /// segment, with the inputs every scalar merge shares.
 pub(in crate::index) struct SegmentMerge<'a> {
     segments: Vec<&'a IndexMetadata>,
-    field_id: i32,
+    field_id: FieldId,
     field_path: String,
     dataset_version: u64,
 }
@@ -60,7 +62,9 @@ impl<'a> SegmentMerge<'a> {
             if !segment.declares_same_fields(first) {
                 return Err(Error::invalid_input(format!(
                     "{index_type} merge_segments: segment {} has fields {:?}, expected {:?}",
-                    segment.uuid, segment.fields, first.fields,
+                    segment.uuid,
+                    numeric_field_ids(&segment.fields),
+                    numeric_field_ids(&first.fields),
                 )));
             }
         }
@@ -81,7 +85,7 @@ impl<'a> SegmentMerge<'a> {
         &self.segments
     }
 
-    pub(in crate::index) fn field_id(&self) -> i32 {
+    pub(in crate::index) fn field_id(&self) -> FieldId {
         self.field_id
     }
 
@@ -338,7 +342,7 @@ where
 /// A row-empty value-and-address stream for merges that have no new data.
 pub(in crate::index) fn empty_value_row_id_stream(
     dataset: &Dataset,
-    field_id: i32,
+    field_id: FieldId,
 ) -> Result<SendableRecordBatchStream> {
     let field = dataset.schema().field_by_id(field_id).ok_or_else(|| {
         Error::invalid_input(format!(

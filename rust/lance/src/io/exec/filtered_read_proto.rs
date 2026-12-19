@@ -22,7 +22,7 @@ use arrow_schema::Schema as ArrowSchema;
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::Expr;
 use datafusion::physical_plan::ExecutionPlan;
-use lance_core::datatypes::{BlobHandling, Projection};
+use lance_core::datatypes::{BlobHandling, FieldId, Projection};
 use lance_core::{Error, Result};
 use lance_datafusion::pb;
 use lance_datafusion::substrait::{
@@ -412,7 +412,7 @@ fn fr_options_to_proto(
                         pb::filtered_read_options_proto::ListReadMode::NonEmpty
                     }
                 };
-                (field_id, mode as i32)
+                (field_id.get(), mode as i32)
             })
             .collect(),
     })
@@ -507,7 +507,7 @@ async fn fr_options_from_proto(
                             ));
                         }
                     };
-                    Ok((field_id, mode))
+                    Ok((FieldId::from(field_id), mode))
                 })
                 .collect::<Result<_>>()?,
         );
@@ -651,7 +651,7 @@ async fn plan_from_proto(
 
 fn projection_to_proto(proj: &Projection) -> pb::ProjectionProto {
     pb::ProjectionProto {
-        field_ids: proj.field_ids.iter().copied().collect(),
+        field_ids: proj.field_ids.iter().map(|id| id.get()).collect(),
         with_row_id: proj.with_row_id,
         with_row_addr: proj.with_row_addr,
         with_row_last_updated_at_version: proj.with_row_last_updated_at_version,
@@ -667,10 +667,10 @@ fn blob_handling_to_proto(bh: &BlobHandling) -> pb::BlobHandlingProto {
         BlobHandling::BlobsDescriptions => Some(Mode::BlobsDescriptions(true)),
         BlobHandling::AllDescriptions => Some(Mode::AllDescriptions(true)),
         BlobHandling::SomeBlobsBinary(ids) => Some(Mode::SomeBlobsBinary(pb::FieldIdSet {
-            field_ids: ids.iter().copied().collect(),
+            field_ids: ids.iter().map(|id| id.get() as u32).collect(),
         })),
         BlobHandling::SomeBinary(ids) => Some(Mode::SomeBinary(pb::FieldIdSet {
-            field_ids: ids.iter().copied().collect(),
+            field_ids: ids.iter().map(|id| id.get() as u32).collect(),
         })),
     };
     pb::BlobHandlingProto { mode }
@@ -682,12 +682,18 @@ fn blob_handling_from_proto(proto: Option<&pb::BlobHandlingProto>) -> BlobHandli
         Some(Mode::AllBinary(_)) => BlobHandling::AllBinary,
         Some(Mode::BlobsDescriptions(_)) => BlobHandling::BlobsDescriptions,
         Some(Mode::AllDescriptions(_)) => BlobHandling::AllDescriptions,
-        Some(Mode::SomeBlobsBinary(ids)) => {
-            BlobHandling::SomeBlobsBinary(ids.field_ids.iter().copied().collect())
-        }
-        Some(Mode::SomeBinary(ids)) => {
-            BlobHandling::SomeBinary(ids.field_ids.iter().copied().collect())
-        }
+        Some(Mode::SomeBlobsBinary(ids)) => BlobHandling::SomeBlobsBinary(
+            ids.field_ids
+                .iter()
+                .map(|id| FieldId::from(*id as i32))
+                .collect(),
+        ),
+        Some(Mode::SomeBinary(ids)) => BlobHandling::SomeBinary(
+            ids.field_ids
+                .iter()
+                .map(|id| FieldId::from(*id as i32))
+                .collect(),
+        ),
         // Default for backwards compatibility with protos that don't have blob_handling
         None => BlobHandling::default(),
     }
@@ -702,7 +708,7 @@ fn projection_from_proto(
 
     let mut projection = Projection::empty(base);
     for field_id in &proto.field_ids {
-        projection.field_ids.insert(*field_id);
+        projection.field_ids.insert(FieldId::from(*field_id));
     }
     if proto.with_row_id {
         projection = projection.with_row_id();
@@ -823,6 +829,7 @@ mod tests {
     use datafusion::execution::TaskContext;
     use datafusion::physical_plan::collect;
     use datafusion::prelude::SessionContext;
+    use lance_core::datatypes::FieldId;
     use lance_core::datatypes::OnMissing;
     use lance_datagen::{ArrayGeneratorExt, Dimension, array, gen_batch};
     use lance_select::RowAddrTreeMap;
@@ -830,7 +837,6 @@ mod tests {
     use roaring::RoaringBitmap;
     use rstest::rstest;
     use std::collections::HashMap;
-    use std::collections::HashSet;
 
     use crate::dataset::transaction::Operation;
     use crate::dataset::{CommitBuilder, InsertBuilder};
@@ -1186,8 +1192,14 @@ mod tests {
         assert_eq!(schema, *back);
     }
 
-    #[test]
-    fn test_projection_roundtrip() {
+    #[rstest]
+    #[case::schema([0, 2], [1, 3])]
+    #[case::reserved([i32::MIN, -3], [u32::MAX - 2, u32::MAX])]
+    fn test_projection_roundtrip(
+        #[case] field_ids: [i32; 2],
+        #[case] blob_field_ids: [u32; 2],
+        #[values(false, true)] use_some_binary: bool,
+    ) {
         let schema = lance_core::datatypes::Schema::try_from(&ArrowSchema::new(vec![
             Field::new("a", DataType::Int32, false),
             Field::new("b", DataType::Utf8, true),
@@ -1198,15 +1210,38 @@ mod tests {
         let base: Arc<dyn lance_core::datatypes::Projectable> = Arc::new(schema);
 
         let mut projection = Projection::empty(base.clone());
-        projection.field_ids = HashSet::from([0, 2]);
+        projection.field_ids = field_ids.into_iter().map(FieldId::from).collect();
+        let blob_fields = blob_field_ids
+            .into_iter()
+            .map(|id| FieldId::from(id as i32))
+            .collect();
+        let blob_handling = if use_some_binary {
+            BlobHandling::SomeBinary(blob_fields)
+        } else {
+            BlobHandling::SomeBlobsBinary(blob_fields)
+        };
         projection = projection
             .with_row_id()
             .with_row_addr()
             .with_row_last_updated_at_version()
             .with_row_created_at_version()
-            .with_blob_handling(BlobHandling::SomeBlobsBinary(HashSet::from([1, 3])));
+            .with_blob_handling(blob_handling);
 
-        let proto = projection_to_proto(&projection);
+        let proto = pb::ProjectionProto::decode(
+            projection_to_proto(&projection).encode_to_vec().as_slice(),
+        )
+        .unwrap();
+        let mut wire_field_ids = proto.field_ids.clone();
+        wire_field_ids.sort_unstable();
+        assert_eq!(wire_field_ids, field_ids);
+        let wire_blob_fields = match proto.blob_handling.as_ref().unwrap().mode.as_ref().unwrap() {
+            pb::blob_handling_proto::Mode::SomeBinary(ids) if use_some_binary => ids,
+            pb::blob_handling_proto::Mode::SomeBlobsBinary(ids) if !use_some_binary => ids,
+            other => panic!("unexpected blob handling mode: {other:?}"),
+        };
+        let mut wire_blob_field_ids = wire_blob_fields.field_ids.clone();
+        wire_blob_field_ids.sort_unstable();
+        assert_eq!(wire_blob_field_ids, blob_field_ids);
         let back = projection_from_proto(Some(&proto), base).unwrap();
 
         assert_eq!(projection.field_ids, back.field_ids);
@@ -1566,9 +1601,17 @@ mod tests {
         );
         defaults.batch_size_bytes = Some(8192);
         // A cached dataset's structural demand must never leak into another plan.
-        defaults.decoder_config.list_structure =
-            Arc::new([(99, ListReadMode::Length)].into_iter().collect());
-        let modes = Arc::new(modes.into_iter().collect());
+        defaults.decoder_config.list_structure = Arc::new(
+            [(FieldId::from(99), ListReadMode::Length)]
+                .into_iter()
+                .collect(),
+        );
+        let modes = Arc::new(
+            modes
+                .into_iter()
+                .map(|(field_id, mode)| (FieldId::from(field_id), mode))
+                .collect(),
+        );
         let options = FilteredReadOptions::basic_full_read(&dataset).with_file_reader_options(
             FileReaderOptions {
                 batch_size_bytes,
@@ -1601,7 +1644,9 @@ mod tests {
                 .decoder_config
                 .list_structure
                 .as_ref(),
-            &[(99, ListReadMode::Length)].into_iter().collect()
+            &[(FieldId::from(99), ListReadMode::Length)]
+                .into_iter()
+                .collect()
         );
     }
 

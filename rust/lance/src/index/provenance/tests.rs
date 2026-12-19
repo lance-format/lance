@@ -149,7 +149,7 @@ async fn test_prune_stale_coverage_notices_a_changed_carried_column() {
     let metadata = write_vector_segment_metadata(
         &dataset,
         "vector_idx",
-        vector_field_id,
+        vector_field_id.get(),
         Uuid::new_v4(),
         [0_u32],
         b"segment",
@@ -2189,7 +2189,7 @@ async fn test_restamped_staged_btree_rejects_stale_coverage_after_overlay(
 
         // Commit an overlay at V+1 changing fragment 0 offset 1 (`id = 1`) from `10` to `999`.
         let read_version = dataset.version().version;
-        let overlay_schema = dataset.schema().project_by_ids(&[1], true);
+        let overlay_schema = dataset.schema().project_by_ids(&[FieldId::from(1)], true);
         let filename = "overlay_age_999.lance".to_string();
         let path = dataset
             .table_state
@@ -2220,7 +2220,7 @@ async fn test_restamped_staged_btree_rejects_stale_coverage_after_overlay(
         data_file.fields = writer
             .field_id_to_column_indices()
             .iter()
-            .map(|(field_id, _)| *field_id as i32)
+            .map(|(field_id, _)| *field_id)
             .collect::<Vec<_>>()
             .into();
         data_file.column_indices = writer
@@ -2365,7 +2365,7 @@ async fn commit_single_int32_overlay(
     dataset: Dataset,
     fragment_id: u64,
     row_offset: u32,
-    field_id: i32,
+    field_id: FieldId,
     new_value: i32,
     filename: &str,
 ) -> Dataset {
@@ -2401,7 +2401,7 @@ async fn commit_single_int32_overlay(
     data_file.fields = writer
         .field_id_to_column_indices()
         .iter()
-        .map(|(id, _)| *id as i32)
+        .map(|(id, _)| *id)
         .collect::<Vec<_>>()
         .into();
     data_file.column_indices = writer
@@ -2528,8 +2528,15 @@ async fn test_mixed_v0_merge_rejects_restamped_overlay_on_row_addr_btree(
         .execute_uncommitted()
         .await
         .unwrap();
-        let mut dataset =
-            commit_single_int32_overlay(dataset, 2, 0, 1, 888, "overlay_frag2_888.lance").await;
+        let mut dataset = commit_single_int32_overlay(
+            dataset,
+            2,
+            0,
+            FieldId::from(1),
+            888,
+            "overlay_frag2_888.lance",
+        )
+        .await;
         let mut restamped_retired = staged_retired;
         restamped_retired.dataset_version = dataset.manifest.version;
 
@@ -2660,8 +2667,15 @@ async fn test_mixed_v0_merge_rejects_restamped_overlay_on_row_addr_btree(
     .unwrap();
 
     // Commit V+1 overlay on fragment 1 offset 0 (id = 6: age 60 -> 999) and restamp to V+1.
-    let mut dataset =
-        commit_single_int32_overlay(dataset, 1, 0, 1, 999, "overlay_frag1_999.lance").await;
+    let mut dataset = commit_single_int32_overlay(
+        dataset,
+        1,
+        0,
+        FieldId::from(1),
+        999,
+        "overlay_frag1_999.lance",
+    )
+    .await;
     let mut restamped_live = staged_live;
     restamped_live.dataset_version = dataset.manifest.version;
 
@@ -2745,8 +2759,15 @@ async fn test_srid_mixed_v0_merge_rejects_restamped_overlay_on_bloomfilter() {
     .execute_uncommitted()
     .await
     .unwrap();
-    let mut retired_ds =
-        commit_single_int32_overlay(retired_ds, 2, 0, 1, 888, "overlay_bf_frag2_888.lance").await;
+    let mut retired_ds = commit_single_int32_overlay(
+        retired_ds,
+        2,
+        0,
+        FieldId::from(1),
+        888,
+        "overlay_bf_frag2_888.lance",
+    )
+    .await;
     let mut restamped_retired = staged_retired;
     restamped_retired.dataset_version = retired_ds.manifest.version;
     compact_files(
@@ -2809,8 +2830,15 @@ async fn test_srid_mixed_v0_merge_rejects_restamped_overlay_on_bloomfilter() {
             .execute_uncommitted()
             .await
             .unwrap();
-    let mut dataset =
-        commit_single_int32_overlay(dataset, 1, 0, 1, 999, "overlay_bf_frag1_999.lance").await;
+    let mut dataset = commit_single_int32_overlay(
+        dataset,
+        1,
+        0,
+        FieldId::from(1),
+        999,
+        "overlay_bf_frag1_999.lance",
+    )
+    .await;
     let mut restamped_live = staged_live;
     restamped_live.dataset_version = dataset.manifest.version;
 

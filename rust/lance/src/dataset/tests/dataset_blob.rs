@@ -46,7 +46,7 @@ use lance_core::{
     utils::tempfile::{TempDir, TempStrDir},
 };
 use lance_core::{
-    datatypes::{BLOB_V2_LOGICAL_FIELDS, BlobHandling, BlobKind},
+    datatypes::{BLOB_V2_LOGICAL_FIELDS, BlobHandling, BlobKind, FieldId},
     utils::blob::blob_path,
 };
 use lance_datagen::{BatchCount, RowCount, array};
@@ -232,25 +232,28 @@ async fn test_raw_reader_reads_released_blob_v2_footer() {
             .collect::<Vec<_>>(),
         vec!["id", "blob_a", "blob_b", "info"]
     );
-    assert_eq!(schema.field("id").unwrap().id, 0);
+    assert_eq!(schema.field("id").unwrap().id, FieldId::from(0));
     let blob_a = schema.field("blob_a").unwrap();
     let blob_b = schema.field("blob_b").unwrap();
     let info = schema.field("info").unwrap();
     assert_eq!(
         (blob_a.id, blob_a.parent_id, blob_a.nullable),
-        (1, -1, true)
+        (FieldId::from(1), FieldId::from(-1), true)
     );
     assert_eq!(
         (blob_b.id, blob_b.parent_id, blob_b.nullable),
-        (8, -1, true)
+        (FieldId::from(8), FieldId::from(-1), true)
     );
-    assert_eq!((info.id, info.parent_id, info.nullable), (15, -1, true));
+    assert_eq!(
+        (info.id, info.parent_id, info.nullable),
+        (FieldId::from(15), FieldId::from(-1), true)
+    );
     assert_eq!(info.children.len(), 1);
     let payload = &info.children[0];
     assert_eq!(payload.name, "payload");
     assert_eq!(
         (payload.id, payload.parent_id, payload.nullable),
-        (16, 15, true)
+        (FieldId::from(16), FieldId::from(15), true)
     );
 
     for blob in [blob_a, blob_b, payload] {
@@ -273,7 +276,10 @@ async fn test_raw_reader_reads_released_blob_v2_footer() {
             vec!["kind", "position", "size", "blob_id", "blob_uri"]
         );
         for child in &blob.children {
-            assert_eq!((child.id, child.parent_id), (-1, -1));
+            assert_eq!(
+                (child.id, child.parent_id),
+                (FieldId::from(-1), FieldId::from(-1))
+            );
             assert!(child.children.is_empty());
         }
     }

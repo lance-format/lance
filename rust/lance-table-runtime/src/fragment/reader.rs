@@ -11,7 +11,7 @@ use arrow_select::concat::concat_batches;
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt, join, stream};
 use lance_arrow::{RecordBatchExt, SchemaExt};
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{FieldId, Schema};
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
@@ -481,7 +481,7 @@ struct OverlayReadState {
 /// serve, which the base read leaves out.
 struct OverlayRead {
     selection: Arc<OverlayReadSelection>,
-    served: Arc<[i32]>,
+    served: Arc<[FieldId]>,
 }
 
 // Custom clone impl needed because it is not easy to clone Box<dyn GenericFileReader>

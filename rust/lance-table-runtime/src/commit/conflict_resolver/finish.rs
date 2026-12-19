@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::io::deletion::{inline_deletions_max_bytes, revives_rows};
+use lance_core::datatypes::FieldId;
 
 impl<'a> TransactionRebase<'a> {
     /// Finish the rebase, writing merged deletion vectors when required.
@@ -894,7 +895,7 @@ async fn read_fragment_deletion_bitmap(
 
 /// Fields supplied by an overlay at or before the build version whose data is
 /// missing from the other snapshot. Tombstones preserve other field positions.
-fn missing_overlay_fields(source: &Fragment, other: &Fragment, read_version: u64) -> Vec<u32> {
+fn missing_overlay_fields(source: &Fragment, other: &Fragment, read_version: u64) -> Vec<FieldId> {
     let mut missing = Vec::new();
     for overlay in source
         .overlays
@@ -911,12 +912,20 @@ fn missing_overlay_fields(source: &Fragment, other: &Fragment, read_version: u64
                 && candidate.data_file.file_minor_version == file.file_minor_version
                 && candidate.coverage == overlay.coverage
         });
-        missing.extend(file.fields.iter().enumerate().filter_map(|(pos, &field)| {
-            let field_id = u32::try_from(field).ok()?;
-            let retained =
-                matching.is_some_and(|overlay| overlay.data_file.fields.get(pos) == Some(&field));
-            (!retained).then_some(field_id)
-        }));
+        missing.extend(
+            file.fields
+                .iter()
+                .enumerate()
+                .filter_map(|(pos, &field_id)| {
+                    if field_id.get() < 0 {
+                        return None;
+                    }
+                    let retained = matching.is_some_and(|overlay| {
+                        overlay.data_file.fields.get(pos) == Some(&field_id)
+                    });
+                    (!retained).then_some(field_id)
+                }),
+        );
     }
     missing
 }
@@ -924,7 +933,7 @@ fn missing_overlay_fields(source: &Fragment, other: &Fragment, read_version: u64
 /// Drop from `rewrites` (`Transaction::merge_rewritten_fields` against the read
 /// fragments) each field whose current data file is one of `moved`.
 fn keep_unmoved_rewrites(
-    rewrites: &mut Vec<(u64, Vec<u32>)>,
+    rewrites: &mut Vec<(u64, Vec<FieldId>)>,
     fragments: &[Fragment],
     moved: &HashMap<u64, HashSet<String>>,
 ) {
@@ -941,7 +950,7 @@ fn keep_unmoved_rewrites(
                 .files
                 .iter()
                 .rev()
-                .find(|file| file.fields.contains(&(*field as i32)));
+                .find(|file| file.fields.contains(field));
             !file.is_some_and(|file| paths.contains(&file.path))
         });
         !fields.is_empty()

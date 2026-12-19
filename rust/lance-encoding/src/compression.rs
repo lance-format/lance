@@ -3223,6 +3223,7 @@ mod tests {
     #[cfg(not(feature = "pcodec"))]
     use arrow_array::{ArrayRef, FixedSizeListArray, Float32Array};
     use arrow_schema::{DataType, Field as ArrowField};
+    use lance_core::datatypes::FieldId;
     use std::{collections::HashMap, sync::Mutex};
 
     #[cfg(not(feature = "pcodec"))]
@@ -3383,7 +3384,7 @@ mod tests {
     fn create_test_field(name: &str, data_type: DataType) -> Field {
         let arrow_field = ArrowField::new(name, data_type, true);
         let mut field = Field::try_from(&arrow_field).unwrap();
-        field.id = -1;
+        field.id = FieldId::UNASSIGNED;
         field
     }
 

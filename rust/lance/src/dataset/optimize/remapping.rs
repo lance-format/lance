@@ -1100,7 +1100,10 @@ pub async fn remap_column_index(
             return Err(Error::index(format!(
                 "Index name {} already exists with fields {:?} (carried fields {:?}); \
                  expected a single keyed field {}",
-                index_name, index.fields, index.covering_fields, field.id
+                index_name,
+                crate::index::numeric_field_ids(&index.fields),
+                crate::index::numeric_field_ids(&index.covering_fields),
+                field.id
             )));
         }
         if !index.covering_fields.is_empty() && index::fts_covering::stored_fields(index).is_none()
@@ -1114,7 +1117,8 @@ pub async fn remap_column_index(
             return Err(Error::index(format!(
                 "Remapping index '{}' is not supported: it declares covering \
                  fields {:?}, which no index builder writes or preserves yet",
-                index_name, index.covering_fields,
+                index_name,
+                crate::index::numeric_field_ids(&index.covering_fields),
             )));
         }
     }
@@ -1155,6 +1159,7 @@ mod tests {
     use crate::index::loading::DatasetIndexInternalExt;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
     use arrow_array::types::Int32Type;
+    use lance_core::datatypes::FieldId;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_index::IndexType;
     use lance_index::frag_reuse::{FragReuseGroup, FragReuseIndexDetails, FragReuseVersion};
@@ -3517,7 +3522,7 @@ mod tests {
             .unwrap();
             if let RemapPath::Tagged = path {
                 let original = stored_index(&dataset, "i_idx").await;
-                let field_ids: Vec<i32> = fields
+                let field_ids: Vec<FieldId> = fields
                     .iter()
                     .map(|name| dataset.schema().field_id(name).unwrap())
                     .collect();

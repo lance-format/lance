@@ -750,6 +750,7 @@ impl V1ManifestProvider for ManifestDescribing {
 #[cfg(test)]
 mod test {
     use arrow_array::{Int32Array, RecordBatch};
+    use lance_core::datatypes::FieldId;
     use std::collections::HashMap;
     #[cfg(unix)]
     use std::os::unix::fs::FileExt;
@@ -1012,8 +1013,8 @@ mod test {
 
         let store = ObjectStore::memory();
         let index = |name: &str, fields: Vec<i32>, covering_fields: Vec<i32>| IndexMetadata {
-            fields,
-            covering_fields,
+            fields: fields.into_iter().map(FieldId::from).collect(),
+            covering_fields: covering_fields.into_iter().map(FieldId::from).collect(),
             ..crate::transaction::test_support::sample_index_metadata(name)
         };
         let suffix = index("suffix", vec![0, 1], vec![1]);
@@ -1248,7 +1249,7 @@ mod test {
                 for field_id in 0..2 {
                     fragment.add_file(
                         format!("data/{id}-{field_id}.lance"),
-                        vec![field_id],
+                        vec![FieldId::from(field_id)],
                         vec![field_id],
                         ConcreteFileVersion::V2_0,
                         std::num::NonZero::new(4096 + id),
@@ -1289,7 +1290,7 @@ mod test {
             .insert("object-key".into(), "object-value".into());
         manifest.clustering = vec![ClusteringDefinition {
             id: 1,
-            columns: vec![0],
+            columns: vec![FieldId::from(0)],
             provider: "org.example.cluster".into(),
             version: 1,
         }];
@@ -1431,7 +1432,7 @@ mod test {
         let mut fragments = manifest.fragments.as_ref().clone();
         fragments[1].add_file(
             "data/unsized.lance",
-            vec![1],
+            vec![FieldId::from(1)],
             vec![1],
             ConcreteFileVersion::V2_0,
             None,

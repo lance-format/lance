@@ -8,6 +8,7 @@ use std::{
 };
 
 use futures::{StreamExt, TryFutureExt, TryStreamExt, future::Either};
+use lance_core::datatypes::FieldId;
 use lance_core::{Error, Result};
 use lance_io::utils::CachedFileSize;
 use lance_table::format::{
@@ -120,7 +121,7 @@ pub fn fix_schema(manifest: &mut Manifest) -> Result<()> {
         }
         for file in fragment.files.iter() {
             for field_id in file.fields.iter() {
-                if *field_id >= 0 && !seen_fields.insert(*field_id) {
+                if field_id.get() >= 0 && !seen_fields.insert(*field_id) {
                     fields_with_duplicate_ids.insert(*field_id);
                 }
             }
@@ -138,16 +139,16 @@ pub fn fix_schema(manifest: &mut Manifest) -> Result<()> {
     }
 
     // Now, we need to remap the field ids to be unique.
-    let mut old_field_id_mapping: HashMap<i32, i32> = HashMap::new();
+    let mut old_field_id_mapping: HashMap<FieldId, FieldId> = HashMap::new();
     let mut fields_with_duplicate_ids = fields_with_duplicate_ids.into_iter().collect::<Vec<_>>();
     fields_with_duplicate_ids.sort_unstable();
-    let next_field_ids = i64::from(manifest.max_field_id()) + 1..;
+    let next_field_ids = i64::from(manifest.max_field_id().get()) + 1..;
     for (next_field_id, field_id) in next_field_ids.zip(fields_with_duplicate_ids) {
-        let assigned_field_id = i32::try_from(next_field_id).map_err(|_| {
+        let assigned_field_id = FieldId::from(i32::try_from(next_field_id).map_err(|_| {
             Error::invalid_input(
                 "Cannot repair duplicate field IDs because the field-ID space is exhausted",
             )
-        })?;
+        })?);
         old_field_id_mapping.insert(field_id, assigned_field_id);
     }
 
@@ -158,7 +159,7 @@ pub fn fix_schema(manifest: &mut Manifest) -> Result<()> {
     seen_fields.clear();
     for fragment in fragments.iter_mut() {
         for file in fragment.files.iter_mut().rev() {
-            let new_fields: Arc<[i32]> = file
+            let new_fields: Arc<[FieldId]> = file
                 .fields
                 .iter()
                 .map(|field_id| {
@@ -531,16 +532,18 @@ mod tests {
     use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
     use lance_table::format::{DataFile, DataStorageFormat};
 
+    use crate::test_util::field_ids;
+
     #[test]
     fn test_fix_schema() {
         // Manifest has a fragment with no fields in use
         // Manifest has a duplicate field id in one fragment but not others.
         let mut field0 =
             Field::try_from(ArrowField::new("a", arrow_schema::DataType::Int64, false)).unwrap();
-        field0.set_id(-1, &mut 0);
+        field0.set_id(FieldId::from(-1), &mut 0);
         let mut field2 =
             Field::try_from(ArrowField::new("b", arrow_schema::DataType::Int64, false)).unwrap();
-        field2.set_id(-1, &mut 2);
+        field2.set_id(FieldId::from(-1), &mut 2);
 
         let schema = Schema {
             fields: vec![field0.clone(), field2.clone()],
@@ -550,8 +553,8 @@ mod tests {
             Fragment {
                 id: 0,
                 files: vec![
-                    DataFile::new_legacy_from_fields("path1", vec![0, 1, 2], None),
-                    DataFile::new_legacy_from_fields("unused", vec![9], None),
+                    DataFile::new_legacy_from_fields("path1", field_ids([0, 1, 2]), None),
+                    DataFile::new_legacy_from_fields("unused", field_ids([9]), None),
                 ],
                 overlays: vec![],
                 deletion_file: None,
@@ -565,8 +568,8 @@ mod tests {
             Fragment {
                 id: 1,
                 files: vec![
-                    DataFile::new_legacy_from_fields("path2", vec![0, 1, 2], None),
-                    DataFile::new_legacy_from_fields("path3", vec![2], None),
+                    DataFile::new_legacy_from_fields("path2", field_ids([0, 1, 2]), None),
+                    DataFile::new_legacy_from_fields("path3", field_ids([2]), None),
                 ],
                 overlays: vec![],
                 deletion_file: None,
@@ -589,7 +592,7 @@ mod tests {
         fix_schema(&mut manifest).unwrap();
 
         // Because of the duplicate field id, the field id of field2 should have been changed to 10
-        field2.id = 10;
+        field2.id = FieldId::from(10);
         let expected_schema = Schema {
             fields: vec![field0, field2],
             metadata: Default::default(),
@@ -605,7 +608,7 @@ mod tests {
                 id: 0,
                 files: vec![DataFile::new_legacy_from_fields(
                     "path1",
-                    vec![0, 1, 10],
+                    field_ids([0, 1, 10]),
                     None,
                 )],
                 overlays: vec![],
@@ -620,8 +623,8 @@ mod tests {
             Fragment {
                 id: 1,
                 files: vec![
-                    DataFile::new_legacy_from_fields("path2", vec![0, 1, 2], None),
-                    DataFile::new_legacy_from_fields("path3", vec![10], None),
+                    DataFile::new_legacy_from_fields("path2", field_ids([0, 1, 2]), None),
+                    DataFile::new_legacy_from_fields("path3", field_ids([10]), None),
                 ],
                 overlays: vec![],
                 deletion_file: None,
@@ -642,7 +645,7 @@ mod tests {
         // re-parented onto the new id. Otherwise the manifest serializes a
         // parent_id that no longer exists and can never be read back.
         let mut field0 = Field::try_from(ArrowField::new("a", DataType::Int64, false)).unwrap();
-        field0.set_id(-1, &mut 0);
+        field0.set_id(FieldId::from(-1), &mut 0);
 
         let inner = ArrowField::new(
             "inner",
@@ -656,7 +659,7 @@ mod tests {
         ))
         .unwrap();
         // ids: s = 1, text = 2, inner = 3, ordinal = 4
-        outer.set_id(-1, &mut 1);
+        outer.set_id(FieldId::from(-1), &mut 1);
 
         let schema = Schema {
             fields: vec![field0, outer],
@@ -667,8 +670,8 @@ mod tests {
         let fragments = vec![Fragment {
             id: 0,
             files: vec![
-                DataFile::new_legacy_from_fields("path1", vec![0, 1, 2, 3, 4], None),
-                DataFile::new_legacy_from_fields("path2", vec![1, 3], None),
+                DataFile::new_legacy_from_fields("path1", field_ids([0, 1, 2, 3, 4]), None),
+                DataFile::new_legacy_from_fields("path2", field_ids([1, 3]), None),
             ],
             overlays: vec![],
             deletion_file: None,
@@ -691,20 +694,23 @@ mod tests {
 
         // max_field_id was 4, so 1 -> 5 and 3 -> 6.
         let outer = &manifest.schema.fields[1];
-        assert_eq!(outer.id, 5);
+        assert_eq!(outer.id.get(), 5);
         let text = &outer.children[0];
         let inner = &outer.children[1];
         assert_eq!(
-            text.parent_id, 5,
+            text.parent_id.get(),
+            5,
             "child of a renumbered struct kept a stale parent_id"
         );
         assert_eq!(
-            inner.parent_id, 5,
+            inner.parent_id.get(),
+            5,
             "child of a renumbered struct kept a stale parent_id"
         );
-        assert_eq!(inner.id, 6);
+        assert_eq!(inner.id.get(), 6);
         assert_eq!(
-            inner.children[0].parent_id, 6,
+            inner.children[0].parent_id.get(),
+            6,
             "grandchild of a renumbered struct kept a stale parent_id"
         );
 
@@ -715,7 +721,7 @@ mod tests {
             .map(|f| f.id)
             .collect::<HashSet<_>>();
         for field in manifest.schema.fields_pre_order() {
-            if field.parent_id >= 0 {
+            if field.parent_id.get() >= 0 {
                 assert!(
                     live_ids.contains(&field.parent_id),
                     "field '{}' (id={}) references parent id {}, which no longer exists",
@@ -731,15 +737,15 @@ mod tests {
     fn test_fix_schema_rejects_field_id_exhaustion() {
         let mut field =
             Field::try_from(ArrowField::new("a", arrow_schema::DataType::Int64, false)).unwrap();
-        field.id = i32::MAX;
+        field.id = FieldId::from(i32::MAX);
         let schema = Schema {
             fields: vec![field],
             metadata: Default::default(),
         };
         let mut fragment = Fragment::new(0);
         fragment.files = vec![
-            DataFile::new_legacy_from_fields("first", vec![i32::MAX], None),
-            DataFile::new_legacy_from_fields("second", vec![i32::MAX], None),
+            DataFile::new_legacy_from_fields("first", field_ids([i32::MAX]), None),
+            DataFile::new_legacy_from_fields("second", field_ids([i32::MAX]), None),
         ];
         let mut manifest = Manifest::new(
             schema,
@@ -757,15 +763,15 @@ mod tests {
     fn test_fix_schema_does_not_reassign_non_reusable_field_identity() {
         let mut field =
             Field::try_from(ArrowField::new("a", arrow_schema::DataType::Int64, false)).unwrap();
-        field.id = 0;
+        field.id = FieldId::from(0);
         let schema = Schema {
             fields: vec![field],
             metadata: Default::default(),
         };
         let mut fragment = Fragment::new(0);
         fragment.files = vec![
-            DataFile::new_legacy_from_fields("first", vec![0], None),
-            DataFile::new_legacy_from_fields("second", vec![0], None),
+            DataFile::new_legacy_from_fields("first", field_ids([0]), None),
+            DataFile::new_legacy_from_fields("second", field_ids([0]), None),
         ];
         let mut manifest = Manifest::new(
             schema,
@@ -781,7 +787,7 @@ mod tests {
             err.to_string().contains("non-reusable field identity"),
             "{err}"
         );
-        assert_eq!(manifest.schema.field("a").unwrap().id, 0);
+        assert_eq!(manifest.schema.field("a").unwrap().id.get(), 0);
     }
     /// Helper to build a simple manifest for check_column_indices tests.
     fn make_manifest_with_file(
@@ -1039,10 +1045,10 @@ mod tests {
             false,
         ))
         .unwrap();
-        struct_field.set_id(-1, &mut 0);
+        struct_field.set_id(FieldId::from(-1), &mut 0);
         let data_file = DataFile::new(
             "data.lance",
-            vec![0, 1],
+            field_ids([0, 1]),
             vec![0, 1],
             ConcreteFileVersion::V2_1,
             None,
@@ -1069,17 +1075,17 @@ mod tests {
         // fragment with a distinct duplicate-id list must still be remapped.
         let mut field0 =
             Field::try_from(ArrowField::new("a", arrow_schema::DataType::Int64, false)).unwrap();
-        field0.set_id(-1, &mut 0);
+        field0.set_id(FieldId::from(-1), &mut 0);
         let mut field1 =
             Field::try_from(ArrowField::new("b", arrow_schema::DataType::Int64, false)).unwrap();
-        field1.set_id(-1, &mut 1);
+        field1.set_id(FieldId::from(-1), &mut 1);
         let schema = Schema {
             fields: vec![field0.clone(), field1.clone()],
             metadata: Default::default(),
         };
 
-        let shared_a = DataFile::new_legacy_from_fields("a.lance", vec![0], None);
-        let shared_b = DataFile::new_legacy_from_fields("b.lance", vec![1], None);
+        let shared_a = DataFile::new_legacy_from_fields("a.lance", field_ids([0]), None);
+        let shared_b = DataFile::new_legacy_from_fields("b.lance", field_ids([1]), None);
         let make_fragment = |id: u64, files: Vec<DataFile>| Fragment {
             id,
             files,
@@ -1099,7 +1105,7 @@ mod tests {
                 2,
                 vec![
                     shared_a,
-                    DataFile::new_legacy_from_fields("dup.lance", vec![0, 1], None),
+                    DataFile::new_legacy_from_fields("dup.lance", field_ids([0, 1]), None),
                 ],
             ),
         ];
@@ -1113,7 +1119,7 @@ mod tests {
         fix_schema(&mut manifest).unwrap();
 
         // Field 0 is duplicated only in fragment 2 -> remapped to max_field_id + 1 = 2.
-        field0.id = 2;
+        field0.id = FieldId::from(2);
         let expected_schema = Schema {
             fields: vec![field0, field1],
             metadata: Default::default(),
@@ -1121,12 +1127,21 @@ mod tests {
         assert_eq!(manifest.schema, expected_schema);
         // Shared lists in fragments 0/1 are remapped too; fragment 2's first
         // file only held the old id and is dropped as no longer in use.
-        assert_eq!(manifest.fragments[0].files[0].fields.as_ref(), &[2]);
-        assert_eq!(manifest.fragments[0].files[1].fields.as_ref(), &[1]);
+        assert_eq!(
+            manifest.fragments[0].files[0].fields.as_ref(),
+            &[FieldId::from(2)]
+        );
+        assert_eq!(
+            manifest.fragments[0].files[1].fields.as_ref(),
+            &[FieldId::from(1)]
+        );
         let frag2 = &manifest.fragments[2];
         assert_eq!(frag2.files.len(), 1);
         assert_eq!(frag2.files[0].path, "dup.lance");
-        assert_eq!(frag2.files[0].fields.as_ref(), &[2, 1]);
+        assert_eq!(
+            frag2.files[0].fields.as_ref(),
+            &[FieldId::from(2), FieldId::from(1)]
+        );
     }
 
     #[test]
@@ -1138,7 +1153,7 @@ mod tests {
             false,
         ))
         .unwrap();
-        struct_field.set_id(-1, &mut 0);
+        struct_field.set_id(FieldId::from(-1), &mut 0);
 
         let schema = Schema {
             fields: vec![struct_field],
@@ -1148,7 +1163,7 @@ mod tests {
         // field ids: struct=0, leaf=1; give struct a real column_index (wrong)
         let data_file = DataFile::new(
             "data.lance",
-            vec![0, 1],
+            field_ids([0, 1]),
             vec![0, 1],
             ConcreteFileVersion::V2_1,
             None,
@@ -1173,7 +1188,7 @@ mod tests {
             false,
         ))
         .unwrap();
-        list_field.set_id(-1, &mut 0);
+        list_field.set_id(FieldId::from(-1), &mut 0);
 
         let schema = Schema {
             fields: vec![list_field],
@@ -1183,7 +1198,7 @@ mod tests {
         // field ids: list=0, item=1; give list a real column_index (wrong)
         let data_file = DataFile::new(
             "data.lance",
-            vec![0, 1],
+            field_ids([0, 1]),
             vec![0, 1],
             ConcreteFileVersion::V2_1,
             None,
@@ -1208,7 +1223,7 @@ mod tests {
             false,
         ))
         .unwrap();
-        struct_field.set_id(-1, &mut 0);
+        struct_field.set_id(FieldId::from(-1), &mut 0);
 
         let schema = Schema {
             fields: vec![struct_field],
@@ -1218,7 +1233,7 @@ mod tests {
         // struct=-1 (correct), leaf=0 (correct)
         let data_file = DataFile::new(
             "data.lance",
-            vec![0, 1],
+            field_ids([0, 1]),
             vec![-1, 0],
             ConcreteFileVersion::V2_1,
             None,
@@ -1237,7 +1252,7 @@ mod tests {
             false,
         ))
         .unwrap();
-        struct_field.set_id(-1, &mut 0);
+        struct_field.set_id(FieldId::from(-1), &mut 0);
         struct_field
             .metadata
             .insert("lance-encoding:packed".to_string(), "true".to_string());
@@ -1250,7 +1265,7 @@ mod tests {
         // packed struct=0 (allowed), leaf=1
         let data_file = DataFile::new(
             "data.lance",
-            vec![0, 1],
+            field_ids([0, 1]),
             vec![0, 1],
             ConcreteFileVersion::V2_1,
             None,
@@ -1269,7 +1284,7 @@ mod tests {
             false,
         ))
         .unwrap();
-        struct_field.set_id(-1, &mut 0);
+        struct_field.set_id(FieldId::from(-1), &mut 0);
 
         let schema = Schema {
             fields: vec![struct_field],
@@ -1278,7 +1293,7 @@ mod tests {
 
         let data_file = DataFile::new(
             "data.lance",
-            vec![0, 1],
+            field_ids([0, 1]),
             vec![0, 1],
             ConcreteFileVersion::V2_0,
             None,
@@ -1292,7 +1307,7 @@ mod tests {
     fn test_check_column_indices_rejects_mismatched_lengths() {
         // fields and column_indices must have the same length.
         let mut leaf_field = Field::try_from(ArrowField::new("x", DataType::Int32, false)).unwrap();
-        leaf_field.set_id(-1, &mut 0);
+        leaf_field.set_id(FieldId::from(-1), &mut 0);
 
         let schema = Schema {
             fields: vec![leaf_field],
@@ -1302,7 +1317,7 @@ mod tests {
         // 1 field id but 2 column indices
         let data_file = DataFile::new(
             "data.lance",
-            vec![0],
+            field_ids([0]),
             vec![0, 1],
             ConcreteFileVersion::V2_1,
             None,
@@ -1319,7 +1334,7 @@ mod tests {
     fn test_check_column_indices_skips_unknown_field_id() {
         // A field id not present in the schema is skipped (schema evolution).
         let mut leaf_field = Field::try_from(ArrowField::new("x", DataType::Int32, false)).unwrap();
-        leaf_field.set_id(-1, &mut 0);
+        leaf_field.set_id(FieldId::from(-1), &mut 0);
 
         let schema = Schema {
             fields: vec![leaf_field],
@@ -1329,7 +1344,7 @@ mod tests {
         // field id 99 does not exist in the schema — should be skipped
         let data_file = DataFile::new(
             "data.lance",
-            vec![0, 99],
+            field_ids([0, 99]),
             vec![0, 1],
             ConcreteFileVersion::V2_1,
             None,
@@ -1348,7 +1363,7 @@ mod tests {
             false,
         ))
         .unwrap();
-        struct_field.set_id(-1, &mut 0);
+        struct_field.set_id(FieldId::from(-1), &mut 0);
 
         let schema = Schema {
             fields: vec![struct_field],
@@ -1358,7 +1373,7 @@ mod tests {
         // struct=-1 (correct), but leaf=-1 (wrong — leaf must have a real column)
         let data_file = DataFile::new(
             "data.lance",
-            vec![0, 1],
+            field_ids([0, 1]),
             vec![-1, -1],
             ConcreteFileVersion::V2_1,
             None,
@@ -1382,7 +1397,7 @@ mod tests {
             false,
         ))
         .unwrap();
-        struct_field.set_id(-1, &mut 0);
+        struct_field.set_id(FieldId::from(-1), &mut 0);
 
         let schema = Schema {
             fields: vec![struct_field],
@@ -1392,7 +1407,7 @@ mod tests {
         // struct=-1, leaf=0: valid layout; clones share the same Arcs.
         let shared_file = DataFile::new(
             "shared.lance",
-            vec![0, 1],
+            field_ids([0, 1]),
             vec![-1, 0],
             ConcreteFileVersion::V2_1,
             None,
@@ -1401,7 +1416,7 @@ mod tests {
         // Wrongly gives the struct a real column index.
         let bad_file = DataFile::new(
             "bad.lance",
-            vec![0, 1],
+            field_ids([0, 1]),
             vec![0, 1],
             ConcreteFileVersion::V2_1,
             None,

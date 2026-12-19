@@ -7,6 +7,7 @@
 #![allow(clippy::redundant_pub_crate)]
 
 use super::field_dependencies::input_field_ids;
+use super::numeric_field_ids;
 
 use std::sync::Arc;
 
@@ -153,7 +154,7 @@ pub(crate) async fn remap_index(
         log::warn!(
             "Index '{}' cannot carry fields {:?} through a remap",
             matched.name,
-            matched.covering_fields
+            numeric_field_ids(&matched.covering_fields)
         );
         return Ok(RemapResult::Drop);
     }

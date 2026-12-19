@@ -12,7 +12,7 @@ use futures::{
 };
 use lance_core::{
     Error, ROW_ADDR, Result,
-    datatypes::{BlobHandling, BlobV2Layout, Field as LanceField, Schema},
+    datatypes::{BlobHandling, BlobV2Layout, Field as LanceField, FieldId, Schema},
 };
 use lance_file::blob_ref_summary::{ManagedBlobExtent, ManagedBlobObject};
 use lance_file::version::ConcreteFileVersion;
@@ -41,11 +41,11 @@ pub fn field_contains_blob(field: &LanceField) -> bool {
 
 /// Find each Blob leaf and its enclosing fields in one schema traversal.
 #[doc(hidden)]
-pub fn blob_leaf_paths(schema: &Schema) -> Vec<(i32, Vec<&LanceField>)> {
+pub fn blob_leaf_paths(schema: &Schema) -> Vec<(FieldId, Vec<&LanceField>)> {
     fn visit<'a>(
         fields: &'a [LanceField],
         path: &mut Vec<&'a LanceField>,
-        leaves: &mut Vec<(i32, Vec<&'a LanceField>)>,
+        leaves: &mut Vec<(FieldId, Vec<&'a LanceField>)>,
     ) {
         for field in fields {
             path.push(field);
@@ -215,7 +215,7 @@ struct BlobColumn<'a> {
     path: &'a str,
     base_id: Option<u32>,
     version: (u32, u32),
-    field_id: i32,
+    field_id: FieldId,
     column_index: Option<i32>,
 }
 
@@ -379,7 +379,7 @@ pub(super) async fn validate_payload_path(
 pub async fn managed_column_references(
     fragment: &FileFragment,
     file: &DataFile,
-    field_id: i32,
+    field_id: FieldId,
 ) -> Result<HashSet<(Option<u32>, String)>> {
     let mut references = HashSet::new();
     let mut batches = managed_column_reference_batches(fragment, file, field_id).await?;
@@ -397,7 +397,7 @@ type ReferenceBatch = HashMap<(Option<u32>, String), u64>;
 pub async fn managed_column_reference_batches<'a>(
     fragment: &'a FileFragment,
     file: &DataFile,
-    field_id: i32,
+    field_id: FieldId,
 ) -> Result<BoxStream<'a, Result<HashSet<(Option<u32>, String)>>>> {
     Ok(managed_column_extents(fragment, file, field_id, None)
         .await?
@@ -411,7 +411,7 @@ pub async fn managed_column_reference_batches<'a>(
 pub async fn managed_column_extents<'a>(
     fragment: &'a FileFragment,
     file: &DataFile,
-    field_id: i32,
+    field_id: FieldId,
     summary: Option<std::collections::BTreeMap<ManagedBlobObject, ManagedBlobExtent>>,
 ) -> Result<BoxStream<'a, Result<ReferenceBatch>>> {
     let ctx = fragment.read_context();
@@ -465,7 +465,7 @@ async fn open_blob_descriptor_reader(
     context: &FragmentReadContext,
     fragment: &Fragment,
     file: &DataFile,
-    field_id: i32,
+    field_id: FieldId,
 ) -> Result<Option<(Box<dyn GenericFileReader>, Schema)>> {
     let mut projection = context.schema().project_by_ids(&[field_id], true);
     projection.fields = projection
@@ -505,7 +505,7 @@ pub async fn column_blob_references(
     context: &FragmentReadContext,
     fragment: &Fragment,
     file: &DataFile,
-    field_id: i32,
+    field_id: FieldId,
 ) -> Result<ColumnBlobReferences> {
     let Some((reader, projection)) =
         open_blob_descriptor_reader(context, fragment, file, field_id).await?
@@ -557,7 +557,7 @@ async fn managed_batches<'a>(
     context: &'a FragmentReadContext,
     fragment: &Fragment,
     file: &DataFile,
-    field_id: i32,
+    field_id: FieldId,
 ) -> Result<BoxStream<'a, Result<ReferenceBatch>>> {
     let Some((reader, projection)) =
         open_blob_descriptor_reader(context, fragment, file, field_id).await?
@@ -699,7 +699,7 @@ async fn visit_managed_references(
     }
     while let Some(batch) = stream.try_next().await? {
         for (id, ancestry) in &leaves {
-            let mut locator = BlobLocator::new(table, *id as u32);
+            let mut locator = BlobLocator::new(table, *id);
             for row in stored_blob_rows(&batch, ancestry)? {
                 let (addr, blob) = row?;
                 match blob {
@@ -762,10 +762,11 @@ async fn visit_managed_references(
 /// # use std::sync::Arc;
 /// # use arrow_array::StructArray;
 /// # use arrow_schema::Field;
+/// # use lance_core::FieldId;
 /// # use lance_table_runtime::{Table, blob::preserve_managed_descriptors};
 /// # async fn preserve(dataset: Arc<Table>, values: &StructArray, rows: &[u64], field: &Field) -> lance_core::Result<()> {
 /// let prepared = preserve_managed_descriptors(
-///     &dataset, 0, values, rows, field, None,
+///     &dataset, FieldId::from(0), values, rows, field, None,
 /// ).await?;
 /// # let _ = prepared;
 /// # Ok(()) }
@@ -1229,7 +1230,7 @@ impl BasePreserver<'_> {
 
 pub async fn preserve_managed_descriptors(
     dataset: &Table,
-    field_id: u32,
+    field_id: FieldId,
     values: &StructArray,
     row_addrs: &[u64],
     field: &ArrowField,
@@ -1252,7 +1253,7 @@ pub async fn preserve_managed_descriptors(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn preserve_managed_descriptors_with_reservation(
     dataset: &Table,
-    field_id: u32,
+    field_id: FieldId,
     values: &StructArray,
     row_addrs: &[u64],
     field: &ArrowField,
@@ -1274,9 +1275,11 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
             values.data_type()
         )));
     }
-    let source_field = i32::try_from(field_id)
-        .ok()
-        .and_then(|id| dataset.schema().field_by_id(id));
+    let source_field = if field_id.get() >= 0 {
+        dataset.schema().field_by_id(field_id)
+    } else {
+        None
+    };
     if !source_field.is_some_and(|field| field.is_blob_v2()) {
         return Err(Error::invalid_input(format!(
             "Source field {field_id} is not a Blob v2 field"

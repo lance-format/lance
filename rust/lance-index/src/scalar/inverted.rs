@@ -185,6 +185,7 @@ pub use cross_column::{
 use datafusion_execution::SendableRecordBatchStream;
 use documents::DocumentRemapping;
 pub use index::*;
+use lance_core::datatypes::FieldId;
 use lance_core::{ROW_ADDR, ROW_ID, Result, cache::LanceCache};
 use lance_derive::async_trait;
 pub use lance_tokenizer::Language;
@@ -240,8 +241,8 @@ fn stored_document_coordinates(
 /// serve ordinary FTS queries.
 pub fn covering_document_fields<'a>(
     schema: &'a lance_core::datatypes::Schema,
-    declared: &[i32],
-) -> Option<HashMap<i32, &'a lance_core::datatypes::Field>> {
+    declared: &[FieldId],
+) -> Option<HashMap<FieldId, &'a lance_core::datatypes::Field>> {
     let [row, tokens, payload @ ..] = schema.fields.as_slice() else {
         return None;
     };
@@ -258,8 +259,8 @@ pub fn covering_document_fields<'a>(
     let mut mapping = HashMap::with_capacity(payload.len());
     for field in payload {
         let text = ids.next()?;
-        let id = text.parse::<i32>().ok()?;
-        if id < 0
+        let id = FieldId::from(text.parse::<i32>().ok()?);
+        if !id.is_schema()
             || !declared.contains(&id)
             || text != id.to_string()
             || is_reserved_document_column(&field.name)

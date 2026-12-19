@@ -230,6 +230,7 @@ impl IndexVisibility {
 
 #[cfg(test)]
 mod tests {
+    use lance_core::datatypes::FieldId;
     use std::task::Poll;
 
     use arrow_array::types::UInt32Type;
@@ -350,7 +351,7 @@ mod tests {
             .push(lance_table::format::overlay::DataOverlayFile {
                 data_file: lance_table::format::DataFile::new_legacy_from_fields(
                     "unused.lance",
-                    vec![0],
+                    vec![FieldId::from(0)],
                     None,
                 ),
                 coverage: lance_table::format::overlay::OverlayCoverage::dense(
@@ -361,7 +362,7 @@ mod tests {
         let segment = IndexMetadata {
             uuid: Uuid::new_v4(),
             name: "value_idx".into(),
-            fields: vec![0],
+            fields: vec![FieldId::from(0)],
             covering_fields: vec![],
             dataset_version: 1,
             fragment_bitmap: coverage.clone(),

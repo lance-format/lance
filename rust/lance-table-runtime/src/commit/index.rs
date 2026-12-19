@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use arrow_schema::DataType;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache};
+use lance_core::datatypes::FieldId;
 use lance_core::{Error, Result};
 use lance_table::feature_flags::CoveringContract;
 use lance_table::format::overlay::staleness::field_affects_index;
@@ -767,7 +768,7 @@ async fn verify_coverage_history(
     Ok(())
 }
 
-fn data_file_identity(file: &DataFile) -> (&str, &[i32], &[i32], Option<u32>, u32, u32) {
+fn data_file_identity(file: &DataFile) -> (&str, &[FieldId], &[i32], Option<u32>, u32, u32) {
     // Readers can populate the cached size without changing the file.
     (
         &file.path,
@@ -783,7 +784,7 @@ async fn indexed_fragment_unchanged(
     earlier: &Table,
     later: &Table,
     id: u64,
-    fields: &[i32],
+    fields: &[FieldId],
 ) -> Result<bool> {
     let (Some(before), Some(after)) = (
         earlier.view().find_fragment(id),

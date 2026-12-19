@@ -388,6 +388,7 @@ mod tests {
     use crate::{InsertBuilder, WriteParams};
     use arrow_array::{Int32Array, RecordBatch};
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+    use lance_core::FieldId;
     use lance_table::format::{
         ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID, ROW_LAST_UPDATED_AT_VERSION_FIELD_ID,
         RowDatasetVersionSequence,
@@ -461,7 +462,7 @@ mod tests {
                         base_id: None,
                         ..base_frag.files[0].clone()
                     },
-                    vec![FieldRef::Committed(0)],
+                    vec![FieldRef::Committed(FieldId::from(0))],
                     None,
                     true,
                 )

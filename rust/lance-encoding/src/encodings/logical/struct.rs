@@ -938,7 +938,7 @@ impl FieldEncoder for StructFieldEncoder {
 
 #[cfg(test)]
 mod tests {
-    use lance_core::datatypes::{BLOB_V2_DESC_FIELDS, BLOB_V2_PREPARED_FIELDS, BlobKind};
+    use lance_core::datatypes::{BLOB_V2_DESC_FIELDS, BLOB_V2_PREPARED_FIELDS, BlobKind, FieldId};
 
     use std::{collections::HashMap, ops::Range, sync::Arc};
 
@@ -7137,7 +7137,7 @@ mod tests {
         leaf: DataType,
         #[values("none", "fsl", "map", "list")] outer: &str,
     ) {
-        fn projected_list_id(field: &lance_core::datatypes::Field) -> Option<i32> {
+        fn projected_list_id(field: &lance_core::datatypes::Field) -> Option<FieldId> {
             if matches!(field.data_type(), DataType::List(_)) {
                 Some(field.id)
             } else {

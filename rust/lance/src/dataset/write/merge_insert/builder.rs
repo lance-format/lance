@@ -51,7 +51,7 @@ impl MergeInsertBuilder {
                 .iter()
                 .map(|field| {
                     let path = schema.field_path(field.id)?;
-                    if field.parent_id >= 0 {
+                    if field.parent_id.is_schema() {
                         return Err(nested_key(&path));
                     }
                     Ok(path)

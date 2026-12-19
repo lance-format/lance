@@ -538,7 +538,7 @@ fn conflicts_with_unseen_schema_change(
         .iter()
         .flat_map(|fragment| &fragment.files)
         .flat_map(|file| file.fields.iter())
-        .filter(|field_id| **field_id >= 0)
+        .filter(|field_id| field_id.get() >= 0)
         .any(|field_id| {
             match (
                 read_schema.field_ancestry_by_id(*field_id),

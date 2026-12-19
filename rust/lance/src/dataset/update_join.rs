@@ -36,7 +36,8 @@ use futures::{StreamExt, stream};
 use lance_arrow::memory::MemoryAccumulator;
 use lance_arrow::{FieldExt, SchemaExt, interleave_batches};
 use lance_core::datatypes::{
-    BlobHandling, BlobV2Layout, OnMissing, OnTypeMismatch, Schema, format_field_path_minimal,
+    BlobHandling, BlobV2Layout, FieldId, OnMissing, OnTypeMismatch, Schema,
+    format_field_path_minimal,
 };
 use lance_core::memory::cgroup_memory_limit_bytes;
 use lance_core::utils::address::RowAddress;
@@ -426,7 +427,8 @@ impl BlobUpdateContext {
             .project_by_ids(&selected_field_ids, true)
             .fields_pre_order()
             .filter(|field| field.is_blob_v2())
-            .filter_map(|field| u32::try_from(field.id).ok())
+            .filter(|field| field.id.is_schema())
+            .map(|field| field.id)
             .collect::<HashSet<_>>();
         let has_blob_v2 = !descriptor_blob_ids.is_empty();
         let blob_handling = has_blob_v2.then(|| {
@@ -434,7 +436,8 @@ impl BlobUpdateContext {
                 .schema()
                 .fields_pre_order()
                 .filter(|field| field.is_blob())
-                .filter_map(|field| u32::try_from(field.id).ok())
+                .filter(|field| field.id.is_schema())
+                .map(|field| field.id)
                 .filter(|field_id| !descriptor_blob_ids.contains(field_id))
                 .collect();
             BlobHandling::SomeBlobsBinary(materialized_blob_ids)
@@ -2390,7 +2393,7 @@ fn finalize_update(
             .iter()
             .map(|field| {
                 if updated_fields.contains(field) {
-                    -2
+                    FieldId::TOMBSTONE
                 } else {
                     *field
                 }
@@ -2400,13 +2403,14 @@ fn finalize_update(
     }
     updated_fragment
         .files
-        .retain(|data_file| data_file.fields.iter().any(|field| *field != -2));
+        .retain(|data_file| data_file.fields.iter().any(|field| !field.is_tombstone()));
     // An index can target a logical parent (such as a geometry or list) that is
     // absent from the physical file's field IDs. Report the full write schema so
     // commit conflict resolution invalidates those indices too.
     let fields_modified = write_schema
         .fields_pre_order()
-        .filter_map(|field| u32::try_from(field.id).ok())
+        .filter(|field| field.id.is_schema())
+        .map(|field| field.id)
         .collect();
     Ok(FragmentUpdateColumnsResult {
         fragment: updated_fragment,
