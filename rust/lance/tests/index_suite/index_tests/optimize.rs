@@ -1388,7 +1388,7 @@ async fn test_upgrade_keeps_segments_whose_coverage_needs_deriving(
         .await
         .unwrap();
     } else {
-        let mut indices = lance::index::test_util::load_all_indices(&dataset)
+        let mut indices = lance::utils::test::internals::load_all_indices(&dataset)
             .await
             .unwrap()
             .as_ref()
@@ -1484,7 +1484,7 @@ async fn test_upgrade_validates_a_segment_rebuilt_alone(
     lance::index::test_util::test_minor_version::set(1);
     // The 16-row segment loses its coverage record, so it needs the
     // single-process optimize; the 4-row one can be rebuilt alone.
-    let mut indices = lance::index::test_util::load_all_indices(&dataset)
+    let mut indices = lance::utils::test::internals::load_all_indices(&dataset)
         .await
         .unwrap()
         .as_ref()

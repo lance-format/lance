@@ -11,13 +11,16 @@ use lance::dataset::Dataset;
 use lance::dataset::{ColumnAlteration, WriteMode, WriteParams};
 use lance::index::test_util::create::create_text_batch;
 use lance::index::test_util::{
-    CreateIndexBuilderInternals, default_index_name, ensure_index_uuid_allowed, load_all_indices,
-    load_all_indices_by_name, resolved_inverted_params, vector_index_details,
+    CreateIndexBuilderInternals, default_index_name, ensure_index_uuid_allowed,
+    resolved_inverted_params,
 };
 use lance::index::vector::VectorIndexParams;
 use lance::index::*;
 use lance::index::{DatasetIndexExt, IndexScanStatisticsOptions, IndexSegment};
 use lance::utils::test::covering;
+use lance::utils::test::internals::{
+    load_all_indices, load_all_indices_by_name, vector_index_details,
+};
 use lance::utils::test::{
     DatagenExt, FailingProxyStore, FragmentCount, FragmentRowCount, copy_test_data_to_tmp,
 };
@@ -1794,7 +1797,7 @@ async fn test_segmented_btree_multi_fragment_commit_and_search() {
         assert_canonical_btree_segment(&dataset, segment_uuid).await;
     }
 
-    let logical = lance::index::test_util::open_named_scalar_index(
+    let logical = lance::utils::test::internals::open_named_scalar_index(
         &dataset,
         "value",
         "value_btree_segments",
@@ -2135,7 +2138,7 @@ async fn test_preprocessed_sorted_data_trains_boolean_bitmap() {
         .await
         .unwrap();
 
-    let logical = lance::index::test_util::open_named_scalar_index(
+    let logical = lance::utils::test::internals::open_named_scalar_index(
         &dataset,
         "flag",
         "flag_bitmap",
@@ -2173,7 +2176,7 @@ async fn test_preprocessed_sorted_data_trains_boolean_bitmap() {
 async fn test_legacy_range_btree_search() {
     let dir = copy_test_data_to_tmp("v7.1.0/btree_range.lance").unwrap();
     let dataset = Dataset::open(&dir.path_str()).await.unwrap();
-    let index = lance::index::test_util::open_named_scalar_index(
+    let index = lance::utils::test::internals::open_named_scalar_index(
         &dataset,
         "id",
         "id_idx",
@@ -2267,7 +2270,7 @@ async fn test_presorted_btree_index_create() {
     assert_canonical_btree_segment(&dataset, &segment_uuid).await;
 
     // The committed index answers a range query correctly.
-    let logical = lance::index::test_util::open_named_scalar_index(
+    let logical = lance::utils::test::internals::open_named_scalar_index(
         &dataset,
         "id",
         "id_btree",
@@ -2518,7 +2521,7 @@ async fn test_bloomfilter_distributed_segments_merge_and_query() {
         .commit_existing_index_segments("value_bloom_segments", "value", staged.clone())
         .await
         .unwrap();
-    let logical = lance::index::test_util::open_named_scalar_index(
+    let logical = lance::utils::test::internals::open_named_scalar_index(
         &dataset,
         "value",
         "value_bloom_segments",
@@ -2597,7 +2600,7 @@ async fn test_bloomfilter_distributed_segments_merge_and_query() {
         .await
         .unwrap();
     assert_eq!(committed[0].dataset_version, expected_dataset_version);
-    let merged_logical = lance::index::test_util::open_named_scalar_index(
+    let merged_logical = lance::utils::test::internals::open_named_scalar_index(
         &dataset,
         "value",
         "value_bloom_merged",

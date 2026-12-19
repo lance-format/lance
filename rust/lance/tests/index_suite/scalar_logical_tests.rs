@@ -37,10 +37,8 @@ use lance::utils::test::{DatagenExt, FragmentCount, FragmentRowCount, copy_test_
 
 use lance::Result;
 use lance::index::DatasetIndexInternalExt;
-use lance::index::test_util::{
-    LogicalScalarIndex, open_named_scalar_index, open_scalar_index_segments,
-    scalar_index_fragment_bitmap,
-};
+use lance::index::test_util::{LogicalScalarIndex, open_scalar_index_segments};
+use lance::utils::test::internals::{open_named_scalar_index, scalar_index_fragment_bitmap};
 
 #[rstest::rstest]
 #[case::legacy_first(false)]

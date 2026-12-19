@@ -10,7 +10,7 @@ use lance::index::frag_reuse_reader::test_util::{
     fixture, install, persist_fixture, prepare_partition,
 };
 use lance::index::test_util::support::*;
-use lance::index::test_util::vector_index_details;
+use lance::utils::test::internals::vector_index_details;
 use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use lance_core::{ROW_ADDR, utils::address::RowAddress};
 use lance_file::version::LanceFileVersion;
@@ -2695,7 +2695,7 @@ async fn test_index_scan_statistics_fragment_reuse(#[case] unsupported_version: 
         true,
     )
     .await;
-    let mut indices = lance::index::test_util::load_all_indices(&dataset)
+    let mut indices = lance::utils::test::internals::load_all_indices(&dataset)
         .await
         .unwrap()
         .as_ref()

@@ -15,12 +15,13 @@ use lance::dataset::transaction::{Operation, Transaction};
 use lance::dataset::{WriteMode, WriteParams};
 use lance::index::test_util::IndexDescriptionImpl;
 use lance::index::test_util::build_index_metadata_from_segments;
-use lance::index::test_util::load_all_indices_by_name;
+use lance::index::test_util::target_partition_size_from_details;
 use lance::index::test_util::unsupported_index_version;
-use lance::index::test_util::{target_partition_size_from_details, vector_index_details_default};
 use lance::index::vector::VectorIndexParams;
 use lance::index::*;
 use lance::session::Session;
+use lance::utils::test::internals::load_all_indices_by_name;
+use lance::utils::test::internals::vector_index_details_default;
 use lance::utils::test::{DatagenExt, FragmentCount, FragmentRowCount, copy_test_data_to_tmp};
 use lance_arrow::*;
 use lance_core::utils::tempfile::TempStrDir;
@@ -63,7 +64,8 @@ use std::{
 };
 use uuid::Uuid;
 
-use lance::index::test_util::{DatasetIndexInternals, SessionIndexInternals};
+use lance::index::test_util::DatasetIndexInternals;
+use lance::utils::test::internals::DatasetInternals;
 use lance::{Dataset, Error};
 use lance_table::format::IndexMetadata;
 use lance_table::io::manifest::read_manifest_indexes;

@@ -8,8 +8,10 @@ use lance::index::DatasetIndexInternalExt;
 use lance::index::optimize::*;
 use lance::index::test_util::optimize::*;
 use lance::index::test_util::{DatasetIndexInternals, SessionIndexInternals};
-use lance::index::test_util::{fragment_reuse_affects_segments, load_all_indices, pack_next_fit};
+use lance::index::test_util::{fragment_reuse_affects_segments, pack_next_fit};
 use lance::index::vector::VectorIndexParams;
+use lance::utils::test::internals::DatasetInternals;
+use lance::utils::test::internals::load_all_indices;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::optimize::OptimizeOptions;
 use lance_table::format::IndexMetadata;
@@ -49,9 +51,9 @@ use lance::index::CreateIndexBuilder;
 use lance::index::frag_reuse_reader::test_util::{
     fixture_with_index, install, persist_fixture, prepare,
 };
-use lance::index::test_util::SEED_REUSE_REPORTS;
 use lance::index::test_util::STAGED_COVERAGE_FILE;
 use lance::session::Session;
+use lance::utils::test::internals::SEED_REUSE_REPORTS;
 
 #[rstest::rstest]
 #[case::worker_merge(8)]

@@ -1567,7 +1567,7 @@ async fn test_vector_merge_drops_deleted_fragment_from_stored_coverage() {
             .unwrap();
     }
 
-    let stored = lance::index::test_util::load_all_indices(&dataset)
+    let stored = lance::utils::test::internals::load_all_indices(&dataset)
         .await
         .unwrap();
     assert_eq!(stored.len(), 1);
@@ -2054,7 +2054,7 @@ async fn test_optimize_fmindex_default_merges_old_and_new_rows() {
         2
     );
 
-    let logical = lance::index::test_util::open_named_scalar_index(
+    let logical = lance::utils::test::internals::open_named_scalar_index(
         &dataset,
         "text",
         "text_fmindex",
@@ -2153,7 +2153,7 @@ async fn test_optimize_ngram_merge_remaps_deferred_compaction() {
         .unwrap();
 
     let dataset = DatasetBuilder::from_uri(test_uri).load().await.unwrap();
-    let logical = lance::index::test_util::open_named_scalar_index(
+    let logical = lance::utils::test::internals::open_named_scalar_index(
         &dataset,
         "text",
         "text_ngram",

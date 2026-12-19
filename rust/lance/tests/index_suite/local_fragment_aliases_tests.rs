@@ -83,7 +83,7 @@ mod integration {
     use arrow_schema::Schema;
     use futures::TryStreamExt;
     use lance::Dataset;
-    use lance::index::test_util::DatasetIndexInternals;
+    use lance::utils::test::internals::DatasetInternals;
     use lance_core::Error;
     use lance_core::utils::address::RowAddress;
     use lance_index::IndexType;

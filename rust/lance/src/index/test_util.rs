@@ -20,9 +20,7 @@ use lance_index::scalar::{RowAddrTranslator, RowIdRemapper, ScalarIndexParams};
 use lance_index::vector::VectorIndex;
 use lance_index::{IndexParams, IndexType};
 use lance_io::object_store::ObjectStore;
-use lance_table::format::{IndexFile, IndexMetadata, ManifestBuildConfig};
-use lance_table::io::commit::CommitConfig;
-use lance_table_runtime::TableView;
+use lance_table::format::{IndexFile, IndexMetadata};
 use object_store::path::Path;
 use roaring::RoaringBitmap;
 use uuid::Uuid;
@@ -33,7 +31,7 @@ use crate::index::optimize::ZoneMapMaintenance;
 use crate::index::vector::VectorIndexParams;
 use crate::index::{CreateIndexBuilder, IndexSegment, LogicalIvfView, LogicalVectorIndex};
 use crate::session::Session;
-use crate::session::index_caches::{DSIndexCache, GlobalIndexCache};
+use crate::session::index_caches::DSIndexCache;
 use crate::{Dataset, Result};
 
 pub mod append;
@@ -47,15 +45,11 @@ pub use super::append::{
 };
 pub use super::lifecycle::DerivedIndexListing;
 pub use super::local_fragment_aliases::{LocalFragmentRemapper, alias_cache_namespace};
-pub use super::scalar::zonemap::{SEED_REUSE_REPORTS, SeedReuseReport};
 pub use super::scalar_logical::{
-    LogicalScalarIndex, load_named_scalar_segments, open_named_scalar_index,
-    open_scalar_index_segments, scalar_index_fragment_bitmap,
+    LogicalScalarIndex, load_named_scalar_segments, open_scalar_index_segments,
 };
 pub use super::statistics::IndexDescriptionImpl;
-pub use super::vector::details::{
-    target_partition_size_from_details, vector_index_details, vector_index_details_default,
-};
+pub use super::vector::details::target_partition_size_from_details;
 
 pub const STAGED_COVERAGE_FILE: &str = super::provenance::STAGED_COVERAGE_FILE;
 pub const VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY: &str =
@@ -134,14 +128,6 @@ pub fn validate_segment_root(uuid: Uuid, files: &[IndexFile]) -> Result<()> {
     super::scalar::inverted::validate_segment_root(uuid, files)
 }
 
-pub async fn load_all_indices(dataset: &Dataset) -> Result<Arc<Vec<IndexMetadata>>> {
-    super::loading::load_all_indices(dataset).await
-}
-
-pub async fn load_all_indices_by_name(dataset: &Dataset, name: &str) -> Result<Vec<IndexMetadata>> {
-    super::loading::load_all_indices_by_name(dataset, name).await
-}
-
 pub fn index_type_is_known(index: &IndexMetadata) -> bool {
     super::segment::index_type_is_known(index)
 }
@@ -175,16 +161,8 @@ pub mod test_minor_version {
 #[allow(async_fn_in_trait)]
 pub trait DatasetIndexInternals {
     fn index_cache(&self) -> &Arc<DSIndexCache>;
-    fn table_view(&self) -> TableView<'_>;
-    async fn apply_commit(
-        &mut self,
-        transaction: Transaction,
-        build_config: &ManifestBuildConfig,
-        commit_config: &CommitConfig,
-    ) -> Result<()>;
     async fn count_all_rows(&self) -> Result<usize>;
     async fn object_store_for_index(&self, index: &IndexMetadata) -> Result<Arc<ObjectStore>>;
-    fn indice_files_dir(&self, index: &IndexMetadata) -> Result<Path>;
     async fn derived_index_listing(&self, name: Option<&str>) -> Result<DerivedIndexListing>;
     async fn open_vector_index_metadata_reader(
         &self,
@@ -199,29 +177,12 @@ impl DatasetIndexInternals for Dataset {
         &self.index_cache
     }
 
-    fn table_view(&self) -> TableView<'_> {
-        Self::table_view(self)
-    }
-
-    async fn apply_commit(
-        &mut self,
-        transaction: Transaction,
-        build_config: &ManifestBuildConfig,
-        commit_config: &CommitConfig,
-    ) -> Result<()> {
-        Self::apply_commit(self, transaction, build_config, commit_config).await
-    }
-
     async fn count_all_rows(&self) -> Result<usize> {
         Self::count_all_rows(self).await
     }
 
     async fn object_store_for_index(&self, index: &IndexMetadata) -> Result<Arc<ObjectStore>> {
         Self::object_store_for_index(self, index).await
-    }
-
-    fn indice_files_dir(&self, index: &IndexMetadata) -> Result<Path> {
-        Self::indice_files_dir(self, index)
     }
 
     async fn derived_index_listing(&self, name: Option<&str>) -> Result<DerivedIndexListing> {
@@ -290,15 +251,10 @@ impl LogicalIvfViewInternals for LogicalIvfView<'_> {
 }
 
 pub trait SessionIndexInternals {
-    fn index_cache(&self) -> &GlobalIndexCache;
     fn zone_map_maintenance(&self) -> &Option<Arc<tokio::sync::Mutex<ZoneMapMaintenance>>>;
 }
 
 impl SessionIndexInternals for Session {
-    fn index_cache(&self) -> &GlobalIndexCache {
-        &self.index_cache
-    }
-
     fn zone_map_maintenance(&self) -> &Option<Arc<tokio::sync::Mutex<ZoneMapMaintenance>>> {
         &self.zone_map_maintenance
     }

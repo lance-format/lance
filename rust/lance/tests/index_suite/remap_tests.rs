@@ -6,6 +6,7 @@ use lance::dataset::optimize::remapping::RemapResult;
 use lance::index::scalar::IndexDetails;
 use lance::index::test_util::support::*;
 use lance::index::test_util::{DatasetIndexInternals, remap_deletes_all_indexed_rows, remap_index};
+use lance::utils::test::internals::DatasetInternals;
 use lance_index::IndexType;
 use lance_index::scalar::RowAddrTranslator;
 use roaring::RoaringBitmap;
