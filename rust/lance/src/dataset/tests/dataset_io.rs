@@ -45,8 +45,9 @@ use arrow_array::{
     ArrayRef, BooleanArray, Decimal32Array, Decimal64Array, Decimal128Array, Int8Array,
     Int8DictionaryArray, Int32Array, Int64Array, RecordBatchIterator, StringArray, UInt8Array,
     UInt8DictionaryArray, UInt32Array,
+    builder::{MapBuilder, StringBuilder, StringDictionaryBuilder},
     cast::as_string_array,
-    types::{Float32Type, Int32Type},
+    types::{Float32Type, Int8Type, Int32Type},
 };
 use arrow_ord::sort::sort_to_indices;
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema, TimeUnit};
@@ -4713,6 +4714,98 @@ async fn write_splits_files_before_dictionary_outgrows_key_type(
         concat_utf8(&actual).as_ref(),
         concat_utf8(&batches).as_ref()
     );
+    dataset.validate().await.unwrap();
+}
+
+/// The same split for a dictionary under a Map, which the encoder merges per page
+/// like any other dictionary. Map columns need file version 2.2.
+#[rstest]
+#[tokio::test]
+async fn write_splits_files_before_map_dictionary_outgrows_key_type(
+    #[values(false, true)] is_compaction: bool,
+) {
+    let batches = [0, 28, 128]
+        .into_iter()
+        .map(|start| {
+            let mut builder = MapBuilder::new(
+                None,
+                StringBuilder::new(),
+                StringDictionaryBuilder::<Int8Type>::new(),
+            );
+            for i in (start..start + 100).cycle().take(1000) {
+                builder.keys().append_value("k");
+                builder.values().append_value(format!("v{i}"));
+                builder.append(true).unwrap();
+            }
+            RecordBatch::try_from_iter([("m", Arc::new(builder.finish()) as ArrayRef)]).unwrap()
+        })
+        .collect::<Vec<_>>();
+    let schema = batches[0].schema();
+    let params = || {
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        })
+    };
+    let reader = |batches: Vec<RecordBatch>| {
+        RecordBatchIterator::new(batches.into_iter().map(Ok), schema.clone())
+    };
+
+    let dataset = if is_compaction {
+        let mut dataset = Dataset::write(reader(vec![batches[0].clone()]), "memory://", params())
+            .await
+            .unwrap();
+        for batch in &batches[1..] {
+            dataset
+                .append(reader(vec![batch.clone()]), None)
+                .await
+                .unwrap();
+        }
+        let metrics = compact_files(&mut dataset, CompactionOptions::default(), None)
+            .await
+            .unwrap();
+        assert_eq!((metrics.fragments_removed, metrics.fragments_added), (3, 2));
+        dataset
+    } else {
+        Dataset::write(reader(batches.clone()), "memory://", params())
+            .await
+            .unwrap()
+    };
+    let rows_per_fragment = dataset
+        .get_fragments()
+        .iter()
+        .map(|fragment| fragment.metadata().physical_rows)
+        .collect::<Vec<_>>();
+    assert_eq!(rows_per_fragment, [Some(2000), Some(1000)]);
+
+    // The files' dictionaries cannot share one Int8 array, so compare the values as strings.
+    let map_values = |batch: &RecordBatch| {
+        arrow_cast::cast(batch["m"].as_map().values(), &DataType::Utf8).unwrap()
+    };
+    let actual = dataset
+        .scan()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let dictionary_type = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+    assert!(
+        actual
+            .iter()
+            .all(|batch| batch["m"].as_map().values().data_type() == &dictionary_type)
+    );
+    let actual = actual.iter().map(map_values).collect::<Vec<_>>();
+    let expected = batches.iter().map(map_values).collect::<Vec<_>>();
+    let concat = |arrays: &[ArrayRef]| {
+        let arrays = arrays
+            .iter()
+            .map(|array| array.as_ref())
+            .collect::<Vec<_>>();
+        arrow_select::concat::concat(&arrays).unwrap()
+    };
+    assert_eq!(concat(&actual).as_ref(), concat(&expected).as_ref());
     dataset.validate().await.unwrap();
 }
 
