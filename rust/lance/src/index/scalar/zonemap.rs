@@ -263,7 +263,7 @@ pub(in crate::index) async fn open_and_merge_segments(
 }
 
 /// What a seed-aware segment build reused and scanned, recorded for tests.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SeedReuseReport {
     /// Fragments whose every zone came from whole seed records.
@@ -292,7 +292,7 @@ pub struct SeedReuseReport {
     pub masked: bool,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 tokio::task_local! {
     /// Collects one [`SeedReuseReport`] per seed-aware segment build.
     pub static SEED_REUSE_REPORTS: std::sync::Mutex<Vec<SeedReuseReport>>;
@@ -629,7 +629,7 @@ async fn assemble_segment(
     // The pipeline is drained; release its borrow of the counters.
     drop(results);
     progress.stage_complete("train_zones").await?;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     let masked = !legacy_storage && !scanned_fragments.is_empty();
     let max_live_seed_bytes = counters.max_live_seed_bytes.into_inner();
     let max_concurrent_harvests = counters.max_in_flight.into_inner();
@@ -640,7 +640,7 @@ async fn assemble_segment(
         scanned_fragments.len(),
         reused.reused_records
     );
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     let _ = SEED_REUSE_REPORTS.try_with(|reports| {
         reports.lock().unwrap().push(SeedReuseReport {
             reused_fragments: reused.reused_fragments.clone(),

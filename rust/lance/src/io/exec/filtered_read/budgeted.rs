@@ -273,7 +273,7 @@ pub(super) struct PreparedRowBatch {
     pub(super) estimate: ReadEstimates,
     pub(super) max_multiplicity: u64,
     pub(super) probe: Option<GateProbe>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub(super) decode_probe: Option<Arc<row_stream::DecodeProbe>>,
 }
 
@@ -283,7 +283,7 @@ struct PreparedBatchRead {
     rows: u64,
     estimate: ReadEstimates,
     max_multiplicity: u64,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     decode_probe: Option<Arc<row_stream::DecodeProbe>>,
 }
 
@@ -515,7 +515,7 @@ impl RowStreamRead {
             rows,
             estimate,
             max_multiplicity,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             decode_probe: options.decode_probe,
         })
     }
@@ -587,7 +587,7 @@ impl RowStreamRead {
                             estimate: prepared.estimate,
                             max_multiplicity: prepared.max_multiplicity,
                             probe: None,
-                            #[cfg(test)]
+                            #[cfg(any(test, feature = "test-util"))]
                             decode_probe: prepared.decode_probe,
                         },
                         state,
@@ -660,7 +660,7 @@ impl RowStreamRead {
                         estimate: prepared.estimate,
                         max_multiplicity: prepared.max_multiplicity,
                         probe,
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "test-util"))]
                         decode_probe: prepared.decode_probe,
                     },
                     state,

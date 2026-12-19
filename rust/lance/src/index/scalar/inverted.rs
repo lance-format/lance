@@ -2084,7 +2084,7 @@ pub async fn load_segments(
 /// Returns `None` when no FTS index is available or when any physical segment
 /// has unknown coverage. In either case, callers must not use the result for
 /// pruning.
-pub(crate) async fn fts_index_fragment_bitmap(
+pub async fn fts_index_fragment_bitmap(
     dataset: &Dataset,
     column: &str,
     document_granularity: DocumentGranularity,

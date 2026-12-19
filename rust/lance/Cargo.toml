@@ -110,6 +110,7 @@ lance-testing = { workspace = true, optional = true }
 geoarrow-array = { workspace = true, optional = true }
 geoarrow-schema = { workspace = true, optional = true }
 geo-types = { workspace = true, optional = true }
+mock_instant = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 pprof.workspace = true
@@ -206,6 +207,7 @@ test-util = [
     "dep:geoarrow-array",
     "dep:geoarrow-schema",
     "dep:geo-types",
+    "dep:mock_instant",
 ]
 # Expose internal update-join controls to the dedicated benchmark target.
 update-join-bench = []

@@ -9,8 +9,9 @@ mod row_stream;
 
 use budgeted::SharedUnits;
 use opened_fragment::{FragmentOpener, OpenedFragmentRead};
-#[cfg(test)]
-pub(crate) use row_stream::GatherProbe;
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub use row_stream::GatherProbe;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
@@ -809,7 +810,7 @@ impl FilteredReadStream {
                 (fragment_streams.try_flatten().boxed(), None)
             }
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         let task_stream = match options.decode_probe {
             Some(probe) => task_stream
                 .map_ok(move |task| probe.clone().observe(task))
@@ -2033,9 +2034,9 @@ pub struct FilteredReadOptions {
     pub(crate) unordered_row_stream: bool,
     /// Upper bound on already selected, reorderable search hits, when known.
     pub(crate) selected_page_rows: Option<usize>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     decode_probe: Option<Arc<row_stream::DecodeProbe>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     gather_probe: Option<Arc<row_stream::GatherProbe>>,
     /// The range of rows to read before applying the filter.
     pub scan_range_before_filter: Option<Range<u64>>,
@@ -2141,9 +2142,9 @@ impl FilteredReadOptions {
             scoped_io_stats: None,
             unordered_row_stream: false,
             selected_page_rows: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             decode_probe: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             gather_probe: None,
             scan_range_before_filter: None,
             scan_range_after_filter: None,

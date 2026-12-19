@@ -6,7 +6,7 @@ use std::sync::Arc;
 use lance_core::{Result, datatypes::Schema};
 use lance_file::version::ConcreteFileVersion;
 use lance_table_runtime::write::DataFileTarget as RuntimeDataFileTarget;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 use object_store::path::Path;
 use serde::{Deserialize, Serialize};
 
@@ -76,13 +76,22 @@ impl DataFileTarget {
         RuntimeDataFileTarget::new(base_id, schema, version).map(Self)
     }
 
-    #[cfg(test)]
-    pub(super) fn data_file_key(&self) -> &str {
+    /// The wrapped runtime target, for this package's integration tests.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn runtime_target(&self) -> &RuntimeDataFileTarget {
+        &self.0
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn data_file_key(&self) -> &str {
         self.0.data_file_key()
     }
 
-    #[cfg(test)]
-    pub(super) fn object_path(&self, data_dir: &Path) -> Path {
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn object_path(&self, data_dir: &Path) -> Path {
         self.0.object_path(data_dir)
     }
 

@@ -305,8 +305,9 @@ pub(crate) static SCORING_TASK_BYTES: LazyLock<usize> = LazyLock::new(|| {
 });
 
 /// Chunks scored by more than one task, for tests to observe the split.
-#[cfg(test)]
-pub(crate) static PARALLEL_SCORING_CHUNKS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub static PARALLEL_SCORING_CHUNKS: AtomicUsize = AtomicUsize::new(0);
 
 /// Split `0..bytes.len()` into at most `max_tasks` contiguous ranges of
 /// roughly equal bytes, each holding at least `min_task_bytes` where the
@@ -2377,7 +2378,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
     }
 
     /// Create a new IVF index.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn try_new(
         object_store: Arc<ObjectStore>,
