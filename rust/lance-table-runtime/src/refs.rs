@@ -291,6 +291,36 @@ impl Tags<'_> {
         if limit == Some(0) {
             return Ok((Vec::new(), None));
         }
+        let (root_path, mut tags) = self.list_resolved_tag_entries().await?;
+        let next = select_ref_page(&mut tags, start_after, limit, |name| {
+            tag_path(&root_path, name)
+        });
+        let page = self.read_tag_entries(tags).await?;
+        Ok((page, next))
+    }
+
+    /// Read metadata for tags whose resolved listing key equals `name`.
+    ///
+    /// Filtering runs after listing `_refs/tags` and resolving historical S3
+    /// collision aliases, before opening any tag body object. `name` is matched
+    /// by exact string equality without reference-name validation, so unmatched
+    /// strings return an empty vector; directory listing and stored-filename
+    /// decoding errors are still propagated.
+    ///
+    /// ```
+    /// # async fn example(refs: &lance_table_runtime::refs::Refs) -> lance_core::Result<()> {
+    /// let matched = refs.tags().fetch_by_name("release").await?;
+    /// assert!(matched.iter().all(|(key, _)| key == "release"));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn fetch_by_name(&self, name: &str) -> Result<Vec<(String, TagContents)>> {
+        let (_, mut tags) = self.list_resolved_tag_entries().await?;
+        tags.retain(|(key, _)| key == name);
+        self.read_tag_entries(tags).await
+    }
+
+    async fn list_resolved_tag_entries(&self) -> Result<(Path, Vec<(String, Path)>)> {
         let root_location = self.refs.root()?;
         let base_path = base_tags_path(&root_location.path);
         let files = self
@@ -315,33 +345,41 @@ impl Tags<'_> {
         // Historical S3 adapters could write the same tag at different locations.
         // Keep every version visible to cleanup. Only the object addressed by get/update/delete
         // may claim the logical name when there is a collision.
-        let tags = records.into_iter().map(|(stem, name, location)| {
-            let key = if name_counts[&name] == 1 || location == tag_path(&root_location.path, &name)
-            {
-                name
-            } else if stem == name {
-                // The raw spelling needs an alias. Its once-escaped spelling is available
-                // because the canonical object uses the logical name above.
-                PathPart::from(stem.as_str()).as_ref().to_owned()
-            } else {
-                stem
-            };
-            (key, location)
-        });
+        let tags = records
+            .into_iter()
+            .map(|(stem, name, location)| {
+                let key = if name_counts[&name] == 1
+                    || location == tag_path(&root_location.path, &name)
+                {
+                    name
+                } else if stem == name {
+                    // The raw spelling needs an alias. Its once-escaped spelling is available
+                    // because the canonical object uses the logical name above.
+                    PathPart::from(stem.as_str()).as_ref().to_owned()
+                } else {
+                    stem
+                };
+                (key, location)
+            })
+            .collect();
+        Ok((root_location.path, tags))
+    }
 
-        let mut tags = tags.collect();
-        let next = select_ref_page(&mut tags, start_after, limit, |name| {
-            tag_path(&root_location.path, name)
-        });
-        let page = futures::stream::iter(tags)
+    async fn read_tag_entries(
+        &self,
+        entries: Vec<(String, Path)>,
+    ) -> Result<Vec<(String, TagContents)>> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        futures::stream::iter(entries)
             .map(|(name, path)| async move {
                 let contents = TagContents::from_path(&path, self.object_store()).await?;
                 Ok::<_, Error>((name, contents))
             })
             .buffer_unordered(10)
             .try_collect::<Vec<_>>()
-            .await?;
-        Ok((page, next))
+            .await
     }
 
     /// List tag names and the contents of their stored records.
@@ -2715,6 +2753,341 @@ mod tests {
                 listed[selector].version
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_fetch_by_name_filters_before_opening_tag_bodies() {
+        use lance_io::utils::tracking_store::IOTracker;
+
+        let (store, base) = ObjectStore::from_uri("memory:///table").await.unwrap();
+        let dir = base_tags_path(&base);
+        for i in 0..99 {
+            let path = tag_path(&base, &format!("tag-{i:03}"));
+            let json = format!(r#"{{"version":{},"manifestSize":12}}"#, i + 1);
+            store.put(&path, json.as_bytes()).await.unwrap();
+        }
+        let target_path = tag_path(&base, "café");
+        store
+            .put(&target_path, br#"{"version":500,"manifestSize":12}"#)
+            .await
+            .unwrap();
+        // Unrelated non-.json and corrupt .json entries must never be opened.
+        store
+            .put(&dir.clone().join("notes.txt"), b"not a tag")
+            .await
+            .unwrap();
+        store
+            .put(&dir.join("corrupt.json"), b"{not valid json")
+            .await
+            .unwrap();
+
+        let tracker = IOTracker::default();
+        let mut wrapped = store.as_ref().clone();
+        wrapped.apply_wrapper(&tracker);
+        let root = BranchLocation {
+            path: base,
+            uri: "memory:///table".into(),
+            branch: None,
+        };
+        let refs = Refs::new(
+            Arc::new(wrapped),
+            Arc::new(ConditionalPutCommitHandler),
+            root,
+        );
+        let tags = refs.tags();
+
+        // Exact match opens only the matching object (1 LIST + 1 GET, 0 HEAD).
+        let matched = tags.fetch_by_name("café").await.unwrap();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].0, "café");
+        assert_eq!(matched[0].1.version, 500);
+        let stats = tracker.incremental_stats();
+        let list_reqs: Vec<_> = stats
+            .requests
+            .iter()
+            .filter(|r| r.method == "list_with_delimiter")
+            .collect();
+        let body_reqs: Vec<_> = stats
+            .requests
+            .iter()
+            .filter(|r| matches!(r.method, "get_opts" | "head" | "get_ranges"))
+            .collect();
+        assert_eq!(list_reqs.len(), 1, "requests: {:#?}", stats.requests);
+        assert_eq!(body_reqs.len(), 1, "requests: {:#?}", stats.requests);
+        assert_eq!(body_reqs[0].path, target_path);
+
+        // Unmatched names (including invalid tag names) return empty without
+        // reference-name validation and without opening any object body.
+        for name in ["missing", "", "../escape", "invalid tag", "%FF", "caf%65"] {
+            let matched = tags.fetch_by_name(name).await.unwrap();
+            assert!(matched.is_empty(), "unexpected match for {name:?}");
+            let stats = tracker.incremental_stats();
+            let list_count = stats
+                .requests
+                .iter()
+                .filter(|r| r.method == "list_with_delimiter")
+                .count();
+            let body_count = stats
+                .requests
+                .iter()
+                .filter(|r| matches!(r.method, "get_opts" | "head" | "get_ranges"))
+                .count();
+            assert_eq!(
+                list_count, 1,
+                "name={name:?}, requests={:#?}",
+                stats.requests
+            );
+            assert_eq!(
+                body_count, 0,
+                "name={name:?}, requests={:#?}",
+                stats.requests
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fetch_by_name_matches_list_for_historical_s3_spellings() {
+        use lance_io::utils::tracking_store::IOTracker;
+
+        let (store, base) = ObjectStore::from_uri("memory:///table").await.unwrap();
+        let dir = base_tags_path(&base);
+        let raw_path = dir.clone().join(PathPart::parse("é.json").unwrap());
+        store
+            .put(&raw_path, br#"{"version":1,"manifestSize":12}"#)
+            .await
+            .unwrap();
+
+        let tracker = IOTracker::default();
+        let mut wrapped = store.as_ref().clone();
+        wrapped.apply_wrapper(&tracker);
+        let root = BranchLocation {
+            path: base.clone(),
+            uri: "memory:///table".into(),
+            branch: None,
+        };
+        let refs = Refs::new(
+            Arc::new(wrapped),
+            Arc::new(ConditionalPutCommitHandler),
+            root,
+        );
+        let tags = refs.tags();
+
+        // A single non-canonical historical record is matched by its logical name
+        // and read from its actual listed path.
+        let single = tags.fetch_by_name("é").await.unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].0, "é");
+        assert_eq!(single[0].1.version, 1);
+        let stats = tracker.incremental_stats();
+        let body_reqs: Vec<_> = stats
+            .requests
+            .iter()
+            .filter(|r| matches!(r.method, "get_opts" | "head" | "get_ranges"))
+            .collect();
+        assert_eq!(body_reqs.len(), 1, "requests: {:#?}", stats.requests);
+        assert_eq!(body_reqs[0].path, raw_path);
+
+        // With collisions present, each resolved key reads only its own object.
+        let canonical_path = dir.clone().join(PathPart::parse("%C3%A9.json").unwrap());
+        let twice_escaped_path = dir.join(PathPart::parse("%25C3%25A9.json").unwrap());
+        store
+            .put(&canonical_path, br#"{"version":2,"manifestSize":12}"#)
+            .await
+            .unwrap();
+        store
+            .put(&twice_escaped_path, br#"{"version":3,"manifestSize":12}"#)
+            .await
+            .unwrap();
+
+        let listed = tags.list().await.unwrap();
+        let _ = tracker.incremental_stats();
+
+        for (selector, expected_path) in [
+            ("é", &canonical_path),
+            ("%C3%A9", &raw_path),
+            ("%25C3%25A9", &twice_escaped_path),
+        ] {
+            let matched = tags.fetch_by_name(selector).await.unwrap();
+            assert_eq!(matched.len(), 1, "selector={selector}");
+            assert_eq!(matched[0].0, selector);
+            assert_eq!(matched[0].1.version, listed[selector].version);
+            let stats = tracker.incremental_stats();
+            let list_count = stats
+                .requests
+                .iter()
+                .filter(|r| r.method == "list_with_delimiter")
+                .count();
+            let body_reqs: Vec<_> = stats
+                .requests
+                .iter()
+                .filter(|r| matches!(r.method, "get_opts" | "head" | "get_ranges"))
+                .collect();
+            assert_eq!(
+                list_count, 1,
+                "selector={selector}, requests={:#?}",
+                stats.requests
+            );
+            assert_eq!(
+                body_reqs.len(),
+                1,
+                "selector={selector}, requests={:#?}",
+                stats.requests
+            );
+            assert_eq!(&body_reqs[0].path, expected_path);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fetch_by_name_propagates_list_error_for_invalid_name() {
+        use futures::stream::BoxStream;
+        use lance_io::object_store::WrappingObjectStore;
+        use object_store::{
+            CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+            ObjectStore as OSObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+            RenameOptions, Result as OSResult,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        #[derive(Debug)]
+        struct FailingListStore {
+            inner: Arc<dyn OSObjectStore>,
+            list_calls: Arc<AtomicUsize>,
+            get_calls: Arc<AtomicUsize>,
+        }
+
+        impl fmt::Display for FailingListStore {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "FailingListStore({})", self.inner)
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl OSObjectStore for FailingListStore {
+            async fn put_opts(
+                &self,
+                location: &Path,
+                payload: PutPayload,
+                opts: PutOptions,
+            ) -> OSResult<PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &Path,
+                opts: PutMultipartOptions,
+            ) -> OSResult<Box<dyn MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+
+            async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
+                self.get_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                self.inner.get_opts(location, options).await
+            }
+
+            fn delete_stream(
+                &self,
+                locations: BoxStream<'static, OSResult<Path>>,
+            ) -> BoxStream<'static, OSResult<Path>> {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
+                self.inner.list(prefix)
+            }
+
+            fn list_with_offset(
+                &self,
+                prefix: Option<&Path>,
+                offset: &Path,
+            ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+                self.inner.list_with_offset(prefix, offset)
+            }
+
+            async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
+                self.list_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                Err(ObjectStoreError::PermissionDenied {
+                    path: prefix.map(ToString::to_string).unwrap_or_default(),
+                    source: "injected list permission error".into(),
+                })
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &Path,
+                to: &Path,
+                options: CopyOptions,
+            ) -> OSResult<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+
+            async fn rename_opts(
+                &self,
+                from: &Path,
+                to: &Path,
+                options: RenameOptions,
+            ) -> OSResult<()> {
+                self.inner.rename_opts(from, to, options).await
+            }
+        }
+
+        #[derive(Debug)]
+        struct FailingListWrapper {
+            list_calls: Arc<AtomicUsize>,
+            get_calls: Arc<AtomicUsize>,
+        }
+
+        impl WrappingObjectStore for FailingListWrapper {
+            fn wrap(
+                &self,
+                _store_prefix: &str,
+                original: Arc<dyn OSObjectStore>,
+            ) -> Arc<dyn OSObjectStore> {
+                Arc::new(FailingListStore {
+                    inner: original,
+                    list_calls: self.list_calls.clone(),
+                    get_calls: self.get_calls.clone(),
+                })
+            }
+
+            fn wrap_paginated(
+                &self,
+                _store_prefix: &str,
+                _original: Arc<dyn object_store::list::PaginatedListStore>,
+            ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+                None
+            }
+        }
+
+        let (store, base) = ObjectStore::from_uri("memory:///table").await.unwrap();
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let get_calls = Arc::new(AtomicUsize::new(0));
+        let mut wrapped = store.as_ref().clone();
+        wrapped.apply_wrapper(&FailingListWrapper {
+            list_calls: list_calls.clone(),
+            get_calls: get_calls.clone(),
+        });
+        let root = BranchLocation {
+            path: base,
+            uri: "memory:///table".into(),
+            branch: None,
+        };
+        let refs = Refs::new(
+            Arc::new(wrapped),
+            Arc::new(ConditionalPutCommitHandler),
+            root,
+        );
+        let tags = refs.tags();
+
+        for name in ["release", "", "../escape"] {
+            let err = tags.fetch_by_name(name).await.unwrap_err();
+            assert!(
+                err.to_string().contains("injected list permission error"),
+                "name={name:?}, err={err}"
+            );
+        }
+        assert_eq!(list_calls.load(AtomicOrdering::SeqCst), 3);
+        assert_eq!(get_calls.load(AtomicOrdering::SeqCst), 0);
     }
 
     #[rstest]
