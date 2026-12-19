@@ -1586,6 +1586,18 @@ pub async fn merge_zonemap_indices_with_filters(
     sources: &[(&ZoneMapIndex, &RoaringBitmap)],
     dest_store: &dyn IndexStore,
 ) -> Result<CreatedIndex> {
+    collect_zonemap_sources_with_remapping(sources)
+        .await?
+        .write_segment(dest_store)
+        .await
+}
+
+/// Collect retained zones, loading lazy null rows when address validation or
+/// translation needs them, before optionally adding freshly trained zones.
+#[doc(hidden)]
+pub async fn collect_zonemap_sources_with_remapping(
+    sources: &[(&ZoneMapIndex, &RoaringBitmap)],
+) -> Result<ZoneMapIndexBuilder> {
     let mut preloaded_nulls = Vec::with_capacity(sources.len());
     for &(source, fragment_filter) in sources {
         if source.batch_remapper.is_some() || (!fragment_filter.is_empty() && source.fri.is_some())
@@ -1595,9 +1607,7 @@ pub async fn merge_zonemap_indices_with_filters(
             preloaded_nulls.push(None);
         }
     }
-    collect_zonemap_sources_inner(sources, Some(&preloaded_nulls))?
-        .write_segment(dest_store)
-        .await
+    collect_zonemap_sources_inner(sources, Some(&preloaded_nulls))
 }
 
 /// Collect the zones retained by each source's fragment filter.
