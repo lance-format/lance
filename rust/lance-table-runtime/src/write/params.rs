@@ -150,7 +150,7 @@ pub struct WriteParams<S> {
     /// New datasets default to the latest stable version.
     pub data_storage_version: Option<LanceFileVersion>,
 
-    /// Experimental: if set to true, the writer will use stable row ids.
+    /// If set to true, the writer will use stable row ids.
     /// A row then keeps the same id for its lifetime: compaction, update and
     /// merge insert relocate or rewrite the row without changing its id.
     ///
