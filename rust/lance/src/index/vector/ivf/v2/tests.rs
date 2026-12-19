@@ -11322,6 +11322,11 @@ async fn test_filtered_vector_search_matches_the_filter_under_stable_row_ids(
     .unwrap()
     .prefilter(true)
     .with_row_id();
+    if has_scalar_index {
+        // Otherwise this case silently tests the same path as `filtered_scan`.
+        let plan = scan.explain_plan(true).await.unwrap();
+        assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+    }
     let results = scan.try_into_batch().await.unwrap();
     let hits = results[ROW_ID]
         .as_primitive::<UInt64Type>()
