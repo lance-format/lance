@@ -101,6 +101,15 @@ Available samplers:
 - `lance.sampler.ShardedFragmentSampler`
 - `lance.sampler.ShardedBatchSampler`
 
+Use `samples=N` to limit a single-shard scan to a sample of the dataset.
+It cannot be combined with an explicit sampler. When automatic sharding is
+enabled for multiple ranks or DataLoader workers, a budget that covers the
+entire dataset uses the existing shard assignment. Smaller budgets raise an error rather than sampling the full dataset
+independently on every worker. Omit `samples` for a sharded full scan, or use a
+single rank without multiple DataLoader workers for a partial sample.
+The sharded full-scan fallback expects a plain Lance dataset without saved
+default scan options; pass the desired columns and filter to `LanceDataset`.
+
 !!! note
     Ranks must run the same number of batches, because a rank that runs out first stops
     joining collective calls such as all-reduce and the others wait until the process group

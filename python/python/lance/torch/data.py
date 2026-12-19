@@ -317,6 +317,12 @@ class LanceDataset(torch.utils.data.IterableDataset):
         columns : list of str, optional
             The names of the column to read, by default None, which means reading all
             columns.
+        samples : int, optional
+            Target number of sampled rows. Zero or None leaves selection to the
+            sampler. A positive value cannot be combined with an explicit sampler.
+            With multiple shards, the target must be at least the pinned dataset's
+            row count. This performs a sharded full scan instead of assigning
+            a sampling quota to each shard.
         filter : str, optional
             Yield rows matching this predicate. To shuffle matching rows across
             ranks each epoch, pass a :class:`lance.sampler.ShardedBatchSampler`
@@ -505,8 +511,35 @@ class LanceDataset(torch.utils.data.IterableDataset):
         )
 
     def __iter__(self):
+        samples = self.samples
+        sharded_sampling = False
+        if samples and self.sampler is not None:
+            raise ValueError(
+                "samples cannot be combined with a sampler; omit samples "
+                "and let the sampler select rows"
+            )
+
         if self.sampler is None:
             rank, world_size = self._resolve_shard()
+            if samples:
+                if samples < 0:
+                    raise ValueError(f"n must be non-negative, got {samples}")
+                worker = torch.utils.data.get_worker_info()
+                if (
+                    worker is not None
+                    and worker.num_workers > 1
+                    and (
+                        not self._auto_detect_rank
+                        or self.rank is not None
+                        or self.world_size is not None
+                    )
+                ):
+                    raise ValueError(
+                        "using samples with multiple DataLoader workers requires "
+                        "automatic sharding; remove rank and world_size overrides "
+                        "and enable auto_detect_rank, or use num_workers=0"
+                    )
+                sharded_sampling = world_size is not None and world_size > 1
             if self.shard_granularity is None:
                 if rank is not None and world_size is not None:
                     sampler = ShardedFragmentSampler(rank=rank, world_size=world_size)
@@ -553,13 +586,28 @@ class LanceDataset(torch.utils.data.IterableDataset):
             if cached_blob_dataset is not None:
                 dataset = cached_blob_dataset
         else:
-            if use_blob_api:
-                # Row IDs from the sampler only resolve against its snapshot.
+            if sharded_sampling and (
+                type(dataset) is not lance.LanceDataset or dataset._default_scan_options
+            ):
+                raise ValueError(
+                    "samples with multiple shards requires an unscoped LanceDataset; "
+                    "omit samples to use the existing scan options, or sample on "
+                    "one rank without multiple DataLoader workers"
+                )
+            if use_blob_api or sharded_sampling:
+                # The count and scan must agree on the snapshot, as must any
+                # blob reads which use row IDs from the sampler.
                 dataset = copy.copy(dataset)
-            if self.samples:
+            if samples and sharded_sampling and samples < dataset.count_rows():
+                raise ValueError(
+                    "partial sampling is not supported with multiple shards; "
+                    "omit samples for a sharded full scan, or sample on one "
+                    "rank without multiple DataLoader workers"
+                )
+            if samples and not sharded_sampling:
                 raw_stream = maybe_sample(
                     dataset,
-                    n=self.samples,
+                    n=samples,
                     columns=projected_columns,
                     batch_size=self.batch_size,
                     filt=self.filter,

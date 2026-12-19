@@ -52,6 +52,158 @@ def test_tensor_dataset_numpy_strides(row_step, column_step):
         assert np.shares_memory(dataset[0].numpy(), data)
 
 
+def test_sampled_full_scan_is_sharded_across_spawned_workers(tmp_path):
+    ds = lance.write_dataset(
+        pa.table({"id": range(24)}), tmp_path / "data.lance", max_rows_per_file=3
+    )
+    loader = torch.utils.data.DataLoader(
+        LanceDataset(
+            ds,
+            batch_size=3,
+            columns={"feature": "id * 10"},
+            filter="id % 2 = 0",
+            samples=24,
+            cache=True,
+            with_row_id=True,
+        ),
+        batch_size=None,
+        multiprocessing_context="spawn",
+        num_workers=2,
+        persistent_workers=True,
+        generator=torch.Generator().manual_seed(29),
+    )
+    for _ in range(2):
+        actual = sorted(
+            (value, row_id)
+            for batch in loader
+            for value, row_id in zip(
+                batch["feature"].tolist(), batch["_rowid"].tolist()
+            )
+        )
+        expected = ds.to_table(
+            columns={"feature": "id * 10"}, filter="id % 2 = 0", with_row_id=True
+        )
+        assert actual == sorted(
+            zip(
+                expected["feature"].to_pylist(),
+                expected["_rowid"].to_pylist(),
+                strict=True,
+            )
+        )
+
+
+def test_partial_sampling_rejects_spawned_workers(tmp_path):
+    ds = lance.write_dataset(pa.table({"id": range(8)}), tmp_path / "data.lance")
+    loader = torch.utils.data.DataLoader(
+        LanceDataset(ds, batch_size=2, samples=4),
+        batch_size=None,
+        multiprocessing_context="spawn",
+        num_workers=2,
+    )
+    with pytest.raises(ValueError, match="partial sampling.*multiple shards"):
+        next(iter(loader))
+
+
+@pytest.mark.parametrize("samples", [None, 0, 8, 20])
+@pytest.mark.parametrize("granularity", ["batch", "fragment"])
+def test_sampling_full_scan_preserves_rank_assignment(tmp_path, samples, granularity):
+    ds = lance.write_dataset(
+        pa.table({"id": range(8)}), tmp_path / "data.lance", max_rows_per_file=2
+    )
+    with pytest.warns(DeprecationWarning):
+        loaders = [
+            LanceDataset(
+                ds,
+                batch_size=2,
+                rank=rank,
+                world_size=2,
+                samples=samples,
+                shard_granularity=granularity,
+            )
+            for rank in range(2)
+        ]
+    assert [
+        [row for batch in loader for row in batch.tolist()] for loader in loaders
+    ] == [
+        [0, 1, 4, 5],
+        [2, 3, 6, 7],
+    ]
+
+
+def test_sampling_full_scan_pins_the_count_and_reads(tmp_path, monkeypatch):
+    uri = tmp_path / "data.lance"
+    ds = lance.write_dataset(pa.table({"id": [1, 2, 3]}), uri, max_rows_per_file=1)
+    lance.write_dataset(pa.table({"id": [4, 5]}), uri, mode="append")
+    original_count_rows = type(ds).count_rows
+
+    def count_rows_then_checkout_latest(snapshot, *args, **kwargs):
+        count = original_count_rows(snapshot, *args, **kwargs)
+        ds.checkout_latest()
+        return count
+
+    monkeypatch.setattr(type(ds), "count_rows", count_rows_then_checkout_latest)
+    with pytest.warns(DeprecationWarning):
+        loader = LanceDataset(ds, batch_size=2, rank=0, world_size=2, samples=3)
+    assert [row for batch in loader for row in batch.tolist()] == [1, 3]
+    assert ds.count_rows() == 5
+
+
+def test_sampling_cannot_bypass_a_custom_sampler(tmp_path):
+    ds = lance.write_dataset(pa.table({"id": range(8)}), tmp_path / "data.lance")
+
+    def even_rows(dataset, **kwargs):
+        return dataset.to_batches(columns=kwargs["columns"], filter="id % 2 = 0")
+
+    loader = LanceDataset(ds, batch_size=2, sampler=even_rows)
+    assert [row for batch in loader for row in batch.tolist()] == [0, 2, 4, 6]
+    loader.samples = 6
+    with pytest.raises(ValueError, match="samples.*sampler"):
+        next(iter(loader))
+
+
+@pytest.mark.parametrize("auto_detect_rank, rank", [(False, None), (True, 0)])
+def test_sampling_requires_automatic_sharding_with_workers(
+    tmp_path, monkeypatch, auto_detect_rank, rank
+):
+    ds = lance.write_dataset(pa.table({"id": range(8)}), tmp_path / "data.lance")
+    loader = LanceDataset(
+        ds, batch_size=2, samples=8, auto_detect_rank=auto_detect_rank, rank=rank
+    )
+    monkeypatch.setattr(
+        torch.utils.data,
+        "get_worker_info",
+        lambda: SimpleNamespace(id=0, num_workers=2),
+    )
+    with pytest.raises(ValueError, match="multiple DataLoader workers requires"):
+        next(iter(loader))
+
+
+def test_sampled_full_scan_rejects_saved_scan_scope_across_shards(tmp_path):
+    lance.write_dataset(pa.table({"id": range(8)}), tmp_path / "data.lance")
+    scoped = lance.dataset(tmp_path / "data.lance", default_scan_options={"limit": 2})
+    with pytest.warns(DeprecationWarning):
+        loader = LanceDataset(scoped, batch_size=2, rank=0, world_size=2, samples=8)
+    with pytest.raises(ValueError, match="multiple shards requires an unscoped"):
+        next(iter(loader))
+
+
+def test_single_worker_sampling_still_uses_the_sample_budget(tmp_path):
+    ds = lance.write_dataset(pa.table({"id": range(20)}), tmp_path / "data.lance")
+    loader = LanceDataset(ds, batch_size=2, samples=6)
+    state = np.random.get_state()
+    try:
+
+        def sample_rows():
+            np.random.seed(29)
+            return [row for batch in loader for row in batch.tolist()]
+
+        first = sample_rows()
+        assert len(set(first)) == 6
+        assert first == sample_rows()
+    finally:
+        np.random.set_state(state)
+
+
 def test_iter_over_dataset_fixed_shape_tensor(tmp_path):
     data = np.random.random((10240, 32)).astype("f")
 
