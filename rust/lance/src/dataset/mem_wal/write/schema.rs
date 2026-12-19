@@ -49,21 +49,30 @@ pub(super) fn pk_index_columns(pk_columns: &[String], pk_field_ids: &[i32]) -> V
 }
 
 /// Reject caller input whose columns or types differ from the logical schema,
-/// or that holds a null in a non-nullable column, and return batches normalized
-/// to `logical_schema` so differing caller field metadata cannot split or fail
-/// grouped WAL IPC serialization.
+/// that holds a null in a non-nullable column, or that mixes distinct Arrow
+/// schemas/metadata inside a single atomic `put` call (preserving caller
+/// non-reserved schema and field metadata for WAL readers).
 ///
 /// This is the only nullability check: nothing later rejects a bad null. It
 /// must run before the WAL append, or a bad batch would fail every replay.
 pub(super) fn validate_against_logical_schema(
     logical_schema: &Arc<ArrowSchema>,
     batches: &[RecordBatch],
-) -> Result<Vec<RecordBatch>> {
-    batches
-        .iter()
-        .enumerate()
-        .map(|(i, batch)| validate_logical_batch(logical_schema, i, batch))
-        .collect()
+) -> Result<()> {
+    let first_schema = batches.first().map(RecordBatch::schema_ref);
+    for (i, batch) in batches.iter().enumerate() {
+        validate_logical_batch(logical_schema, i, batch)?;
+        if let Some(expected) = first_schema {
+            let actual = batch.schema_ref();
+            if !Arc::ptr_eq(expected, actual) && expected.as_ref() != actual.as_ref() {
+                return Err(Error::invalid_input(format!(
+                    "batch {i} has different Arrow schema/metadata from batch 0 within the same put; \
+                     send batches with distinct metadata in separate put() calls"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_logical_batch(

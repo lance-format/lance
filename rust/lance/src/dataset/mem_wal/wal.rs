@@ -648,11 +648,23 @@ impl WalOnlyState {
         let start_idx = start_global - head;
         let end_idx_limit = end_global_limit - head;
 
+        let first_schema = pending.batches[start_idx].0.schema();
         let mut batches = Vec::new();
         let mut estimated_bytes = 0usize;
         let mut idx = start_idx;
         let mut groups_taken = 0usize;
         while idx < end_idx_limit {
+            // Arrow IPC emits one Schema message per WAL entry, so stop before
+            // a write group whose Arrow schema/metadata differs from the first
+            // group in this slice (preserving every caller's custom metadata).
+            if groups_taken > 0 {
+                let group_schema = pending.batches[idx].0.schema_ref();
+                if !Arc::ptr_eq(&first_schema, group_schema)
+                    && first_schema.as_ref() != group_schema.as_ref()
+                {
+                    break;
+                }
+            }
             // Find the end of the complete write group starting at `idx`.
             let mut group_end = idx;
             let mut group_bytes = 0usize;
@@ -1862,20 +1874,72 @@ fn count_ipc_nodes_and_buffers(data: &arrow::array::ArrayData) -> (usize, usize,
 /// so an oversized write never causes an unnecessary upfront allocation spike.
 pub(super) const MAX_IPC_PREALLOC_BYTES: usize = 64 * 1024 * 1024;
 
+fn estimate_kv_metadata_bytes(meta: &std::collections::HashMap<String, String>) -> usize {
+    meta.iter().fold(0usize, |acc, (k, v)| {
+        acc.saturating_add(k.len())
+            .saturating_add(v.len())
+            .saturating_add(64)
+    })
+}
+
+fn estimate_field_ipc_bytes(field: &arrow_schema::Field) -> usize {
+    const IPC_SCHEMA_PER_FIELD_BYTES: usize = 256;
+    let mut bytes = IPC_SCHEMA_PER_FIELD_BYTES
+        .saturating_add(field.name().len())
+        .saturating_add(estimate_kv_metadata_bytes(field.metadata()));
+    match field.data_type() {
+        arrow_schema::DataType::List(child)
+        | arrow_schema::DataType::LargeList(child)
+        | arrow_schema::DataType::ListView(child)
+        | arrow_schema::DataType::LargeListView(child)
+        | arrow_schema::DataType::FixedSizeList(child, _)
+        | arrow_schema::DataType::Map(child, _) => {
+            bytes = bytes.saturating_add(estimate_field_ipc_bytes(child));
+        }
+        arrow_schema::DataType::Struct(fields) => {
+            for child in fields {
+                bytes = bytes.saturating_add(estimate_field_ipc_bytes(child));
+            }
+        }
+        arrow_schema::DataType::Union(fields, _) => {
+            for (_, child) in fields.iter() {
+                bytes = bytes.saturating_add(estimate_field_ipc_bytes(child));
+            }
+        }
+        arrow_schema::DataType::RunEndEncoded(run_ends, values) => {
+            bytes = bytes
+                .saturating_add(estimate_field_ipc_bytes(run_ends))
+                .saturating_add(estimate_field_ipc_bytes(values));
+        }
+        _ => {}
+    }
+    bytes
+}
+
+fn estimate_schema_ipc_bytes(schema: &arrow_schema::Schema) -> usize {
+    const IPC_SCHEMA_BASE_OVERHEAD_BYTES: usize = 16 * 1024;
+    let mut bytes = IPC_SCHEMA_BASE_OVERHEAD_BYTES
+        .saturating_add(estimate_kv_metadata_bytes(schema.metadata()));
+    for field in schema.fields() {
+        bytes = bytes.saturating_add(estimate_field_ipc_bytes(field));
+    }
+    bytes
+}
+
 /// Conservative wire-size estimate for uncompressed Arrow IPC serialization.
 ///
 /// Combines:
-/// 1. Slice-aware payload bytes via [`StoredBatch::estimate_batch_size`] (so
+/// 1. Schema FlatBuffers header including table-level schema metadata and
+///    recursive field names/metadata.
+/// 2. Slice-aware payload bytes via [`StoredBatch::estimate_batch_size`] (so
 ///    zero-copy slices sharing a large parent buffer do not double-count it).
-/// 2. Worst-case 64-byte Arrow IPC buffer alignment padding per buffer
+/// 3. Worst-case 64-byte Arrow IPC buffer alignment padding per buffer
 ///    (`arrow_ipc::writer` pads every emitted body buffer to 64 bytes).
-/// 3. Per-batch FlatBuffers `RecordBatch` and `DictionaryBatch` metadata
+/// 4. Per-batch FlatBuffers `RecordBatch` and `DictionaryBatch` metadata
 ///    (`FieldNode` + `Buffer` descriptors, including empty validity descriptors
 ///    per field node).
 pub(super) fn estimate_ipc_bytes(batches: &[RecordBatch]) -> usize {
     const IPC_ALIGNMENT_BYTES: usize = 64;
-    const IPC_SCHEMA_BASE_OVERHEAD_BYTES: usize = 16 * 1024;
-    const IPC_SCHEMA_PER_FIELD_BYTES: usize = 256;
     const IPC_BATCH_MSG_OVERHEAD_BYTES: usize = 256;
     // FlatBuffers metadata per FieldNode (16 B FieldNode + up to 16 B validity
     // Buffer descriptor + vtable/alignment headroom) and per emitted Buffer (16 B
@@ -1883,9 +1947,9 @@ pub(super) fn estimate_ipc_bytes(batches: &[RecordBatch]) -> usize {
     const IPC_METADATA_PER_NODE_BYTES: usize = 40;
     const IPC_METADATA_PER_BUFFER_BYTES: usize = 24;
 
-    let schema_fields = batches.first().map_or(0, |b| b.num_columns());
-    let mut total = IPC_SCHEMA_BASE_OVERHEAD_BYTES
-        .saturating_add(schema_fields.saturating_mul(IPC_SCHEMA_PER_FIELD_BYTES));
+    let mut total = batches.first().map_or(16 * 1024, |b| {
+        estimate_schema_ipc_bytes(b.schema_ref().as_ref())
+    });
 
     for batch in batches {
         let payload = StoredBatch::estimate_batch_size(batch);

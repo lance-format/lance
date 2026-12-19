@@ -382,7 +382,7 @@ impl PipelineReservation {
             let old_permit = self.global_permit.replace(pooled_permit);
             drop(old_permit);
         } else {
-            self.reconcile_actual_bytes(cap);
+            let _ = self.try_reconcile_actual_bytes(cap);
             drop(pooled_permit);
         }
         Ok(())
@@ -397,36 +397,87 @@ impl PipelineReservation {
 
     /// Adjust shard byte accounting and global speculative permits to match the
     /// actual allocated IPC buffer capacity immediately after encoding finishes.
-    fn reconcile_actual_bytes(&mut self, actual_bytes: usize) {
-        if actual_bytes > self.reserved_bytes {
-            let extra = actual_bytes - self.reserved_bytes;
-            self.shard_in_flight_bytes
-                .fetch_add(extra, Ordering::AcqRel);
-            self.reserved_bytes = actual_bytes;
-        } else if actual_bytes < self.reserved_bytes {
-            let excess = self.reserved_bytes - actual_bytes;
-            self.shard_in_flight_bytes
-                .fetch_sub(excess, Ordering::AcqRel);
-            self.reserved_bytes = actual_bytes;
-        }
-
-        if let Some(permit) = self.global_permit.as_mut()
-            && let Some(target_units) = permits_for_bytes(actual_bytes)
-        {
+    ///
+    /// For speculative slices (`global_permit.is_some()`), hard-enforces both
+    /// `per_shard_budget_bytes` (via CAS) and exact global semaphore coverage.
+    /// Returns `false` (leaving shard & permit accounting unchanged) if growing
+    /// the speculative reservation would breach the per-shard cap or if extra
+    /// global permits cannot be acquired — the caller then drops the speculative
+    /// buffer immediately instead of retaining an under-permitted allocation.
+    /// Primary slices (`global_permit.is_none()`) always return `true` to
+    /// guarantee single-slice forward progress.
+    pub(super) fn try_reconcile_actual_bytes(&mut self, actual_bytes: usize) -> bool {
+        if let Some(permit) = self.global_permit.as_mut() {
+            let Some(target_units) = permits_for_bytes(actual_bytes) else {
+                return false;
+            };
             let target = target_units as usize;
-            let current = permit.num_permits();
-            if target > current {
-                let delta = (target - current) as u32;
-                let extra_bytes = (target - current).saturating_mul(SPECULATIVE_PERMIT_UNIT_BYTES);
+            let current_permits = permit.num_permits();
+
+            let added_shard_bytes = if actual_bytes > self.reserved_bytes {
+                let extra = actual_bytes - self.reserved_bytes;
+                let mut current = self.shard_in_flight_bytes.load(Ordering::Acquire);
+                loop {
+                    let Some(next) = current.checked_add(extra) else {
+                        return false;
+                    };
+                    if next > self.per_shard_budget_bytes {
+                        return false;
+                    }
+                    match self.shard_in_flight_bytes.compare_exchange_weak(
+                        current,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break extra,
+                        Err(observed) => current = observed,
+                    }
+                }
+            } else {
+                0
+            };
+
+            if target > current_permits {
+                let delta = (target - current_permits) as u32;
+                let extra_bytes =
+                    (target - current_permits).saturating_mul(SPECULATIVE_PERMIT_UNIT_BYTES);
                 if let Some(extra) = self.pool.try_acquire(delta).or_else(|| {
                     self.encode_pool.evict_bytes(extra_bytes);
                     self.pool.try_acquire(delta)
                 }) {
                     permit.merge(extra);
+                } else {
+                    if added_shard_bytes > 0 {
+                        self.shard_in_flight_bytes
+                            .fetch_sub(added_shard_bytes, Ordering::AcqRel);
+                    }
+                    return false;
                 }
-            } else if target < current {
-                permit.split_and_drop(current - target);
+            } else if target < current_permits {
+                permit.split_and_drop(current_permits - target);
             }
+
+            if actual_bytes < self.reserved_bytes {
+                let excess = self.reserved_bytes - actual_bytes;
+                self.shard_in_flight_bytes
+                    .fetch_sub(excess, Ordering::AcqRel);
+            }
+            self.reserved_bytes = actual_bytes;
+            true
+        } else {
+            if actual_bytes > self.reserved_bytes {
+                let extra = actual_bytes - self.reserved_bytes;
+                self.shard_in_flight_bytes
+                    .fetch_add(extra, Ordering::AcqRel);
+                self.reserved_bytes = actual_bytes;
+            } else if actual_bytes < self.reserved_bytes {
+                let excess = self.reserved_bytes - actual_bytes;
+                self.shard_in_flight_bytes
+                    .fetch_sub(excess, Ordering::AcqRel);
+                self.reserved_bytes = actual_bytes;
+            }
+            true
         }
     }
 }
@@ -744,11 +795,11 @@ pub struct WalFlushLoop {
     /// Running as its own Tokio task keeps `finish_blob_pack().await` making
     /// forward progress even while `WalFlushLoop` awaits `WriterState.read()`,
     /// preventing any lock-inversion deadlock with concurrent durable Blob puts.
-    stage1: Option<tokio::task::JoinHandle<(Result<EncodedWalSlice>, usize)>>,
+    stage1: Option<tokio::task::JoinHandle<(Result<Option<EncodedWalSlice>>, usize)>>,
     /// Cancelled/superseded Stage-1 handles retained so shutdown (`abort()` /
     /// `close()`) always aborts and joins every spawned Stage-1 task before
     /// returning, ensuring no Blob v2 upload can outlive `ShardWriter::abort`.
-    retired_stage1: Vec<tokio::task::JoinHandle<(Result<EncodedWalSlice>, usize)>>,
+    retired_stage1: Vec<tokio::task::JoinHandle<(Result<Option<EncodedWalSlice>>, usize)>>,
     /// Second buffer holding an encoded slice ready for immediate PUT handoff.
     ready_encoded: Option<EncodedWalSlice>,
     /// Active network PUT future (Stage A: `max_in_flight_puts = 1`).
@@ -769,6 +820,10 @@ pub struct WalFlushLoop {
     pending_done_waiters: VecDeque<DoneWaiter>,
     /// Latched once a terminal failure occurs; stops admitting new slices.
     poisoned: bool,
+    /// Set when a speculative Stage-1 encode exceeded per-shard or global
+    /// permits upon reconciliation; suppresses speculative retries until the
+    /// active PUT finishes so we never spin or retain an under-permitted buffer.
+    speculative_deferred_until_put_completes: bool,
     /// Test hook: counts how many times Stage 1 completed while a PUT was
     /// concurrently in flight (verifying true double-buffered overlap).
     #[cfg(test)]
@@ -810,6 +865,7 @@ impl WalFlushLoop {
             jit_wakeup: None,
             pending_done_waiters: VecDeque::new(),
             poisoned: false,
+            speculative_deferred_until_put_completes: false,
             #[cfg(test)]
             overlapped_encodes: None,
         }
@@ -932,6 +988,7 @@ impl WalFlushLoop {
         self.in_flight_put_global_end = None;
         self.in_flight_put_started_at = None;
         self.jit_wakeup = None;
+        self.speculative_deferred_until_put_completes = false;
         self.drain_stage1_tasks().await;
         self.buffer_pool.evict_stale(GLOBAL_ENCODE_POOL_IDLE_TTL);
         Ok(())
@@ -1131,6 +1188,9 @@ impl WalFlushLoop {
     /// active PUT finishes preserves full group-commit coalescing while still
     /// hiding the IPC encode latency behind the tail of the PUT.
     async fn should_start_speculative_encode(&mut self) -> bool {
+        if self.speculative_deferred_until_put_completes {
+            return false;
+        }
         // Explicit `done` barrier (`freeze`/`close`) or first unmeasured PUT:
         // encode immediately.
         if self
@@ -1324,9 +1384,9 @@ impl WalFlushLoop {
         })
     }
 
-    fn handle_stage1_result(&mut self, result: Result<EncodedWalSlice>) {
+    fn handle_stage1_result(&mut self, result: Result<Option<EncodedWalSlice>>) {
         match result {
-            Ok(encoded) => {
+            Ok(Some(encoded)) => {
                 self.ewma_encode_duration =
                     update_ewma(self.ewma_encode_duration, encoded.encode_duration);
                 #[cfg(test)]
@@ -1337,6 +1397,16 @@ impl WalFlushLoop {
                 }
                 debug_assert!(self.ready_encoded.is_none());
                 self.ready_encoded = Some(encoded);
+            }
+            Ok(None) => {
+                // Speculative encode grew beyond per-shard cap or available
+                // global permits and dropped its buffer immediately. Roll back
+                // `submitted_global` and wait for the active PUT to finish
+                // before encoding this slice as primary.
+                self.submitted_global = self
+                    .in_flight_put_global_end
+                    .unwrap_or_else(|| self.wal_flusher.durable());
+                self.speculative_deferred_until_put_completes = true;
             }
             Err(err) => {
                 error!("WAL Stage-1 encode/pack failed: {err}");
@@ -1392,6 +1462,7 @@ impl WalFlushLoop {
     }
 
     fn handle_put_outcome(&mut self, outcome: PutOutcome) {
+        self.speculative_deferred_until_put_completes = false;
         let PutOutcome {
             result,
             source,
@@ -1468,6 +1539,7 @@ impl WalFlushLoop {
         self.in_flight_put_global_end = None;
         self.in_flight_put_started_at = None;
         self.jit_wakeup = None;
+        self.speculative_deferred_until_put_completes = false;
         while let Some(waiter) = self.pending_done_waiters.pop_front() {
             waiter.cell.write(Err(failure.clone()));
         }
@@ -1509,7 +1581,7 @@ async fn encode_slice_future(
     slice: PendingSlice,
     writer_epoch: u64,
     pool: Arc<WalEncodeBufferPool>,
-) -> (Result<EncodedWalSlice>, usize) {
+) -> (Result<Option<EncodedWalSlice>>, usize) {
     let PendingSlice {
         source,
         batches,
@@ -1558,11 +1630,18 @@ async fn encode_slice_future(
         let encode_duration = encode_start.elapsed();
         // Charge the full allocated `Vec::capacity()` (not just `.len()`) so
         // reused buffer headroom is accounted for in both per-shard bytes and
-        // the shared global semaphore while the slice is in flight.
-        reservation.reconcile_actual_bytes(wal_bytes.capacity().max(wal_bytes.len()));
+        // the shared global semaphore while the slice is in flight. If a
+        // speculative buffer grew beyond either cap, drop it immediately so no
+        // under-permitted buffer is ever held across a PUT.
+        let actual_cap = wal_bytes.capacity().max(wal_bytes.len());
+        if !reservation.try_reconcile_actual_bytes(actual_cap) {
+            drop(wal_bytes);
+            drop(reservation);
+            return Ok(None);
+        }
         let wal_data = PooledWalBytes::into_bytes(wal_bytes, &pool);
 
-        Ok(EncodedWalSlice {
+        Ok(Some(EncodedWalSlice {
             source,
             wal_data,
             num_batches,
@@ -1571,7 +1650,7 @@ async fn encode_slice_future(
             encode_duration,
             started_at,
             reservation,
-        })
+        }))
     }
     .await;
 

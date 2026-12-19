@@ -1766,7 +1766,7 @@ impl ShardWriter {
                 backpressure,
                 logical_schema,
             } => {
-                let batches = validate_against_logical_schema(logical_schema, &batches)?;
+                validate_against_logical_schema(logical_schema, &batches)?;
                 self.put_wal_only(batches, state, wal_flush_tx, trigger, backpressure)
                     .await
             }

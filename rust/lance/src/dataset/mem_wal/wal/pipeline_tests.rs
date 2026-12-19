@@ -682,17 +682,17 @@ async fn test_external_poison_drains_queued_done_waiters() {
 }
 
 #[tokio::test]
-async fn test_wal_only_differing_field_metadata_normalizes_and_flushes() {
+async fn test_wal_only_preserves_caller_metadata_across_puts_and_rejects_mixed_single_put() {
     let (store, base, _) = failing_memory_store().await;
     let shard_id = Uuid::new_v4();
     let base_schema = test_schema();
 
     let config = ShardWriterConfig {
         shard_id,
-        dir_id: "dir_meta_norm".to_string(),
+        dir_id: "dir_meta_preserve".to_string(),
         enable_memtable: false,
-        durable_write: true,
-        max_wal_flush_interval: Some(Duration::from_millis(20)),
+        durable_write: false,
+        max_wal_flush_interval: Some(Duration::from_secs(60)),
         max_wal_buffer_size: 64 * 1024,
         ..Default::default()
     };
@@ -708,33 +708,96 @@ async fn test_wal_only_differing_field_metadata_normalizes_and_flushes() {
     .await
     .unwrap();
 
-    // Construct a second batch with identical logical columns/types but custom
-    // field metadata on `payload`. Admission must normalize it to the shard's
-    // logical schema so grouped IPC validation succeeds without spinning.
-    let mut custom_payload_field = Field::new("payload", DataType::Utf8, false);
-    custom_payload_field.set_metadata(
+    // Two distinct caller schemas carrying custom non-reserved schema and field
+    // metadata while matching the shard's logical columns/types.
+    let mut payload_v1 = Field::new("payload", DataType::Utf8, false);
+    payload_v1.set_metadata(
         [("custom_meta".to_string(), "v1".to_string())]
             .into_iter()
             .collect(),
     );
-    let custom_schema = Arc::new(Schema::new(vec![
-        base_schema.field(0).clone(),
-        custom_payload_field,
-    ]));
+    let schema_v1 = Arc::new(Schema::new_with_metadata(
+        vec![base_schema.field(0).clone(), payload_v1],
+        [("caller_schema_k".to_string(), "s1".to_string())]
+            .into_iter()
+            .collect(),
+    ));
 
-    let b1 = make_batch(&base_schema, 0, 4, 32);
-    let b2 = make_batch(&custom_schema, 4, 4, 32);
+    let mut payload_v2 = Field::new("payload", DataType::Utf8, false);
+    payload_v2.set_metadata(
+        [("custom_meta".to_string(), "v2".to_string())]
+            .into_iter()
+            .collect(),
+    );
+    let schema_v2 = Arc::new(Schema::new_with_metadata(
+        vec![base_schema.field(0).clone(), payload_v2],
+        [("caller_schema_k".to_string(), "s2".to_string())]
+            .into_iter()
+            .collect(),
+    ));
 
-    tokio::time::timeout(Duration::from_secs(5), writer.put(vec![b1, b2]))
+    let b1 = make_batch(&schema_v1, 0, 4, 32);
+    let b2 = make_batch(&schema_v2, 4, 4, 32);
+
+    // Mixing differing Arrow schemas/metadata inside ONE atomic put() is
+    // rejected upfront instead of spinning in Stage 1 or dropping metadata.
+    let err = writer
+        .put(vec![b1.clone(), b2.clone()])
         .await
-        .expect("WAL-only put with differing field metadata must not spin")
-        .unwrap();
+        .expect_err("single put() mixing differing metadata must fail upfront");
+    assert!(
+        matches!(err, lance_core::Error::InvalidInput { .. }),
+        "expected InvalidInput, got: {err}"
+    );
+
+    // Separate puts carrying distinct custom metadata are both queued, split at
+    // the schema boundary by `WalOnlyState::snapshot_from`, and preserve every
+    // custom schema/field metadata key verbatim for `WalTailer::read_entry`.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        writer.put(vec![b1]).await.unwrap();
+        writer.put(vec![b2]).await.unwrap();
+    })
+    .await
+    .expect("WAL-only puts with distinct custom metadata must not spin");
     writer.close().await.unwrap();
 
-    let tailer = WalTailer::new(store, base, "dir_meta_norm", shard_id);
-    let entry = tailer.read_entry(1).await.unwrap().unwrap();
-    let rows: usize = entry.batches.iter().map(RecordBatch::num_rows).sum();
-    assert_eq!(rows, 8);
+    let tailer = WalTailer::new(store, base, "dir_meta_preserve", shard_id);
+    let e1 = tailer.read_entry(1).await.unwrap().unwrap();
+    let e2 = tailer.read_entry(2).await.unwrap().unwrap();
+    assert!(tailer.read_entry(3).await.unwrap().is_none());
+
+    assert_eq!(
+        e1.batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        4
+    );
+    assert_eq!(
+        e2.batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        4
+    );
+    assert_eq!(
+        e1.batches[0].schema_ref().metadata().get("caller_schema_k"),
+        Some(&"s1".to_string())
+    );
+    assert_eq!(
+        e1.batches[0]
+            .schema_ref()
+            .field(1)
+            .metadata()
+            .get("custom_meta"),
+        Some(&"v1".to_string())
+    );
+    assert_eq!(
+        e2.batches[0].schema_ref().metadata().get("caller_schema_k"),
+        Some(&"s2".to_string())
+    );
+    assert_eq!(
+        e2.batches[0]
+            .schema_ref()
+            .field(1)
+            .metadata()
+            .get("custom_meta"),
+        Some(&"v2".to_string())
+    );
 }
 
 #[test]
@@ -1203,4 +1266,99 @@ fn test_reused_resident_capacity_stays_fully_charged_under_contention() {
     drop((v, r));
     pool.clear();
     assert_eq!(sem.available_permits(), 48 * 16);
+}
+
+#[test]
+fn test_large_schema_metadata_ipc_estimate_covers_wire_size_and_permits() {
+    use super::pipeline::WalPipelineMemoryBudget;
+
+    // 1-row Int32 batch with 128 KiB non-reserved table schema metadata +
+    // 32 KiB field metadata: estimate must cover the full serialized IPC wire
+    // size upfront so speculative admission charges enough 64 KiB permits.
+    let mut id_field = Field::new("id", DataType::Int32, false);
+    id_field.set_metadata(
+        [("field_blob".to_string(), "f".repeat(32 * 1024))]
+            .into_iter()
+            .collect(),
+    );
+    let schema = Arc::new(Schema::new_with_metadata(
+        vec![id_field],
+        [("table_blob".to_string(), "t".repeat(128 * 1024))]
+            .into_iter()
+            .collect(),
+    ));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int32Array::from(vec![42]))],
+    )
+    .unwrap();
+
+    let est = estimate_ipc_bytes(std::slice::from_ref(&batch));
+    let encoded = serialize_appender_batches(&[batch], 1, None, None).unwrap();
+    assert!(
+        est >= encoded.len(),
+        "IPC estimate ({est} B) must cover 128 KiB schema + 32 KiB field metadata wire size ({} B)",
+        encoded.len()
+    );
+    assert!(
+        est >= encoded.capacity(),
+        "IPC estimate ({est} B) must cover allocated Vec capacity ({} B) without unexpected doubling",
+        encoded.capacity()
+    );
+
+    let budget = WalPipelineMemoryBudget::with_custom_limits(1024 * 1024, 1024 * 1024);
+    let mut r = budget
+        .try_reserve_speculative_raw(est)
+        .expect("must admit large-metadata slice within 1 MiB budget");
+    assert!(r.try_reconcile_actual_bytes(encoded.capacity()));
+    assert!(
+        r.global_permit_units() * (64 * 1024) >= encoded.capacity(),
+        "global permits ({}) must cover full buffer capacity ({})",
+        r.global_permit_units() * (64 * 1024),
+        encoded.capacity()
+    );
+    drop(r);
+}
+
+#[test]
+fn test_speculative_try_reconcile_rejects_shard_cap_and_global_exhaustion() {
+    use super::pipeline::WalPipelineMemoryBudget;
+
+    let kib = 1024;
+    // 1) Per-shard cap rejection: 256 KiB per-shard cap, 1 MiB global cap.
+    let shard_budget = WalPipelineMemoryBudget::with_custom_limits(256 * kib, 1024 * kib);
+    let sem1 = shard_budget.custom_semaphore_for_test().unwrap();
+    let mut r1 = shard_budget
+        .try_reserve_speculative_raw(64 * kib)
+        .expect("64 KiB fits in 256 KiB per-shard cap");
+    assert!(
+        !r1.try_reconcile_actual_bytes(320 * kib),
+        "speculative reconciliation must reject growth beyond per-shard cap"
+    );
+    assert_eq!(shard_budget.shard_in_flight_bytes(), 64 * kib);
+    assert_eq!(r1.global_permit_units(), 1);
+    drop(r1);
+    assert_eq!(shard_budget.shard_in_flight_bytes(), 0);
+    assert_eq!(sem1.available_permits(), 16);
+
+    // 2) Global semaphore exhaustion rejection: 1 MiB per-shard cap, 256 KiB global cap.
+    let global_budget = WalPipelineMemoryBudget::with_custom_limits(1024 * kib, 256 * kib);
+    let sem2 = global_budget.custom_semaphore_for_test().unwrap();
+    let mut r2 = global_budget
+        .try_reserve_speculative_raw(64 * kib)
+        .expect("1 permit reserved");
+    // Competing shards hold the remaining 3 permits (192 KiB).
+    let competing = sem2.try_acquire_many(3).unwrap();
+    assert_eq!(sem2.available_permits(), 0);
+    assert!(
+        !r2.try_reconcile_actual_bytes(192 * kib),
+        "speculative reconciliation must reject growth when global permits are exhausted"
+    );
+    // Shard byte charge must be cleanly rolled back to 64 KiB (no leak, no uncharged growth).
+    assert_eq!(global_budget.shard_in_flight_bytes(), 64 * kib);
+    assert_eq!(r2.global_permit_units(), 1);
+    drop(r2);
+    drop(competing);
+    assert_eq!(global_budget.shard_in_flight_bytes(), 0);
+    assert_eq!(sem2.available_permits(), 4);
 }
