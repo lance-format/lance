@@ -14657,12 +14657,20 @@ def test_pylist_with_schema_ignores_extra_keys(tmp_path):
     assert ds.to_table() == pa.Table.from_pylist(rows, schema=schema)
 
 
-def test_create_table_from_pydict(tmp_path):
-    dat = {
-        "foo": [1, 3],
-        "bar": ["one", "three"],
-    }
-    ds = lance.write_dataset(dat, tmp_path)
+@pytest.mark.parametrize(
+    "dat",
+    [
+        {"foo": [1, 3], "bar": ["one", "three"]},
+        {
+            "foo": pa.chunked_array([[1], [2, 3]]),
+            "bar": pa.chunked_array([["one", None], ["three"]]),
+            "flag": [True, False, True],
+        },
+    ],
+    ids=["lists", "chunked"],
+)
+def test_create_table_from_pydict(tmp_path, dat):
+    ds = lance.write_dataset(dat, tmp_path, max_rows_per_file=2)
     assert ds.to_table() == pa.Table.from_pydict(dat)
 
 
