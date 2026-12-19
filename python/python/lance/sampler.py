@@ -258,6 +258,10 @@ def maybe_sample(
 
     if isinstance(dataset, (str, Path)):
         dataset = lance.dataset(dataset)
+    elif type(dataset) is lance.LanceDataset:
+        # Count and read the same version. Copying a subclass would drop its
+        # overrides because LanceDataset.__copy__ returns a LanceDataset.
+        dataset = copy.copy(dataset)
 
     if isinstance(columns, str):
         columns = [columns]

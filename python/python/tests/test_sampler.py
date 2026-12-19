@@ -1263,6 +1263,55 @@ def test_sample_init_skips_nonfinite_rows_without_draining_prefetch(
     _assert_numpy_state(np.random.get_state(), states[2])
 
 
+@pytest.mark.parametrize(
+    "max_takes,filt",
+    [(8, None), (3, None), (3, "id IS NOT NULL")],
+    ids=["uniform", "stratified", "filtered"],
+)
+def test_maybe_sample_preserves_snapshot(
+    write_multifragment_dataset,
+    preserve_numpy_state,
+    preserve_random_state,
+    max_takes,
+    filt,
+):
+    ds = write_multifragment_dataset(
+        pa.table({"id": range(12)}), "sample.lance", max_rows_per_file=4
+    )
+
+    def sample():
+        return maybe_sample(ds, 6, "id", batch_size=2, max_takes=max_takes, filt=filt)
+
+    batches = sample()
+    first = next(batches)
+    ds.update({"id": "id + 100"})
+    current = pa.Table.from_batches([first, *batches])["id"].to_pylist()
+    fresh = pa.Table.from_batches(list(sample()))["id"].to_pylist()
+    assert len(set(current)) == len(set(fresh)) == 6
+    assert max(current) < 12
+    assert min(fresh) >= 100
+
+
+def test_maybe_sample_counts_the_same_snapshot(
+    write_multifragment_dataset, preserve_numpy_state, monkeypatch
+):
+    ds = write_multifragment_dataset(
+        pa.table({"id": range(12)}), "sample.lance", max_rows_per_file=4
+    )
+    original_len = lance.LanceDataset.__len__
+
+    def delete_after_count(dataset):
+        monkeypatch.setattr(lance.LanceDataset, "__len__", original_len)
+        count = original_len(dataset)
+        ds.delete("id >= 2")
+        return count
+
+    monkeypatch.setattr(lance.LanceDataset, "__len__", delete_after_count)
+    batches = list(maybe_sample(ds, 6, "id", batch_size=2, max_takes=3))
+    assert len(ds) == 2
+    assert pa.Table.from_batches(batches).num_rows == 6
+
+
 def test_maybe_sample_preserves_projection_nulls_and_deletions(
     write_multifragment_dataset, preserve_numpy_state
 ):
