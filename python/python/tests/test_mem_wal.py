@@ -1400,13 +1400,18 @@ def test_initialize_mem_wal_writer_config_defaults(tmp_path):
     assert "enable_memtable" in defaults
 
     reopened = lance.dataset(tmp_path / "ds")
+    shard_id = str(uuid.uuid4())
     batch = _lookup_table([4, 5], "new").to_batches()[0]
-    with reopened.mem_wal_writer(str(uuid.uuid4()), durable_write=True) as writer:
+    with reopened.mem_wal_writer(shard_id, durable_write=True) as writer:
         with pytest.raises(OSError, match="exceeds max_memtable_rows=1"):
             writer.put(batch)
-    with reopened.mem_wal_writer(
-        str(uuid.uuid4()), max_memtable_rows=100_000
-    ) as writer:
+        with pytest.raises(
+            OSError, match="max_memtable_batches must be greater than zero"
+        ):
+            reopened.mem_wal_writer(shard_id, max_memtable_batches=0)
+        writer.put(_lookup_table([6], "incumbent").to_batches()[0])
+        writer.flush()
+    with reopened.mem_wal_writer(shard_id, max_memtable_rows=100_000) as writer:
         writer.put(batch)
 
 
