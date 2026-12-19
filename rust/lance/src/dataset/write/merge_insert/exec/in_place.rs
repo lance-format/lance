@@ -486,6 +486,7 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
                 write_params,
                 false,
                 blob_inventory.clone(),
+                None,
             )
             .await?;
 
@@ -534,6 +535,7 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
                 read_version: dataset.manifest.version,
                 write_result,
                 inserted_rows_filter: None,
+                condition_target_columns: Vec::new(),
                 target_bases_info,
                 created_blob_payloads: (!blob_inventory.is_empty()).then_some(blob_inventory),
                 stats,

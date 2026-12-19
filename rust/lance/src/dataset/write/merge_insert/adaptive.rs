@@ -275,6 +275,15 @@ impl RowCompleter {
     }
 }
 
+/// Physical write settings used when [`move_rows`] rewrites matched rows into new fragments.
+pub(super) struct MoveRowsTarget<'a> {
+    pub(super) write_version: ConcreteFileVersion,
+    pub(super) write_params: &'a WriteParams,
+    pub(super) target_bases_info: &'a Option<Vec<TargetBaseInfo>>,
+    pub(super) deletion_write_options: Option<&'a DeletionWriteOptions>,
+    pub(super) created_blob_payloads: Option<BlobPayloadInventory>,
+}
+
 /// Writes the matched rows as whole rows into new fragments and deletes them
 /// from the fragments they came from.
 ///
@@ -286,19 +295,12 @@ impl RowCompleter {
 /// Like an explicit [`MergeInsertWriteMode::RewriteRows`](super::MergeInsertWriteMode::RewriteRows),
 /// the new fragments carry no index coverage, so an index over the table no
 /// longer covers the moved rows.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Row move path forwards write config, bases, and blob payload inventory"
-)]
 pub(super) async fn move_rows<S>(
     dataset: &Arc<Dataset>,
     source: &ArrowSchema,
     on: &[String],
     groups: S,
-    write_version: ConcreteFileVersion,
-    write_params: &WriteParams,
-    target_bases_info: &Option<Vec<TargetBaseInfo>>,
-    created_blob_payloads: Option<BlobPayloadInventory>,
+    target: MoveRowsTarget<'_>,
 ) -> Result<MergeInsertWriteResult>
 where
     S: futures::Stream<Item = datafusion::error::Result<(Vec<ScalarValue>, Vec<RecordBatch>)>>
@@ -373,19 +375,19 @@ where
     let rows: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(output, rows));
 
     let (new_fragments, _) = write_fragments_internal_impl(
-        write_version,
+        target.write_version,
         Some(dataset.as_ref()),
         dataset.table_state.object_store.clone(),
         &dataset.table_state.base,
         table.clone(),
         lance_datafusion::utils::from_datafusion_stream(rows),
-        write_params.clone(),
-        target_bases_info.clone(),
+        target.write_params.clone(),
+        target.target_bases_info.clone(),
         None,
         None,
         false,
         false,
-        created_blob_payloads.clone(),
+        target.created_blob_payloads.clone(),
         None,
     )
     .await?;
@@ -394,7 +396,9 @@ where
     match write_deletions(
         dataset.table_view(),
         &moved,
-        &DeletionWriteOptions::default(),
+        target
+            .deletion_write_options
+            .unwrap_or(&DeletionWriteOptions::default()),
     )
     .await
     {
@@ -409,11 +413,11 @@ where
             cleanup_data_fragments(
                 &dataset.table_state.object_store,
                 &dataset.table_state.base,
-                target_bases_info.as_deref(),
+                target.target_bases_info.as_deref(),
                 &new_fragments,
             )
             .await;
-            if let Some(payloads) = &created_blob_payloads {
+            if let Some(payloads) = &target.created_blob_payloads {
                 payloads.delete_all().await;
             }
             Err(error)
