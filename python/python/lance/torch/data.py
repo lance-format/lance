@@ -116,15 +116,26 @@ def _bf16_to_tensor(arr: pa.Array) -> torch.Tensor:
 
 # Convert an Arrow FSL array into a 2D torch tensor
 def _fsl_to_tensor(arr: pa.FixedSizeListArray, dimension: int) -> torch.Tensor:
-    # Note: FixedSizeListArray.values does not take offset/len into account and
-    # so may we need to slice here
-    values = arr.values
-    start = arr.offset * dimension
-    num_vals = len(arr) * dimension
-    values = values.slice(start, num_vals)
-    # Convert to numpy
-    nparr = values.to_numpy(zero_copy_only=False).reshape(-1, dimension)
-    return torch.from_numpy(nparr)
+    has_null_rows = arr.null_count > 0
+    if has_null_rows and pa.types.is_integer(arr.type.value_type):
+        raise ValueError(
+            "The default tensor converter cannot represent null rows in integer "
+            "vectors. Use to_tensor_fn=None to read Arrow batches or provide a "
+            "custom to_tensor_fn."
+        )
+    # The child array includes values outside the list slice.
+    values = arr.values.slice(arr.offset * dimension, len(arr) * dimension)
+    if _is_bfloat16_type(values.type):
+        tensor = _bf16_to_tensor(values).view(-1, dimension)
+    else:
+        nparr = values.to_numpy(zero_copy_only=False).reshape(-1, dimension)
+        tensor = torch.from_numpy(nparr)
+    if has_null_rows:
+        # Child validity does not include the list's parent validity.
+        # Do not write into tensors that may share the Arrow value buffer.
+        null_rows = torch.from_numpy(arr.is_null().to_numpy(zero_copy_only=False))
+        return tensor.masked_fill(null_rows[:, None], float("nan"))
+    return tensor
 
 
 def _to_tensor(
@@ -163,9 +174,10 @@ def _to_tensor(
             tensor_type = arr.type
             arr = arr.storage
 
-        if (pa.types.is_fixed_size_list(arr.type)) and (
+        if pa.types.is_fixed_size_list(arr.type) and (
             pa.types.is_floating(arr.type.value_type)
             or pa.types.is_integer(arr.type.value_type)
+            or _is_bfloat16_type(arr.type.value_type)
         ):
             tensor = _fsl_to_tensor(arr, arr.type.list_size)
             if tensor_type is not None:
@@ -176,14 +188,6 @@ def _to_tensor(
                     tensor = tensor.permute(
                         0, *(1 + dim for dim in tensor_type.permutation)
                     )
-        elif pa.types.is_fixed_size_list(arr.type) and _is_bfloat16_type(
-            arr.type.value_type
-        ):
-            values = arr.values
-            start = arr.offset * arr.type.list_size
-            num_vals = len(arr) * arr.type.list_size
-            values = values.slice(start, num_vals)
-            tensor = _bf16_to_tensor(values).view(-1, arr.type.list_size)
         elif (
             pa.types.is_integer(arr.type)
             or pa.types.is_floating(arr.type)
@@ -357,7 +361,9 @@ class LanceDataset(torch.utils.data.IterableDataset):
             A function that converts a pyarrow RecordBatch to torch.Tensor.
             Should accept a batch (RecordBatch or Dict[str, pa.Array]) as the first
             argument, plus optional keyword arguments ``hf_converter`` and
-            ``use_blob_api``.
+            ``use_blob_api``. The default converter fills null rows in floating
+            point vectors with NaNs and rejects null rows in integer vectors.
+            Pass None to yield Arrow batches with their original validity.
         auto_detect_rank: bool = True, optional
             If set true, the rank and world_size will be detected automatically.
             With DataLoader workers, the distributed rank and worker ID together

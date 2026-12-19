@@ -244,6 +244,95 @@ def test_iter_over_dataset_fixed_size_lists(tmp_path):
     iter_over_dataset(tmp_path)
 
 
+@pytest.mark.parametrize("storage_version", ["2.1", "2.2"])
+@pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
+def test_iter_masks_null_vector_rows_and_elements(tmp_path, storage_version, dtype):
+    if dtype == "bfloat16":
+        from lance.arrow import bfloat16_array
+
+        values = bfloat16_array([99, 99, 73, 911, 3, None, 0, 0])
+    else:
+        values = pa.array([99, 99, 73, 911, 3, None, 0, 0], type=pa.float32())
+    # Arrow permits non-null child values underneath a null vector.
+    vectors = pa.FixedSizeListArray.from_arrays(
+        values, 2, mask=pa.array([False, True, False, False])
+    )
+    ds = lance.write_dataset(
+        pa.table({"id": range(4), "vec": vectors}),
+        tmp_path,
+        data_storage_version=storage_version,
+        max_rows_per_file=2,
+    )
+    options = dict(batch_size=2, filter="id > 0", with_row_id=True)
+    raw = pa.Table.from_batches(list(LanceDataset(ds, to_tensor_fn=None, **options)))
+    assert raw["vec"].is_null().to_pylist() == [True, False, False]
+    assert not raw["vec"][1].values[1].is_valid
+    batches = list(LanceDataset(ds, **options))
+    assert torch.cat([b["id"] for b in batches]).tolist() == [1, 2, 3]
+    assert (
+        torch.cat([b["_rowid"] for b in batches]).tolist() == raw["_rowid"].to_pylist()
+    )
+    actual = torch.cat([b["vec"] for b in batches])
+    assert actual.dtype == getattr(torch, dtype)
+    torch.testing.assert_close(
+        actual,
+        torch.tensor(
+            [[torch.nan, torch.nan], [3, torch.nan], [0, 0]], dtype=actual.dtype
+        ),
+        equal_nan=True,
+    )
+
+
+def test_iter_masks_null_permuted_tensor_at_array_offset(tmp_path):
+    tensor_type = pa.fixed_shape_tensor(pa.float32(), [2, 3], permutation=[1, 0])
+    storage = pa.FixedSizeListArray.from_arrays(
+        pa.array(np.arange(4 * 6, dtype=np.float32)),
+        6,
+        mask=pa.array([False, True, False, False]),
+    )
+    tensors = pa.ExtensionArray.from_storage(tensor_type, storage)
+    batch = pa.record_batch({"id": range(4), "vec": tensors})
+    ds = lance.write_dataset(batch, tmp_path)
+
+    # Force a nonzero offset into the converter: the first full batch is
+    # emitted as-is when the next batch would exceed the batch-size target.
+    def sampler(dataset, **kwargs):
+        yield batch.slice(1, 2)
+        yield batch.slice(3, 1)
+
+    first, second = list(LanceDataset(ds, batch_size=2, sampler=sampler))
+    assert first["id"].tolist() == [1, 2]
+    assert first["vec"].shape == (2, 3, 2)
+    assert torch.isnan(first["vec"][0]).all()
+    assert first["vec"][1].tolist() == [[12, 15], [13, 16], [14, 17]]
+    assert second["id"].tolist() == [3]
+    assert second["vec"][0].tolist() == [[18, 21], [19, 22], [20, 23]]
+    assert storage.values.slice(6, 6).to_pylist() == [6, 7, 8, 9, 10, 11]
+
+
+@pytest.mark.parametrize("shaped_tensor", [False, True], ids=["list", "tensor"])
+def test_iter_rejects_null_integer_vector_rows(tmp_path, shaped_tensor):
+    large = 2**54 + 1  # Must not silently promote valid integers to floats.
+    vectors = pa.FixedSizeListArray.from_arrays(
+        pa.array([large, 2, 73, 911], type=pa.int64()),
+        2,
+        mask=pa.array([False, True]),
+    )
+    if shaped_tensor:
+        vectors = pa.ExtensionArray.from_storage(
+            pa.fixed_shape_tensor(pa.int64(), [1, 2]), vectors
+        )
+    ds = lance.write_dataset(pa.table({"id": [0, 1], "vec": vectors}), tmp_path)
+    with pytest.raises(ValueError, match="null rows in integer vectors.*to_tensor_fn"):
+        next(iter(LanceDataset(ds, batch_size=2)))
+
+    valid = next(iter(LanceDataset(ds, batch_size=2, filter="id = 0")))["vec"]
+    assert valid.dtype == torch.int64
+    assert valid.flatten().tolist() == [large, 2]
+    raw = list(LanceDataset(ds, batch_size=2, to_tensor_fn=None))
+    assert raw[0]["vec"][1].as_py() is None
+
+
 def iter_over_dataset(tmp_path):
     ds = lance.dataset(tmp_path / "data.lance")
 
