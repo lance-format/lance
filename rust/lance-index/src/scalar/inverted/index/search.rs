@@ -7,6 +7,19 @@ use crate::scalar::inverted::search_memory::{
     FtsSearchMemory, FtsSearchResults, reserve_bytes, reserve_heap,
 };
 use datafusion_execution::memory_pool::MemoryReservation;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+async fn acquire_opt_permit(permits: &Option<Arc<Semaphore>>) -> Option<OwnedSemaphorePermit> {
+    match permits {
+        Some(semaphore) => Some(
+            Arc::clone(semaphore)
+                .acquire_owned()
+                .await
+                .expect("semaphore is never closed"),
+        ),
+        None => None,
+    }
+}
 
 const LANCE_FTS_REUSE_PREPARED_SCORER_ENV: &str = "LANCE_FTS_REUSE_PREPARED_SCORER";
 
@@ -330,17 +343,30 @@ impl InvertedIndex {
         terms: &[String],
         metrics: Option<&dyn MetricsCollector>,
     ) -> Result<(u64, usize, Vec<usize>)> {
+        self.bm25_stats_for_terms_with_permits(terms, metrics, None)
+            .await
+    }
+
+    pub(in crate::scalar::inverted) async fn bm25_stats_for_terms_with_permits(
+        &self,
+        terms: &[String],
+        metrics: Option<&dyn MetricsCollector>,
+        permits: Option<Arc<Semaphore>>,
+    ) -> Result<(u64, usize, Vec<usize>)> {
         let io_stats = metrics.and_then(|m| m.io_stats().map(|s| s.recorder()));
-        let (total_tokens, num_docs) = self.aggregate_corpus_stats_with_io_stats(io_stats).await?;
+        let (total_tokens, num_docs) = self
+            .aggregate_corpus_stats_with_io_stats_and_permits(io_stats, permits.clone())
+            .await?;
         if terms.is_empty() {
             return Ok((total_tokens, num_docs, Vec::new()));
         }
-        let io_parallelism = self.store.io_parallelism();
+        let io_parallelism = self.store.io_parallelism().max(1);
         let futures = self
             .partitions
             .iter()
             .map(|part| {
                 let part = part.clone();
+                let permits = permits.clone();
                 async move {
                     let mut present_positions = Vec::new();
                     let mut token_ids = Vec::new();
@@ -353,6 +379,7 @@ impl InvertedIndex {
                     if token_ids.is_empty() {
                         return Result::Ok(Vec::new());
                     }
+                    let _permit = acquire_opt_permit(&permits).await;
                     let lens = part
                         .inverted_list
                         .posting_lens_for_tokens(&token_ids, metrics)
@@ -471,14 +498,35 @@ impl InvertedIndex {
         stale_rows: Option<&RowAddrTreeMap>,
         metrics: Option<&dyn MetricsCollector>,
     ) -> Result<(u64, usize, Vec<usize>)> {
-        let base = self.bm25_row_stats_for_terms_unrestricted(terms, metrics);
+        self.bm25_row_stats_for_terms_with_permits(terms, stale_rows, metrics, None)
+            .await
+    }
+
+    pub(in crate::scalar::inverted) async fn bm25_row_stats_for_terms_with_permits(
+        &self,
+        terms: &[String],
+        stale_rows: Option<&RowAddrTreeMap>,
+        metrics: Option<&dyn MetricsCollector>,
+        permits: Option<Arc<Semaphore>>,
+    ) -> Result<(u64, usize, Vec<usize>)> {
         let Some(stale_rows) = stale_rows.filter(|rows| !rows.is_empty()) else {
-            return base.await;
+            return self
+                .bm25_row_stats_for_terms_unrestricted_with_permits(terms, metrics, permits)
+                .await;
         };
-        let (total_tokens, num_rows, mut row_freqs) = base.await?;
-        let (stale_tokens, stale_num_rows, stale_freqs) = self
-            .stale_row_stats_for_terms(terms, stale_rows, metrics)
-            .await?;
+        let permits =
+            permits.unwrap_or_else(|| Arc::new(Semaphore::new(self.store.io_parallelism().max(1))));
+        let base = self.bm25_row_stats_for_terms_unrestricted_with_permits(
+            terms,
+            metrics,
+            Some(Arc::clone(&permits)),
+        );
+        let stale =
+            self.stale_row_stats_for_terms_with_permits(terms, stale_rows, metrics, Some(permits));
+        let (base_res, stale_res) = futures::future::join(base, stale).await;
+        // Preserve serial error precedence: surface base errors before stale errors.
+        let (total_tokens, num_rows, mut row_freqs) = base_res?;
+        let (stale_tokens, stale_num_rows, stale_freqs) = stale_res?;
         for (total, stale) in row_freqs.iter_mut().zip(stale_freqs) {
             *total = total.saturating_sub(stale);
         }
@@ -496,19 +544,22 @@ impl InvertedIndex {
     /// scan folds in their current ones. Counting both inflates `docCount` and
     /// `docFreq`, which is enough to reorder results after an overlay that changed
     /// no searchable value.
-    async fn stale_row_stats_for_terms(
+    async fn stale_row_stats_for_terms_with_permits(
         &self,
         terms: &[String],
         stale_rows: &RowAddrTreeMap,
         metrics: Option<&dyn MetricsCollector>,
+        permits: Option<Arc<Semaphore>>,
     ) -> Result<(u64, usize, Vec<usize>)> {
-        let io_parallelism = self.store.io_parallelism();
+        let io_parallelism = self.store.io_parallelism().max(1);
         let futures = self
             .partitions
             .iter()
             .map(|partition| {
                 let partition = partition.clone();
+                let permits = permits.clone();
                 async move {
+                    let _permit = acquire_opt_permit(&permits).await;
                     partition
                         .stale_row_stats_for_terms(terms, stale_rows, metrics)
                         .await
@@ -535,27 +586,36 @@ impl InvertedIndex {
     }
 
     /// [`Self::bm25_row_stats_for_terms`] with nothing subtracted.
-    async fn bm25_row_stats_for_terms_unrestricted(
+    async fn bm25_row_stats_for_terms_unrestricted_with_permits(
         &self,
         terms: &[String],
         metrics: Option<&dyn MetricsCollector>,
+        permits: Option<Arc<Semaphore>>,
     ) -> Result<(u64, usize, Vec<usize>)> {
         if !matches!(
             self.format_version,
             InvertedListFormatVersion::V1 | InvertedListFormatVersion::V2
         ) {
-            return self.bm25_stats_for_terms(terms, metrics).await;
+            return self
+                .bm25_stats_for_terms_with_permits(terms, metrics, permits)
+                .await;
         }
 
         let io_stats = metrics.and_then(|m| m.io_stats().map(|s| s.recorder()));
-        let (total_tokens, _) = self.aggregate_corpus_stats_with_io_stats(io_stats).await?;
-        let io_parallelism = self.store.io_parallelism();
+        let (total_tokens, _) = self
+            .aggregate_corpus_stats_with_io_stats_and_permits(io_stats, permits.clone())
+            .await?;
+        let io_parallelism = self.store.io_parallelism().max(1);
         let futures = self
             .partitions
             .iter()
             .map(|partition| {
                 let partition = partition.clone();
-                async move { partition.row_stats_for_terms(terms, metrics).await }
+                let permits = permits.clone();
+                async move {
+                    let _permit = acquire_opt_permit(&permits).await;
+                    partition.row_stats_for_terms(terms, metrics).await
+                }
             })
             .collect::<Vec<_>>();
         let per_partition: Vec<(usize, Vec<usize>)> = stream::iter(futures)
@@ -587,16 +647,29 @@ impl InvertedIndex {
         &self,
         io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
     ) -> Result<(u64, usize)> {
+        self.aggregate_corpus_stats_with_io_stats_and_permits(io_stats, None)
+            .await
+    }
+
+    async fn aggregate_corpus_stats_with_io_stats_and_permits(
+        &self,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+        permits: Option<Arc<Semaphore>>,
+    ) -> Result<(u64, usize)> {
         self.corpus_stats
             .get_or_try_init(|| async {
-                let io_parallelism = self.store.io_parallelism();
+                let io_parallelism = self.store.io_parallelism().max(1);
                 let futures = self
                     .partitions
                     .iter()
                     .map(|p| {
                         let part = p.clone();
                         let io_stats = io_stats.clone();
-                        async move { part.docs.stats_with_io_stats(io_stats).await }
+                        let permits = permits.clone();
+                        async move {
+                            let _permit = acquire_opt_permit(&permits).await;
+                            part.docs.stats_with_io_stats(io_stats).await
+                        }
                     })
                     .collect::<Vec<_>>();
                 let stats = stream::iter(futures)

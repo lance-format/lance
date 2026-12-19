@@ -3851,6 +3851,68 @@ def test_explain_cleanup_old_versions(tmp_path):
 UNREPRESENTABLE_AGE = timedelta(days=106_000_000)
 
 
+def test_cleanup_unverified_min_age(tmp_path: Path):
+    base = lance.write_dataset(pa.table({"id": [1]}), tmp_path)
+    pending = lance.fragment.write_fragments(pa.table({"id": [3]}), base)
+    staged = tmp_path / "data" / pending[0].files[0].path
+    abandoned = staged.with_name("abandoned.lance")
+    recent = staged.with_name("recent.lance")
+    abandoned.write_bytes(b"old")
+    recent.write_bytes(b"new")
+    for path, days in [(staged, 8), (abandoned, 15), (recent, 1)]:
+        modified = time.time() - timedelta(days=days).total_seconds()
+        os.utime(path, (modified, modified))
+
+    # Another writer commits while the first one is waiting to publish.
+    ds = lance.write_dataset(pa.table({"id": [2]}), tmp_path, mode="append")
+
+    def candidates(**kwargs):
+        preview = ds.explain_cleanup_old_versions(
+            retain_versions=2, include_files=True, **kwargs
+        )
+        return {Path(f.path).name for f in preview.candidate_files if f.unverified}
+
+    assert candidates() == {staged.name, abandoned.name}
+    assert candidates(unverified_min_age=timedelta(0)) == {
+        staged.name,
+        abandoned.name,
+        recent.name,
+    }
+    age = timedelta(days=14)
+    assert candidates(unverified_min_age=age) == {abandoned.name}
+    assert abandoned.exists()
+    ds.cleanup_old_versions(retain_versions=2, unverified_min_age=age)
+    assert not abandoned.exists()
+    assert recent.exists()
+
+    lance.LanceDataset.commit(
+        tmp_path, lance.LanceOperation.Append(pending), read_version=base.version
+    )
+    assert lance.dataset(tmp_path).to_table()["id"].to_pylist() == [1, 2, 3]
+
+
+@pytest.mark.parametrize(
+    "method", ["explain_cleanup_old_versions", "cleanup_old_versions"]
+)
+@pytest.mark.parametrize(
+    "age,force,error,match",
+    [
+        (timedelta(microseconds=-1), False, ValueError, "negative timedelta"),
+        (timedelta(days=14), True, OSError, "delete_unverified"),
+        (UNREPRESENTABLE_AGE, False, OSError, "exceeds timestamp range"),
+    ],
+)
+def test_cleanup_unverified_min_age_invalid(tmp_path, method, age, force, error, match):
+    data = pa.table({"id": [1]})
+    lance.write_dataset(data, tmp_path)
+    ds = lance.write_dataset(data, tmp_path, mode="overwrite")
+    with pytest.raises(error, match=match):
+        getattr(ds, method)(
+            retain_versions=1, unverified_min_age=age, delete_unverified=force
+        )
+    assert len(lance.dataset(tmp_path).versions()) == 2
+
+
 def test_explain_cleanup_old_versions_unrepresentable_age(tmp_path):
     base_dir = tmp_path / "test"
     lance.write_dataset(pa.table({"a": range(10)}), base_dir)

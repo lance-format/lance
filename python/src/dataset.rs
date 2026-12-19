@@ -371,6 +371,7 @@ impl Dataset {
         versions: Option<Vec<u64>>,
         keep_one_micros: Option<(i64, i64)>,
         policy_json: Option<String>,
+        unverified_min_age: Option<std::time::Duration>,
     ) -> lance_core::Result<lance::dataset::cleanup::CleanupOperation<'_>> {
         let mut builder = CleanupPolicyBuilder::default();
         if let Some(v) = older_than_micros
@@ -397,6 +398,14 @@ impl Dataset {
             builder = builder.versions(v)?;
         }
         let mut operation = self.ds.cleanup(builder.build());
+        if let Some(age) = unverified_min_age {
+            if delete_unverified == Some(true) {
+                return Err(lance::Error::invalid_input(
+                    "unverified_min_age cannot be combined with delete_unverified=True",
+                ));
+            }
+            operation = operation.with_unverified_min_age(age);
+        }
         if let Some((value, age)) = keep_one_micros {
             let period = std::time::Duration::from_micros(u64::try_from(value).map_err(|_| {
                 lance::Error::invalid_input(format!(
@@ -2680,7 +2689,7 @@ impl Dataset {
     }
 
     /// Cleanup old versions from the dataset
-    #[pyo3(signature = (older_than_micros = None, retain_versions = None, delete_unverified = None, error_if_tagged_old_versions = None, delete_rate_limit = None, versions = None, delete_concurrency = None, keep_one_micros = None, policy_json = None))]
+    #[pyo3(signature = (older_than_micros = None, retain_versions = None, delete_unverified = None, error_if_tagged_old_versions = None, delete_rate_limit = None, versions = None, delete_concurrency = None, keep_one_micros = None, policy_json = None, unverified_min_age = None))]
     #[allow(clippy::too_many_arguments)]
     fn cleanup_old_versions(
         &self,
@@ -2693,6 +2702,7 @@ impl Dataset {
         delete_concurrency: Option<usize>,
         keep_one_micros: Option<(i64, i64)>,
         policy_json: Option<String>,
+        unverified_min_age: Option<std::time::Duration>,
     ) -> PyResult<CleanupStats> {
         // A negative age is rejected inside the cleanup operation.
         let before_timestamp = older_than_micros
@@ -2712,6 +2722,7 @@ impl Dataset {
                         versions,
                         keep_one_micros,
                         policy_json,
+                        unverified_min_age,
                     )
                     .await?;
                 if let Some(value) = delete_concurrency {
@@ -2781,7 +2792,7 @@ impl Dataset {
 
     /// Explain cleanup old versions from the dataset without deleting files
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (older_than_micros = None, retain_versions = None, delete_unverified = None, error_if_tagged_old_versions = None, delete_rate_limit = None, versions = None, include_files = false, max_files = 1000, keep_one_micros = None, policy_json = None))]
+    #[pyo3(signature = (older_than_micros = None, retain_versions = None, delete_unverified = None, error_if_tagged_old_versions = None, delete_rate_limit = None, versions = None, include_files = false, max_files = 1000, keep_one_micros = None, policy_json = None, unverified_min_age = None))]
     fn explain_cleanup_old_versions(
         &self,
         older_than_micros: Option<i64>,
@@ -2794,6 +2805,7 @@ impl Dataset {
         max_files: usize,
         keep_one_micros: Option<(i64, i64)>,
         policy_json: Option<String>,
+        unverified_min_age: Option<std::time::Duration>,
     ) -> PyResult<CleanupExplanation> {
         let _ = delete_rate_limit; // Retained in the signature for existing callers.
         // A negative age is rejected inside the cleanup operation.
@@ -2814,6 +2826,7 @@ impl Dataset {
                         versions,
                         keep_one_micros,
                         policy_json,
+                        unverified_min_age,
                     )
                     .await?;
                 operation
@@ -5702,6 +5715,11 @@ fn prepare_vector_index_params(
 
         if let Some(value) = kwargs.get_item("skip_transpose")? {
             skip_transpose = value.extract()?;
+        }
+
+        if let Some(value) = kwargs.get_item("merge_write_pipeline_depth")? {
+            ivf_params.merge_write_pipeline_depth =
+                extract_in_range("merge_write_pipeline_depth", &value)?;
         }
     }
 

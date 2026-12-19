@@ -14,7 +14,7 @@ use crate::{
         field_dependencies::{fields_with_dependencies, input_field_ids},
         frag_reuse::OpenPurpose,
         frag_reuse_with_stable_row_ids::{
-            ensure_index_allowed_with_frag_reuse, ensure_index_kind_allowed_with_frag_reuse,
+            ensure_index_allowed_with_frag_reuse, ensure_vector_build_allowed_with_frag_reuse,
         },
         lifecycle::build_index_metadata_from_segments,
         loading::{DatasetIndexInternalExt, load_all_indices, load_all_indices_by_name},
@@ -901,12 +901,16 @@ impl<'a> CreateIndexBuilder<'a> {
             // manifest carries: one this build cannot read still owns its name, and
             // handing that name out again commits two indices under it.
             let indices = load_all_indices(self.dataset).await?;
-            // Vector indices always store row ids, so refuse them before training.
-            if self.options.index_type.is_vector() {
-                ensure_index_kind_allowed_with_frag_reuse(
-                    &self.dataset.manifest,
+            if let Some(params) = self
+                .options
+                .params
+                .as_any()
+                .downcast_ref::<VectorIndexParams>()
+            {
+                ensure_vector_build_allowed_with_frag_reuse(
+                    self.dataset,
                     &indices,
-                    "vector",
+                    params,
                     &self.options.columns[0],
                 )?;
             }

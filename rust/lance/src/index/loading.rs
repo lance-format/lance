@@ -88,6 +88,91 @@ pub(crate) struct OpenedVectorIndexKey {
     base_id: Option<u32>,
 }
 
+struct PendingLiveVectorIndex {
+    live_key: OpenedVectorIndexKey,
+    index: Arc<dyn VectorIndex>,
+    state_entry: Arc<IvfStateEntryBox>,
+    state_cache: lance_core::cache::LanceCache,
+    state_uuid: Uuid,
+    state_store: String,
+    state_path: String,
+    resident_probe: ResidentColumns,
+    file_cache: lance_core::cache::LanceCache,
+    aux_key: lance_index::vector::storage::IndexFileKey,
+}
+
+/// Shared `ScanScheduler`s (one per resolved `ObjectStore`) for opening
+/// multiple vector index segments within a single query's I/O budget.
+#[derive(Default)]
+pub(crate) struct VectorOpenSchedulers {
+    schedulers:
+        tokio::sync::Mutex<Vec<(Arc<lance_io::object_store::ObjectStore>, Arc<ScanScheduler>)>>,
+    pending_live: tokio::sync::Mutex<Vec<PendingLiveVectorIndex>>,
+}
+
+impl VectorOpenSchedulers {
+    pub(crate) async fn scheduler_for(
+        &self,
+        object_store: &Arc<lance_io::object_store::ObjectStore>,
+    ) -> Arc<ScanScheduler> {
+        let mut guard = self.schedulers.lock().await;
+        if let Some((_, scheduler)) = guard
+            .iter()
+            .find(|(store, _)| Arc::ptr_eq(store, object_store))
+        {
+            return scheduler.clone();
+        }
+        let scheduler = ScanScheduler::new(
+            object_store.clone(),
+            SchedulerConfig::max_bandwidth(object_store.as_ref()),
+        );
+        guard.push((object_store.clone(), scheduler.clone()));
+        scheduler
+    }
+
+    async fn defer_live_vector_index(&self, pending: PendingLiveVectorIndex) {
+        self.pending_live.lock().await.push(pending);
+    }
+
+    /// Record the cumulative open-phase I/O of every shared scheduler once.
+    pub(crate) async fn flush_open_io_stats(&self, metrics: &dyn MetricsCollector) {
+        let Some(io_stats) = metrics.io_stats() else {
+            return;
+        };
+        let guard = self.schedulers.lock().await;
+        for (_, scheduler) in guard.iter() {
+            io_stats.add_scan_stats(&scheduler.stats());
+        }
+    }
+
+    /// Publish live vector index handles deferred until after
+    /// `flush_open_io_stats` so concurrent queries cannot read through a
+    /// shared open `ScanScheduler` while open-phase I/O is accumulating.
+    pub(crate) async fn publish_live_indices(&self, dataset: &Dataset) {
+        let pending = std::mem::take(&mut *self.pending_live.lock().await);
+        for item in pending {
+            let state_key =
+                IvfIndexStateCacheKey::new(&item.state_uuid, &item.state_store, &item.state_path);
+            let state_admitted = item
+                .state_cache
+                .get_with_key(&state_key)
+                .await
+                .is_some_and(|cached| Arc::ptr_eq(&cached, &item.state_entry));
+            dataset
+                .record_live_vector_index(
+                    item.live_key,
+                    &item.index,
+                    &item.state_entry,
+                    state_admitted,
+                    &item.resident_probe,
+                    &item.file_cache,
+                    &item.aux_key,
+                )
+                .await;
+        }
+    }
+}
+
 /// Serializes cold opens until a portable state is published or the file is
 /// identified as legacy. Entries exist only while callers hold a ticket.
 #[derive(Default)]
@@ -1407,6 +1492,30 @@ impl Dataset {
             frag_reuse::OpenPurpose::Query,
             metrics,
             true,
+            None,
+        )
+        .await
+    }
+
+    /// Query-path open that shares one `ScanScheduler` per resolved object
+    /// store across segments in a batch open. Callers must flush
+    /// `shared_schedulers` once after the open phase finishes so open I/O is
+    /// attributed once rather than per segment.
+    pub(crate) async fn open_vector_index_from_metadata_for_query_with_schedulers(
+        &self,
+        column: &str,
+        index_meta: &IndexMetadata,
+        metrics: &dyn MetricsCollector,
+        shared_schedulers: Option<&VectorOpenSchedulers>,
+    ) -> Result<Arc<dyn VectorIndex>> {
+        self.open_vector_index_from_metadata_with_plan_inner(
+            column,
+            index_meta,
+            None,
+            frag_reuse::OpenPurpose::Query,
+            metrics,
+            true,
+            shared_schedulers,
         )
         .await
     }
@@ -1424,11 +1533,12 @@ impl Dataset {
         metrics: &dyn MetricsCollector,
     ) -> Result<Arc<dyn VectorIndex>> {
         self.open_vector_index_from_metadata_with_plan_inner(
-            column, index_meta, staged, purpose, metrics, false,
+            column, index_meta, staged, purpose, metrics, false, None,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn open_vector_index_from_metadata_with_plan_inner(
         &self,
         column: &str,
@@ -1437,6 +1547,7 @@ impl Dataset {
         purpose: frag_reuse::OpenPurpose,
         metrics: &dyn MetricsCollector,
         reuse_live: bool,
+        shared_schedulers: Option<&VectorOpenSchedulers>,
     ) -> Result<Arc<dyn VectorIndex>> {
         if !index_meta.local_fragment_aliases.is_empty() {
             return Err(Error::not_supported(format!(
@@ -1500,6 +1611,7 @@ impl Dataset {
             metrics,
             can_reuse_live,
             live_key,
+            shared_schedulers,
         ))
         .await
     }
@@ -1514,6 +1626,7 @@ impl Dataset {
         metrics: &dyn MetricsCollector,
         can_reuse_live: bool,
         live_key: OpenedVectorIndexKey,
+        shared_schedulers: Option<&VectorOpenSchedulers>,
     ) -> Result<Arc<dyn VectorIndex>> {
         let uuid = &index_meta.uuid;
         let object_store = self.object_store_for_index(index_meta).await?;
@@ -1682,7 +1795,10 @@ impl Dataset {
             usize::try_from(bounded).ok().filter(|&n| n > 0)
         };
 
-        let scheduler = ScanScheduler::new(object_store.clone(), scheduler_config);
+        let scheduler = match shared_schedulers {
+            Some(shared) => shared.scheduler_for(&object_store).await,
+            None => ScanScheduler::new(object_store.clone(), scheduler_config),
+        };
         let index_known_size = file_sizes.get(INDEX_FILE_NAME).copied();
         let index_can_dispatch = index_known_size.is_none_or(|s| s >= FOOTER_LEN as u64);
         let index_cached_size = index_known_size
@@ -2165,7 +2281,8 @@ impl Dataset {
         // quantization metadata) to this query's metrics.  This runs only on a
         // real open; cache hits return earlier, so a warm query reports zero
         // index-open I/O.
-        if let Some(io_stats) = metrics.io_stats()
+        if shared_schedulers.is_none()
+            && let Some(io_stats) = metrics.io_stats()
             && let Some(open_stats) = index.open_io_stats()
         {
             io_stats.add_scan_stats(&open_stats);
@@ -2183,22 +2300,43 @@ impl Dataset {
             drop(opening);
             drop(ticket);
             if can_reuse_live {
-                // Verify the state entry was actually admitted to `state_cache`
-                // before pinning a live handle to it.
-                let state_admitted = state_cache
-                    .get_with_key(&state_key)
-                    .await
-                    .is_some_and(|cached| Arc::ptr_eq(&cached, &entry_arc));
-                self.record_live_vector_index(
-                    live_key,
-                    &index,
-                    &entry_arc,
-                    state_admitted,
-                    &resident_columns_probe,
-                    &file_cache_for_live,
-                    &aux_key,
-                )
-                .await;
+                if let Some(shared) = shared_schedulers {
+                    // Defer live-handle publication until after the batch
+                    // flushes shared open-phase I/O stats so concurrent
+                    // queries on this snapshot cannot read through the shared
+                    // scheduler mid-batch.
+                    shared
+                        .defer_live_vector_index(PendingLiveVectorIndex {
+                            live_key,
+                            index: index.clone(),
+                            state_entry: entry_arc,
+                            state_cache,
+                            state_uuid: *uuid,
+                            state_store: object_store.store_prefix.clone(),
+                            state_path: index_file.as_ref().to_owned(),
+                            resident_probe: resident_columns_probe,
+                            file_cache: file_cache_for_live,
+                            aux_key,
+                        })
+                        .await;
+                } else {
+                    // Verify the state entry was actually admitted to `state_cache`
+                    // before pinning a live handle to it.
+                    let state_admitted = state_cache
+                        .get_with_key(&state_key)
+                        .await
+                        .is_some_and(|cached| Arc::ptr_eq(&cached, &entry_arc));
+                    self.record_live_vector_index(
+                        live_key,
+                        &index,
+                        &entry_arc,
+                        state_admitted,
+                        &resident_columns_probe,
+                        &file_cache_for_live,
+                        &aux_key,
+                    )
+                    .await;
+                }
             }
         } else {
             self.index_cache
