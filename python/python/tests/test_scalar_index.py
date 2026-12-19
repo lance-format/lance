@@ -4892,7 +4892,7 @@ def test_null_handling():
 
 def test_bitmap_in_coalesces_adjacent_postings():
     session = lance.Session(index_cache_size_bytes=0)
-    keys = np.arange(32768, dtype=np.int32) % 128
+    keys = np.arange(32768, dtype=np.int32) % 512
     ds = lance.write_dataset(
         pa.table({"key": keys, "id": np.arange(len(keys))}),
         f"memory://bitmap-in-{uuid.uuid4()}",
@@ -4907,19 +4907,22 @@ def test_bitmap_in_coalesces_adjacent_postings():
         data = scanner.to_table()
         return data, ds.io_stats_incremental()
 
-    keys_in_reverse = ", ".join(str(key) for key in reversed(range(16, 80)))
-    expected, range_io = read("key >= 16 AND key < 80")
+    keys_in_reverse = ", ".join(str(key) for key in reversed(range(64, 320)))
+    expected, range_io = read("key >= 64 AND key < 320")
     actual, in_io = read(f"key IN ({keys_in_reverse})")
     assert actual.equals(expected)
     assert in_io.read_iops <= range_io.read_iops + 2
 
 
 @pytest.mark.parametrize("read_memory_limit", [None, 8 * 1024 * 1024])
-def test_bitmap_in_posting_runs_with_partial_coverage(tmp_path, read_memory_limit):
+@pytest.mark.parametrize("cache_size", [0, 16 * 1024])
+def test_bitmap_in_posting_runs_with_partial_coverage(
+    tmp_path, read_memory_limit, cache_size
+):
     indexed = [value % 64 for value in range(512)] + [None]
     appended = [60, None, 5, 23, 50]
     session = lance.Session(
-        index_cache_size_bytes=0, read_memory_limit=read_memory_limit
+        index_cache_size_bytes=cache_size, read_memory_limit=read_memory_limit
     )
     ds = lance.write_dataset(
         pa.table({"key": indexed, "id": range(len(indexed))}),
@@ -4964,6 +4967,10 @@ def test_bitmap_in_posting_runs_with_partial_coverage(tmp_path, read_memory_limi
             if key is not None and (key not in wanted if negate else key in wanted)
         ]
         assert scanner.to_table()["id"].to_pylist() == expected
+        limited = ds.scanner(
+            columns=["id"], filter=predicate, order_by=["id"], limit=11, offset=7
+        )
+        assert limited.to_table()["id"].to_pylist() == expected[7:18]
 
 
 def test_nan_handling(tmp_path: Path):
