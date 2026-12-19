@@ -12,9 +12,12 @@ use datafusion::common::{
     tree_node::{TreeNode, TreeNodeRecursion},
 };
 use datafusion::dataframe::DataFrame;
-use datafusion::datasource::{MemTable, TableProvider, source_as_provider};
+use datafusion::datasource::{MemTable, TableProvider, provider_as_source, source_as_provider};
 use datafusion::execution::SendableRecordBatchStream;
-use datafusion::logical_expr::{Expr as LogicalExpr, LogicalPlan};
+use datafusion::logical_expr::{
+    Expr as LogicalExpr, LogicalPlan, TableSource,
+    logical_plan::{Projection, TableScanBuilder},
+};
 use datafusion::physical_plan::execute_stream;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::sql::{
@@ -382,7 +385,20 @@ impl SqlQueryBuilder {
                                 && (!allow_injection
                                     || subquery_projects_system_columns(&plan, &columns))
                             {
-                                base_plan
+                                if allow_injection {
+                                    let with_system = provider_as_source(provider.clone());
+                                    graft_outer_system_columns(
+                                        &base_plan,
+                                        &data_provider,
+                                        &with_system,
+                                        &columns,
+                                    )
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or(base_plan)
+                                } else {
+                                    base_plan
+                                }
                             } else if allow_injection
                                 && project_system_columns(&mut projected, &columns)
                             {
@@ -418,8 +434,10 @@ impl SqlQueryBuilder {
 }
 
 /// An expression subquery's wildcard is expanded against the same provider,
-/// even when its outer query preserves row identity. Prefer the original plan
-/// if exposing metadata adds a system-column projection inside such a subquery.
+/// even when its outer query preserves row identity. If any nested projection
+/// produces a system-like name, keep the original scalar plans. The name may
+/// belong to an ordinary relation; in either case it is not a reason to drop
+/// requested system fields from the outer scan.
 fn subquery_projects_system_columns(plan: &LogicalPlan, columns: &[(bool, &str)]) -> bool {
     let traversal = plan.apply(|node| {
         node.apply_subqueries(|subquery| {
@@ -436,6 +454,84 @@ fn subquery_projects_system_columns(plan: &LogicalPlan, columns: &[(bool, &str)]
         })
     });
     !matches!(traversal, Ok(TreeNodeRecursion::Continue))
+}
+
+/// Add metadata along a proven row-preserving spine of the data-only plan.
+/// Reuse its expressions verbatim so scalar subqueries keep their original
+/// datasets, wildcard arity, grouping keys, and results. A source other than
+/// the registered dataset (e.g. hybrid) keeps the old data-only fallback.
+fn graft_outer_system_columns(
+    plan: &LogicalPlan,
+    data_provider: &Arc<LanceTableProvider>,
+    with_system: &Arc<dyn TableSource>,
+    columns: &[(bool, &str)],
+) -> datafusion::error::Result<Option<LogicalPlan>> {
+    match plan {
+        LogicalPlan::TableScan(scan) => {
+            let is_dataset = source_as_provider(&scan.source).is_ok_and(|source| {
+                source
+                    .downcast_ref::<LanceTableProvider>()
+                    .is_some_and(|table| std::ptr::eq(table, data_provider.as_ref()))
+            });
+            if !is_dataset {
+                return Ok(None);
+            }
+            let projection = if let Some(indices) = &scan.projection {
+                let mut indices = indices.clone();
+                let schema = with_system.schema();
+                for &(enabled, name) in columns {
+                    if enabled {
+                        indices.push(schema.index_of(name)?);
+                    }
+                }
+                Some(indices)
+            } else {
+                None
+            };
+            let scan = TableScanBuilder::new(scan.table_name.clone(), with_system.clone())
+                .with_projection(projection)
+                .with_filters(scan.filters.clone())
+                .with_fetch(scan.fetch)
+                .with_statistics_requests(scan.statistics_requests.clone())
+                .build()?;
+            Ok(Some(LogicalPlan::TableScan(scan)))
+        }
+        LogicalPlan::Projection(project) => {
+            let Some(input) =
+                graft_outer_system_columns(&project.input, data_provider, with_system, columns)?
+            else {
+                return Ok(None);
+            };
+            let mut expr = project.expr.clone();
+            for &(enabled, name) in columns {
+                if enabled
+                    && !project.schema.has_column_with_unqualified_name(name)
+                    && let Some(field) = input
+                        .schema()
+                        .iter()
+                        .find(|(_, field)| field.name() == name)
+                {
+                    expr.push(LogicalExpr::from(field));
+                }
+            }
+            Ok(Some(LogicalPlan::Projection(Projection::try_new(
+                expr,
+                Arc::new(input),
+            )?)))
+        }
+        LogicalPlan::Filter(_)
+        | LogicalPlan::Sort(_)
+        | LogicalPlan::Limit(_)
+        | LogicalPlan::SubqueryAlias(_) => {
+            let Some(input) =
+                graft_outer_system_columns(plan.inputs()[0], data_provider, with_system, columns)?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(plan.with_new_exprs(plan.expressions(), vec![input])?))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Track which dataset metadata fields a wildcard implicitly projects, not
@@ -1363,6 +1459,10 @@ mod tests {
             .with_row_addr(true)
             .build().await.unwrap()
             .into_batch_records().await.unwrap();
+        assert_eq!(
+            result[0].schema().field_names(),
+            ["id", "n", "_rowid", "_rowaddr"]
+        );
         assert_eq!(result[0]["n"].as_primitive::<Int64Type>().value(0), 2);
     }
 
@@ -1585,6 +1685,65 @@ mod tests {
     }
 
     #[rstest]
+    #[case::dataset(
+        "SELECT x.id, (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM dataset) d) AS n FROM dataset x ORDER BY x.id LIMIT 1",
+        3
+    )]
+    #[case::ordinary_cte(
+        "WITH same_name(id, _rowid, _rowaddr) AS (VALUES (7, 1, 91), (7, 2, 92)) SELECT x.id, (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM same_name) d) AS n FROM dataset x ORDER BY x.id LIMIT 1",
+        2
+    )]
+    #[case::ordinary_extra(
+        "SELECT x.id, (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM same_name) d) AS n FROM dataset x ORDER BY x.id LIMIT 1",
+        2
+    )]
+    #[tokio::test]
+    async fn test_sql_provenance_review_scalar_outer_metadata(
+        #[case] sql: &str,
+        #[case] expected: i64,
+    ) {
+        let ds = provenance_dataset(vec![1, 1, 2, 3]).await;
+        let mut query = ds.sql(sql).with_row_id(true).with_row_addr(true);
+        if !sql.starts_with("WITH") && sql.contains("same_name") {
+            let batch = RecordBatch::try_from_iter([
+                (
+                    "id",
+                    Arc::new(Int32Array::from(vec![7, 7])) as arrow_array::ArrayRef,
+                ),
+                (
+                    "_rowid",
+                    Arc::new(Int32Array::from(vec![1, 2])) as arrow_array::ArrayRef,
+                ),
+                (
+                    "_rowaddr",
+                    Arc::new(Int32Array::from(vec![91, 92])) as arrow_array::ArrayRef,
+                ),
+            ])
+            .unwrap();
+            query = query.register_arrow("same_name", vec![batch]).unwrap();
+        }
+        let result = query
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        assert_eq!(
+            result[0].schema().field_names(),
+            ["id", "n", "_rowid", "_rowaddr"]
+        );
+        assert_eq!(result[0]["id"].as_primitive::<Int32Type>().value(0), 1);
+        assert_eq!(
+            result[0]["n"].as_primitive::<Int64Type>().value(0),
+            expected
+        );
+        for name in [ROW_ID, ROW_ADDR] {
+            assert!(result[0][name].as_primitive::<UInt64Type>().value(0) < 2);
+        }
+    }
+
+    #[rstest]
     #[tokio::test]
     async fn test_sql_provenance_review_row_preserving_derived_wildcard(
         #[values((false, false), (true, false), (false, true), (true, true))] flags: (bool, bool),
@@ -1652,6 +1811,74 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::using("JOIN ordinary o USING(id)")]
+    #[case::natural("NATURAL JOIN ordinary o")]
+    #[tokio::test]
+    async fn test_sql_provenance_review_scalar_join_count_keeps_outer_metadata(
+        #[case] join: &str,
+        #[values((false, false), (true, false), (false, true), (true, true))] flags: (bool, bool),
+    ) {
+        let ds = provenance_dataset(vec![1, 1, 2, 3]).await;
+        let ordinary = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int32Array::from(vec![1, 2])) as arrow_array::ArrayRef,
+            ),
+            (
+                "payload",
+                Arc::new(Int32Array::from(vec![91, 92])) as arrow_array::ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let result = ds
+            .sql(&format!(
+                "SELECT x.id, (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM dataset d {join}) j) n \
+            FROM dataset x ORDER BY x.id LIMIT 1"
+            ))
+            .with_row_id(flags.0)
+            .with_row_addr(flags.1)
+            .register_arrow("ordinary", vec![ordinary])
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        let mut fields = vec!["id", "n"];
+        for (enabled, name) in [(flags.0, ROW_ID), (flags.1, ROW_ADDR)] {
+            if enabled {
+                fields.push(name);
+                assert!(result[0][name].as_primitive::<UInt64Type>().value(0) < 2);
+            }
+        }
+        assert_eq!(result[0].schema().field_names(), fields);
+        assert_eq!(result[0]["id"].as_primitive::<Int32Type>().value(0), 1);
+        assert_eq!(result[0]["n"].as_primitive::<Int64Type>().value(0), 2);
+    }
+
+    #[tokio::test]
+    async fn test_sql_provenance_review_safe_scalar_keeps_wildcard_order() {
+        let ds = provenance_dataset(vec![1, 1, 2]).await;
+        let result = ds
+            .sql("SELECT x.*, (SELECT 42) AS n FROM dataset x ORDER BY id LIMIT 1")
+            .with_row_id(true)
+            .with_row_addr(true)
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        assert_eq!(
+            result[0].schema().field_names(),
+            ["id", "_rowid", "_rowaddr", "n"]
+        );
+        assert_eq!(result[0]["id"].as_primitive::<Int32Type>().value(0), 1);
+        assert_eq!(result[0]["n"].as_primitive::<Int64Type>().value(0), 42);
+    }
+
     #[tokio::test]
     async fn test_sql_provenance_review_derived_order_alias_and_limit() {
         let ds = provenance_dataset(vec![1, 1, 2, 3]).await;
@@ -1677,6 +1904,62 @@ mod tests {
                 .as_ref(),
             &[-2, -1]
         );
+    }
+
+    #[tokio::test]
+    async fn test_sql_provenance_review_arrow_stream_consumer() {
+        use crate::dataset::scanner::DatasetRecordBatchStream;
+        use arrow::ffi_stream::ArrowArrayStreamReader;
+        use lance_io::ffi::to_ffi_arrow_array_stream;
+        let ds = provenance_dataset(vec![1, 1, 2, 3]).await;
+
+        for (sql, fields, counts, rows) in [
+            (
+                "SELECT DISTINCT * FROM (SELECT * FROM dataset WHERE _rowid < 3) d ORDER BY id",
+                vec!["id"],
+                None,
+                vec![1, 2],
+            ),
+            (
+                "SELECT x.id, (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM dataset) d) AS n \
+              FROM dataset x ORDER BY x.id LIMIT 1",
+                vec!["id", "n", "_rowid", "_rowaddr"],
+                Some(3),
+                vec![1],
+            ),
+        ] {
+            let stream = ds
+                .sql(sql)
+                .with_row_id(true)
+                .with_row_addr(true)
+                .build()
+                .await
+                .unwrap()
+                .into_stream()
+                .await
+                .unwrap();
+            let ffi = to_ffi_arrow_array_stream(
+                DatasetRecordBatchStream::new(stream),
+                tokio::runtime::Handle::current(),
+            )
+            .unwrap();
+            let result = tokio::task::spawn_blocking(move || {
+                let reader = ArrowArrayStreamReader::try_new(ffi).unwrap();
+                let schema = arrow_array::RecordBatchReader::schema(&reader);
+                let result = reader.collect::<Result<Vec<_>, _>>().unwrap();
+                (schema, result)
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.0.field_names(), fields);
+            assert_eq!(collect_ids(&result.1), rows);
+            if let Some(n) = counts {
+                assert_eq!(result.1[0]["n"].as_primitive::<Int64Type>().value(0), n);
+                for name in [ROW_ID, ROW_ADDR] {
+                    assert!(result.1[0][name].as_primitive::<UInt64Type>().value(0) < 2);
+                }
+            }
+        }
     }
 
     #[tokio::test]
