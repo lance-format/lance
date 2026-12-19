@@ -28,7 +28,7 @@ use crate::index::DatasetIndexExt;
 use crate::index::frag_reuse::resolve_query_segment_coverages_from_metadata;
 use crate::index::loading::{ScalarIndexInfo, load_all_indices};
 use crate::index::scalar::{
-    IndexDetails, fragment_pruning_has_file_size, open_scalar_index_for_pruning,
+    IndexDetails, fragment_pruning_has_file_size, open_scalar_index_from_metadata,
 };
 
 impl Dataset {
@@ -253,12 +253,13 @@ impl Dataset {
         .then_some(&schedulers);
         let segments = segments.as_slice();
         let probe = |(segment_idx, coverage)| async move {
-            let index = open_scalar_index_for_pruning(
+            let index = open_scalar_index_from_metadata(
                 self,
                 &search.column,
                 segments[segment_idx],
                 stored,
                 shared,
+                &NoOpMetricsCollector,
             )
             .await?;
             index

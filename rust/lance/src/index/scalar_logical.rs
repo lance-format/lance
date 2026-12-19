@@ -22,13 +22,15 @@ use lance_index::scalar::{
 };
 use lance_index::{Index, IndexType};
 use lance_select::NullableRowAddrSet;
-use lance_table::format::IndexMetadata;
+use lance_table::format::{IndexDetailsType, IndexMetadata};
 use roaring::RoaringBitmap;
 use serde_json::json;
 
 use crate::dataset::Dataset;
-use crate::index::loading::DatasetIndexInternalExt;
-use crate::index::scalar::{fetch_index_details, index_details_type_matches};
+use crate::index::loading::{DatasetIndexInternalExt, load_all_indices};
+use crate::index::scalar::{
+    fetch_index_details, index_details_type_matches, open_scalar_index_from_metadata,
+};
 use crate::index::segment_coverage::{SegmentCoverage, SegmentRowDomain};
 
 /// Query-time view that exposes several physical scalar index segments as a single [`ScalarIndex`].
@@ -561,16 +563,40 @@ pub async fn open_scalar_index_segments(
         }
         _ => {
             let fanout = SegmentFanout::resolve(dataset, indices.iter()).await?;
+            // Bloom filters already have verified query metadata here.
+            // Reusing it avoids rediscovering every segment by UUID and
+            // opening the stored index listing once per segment.
+            let stored = if indices.iter().all(|segment| {
+                segment.index_details.as_ref().is_some_and(|details| {
+                    IndexDetailsType::from_url(&details.type_url)
+                        == Some(IndexDetailsType::BloomFilter)
+                })
+            }) {
+                Some(load_all_indices(dataset).await?)
+            } else {
+                None
+            };
+            let stored = stored.as_deref();
             let mut opened: Vec<_> = fanout
                 .run(|i| {
                     let index = &indices[i];
                     async move {
-                        Ok::<_, Error>((
-                            i,
+                        let opened = if let Some(stored) = stored {
+                            open_scalar_index_from_metadata(
+                                dataset,
+                                column,
+                                index,
+                                stored.as_slice(),
+                                None,
+                                metrics,
+                            )
+                            .await?
+                        } else {
                             dataset
                                 .open_scalar_index(column, &index.uuid, metrics)
-                                .await?,
-                        ))
+                                .await?
+                        };
+                        Ok::<_, Error>((i, opened))
                     }
                 })
                 .try_collect()
@@ -912,8 +938,14 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::zonemap(BuiltinIndexType::ZoneMap, IndexType::ZoneMap)]
+    #[case::bloom(BuiltinIndexType::BloomFilter, IndexType::BloomFilter)]
     #[tokio::test]
-    async fn test_open_named_scalar_index_uses_all_zonemap_segments() {
+    async fn test_open_named_scalar_index_uses_all_zoned_segments(
+        #[case] builtin: BuiltinIndexType,
+        #[case] index_type: IndexType,
+    ) {
         let dataset = lance_datagen::gen_batch()
             .col("value", array::step::<Int32Type>())
             .into_ram_dataset(FragmentCount::from(4), FragmentRowCount::from(16))
@@ -921,30 +953,29 @@ mod tests {
             .unwrap();
         let mut dataset = dataset;
         let fragments = dataset.get_fragments();
-        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap);
+        let params = ScalarIndexParams::for_builtin(builtin);
         let mut segments = Vec::new();
 
         for fragment in &fragments {
-            let segment =
-                CreateIndexBuilder::new(&mut dataset, &["value"], IndexType::ZoneMap, &params)
-                    .name("value_zonemap".to_string())
-                    .fragments(vec![fragment.id() as u32])
-                    .execute_uncommitted()
-                    .await
-                    .unwrap();
+            let segment = CreateIndexBuilder::new(&mut dataset, &["value"], index_type, &params)
+                .name("value_idx".to_string())
+                .fragments(vec![fragment.id() as u32])
+                .execute_uncommitted()
+                .await
+                .unwrap();
             segments.push(segment);
         }
 
         dataset
-            .commit_existing_index_segments("value_zonemap", "value", segments)
+            .commit_existing_index_segments("value_idx", "value", segments)
             .await
             .unwrap();
 
-        let committed = dataset.load_indices_by_name("value_zonemap").await.unwrap();
+        let committed = dataset.load_indices_by_name("value_idx").await.unwrap();
         assert_eq!(committed.len(), fragments.len());
 
         let logical =
-            open_named_scalar_index(&dataset, "value", "value_zonemap", &NoOpMetricsCollector)
+            open_named_scalar_index(&dataset, "value", "value_idx", &NoOpMetricsCollector)
                 .await
                 .unwrap();
         assert_eq!(
@@ -952,7 +983,7 @@ mod tests {
             dataset.table_state.fragment_bitmap.as_ref().clone()
         );
 
-        let combined_bitmap = scalar_index_fragment_bitmap(&dataset, "value", "value_zonemap")
+        let combined_bitmap = scalar_index_fragment_bitmap(&dataset, "value", "value_idx")
             .await
             .unwrap()
             .unwrap();
@@ -960,6 +991,19 @@ mod tests {
             combined_bitmap,
             dataset.table_state.fragment_bitmap.as_ref().clone()
         );
+
+        let mut scan = dataset.scan();
+        scan.filter("value IN (0, 17, 49)").unwrap();
+        let indexed = scan.try_into_batch().await.unwrap();
+        let flat = scan.use_scalar_index(false).try_into_batch().await.unwrap();
+        let values = |batch: RecordBatch| {
+            let mut values = batch["value"].as_primitive::<Int32Type>().values().to_vec();
+            values.sort_unstable();
+            values
+        };
+        let expected = values(flat);
+        assert!(!expected.is_empty());
+        assert_eq!(values(indexed), expected);
     }
 
     #[rstest]
