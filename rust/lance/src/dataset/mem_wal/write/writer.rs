@@ -36,6 +36,7 @@ use super::handlers::{IndexApplyHandler, MemTableFlushHandler, sweep_expired_fro
 use super::replay::{ReplayResult, replay_memtable_from_wal};
 use super::schema::{
     Incoming, WriterSchema, pk_index_columns, same_index_set, validate_against_logical_schema,
+    validate_wal_only_batch_schemas,
 };
 use super::stats::{
     MemTableStats, SharedWriteStats, WalStats, WriteStatsSnapshot, new_shared_stats,
@@ -1767,6 +1768,7 @@ impl ShardWriter {
                 logical_schema,
             } => {
                 validate_against_logical_schema(logical_schema, &batches)?;
+                validate_wal_only_batch_schemas(&batches)?;
                 self.put_wal_only(batches, state, wal_flush_tx, trigger, backpressure)
                     .await
             }

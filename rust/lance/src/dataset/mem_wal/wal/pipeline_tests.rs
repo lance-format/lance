@@ -800,6 +800,57 @@ async fn test_wal_only_preserves_caller_metadata_across_puts_and_rejects_mixed_s
     );
 }
 
+#[tokio::test]
+async fn test_memtable_put_accepts_mixed_custom_metadata_in_single_write() {
+    let (store, base, _) = failing_memory_store().await;
+    let shard_id = Uuid::new_v4();
+    let base_schema = test_schema();
+
+    let config = ShardWriterConfig {
+        shard_id,
+        dir_id: "dir_mt_mixed_meta".to_string(),
+        enable_memtable: true,
+        durable_write: true,
+        max_wal_flush_interval: Some(Duration::from_millis(20)),
+        max_wal_buffer_size: 64 * 1024,
+        ..Default::default()
+    };
+
+    let writer = ShardWriter::open(
+        Arc::clone(&store),
+        base.clone(),
+        "memory:///",
+        config,
+        Arc::clone(&base_schema),
+        vec![],
+    )
+    .await
+    .unwrap();
+
+    let schema_a = Arc::new(Schema::new_with_metadata(
+        base_schema.fields().iter().cloned().collect::<Vec<_>>(),
+        [("source".to_string(), "A".to_string())]
+            .into_iter()
+            .collect(),
+    ));
+    let schema_b = Arc::new(Schema::new_with_metadata(
+        base_schema.fields().iter().cloned().collect::<Vec<_>>(),
+        [("source".to_string(), "B".to_string())]
+            .into_iter()
+            .collect(),
+    ));
+
+    let b1 = make_batch(&schema_a, 0, 4, 32);
+    let b2 = make_batch(&schema_b, 4, 4, 32);
+
+    // MemTable mode conforms every batch to the storage schema in
+    // `Incoming::shape`, so mixed custom metadata inside one atomic `put()`
+    // must continue to succeed.
+    writer.put(vec![b1, b2]).await.unwrap();
+    assert_eq!(writer.memtable_stats().await.unwrap().row_count, 8);
+    writer.close().await.unwrap();
+}
+
 #[test]
 fn test_zero_copy_slice_ipc_estimate_does_not_inflate_shared_parent_buffer() {
     let schema = test_schema();

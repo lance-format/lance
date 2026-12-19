@@ -49,9 +49,7 @@ pub(super) fn pk_index_columns(pk_columns: &[String], pk_field_ids: &[i32]) -> V
 }
 
 /// Reject caller input whose columns or types differ from the logical schema,
-/// that holds a null in a non-nullable column, or that mixes distinct Arrow
-/// schemas/metadata inside a single atomic `put` call (preserving caller
-/// non-reserved schema and field metadata for WAL readers).
+/// or that holds a null in a non-nullable column.
 ///
 /// This is the only nullability check: nothing later rejects a bad null. It
 /// must run before the WAL append, or a bad batch would fail every replay.
@@ -59,17 +57,29 @@ pub(super) fn validate_against_logical_schema(
     logical_schema: &Arc<ArrowSchema>,
     batches: &[RecordBatch],
 ) -> Result<()> {
-    let first_schema = batches.first().map(RecordBatch::schema_ref);
     for (i, batch) in batches.iter().enumerate() {
         validate_logical_batch(logical_schema, i, batch)?;
-        if let Some(expected) = first_schema {
-            let actual = batch.schema_ref();
-            if !Arc::ptr_eq(expected, actual) && expected.as_ref() != actual.as_ref() {
-                return Err(Error::invalid_input(format!(
-                    "batch {i} has different Arrow schema/metadata from batch 0 within the same put; \
-                     send batches with distinct metadata in separate put() calls"
-                )));
-            }
+    }
+    Ok(())
+}
+
+/// Reject a single WAL-only `put()` whose batches carry distinct Arrow
+/// schemas/metadata: Arrow IPC emits one Schema message per WAL entry, so
+/// mixing differing metadata inside one atomic WAL-only write cannot preserve
+/// both callers' metadata in a single entry. MemTable mode conforms every
+/// batch to one storage schema in [`Incoming::shape`] and does not need this
+/// restriction.
+pub(super) fn validate_wal_only_batch_schemas(batches: &[RecordBatch]) -> Result<()> {
+    let Some(first_schema) = batches.first().map(RecordBatch::schema_ref) else {
+        return Ok(());
+    };
+    for (i, batch) in batches.iter().enumerate().skip(1) {
+        let actual = batch.schema_ref();
+        if !Arc::ptr_eq(first_schema, actual) && first_schema.as_ref() != actual.as_ref() {
+            return Err(Error::invalid_input(format!(
+                "batch {i} has different Arrow schema/metadata from batch 0 within the same WAL-only put; \
+                 send batches with distinct metadata in separate put() calls"
+            )));
         }
     }
     Ok(())
