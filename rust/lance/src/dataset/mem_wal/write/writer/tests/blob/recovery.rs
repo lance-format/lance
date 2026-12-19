@@ -255,12 +255,11 @@ impl Fixture {
     }
 
     async fn manifest(&self) -> ShardManifest {
-        ShardManifestStore::new(
+        ShardManifestStore::new_adaptive(
             self.store.clone(),
             &self.base,
             &self.config.dir_id,
             self.config.shard_id,
-            1,
         )
         .refresh_latest()
         .await
@@ -501,7 +500,7 @@ async fn test_replay_refuses_reserved_file_missing_durable_field(
         probe.put(vec![blob_row(80, b"probe")]).await.unwrap();
         probe.close().await.unwrap();
         let manifest =
-            ShardManifestStore::new(fixture.store.clone(), &fixture.base, "", probe_shard, 1)
+            ShardManifestStore::new_adaptive(fixture.store.clone(), &fixture.base, "", probe_shard)
                 .refresh_latest()
                 .await
                 .unwrap()

@@ -444,7 +444,7 @@ async fn test_blob_v2_keeps_field_ids_through_put_and_flush(
     }
     writer.close().await.unwrap();
 
-    let manifest = ShardManifestStore::new(store.clone(), &base_path, "", config.shard_id, 2)
+    let manifest = ShardManifestStore::new_adaptive(store.clone(), &base_path, "", config.shard_id)
         .latest()
         .await
         .unwrap()
@@ -689,7 +689,7 @@ async fn test_blob_v2_target_is_reused_across_replay_and_flush(
     );
 
     writer.close().await.unwrap();
-    let manifest = ShardManifestStore::new(store.clone(), &base_path, "", shard_id, 10)
+    let manifest = ShardManifestStore::new_adaptive(store.clone(), &base_path, "", shard_id)
         .latest()
         .await
         .unwrap()
@@ -867,7 +867,7 @@ async fn test_replay_refuses_changed_reserved_data_before_manifest() {
         "{error}"
     );
 
-    let after = ShardManifestStore::new(store.clone(), &base_path, "", shard_id, 1)
+    let after = ShardManifestStore::new_adaptive(store.clone(), &base_path, "", shard_id)
         .refresh_latest()
         .await
         .unwrap()
@@ -1040,7 +1040,7 @@ async fn test_recovered_blob_generation_fences_late_finalizer(
     assert!(first.close().await.is_err());
     successor.close().await.unwrap();
 
-    let manifest = ShardManifestStore::new(next_store.clone(), &base, "", shard_id, 1)
+    let manifest = ShardManifestStore::new_adaptive(next_store.clone(), &base, "", shard_id)
         .refresh_latest()
         .await
         .unwrap()

@@ -154,12 +154,11 @@ async fn test_append_first_conflict_can_retry_after_failed_fence_read() {
 async fn test_append_lost_ack_requires_observed_epoch(#[case] has_manifest: bool) {
     let (store, base, controls) = failing_memory_store().await;
     let shard_id = Uuid::new_v4();
-    let manifest = Arc::new(ShardManifestStore::new(
+    let manifest = Arc::new(ShardManifestStore::new_adaptive(
         store.clone(),
         &base,
         "",
         shard_id,
-        2,
     ));
     if has_manifest {
         assert_eq!(manifest.claim_epoch(0).await.unwrap().0, 1);

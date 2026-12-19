@@ -238,7 +238,6 @@ pub(super) fn flush_test_config(shard_id: Uuid) -> ShardWriterConfig {
     ShardWriterConfig {
         shard_id,
         durable_write: false,
-        manifest_scan_batch_size: 2,
         ..Default::default()
     }
 }
@@ -277,7 +276,6 @@ pub(super) fn wal_only_config(shard_id: Uuid) -> ShardWriterConfig {
         enable_memtable: false,
         max_wal_buffer_size: 1024 * 1024,
         max_wal_flush_interval: Some(Duration::from_millis(10)),
-        manifest_scan_batch_size: 2,
         ..Default::default()
     }
 }
@@ -290,7 +288,6 @@ pub(super) fn memtable_config_with_pk(shard_id: Uuid) -> ShardWriterConfig {
         max_wal_buffer_size: 1024 * 1024,
         max_wal_flush_interval: Some(Duration::from_millis(10)),
         max_memtable_size: 64 * 1024 * 1024,
-        manifest_scan_batch_size: 2,
         ..Default::default()
     }
 }
@@ -331,7 +328,7 @@ pub(super) async fn rows_after_reopen(
     .close()
     .await
     .unwrap();
-    ShardManifestStore::new(store.clone(), base_path, "", shard_id, 2)
+    ShardManifestStore::new_adaptive(store.clone(), base_path, "", shard_id)
         .latest()
         .await
         .unwrap()
@@ -355,7 +352,6 @@ pub(super) fn freeze_fence_test_config(shard_id: Uuid) -> ShardWriterConfig {
         durable_write: true,
         max_wal_flush_interval: Some(Duration::from_millis(10)),
         max_memtable_size: 64 * 1024 * 1024,
-        manifest_scan_batch_size: 2,
         ..Default::default()
     }
 }

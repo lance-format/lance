@@ -1556,12 +1556,11 @@ mod tests {
         .unwrap();
 
         let shard_id = Uuid::new_v4();
-        let manifest_store = Arc::new(ShardManifestStore::new(
+        let manifest_store = Arc::new(ShardManifestStore::new_adaptive(
             store.clone(),
             &base_path,
             "",
             shard_id,
-            2,
         ));
         let (epoch, _manifest) = manifest_store.claim_epoch(0).await.unwrap();
 

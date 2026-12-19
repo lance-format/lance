@@ -6986,6 +6986,9 @@ class LanceDataset(pa.dataset.Dataset):
             Shard by the raw value of this scalar column.
         unsharded : bool, default False
             Route every write to a single shard.
+        manifest_scan_batch_size : int, optional
+            Deprecated and ignored. Manifest scan concurrency is managed
+            internally.
 
         Raises
         ------
@@ -7094,7 +7097,8 @@ class LanceDataset(pa.dataset.Dataset):
         max_unflushed_memtable_bytes : int, optional
             Maximum unflushed bytes before backpressure (default: 1 GB).
         manifest_scan_batch_size : int, optional
-            Batch size for manifest scans (default: 2).
+            Deprecated and ignored. Manifest scan concurrency is managed
+            internally.
         backpressure_log_interval_ms : int, optional
             Interval for backpressure log messages in milliseconds
             (default: 30 000).

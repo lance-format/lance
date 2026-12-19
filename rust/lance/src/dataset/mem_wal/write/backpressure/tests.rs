@@ -31,7 +31,6 @@ async fn test_backpressure_stats_reachable_in_both_modes(#[case] enable_memtable
         max_wal_buffer_size: 1024 * 1024,
         max_wal_flush_interval: Some(Duration::from_millis(10)),
         max_memtable_size: 64 * 1024 * 1024,
-        manifest_scan_batch_size: 2,
         enable_memtable,
         ..Default::default()
     };

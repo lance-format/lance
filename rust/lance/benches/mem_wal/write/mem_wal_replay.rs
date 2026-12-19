@@ -246,8 +246,12 @@ impl ReplayFixture {
 
     async fn open_sample(&self) -> Duration {
         let shard_id = Uuid::new_v4();
-        let manifest =
-            ShardManifestStore::new(self.store.clone(), &self.base, &self.dir_id, shard_id, 2);
+        let manifest = ShardManifestStore::new_adaptive(
+            self.store.clone(),
+            &self.base,
+            &self.dir_id,
+            shard_id,
+        );
         manifest.claim_epoch(self.shard_spec_id).await.unwrap();
         let source = shard_wal_path(&self.base, &self.dir_id, &self.source_shard);
         let target = shard_wal_path(&self.base, &self.dir_id, &shard_id);
