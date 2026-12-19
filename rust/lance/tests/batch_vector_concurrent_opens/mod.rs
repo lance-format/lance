@@ -93,6 +93,7 @@ struct VectorOpenProbe {
     active_segments: Arc<Mutex<HashMap<Uuid, usize>>>,
     peak_distinct_segments: Arc<AtomicUsize>,
     index_open_gets: Arc<AtomicUsize>,
+    segment_events: Arc<Mutex<Vec<Uuid>>>,
     hold_until_segments: usize,
     fail_delays: Arc<Mutex<HashMap<Uuid, Duration>>>,
 }
@@ -105,6 +106,7 @@ impl VectorOpenProbe {
             active_segments: Arc::new(Mutex::new(HashMap::new())),
             peak_distinct_segments: Arc::new(AtomicUsize::new(0)),
             index_open_gets: Arc::new(AtomicUsize::new(0)),
+            segment_events: Arc::new(Mutex::new(Vec::new())),
             hold_until_segments,
             fail_delays: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -130,6 +132,10 @@ impl VectorOpenProbe {
     fn reset_open_gets(&self) {
         self.index_open_gets.store(0, Ordering::SeqCst);
     }
+
+    fn segment_events(&self) -> Vec<Uuid> {
+        self.segment_events.lock().unwrap().clone()
+    }
 }
 
 impl WrappingObjectStore for VectorOpenProbe {
@@ -141,6 +147,7 @@ impl WrappingObjectStore for VectorOpenProbe {
             active_segments: self.active_segments.clone(),
             peak_distinct_segments: self.peak_distinct_segments.clone(),
             index_open_gets: self.index_open_gets.clone(),
+            segment_events: self.segment_events.clone(),
             hold_until_segments: self.hold_until_segments,
             fail_delays: self.fail_delays.clone(),
         })
@@ -163,6 +170,7 @@ struct VectorOpenProbeStore {
     active_segments: Arc<Mutex<HashMap<Uuid, usize>>>,
     peak_distinct_segments: Arc<AtomicUsize>,
     index_open_gets: Arc<AtomicUsize>,
+    segment_events: Arc<Mutex<Vec<Uuid>>>,
     hold_until_segments: usize,
     fail_delays: Arc<Mutex<HashMap<Uuid, Duration>>>,
 }
@@ -210,6 +218,7 @@ impl ObjectStore for VectorOpenProbeStore {
             });
         }
         self.index_open_gets.fetch_add(1, Ordering::SeqCst);
+        self.segment_events.lock().unwrap().push(uuid);
         let in_flight = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak_requests.fetch_max(in_flight, Ordering::SeqCst);
         let distinct = {
@@ -715,4 +724,68 @@ async fn test_ann_ivf_batch_opens_segments_concurrently() {
         probe.peak_distinct_segments()
     );
     assert_eq!(extract_result_signature(&actual_batch), expected);
+}
+
+#[tokio::test]
+async fn test_ann_ivf_batch_searches_in_bounded_windows() {
+    let dir = TempStrDir::default();
+    let uri = dir.as_str();
+    let params = index_params("ivf_pq");
+    let (source, uuids) = write_segmented_dataset(uri, &params, 6).await;
+    drop(source);
+    let queries = make_queries(2, DIM);
+
+    let mut stats_by_cap = Vec::new();
+    for cap in [1usize, 2usize] {
+        let probe = Arc::new(VectorOpenProbe::new(if cap >= 2 { 2 } else { 1 }));
+        let dataset = DatasetBuilder::from_uri(uri)
+            .with_index_cache_size_bytes(0)
+            .with_metadata_cache_size_bytes(0)
+            .with_store_params(ObjectStoreParams {
+                io_parallelism: Some(cap),
+                object_store_wrapper: Some(probe.clone()),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap();
+        let mut scan = dataset.scan();
+        scan.nearest("vector", &queries, 5)
+            .unwrap()
+            .nprobes(2)
+            .with_row_id()
+            .project(&[ROW_ID])
+            .unwrap();
+        let plan = scan.analyze_plan().await.unwrap();
+        let line = plan
+            .lines()
+            .find(|line| line.contains("ANNIvfBatch"))
+            .unwrap();
+        assert_eq!(probe.peak_distinct_segments(), cap);
+        assert!(
+            probe.peak_requests() <= cap,
+            "cap={cap} peak_requests={} exceeded cap",
+            probe.peak_requests()
+        );
+        // Inspect window monotonicity on the single `analyze_plan` execution
+        // before `try_into_batch` runs a second cold scan.
+        let window_indices = probe
+            .segment_events()
+            .into_iter()
+            .map(|uuid| uuids.iter().position(|expected| expected == &uuid).unwrap() / cap)
+            .collect::<Vec<_>>();
+        assert!(!window_indices.is_empty());
+        assert!(
+            window_indices.windows(2).all(|w| w[0] <= w[1]),
+            "cap={cap} segment reads crossed window boundaries: {window_indices:?}"
+        );
+        stats_by_cap.push((
+            parse_usize_metric(line, "requests"),
+            parse_usize_metric(line, "bytes_read"),
+        ));
+        let batch = scan.try_into_batch().await.unwrap();
+        assert_eq!(batch.num_rows(), 10);
+    }
+    assert!(stats_by_cap[0].0 > 0 && stats_by_cap[0].1 > 0);
+    assert_eq!(stats_by_cap[0], stats_by_cap[1]);
 }
