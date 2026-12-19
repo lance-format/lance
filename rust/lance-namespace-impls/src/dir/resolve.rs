@@ -217,7 +217,11 @@ impl DirectoryNamespace {
             let mut stream =
                 futures::stream::iter(candidates.into_iter().map(|table_name| async move {
                     let status = self.check_table_status(&table_name).await?;
-                    Ok::<Option<String>, Error>((!status.is_deregistered).then_some(table_name))
+                    // An empty directory, such as one a drop left behind on a local store, is
+                    // not a table: `table_exists` fails for it too.
+                    Ok::<Option<String>, Error>(
+                        (status.exists && !status.is_deregistered).then_some(table_name),
+                    )
                 }))
                 .buffered(manifest::DECLARED_FILTER_CONCURRENCY);
 
