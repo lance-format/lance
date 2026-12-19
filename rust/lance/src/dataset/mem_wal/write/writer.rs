@@ -14,6 +14,7 @@ use arrow_array::{
     StructArray,
 };
 use arrow_schema::{DataType, Schema as ArrowSchema};
+use futures::future::BoxFuture;
 use lance_arrow::deepcopy::deep_copy_array_sliced;
 use lance_core::datatypes::Schema;
 use lance_core::memory::{Component, MemoryObserver, register_component};
@@ -1119,7 +1120,9 @@ impl ShardWriter {
         config.store_params = dataset.store_params().cloned();
         config.session = Some(dataset.session());
         let store = dataset.object_store(None).await?;
-        Box::pin(Self::open_inner(
+        // Erase the replay future so downstream callers can prove Send at the
+        // default recursion limit, even with DynamoDB-backed commits enabled.
+        let open: BoxFuture<'_, Result<Self>> = Box::pin(Self::open_inner(
             store,
             dataset.branch_location().path,
             dataset.uri().to_string(),
@@ -1127,8 +1130,8 @@ impl ShardWriter {
             Arc::new(arrow_schema_with_field_ids(dataset.schema())),
             index_specs,
             Some(dataset.clone()),
-        ))
-        .await
+        ));
+        open.await
     }
 
     #[instrument(name = "sw_open", level = "info", skip_all, fields(shard_id = %config.shard_id, index_count = index_specs.len()))]
