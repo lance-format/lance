@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use super::backpressure::BackpressureController;
 use crate::dataset::mem_wal::MemWalWriterBuilder;
+use crate::dataset::mem_wal::hnsw::BuildParams;
 use crate::dataset::mem_wal::index::{MemIndexPlugin, MemIndexRegistry, mem_wal_hnsw_default};
 use crate::dataset::mem_wal::observer::WalObserver;
 use crate::dataset::mem_wal::scanner::SsTableWarmer;
@@ -118,12 +119,14 @@ pub struct ShardWriterConfig {
 
     /// Batch size for parallel HEAD requests when scanning for manifest versions.
     ///
+    /// Must be positive so a stale version hint can be advanced.
     /// Higher values scan faster but use more parallel requests.
     /// Default: 2
     pub manifest_scan_batch_size: usize,
 
     /// Maximum unflushed bytes before applying backpressure.
     ///
+    /// Must be positive with the built-in backpressure controller, including in WAL-only mode.
     /// When total unflushed data (active memtable + frozen memtables) exceeds this,
     /// new writes will block until some data is flushed to storage.
     /// This prevents unbounded memory growth during write spikes.
@@ -294,6 +297,64 @@ impl ShardWriterConfig {
             session: None,
             backpressure: None,
         }
+    }
+
+    /// Check the effective settings before committing defaults or claiming a shard.
+    pub(in crate::dataset::mem_wal) fn validate(&self) -> Result<()> {
+        // Both modes rely on the ticker for small puts. Without it a durable put
+        // can hang and unflushed blob payloads can outlive the cleanup margin.
+        let Some(interval) = self.max_wal_flush_interval.filter(|d| !d.is_zero()) else {
+            return Err(Error::invalid_input(format!(
+                "max_wal_flush_interval ({:?}) must be a positive duration: with no \
+                 flush ticker nothing bounds how long a put waits for its WAL append",
+                self.max_wal_flush_interval,
+            )));
+        };
+        if interval > MAX_WAL_FLUSH_INTERVAL {
+            return Err(Error::invalid_input(format!(
+                "max_wal_flush_interval ({interval:?}) exceeds maximum allowed ({MAX_WAL_FLUSH_INTERVAL:?}): \
+                 it must remain strictly lower than base-table cleanup's MemWAL CLOCK_SKEW_MARGIN",
+            )));
+        }
+
+        if self.manifest_scan_batch_size == 0 {
+            return Err(Error::invalid_input(
+                "manifest_scan_batch_size must be greater than zero, got 0",
+            ));
+        }
+        // The WAL-only queue also waits for usage to fall strictly below this budget.
+        if self.backpressure.is_none() && self.max_unflushed_memtable_bytes == 0 {
+            return Err(Error::invalid_input(
+                "max_unflushed_memtable_bytes must be greater than zero, got 0",
+            ));
+        }
+
+        if !self.enable_memtable {
+            return Ok(());
+        }
+        if self.max_memtable_batches == 0 {
+            return Err(Error::invalid_input(
+                "max_memtable_batches must be greater than zero, got 0",
+            ));
+        }
+        if self.max_memtable_rows == 0 {
+            return Err(Error::invalid_input(
+                "max_memtable_rows must be greater than zero, got 0",
+            ));
+        }
+        // The built-in controller reserves this much headroom for rows in
+        // addition to the index reservation, even before the first put.
+        if self.backpressure.is_none() && self.max_memtable_size == 0 {
+            return Err(Error::invalid_input(
+                "max_memtable_size must be greater than zero, got 0",
+            ));
+        }
+        for (name, params) in &self.hnsw_params {
+            BuildParams::from(params).validate().map_err(|err| {
+                Error::invalid_input(format!("Invalid HNSW parameters for index '{name}': {err}"))
+            })?;
+        }
+        Ok(())
     }
 
     /// Set the shard spec ID.
@@ -677,6 +738,11 @@ impl ShardWriterConfig {
                     else {
                         continue;
                     };
+                    // An explicit plugin override replaces the entire table entry.
+                    // WriterOptions are merged later, so two explicit overrides still conflict.
+                    if self.index_overrides.contains_key(index) {
+                        continue;
+                    }
                     let params = self.hnsw_params.entry(index.to_owned());
                     let params = || params.or_insert_with(mem_wal_hnsw_default);
                     match field {

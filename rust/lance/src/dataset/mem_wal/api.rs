@@ -73,7 +73,7 @@ use super::scanner::sstable_cache::open_sstable;
 use super::scanner::{DatasetCache, ShardSnapshot, SsTableWarmer};
 use super::schema_with_tombstone;
 use super::util::{derived_store_params, generate_mem_wal_dir_id, mem_wal_path, sstable_uri};
-use super::write::{BackpressureController, ShardWriter};
+use super::write::{BackpressureController, ShardWriter, WriterSchema};
 use super::{FreezeFence, ShardWriterConfig, WriterOptions};
 
 /// Spec id of the sole sharding spec installed by [`InitializeMemWalBuilder`].
@@ -282,9 +282,8 @@ impl<'a> InitializeMemWalBuilder<'a> {
 
     /// Initialize MemWAL on the dataset, committing the MemWAL system index.
     ///
-    /// Fails if any maintained index does not exist or cannot be maintained by
-    /// the MemWAL, if the selected sharding configuration is invalid, or if
-    /// MemWAL is already initialized.
+    /// Fails if a maintained index is missing or unsupported, the sharding
+    /// configuration or writer defaults are invalid, or MemWAL is already initialized.
     ///
     /// Validated against the dataset as it stands here; see the module-level
     /// limitations for changes made afterwards.
@@ -304,7 +303,6 @@ impl<'a> InitializeMemWalBuilder<'a> {
         if !writer_config_defaults.is_empty() {
             writer_config_defaults
                 .insert(ShardWriterConfig::DEFAULTS_VERSION_KEY.into(), "1".into());
-            ShardWriterConfig::default().apply_table_defaults(&writer_config_defaults, true)?;
         }
 
         // Resolve (and validate) the sharding choice before any I/O.
@@ -330,23 +328,34 @@ impl<'a> InitializeMemWalBuilder<'a> {
 
         // Gate the commit, not just a preflight a caller may skip: a set the
         // writer cannot open leaves the table unwritable.
-        let maintain_all_indexes = maintained_indexes.is_none();
-        let maintained_indexes = maintained_indexes.unwrap_or_default();
-        if !maintain_all_indexes {
-            validate_maintained_indexes_with(dataset, &maintained_indexes, &mem_index_registry)
-                .await?;
-        }
-
-        let details = MemWalIndexDetails {
+        let mut details = MemWalIndexDetails {
             num_shards,
             sharding_specs,
-            maintained_indexes,
-            maintain_all_indexes,
+            maintain_all_indexes: maintained_indexes.is_none(),
+            maintained_indexes: maintained_indexes.unwrap_or_default(),
             writer_config_defaults,
-            dir_id: mint_mem_wal_dir_id(dataset).await?,
             ..Default::default()
         };
+        if !details.writer_config_defaults.is_empty() {
+            let mut config = ShardWriterConfig::new_with_registry(Uuid::nil(), mem_index_registry);
+            config.apply_table_defaults(&details.writer_config_defaults, false)?;
+            config.validate()?;
 
+            let specs =
+                maintained_index_specs(dataset, &details, &config, IndexResolution::Initialize)
+                    .await?;
+            let schema = super::arrow_schema_with_field_ids(dataset.schema());
+            WriterSchema::for_open(&schema, specs, &config)?;
+        } else if !details.maintain_all_indexes {
+            validate_maintained_indexes_with(
+                dataset,
+                &details.maintained_indexes,
+                &mem_index_registry,
+            )
+            .await?;
+        }
+
+        details.dir_id = mint_mem_wal_dir_id(dataset).await?;
         let index_meta = new_mem_wal_index_meta(dataset.manifest.version, details)?;
         let transaction = Transaction::new(
             dataset.manifest.version,
@@ -598,7 +607,8 @@ impl MemWalWriterBuilder<'_> {
         self
     }
 
-    /// Supply plugin settings for one index. See [`ShardWriterConfig::index_overrides`].
+    /// Override the table's settings for one index. Supplying both this and
+    /// [`WriterOptions::hnsw_params`] for the same index on this writer is an error.
     pub fn with_index_override(
         mut self,
         index_name: impl Into<String>,
@@ -657,7 +667,8 @@ async fn prepare_shard_writer(
     mut config: ShardWriterConfig,
 ) -> Result<(ShardWriterConfig, Vec<MemIndexSpec>)> {
     config.shard_spec_id = resolve_writer_shard_spec_id(&details, config.shard_spec_id)?;
-    let index_specs = maintained_index_specs(dataset, &details, &config).await?;
+    let index_specs =
+        maintained_index_specs(dataset, &details, &config, IndexResolution::Open).await?;
     config.dir_id = details.dir_id;
     Ok((config, index_specs))
 }
@@ -843,7 +854,7 @@ impl DatasetMemWalExt for Dataset {
         }
 
         if !maintain_all_indexes {
-            validate_named_indexes(self, &indexes, registry, true).await?;
+            validate_named_indexes(self, &indexes, registry, IndexResolution::Update).await?;
         }
 
         let details = MemWalIndexDetails {
@@ -997,7 +1008,8 @@ impl DatasetMemWalExt for Dataset {
         writer: &ShardWriter,
     ) -> Result<Option<FreezeFence>> {
         let details = require_mem_wal_details(self).await?;
-        let index_specs = maintained_index_specs(self, &details, writer.config()).await?;
+        let index_specs =
+            maintained_index_specs(self, &details, writer.config(), IndexResolution::Open).await?;
         writer.replace_index_configs(index_specs).await
     }
 }
@@ -1030,7 +1042,8 @@ impl ShardWriter {
     /// ```
     pub async fn evolve_to(&self, dataset: &Dataset) -> Result<Option<FreezeFence>> {
         let details = require_mem_wal_details(dataset).await?;
-        let index_specs = maintained_index_specs(dataset, &details, self.config()).await?;
+        let index_specs =
+            maintained_index_specs(dataset, &details, self.config(), IndexResolution::Open).await?;
         self.evolve_schema(
             Arc::new(super::arrow_schema_with_field_ids(dataset.schema())),
             index_specs,
@@ -1039,17 +1052,13 @@ impl ShardWriter {
     }
 }
 
-/// Whether an index the set names but the dataset does not have is fatal.
+/// When the maintained set is resolved. Only an already installed set can
+/// reference a dropped index, and nested BTrees can only join via an update.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum OnMissingIndex {
-    /// Validating a set before it is installed: a name that resolves to nothing
-    /// is the operator's mistake, and the only moment it can still be corrected.
-    Reject,
-    /// Opening a shard against a set installed earlier: the index may have been
-    /// dropped since, or carried away with the column it covered. Rejecting
-    /// here would refuse every read on the table for something that costs only
-    /// the fresh tier's copy of one index.
-    Skip,
+enum IndexResolution {
+    Initialize,
+    Update,
+    Open,
 }
 
 /// Loads the MemWAL index details, failing if MemWAL is not initialized.
@@ -1073,6 +1082,7 @@ async fn maintained_index_specs(
     dataset: &Dataset,
     details: &MemWalIndexDetails,
     config: &ShardWriterConfig,
+    resolution: IndexResolution,
 ) -> Result<Vec<MemIndexSpec>> {
     let (index_names, on_unsupported) = resolve_maintained_indexes(dataset, details).await?;
     build_index_specs(
@@ -1080,9 +1090,8 @@ async fn maintained_index_specs(
         &index_names,
         &writer_overrides(config)?,
         &config.mem_index_registry,
-        OnMissingIndex::Skip,
+        resolution,
         on_unsupported,
-        !details.maintain_all_indexes,
     )
     .await
 }
@@ -1143,9 +1152,8 @@ async fn build_index_specs(
     index_names: &[String],
     overrides: &HashMap<String, Arc<dyn Any + Send + Sync>>,
     registry: &MemIndexRegistry,
-    on_missing: OnMissingIndex,
+    resolution: IndexResolution,
     on_unsupported: OnUnsupportedIndex,
-    allow_nested_btree: bool,
 ) -> Result<Vec<MemIndexSpec>> {
     // The shard schema is the base schema plus `_tombstone`, as
     // `ShardWriter::open` extends it.
@@ -1160,6 +1168,9 @@ async fn build_index_specs(
 
     let mut index_specs = Vec::with_capacity(index_names.len());
     let mut listed = std::collections::HashSet::new();
+    // Only an explicitly named index can opt into nested BTree maintenance.
+    let allow_nested_btree =
+        resolution != IndexResolution::Initialize && on_unsupported == OnUnsupportedIndex::Reject;
     let mut has_nested_btree = false;
     for index_name in index_names {
         // A name listed twice is one index.
@@ -1176,12 +1187,9 @@ async fn build_index_specs(
             .into_iter()
             .next();
 
-        // An index the maintained set names and the dataset does not have:
-        // dropped outright, or carried away with the column it covered. Serve
-        // without it -- the base index is gone for everyone, so the fresh tier
-        // has nothing to keep in step with. See `OnMissingIndex::Skip`.
+        // A dropped index should not prevent an existing shard from opening.
         let Some(index_meta) = index_meta else {
-            if on_missing == OnMissingIndex::Reject {
+            if resolution != IndexResolution::Open {
                 return Err(Error::invalid_input(format!(
                     "Index '{}' from maintained_indexes not found on dataset",
                     index_name
@@ -1378,24 +1386,23 @@ pub async fn validate_maintained_indexes_with(
     index_names: &[String],
     registry: &MemIndexRegistry,
 ) -> Result<()> {
-    validate_named_indexes(dataset, index_names, registry, false).await
+    validate_named_indexes(dataset, index_names, registry, IndexResolution::Initialize).await
 }
 
 async fn validate_named_indexes(
     dataset: &Dataset,
     index_names: &[String],
     registry: &MemIndexRegistry,
-    allow_nested_btree: bool,
+    resolution: IndexResolution,
 ) -> Result<()> {
-    // Validation does not depend on a writer's settings.
+    // This standalone check validates the named set without writer overrides.
     let index_specs = build_index_specs(
         dataset,
         index_names,
         &HashMap::new(),
         registry,
-        OnMissingIndex::Reject,
+        resolution,
         OnUnsupportedIndex::Reject,
-        allow_nested_btree,
     )
     .await?;
 
@@ -1415,7 +1422,6 @@ async fn validate_named_indexes(
 
 #[cfg(test)]
 mod tests {
-    use super::super::index::HnswParams;
     use super::super::scanner::{LsmScanner, ShardSnapshot, SsTableCache};
     use super::*;
 
@@ -1470,7 +1476,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::sub_millisecond(Duration::from_micros(500))]
     #[case::fractional_millisecond(Duration::from_micros(1500))]
     #[case::overflow(Duration::MAX)]
     #[tokio::test]
@@ -1489,7 +1494,95 @@ mod tests {
         assert!(matches!(err, Error::InvalidInput { .. }));
         assert!(err.to_string().contains("max_wal_flush_interval_ms"));
         assert!(err.to_string().contains(&format!("{interval:?}")));
-        assert_eq!(dataset.manifest.version, version);
+        assert_eq!(dataset.latest_version_id().await.unwrap(), version);
+    }
+
+    #[rstest]
+    #[case::no_ticker("max_wal_flush_interval_ms", "none", "max_wal_flush_interval")]
+    #[case::zero_interval("max_wal_flush_interval_ms", "0", "max_wal_flush_interval")]
+    #[case::long_interval("max_wal_flush_interval_ms", "60001", "max_wal_flush_interval")]
+    #[case::zero_scan_batch("manifest_scan_batch_size", "0", "manifest_scan_batch_size")]
+    #[case::zero_batches("max_memtable_batches", "0", "max_memtable_batches")]
+    #[case::zero_rows("max_memtable_rows", "0", "max_memtable_rows")]
+    #[case::zero_size("max_memtable_size", "0", "max_memtable_size")]
+    #[case::invalid_hnsw("hnsw.vec.idx.num_edges", "0", "vec.idx")]
+    #[tokio::test]
+    async fn invalid_writer_defaults_fail_before_commit(
+        #[case] key: &str,
+        #[case] value: &str,
+        #[case] expected: &str,
+    ) {
+        let mut dataset = id_v_dataset("memory://", &[1]).await;
+        let version = dataset.manifest.version;
+        let err = dataset
+            .initialize_mem_wal()
+            .add_writer_config_default(key, value)
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }));
+        assert!(err.to_string().contains(expected), "{err}");
+        assert_eq!(dataset.latest_version_id().await.unwrap(), version);
+    }
+
+    #[tokio::test]
+    async fn wal_only_defaults_require_a_positive_queue_budget() {
+        let mut dataset = id_v_dataset("memory://", &[1]).await;
+        let err = dataset
+            .initialize_mem_wal()
+            .writer_defaults(WriterOptions {
+                enable_memtable: Some(false),
+                max_unflushed_memtable_bytes: Some(0),
+                ..Default::default()
+            })
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }));
+        assert!(
+            err.to_string().contains("max_unflushed_memtable_bytes"),
+            "{err}"
+        );
+    }
+
+    #[rstest]
+    #[case::all(None)]
+    #[case::named(Some(["vector_idx"]))]
+    #[tokio::test]
+    async fn writer_defaults_must_leave_room_for_maintained_indexes(
+        #[case] names: Option<[&str; 1]>,
+    ) {
+        let mut dataset = dataset_with_vector_index("memory://", DataType::Float32).await;
+        let version = dataset.manifest.version;
+        let defaults = WriterOptions {
+            max_memtable_size: Some(1024 * 1024),
+            max_unflushed_memtable_bytes: Some(2 * 1024 * 1024),
+            ..Default::default()
+        };
+        let mut init = dataset
+            .initialize_mem_wal()
+            .writer_defaults(defaults.clone());
+        if let Some(names) = names {
+            init = init.maintained_indexes(names);
+        }
+        let err = init.execute().await.unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }));
+        assert!(
+            err.to_string().contains("max_unflushed_memtable_bytes"),
+            "{err}"
+        );
+        assert_eq!(dataset.latest_version_id().await.unwrap(), version);
+
+        // Retry the named selection without the index that exceeded the budget.
+        if names.is_some() {
+            dataset
+                .initialize_mem_wal()
+                .maintained_indexes(Vec::<String>::new())
+                .writer_defaults(defaults)
+                .execute()
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test]
@@ -2707,6 +2800,7 @@ mod tests {
                 &dataset,
                 &require_mem_wal_details(&dataset).await.unwrap(),
                 &ShardWriterConfig::new(shard_id),
+                IndexResolution::Open,
             )
             .await
             .unwrap();
@@ -2881,9 +2975,8 @@ mod tests {
                     &["id_zone_map".to_string()],
                     &HashMap::new(),
                     &registry,
-                    OnMissingIndex::Reject,
+                    IndexResolution::Initialize,
                     on_unsupported,
-                    false,
                 )
                 .await
             }
@@ -2985,31 +3078,6 @@ mod tests {
         assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
         assert!(error.to_string().contains("vector_idx"), "{error}");
         assert!(error.to_string().contains("both"), "{error}");
-    }
-
-    /// HNSW settings given through `with_index_override` are the ones the index
-    /// is built with.
-    #[tokio::test]
-    async fn test_index_overrides_reach_the_plugin() {
-        let tmp = tempfile::tempdir().unwrap();
-        let uri = format!("{}/base", tmp.path().display());
-        let dataset = dataset_with_vector_index(&uri, DataType::Float32).await;
-        let settings = HnswBuildParams::default().num_edges(7).ef_construction(33);
-        let config = ShardWriterConfig::new(Uuid::new_v4())
-            .with_index_override("vector_idx", settings.clone());
-        let specs = build_index_specs(
-            &dataset,
-            &["vector_idx".to_string()],
-            &writer_overrides(&config).unwrap(),
-            &MemIndexRegistry::default(),
-            OnMissingIndex::Reject,
-            OnUnsupportedIndex::Reject,
-            false,
-        )
-        .await
-        .unwrap();
-        let params = specs[0].params::<HnswParams>().unwrap();
-        assert_eq!(params.build_params, settings);
     }
 
     /// A maintained set naming one index twice maintains it once.

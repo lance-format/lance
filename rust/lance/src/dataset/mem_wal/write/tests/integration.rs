@@ -13,6 +13,7 @@ use lance_arrow::FixedSizeListArrayExt;
 use lance_index::IndexType;
 use lance_index::scalar::inverted::{InvertedIndexParams, InvertedListFormatVersion};
 use lance_index::scalar::{FullTextSearchQuery, ScalarIndexParams};
+use lance_index::vector::hnsw::builder::HnswBuildParams;
 use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::pq::builder::PQBuildParams;
 use lance_linalg::distance::MetricType;
@@ -447,8 +448,6 @@ async fn test_mem_wal_maintained_fts_v1_flush_preserves_format() {
 
 #[tokio::test]
 async fn test_writer_hnsw_params_override() {
-    use lance_index::vector::hnsw::builder::HnswBuildParams;
-
     let vector_dim = 32;
     let schema = create_test_schema(vector_dim);
     // The generation flusher reopens by URI, so this independent open must
@@ -532,7 +531,20 @@ async fn test_writer_hnsw_params_override() {
     assert_eq!(hnsw.build_params().ef_construction, 48);
     assert_eq!(hnsw.build_params().prefetch_distance, None);
     drop(active);
+    writer.close().await.unwrap();
 
+    // A plugin override replaces the inherited settings for this index.
+    let settings = HnswBuildParams::default().num_edges(12).ef_construction(33);
+    let writer = dataset
+        .mem_wal_writer_builder(Uuid::new_v4())
+        .with_index_override("vector_idx", settings.clone())
+        .open()
+        .await
+        .unwrap();
+    let active = writer.active_memtable_ref().await.unwrap();
+    let hnsw = active.index_store.get_hnsw("vector_idx").unwrap();
+    assert_eq!(hnsw.build_params(), &settings);
+    drop(active);
     writer.close().await.unwrap();
 }
 
