@@ -1,15 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Compile-time canary for issue #8416.
+//! Compile-time checks for downstream users of MemWAL futures.
 //!
-//! A downstream crate awaiting the mem_wal point-lookup futures must prove
-//! their auto traits within rustc's default `recursion_limit` of 128. This
-//! integration-test crate deliberately carries no `recursion_limit`
-//! attribute, so the `Send` obligations below are solved exactly as a
-//! consumer's would be, and the nested frames mirror the downstream call
-//! shape reported in the issue. A depth regression in the scanner's future
-//! nesting fails this crate's build instead of every consumer's.
+//! This integration-test crate deliberately keeps rustc's default
+//! `recursion_limit` of 128. The `Send` checks below reproduce the nested
+//! scanner calls from #8416 and the way Python opens a shard writer.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -17,8 +13,9 @@ use std::sync::Arc;
 use arrow_array::RecordBatch;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::scalar::ScalarValue;
-use lance::Result;
 use lance::dataset::mem_wal::scanner::{LsmPointLookupPlanner, LsmScanner};
+use lance::{Dataset, Result};
+use uuid::Uuid;
 
 fn require_send<F: Future + Send>(future: F) -> F {
     future
@@ -101,13 +98,20 @@ async fn app_layer(
     api_layer(planner, scanner, keys).await
 }
 
-// The Send proof at this call is the test: it walks every wrapper layer of
-// the six frames above plus the scanner's own nesting. Never executed.
+// Type checking these calls is the test. The futures never run.
 #[allow(dead_code)]
 fn downstream_futures_fit_default_recursion_limit(
     planner: &LsmPointLookupPlanner,
     scanner: &LsmScanner,
     keys: &[ScalarValue],
+    dataset: Arc<Dataset>,
+    shard_id: Uuid,
 ) {
     std::mem::drop(require_send(app_layer(planner, scanner, keys)));
+
+    // Python's executor requires this async block to be Send. With DynamoDB
+    // enabled, replay can reach the AWS SDK through a memtable flush.
+    std::mem::drop(require_send(async move {
+        dataset.mem_wal_writer_builder(shard_id).open().await
+    }));
 }

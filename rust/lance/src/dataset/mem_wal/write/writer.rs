@@ -14,6 +14,7 @@ use arrow_array::{
     StructArray,
 };
 use arrow_schema::{DataType, Schema as ArrowSchema};
+use futures::FutureExt;
 use lance_arrow::deepcopy::deep_copy_array_sliced;
 use lance_core::datatypes::Schema;
 use lance_core::memory::{Component, MemoryObserver, register_component};
@@ -1221,7 +1222,9 @@ impl ShardWriter {
         let task_executor = Arc::new(TaskExecutor::new());
 
         let mode = if let Some(writer_schema) = writer_schema {
-            Box::pin(Self::open_memtable_mode(
+            // Erase the future type so downstream Send checks stop here.
+            // WAL replay can flush through DynamoDB and exceed rustc's default recursion limit.
+            Self::open_memtable_mode(
                 &config,
                 Arc::new(writer_schema),
                 &manifest,
@@ -1238,7 +1241,8 @@ impl ShardWriter {
                 manifest_store.clone(),
                 stats.clone(),
                 &task_executor,
-            ))
+            )
+            .boxed()
             .await?
         } else {
             Self::open_wal_only_mode(
