@@ -3855,7 +3855,7 @@ impl Dataset {
             &src_ds.table_state.object_store,
             &target_store,
         )?;
-        #[cfg(all(test, unix))]
+        #[cfg(all(any(test, feature = "test-util"), unix))]
         let io_parallelism = if std::env::var_os("LANCE_RESUMABLE_DATASET_TEST_MARKER").is_some() {
             1
         } else {
@@ -3879,7 +3879,7 @@ impl Dataset {
                         &target_path,
                     )
                     .await?;
-                    #[cfg(all(test, unix))]
+                    #[cfg(all(any(test, feature = "test-util"), unix))]
                     if let Some(marker) = std::env::var_os("LANCE_RESUMABLE_DATASET_TEST_MARKER") {
                         std::fs::write(marker, relative_path.to_string())?;
                         std::future::pending::<()>().await;
