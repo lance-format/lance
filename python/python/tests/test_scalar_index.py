@@ -3314,6 +3314,33 @@ def test_fts_on_list_elements(tmp_path, list_type):
         )
 
 
+def test_fts_on_nested_text_lists(tmp_path):
+    captions = pa.array(
+        [
+            [["red apple", None], None, ["green"]],
+            [],
+            None,
+            [[None]],
+            [["green"], ["red berry"]],
+        ],
+        type=pa.list_(pa.large_list(pa.string())),
+    )
+    ds = lance.write_dataset(
+        pa.table({"id": range(len(captions)), "captions": captions}),
+        tmp_path,
+        max_rows_per_file=2,
+    )
+    unit = DocumentGranularity.LIST_ELEMENT
+    query = MatchQuery("red", "captions", document_granularity=unit)
+    ds.create_scalar_index("captions", "INVERTED", document_granularity=unit)
+
+    hits = ds.to_table(columns=["id"], full_text_query=query, fast_search=True)
+    assert sorted(zip(hits["id"].to_pylist(), hits["_doc_index"].to_pylist())) == [
+        (0, [0, 0]),
+        (4, [1, 0]),
+    ]
+
+
 def test_fts_fuzzy_query(tmp_path):
     data = pa.table(
         {
