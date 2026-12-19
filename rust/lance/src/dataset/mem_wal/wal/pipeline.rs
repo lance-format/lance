@@ -1262,6 +1262,9 @@ impl WalFlushLoop {
         }
 
         let is_primary = self.in_flight_puts.is_empty() && self.completed_puts.is_empty();
+        if !is_primary && self.speculative_deferred_until_put_completes {
+            return;
+        }
         let has_open_put_slot =
             self.uncommitted_position_span() < self.effective_max_in_flight() as u64;
         // When `K > 1` and a PUT slot is open right now, encode immediately so
