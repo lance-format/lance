@@ -10,7 +10,6 @@ import tempfile
 from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Tuple, Union
 
 import pyarrow as pa
-from tqdm.auto import tqdm
 
 from . import write_dataset
 from .dependencies import (
@@ -343,6 +342,8 @@ def compute_pq_codes(
     Tuple[Union[str, Path], List[str]]
         The absolute path of the pq codes dataset and shuffle buffers
     """
+    from tqdm.auto import tqdm
+
     from .torch.data import LanceDataset as TorchDataset
 
     torch.backends.cuda.matmul.allow_tf32 = allow_cuda_tf32
@@ -474,6 +475,8 @@ def compute_partitions(
     str
         The absolute path of the partition dataset.
     """
+    from tqdm.auto import tqdm
+
     from .torch import _to_device
     from .torch.data import LanceDataset as TorchDataset
 
@@ -671,6 +674,8 @@ def one_pass_assign_ivf_pq_on_accelerator(
     str
         The absolute path of the ivfpq codes dataset, as precomputed partition buffers.
     """
+    from tqdm.auto import tqdm
+
     from .torch import _to_device
     from .torch.data import LanceDataset as TorchDataset
 
