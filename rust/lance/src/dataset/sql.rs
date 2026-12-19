@@ -21,8 +21,9 @@ use datafusion::sql::{
     parser::Statement as DFStatement,
     planner::{IdentNormalizer, object_name_to_table_reference},
     sqlparser::ast::{
-        ExcludeSelectItem, Expr, GroupByExpr, Ident, ObjectName, ObjectNamePart, Query, SelectItem,
-        SetExpr, Statement, TableFactor, VisitMut, VisitorMut, With,
+        ExcludeSelectItem, Expr, GroupByExpr, Ident, ObjectName, ObjectNamePart, Query, Select,
+        SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableAlias, TableFactor,
+        VisitMut, VisitorMut, WildcardAdditionalOptions,
     },
 };
 use futures::TryStreamExt;
@@ -314,8 +315,8 @@ impl SqlQueryBuilder {
             );
             Ok::<_, DataFusionError>(())
         };
-        let provider = make_provider(false, false);
-        register_dataset(&provider)?;
+        let data_provider = make_provider(false, false);
+        register_dataset(&data_provider)?;
         // Register the extra tables, keeping the LAST provider for a name registered more than once (registering
         // the same name into the context twice would otherwise error). Iterate in reverse and skip names already
         // registered, so a later duplicate wins.
@@ -352,7 +353,7 @@ impl SqlQueryBuilder {
             // operation inputs before we can check whether appending them is safe.
             let base_plan = state.statement_to_plan(statement.clone()).await;
             match base_plan {
-                Ok(plan) if !safe_to_inject_system_columns(&plan, &columns, &provider) => plan,
+                Ok(plan) if !safe_to_inject_system_columns(&plan, &columns, &data_provider) => plan,
                 base_plan => {
                     // Use the system fields for row-preserving queries. Also try
                     // this schema when the base query cannot plan (e.g. it
@@ -361,19 +362,17 @@ impl SqlQueryBuilder {
                     let provider = make_provider(self.with_row_id, self.with_row_addr);
                     register_dataset(&provider)?;
                     let state = ctx.state();
-                    if base_plan.is_err() {
-                        protect_direct_wildcards(
-                            &mut statement,
-                            &columns,
-                            state.config_options().sql_parser.enable_ident_normalization,
-                            |table| {
-                                table.clone().resolve(
-                                    &catalog_options.default_catalog,
-                                    &catalog_options.default_schema,
-                                ) == dataset_table
-                            },
-                        );
-                    }
+                    protect_implicit_wildcards(
+                        &mut statement,
+                        &columns,
+                        state.config_options().sql_parser.enable_ident_normalization,
+                        |table| {
+                            table.clone().resolve(
+                                &catalog_options.default_catalog,
+                                &catalog_options.default_schema,
+                            ) == dataset_table
+                        },
+                    );
                     let mut projected = statement.clone();
                     match state.statement_to_plan(statement).await {
                         Ok(plan) => {
@@ -439,174 +438,308 @@ fn subquery_projects_system_columns(plan: &LogicalPlan, columns: &[(bool, &str)]
     !matches!(traversal, Ok(TreeNodeRecursion::Continue))
 }
 
-/// Keep explicitly referenced system columns in scope when the data-only
-/// plan cannot resolve them. A wildcard over the directly registered dataset
-/// must not implicitly project those columns in a deduplication or set
-/// operation. Visit all query scopes, without assuming lineage through joins
-/// or treating CTE fields as fields of the registered dataset.
-fn protect_direct_wildcards(
+/// Track which dataset metadata fields a wildcard implicitly projects, not
+/// merely which outputs have system-like names. Keep the fields available for
+/// explicit SQL references. Exclude them only from wildcards that feed
+/// DISTINCT, grouping, set operations, or an expression subquery's output.
+fn protect_implicit_wildcards(
     statement: &mut DFStatement,
     columns: &[(bool, &str)],
     normalize_idents: bool,
     is_dataset: impl Fn(&TableReference) -> bool,
 ) {
-    struct WildcardProtector<'a, F> {
+    // The bit positions match the enabled columns in SqlQueryBuilder.
+    type ImplicitColumns = u8;
+
+    struct Source {
+        qualifier: Option<TableReference>,
+        implicit: ImplicitColumns,
+    }
+
+    struct Wildcards<'a, F> {
         columns: &'a [(bool, &'a str)],
+        dataset_columns: ImplicitColumns,
         normalize_idents: bool,
         is_dataset: F,
-        visible_ctes: Vec<String>,
-        query_scopes: Vec<(Option<With>, usize)>,
+        ctes: Vec<(String, ImplicitColumns)>,
     }
 
-    impl<F: Fn(&TableReference) -> bool> WildcardProtector<'_, F> {
-        fn protect(&mut self, body: &mut SetExpr, in_set_operation: bool) {
-            match body {
-                SetExpr::Query(query) if in_set_operation => {
-                    // A parenthesized operand is still a set-operation input.
-                    // It will also be visited independently as a query later.
-                    let previous_ctes = self.visible_ctes.len();
-                    if let Some(with) = &query.with {
-                        let normalizer = IdentNormalizer::new(self.normalize_idents);
-                        self.visible_ctes.extend(
-                            with.cte_tables
-                                .iter()
-                                .map(|cte| normalizer.normalize(cte.alias.name.clone())),
-                        );
-                    }
-                    self.protect(&mut query.body, true);
-                    self.visible_ctes.truncate(previous_ctes);
-                }
-                SetExpr::SetOperation { left, right, .. } => {
-                    self.protect(left, true);
-                    self.protect(right, true);
-                }
-                SetExpr::Select(select)
-                    if in_set_operation
-                        || select.distinct.is_some()
-                        || !matches!(&select.group_by, GroupByExpr::Expressions(exprs, _) if exprs.is_empty()) =>
-                {
-                    let [from] = select.from.as_slice() else {
-                        return;
-                    };
-                    let TableFactor::Table {
-                        name,
-                        args: None,
-                        alias,
-                        ..
-                    } = &from.relation
-                    else {
-                        return;
-                    };
-                    if !from.joins.is_empty()
-                        || alias
-                            .as_ref()
-                            .is_some_and(|alias| !alias.columns.is_empty())
-                    {
-                        return;
-                    }
-                    let Ok(table) =
-                        object_name_to_table_reference(name.clone(), self.normalize_idents)
-                    else {
-                        return;
-                    };
-                    // DataFusion looks up CTEs by normalized TableReference text
-                    // before checking the registered providers.
-                    if self.visible_ctes.contains(&table.to_string()) || !(self.is_dataset)(&table)
-                    {
-                        return;
-                    }
-                    for item in &mut select.projection {
-                        let (SelectItem::Wildcard(options)
-                        | SelectItem::QualifiedWildcard(_, options)) = item
-                        else {
-                            continue;
-                        };
-                        let mut excluded = match options.opt_exclude.take() {
-                            None => Vec::new(),
-                            Some(ExcludeSelectItem::Single(name)) => vec![name],
-                            Some(ExcludeSelectItem::Multiple(names)) => names,
-                        };
-                        for &(enabled, name) in self.columns {
-                            // DataFusion expands EXCLUDE/EXCEPT before applying
-                            // REPLACE. Keep explicit targets in the expansion;
-                            // only implicit metadata should be excluded here.
-                            if enabled
-                                && !options.opt_replace.as_ref().is_some_and(|replace| {
-                                    replace
-                                        .items
-                                        .iter()
-                                        .any(|item| item.column_name.value == name)
-                                })
-                                && !excluded.iter().any(|object| {
-                                    matches!(object.0.as_slice(), [part] if part.as_ident()
-                                        .is_some_and(|ident| ident_matches(ident, name)))
-                                })
-                                && !options.opt_except.as_ref().is_some_and(|except| {
-                                    std::iter::once(&except.first_element)
-                                        .chain(&except.additional_elements)
-                                        .any(|ident| ident_matches(ident, name))
-                                })
-                            {
-                                excluded.push(ObjectName(vec![ObjectNamePart::Identifier(
-                                    Ident::new(name),
-                                )]));
-                            }
-                        }
-                        if !excluded.is_empty() {
-                            options.opt_exclude = Some(ExcludeSelectItem::Multiple(excluded));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
+    struct Expressions<'a, 'b, F> {
+        wildcards: &'a mut Wildcards<'b, F>,
+        // rewrite_query walks the first query and its children with lexical
+        // scope; do not also rewrite those children during the AST visit.
+        depth: usize,
     }
 
-    impl<F: Fn(&TableReference) -> bool> VisitorMut for WildcardProtector<'_, F> {
+    impl<F: Fn(&TableReference) -> bool> VisitorMut for Expressions<'_, '_, F> {
         type Break = Infallible;
 
         fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
-            let previous_ctes = self.visible_ctes.len();
-            // Visit WITH definitions in declaration order, as DataFusion does.
-            // Taking WITH temporarily avoids revisiting them with the scope
-            // of the query body, where every definition is already visible.
-            let mut with = query.with.take();
-            if let Some(with) = &mut with {
-                let normalizer = IdentNormalizer::new(self.normalize_idents);
-                for cte in &mut with.cte_tables {
-                    let alias = normalizer.normalize(cte.alias.name.clone());
-                    let before_definition = self.visible_ctes.len();
-                    if with.recursive {
-                        self.visible_ctes.push(alias.clone());
-                    }
-                    let _ = cte.query.visit(self);
-                    self.visible_ctes.truncate(before_definition);
-                    self.visible_ctes.push(alias);
-                }
+            if self.depth == 0 {
+                self.wildcards.rewrite_query(query, true);
             }
-            self.protect(&mut query.body, false);
-            self.query_scopes.push((with, previous_ctes));
+            self.depth += 1;
             ControlFlow::Continue(())
         }
 
-        fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
-            let (with, previous_ctes) = self.query_scopes.pop().unwrap();
-            query.with = with;
-            self.visible_ctes.truncate(previous_ctes);
+        fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<Self::Break> {
+            self.depth -= 1;
             ControlFlow::Continue(())
+        }
+    }
+
+    impl<F: Fn(&TableReference) -> bool> Wildcards<'_, F> {
+        fn rewrite_query(&mut self, query: &mut Query, protect_output: bool) -> ImplicitColumns {
+            let previous_ctes = self.ctes.len();
+            if let Some(with) = &mut query.with {
+                // Match DataFusion's declaration order for lexical CTE scope.
+                let normalizer = IdentNormalizer::new(self.normalize_idents);
+                for cte in &mut with.cte_tables {
+                    let alias = normalizer.normalize(cte.alias.name.clone());
+                    let before_definition = self.ctes.len();
+                    if with.recursive {
+                        // Recursive work-table fields are not dataset metadata.
+                        self.ctes.push((alias.clone(), 0));
+                    }
+                    let implicit = self.rewrite_query(&mut cte.query, false);
+                    self.ctes.truncate(before_definition);
+                    self.ctes.push((
+                        alias,
+                        if cte.alias.columns.is_empty() {
+                            implicit
+                        } else {
+                            0
+                        },
+                    ));
+                }
+            }
+            let implicit = self.rewrite_set(&mut query.body, protect_output);
+            self.rewrite_expressions(&mut query.order_by);
+            self.rewrite_expressions(&mut query.limit_clause);
+            self.ctes.truncate(previous_ctes);
+            implicit
+        }
+
+        fn rewrite_expressions(&mut self, nodes: &mut impl VisitMut) {
+            let _ = nodes.visit(&mut Expressions {
+                wildcards: self,
+                depth: 0,
+            });
+        }
+
+        fn rewrite_set(&mut self, body: &mut SetExpr, protect_output: bool) -> ImplicitColumns {
+            match body {
+                SetExpr::Query(query) => self.rewrite_query(query, protect_output),
+                SetExpr::SetOperation { left, right, .. } => {
+                    self.rewrite_set(left, true);
+                    self.rewrite_set(right, true);
+                    0
+                }
+                SetExpr::Select(select) => self.rewrite_select(select, protect_output),
+                _ => {
+                    self.rewrite_expressions(body);
+                    0
+                }
+            }
+        }
+
+        fn rewrite_select(&mut self, select: &mut Select, protect_output: bool) -> ImplicitColumns {
+            let protect_output = protect_output
+                || select.distinct.is_some()
+                || !matches!(&select.group_by, GroupByExpr::Expressions(exprs, _) if exprs.is_empty());
+            let mut from = std::mem::take(&mut select.from);
+            let main = match from.as_mut_slice() {
+                [entry] if entry.joins.is_empty() => Some(self.source(&mut entry.relation)),
+                entries => {
+                    // Visit nested query scopes, but a multi-input wildcard
+                    // has join-dependent lineage, so do not change its output.
+                    for entry in entries {
+                        self.source(&mut entry.relation);
+                        for join in &mut entry.joins {
+                            self.source(&mut join.relation);
+                            self.rewrite_expressions(&mut join.join_operator);
+                        }
+                    }
+                    None
+                }
+            };
+            self.rewrite_expressions(select);
+            select.from = from;
+
+            let Some(source) = main else {
+                return 0;
+            };
+            let mut implicit_output = 0;
+            for item in &mut select.projection {
+                let options = match item {
+                    SelectItem::Wildcard(options) => options,
+                    SelectItem::QualifiedWildcard(
+                        SelectItemQualifiedWildcardKind::ObjectName(name),
+                        options,
+                    ) if object_name_to_table_reference(name.clone(), self.normalize_idents)
+                        .ok()
+                        .zip(source.qualifier.as_ref())
+                        .is_some_and(|(name, qualifier)| name.resolved_eq(qualifier)) =>
+                    {
+                        options
+                    }
+                    _ => continue,
+                };
+                implicit_output |= self.wildcard(options, source.implicit, protect_output);
+            }
+            implicit_output
+        }
+
+        fn source(&mut self, relation: &mut TableFactor) -> Source {
+            match relation {
+                TableFactor::Table {
+                    name,
+                    alias,
+                    args: None,
+                    ..
+                } => {
+                    let qualifier =
+                        object_name_to_table_reference(name.clone(), self.normalize_idents).ok();
+                    let implicit = qualifier.as_ref().map_or(0, |table| {
+                        let name = table.to_string();
+                        if let Some((_, implicit)) =
+                            self.ctes.iter().rev().find(|(cte, _)| *cte == name)
+                        {
+                            *implicit
+                        } else if (self.is_dataset)(table) {
+                            self.dataset_columns
+                        } else {
+                            0
+                        }
+                    });
+                    self.aliased_source(qualifier, alias.as_ref(), implicit)
+                }
+                TableFactor::Derived {
+                    subquery, alias, ..
+                } => {
+                    let implicit = self.rewrite_query(subquery, false);
+                    self.aliased_source(None, alias.as_ref(), implicit)
+                }
+                TableFactor::NestedJoin {
+                    table_with_joins,
+                    alias,
+                } => {
+                    let source = self.source(&mut table_with_joins.relation);
+                    for join in &mut table_with_joins.joins {
+                        self.source(&mut join.relation);
+                        self.rewrite_expressions(&mut join.join_operator);
+                    }
+                    if table_with_joins.joins.is_empty() {
+                        self.aliased_source(source.qualifier, alias.as_ref(), source.implicit)
+                    } else {
+                        self.aliased_source(None, alias.as_ref(), 0)
+                    }
+                }
+                _ => {
+                    self.rewrite_expressions(relation);
+                    Source {
+                        qualifier: None,
+                        implicit: 0,
+                    }
+                }
+            }
+        }
+
+        fn aliased_source(
+            &self,
+            qualifier: Option<TableReference>,
+            alias: Option<&TableAlias>,
+            implicit: ImplicitColumns,
+        ) -> Source {
+            match alias {
+                None => Source {
+                    qualifier,
+                    implicit,
+                },
+                Some(alias) => Source {
+                    qualifier: Some(TableReference::bare(
+                        IdentNormalizer::new(self.normalize_idents).normalize(alias.name.clone()),
+                    )),
+                    // An explicit output-column list supplies its own names.
+                    implicit: if alias.columns.is_empty() {
+                        implicit
+                    } else {
+                        0
+                    },
+                },
+            }
+        }
+
+        fn wildcard(
+            &self,
+            options: &mut WildcardAdditionalOptions,
+            implicit: ImplicitColumns,
+            protect_output: bool,
+        ) -> ImplicitColumns {
+            if implicit == 0 {
+                return 0;
+            }
+            let mut excluded = match options.opt_exclude.take() {
+                None => Vec::new(),
+                Some(ExcludeSelectItem::Single(name)) => vec![name],
+                Some(ExcludeSelectItem::Multiple(names)) => names,
+            };
+            let mut output = 0;
+            for (index, &(_, name)) in self.columns.iter().enumerate() {
+                let bit = 1 << index;
+                // DataFusion applies EXCLUDE/EXCEPT before REPLACE. An explicit
+                // replacement target is not an implicit metadata output.
+                if implicit & bit == 0
+                    || options.opt_replace.as_ref().is_some_and(|replace| {
+                        replace
+                            .items
+                            .iter()
+                            .any(|item| item.column_name.value == name)
+                    })
+                    || excluded.iter().any(|object| {
+                        matches!(object.0.as_slice(), [part] if part.as_ident()
+                            .is_some_and(|ident| ident_matches(ident, name)))
+                    })
+                    || options.opt_except.as_ref().is_some_and(|except| {
+                        std::iter::once(&except.first_element)
+                            .chain(&except.additional_elements)
+                            .any(|ident| ident_matches(ident, name))
+                    })
+                {
+                    continue;
+                }
+                if protect_output {
+                    excluded.push(ObjectName(vec![ObjectNamePart::Identifier(Ident::new(
+                        name,
+                    ))]));
+                } else {
+                    output |= bit;
+                }
+            }
+            if !excluded.is_empty() {
+                options.opt_exclude = Some(ExcludeSelectItem::Multiple(excluded));
+            }
+            output
         }
     }
 
     if let DFStatement::Statement(statement) = statement
-        && matches!(statement.as_ref(), Statement::Query(_))
+        && let Statement::Query(query) = statement.as_mut()
     {
-        let _ = statement.visit(&mut WildcardProtector {
+        let dataset_columns = columns
+            .iter()
+            .enumerate()
+            .fold(0, |mask, (index, &(enabled, _))| {
+                mask | (u8::from(enabled) << index)
+            });
+        Wildcards {
             columns,
+            dataset_columns,
             normalize_idents,
             is_dataset,
-            visible_ctes: Vec::new(),
-            query_scopes: Vec::new(),
-        });
+            ctes: Vec::new(),
+        }
+        .rewrite_query(query, false);
     }
 }
 
@@ -1340,6 +1473,209 @@ mod tests {
         assert_eq!(
             result[0]["base_count"].as_primitive::<Int64Type>().value(0),
             2
+        );
+    }
+
+    async fn provenance_dataset(ids: Vec<i32>) -> Dataset {
+        let batch = ids_batch(ids);
+        let schema = batch.schema();
+        let input = arrow_array::RecordBatchIterator::new([Ok(batch)], schema);
+        Dataset::write(input, "memory://", None).await.unwrap()
+    }
+
+    #[rstest]
+    #[case::derived_distinct(
+        "SELECT DISTINCT * FROM (SELECT * FROM dataset WHERE {filter}) d ORDER BY id"
+    )]
+    #[case::nested_qualified(
+        "SELECT DISTINCT q.* FROM (SELECT d.* FROM (SELECT * FROM dataset WHERE {filter}) d) q ORDER BY id"
+    )]
+    #[case::derived_set(
+        "SELECT * FROM (SELECT * FROM dataset WHERE {filter}) d UNION SELECT id FROM dataset WHERE id < 3 ORDER BY id"
+    )]
+    #[case::cte_projection_lineage(
+        "WITH a AS (SELECT * FROM dataset WHERE {filter}), b AS (SELECT a.* FROM a) SELECT DISTINCT * FROM b ORDER BY id"
+    )]
+    #[case::derived_union_all(
+        "SELECT * FROM (SELECT * FROM dataset WHERE {filter}) d UNION ALL SELECT id FROM dataset WHERE id < 3 ORDER BY id"
+    )]
+    #[case::derived_intersect(
+        "SELECT * FROM (SELECT * FROM dataset WHERE {filter}) d INTERSECT SELECT id FROM dataset WHERE id < 3 ORDER BY id"
+    )]
+    #[case::derived_except(
+        "SELECT * FROM (SELECT * FROM dataset WHERE {filter}) d EXCEPT SELECT id FROM dataset WHERE id = 3 ORDER BY id"
+    )]
+    #[case::derived_group_by_all(
+        "SELECT * FROM (SELECT * FROM dataset WHERE {filter}) d GROUP BY ALL ORDER BY id"
+    )]
+    #[tokio::test]
+    async fn test_sql_provenance_review_derived_wildcards(
+        #[case] sql: &str,
+        #[values((false, false), (true, false), (false, true), (true, true))] flags: (bool, bool),
+    ) {
+        let ds = provenance_dataset(vec![1, 1, 2, 3]).await;
+        let filter = match flags {
+            (false, false) => "id <= 2",
+            (true, false) => "_rowid < 3",
+            (false, true) => "_rowaddr < 3",
+            (true, true) => "_rowid < 3 AND _rowaddr < 3",
+        };
+        let query = sql.replace("{filter}", filter);
+        let result = ds
+            .sql(&query)
+            .with_row_id(flags.0)
+            .with_row_addr(flags.1)
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        let expected: &[i32] = if sql.contains("UNION ALL") {
+            &[1, 1, 1, 1, 2, 2]
+        } else {
+            &[1, 2]
+        };
+        assert_eq!(collect_ids(&result), expected);
+        assert_eq!(result[0].schema().field_names(), ["id"]);
+    }
+
+    #[rstest]
+    #[case::explicit_outer(
+        "SELECT DISTINCT *, d._rowid AS chosen FROM (SELECT * FROM dataset WHERE _rowid < 3) d ORDER BY chosen",
+        "_rowid",
+        "chosen"
+    )]
+    #[case::explicit_inner(
+        "SELECT DISTINCT * FROM (SELECT id, _rowid FROM dataset WHERE _rowid < 3) d ORDER BY _rowid",
+        "_rowid",
+        "_rowid"
+    )]
+    #[case::explicit_inner_alias(
+        "SELECT DISTINCT * FROM (SELECT id, _rowaddr AS chosen FROM dataset WHERE _rowaddr < 3) d ORDER BY chosen",
+        "_rowaddr",
+        "chosen"
+    )]
+    #[tokio::test]
+    async fn test_sql_provenance_review_explicit_derived_columns(
+        #[case] sql: &str,
+        #[case] source: &str,
+        #[case] output: &str,
+    ) {
+        let ds = provenance_dataset(vec![1, 1, 2, 3]).await;
+        let result = ds
+            .sql(sql)
+            .with_row_id(source == "_rowid")
+            .with_row_addr(true)
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        assert_eq!(collect_ids(&result), [1, 1, 2]);
+        assert_eq!(result[0].schema().field_names(), ["id", output]);
+        assert_eq!(
+            result[0][output]
+                .as_primitive::<UInt64Type>()
+                .values()
+                .as_ref(),
+            &[0, 1, 2]
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_sql_provenance_review_row_preserving_derived_wildcard(
+        #[values((false, false), (true, false), (false, true), (true, true))] flags: (bool, bool),
+    ) {
+        let ds = provenance_dataset(vec![1, 1, 2, 3]).await;
+        let filter = match flags {
+            (false, false) => "id < 3",
+            (true, false) => "_rowid < 3",
+            (false, true) => "_rowaddr < 3",
+            (true, true) => "_rowid < 3 AND _rowaddr < 3",
+        };
+        let result = ds
+            .sql(&format!(
+                "SELECT d.* FROM (SELECT * FROM dataset WHERE {filter}) d ORDER BY id"
+            ))
+            .with_row_id(flags.0)
+            .with_row_addr(flags.1)
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        assert_eq!(collect_ids(&result), [1, 1, 2]);
+        let mut fields = vec!["id"];
+        for (enabled, name) in [(flags.0, ROW_ID), (flags.1, ROW_ADDR)] {
+            if enabled {
+                fields.push(name);
+                let mut values: Vec<_> = result
+                    .iter()
+                    .flat_map(|batch| batch[name].as_primitive::<UInt64Type>().values().to_vec())
+                    .collect();
+                values.sort_unstable();
+                assert_eq!(values, [0, 1, 2]);
+            }
+        }
+        assert_eq!(result[0].schema().field_names(), fields);
+    }
+
+    #[tokio::test]
+    async fn test_sql_provenance_review_derived_replace_exclude() {
+        let ds = provenance_dataset(vec![1, 1, 2, 3]).await;
+        let result = ds
+            .sql(
+                "SELECT DISTINCT d.* REPLACE (CAST(id + 10 AS INT) AS id) FROM \
+             (SELECT * EXCLUDE (_rowaddr) REPLACE (42 AS _rowid) FROM dataset WHERE _rowid < 3) d \
+             ORDER BY id",
+            )
+            .with_row_id(true)
+            .with_row_addr(true)
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        assert_eq!(result[0].schema().field_names(), ["id", "_rowid"]);
+        assert_eq!(collect_ids(&result), [11, 12]);
+        assert_eq!(
+            result[0]["_rowid"]
+                .as_primitive::<Int64Type>()
+                .values()
+                .as_ref(),
+            &[42, 42]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sql_provenance_review_derived_order_alias_and_limit() {
+        let ds = provenance_dataset(vec![1, 1, 2, 3]).await;
+        let result = ds
+            .sql(
+                "SELECT DISTINCT d.*, -d.id AS rank FROM \
+             (SELECT * FROM dataset WHERE _rowid < 3) d ORDER BY rank LIMIT 2",
+            )
+            .with_row_id(true)
+            .with_row_addr(true)
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        assert_eq!(result[0].schema().field_names(), ["id", "rank"]);
+        assert_eq!(collect_ids(&result), [2, 1]);
+        assert_eq!(
+            result[0]["rank"]
+                .as_primitive::<Int32Type>()
+                .values()
+                .as_ref(),
+            &[-2, -1]
         );
     }
 
