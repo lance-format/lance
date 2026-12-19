@@ -396,6 +396,22 @@ pub(super) async fn read_listed_manifest<'p>(
     }
 }
 
+impl CleanupInspection {
+    fn expire_manifest(&mut self, mut location: ManifestLocation) {
+        if let Some(identity) = location.identity.take() {
+            self.retired_records.insert(location.version, identity);
+        }
+        self.old_manifests.insert(
+            location.path.clone(),
+            ExpiredManifest {
+                version: location.version,
+                size_bytes: location.size,
+                cache_location: Some(location),
+            },
+        );
+    }
+}
+
 impl<'a> CleanupTask<'a> {
     /// The commit `KeepOne` ages are measured from.
     pub(super) async fn resolve_thinning_anchor(&self) -> Result<ThinningAnchor> {
@@ -618,18 +634,7 @@ impl<'a> CleanupTask<'a> {
             && expiry.is_expired_by_version(location.version)
         {
             let mut inspection = inspection.lock().unwrap();
-            inspection.old_manifests.insert(
-                location.path.clone(),
-                ExpiredManifest {
-                    version: location.version,
-                    size_bytes: location.size,
-                },
-            );
-            if let Some(identity) = location.identity {
-                inspection
-                    .retired_records
-                    .insert(location.version, identity);
-            }
+            inspection.expire_manifest(location);
             // The commit time stays unknown, which is safe because `delete_unverified`
             // lists without a cutoff.
             telemetry::record_manifest("skipped");
@@ -774,18 +779,10 @@ impl<'a> CleanupTask<'a> {
             &mut inspection,
         )?;
         if !in_working_set {
-            inspection.old_manifests.insert(
-                location.path.clone(),
-                ExpiredManifest {
-                    version,
-                    // Carried from the listing so the delete phase need not HEAD
-                    // every manifest just to report bytes removed.
-                    size_bytes: location.size,
-                },
-            );
-            if let Some(identity) = location.identity.clone() {
-                inspection.retired_records.insert(version, identity);
-            }
+            inspection.expire_manifest(ManifestLocation {
+                version,
+                ..location
+            });
             match inspection.latest_deleted_manifest_time {
                 Some(ts) if commit_ts <= ts => {}
                 _ => inspection.latest_deleted_manifest_time = Some(commit_ts),

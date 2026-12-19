@@ -41,6 +41,7 @@
 //! happening at the same time)
 
 mod branches;
+mod cache_reclamation;
 mod deletion;
 pub mod distributed;
 mod expiry;
@@ -467,6 +468,9 @@ struct CleanupTask<'a> {
 #[derive(Clone, Debug)]
 struct ExpiredManifest {
     version: u64,
+    // Distributed delete records lack the listing's ETag, so only local
+    // cleanup can reconstruct the exact session cache keys.
+    cache_location: Option<ManifestLocation>,
     /// Size from the manifest listing. `None` means it must be fetched before it can
     /// be counted in `RemovalStats::bytes_removed`.
     size_bytes: Option<u64>,

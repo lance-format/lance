@@ -36,7 +36,7 @@ use crate::{
     index::vector::VectorIndexParams,
     session::Session,
 };
-use all_asserts::assert_gt;
+use all_asserts::{assert_gt, assert_lt};
 use arrow::compute;
 use arrow_array::{
     Int32Array, RecordBatch, RecordBatchIterator, RecordBatchReader, UInt64Array, types::Int32Type,
@@ -81,6 +81,8 @@ mod base_paths;
 mod branch_lineage;
 
 mod branch_source;
+
+mod cache_reclamation;
 
 mod concurrency;
 
