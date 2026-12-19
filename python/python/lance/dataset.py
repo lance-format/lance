@@ -2963,7 +2963,8 @@ class LanceDataset(pa.dataset.Dataset):
                 Whether the column should be nullable. If not specified, the column
                 nullability is not changed. A non-nullable column can always be made
                 nullable. A nullable column can be made non-nullable only if it
-                contains no NULL values; otherwise an error is raised.
+                contains no NULL values; otherwise an error is raised. A NULL
+                enclosing struct does not count as a NULL in a nested field.
             - "data_type": pyarrow.DataType, optional
                 The new data type to cast the column to. If not specified, the column
                 data type is not changed.
