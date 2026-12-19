@@ -180,7 +180,10 @@ pub use compound::{
 };
 #[doc(hidden)]
 pub use cross_column::{
-    cross_column_compound_search, cross_column_compound_search_with_stable_row_ids,
+    CrossColumnScorerOverride, cross_column_compound_search,
+    cross_column_compound_search_prepared_leaves, cross_column_compound_search_with_base_scorers,
+    cross_column_compound_search_with_stable_row_ids,
+    cross_column_compound_search_with_stable_row_ids_and_override,
 };
 use datafusion_execution::SendableRecordBatchStream;
 use documents::DocumentRemapping;
