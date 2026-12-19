@@ -802,6 +802,7 @@ class _Dataset:
         delete_concurrency: Optional[int] = None,
         keep_one_micros: Optional[Tuple[int, int]] = None,
         policy_json: Optional[str] = None,
+        unverified_min_age: Optional[timedelta] = None,
     ) -> CleanupStats: ...
     def explain_cleanup_old_versions(
         self,
@@ -815,6 +816,7 @@ class _Dataset:
         max_files: int = 1000,
         keep_one_micros: Optional[Tuple[int, int]] = None,
         policy_json: Optional[str] = None,
+        unverified_min_age: Optional[timedelta] = None,
     ) -> CleanupExplanation: ...
     def get_version(self, tag: str) -> int: ...
     # Tag operations
