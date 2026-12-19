@@ -772,14 +772,21 @@ async fn test_table_name_with_path_escaped_characters(
 /// Releases before the provider-derived table path wrote the markers of `t[1]`
 /// to `t%5B1%5D.lance`. A table declared there before an upgrade must stay
 /// declared: it exists, cannot be declared again, and is gone after a drop,
-/// which leaves other files under the legacy name alone.
+/// which leaves other files under the legacy name alone. With only the marker
+/// there, as 15.0.0 leaves it, the drop leaves an empty directory that must not
+/// be listed as a table.
+#[rstest]
+#[case::marker_only(false)]
+#[case::with_other_files(true)]
 #[tokio::test]
-async fn test_table_declared_by_an_earlier_release_stays_declared() {
+async fn test_table_declared_by_an_earlier_release_stays_declared(#[case] other_files: bool) {
     let temp_dir = TempStdDir::default();
     let legacy_dir = temp_dir.join("t%5B1%5D.lance");
     std::fs::create_dir_all(&legacy_dir).unwrap();
     std::fs::write(legacy_dir.join(".lance-reserved"), b"").unwrap();
-    std::fs::write(legacy_dir.join("sentinel"), b"keep").unwrap();
+    if other_files {
+        std::fs::write(legacy_dir.join("sentinel"), b"keep").unwrap();
+    }
 
     let namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
         .session(Arc::new(Session::default()))
@@ -811,7 +818,16 @@ async fn test_table_declared_by_an_earlier_release_stays_declared() {
     namespace.drop_table(drop_request).await.unwrap();
     assert!(namespace.table_exists(exists_request).await.is_err());
     assert!(!legacy_dir.join(".lance-reserved").exists());
-    assert_eq!(std::fs::read(legacy_dir.join("sentinel")).unwrap(), b"keep");
+
+    let mut list_request = ListTablesRequest::new();
+    list_request.id = Some(vec![]);
+    let tables = namespace.list_tables(list_request).await.unwrap().tables;
+    if other_files {
+        assert_eq!(std::fs::read(legacy_dir.join("sentinel")).unwrap(), b"keep");
+        assert_eq!(tables, vec!["t%5B1%5D".to_string()]);
+    } else {
+        assert!(tables.is_empty(), "{tables:?}");
+    }
 }
 
 /// A relative root resolves against the current directory each time it is
