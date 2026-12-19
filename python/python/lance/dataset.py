@@ -4306,8 +4306,10 @@ class LanceDataset(pa.dataset.Dataset):
                     raise TypeError(f"NGRAM index column {column} must be a string")
             elif index_type in ["INVERTED", "FTS"]:
                 value_type = field_type
-                if pa.types.is_list(field_type) or pa.types.is_large_list(field_type):
-                    value_type = field_type.value_type
+                while pa.types.is_list(value_type) or pa.types.is_large_list(
+                    value_type
+                ):
+                    value_type = value_type.value_type
                 if (
                     not pa.types.is_string(value_type)
                     and not pa.types.is_large_string(value_type)
