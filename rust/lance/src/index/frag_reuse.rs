@@ -6,7 +6,7 @@ use crate::index::frag_reuse_reader::{CoverageMembership, SegmentOwnership, Segm
 use crate::index::frag_reuse_v0_cache::{
     V0HistoryDigests, V0HistoryDigestsKey, v0_segment_cache_id,
 };
-use crate::index::loading::{DatasetIndexInternalExt, open_legacy_frag_reuse_index_from_metadata};
+use crate::index::loading::open_legacy_frag_reuse_index_from_metadata;
 use lance_core::Error;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
 use lance_core::deepsize::DeepSizeOf;

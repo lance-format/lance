@@ -1259,7 +1259,18 @@ async fn assert_legacy_metadata(dataset: &Dataset) -> Option<IndexMetadata> {
                 .unwrap();
         if let Some(fri) = fri {
             assert_eq!(fri.index_version, 0);
-            let (uuid, remapping) = resolved.unwrap();
+            let legacy = dataset
+                .open_frag_reuse_index(&NoOpMetricsCollector)
+                .await
+                .unwrap()
+                .unwrap();
+            let Some((uuid, remapping)) = resolved else {
+                // The v0 manifest can retain its entry after all address
+                // translations are cleared.
+                assert!(legacy.details.versions.is_empty());
+                assert!(legacy.is_empty());
+                continue;
+            };
             assert_eq!(
                 uuid,
                 super::super::frag_reuse::v0_cache_identity(dataset, fri)
@@ -1267,11 +1278,6 @@ async fn assert_legacy_metadata(dataset: &Dataset) -> Option<IndexMetadata> {
             let super::super::frag_reuse::ResolvedRemapping::V0 { remapper, .. } = remapping else {
                 panic!("V1 must use the synchronous remapper");
             };
-            let legacy = dataset
-                .open_frag_reuse_index(&NoOpMetricsCollector)
-                .await
-                .unwrap()
-                .unwrap();
             for version in &legacy.details.versions {
                 for group in &version.groups {
                     for source in &group.old_frags {
