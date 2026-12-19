@@ -73,10 +73,12 @@ const TARGET_DATA_FILE_KEY: &str = "mem_wal_target_data_file";
 const TARGET_CREATOR_EPOCH_KEY: &str = "mem_wal_target_creator_epoch";
 const TARGET_BATCH_CAPACITY_KEY: &str = "mem_wal_target_batch_capacity";
 /// Marks a WAL entry written by a writer with pipelined concurrent PUTs
-/// (`max_in_flight_puts > 1`). Replay skips `entry.writer_epoch < max_seen_epoch`
-/// only for entries carrying this marker so pre-upgrade `K = 1` writers during a
-/// rolling upgrade can never have an acknowledged entry silently dropped.
-const PIPELINED_PUT_KEY: &str = "mem_wal_pipelined";
+/// (`max_in_flight_puts > 1`), storing `v1:{writer_epoch}`. Replay skips
+/// `entry.writer_epoch < max_seen_epoch` only for entries carrying an exact
+/// `v1:{writer_epoch}` match (ignoring any unrelated pre-upgrade caller values
+/// without aborting decoding), so pre-upgrade `K = 1` writers during a rolling
+/// upgrade can never have an acknowledged entry dropped or fail decoding.
+const PIPELINED_PUT_KEY: &str = "lance:mem_wal:pipelined_put_epoch";
 
 /// Marks a WAL entry as a data-less fence sentinel (observability only;
 /// replay skips sentinels via their empty batch list).
@@ -2405,7 +2407,7 @@ pub(super) fn serialize_appender_batches_into(
     }
     metadata.insert(WRITER_EPOCH_KEY.to_string(), writer_epoch.to_string());
     if pipelined {
-        metadata.insert(PIPELINED_PUT_KEY.to_string(), "true".to_string());
+        metadata.insert(PIPELINED_PUT_KEY.to_string(), format!("v1:{writer_epoch}"));
     }
     if let Some(generation) = generation {
         metadata.insert(GENERATION_KEY.to_string(), generation.to_string());
@@ -2503,16 +2505,11 @@ fn deserialize_appender_batches(reader: impl std::io::Read) -> Result<DecodedEnt
                 WRITER_EPOCH_KEY, e
             ))
         })?;
-    let pipelined = match schema.metadata().get(PIPELINED_PUT_KEY) {
-        None => false,
-        Some(value) if value == "true" => true,
-        Some(value) => {
-            return Err(Error::io(format!(
-                "WAL entry has malformed {} metadata: {}",
-                PIPELINED_PUT_KEY, value
-            )));
-        }
-    };
+    let expected_pipelined = format!("v1:{writer_epoch}");
+    let pipelined = schema
+        .metadata()
+        .get(PIPELINED_PUT_KEY)
+        .is_some_and(|value| value == &expected_pipelined);
     let target = target_from_metadata(schema.metadata())?;
     let generation = schema
         .metadata()
@@ -2529,7 +2526,9 @@ fn deserialize_appender_batches(reader: impl std::io::Read) -> Result<DecodedEnt
     let mut clean_metadata = schema.metadata().clone();
     clean_metadata.remove(WRITER_EPOCH_KEY);
     clean_metadata.remove(GENERATION_KEY);
-    clean_metadata.remove(PIPELINED_PUT_KEY);
+    if pipelined {
+        clean_metadata.remove(PIPELINED_PUT_KEY);
+    }
     clean_metadata.remove(TARGET_GENERATION_KEY);
     clean_metadata.remove(TARGET_GENERATION_DIR_KEY);
     clean_metadata.remove(TARGET_DATA_FILE_KEY);
@@ -3844,10 +3843,11 @@ mod tests {
     #[test]
     fn an_entry_takes_its_generation_from_the_writer_not_the_batch() {
         // Built from the list so newly reserved keys are covered too.
-        let forged: std::collections::HashMap<String, String> = RESERVED_ENTRY_KEYS
+        let mut forged: std::collections::HashMap<String, String> = RESERVED_ENTRY_KEYS
             .iter()
             .map(|key| (key.to_string(), "0".to_string()))
             .collect();
+        forged.insert(PIPELINED_PUT_KEY.to_string(), "v1:7".to_string());
         let schema = Arc::new(Schema::new_with_metadata(
             create_test_schema().fields().to_vec(),
             forged,

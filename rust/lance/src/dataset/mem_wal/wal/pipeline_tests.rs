@@ -2669,8 +2669,31 @@ async fn test_rolling_upgrade_non_pipelined_entry_after_higher_epoch_sentinel_is
         )
         .await
         .unwrap();
+    // Construct a raw pre-upgrade Arrow IPC stream directly (bypassing the new
+    // serializer) whose caller metadata includes arbitrary values for both
+    // `mem_wal_pipelined=true` and `lance:mem_wal:pipelined_put_epoch=false`
+    // (a pre-upgrade writer did not reserve these keys). Decoding must neither
+    // error nor misclassify the entry as a pipelined orphan.
     let old_acked_batch = make_batch(&schema, 1, 5, 32);
-    let old_acked_bytes = serialize_appender_batches(&[old_acked_batch], e1, None, None).unwrap();
+    let mut legacy_meta = schema.metadata().clone();
+    legacy_meta.insert(super::WRITER_EPOCH_KEY.to_string(), e1.to_string());
+    legacy_meta.insert("mem_wal_pipelined".to_string(), "true".to_string());
+    legacy_meta.insert(
+        "lance:mem_wal:pipelined_put_epoch".to_string(),
+        "false".to_string(),
+    );
+    let legacy_ipc_schema = Arc::new(Schema::new_with_metadata(
+        schema.fields().to_vec(),
+        legacy_meta,
+    ));
+    let mut old_acked_bytes = Vec::new();
+    {
+        let mut ipc_writer =
+            arrow_ipc::writer::StreamWriter::try_new(&mut old_acked_bytes, &legacy_ipc_schema)
+                .unwrap();
+        ipc_writer.write(&old_acked_batch).unwrap();
+        ipc_writer.finish().unwrap();
+    }
     store
         .put(
             &wal_dir_old.clone().join(wal_entry_filename(2)),
@@ -2678,6 +2701,22 @@ async fn test_rolling_upgrade_non_pipelined_entry_after_higher_epoch_sentinel_is
         )
         .await
         .unwrap();
+
+    let legacy_tailer = WalTailer::new(Arc::clone(&store), base.clone(), dir_id, shard_old);
+    let legacy_decoded = legacy_tailer.read_entry(2).await.unwrap().unwrap();
+    assert!(
+        !legacy_decoded.pipelined,
+        "pre-upgrade IPC metadata with non-matching value must not be treated as pipelined"
+    );
+    assert_eq!(
+        legacy_decoded.batches[0]
+            .schema()
+            .metadata()
+            .get("lance:mem_wal:pipelined_put_epoch")
+            .map(String::as_str),
+        Some("false"),
+        "non-matching pre-upgrade caller metadata must round-trip without aborting decoding"
+    );
 
     let w3_old = ShardWriter::open(
         Arc::clone(&store),
@@ -2703,9 +2742,10 @@ async fn test_rolling_upgrade_non_pipelined_entry_after_higher_epoch_sentinel_is
     );
     w3_old.close().await.unwrap();
 
-    // Shard B: Same positions and epochs, EXCEPT pos=2 carries
-    // `mem_wal_pipelined = true` (from a K>1 pipelined writer). Epoch-3 replay
-    // MUST skip that unacknowledged pipelined orphan.
+    // Shard B: Same positions and epochs, EXCEPT pos=2 carries the exact
+    // writer-bound `lance:mem_wal:pipelined_put_epoch = v1:{epoch}` marker
+    // (from a K>1 pipelined writer). Epoch-3 replay MUST skip that
+    // unacknowledged pipelined orphan.
     let shard_pipe = Uuid::new_v4();
     let manifest_pipe = ShardManifestStore::new(Arc::clone(&store), &base, dir_id, shard_pipe, 0);
     let (pe1, _) = manifest_pipe.claim_epoch(0).await.unwrap();
