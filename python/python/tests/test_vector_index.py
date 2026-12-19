@@ -4129,6 +4129,36 @@ def test_drop_indices(indexed_dataset):
     assert len(results) == 15
 
 
+def test_partition_reader_keeps_index_snapshot(tmp_path):
+    points = np.array([[i, 0] for i in range(8)], dtype=np.float32)
+    ds = lance.write_dataset(
+        vec_to_table(points).append_column("id", pa.array(range(8))),
+        tmp_path,
+        max_rows_per_file=4,
+    )
+    ds.create_index("vector", "IVF_FLAT", num_partitions=1, ivf_centroids=points[[0]])
+    reader = VectorIndexReader(ds, "vector_idx")
+    before = reader.read_partition(0)
+    ds.create_index(
+        "vector",
+        "IVF_FLAT",
+        num_partitions=2,
+        ivf_centroids=points[[0, 7]],
+        replace=True,
+    )
+
+    assert reader.num_partitions() == 1
+    assert reader.read_partition(0).equals(before)
+    fresh = VectorIndexReader(ds, "vector_idx")
+    assert fresh.num_partitions() == 2
+    assert [fresh.read_partition(i).num_rows for i in range(2)] == [4, 4]
+    hits = ds.to_table(
+        columns=["id"],
+        nearest={"column": "vector", "q": points[0], "k": 2, "nprobes": 2},
+    )
+    assert set(hits["id"].to_pylist()) == {0, 1}
+
+
 def test_read_partition(indexed_dataset):
     idx_name = indexed_dataset.describe_indices()[0].name
     reader = VectorIndexReader(indexed_dataset, idx_name)
