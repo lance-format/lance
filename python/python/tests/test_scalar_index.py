@@ -9017,6 +9017,17 @@ def test_require_full_scalar_index_zonemap_nulls(tmp_path, bitmaps):
     assert ds.to_table(filter="v IS NOT NULL").equals(
         ds.to_table(filter="v IS NOT NULL", use_scalar_index=False)
     )
+    for fragment, bitmap in zip(ds.get_fragments(), bitmaps):
+        subset = dict(fragments=[fragment], filter="v IS NULL")
+        scan = ds.scanner(**subset, scalar_index_policy="require_full")
+        if bitmap:
+            assert scan.to_table().equals(
+                ds.scanner(**subset, use_scalar_index=False).to_table()
+            )
+        else:
+            with pytest.raises(ValueError, match="require_full.*exact"):
+                scan.explain_plan()
+
     strict = ds.scanner(filter="v IS NULL", scalar_index_policy="require_full")
     if all(bitmaps):
         assert strict.to_table().equals(expected)

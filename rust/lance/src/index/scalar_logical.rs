@@ -517,6 +517,13 @@ pub async fn open_named_scalar_index(
     open_scalar_index_segments(dataset, column, index_name, None, None, metrics).await
 }
 
+pub(super) fn segment_intersects_scope(index: &IndexMetadata, fragments: &RoaringBitmap) -> bool {
+    index
+        .fragment_bitmap
+        .as_ref()
+        .is_none_or(|coverage| !coverage.is_disjoint(fragments))
+}
+
 /// Open selected scalar index segments whose coverage intersects `fragments`.
 ///
 /// A `None` scope preserves the unscoped behavior for that dimension. UUID selection happens
@@ -534,12 +541,7 @@ pub async fn open_scalar_index_segments(
         indices.retain(|index| segment_uuids.contains(&index.uuid));
     }
     if let Some(fragments) = fragments {
-        indices.retain(|index| {
-            index
-                .fragment_bitmap
-                .as_ref()
-                .is_none_or(|coverage| coverage.intersection_len(fragments) > 0)
-        });
+        indices.retain(|index| segment_intersects_scope(index, fragments));
     }
     if metrics.records_index_segments() {
         metrics.record_index_segments(

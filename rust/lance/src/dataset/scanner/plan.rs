@@ -983,6 +983,9 @@ impl Scanner {
                 &derived_columns,
             )?)?;
             let (early_expr, late_expr) = self.split_row_offset_predicate(expr);
+            let fragment_scope = (self.scalar_index_policy == ScalarIndexPolicy::RequireFull
+                && self.fragments.is_some())
+            .then(|| self.get_fragments_as_bitmap());
             let index_info = self
                 .dataset
                 .scalar_index_info_for_filter(
@@ -990,6 +993,7 @@ impl Scanner {
                     self.scalar_index_selection
                         .as_ref()
                         .map(|selection| selection.segments.as_slice()),
+                    fragment_scope.as_ref(),
                     &self.ignored_scalar_index_names,
                     use_scalar_index,
                 )

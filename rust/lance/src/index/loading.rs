@@ -69,6 +69,7 @@ use crate::index::frag_reuse::{self, load_frag_reuse_index_details, open_frag_re
 use crate::index::frag_reuse_with_stable_row_ids::warn_about_indices_hidden_by_frag_reuse;
 use crate::index::mem_wal::open_mem_wal_index;
 use crate::index::scalar::{self, IndexDetails, fetch_index_details, list_element};
+use crate::index::scalar_logical::segment_intersects_scope;
 use crate::index::segment::{
     index_has_supported_field_dependencies, index_is_usable, index_type_is_known,
     segment_has_vector_details, unsupported_index_version,
@@ -713,6 +714,7 @@ async fn resolve_query_parsers(
     plugin_for: &impl Fn(&IndexDetails) -> Result<&dyn ScalarIndexPlugin>,
     mut pending: Vec<PendingQueryParser<'_>>,
     filter: Option<&Expr>,
+    fragment_scope: Option<&RoaringBitmap>,
     indexed_fields: &mut Vec<IndexedFieldParser>,
     fragment_bitmaps: &mut HashMap<(String, String), Option<RoaringBitmap>>,
 ) -> Result<()> {
@@ -768,7 +770,11 @@ async fn resolve_query_parsers(
     }
 
     for (position, pending) in pending.into_iter().enumerate() {
-        if !routed[position] {
+        // Domain agreement is a property of the whole logical index. Only
+        // segments execution will open can require a predicate recheck.
+        if !routed[position]
+            || fragment_scope.is_some_and(|scope| !segment_intersects_scope(pending.index, scope))
+        {
             continue;
         }
         // A name that states no domain may still have a segment whose plugin
@@ -914,6 +920,7 @@ impl Dataset {
         &self,
         expr: &Expr,
         selected_segments: Option<&[IndexMetadata]>,
+        fragment_scope: Option<&RoaringBitmap>,
         ignored_names: &HashSet<String>,
         use_scalar_index: bool,
     ) -> Result<ScalarIndexInfo> {
@@ -946,6 +953,7 @@ impl Dataset {
                     ignored_names,
                     IndexDetails::get_plugin,
                     Some(expr),
+                    fragment_scope,
                 )
                 .await;
         }
@@ -975,8 +983,14 @@ impl Dataset {
                 .difference(&referenced_names)
                 .map(|name| (*name).clone()),
         );
-        self.build_scalar_index_info(indices, &ignored, IndexDetails::get_plugin, Some(expr))
-            .await
+        self.build_scalar_index_info(
+            indices,
+            &ignored,
+            IndexDetails::get_plugin,
+            Some(expr),
+            fragment_scope,
+        )
+        .await
     }
 
     #[instrument(level = "trace", skip_all)]
@@ -1020,7 +1034,7 @@ impl Dataset {
         ignored_index_names: &HashSet<String>,
         plugin_for: impl Fn(&IndexDetails) -> Result<&dyn ScalarIndexPlugin>,
     ) -> Result<ScalarIndexInfo> {
-        self.build_scalar_index_info(indices, ignored_index_names, plugin_for, None)
+        self.build_scalar_index_info(indices, ignored_index_names, plugin_for, None, None)
             .await
     }
 
@@ -1030,6 +1044,7 @@ impl Dataset {
         ignored_index_names: &HashSet<String>,
         plugin_for: impl Fn(&IndexDetails) -> Result<&dyn ScalarIndexPlugin>,
         filter: Option<&Expr>,
+        fragment_scope: Option<&RoaringBitmap>,
     ) -> Result<ScalarIndexInfo> {
         let schema = self.schema();
         // Legacy V1 scans materialize index results in `MaterializeIndexExec`,
@@ -1183,6 +1198,7 @@ impl Dataset {
             &plugin_for,
             pending_parsers,
             filter,
+            fragment_scope,
             &mut indexed_fields,
             &mut fragment_bitmaps,
         )
