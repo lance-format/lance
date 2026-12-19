@@ -3809,6 +3809,7 @@ class LanceDataset(pa.dataset.Dataset):
         retain_versions: Optional[int] = None,
         *,
         delete_unverified: bool = False,
+        unverified_min_age: Optional[timedelta] = None,
         error_if_tagged_old_versions: bool = True,
         delete_rate_limit: Optional[int] = None,
         versions: Optional[List[int]] = None,
@@ -3853,10 +3854,8 @@ class LanceDataset(pa.dataset.Dataset):
             Retain the last N versions of the dataset. Must be positive.
 
         delete_unverified: bool, default False
-            Files leftover from a failed transaction may appear to be part of an
-            in-progress operation (e.g. appending new data) and these files will
-            not be deleted unless they are at least 7 days old.  If delete_unverified
-            is True then these files will be deleted regardless of their age.
+            Delete unverified files regardless of age. By default, cleanup protects
+            files that may belong to an in-progress write for seven days.
 
             This should only be set to True if you can guarantee that no other process
             is currently working on this dataset.  Otherwise the dataset could be put
@@ -3865,6 +3864,16 @@ class LanceDataset(pa.dataset.Dataset):
             Exception: on a table with a MemWAL, objects under ``_blobs/`` that may
             belong to data not yet compacted into the table are kept regardless of
             this flag. Compact the MemWAL and run cleanup again to reclaim them.
+
+        unverified_min_age: timedelta, optional
+            Only remove unverified files last modified strictly more than this
+            long before cleanup starts. Defaults to seven days. For example,
+            use ``unverified_min_age=timedelta(days=14)`` if a writer may take
+            more than a week to commit. This does not change version retention.
+
+            Must be non-negative. A shorter window can remove files still being
+            written. Use zero only when no writers are active. Cannot be combined
+            with ``delete_unverified=True``.
 
         error_if_tagged_old_versions: bool, default True
             Some versions may have tags associated with them. Tagged versions will
@@ -3950,6 +3959,7 @@ class LanceDataset(pa.dataset.Dataset):
             if keep_one is not None
             else None,
             _cleanup_policy_to_json(policy) if policy is not None else None,
+            unverified_min_age,
         )
 
     def expire_versions(
@@ -4065,6 +4075,7 @@ class LanceDataset(pa.dataset.Dataset):
         retain_versions: Optional[int] = None,
         *,
         delete_unverified: bool = False,
+        unverified_min_age: Optional[timedelta] = None,
         error_if_tagged_old_versions: bool = True,
         delete_rate_limit: Optional[int] = None,
         versions: Optional[List[int]] = None,
@@ -4089,6 +4100,10 @@ class LanceDataset(pa.dataset.Dataset):
 
         delete_unverified: bool, default False
             Include unverified files that cleanup would remove when this is set.
+
+        unverified_min_age: timedelta, optional
+            Apply the same age threshold as :meth:`cleanup_old_versions`
+            (default seven days), measured from the start of this preview.
 
         error_if_tagged_old_versions: bool, default True
             If set to `True`, an exception will be raised if any tagged versions
@@ -4150,6 +4165,7 @@ class LanceDataset(pa.dataset.Dataset):
             if keep_one is not None
             else None,
             _cleanup_policy_to_json(policy) if policy is not None else None,
+            unverified_min_age,
         )
 
     def _prepare_scalar_index_request(
