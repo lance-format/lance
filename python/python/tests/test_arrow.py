@@ -4,6 +4,7 @@
 import os
 import pickle
 import re
+import sys
 from pathlib import Path
 
 import lance
@@ -220,6 +221,12 @@ def test_bf16_numpy():
     arr_arrow = BFloat16Array.from_numpy(arr_numpy)
     assert arr == arr_arrow
     np.testing.assert_array_equal(arr_arrow.to_numpy(), expected)
+
+
+def test_float_cast_without_ml_dtypes(monkeypatch):
+    monkeypatch.setitem(sys.modules, "ml_dtypes", None)
+    values = pa.array([1.5, None, -2.0], type=pa.float64())
+    assert lance.arrow.cast(values, pa.float32()) == values.cast(pa.float32())
 
 
 def test_bf16_array_cast():
