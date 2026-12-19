@@ -84,7 +84,12 @@ const MAX_PER_SHARD_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 /// Default maximum concurrent in-flight conditional WAL PUTs per shard
 /// (`ENT-5633`). Bounded by [`MAX_IN_FLIGHT_WAL_PUTS`].
-pub const DEFAULT_MAX_IN_FLIGHT_WAL_PUTS: usize = MAX_IN_FLIGHT_WAL_PUTS;
+///
+/// Kept at `1` for Phase 1 rollout so all WAL nodes run the epoch-monotonic
+/// replay and multi-gap sentinel bridging binary before flipping the default to
+/// [`MAX_IN_FLIGHT_WAL_PUTS`] (`4`) in a follow-up PR (zero mixed-version or
+/// rolling-upgrade/rollback hazard).
+pub const DEFAULT_MAX_IN_FLIGHT_WAL_PUTS: usize = 1;
 
 /// Default single-entry coalescing cap (`32 MiB`) when `K = 1` PUT is in flight.
 /// Preserves S3 PUT RTT amortization (avoiding chopping a 32 MiB group-commit
