@@ -1033,6 +1033,7 @@ async fn test_copy_of_emptied_table_keeps_stable_row_ids(#[case] copy: CopyKind)
         Some(WriteParams {
             max_rows_per_file: 10,
             enable_stable_row_ids: true,
+            enable_table_uuid: true,
             ..Default::default()
         }),
     )
@@ -1069,6 +1070,8 @@ async fn test_copy_of_emptied_table_keeps_stable_row_ids(#[case] copy: CopyKind)
         CopyKind::ShallowClone | CopyKind::DeepClone => Dataset::open(&copy_uri).await.unwrap(),
     };
     let mut copied = open_copy().await;
+    let same_uuid = copied.uuid().unwrap() == source.uuid().unwrap();
+    assert_eq!(same_uuid, matches!(copy, CopyKind::Branch));
     assert!(copied.manifest.fragments.is_empty());
     assert!(
         copied.manifest.uses_stable_row_ids(),
@@ -1246,6 +1249,7 @@ async fn test_copy_of_detached_version_is_rejected(
         }
     };
     assert_eq!(copied.version().version, restored);
+    assert_eq!(copied.uuid(), None);
     assert_eq!(copied.count_rows(None).await.unwrap(), 15);
 }
 
@@ -1403,6 +1407,7 @@ async fn test_restore(
         &test_uri,
         Some(WriteParams {
             data_storage_version: Some(data_storage_version),
+            enable_table_uuid: true,
             ..Default::default()
         }),
     )
@@ -1432,6 +1437,7 @@ async fn test_restore(
     // Restore to a previous version
     dataset.restore().await.unwrap();
     assert_eq!(dataset.manifest.version, 3);
+    assert_eq!(dataset.uuid(), original_manifest.table_uuid);
     assert_eq!(dataset.manifest.fragments, original_manifest.fragments);
     assert_eq!(dataset.manifest.schema, original_manifest.schema);
 
@@ -2249,6 +2255,7 @@ async fn test_overwrite_does_not_reuse_fragment_ids() {
         let params = WriteParams {
             mode,
             max_rows_per_file: 10,
+            enable_table_uuid: true,
             ..Default::default()
         };
         Dataset::write(reader, test_dir.as_str(), Some(params))
@@ -2262,9 +2269,11 @@ async fn test_overwrite_does_not_reuse_fragment_ids() {
     };
 
     let dataset = write(WriteMode::Create, 30).await.unwrap();
+    let table_uuid = dataset.uuid().unwrap();
     assert_eq!(fragment_ids(&dataset), vec![0, 1, 2]);
 
     let dataset = write(WriteMode::Overwrite, 20).await.unwrap();
+    assert_eq!(dataset.uuid(), Some(table_uuid));
     assert_eq!(fragment_ids(&dataset), vec![3, 4]);
     assert_eq!(dataset.manifest.max_fragment_id(), Some(4));
 

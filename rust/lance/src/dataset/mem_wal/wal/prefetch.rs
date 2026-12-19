@@ -35,11 +35,15 @@ const MAX_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
 static PREFETCH_SLOTS: Semaphore = Semaphore::const_new(PREFETCH_WIDTH);
 
 enum PrefetchedEntry {
-    Complete(Bytes),
+    Complete {
+        bytes: Bytes,
+        last_modified_millis: i64,
+    },
     Oversized {
         prefix: Bytes,
         total_size: u64,
         etag: String,
+        last_modified_millis: i64,
     },
     Error(Error),
     Defer,
@@ -279,10 +283,13 @@ impl<'a> WalReplayReader<'a> {
                 return self.tailer.read_entry(position).await;
             };
             match prefetched {
-                PrefetchedEntry::Complete(bytes) => {
+                PrefetchedEntry::Complete {
+                    bytes,
+                    last_modified_millis,
+                } => {
                     return self
                         .tailer
-                        .decode_entry(position, Cursor::new(bytes))
+                        .decode_entry(position, last_modified_millis, Cursor::new(bytes))
                         .map(Some)
                         .inspect_err(|_| self.disable_prefetch());
                 }
@@ -290,6 +297,7 @@ impl<'a> WalReplayReader<'a> {
                     prefix,
                     total_size,
                     etag,
+                    last_modified_millis,
                 } => {
                     let is_giant = total_size > self.max_retained_window_entry_bytes();
                     if is_giant {
@@ -316,6 +324,7 @@ impl<'a> WalReplayReader<'a> {
                                 .tailer
                                 .decode_entry(
                                     position,
+                                    last_modified_millis,
                                     Cursor::new(prefix).chain(Cursor::new(tail)),
                                 )
                                 .map(Some)
@@ -400,12 +409,17 @@ async fn prefetch_entry(
         return PrefetchedEntry::Defer;
     }
 
+    let last_modified_millis = metadata.last_modified.timestamp_millis();
     match collect_entry(body, expected_len, &path, tailer.shard_id).await {
-        Ok(bytes) if size <= max_entry_bytes => PrefetchedEntry::Complete(bytes),
+        Ok(bytes) if size <= max_entry_bytes => PrefetchedEntry::Complete {
+            bytes,
+            last_modified_millis,
+        },
         Ok(prefix) => PrefetchedEntry::Oversized {
             prefix,
             total_size: size,
             etag,
+            last_modified_millis,
         },
         Err(error) => PrefetchedEntry::Error(error),
     }

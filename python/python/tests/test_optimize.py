@@ -1181,6 +1181,9 @@ def test_defer_index_remap_via_commit_options(
         )
 
 
+VECTOR_ROW_ADDR_DOMAIN = "lance.vector_index.row_addr_domain"
+
+
 def test_defer_index_remap_with_stable_row_ids_allows_only_address_indices(
     tmp_path: Path,
 ):
@@ -1190,18 +1193,36 @@ def test_defer_index_remap_with_stable_row_ids_allows_only_address_indices(
     dataset = lance.write_dataset(
         data, base_dir, max_rows_per_file=1_000, enable_stable_row_ids=True
     )
-    # Every scalar index type now stores row addresses; vector indices still
-    # store stable row IDs.
-    dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
+    # The legacy IVF_PQ writer still stores stable row IDs.
+    legacy_ivf_pq = dict(
+        num_partitions=1, num_sub_vectors=2, index_file_version="legacy"
+    )
+    dataset.create_index("vector", "IVF_PQ", **legacy_ivf_pq)
     options = dict(target_rows_per_fragment=3_000, defer_index_remap=True)
     with pytest.raises(OSError, match=r"vector_idx.*stores stable row IDs"):
         dataset.optimize.compact_files(**options)
 
     dataset.drop_index("vector_idx")
+    # Vector builds on stable row IDs store row addresses only once opted in.
+    dataset.update_config({VECTOR_ROW_ADDR_DOMAIN: "true"})
+    dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
     dataset.optimize.compact_files(**options)
     assert any(idx.name == "__lance_frag_reuse" for idx in dataset.describe_indices())
-    with pytest.raises(ValueError, match="vector indices store stable row IDs"):
-        dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
+    with pytest.raises(ValueError, match="would store stable row IDs"):
+        dataset.create_index("vector", "IVF_PQ", name="legacy_idx", **legacy_ivf_pq)
+    # Without the opt-in a new build would store stable row IDs; the IVF_FLAT
+    # already built keeps row addresses.
+    dataset.delete_config_keys([VECTOR_ROW_ADDR_DOMAIN])
+    with pytest.raises(ValueError, match="would store stable row IDs"):
+        dataset.create_index("vector", "IVF_FLAT", name="row_id_idx", num_partitions=1)
+    query = vectors[2_500]
+    # Compaction left no fragment the opted-in IVF_FLAT was built on, so only
+    # an index that applies the history can find the row without a flat
+    # fallback.
+    nearest = dataset.to_table(
+        nearest={"column": "vector", "q": query, "k": 5}, fast_search=True
+    )
+    assert nearest["i"].to_pylist()[0] == 2_500
     # A BTree stores row addresses, which the history translates.
     dataset.create_scalar_index("i", "BTREE")
     assert "i_idx" in dataset.scanner(filter="i = 7").explain_plan()

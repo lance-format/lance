@@ -1731,3 +1731,46 @@ fn test_view_slices_copy_only_their_rows() {
         }
     }
 }
+
+#[tokio::test]
+async fn test_mem_wal_put_rejects_unregistered_external_blob_under_deny_policy() {
+    use crate::dataset::Session;
+    use lance_table_runtime::session::UnregisteredExternalBlobPolicy;
+
+    let (store, base_path, base_uri, _tmp) = create_local_store().await;
+    let ext_dir = tempfile::tempdir().unwrap();
+    let ext_path = ext_dir.path().join("external.bin");
+    std::fs::write(&ext_path, b"external").unwrap();
+    let ext_uri = url::Url::from_file_path(&ext_path).unwrap().to_string();
+
+    let batch = create_blob_v2_batch(0, &[BlobTestValue::Uri(ext_uri)]);
+    let schema = batch.schema();
+    let session = Arc::new(
+        Session::default()
+            .with_unregistered_external_blob_policy(UnregisteredExternalBlobPolicy::Deny),
+    );
+    let config = ShardWriterConfig {
+        shard_id: Uuid::new_v4(),
+        durable_write: true,
+        session: Some(session),
+        ..Default::default()
+    };
+    let writer = ShardWriter::open(store, base_path, base_uri, config, schema, vec![])
+        .await
+        .unwrap();
+
+    let err = writer.put(vec![batch]).await.unwrap_err();
+    assert!(
+        err.to_string().contains("registered storage bases"),
+        "{err}"
+    );
+    // Subsequent valid put + close remain healthy (writer not poisoned).
+    writer
+        .put(vec![create_blob_v2_batch(
+            1,
+            &[BlobTestValue::Bytes(b"ok".to_vec())],
+        )])
+        .await
+        .unwrap();
+    writer.close().await.unwrap();
+}

@@ -155,7 +155,7 @@ use crate::{Error, Result};
 pub use blob::{
     BlobFile, BlobRangeRequest, BlobReadRange, BlobV2BatchRewritePlan, ReadBlob, ReadBlobRange,
     ReadBlobRangesBuilder, ReadBlobRangesStream, ReadBlobsBuilder, ReadBlobsStream,
-    preserve_managed_descriptors,
+    prepare_blob_descriptors_for_target, preserve_managed_descriptors,
 };
 pub use lance_core::ROW_ID;
 use lance_namespace::models::{DeclareTableRequest, DescribeTableRequest};
@@ -1115,6 +1115,23 @@ impl Dataset {
         self.table_view().branch_identifier().await
     }
 
+    /// The persistent UUID shared by all versions and branches, or `None`
+    /// if the table was created without one. Independent clones of an enabled
+    /// table get their own UUID.
+    /// This reads the opened snapshot without accessing storage.
+    ///
+    /// ```
+    /// # use lance::Dataset;
+    /// # fn example(dataset: &Dataset, other: &Dataset) {
+    /// if let (Some(a), Some(b)) = (dataset.uuid(), other.uuid()) {
+    ///     let same_table = a == b;
+    /// }
+    /// # }
+    /// ```
+    pub fn uuid(&self) -> Option<Uuid> {
+        self.manifest().table_uuid
+    }
+
     /// Get the full manifest of the dataset version.
     pub fn manifest(&self) -> &Manifest {
         self.table_view().manifest()
@@ -1814,6 +1831,19 @@ impl Dataset {
         projection: impl Into<ProjectionRequest>,
     ) -> Result<TakeBuilder> {
         TakeBuilder::try_new_from_ids(self.clone(), row_ids.to_vec(), projection.into())
+    }
+
+    /// Create a [`TakeBuilder`] for selecting rows by physical row addresses (`_rowaddr`).
+    pub fn take_by_addresses_builder(
+        self: &Arc<Self>,
+        row_addrs: &[u64],
+        projection: impl Into<ProjectionRequest>,
+    ) -> Result<TakeBuilder> {
+        TakeBuilder::try_new_from_address_projection(
+            self.clone(),
+            row_addrs.to_vec(),
+            projection.into(),
+        )
     }
 
     /// Take [BlobFile] by row IDs.

@@ -23,8 +23,7 @@ use uuid::Uuid;
 
 use crate::dataset::SnapshotIdentity;
 use crate::dataset::rowids::{
-    live_row_addr_to_row_id_lookup, translate_addr_treemap_to_row_ids,
-    translate_row_id_plain_mask_to_row_addrs,
+    DomainMask, live_row_addr_to_row_id_lookup, translate_addr_treemap_to_row_ids,
 };
 use crate::index::scalar::inverted::{load_segments, resolve_named_fts_index};
 use crate::index::{DatasetIndexExt, prefilter::DatasetPreFilter, visibility::IndexVisibility};
@@ -384,42 +383,19 @@ pub async fn search_prepared_fts_segments(
     let stable_row_ids = dataset.manifest.uses_stable_row_ids();
     let posting_domain = target.posting_domain();
 
-    let filter = match (filter, filter_domain, posting_domain, stable_row_ids) {
-        (Some(filter), MaskDomain::RowAddress, MaskDomain::RowId, true) => {
-            let dataset = dataset.clone();
-            Some(
-                async move {
-                    let mask = filter.await?;
-                    let ids = match mask.as_ref() {
-                        RowAddrMask::AllowList(rows) => RowAddrMask::from_allowed(
-                            translate_addr_treemap_to_row_ids(&dataset, rows).await?,
-                        ),
-                        RowAddrMask::BlockList(rows) => RowAddrMask::from_block(
-                            translate_addr_treemap_to_row_ids(&dataset, rows).await?,
-                        ),
-                    };
-                    Ok(Arc::new(ids))
-                }
-                .boxed(),
-            )
+    let filter = filter.map(|filter| {
+        let dataset = dataset.clone();
+        async move {
+            let mask = filter.await?;
+            DomainMask {
+                mask,
+                domain: filter_domain,
+            }
+            .into_domain(&dataset, posting_domain)
+            .await
         }
-        (Some(filter), MaskDomain::RowId, MaskDomain::RowAddress, true) => {
-            let dataset = dataset.clone();
-            Some(
-                async move {
-                    let mask = filter.await?;
-                    let addrs = translate_row_id_plain_mask_to_row_addrs(
-                        &dataset,
-                        Arc::unwrap_or_clone(mask),
-                    )
-                    .await?;
-                    Ok(Arc::new(addrs))
-                }
-                .boxed(),
-            )
-        }
-        (filter, _, _, _) => filter,
-    };
+        .boxed()
+    });
 
     let metadata: Vec<IndexMetadata> = target
         .segments

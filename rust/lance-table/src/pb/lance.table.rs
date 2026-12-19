@@ -1727,6 +1727,25 @@ pub struct SsTable {
     /// Absent also on a table with no primary key.
     #[prost(uint64, optional, tag = "5")]
     pub primary_key_bytes: ::core::option::Option<u64>,
+    /// Earliest write wall-clock time covered by this SSTable, in UTC
+    /// milliseconds since the Unix epoch.
+    ///
+    /// Recorded from the writer's clock on the MemTable's first write, or
+    /// recovered from the oldest replayed WAL entry after a crash. Base-table
+    /// cleanup uses this timestamp to protect uncompacted managed blobs under
+    /// `_blobs/`.
+    ///
+    /// Absent on an SSTable written before this field existed; cleanup treats an
+    /// absent value on a live SSTable conservatively and skips `_blobs/` orphan
+    /// collection for that run.
+    #[prost(int64, optional, tag = "6")]
+    pub oldest_write_millis: ::core::option::Option<i64>,
+    /// Total payload size of out-of-line blob values (managed blobs or legacy
+    /// sidecars) referenced by this SSTable, summed over every row in
+    /// `physical_rows`. Absent when the SSTable has no out-of-line blobs or
+    /// predates this field.
+    #[prost(uint64, optional, tag = "7")]
+    pub blob_bytes: ::core::option::Option<u64>,
 }
 impl ::prost::Name for SsTable {
     const NAME: &'static str = "SsTable";

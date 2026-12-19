@@ -50,7 +50,8 @@ use lance::dataset::scanner::{
 };
 use lance::dataset::statistics::{DataStatistics, DatasetStatisticsExt};
 use lance::dataset::{
-    ColumnAlteration, MissingRowPolicy, ProjectionRequest, validate_dataset_root_for_drop,
+    ColumnAlteration, MissingRowPolicy, ProjectionRequest, TakeBuilder,
+    validate_dataset_root_for_drop,
 };
 use lance::dataset::{CommitBuilder, NewColumnTransform, WriteDestination};
 use lance::dataset::{
@@ -1970,54 +1971,37 @@ impl Dataset {
         ignore_deletions: bool,
         missing_row_policy: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let missing_row_policy = match missing_row_policy {
-            "ignore" => MissingRowPolicy::Ignore,
-            "error" => MissingRowPolicy::Error,
-            value => {
-                return Err(PyValueError::new_err(format!(
-                    "missing_row_policy must be one of 'ignore' or 'error', got '{value}'"
-                )));
-            }
-        };
+        let missing_row_policy = parse_missing_row_policy(missing_row_policy)?;
         let row_ids = extract_take_row_ids(row_indices)?;
-        let projection = match (columns, columns_with_transform) {
-            (Some(_), Some(_)) => {
-                return Err(PyValueError::new_err(
-                    "Cannot specify both columns and columns_with_transform",
-                ));
-            }
-            (Some(columns), None) => {
-                ProjectionRequest::try_from_columns(columns, self_.ds.schema())
-                    .map_err(|err| PyValueError::new_err(err.to_string()))
-            }
-            (None, Some(sql_exprs)) => Ok(ProjectionRequest::from_sql(sql_exprs)),
-            (None, None) => Ok(ProjectionRequest::from_schema(self_.ds.schema().clone())),
-        }?;
-
+        let projection = build_take_projection(self_.ds.schema(), columns, columns_with_transform)?;
         let builder = self_
             .ds
             .take_builder(&row_ids, projection)
             .infer_error()?
             .with_ignore_deletions(ignore_deletions)
             .with_missing_row_policy(missing_row_policy);
-        let result = rt().block_on(Some(self_.py()), builder.execute())?;
-        // Default takes keep their historical OSError; the opt-in strict
-        // policy reports invalid input, including missing rows, as ValueError.
-        // A deleted row in an output that needs one row per address fails the
-        // take with NotSupported, which strict mode also reports as missing.
-        let batch = match missing_row_policy {
-            MissingRowPolicy::Ignore => {
-                result.map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?
-            }
-            MissingRowPolicy::Error => match result {
-                Err(err @ lance::Error::NotSupported { .. }) => {
-                    return Err(PyValueError::new_err(err.to_string()));
-                }
-                result => result.infer_error()?,
-            },
-        };
+        execute_take_builder(self_.py(), builder, missing_row_policy)
+    }
 
-        batch.to_pyarrow(self_.py())
+    #[pyo3(signature=(row_addrs, columns = None, columns_with_transform = None, ignore_deletions = false, missing_row_policy = "ignore"))]
+    fn take_row_addrs<'py>(
+        self_: PyRef<'py, Self>,
+        row_addrs: &Bound<'py, PyAny>,
+        columns: Option<Vec<String>>,
+        columns_with_transform: Option<Vec<(String, String)>>,
+        ignore_deletions: bool,
+        missing_row_policy: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let missing_row_policy = parse_missing_row_policy(missing_row_policy)?;
+        let addrs = extract_take_row_ids(row_addrs)?;
+        let projection = build_take_projection(self_.ds.schema(), columns, columns_with_transform)?;
+        let builder = self_
+            .ds
+            .take_by_addresses_builder(&addrs, projection)
+            .infer_error()?
+            .with_ignore_deletions(ignore_deletions)
+            .with_missing_row_policy(missing_row_policy);
+        execute_take_builder(self_.py(), builder, missing_row_policy)
     }
 
     fn take_blobs(
@@ -2536,6 +2520,10 @@ impl Dataset {
                 dict.into_py_any(py)
             })
             .collect()
+    }
+
+    fn uuid(&self) -> Option<String> {
+        self.ds.uuid().map(|id| id.to_string())
     }
 
     /// Fetches the currently checked out version of the dataset.
@@ -3669,7 +3657,7 @@ impl Dataset {
 
     #[allow(clippy::too_many_arguments)]
     #[staticmethod]
-    #[pyo3(signature = (dest, operation, read_version = None, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, commit_message = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, base_store_params = None))]
+    #[pyo3(signature = (dest, operation, read_version = None, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, commit_message = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, base_store_params = None, enable_table_uuid = false))]
     fn commit(
         dest: PyWriteDest,
         operation: &Bound<'_, PyAny>,
@@ -3686,6 +3674,7 @@ impl Dataset {
         namespace_client_managed_versioning: bool,
         commit_timeout: Option<std::time::Duration>,
         base_store_params: Option<HashMap<String, HashMap<String, String>>>,
+        enable_table_uuid: bool,
     ) -> PyResult<Self> {
         let transaction = operation
             .py()
@@ -3715,13 +3704,14 @@ impl Dataset {
             commit_timeout,
             None,
             base_store_params,
+            enable_table_uuid,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     #[allow(deprecated)]
     #[staticmethod]
-    #[pyo3(signature = (dest, transaction, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, append_idempotency_property = None, base_store_params = None))]
+    #[pyo3(signature = (dest, transaction, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, append_idempotency_property = None, base_store_params = None, enable_table_uuid = false))]
     fn commit_transaction(
         dest: PyWriteDest,
         transaction: &Bound<'_, PyAny>,
@@ -3737,6 +3727,7 @@ impl Dataset {
         commit_timeout: Option<std::time::Duration>,
         append_idempotency_property: Option<String>,
         base_store_params: Option<HashMap<String, HashMap<String, String>>>,
+        enable_table_uuid: bool,
     ) -> PyResult<Self> {
         let base_store_params =
             crate::storage_options::base_store_params_from_options(base_store_params);
@@ -3845,6 +3836,7 @@ impl Dataset {
             .map(WriteDestination::Dataset)
             .unwrap_or_else(|| dest.as_dest());
         let mut builder = CommitBuilder::new(destination)
+            .enable_table_uuid(enable_table_uuid)
             .enable_v2_manifest_paths(enable_v2_manifest_paths.unwrap_or(true))
             .with_detached(detached.unwrap_or(false))
             .with_max_retries(max_retries.unwrap_or(20))
@@ -5777,6 +5769,57 @@ fn prepare_vector_index_params(
             .insert("lancedb.accelerator".to_string(), acc.to_string());
     }
     Ok(params)
+}
+
+fn parse_missing_row_policy(missing_row_policy: &str) -> PyResult<MissingRowPolicy> {
+    match missing_row_policy {
+        "ignore" => Ok(MissingRowPolicy::Ignore),
+        "error" => Ok(MissingRowPolicy::Error),
+        value => Err(PyValueError::new_err(format!(
+            "missing_row_policy must be one of 'ignore' or 'error', got '{value}'"
+        ))),
+    }
+}
+
+fn build_take_projection(
+    schema: &lance_core::datatypes::Schema,
+    columns: Option<Vec<String>>,
+    columns_with_transform: Option<Vec<(String, String)>>,
+) -> PyResult<ProjectionRequest> {
+    match (columns, columns_with_transform) {
+        (Some(_), Some(_)) => Err(PyValueError::new_err(
+            "Cannot specify both columns and columns_with_transform",
+        )),
+        (Some(columns), None) => ProjectionRequest::try_from_columns(columns, schema)
+            .map_err(|err| PyValueError::new_err(err.to_string())),
+        (None, Some(sql_exprs)) => Ok(ProjectionRequest::from_sql(sql_exprs)),
+        (None, None) => Ok(ProjectionRequest::from_schema(schema.clone())),
+    }
+}
+
+fn execute_take_builder<'py>(
+    py: Python<'py>,
+    builder: TakeBuilder,
+    missing_row_policy: MissingRowPolicy,
+) -> PyResult<Bound<'py, PyAny>> {
+    let result = rt().block_on(Some(py), builder.execute())?;
+    // Default takes keep their historical OSError; the opt-in strict
+    // policy reports invalid input, including missing rows, as ValueError.
+    // A deleted row in an output that needs one row per address fails the
+    // take with NotSupported, which strict mode also reports as missing.
+    let batch = match missing_row_policy {
+        MissingRowPolicy::Ignore => {
+            result.map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?
+        }
+        MissingRowPolicy::Error => match result {
+            Err(err @ lance::Error::NotSupported { .. }) => {
+                return Err(PyValueError::new_err(err.to_string()));
+            }
+            result => result.infer_error()?,
+        },
+    };
+
+    batch.to_pyarrow(py)
 }
 
 #[cfg(test)]

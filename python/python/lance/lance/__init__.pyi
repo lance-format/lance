@@ -672,6 +672,14 @@ class _Dataset:
         ignore_deletions: bool = False,
         missing_row_policy: Literal["ignore", "error"] = "ignore",
     ) -> pa.RecordBatch: ...
+    def take_row_addrs(
+        self,
+        row_addrs: Union[List[int], pa.Array, pa.ChunkedArray],
+        columns: Optional[List[str]] = None,
+        columns_with_transform: Optional[List[Tuple[str, str]]] = None,
+        ignore_deletions: bool = False,
+        missing_row_policy: Literal["ignore", "error"] = "ignore",
+    ) -> pa.RecordBatch: ...
     def take_blobs(
         self,
         row_ids: List[int],
@@ -765,6 +773,7 @@ class _Dataset:
     ) -> int | None: ...
     def count_versions(self) -> int: ...
     def version_refs(self) -> List[VersionRef]: ...
+    def uuid(self) -> Optional[str]: ...
     def version(self) -> int: ...
     def current_version(self) -> Version: ...
     def latest_version(self) -> int: ...
@@ -912,6 +921,7 @@ class _Dataset:
         enable_stable_row_ids: Optional[bool] = None,
         commit_timeout: Optional[timedelta] = None,
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        enable_table_uuid: bool = False,
         **kwargs,
     ) -> _Dataset: ...
     @staticmethod
@@ -930,6 +940,7 @@ class _Dataset:
         commit_timeout: Optional[timedelta] = None,
         append_idempotency_property: Optional[str] = None,
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        enable_table_uuid: bool = False,
     ) -> _Dataset: ...
     @staticmethod
     def commit_batch(

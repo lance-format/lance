@@ -1667,6 +1667,7 @@ mod tests {
     #[rstest]
     #[case::without_details(None, 1, false)]
     #[case::legacy_vector(vector_details(), 3, false)]
+    #[case::vector(vector_details(), 4, true)]
     #[case::legacy_btree(btree_details(), 0, false)]
     #[case::btree(btree_details(), 1, true)]
     fn test_a_segment_beside_a_tagged_history_must_store_row_addresses(

@@ -29,6 +29,7 @@ from typing import (
     Tuple,
     Union,
 )
+from uuid import UUID
 
 import pyarrow as pa
 import pyarrow.dataset
@@ -115,8 +116,6 @@ from .util import (
 )
 
 if TYPE_CHECKING:
-    import uuid
-
     from pyarrow._compute import Expression
 
     from lance.namespace import LanceNamespace
@@ -814,7 +813,7 @@ class LanceDataset(pa.dataset.Dataset):
         fragment_readahead: Optional[int] = None,
         scan_in_order: Optional[bool] = None,
         fragments: Optional[Iterable[LanceFragment]] = None,
-        index_segments: Optional[Iterable[Union[str, uuid.UUID]]] = None,
+        index_segments: Optional[Iterable[Union[str, UUID]]] = None,
         full_text_query: Optional[Union[str, Dict[str, Any], FullTextQuery]] = None,
         *,
         prefilter: Optional[bool] = None,
@@ -2223,7 +2222,7 @@ class LanceDataset(pa.dataset.Dataset):
         disable_scoring_autoprojection: Optional[bool] = None,
         ordered_results: Optional[bool] = None,
         fragments: Optional[Iterable[LanceFragment]] = None,
-        index_segments: Optional[Iterable[Union[str, uuid.UUID]]] = None,
+        index_segments: Optional[Iterable[Union[str, UUID]]] = None,
         fast_search: Optional[bool] = None,
         include_deleted_rows: Optional[bool] = None,
         scan_stats_callback: Optional[Callable[[ScanStatistics], None]] = None,
@@ -2448,6 +2447,83 @@ class LanceDataset(pa.dataset.Dataset):
             [
                 self._ds.take_rows(
                     row_ids,
+                    columns,
+                    columns_with_transform,
+                    ignore_deletions=ignore_deletions,
+                    missing_row_policy=missing_row_policy,
+                )
+            ]
+        )
+
+    def take_row_addrs(
+        self,
+        row_addrs: Union[List[int], pa.Array, pa.ChunkedArray],
+        columns: Optional[Union[List[str], Dict[str, str]]] = None,
+        *,
+        ignore_deletions: bool = False,
+        missing_row_policy: Literal["ignore", "error"] = "ignore",
+    ) -> pa.Table:
+        """Select rows by their physical row addresses, in the requested order.
+
+        Get row addresses from the ``_rowaddr`` column of a scan with
+        ``with_row_address=True`` (or after remapping with
+        :py:meth:`remap_row_addrs`; drop any ``null`` entries produced for
+        compacted-away rows before calling ``take_row_addrs``). These are
+        physical ``(fragment_id, row_offset)`` addresses, distinct from the
+        logical row positions used by :py:meth:`take` and, when stable row IDs
+        are enabled, distinct from ``_rowid`` used by :py:meth:`take_row_ids`.
+
+        Use addresses from the same dataset version. Addresses may change after
+        compaction or other rewrites.
+
+        Parameters
+        ----------
+        row_addrs : list of int, pyarrow.Array or pyarrow.ChunkedArray
+            Physical row addresses (``_rowaddr``) to select. Duplicate addresses
+            produce duplicate rows. Arrow integers, such as a ``_rowaddr`` column,
+            are read without converting each value to Python.
+        columns : list of str, or dict of str to str, default None
+            List of column names to be fetched, or a dictionary mapping output
+            column names to SQL expressions. All columns are fetched if None.
+        ignore_deletions : bool, default False
+            Take rows without filtering through deletion files. Use this only
+            for addresses known to be live. Cannot be combined with
+            ``missing_row_policy="error"``.
+        missing_row_policy : {"ignore", "error"}, default "ignore"
+            How to handle addresses that do not name a live row. With ``"ignore"``,
+            deleted rows are omitted (unless ``ignore_deletions=True``), while an
+            unknown fragment or out-of-range offset raises ``OSError`` (as does a
+            deleted row when ``columns`` reads ``_rowoffset``). With ``"error"``,
+            any deleted or unknown address raises ``ValueError``.
+
+        Returns
+        -------
+        table : pyarrow.Table
+            Selected rows in input order.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> ds = lance.write_dataset(
+        ...     pa.table({"a": [1, 2, 3], "b": ["x", "y", "z"]}),
+        ...     "memory://take_row_addrs",
+        ...     enable_stable_row_ids=True,
+        ... )
+        >>> addrs = ds.to_table(
+        ...     columns=[], filter="a > 1", with_row_address=True
+        ... )["_rowaddr"]
+        >>> ds.take_row_addrs(addrs, columns=["b"]).to_pydict()
+        {'b': ['y', 'z']}
+        """
+        columns_with_transform = None
+        if isinstance(columns, dict):
+            columns_with_transform = list(columns.items())
+            columns = None
+        return pa.Table.from_batches(
+            [
+                self._ds.take_row_addrs(
+                    row_addrs,
                     columns,
                     columns_with_transform,
                     ignore_deletions=ignore_deletions,
@@ -3460,6 +3536,26 @@ class LanceDataset(pa.dataset.Dataset):
         return self._ds.version_refs()
 
     @property
+    def uuid(self) -> Optional[UUID]:
+        """Return the table UUID, or None if the table was created without one.
+
+        Versions and branches share the UUID. Independent clones have their
+        own UUID. This reads the opened snapshot without accessing storage.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> ds = lance.write_dataset(
+        ...     pa.table({"a": [1]}), "memory://", enable_table_uuid=True
+        ... )
+        >>> ds.uuid is not None
+        True
+        """
+        value = self._ds.uuid()
+        return UUID(value) if value is not None else None
+
+    @property
     def version(self) -> int:
         """
         Returns the currently checked out version of the dataset
@@ -3765,6 +3861,10 @@ class LanceDataset(pa.dataset.Dataset):
             This should only be set to True if you can guarantee that no other process
             is currently working on this dataset.  Otherwise the dataset could be put
             into a corrupted state.
+
+            Exception: on a table with a MemWAL, objects under ``_blobs/`` that may
+            belong to data not yet compacted into the table are kept regardless of
+            this flag. Compact the MemWAL and run cleanup again to reclaim them.
 
         error_if_tagged_old_versions: bool, default True
             Some versions may have tags associated with them. Tagged versions will
@@ -5617,7 +5717,7 @@ class LanceDataset(pa.dataset.Dataset):
         name: str,
         *,
         with_position: bool = False,
-        index_segments: Optional[Iterable[Union[str, uuid.UUID]]] = None,
+        index_segments: Optional[Iterable[Union[str, UUID]]] = None,
     ):
         """
         Prewarm an index
@@ -5769,6 +5869,7 @@ class LanceDataset(pa.dataset.Dataset):
         *,
         commit_message: Optional[str] = None,
         enable_stable_row_ids: Optional[bool] = None,
+        enable_table_uuid: bool = False,
         namespace_client: Optional["LanceNamespace"] = None,
         table_id: Optional[List[str]] = None,
         namespace_client_managed_versioning: bool = False,
@@ -5841,6 +5942,9 @@ class LanceDataset(pa.dataset.Dataset):
             its lifetime: compaction, update and merge insert relocate or rewrite
             the row without changing its id.  This option is ignored for existing
             datasets.
+        enable_table_uuid : bool, default False
+            Assign a persistent UUID when creating a dataset. Existing datasets
+            keep their setting. See :func:`write_dataset` for writer compatibility.
         namespace_client : LanceNamespace, optional
             A namespace client. Must be provided together with table_id.
             Use lance.namespace.connect() to create a namespace.
@@ -5961,6 +6065,7 @@ class LanceDataset(pa.dataset.Dataset):
                 detached=detached,
                 max_retries=max_retries,
                 enable_stable_row_ids=enable_stable_row_ids,
+                enable_table_uuid=enable_table_uuid,
                 namespace_client=namespace_client,
                 table_id=table_id,
                 namespace_client_managed_versioning=namespace_client_managed_versioning,
@@ -5985,6 +6090,7 @@ class LanceDataset(pa.dataset.Dataset):
                 max_retries=max_retries,
                 commit_message=commit_message,
                 enable_stable_row_ids=enable_stable_row_ids,
+                enable_table_uuid=enable_table_uuid,
                 namespace_client=namespace_client,
                 table_id=table_id,
                 namespace_client_managed_versioning=namespace_client_managed_versioning,
@@ -6921,7 +7027,8 @@ class LanceDataset(pa.dataset.Dataset):
         max_wal_buffer_size : int, optional
             Maximum WAL buffer size in bytes (default: 10 MB).
         max_wal_flush_interval_ms : int, optional
-            Maximum WAL flush interval in milliseconds (default: 100).
+            Maximum WAL flush interval in milliseconds (default: 100). Must be
+            between 1 and 60000; opening the writer fails otherwise.
         max_memtable_size : int, optional
             Maximum MemTable size in bytes (default: 256 MB).
         max_memtable_rows : int, optional
@@ -7033,7 +7140,7 @@ class LanceDataset(pa.dataset.Dataset):
             - **path** (utf8): file path relative to ``base_uri``
             - **type** (dictionary<int8, utf8>): one of ``manifest``,
               ``data file``, ``deletion file``, ``transaction file``,
-              ``index file``
+              ``index file``, ``blob file``
 
             Output order is non-deterministic.
         """
@@ -7089,6 +7196,7 @@ def write_dataset(
     use_legacy_format: Optional[bool] = None,
     enable_v2_manifest_paths: bool = True,
     enable_stable_row_ids: bool = False,
+    enable_table_uuid: bool = False,
     enable_non_reusable_field_ids: bool = False,
     auto_cleanup_options: Optional[AutoCleanupConfig] = None,
     disable_transaction_file: bool = False,
@@ -7188,6 +7296,10 @@ def write_dataset(
         insert relocate or rewrite the row without changing its id. This only
         applies to new datasets; a write to an existing dataset keeps that
         dataset's own setting.
+    enable_table_uuid : bool, default False
+        Assign a persistent UUID when creating a dataset. Existing datasets keep
+        their setting. Upgrade all writers, including maintenance jobs, before
+        enabling this feature. Older writers may refuse writes or lose the UUID.
     enable_non_reusable_field_ids : bool, default False
         If True, and this creates a new dataset, field IDs are never reused: a
         field added after another is dropped gets an ID above every ID the
@@ -7399,6 +7511,7 @@ def write_dataset(
         "data_storage_version": data_storage_version,
         "enable_v2_manifest_paths": enable_v2_manifest_paths,
         "enable_stable_row_ids": enable_stable_row_ids,
+        "enable_table_uuid": enable_table_uuid,
         "enable_non_reusable_field_ids": enable_non_reusable_field_ids,
         "auto_cleanup_options": auto_cleanup_options,
         "disable_transaction_file": disable_transaction_file,

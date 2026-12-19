@@ -4150,6 +4150,7 @@ dependencies = [
  "tracing",
  "twox-hash",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -4700,6 +4701,7 @@ dependencies = [
  "lance-select",
  "lance-table",
  "log",
+ "metrics",
  "object_store 0.14.3",
  "prost",
  "prost-types",
