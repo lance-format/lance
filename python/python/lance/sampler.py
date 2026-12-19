@@ -761,6 +761,10 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         columns: Optional[Union[List[str], Dict[str, str]]],
         batch_readahead: int,
     ) -> Generator[pa.RecordBatch, None, None]:
+        # A computed projection calls take once per batch, unlike native take_scan.
+        # Keep every take on the version used to plan the ranges.
+        if isinstance(columns, dict):
+            dataset = copy.copy(dataset)
         total = dataset.count_rows()
         stop = total
         if not self._even_batches:

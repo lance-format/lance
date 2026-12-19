@@ -815,6 +815,168 @@ def test_blob_api_batch_sharding_dict_columns(tmp_path: Path, filter):
     assert seen == {i * 2: payload for i, payload in enumerate(payloads)}
 
 
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "plain",
+        "filtered",
+        "row_ids",
+        "full",
+        "fragment",
+        "sampled",
+        "cached",
+        "rebuild_cache",
+    ],
+)
+def test_blob_v2_reads_same_snapshot_as_training_rows(tmp_path, mode):
+    def table(start):
+        values = range(start, start + 16)
+        return pa.Table.from_arrays(
+            [
+                pa.array(values, pa.int64()),
+                lance.blob_array([bytes([i]) * 64 for i in values]),
+            ],
+            schema=pa.schema([pa.field("id", pa.int64()), lance.blob_field("blob")]),
+        )
+
+    def read_batch(batch):
+        return [
+            (value, blob.read())
+            for value, blob in zip(batch[feature].to_pylist(), batch[blob_column])
+        ]
+
+    uri = tmp_path / "data.lance"
+    dataset = lance.write_dataset(
+        table(0), uri, data_storage_version="2.2", max_rows_per_file=4
+    )
+    if mode in ("full", "sampled"):
+        sampler = None
+        offsets = range(16)
+    elif mode == "fragment":
+        sampler = ShardedFragmentSampler(0, 2)
+        offsets = (0, 1, 2, 3, 8, 9, 10, 11)
+    else:
+        sampler = ShardedBatchSampler(0, 2, materialize_row_ids=mode == "row_ids")
+        offsets = (
+            range(0, 16, 2)
+            if mode in ("filtered", "row_ids")
+            else (0, 1, 4, 5, 8, 9, 12, 13)
+        )
+    computed = mode != "plain"
+    feature, blob_column = ("feature", "data") if computed else ("id", "blob")
+    torch_ds = LanceDataset(
+        dataset,
+        batch_size=2,
+        columns={"feature": "id * 2", "data": "blob"} if computed else ["id", "blob"],
+        sampler=sampler,
+        filter="id >= 0" if mode in ("filtered", "row_ids") else None,
+        samples=16 if mode == "sampled" else 0,
+        cache=mode in ("cached", "rebuild_cache"),
+        auto_detect_rank=False,
+        to_tensor_fn=None,
+    )
+    loader = torch.utils.data.DataLoader(torch_ds, batch_size=None)
+
+    def expected(start):
+        return [
+            ((start + i) * (2 if computed else 1), bytes([start + i]) * 64)
+            for i in offsets
+        ]
+
+    batches = iter(torch_ds) if mode == "rebuild_cache" else iter(loader)
+    assert read_batch(next(batches)) == expected(0)[:2]
+    lance.write_dataset(
+        table(100),
+        uri,
+        mode="overwrite",
+        data_storage_version="2.2",
+        max_rows_per_file=4,
+    )
+    dataset.checkout_latest()
+    if mode == "rebuild_cache":
+        batches.close()
+    else:
+        assert [row for batch in batches for row in read_batch(batch)] == expected(0)[
+            2:
+        ]
+
+    # Cached row IDs remain pinned to their producer; only a fresh scan moves on.
+    next_start = 0 if mode == "cached" else 100
+    assert [row for batch in loader for row in read_batch(batch)] == expected(
+        next_start
+    )
+
+
+def test_blob_v2_training_keeps_stable_row_ids_in_same_snapshot(tmp_path):
+    def table(ids, scores, payloads):
+        return pa.Table.from_arrays(
+            [
+                pa.array(ids, pa.int64()),
+                pa.array(scores, pa.int64()),
+                lance.blob_array(payloads),
+            ],
+            schema=pa.schema(
+                [
+                    pa.field("id", pa.int64()),
+                    pa.field("score", pa.int64()),
+                    lance.blob_field("blob"),
+                ]
+            ),
+        )
+
+    def read_batch(batch):
+        return [
+            (row_id, feature, blob.read())
+            for row_id, feature, blob in zip(
+                batch["id"].to_pylist(), batch["feature"].to_pylist(), batch["data"]
+            )
+        ]
+
+    ids = range(8)
+    before = [(i, i * 2, bytes([i]) * 64) for i in ids]
+    dataset = lance.write_dataset(
+        table(ids, ids, [row[2] for row in before]),
+        tmp_path,
+        data_storage_version="2.2",
+        enable_stable_row_ids=True,
+        max_rows_per_file=4,
+    )
+    loader = torch.utils.data.DataLoader(
+        LanceDataset(
+            dataset,
+            batch_size=2,
+            columns={"id": "id", "feature": "score * 2", "data": "blob"},
+            sampler=ShardedBatchSampler(0, 1),
+            to_tensor_fn=None,
+        ),
+        batch_size=None,
+    )
+    stable_id = dataset.to_table(columns=[], filter="id = 4", with_row_id=True)[
+        "_rowid"
+    ].to_pylist()
+    batches = iter(loader)
+    assert read_batch(next(batches)) == before[:2]
+
+    new_payload = b"updated blob"
+    (
+        dataset.merge_insert("id")
+        .when_matched_update_all()
+        .execute(table([4], [104], [new_payload]))
+    )
+    dataset.checkout_latest()
+    assert (
+        dataset.to_table(columns=[], filter="id = 4", with_row_id=True)[
+            "_rowid"
+        ].to_pylist()
+        == stable_id
+    )
+    assert [row for batch in batches for row in read_batch(batch)] == before[2:]
+
+    after = before.copy()
+    after[4] = (4, 208, new_payload)
+    assert sorted(row for batch in loader for row in read_batch(batch)) == after
+
+
 def test_dict_columns(tmp_path: Path):
     payloads = [bytes([i]) * 64 for i in range(8)]
     tbl = pa.Table.from_arrays(

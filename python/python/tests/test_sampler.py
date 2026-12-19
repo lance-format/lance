@@ -1435,3 +1435,37 @@ def test_sample_dataset_returns_n_rows(tmp_path: Path, n: int):
     assert len(set(ids)) == n
     # Samples are spread over the whole dataset, not just its head.
     assert max(ids) >= 10000 - 10000 // 32
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["sampler", "legacy-iterator"])
+@pytest.mark.parametrize("computed", [False, True], ids=["plain", "expression"])
+def test_batch_shard_preserves_snapshot(tmp_path, legacy, computed):
+    ds = lance.write_dataset(pa.table({"id": range(8)}), tmp_path)
+    columns = {"id": "id + 0"} if computed else ["id"]
+    if legacy:
+        from lance._dataset.sharded_batch_iterator import ShardedBatchIterator
+
+        with pytest.warns(UserWarning, match="deprecated"):
+            shard = ShardedBatchIterator(
+                ds, 0, 2, columns=columns, batch_size=2, granularity="batch"
+            )
+
+        def batches():
+            return iter(shard)
+    else:
+        sampler = ShardedBatchSampler(0, 2)
+
+        def batches():
+            return sampler(ds, batch_size=2, columns=columns)
+
+    current = batches()
+    assert next(current)["id"].to_pylist() == [0, 1]
+    ds.update({"id": "id + 100"})
+    assert next(current)["id"].to_pylist() == [4, 5]
+    assert list(current) == []
+    assert pa.Table.from_batches(list(batches()))["id"].to_pylist() == [
+        100,
+        101,
+        104,
+        105,
+    ]
