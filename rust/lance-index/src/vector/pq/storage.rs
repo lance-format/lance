@@ -1807,11 +1807,11 @@ lance_core::target_kernel! {
     }
 }
 
-/// Fill the pairwise `Dot` or `Cosine` sub-vector table using `f32::dot_pair_batch_into`
+/// Fill the pairwise `Dot` or `Cosine` sub-vector table using `T::dot_pair_batch_into`
 /// over the upper triangle so per-vector reduction order and orthogonal cancellation
-/// match `f32::dot` across all SIMD tiers.
-fn fill_pairwise_dot_or_cosine_f32(
-    centroids: &[f32],
+/// match `T::dot` bit-for-bit across all element types and SIMD tiers.
+fn fill_pairwise_dot_or_cosine<T: Cosine>(
+    centroids: &[T],
     num_centroids: usize,
     sub_vector_width: usize,
     distance_type: DistanceType,
@@ -1829,7 +1829,7 @@ fn fill_pairwise_dot_or_cosine_f32(
         let query = &centroids[query_offset..query_offset + sub_vector_width];
         let targets = &centroids[query_offset..];
         let row = &mut sub_table[i * num_centroids + i..(i + 1) * num_centroids];
-        f32::dot_pair_batch_into(query, targets, sub_vector_width, row);
+        T::dot_pair_batch_into(query, targets, sub_vector_width, row);
         match distance_type {
             DistanceType::Dot => {
                 for dist in row.iter_mut() {
@@ -1850,9 +1850,8 @@ fn fill_pairwise_dot_or_cosine_f32(
 
 #[derive(Default)]
 pub(crate) struct F32PairwiseScratch {
-    /// Holds transposed SoA `f32` centroids for `L2`, or AoS widened `f32`
-    /// centroids for `f16`/`bf16` `Dot`/`Cosine`.
-    buf: Vec<f32>,
+    /// Holds transposed SoA `f32` centroids for `L2`.
+    transposed: Vec<f32>,
     norms: Vec<f32>,
 }
 
@@ -1888,71 +1887,22 @@ fn fill_subvector_pairwise_l2_via_f32<T: Copy>(
     centroids: &[T],
     num_centroids: usize,
     sub_vector_width: usize,
-    buf: &mut Vec<f32>,
+    transposed: &mut Vec<f32>,
     sub_table: &mut [f32],
     to_f32: impl Fn(T) -> f32,
 ) {
-    buf.resize(num_centroids * sub_vector_width, 0.0);
+    transposed.resize(num_centroids * sub_vector_width, 0.0);
     for (c, centroid) in centroids.chunks_exact(sub_vector_width).enumerate() {
         for (d, &val) in centroid.iter().enumerate() {
-            buf[d * num_centroids + c] = to_f32(val);
+            transposed[d * num_centroids + c] = to_f32(val);
         }
     }
     PAIRWISE_SUBVECTOR_L2_F32
         .get()
-        .call(num_centroids as u64, buf, sub_table);
+        .call(num_centroids as u64, transposed, sub_table);
 }
 
-impl PairwiseDistanceElement for f32 {
-    type Scratch = F32PairwiseScratch;
-
-    fn fill_subvector_pairwise_table(
-        centroids: &[Self],
-        num_centroids: usize,
-        sub_vector_width: usize,
-        distance_type: DistanceType,
-        scratch: &mut Self::Scratch,
-        sub_table: &mut [f32],
-    ) {
-        match distance_type {
-            DistanceType::L2 => fill_subvector_pairwise_l2_via_f32(
-                centroids,
-                num_centroids,
-                sub_vector_width,
-                &mut scratch.buf,
-                sub_table,
-                |v| v,
-            ),
-            DistanceType::Dot => fill_pairwise_dot_or_cosine_f32(
-                centroids,
-                num_centroids,
-                sub_vector_width,
-                distance_type,
-                &[],
-                sub_table,
-            ),
-            DistanceType::Cosine => {
-                fill_subvector_norms(
-                    centroids,
-                    num_centroids,
-                    sub_vector_width,
-                    &mut scratch.norms,
-                );
-                fill_pairwise_dot_or_cosine_f32(
-                    centroids,
-                    num_centroids,
-                    sub_vector_width,
-                    distance_type,
-                    &scratch.norms,
-                    sub_table,
-                );
-            }
-            other => unimplemented!("Unsupported distance type for pairwise table: {other}"),
-        }
-    }
-}
-
-fn fill_subvector_pairwise_widened<T: Cosine + Copy>(
+fn fill_subvector_pairwise_native_dot<T: Cosine + Copy>(
     centroids: &[T],
     num_centroids: usize,
     sub_vector_width: usize,
@@ -1966,32 +1916,31 @@ fn fill_subvector_pairwise_widened<T: Cosine + Copy>(
             centroids,
             num_centroids,
             sub_vector_width,
-            &mut scratch.buf,
+            &mut scratch.transposed,
             sub_table,
             to_f32,
         ),
-        DistanceType::Dot | DistanceType::Cosine => {
-            scratch.buf.resize(num_centroids * sub_vector_width, 0.0);
-            for (dst, &src) in scratch.buf.iter_mut().zip(centroids) {
-                *dst = to_f32(src);
-            }
-            let norms: &[f32] = if distance_type == DistanceType::Cosine {
-                fill_subvector_norms(
-                    centroids,
-                    num_centroids,
-                    sub_vector_width,
-                    &mut scratch.norms,
-                );
-                &scratch.norms
-            } else {
-                &[]
-            };
-            fill_pairwise_dot_or_cosine_f32(
-                &scratch.buf,
+        DistanceType::Dot => fill_pairwise_dot_or_cosine(
+            centroids,
+            num_centroids,
+            sub_vector_width,
+            distance_type,
+            &[],
+            sub_table,
+        ),
+        DistanceType::Cosine => {
+            fill_subvector_norms(
+                centroids,
+                num_centroids,
+                sub_vector_width,
+                &mut scratch.norms,
+            );
+            fill_pairwise_dot_or_cosine(
+                centroids,
                 num_centroids,
                 sub_vector_width,
                 distance_type,
-                norms,
+                &scratch.norms,
                 sub_table,
             );
         }
@@ -1999,7 +1948,7 @@ fn fill_subvector_pairwise_widened<T: Cosine + Copy>(
     }
 }
 
-macro_rules! impl_pairwise_widened {
+macro_rules! impl_pairwise_native_dot {
     ($ty:ty, $to_f32:expr) => {
         impl PairwiseDistanceElement for $ty {
             type Scratch = F32PairwiseScratch;
@@ -2012,7 +1961,7 @@ macro_rules! impl_pairwise_widened {
                 scratch: &mut Self::Scratch,
                 sub_table: &mut [f32],
             ) {
-                fill_subvector_pairwise_widened(
+                fill_subvector_pairwise_native_dot(
                     centroids,
                     num_centroids,
                     sub_vector_width,
@@ -2026,8 +1975,9 @@ macro_rules! impl_pairwise_widened {
     };
 }
 
-impl_pairwise_widened!(f16, f16::to_f32);
-impl_pairwise_widened!(bf16, bf16::to_f32);
+impl_pairwise_native_dot!(f32, |v| v);
+impl_pairwise_native_dot!(f16, f16::to_f32);
+impl_pairwise_native_dot!(bf16, bf16::to_f32);
 
 impl PairwiseDistanceElement for f64 {
     type Scratch = Vec<f32>;
@@ -3528,76 +3478,128 @@ mod tests {
             cos_f64_table[3 * 16 + 2].to_bits()
         );
 
-        // Also check f16 and bf16 parity with the widened f32 pair kernel on exact
-        // representable orthogonal codewords [8192, 1, 8192, 1, 0..] vs [8192, -1, -8192, 1, 0..].
-        let sub_width = 16usize;
+        // Verify native f16 and bf16 Dot parity against `dot_distance::<T>` directly,
+        // including width=24 positions (0, 2, 16, 17) where native `f16::dot` reduces
+        // the first 16 and last 8 elements separately on x86 AVX2+FMA+F16C.
         let num_bits = 8u32;
         let num_centroids = 256usize;
-        let mut x_f32 = vec![0.0_f32; sub_width];
-        let mut y_f32 = vec![0.0_f32; sub_width];
-        x_f32[..4].copy_from_slice(&[8192.0, 1.0, 8192.0, 1.0]);
-        y_f32[..4].copy_from_slice(&[8192.0, -1.0, -8192.0, 1.0]);
-        let expected_dot_dist = dot_distance(&x_f32, &y_f32);
+        for (sub_width, pairs) in [
+            (
+                16usize,
+                &[
+                    (0usize, 8192.0f32, 8192.0f32),
+                    (1, 1.0, -1.0),
+                    (2, 8192.0, -8192.0),
+                    (3, 1.0, 1.0),
+                ][..],
+            ),
+            (
+                24usize,
+                &[
+                    (0, 8192.0, 8192.0),
+                    (2, 8192.0, -8192.0),
+                    (16, 1.0, -1.0),
+                    (17, 1.0, 1.0),
+                ][..],
+            ),
+        ] {
+            let mut cb_f16 = vec![f16::from_f32(0.0); num_centroids * sub_width];
+            let mut cb_bf16 = vec![bf16::from_f32(0.0); num_centroids * sub_width];
+            for &(pos, a, b) in pairs {
+                cb_f16[pos] = f16::from_f32(a);
+                cb_f16[sub_width + pos] = f16::from_f32(b);
+                cb_bf16[pos] = bf16::from_f32(a);
+                cb_bf16[sub_width + pos] = bf16::from_f32(b);
+            }
 
-        let mut cb_f16 = vec![f16::from_f32(0.0); num_centroids * sub_width];
-        for (i, (&a, &b)) in x_f32.iter().zip(&y_f32).enumerate() {
-            cb_f16[i] = f16::from_f32(a);
-            cb_f16[sub_width + i] = f16::from_f32(b);
-        }
-        let f16_table =
-            build_pairwise_distance_table(&cb_f16, num_bits, 1, sub_width, DistanceType::Dot);
-        assert_eq!(f16_table[1].to_bits(), expected_dot_dist.to_bits());
-        assert_eq!(
-            f16_table[num_centroids].to_bits(),
-            expected_dot_dist.to_bits()
-        );
+            let expected_f16 =
+                dot_distance(&cb_f16[..sub_width], &cb_f16[sub_width..2 * sub_width]);
+            let f16_table =
+                build_pairwise_distance_table(&cb_f16, num_bits, 1, sub_width, DistanceType::Dot);
+            assert_eq!(f16_table[1].to_bits(), expected_f16.to_bits());
+            assert_eq!(f16_table[num_centroids].to_bits(), expected_f16.to_bits());
 
-        let mut cb_bf16 = vec![bf16::from_f32(0.0); num_centroids * sub_width];
-        for (i, (&a, &b)) in x_f32.iter().zip(&y_f32).enumerate() {
-            cb_bf16[i] = bf16::from_f32(a);
-            cb_bf16[sub_width + i] = bf16::from_f32(b);
+            let expected_bf16 =
+                dot_distance(&cb_bf16[..sub_width], &cb_bf16[sub_width..2 * sub_width]);
+            let bf16_table =
+                build_pairwise_distance_table(&cb_bf16, num_bits, 1, sub_width, DistanceType::Dot);
+            assert_eq!(bf16_table[1].to_bits(), expected_bf16.to_bits());
+            assert_eq!(bf16_table[num_centroids].to_bits(), expected_bf16.to_bits());
         }
-        let bf16_table =
-            build_pairwise_distance_table(&cb_bf16, num_bits, 1, sub_width, DistanceType::Dot);
-        assert_eq!(bf16_table[1].to_bits(), expected_dot_dist.to_bits());
-        assert_eq!(
-            bf16_table[num_centroids].to_bits(),
-            expected_dot_dist.to_bits()
-        );
     }
 
     #[test]
-    fn test_build_pairwise_distance_table_f32_dot_bit_exact_with_pair_kernel() {
+    fn test_build_pairwise_distance_table_dot_bit_exact_with_pair_kernel() {
         let mut rng = StdRng::from_seed([19; 32]);
         for (num_bits, num_sub_vectors, sub_width) in
-            [(3u32, 2usize, 5usize), (4, 2, 16), (8, 1, 16)]
+            [(3u32, 2usize, 5usize), (4, 2, 16), (8, 1, 24)]
         {
             let dimension = num_sub_vectors * sub_width;
             let num_centroids = 2_usize.pow(num_bits);
-            let codebook: Vec<f32> = (0..num_centroids * dimension)
+            let cb_f32: Vec<f32> = (0..num_centroids * dimension)
                 .map(|_| rng.random_range(-5.0_f32..5.0_f32))
                 .collect();
-            let actual = build_pairwise_distance_table(
-                &codebook,
-                num_bits,
-                num_sub_vectors,
-                dimension,
-                DistanceType::Dot,
-            );
-            let expected = build_pairwise_reference(
-                &codebook,
-                num_bits,
-                num_sub_vectors,
-                dimension,
-                DistanceType::Dot,
-            );
-            assert_eq!(actual.len(), expected.len());
-            for (idx, (&a, &e)) in actual.iter().zip(&expected).enumerate() {
-                assert_eq!(
-                    a.to_bits(),
-                    e.to_bits(),
-                    "bit mismatch at index {idx}: actual={a} expected={e}"
-                );
+            let cb_f16: Vec<f16> = cb_f32.iter().map(|&v| f16::from_f32(v)).collect();
+            let cb_bf16: Vec<bf16> = cb_f32.iter().map(|&v| bf16::from_f32(v)).collect();
+
+            for (actual, expected) in [
+                (
+                    build_pairwise_distance_table(
+                        &cb_f32,
+                        num_bits,
+                        num_sub_vectors,
+                        dimension,
+                        DistanceType::Dot,
+                    ),
+                    build_pairwise_reference(
+                        &cb_f32,
+                        num_bits,
+                        num_sub_vectors,
+                        dimension,
+                        DistanceType::Dot,
+                    ),
+                ),
+                (
+                    build_pairwise_distance_table(
+                        &cb_f16,
+                        num_bits,
+                        num_sub_vectors,
+                        dimension,
+                        DistanceType::Dot,
+                    ),
+                    build_pairwise_reference(
+                        &cb_f16,
+                        num_bits,
+                        num_sub_vectors,
+                        dimension,
+                        DistanceType::Dot,
+                    ),
+                ),
+                (
+                    build_pairwise_distance_table(
+                        &cb_bf16,
+                        num_bits,
+                        num_sub_vectors,
+                        dimension,
+                        DistanceType::Dot,
+                    ),
+                    build_pairwise_reference(
+                        &cb_bf16,
+                        num_bits,
+                        num_sub_vectors,
+                        dimension,
+                        DistanceType::Dot,
+                    ),
+                ),
+            ] {
+                assert_eq!(actual.len(), expected.len());
+                for (idx, (&a, &e)) in actual.iter().zip(&expected).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        e.to_bits(),
+                        "bit mismatch at index {idx}: actual={a} expected={e}"
+                    );
+                }
             }
         }
     }
