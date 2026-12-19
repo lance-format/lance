@@ -90,12 +90,7 @@ fn shard_snapshot(manifest: &ShardManifest) -> ShardSnapshot {
 #[tokio::test]
 async fn test_nested_btree_uses_finalized_generation(#[case] has_blob: bool, #[case] version: u64) {
     let mut fixture = fixture(has_blob).await;
-    let shard = fixture.config.shard_id;
-    let writer = fixture
-        .dataset
-        .mem_wal_writer(shard, fixture.config.clone())
-        .await
-        .unwrap();
+    let writer = fixture.open_indexed(&fixture.dataset).await;
     fixture.config.dir_id = writer.config().dir_id.clone();
     writer.put(vec![row(has_blob, 1, 7)]).await.unwrap();
     writer.close().await.unwrap();
@@ -248,11 +243,7 @@ async fn test_nested_btree_uses_published_index_after_takeover(
         completed: AtomicBool::new(false),
     });
     fixture.config.warmer = Some(warmer.clone());
-    let writer = fixture
-        .dataset
-        .mem_wal_writer(shard, fixture.config.clone())
-        .await
-        .unwrap();
+    let writer = fixture.open_indexed(&fixture.dataset).await;
     fixture.config.dir_id = writer.config().dir_id.clone();
     writer
         .put(vec![row(true, 1, 7), row(true, 2, 8), row(true, 3, 7)])
@@ -306,10 +297,8 @@ async fn test_nested_btree_uses_published_index_after_takeover(
 
     fixture.controls.clear_manifest_rename_failure();
     fixture
-        .dataset
-        .mem_wal_writer(shard, fixture.config.clone())
+        .open_indexed(&fixture.dataset)
         .await
-        .unwrap()
         .close()
         .await
         .unwrap();
@@ -393,12 +382,7 @@ async fn test_nested_btree_uses_published_index_after_takeover(
 #[tokio::test]
 async fn test_nested_btree_refines_finalized_blob_results() {
     let mut fixture = fixture(true).await;
-    let shard = fixture.config.shard_id;
-    let writer = fixture
-        .dataset
-        .mem_wal_writer(shard, fixture.config.clone())
-        .await
-        .unwrap();
+    let writer = fixture.open_indexed(&fixture.dataset).await;
     fixture.config.dir_id = writer.config().dir_id.clone();
 
     let null_parent = StructArray::new(
@@ -463,12 +447,7 @@ async fn test_nested_btree_refines_finalized_blob_results() {
 #[tokio::test]
 async fn test_nested_btree_rejects_unverifiable_finalized_generation() {
     let mut fixture = fixture(true).await;
-    let shard = fixture.config.shard_id;
-    let writer = fixture
-        .dataset
-        .mem_wal_writer(shard, fixture.config.clone())
-        .await
-        .unwrap();
+    let writer = fixture.open_indexed(&fixture.dataset).await;
     fixture.config.dir_id = writer.config().dir_id.clone();
     writer.put(vec![row(true, 1, 7)]).await.unwrap();
     writer.close().await.unwrap();
@@ -570,12 +549,7 @@ async fn test_nested_btree_rejects_unverifiable_finalized_generation() {
 #[tokio::test]
 async fn test_nested_btree_falls_back_before_blob_finalization() {
     let mut fixture = fault_fixture().await;
-    let shard = fixture.config.shard_id;
-    let writer = fixture
-        .dataset
-        .mem_wal_writer(shard, fixture.config.clone())
-        .await
-        .unwrap();
+    let writer = fixture.open_indexed(&fixture.dataset).await;
     fixture.config.dir_id = writer.config().dir_id.clone();
     writer.put(vec![row(true, 1, 7)]).await.unwrap();
     let target = fixture.target(1).await;

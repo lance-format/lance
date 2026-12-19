@@ -45,9 +45,7 @@ use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use futures::{TryStreamExt, stream};
 use lance::dataset::mem_wal::util::{shard_base_path, shard_wal_path, wal_entry_filename};
-use lance::dataset::mem_wal::{
-    DatasetMemWalExt, ShardManifestStore, ShardWriterConfig, WalAppender, WalTailer,
-};
+use lance::dataset::mem_wal::{DatasetMemWalExt, ShardManifestStore, WalAppender, WalTailer};
 use lance::dataset::{Dataset, WriteParams};
 use lance_io::object_store::ObjectStore;
 use object_store::path::Path;
@@ -203,7 +201,8 @@ impl ReplayFixture {
         let base = dataset.branch_location().path;
         let setup_shard = Uuid::new_v4();
         let writer = dataset
-            .mem_wal_writer(setup_shard, ShardWriterConfig::new(setup_shard))
+            .mem_wal_writer_builder(setup_shard)
+            .open()
             .await
             .unwrap();
         let dir_id = writer.config().dir_id.clone();
@@ -265,7 +264,8 @@ impl ReplayFixture {
         let start = Instant::now();
         let writer = self
             .dataset
-            .mem_wal_writer(shard_id, ShardWriterConfig::new(shard_id))
+            .mem_wal_writer_builder(shard_id)
+            .open()
             .await
             .unwrap();
         let elapsed = start.elapsed();

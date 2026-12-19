@@ -1386,6 +1386,7 @@ def test_initialize_mem_wal_writer_config_defaults(tmp_path):
     ds = _mem_wal_dataset(tmp_path)
     ds.initialize_mem_wal(
         durable_write=False,
+        max_memtable_rows=1,
         max_memtable_size=8 * 1024 * 1024,
         max_wal_flush_interval_ms=250,
     )
@@ -1397,6 +1398,16 @@ def test_initialize_mem_wal_writer_config_defaults(tmp_path):
     assert defaults["max_wal_flush_interval_ms"] == "250"
     # Every ShardWriterConfig tunable is recorded once any default is set.
     assert "enable_memtable" in defaults
+
+    reopened = lance.dataset(tmp_path / "ds")
+    batch = _lookup_table([4, 5], "new").to_batches()[0]
+    with reopened.mem_wal_writer(str(uuid.uuid4()), durable_write=True) as writer:
+        with pytest.raises(OSError, match="exceeds max_memtable_rows=1"):
+            writer.put(batch)
+    with reopened.mem_wal_writer(
+        str(uuid.uuid4()), max_memtable_rows=100_000
+    ) as writer:
+        writer.put(batch)
 
 
 def test_initialize_mem_wal_no_writer_config_defaults_when_unset(tmp_path):

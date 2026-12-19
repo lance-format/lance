@@ -35,7 +35,7 @@ use super::config::ShardWriterConfig;
 use super::handlers::{IndexApplyHandler, MemTableFlushHandler, sweep_expired_frozen};
 use super::replay::{ReplayResult, replay_memtable_from_wal};
 use super::schema::{
-    Incoming, WriterSchema, pk_index_columns, same_index_set, validate_against_logical_schema,
+    Incoming, WriterSchema, same_index_set, validate_against_logical_schema,
     validate_wal_only_batch_schemas,
 };
 use super::stats::{
@@ -1148,42 +1148,10 @@ impl ShardWriter {
         if config.enable_memtable {
             MemoryObserver::global()?;
         }
-        if !config.enable_memtable && !index_specs.is_empty() {
-            return Err(Error::invalid_input(
-                "indexes require enable_memtable = true; \
-                 WAL-only mode does not maintain in-memory indexes",
-            ));
-        }
+        config.validate()?;
 
-        // Every writer needs a flush ticker, in either mode. Neither mode
-        // self-triggers a WAL append per put — the background ticker drives it.
-        // Without an interval (or with a zero one, which tokio cannot schedule),
-        // a small put that never fills the size-triggered buffer has nothing to
-        // persist it. A durable put would block until close. A non-durable put
-        // is acknowledged anyway and can stay out of the WAL for an unbounded
-        // time, where base-table cleanup's MemWAL `CLOCK_SKEW_MARGIN` cannot
-        // protect the `_blobs/` payloads it references. Reject the config here
-        // rather than let a put hang or outlive its payload.
-        if config.max_wal_flush_interval.is_none_or(|d| d.is_zero()) {
-            return Err(Error::invalid_input(format!(
-                "max_wal_flush_interval ({:?}) must be a positive duration: with no \
-                 flush ticker nothing bounds how long a put waits for its WAL append",
-                config.max_wal_flush_interval,
-            )));
-        }
-
-        // Enforce the upper bound on `max_wal_flush_interval` so WAL persistence
-        // completes well within base-table cleanup's MemWAL `CLOCK_SKEW_MARGIN`.
-        if let Some(interval) = config.max_wal_flush_interval
-            && interval > super::MAX_WAL_FLUSH_INTERVAL
-        {
-            return Err(Error::invalid_input(format!(
-                "max_wal_flush_interval ({interval:?}) exceeds maximum allowed ({:?}): \
-                 it must remain strictly lower than base-table cleanup's MemWAL \
-                 CLOCK_SKEW_MARGIN",
-                super::MAX_WAL_FLUSH_INTERVAL,
-            )));
-        }
+        // Claiming the epoch fences the incumbent, even if the new writer fails to open.
+        let writer_schema = WriterSchema::for_open(&schema, index_specs, &config)?;
 
         let shard_id = config.shard_id;
         let manifest_store = Arc::new(ShardManifestStore::new(
@@ -1193,78 +1161,6 @@ impl ShardWriter {
             shard_id,
             config.manifest_scan_batch_size,
         ));
-
-        // Derive PK metadata and run every side-effect-free validation *before*
-        // claiming the epoch. `claim_epoch` durably bumps the stored epoch and,
-        // for a successor, `write_fence_sentinel` fences the predecessor — so an
-        // open doomed by purely local input (an index spec that disagrees with
-        // the schema) must fail here, before it can knock the healthy incumbent off
-        // the shard. Memtable-only: WAL-only mode has no indexes to validate.
-        let writer_schema = if config.enable_memtable {
-            let writer_schema = WriterSchema::try_new(&schema, index_specs)?;
-
-            // An HNSW graph reserves its fixed part before the first insert,
-            // but the freeze trigger only measures row bytes. A reservation with no
-            // room left under the ceiling puts the shard over budget at zero rows
-            // — nothing to freeze, so nothing to flush, so every put stalls and then
-            // fails as `Error::Backpressure`, which is supposed to mean "retry
-            // later". Reject the config instead; only the built-in valve reads
-            // this ceiling.
-            if config.backpressure.is_none() {
-                // The headroom the check below reserves for rows. At zero it
-                // reserves nothing, so a fresh memtable's index reservation may
-                // *equal* the ceiling — over budget before its first row, with an
-                // empty memtable there is nothing to freeze, and the writer refuses
-                // its first write forever. A zero threshold is degenerate anyway:
-                // it freezes every memtable at every insert.
-                if config.max_memtable_size == 0 {
-                    return Err(Error::invalid_input(
-                        "max_memtable_size must be greater than zero: it is both the \
-                         freeze threshold for row data and the headroom reserved for rows \
-                         under max_unflushed_memtable_bytes, and at zero a writer with \
-                         in-memory indexes can be at its ceiling before its first row",
-                    ));
-                }
-
-                // Built the way `make_bound_memtable` builds it below, so this is
-                // the figure the controller will actually read.
-                let mut indexes = IndexStore::from_specs(
-                    &writer_schema.index_specs,
-                    &writer_schema.lance_schema,
-                    config.max_memtable_rows,
-                    config.max_memtable_batches,
-                )?;
-                if !writer_schema.pk_columns.is_empty() {
-                    indexes.enable_pk_index(&pk_index_columns(
-                        &writer_schema.pk_columns,
-                        &writer_schema.pk_field_ids,
-                    ));
-                }
-                let reserved =
-                    indexes.resident_bytes() + super::super::memtable::pk_bloom_filter_bytes();
-                // Room for a full memtable of rows on top, or the ceiling is
-                // crossed before `max_memtable_size` can freeze.
-                let needed = reserved.saturating_add(config.max_memtable_size);
-                if needed > config.max_unflushed_memtable_bytes {
-                    return Err(Error::invalid_input(format!(
-                        "in-memory indexes reserve {reserved} bytes at \
-                         max_memtable_rows={}, and max_memtable_size={} must fit alongside them, \
-                         needing {needed} bytes; max_unflushed_memtable_bytes={} is below that, \
-                         so the active memtable would cross the backpressure ceiling before \
-                         accruing enough row bytes to freeze, stalling every write. Raise \
-                         max_unflushed_memtable_bytes to at least {needed}, or lower \
-                         max_memtable_rows / max_memtable_size",
-                        config.max_memtable_rows,
-                        config.max_memtable_size,
-                        config.max_unflushed_memtable_bytes,
-                    )));
-                }
-            }
-
-            Some(writer_schema)
-        } else {
-            None
-        };
 
         // Claim the shard (epoch-based fencing) — done once, then shared
         // with the WalAppender via `with_claimed_epoch`.

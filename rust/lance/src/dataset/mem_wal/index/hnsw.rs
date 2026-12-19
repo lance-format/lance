@@ -168,7 +168,7 @@ impl HnswMemIndex {
         match self.state.get() {
             Some(s) => s.graph.resident_bytes() + s.storage.resident_bytes(),
             None => {
-                HnswGraph::reserved_bytes(self.capacity, &build_params_of(&self.build_params))
+                HnswGraph::reserved_bytes(self.capacity, &BuildParams::from(&self.build_params))
                     + ArrowFixedSizeListVectorStore::reserved_bytes(self.capacity, self.max_batches)
             }
         }
@@ -194,7 +194,7 @@ impl HnswMemIndex {
                 dim,
                 self.distance_type,
             )?),
-            graph: HnswGraph::try_new(self.capacity, to_lance_hnsw_params(&self.build_params)?)?,
+            graph: HnswGraph::try_new(self.capacity, BuildParams::from(&self.build_params))?,
         };
         self.dim.store(dim, Ordering::Release);
 
@@ -448,23 +448,15 @@ impl HnswMemIndex {
     }
 }
 
-fn to_lance_hnsw_params(params: &HnswBuildParams) -> Result<BuildParams> {
-    let params = build_params_of(params);
-    // Validate by constructing a tiny graph with these params. This keeps
-    // invalid builder options as boundary errors instead of delayed panics.
-    HnswGraph::try_new(1, params.clone())?;
-    Ok(params)
-}
-
-/// The same field-for-field translation without the validating build, so sizing
-/// questions can be answered off a config that has not been accepted yet.
-fn build_params_of(params: &HnswBuildParams) -> BuildParams {
-    BuildParams {
-        max_level: params.max_level,
-        m: params.m,
-        ef_construction: params.ef_construction,
-        prefetch_distance: params.prefetch_distance,
-        ..BuildParams::default()
+impl From<&HnswBuildParams> for BuildParams {
+    fn from(params: &HnswBuildParams) -> Self {
+        Self {
+            max_level: params.max_level,
+            m: params.m,
+            ef_construction: params.ef_construction,
+            prefetch_distance: params.prefetch_distance,
+            ..Self::default()
+        }
     }
 }
 
@@ -797,8 +789,7 @@ impl MemIndexPlugin for HnswMemIndexPlugin {
                 if dim <= 0 {
                     return Err(not_a_vector(format!("of dimension {dim}")));
                 }
-                to_lance_hnsw_params(&ctx.params::<HnswParams>()?.build_params)?;
-                Ok(())
+                BuildParams::from(&ctx.params::<HnswParams>()?.build_params).validate()
             }
             other => Err(not_a_vector(format!("{other:?}"))),
         }
