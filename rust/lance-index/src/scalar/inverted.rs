@@ -288,6 +288,7 @@ pub struct PreparedBm25Query {
     has_all_query_positions: bool,
     can_reuse_scorer: bool,
     term_ids: Option<Arc<PreparedTermIds>>,
+    admitted_budget: Option<crate::scalar::lance_format::AdmittedBudgetIdentity>,
     _admitted_stats: Option<Arc<dyn Send + Sync>>,
 }
 
@@ -301,6 +302,27 @@ impl std::fmt::Debug for PreparedBm25Query {
             .field("scorer", &self.scorer)
             .finish()
     }
+}
+
+pub(super) fn reject_admitted_compound_inputs(
+    indices: &[Arc<InvertedIndex>],
+    prepared_leaves: Option<&[Arc<PreparedBm25Query>]>,
+) -> Result<()> {
+    if indices.iter().any(|index| {
+        crate::scalar::lance_format::index_payload_budget(index.store.as_ref()).is_some()
+    }) {
+        return Err(Error::backpressure(
+            "compound FTS search does not support strict admitted index readers",
+        ));
+    }
+    if prepared_leaves
+        .is_some_and(|leaves| leaves.iter().any(|leaf| leaf.admitted_budget.is_some()))
+    {
+        return Err(Error::invalid_input(
+            "admitted FTS prepared queries cannot be replayed through compound FTS search",
+        ));
+    }
+    Ok(())
 }
 
 impl PreparedBm25Query {
@@ -349,6 +371,7 @@ impl PreparedBm25Query {
             has_all_query_positions,
             can_reuse_scorer: false,
             term_ids: None,
+            admitted_budget: None,
             _admitted_stats: None,
         }
     }
@@ -387,6 +410,19 @@ impl PreparedBm25Query {
 
     pub(in crate::scalar::inverted) fn term_ids(&self) -> Option<&PreparedTermIds> {
         self.term_ids.as_deref()
+    }
+
+    pub(in crate::scalar::inverted) fn is_admitted(&self) -> bool {
+        self.admitted_budget.is_some()
+    }
+
+    pub(in crate::scalar::inverted) fn matches_budget(
+        &self,
+        budget: &dyn lance_io::scheduler::PayloadReadBudget,
+    ) -> bool {
+        self.admitted_budget
+            .as_ref()
+            .is_some_and(|admitted| admitted.matches(budget))
     }
 }
 
@@ -639,6 +675,12 @@ async fn prepare_exact_bm25_admitted(
     metrics: Option<&dyn crate::scalar::MetricsCollector>,
     base_scorer: Option<Arc<MemBM25Scorer>>,
 ) -> Result<PreparedBm25Query> {
+    let bound_overflow = || lance_core::Error::backpressure("FTS statistics workspace overflows");
+    let identity =
+        crate::scalar::lance_format::AdmittedBudgetIdentity::from_store(indices[0].store.as_ref())
+            .ok_or_else(|| {
+                lance_core::Error::internal("admitted FTS segment is missing its budget identity")
+            })?;
     if let Some(scorer) = base_scorer {
         for term in &query_tokens {
             if !scorer.token_docs.contains_key(term.as_str()) {
@@ -647,14 +689,33 @@ async fn prepare_exact_bm25_admitted(
                 )));
             }
         }
-        return Ok(PreparedBm25Query::from_parts(
-            Arc::new(query_tokens),
-            scorer,
-            true,
-        ));
+        let scorer_map_bytes = scorer
+            .token_docs
+            .capacity()
+            .checked_mul(size_of::<(String, usize)>() + 8)
+            .and_then(|map_bytes| {
+                scorer
+                    .token_docs
+                    .keys()
+                    .try_fold(map_bytes, |acc, key| acc.checked_add(key.capacity()))
+            })
+            .ok_or_else(bound_overflow)?;
+        let token_bytes = (&query_tokens).into_iter().try_fold(0usize, |acc, term| {
+            acc.checked_add(term.len().saturating_add(32))
+                .ok_or_else(bound_overflow)
+        })?;
+        let injected_bytes = scorer_map_bytes
+            .checked_add(token_bytes)
+            .and_then(|bytes| bytes.checked_add(size_of::<MemBM25Scorer>() + 256))
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or_else(bound_overflow)?;
+        let admission = budget.reserve(injected_bytes)?;
+        let mut prepared = PreparedBm25Query::from_parts(Arc::new(query_tokens), scorer, true);
+        prepared.admitted_budget = Some(identity);
+        prepared._admitted_stats = Some(admission.into());
+        return Ok(prepared);
     }
 
-    let bound_overflow = || lance_core::Error::backpressure("FTS statistics workspace overflows");
     let bytes = (&query_tokens).into_iter().try_fold(0_u64, |bytes, term| {
         bytes
             .checked_add(term.len() as u64)
@@ -687,6 +748,7 @@ async fn prepare_exact_bm25_admitted(
     let token_docs = terms.into_iter().zip(frequencies).collect();
     let scorer = Arc::new(MemBM25Scorer::new(total_tokens, num_docs, token_docs));
     let mut prepared = PreparedBm25Query::from_parts(Arc::new(query_tokens), scorer, true);
+    prepared.admitted_budget = Some(identity);
     prepared._admitted_stats = Some(admission.into());
     Ok(prepared)
 }
@@ -785,6 +847,7 @@ pub async fn prepare_bm25_query_with_operator(
         has_all_query_positions,
         can_reuse_scorer,
         term_ids,
+        admitted_budget: None,
         _admitted_stats: None,
     })
 }

@@ -154,6 +154,34 @@ pub(crate) fn index_payload_budget(store: &dyn IndexStore) -> Option<&dyn Payloa
         .as_deref()
 }
 
+/// Lifetime-safe identity of an admitted index store's [`PayloadReadBudget`].
+/// Keeping a `Weak` guard prevents allocator ABA reuse of the `ArcInner`
+/// address without keeping the budget strongly alive.
+#[derive(Clone)]
+pub(crate) struct AdmittedBudgetIdentity {
+    addr: usize,
+    _guard: std::sync::Weak<dyn PayloadReadBudget>,
+}
+
+impl AdmittedBudgetIdentity {
+    pub(crate) fn from_store(store: &dyn IndexStore) -> Option<Self> {
+        let budget = store
+            .as_any()
+            .downcast_ref::<LanceIndexStore>()?
+            .payload_read_budget
+            .as_ref()?;
+        Some(Self {
+            addr: Arc::as_ptr(budget) as *const () as usize,
+            _guard: Arc::downgrade(budget),
+        })
+    }
+
+    pub(crate) fn matches(&self, budget: &dyn PayloadReadBudget) -> bool {
+        self._guard.strong_count() > 0
+            && (budget as *const dyn PayloadReadBudget as *const () as usize) == self.addr
+    }
+}
+
 pub(crate) fn admitted_index_path_len(store: &dyn IndexStore) -> usize {
     store
         .as_any()

@@ -219,7 +219,18 @@ pub struct PostingListReader {
     pub(super) modern_num_docs: Option<usize>,
 
     pub(super) index_cache: WeakLanceCache,
+
+    #[cfg(test)]
+    pub(super) position_read_hooks: Arc<std::sync::Mutex<PositionReadTestHooks>>,
 }
+
+#[cfg(test)]
+pub(super) type PositionReadTestHook =
+    Arc<dyn Fn(u32) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
+#[cfg(test)]
+pub(super) type PositionReadTestHooks =
+    (Option<PositionReadTestHook>, Option<PositionReadTestHook>);
 
 /// Per-token metadata (max_score, length) needed by the BM25 query and stats
 /// paths. The legacy and v2 formats store this metadata in different
@@ -399,6 +410,8 @@ impl PostingListReader {
             modern_postings_validated: Arc::new(AtomicBool::new(false)),
             modern_num_docs: None,
             index_cache,
+            #[cfg(test)]
+            position_read_hooks: Arc::new(std::sync::Mutex::new((None, None))),
         })
     }
 
@@ -442,7 +455,18 @@ impl PostingListReader {
             index_cache: index_cache
                 .map(WeakLanceCache::from)
                 .unwrap_or_else(|| self.index_cache.clone()),
+            #[cfg(test)]
+            position_read_hooks: self.position_read_hooks.clone(),
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_position_read_hooks(
+        &self,
+        before: Option<PositionReadTestHook>,
+        after: Option<PositionReadTestHook>,
+    ) {
+        *self.position_read_hooks.lock().unwrap() = (before, after);
     }
 
     // for legacy format

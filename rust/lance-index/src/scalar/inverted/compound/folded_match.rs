@@ -376,6 +376,7 @@ pub(super) async fn try_fold_compound_query(
     base_scorer: Option<Arc<MemBM25Scorer>>,
     prepared_leaves: Option<&[Arc<PreparedBm25Query>]>,
 ) -> Result<FoldedMatchOutcome> {
+    super::super::reject_admitted_compound_inputs(indices, prepared_leaves)?;
     if !can_dispatch_to_wand(indices, params) {
         return Ok(FoldedMatchOutcome::NotFoldable);
     }
@@ -469,6 +470,7 @@ fn fold_prepared_leaves(
     params: &FtsSearchParams,
     prepared_leaves: &[Arc<PreparedBm25Query>],
 ) -> Result<FoldedMatchOutcome> {
+    super::super::reject_admitted_compound_inputs(indices, Some(prepared_leaves))?;
     if group.operator == Operator::And
         && prepared_leaves
             .iter()

@@ -79,6 +79,13 @@ async fn prepare_batched_leaves(
     params: &FtsSearchParams,
     metrics: Option<&dyn MetricsCollector>,
 ) -> Result<PreparedBatchedLeaves> {
+    if indices.iter().any(|index| {
+        crate::scalar::lance_format::index_payload_budget(index.store.as_ref()).is_some()
+    }) {
+        return Err(Error::backpressure(
+            "admitted FTS statistics must prepare each leaf under its query budget",
+        ));
+    }
     let mut union_terms = Vec::new();
     let mut union_ordinals: HashMap<String, usize> = HashMap::new();
     let mut expanded_leaves = Vec::with_capacity(leaf_queries.len());
@@ -134,6 +141,7 @@ async fn prepare_batched_leaves(
                 has_all_query_positions: expanded.has_all_query_positions,
                 can_reuse_scorer: true,
                 term_ids,
+                admitted_budget: None,
                 _admitted_stats: None,
             },
         ));
@@ -149,6 +157,7 @@ pub(super) async fn prepare_fts_global_statistics_leaves(
     params: &FtsSearchParams,
     metrics: Option<&dyn MetricsCollector>,
 ) -> Result<PreparedFtsGlobalStatistics> {
+    super::super::reject_admitted_compound_inputs(indices, None)?;
     if let [leaf] = leaf_queries.as_slice() {
         let effective_params = leaf.effective_params(params);
         let tokens = tokenize_leaf(first_index, leaf, &effective_params)?;
@@ -189,6 +198,7 @@ pub(super) async fn prepare_compound_leaves(
     base_scorer: Option<Arc<MemBM25Scorer>>,
     prepared_leaves: Option<&[Arc<PreparedBm25Query>]>,
 ) -> Result<Vec<PreparedLeaf>> {
+    super::super::reject_admitted_compound_inputs(indices, prepared_leaves)?;
     if let Some(prepared_leaves) = prepared_leaves {
         return Ok(leaf_queries
             .into_iter()

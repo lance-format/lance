@@ -1123,6 +1123,40 @@ impl InvertedIndex {
         .await
     }
 
+    fn validate_prepared_admission(
+        &self,
+        prepared: &PreparedBm25Query,
+        memory: Option<&FtsSearchMemory>,
+        memory_pool: Option<&Arc<dyn datafusion_execution::memory_pool::MemoryPool>>,
+        require_pool: bool,
+    ) -> Result<()> {
+        let index_budget = index_payload_budget(self.store.as_ref());
+        if index_budget.is_none() && !prepared.is_admitted() {
+            return Ok(());
+        }
+        let Some(budget) = index_budget else {
+            return Err(Error::invalid_input(
+                "an admitted prepared FTS scorer requires the same admitted index reader",
+            ));
+        };
+        if !prepared.matches_budget(budget) {
+            return Err(Error::invalid_input(
+                "the prepared FTS scorer requires the same budget used to open its index",
+            ));
+        }
+        let memory_ok = match (memory, memory_pool, require_pool) {
+            (Some(memory), Some(pool), _) => memory.matches_budget(budget, pool),
+            (Some(memory), None, false) => memory.matches_budget_only(budget),
+            _ => false,
+        };
+        if !memory_ok {
+            return Err(Error::invalid_input(
+                "the prepared FTS scorer requires the same budget used to open its index",
+            ));
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn bm25_search_prepared_documents_impl(
         &self,
@@ -1135,6 +1169,7 @@ impl InvertedIndex {
         locations: Option<&mut FtsSearchResults<(u64, u32)>>,
         memory: Option<Arc<FtsSearchMemory>>,
     ) -> Result<FtsSearchResults<ScoredDoc>> {
+        self.validate_prepared_admission(&prepared, memory.as_deref(), None, false)?;
         self.validate_initial_score_floor(initial_score_floor)?;
         if (operator == Operator::And || params.phrase_slop.is_some())
             && !prepared.has_all_query_positions()
@@ -1232,6 +1267,7 @@ impl InvertedIndex {
                 "FTS window requires exact prepared terms and no leaf limit",
             ));
         }
+        self.validate_prepared_admission(prepared, Some(memory.as_ref()), Some(&pool), true)?;
         self.validate_admitted_row_documents(memory.as_ref())?;
         if self.allowed_rows().is_some() {
             return Err(Error::backpressure(
@@ -1393,16 +1429,7 @@ impl InvertedIndex {
         memory: Option<Arc<FtsSearchMemory>>,
         output: impl FnMut(ScoredDoc, u64) -> T + Send,
     ) -> Result<FtsSearchResults<T>> {
-        if let Some(budget) = index_payload_budget(self.store.as_ref())
-            && !memory
-                .as_deref()
-                .zip(memory_pool.as_ref())
-                .is_some_and(|(memory, pool)| memory.matches_budget(budget, pool))
-        {
-            return Err(Error::invalid_input(
-                "the prepared FTS scorer requires the same budget used to open its index",
-            ));
-        }
+        self.validate_prepared_admission(&prepared, memory.as_deref(), memory_pool.as_ref(), true)?;
         if (operator == Operator::And || params.phrase_slop.is_some())
             && !prepared.has_all_query_positions()
         {

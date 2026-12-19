@@ -53,9 +53,17 @@ pub(super) async fn try_read(
         .as_list::<i32>()
         .value(0);
     let offsets = offsets.as_primitive::<UInt32Type>().values();
+    let admitted_owner = payload_reservation.is_some();
     let bytes = if let Some(payload_reservation) = payload_reservation {
         let offset_bytes = (offsets.len() as u64)
-            .checked_mul(2 * std::mem::size_of::<u32>() as u64)
+            .checked_mul(std::mem::size_of::<u32>() as u64)
+            .and_then(|bytes| {
+                bytes.checked_add(
+                    (2 * std::mem::size_of::<usize>()
+                        + std::mem::size_of::<AdmittedPositionPayload>())
+                        as u64,
+                )
+            })
             .ok_or_else(|| Error::backpressure("position block offset workspace overflows u64"))?;
         let offset_reservation = reader
             .with_decode_budget(offset_bytes)?
@@ -79,11 +87,16 @@ pub(super) async fn try_read(
             bytes.len(),
         )));
     }
-    Ok(Some(SharedPositionStream::new(
-        codec,
-        offsets.to_vec(),
-        bytes,
-    )))
+    let stream = if admitted_owner {
+        let block_offsets: Arc<[u32]> = Arc::from(offsets.as_ref());
+        drop(batch);
+        SharedPositionStream::new_admitted(codec, block_offsets, bytes)
+    } else {
+        let block_offsets = offsets.to_vec();
+        drop(batch);
+        SharedPositionStream::new(codec, block_offsets, bytes)
+    };
+    Ok(Some(stream))
 }
 
 struct AdmittedPositionPayload {

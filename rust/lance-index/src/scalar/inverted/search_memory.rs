@@ -63,7 +63,11 @@ impl FtsSearchMemory {
         budget: &dyn PayloadReadBudget,
         pool: &Arc<dyn MemoryPool>,
     ) -> bool {
-        std::ptr::addr_eq(self as &dyn PayloadReadBudget, budget) && Arc::ptr_eq(&self.pool, pool)
+        self.matches_budget_only(budget) && Arc::ptr_eq(&self.pool, pool)
+    }
+
+    pub(super) fn matches_budget_only(&self, budget: &dyn PayloadReadBudget) -> bool {
+        std::ptr::addr_eq(self as &dyn PayloadReadBudget, budget)
     }
 
     /// Pin the decoded backing of a cached value for the lifetime of a query reader.

@@ -1360,6 +1360,13 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
     let input_domain = fts_identity_domain_of(input.schema().as_ref());
     // 1. Canonical prepared-query replay (exact or fuzzy, e.g. distributed flat).
     if let Some(prepared) = fuzzy.prepared_query {
+        if prepared.is_admitted() {
+            return Err(datafusion_common::DataFusionError::External(Box::new(
+                lance_core::Error::invalid_input(
+                    "an admitted prepared FTS scorer requires the same admitted index reader",
+                ),
+            )));
+        }
         let FlatBm25SearchOptions {
             target_batch_size,
             elapsed_compute,
