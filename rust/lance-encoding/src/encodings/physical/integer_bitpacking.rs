@@ -568,8 +568,8 @@ impl IntegerMiniBlockCompressor {
                     .iter()
                     .map(|&width| word_bytes as u64 + InlineBitpacking::min_size_bytes(width)),
             );
-            let flat_encoding = EncodingUtils::flat(bits, None);
-            let inline_encoding = EncodingUtils::inline_bitpacking(bits, None);
+            let flat_encoding = EncodingUtils::flat(bits);
+            let inline_encoding = EncodingUtils::inline_bitpacking(bits);
 
             // Identical partitions share the chunk headers, level buffers and index
             // sizes. Compare value bytes before file-buffer alignment because the
@@ -1129,6 +1129,24 @@ impl MiniBlockDecompressor for IntegerMiniBlockDecompressor {
         Some(self.bits_per_value)
     }
 
+    fn single_fixed_value_bytes(&self) -> Option<usize> {
+        matches!(self.bits_per_value, 8 | 16 | 32 | 64)
+            .then_some((self.bits_per_value / 8) as usize)
+    }
+
+    fn single_fixed_is_random_access(&self, buffers: &[&[u8]]) -> bool {
+        // Delta chunks with non-zero residual width accumulate from index 0 per row,
+        // so multi-row takes should fall back to `decompress_range`.
+        let word_bytes = (self.bits_per_value / 8) as usize;
+        if buffers.len() != 1 || !(1..=8).contains(&word_bytes) || buffers[0].len() < word_bytes {
+            return true;
+        }
+        let control = read_word(&buffers[0][..word_bytes]);
+        let mode = control & 3;
+        let width = control >> 2;
+        !(mode == 1 && width > 0)
+    }
+
     fn decompress_single_fixed(
         &self,
         buffers: &[&[u8]],
@@ -1535,7 +1553,7 @@ mod tests {
                     }],
                     num_values: page.num_values(),
                 },
-                EncodingUtils::flat(64, None),
+                EncodingUtils::flat(64),
             ))
         }
     }
@@ -1600,7 +1618,7 @@ mod tests {
         assert_eq!(partitions[0], integer_counts);
         if fallback_wins {
             assert_eq!(partitions[1], vec![num_values]);
-            assert_eq!(encoding, EncodingUtils::flat(64, None));
+            assert_eq!(encoding, EncodingUtils::flat(64));
         } else {
             assert!(
                 matches!(

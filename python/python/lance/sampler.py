@@ -10,6 +10,7 @@ import math
 import operator
 import random
 from abc import ABC, abstractmethod
+from array import array
 from dataclasses import dataclass, field
 from heapq import heappush, heappushpop
 from pathlib import Path
@@ -117,6 +118,23 @@ def _efficient_sample(
         yield load_batch()
 
 
+# Lists shuffle faster at ordinary shard counts. Above this cutoff,
+# storing shard IDs as packed integers avoids boxing millions of IDs.
+_COMPACT_SHARD_ORDER_MIN = 1 << 20
+_SHARD_UINT_BITS = array("I").itemsize * 8
+
+
+def _shuffled_filtered_shards(num_shards: int) -> Union[list[int], array[int]]:
+    shards: Union[list[int], array[int]]
+    if num_shards < _COMPACT_SHARD_ORDER_MIN:
+        shards = list(range(num_shards))
+    else:
+        typecode = "I" if num_shards <= (1 << _SHARD_UINT_BITS) else "Q"
+        shards = array(typecode, range(num_shards))
+    random.shuffle(shards)
+    return shards
+
+
 def _filtered_efficient_sample(
     dataset: lance.LanceDataset,
     n: int,
@@ -137,8 +155,7 @@ def _filtered_efficient_sample(
     shard_size = math.ceil(n / target_takes)
     num_shards = math.ceil(total_records / shard_size)
 
-    shards = list(range(num_shards))
-    random.shuffle(shards)
+    shards = _shuffled_filtered_shards(num_shards)
 
     tables = []
     remaining_rows = n
@@ -208,10 +225,10 @@ def maybe_sample(
     batch_size : int, optional
         The batch size to use when loading the data, by default 10240.
     max_takes : int, optional
-        The target number of sampling strata, by default 2048. A sufficiently
-        large value can provide an effective random sample. For unfiltered
-        stratified sampling, reads within each output batch are coalesced into
-        takes of at most 8192 rows;
+        The target number of sampling strata, by default 2048. Must be positive.
+        A sufficiently large value can provide an effective random sample. For
+        unfiltered stratified sampling, reads within each output batch are
+        coalesced into takes of at most 8192 rows;
         this parameter does not impose a hard limit on the number of take calls.
     filt : str, optional
         The filter to apply to the dataset, by default None.  If a filter is provided,
@@ -236,9 +253,15 @@ def maybe_sample(
     """
     if n < 0:
         raise ValueError(f"n must be non-negative, got {n}")
+    if max_takes <= 0:
+        raise ValueError(f"max_takes must be positive, got {max_takes}")
 
     if isinstance(dataset, (str, Path)):
         dataset = lance.dataset(dataset)
+    elif type(dataset) is lance.LanceDataset:
+        # Count and read the same version. Copying a subclass would drop its
+        # overrides because LanceDataset.__copy__ returns a LanceDataset.
+        dataset = copy.copy(dataset)
 
     if isinstance(columns, str):
         columns = [columns]
@@ -510,8 +533,7 @@ class ShardedFragmentSampler(FragmentSampler, _SharedEpoch):
     ) -> Generator[lance.LanceFragment, None, None]:
         fragments = dataset.get_fragments()
         if self._randomize:
-            random.seed(self._seed + self._epoch)
-            random.shuffle(fragments)
+            random.Random(self._seed + self._epoch).shuffle(fragments)
         for idx in range(self._rank, len(fragments), self._world_size):
             yield fragments[idx]
 
@@ -525,7 +547,7 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
 
     With a filter, each rank streams every Nth matching row by default.
     Setting ``randomize=True`` shuffles batches within each rank using a
-    bounded reservoir. Each row stays on the same rank across epochs.
+    bounded shuffle buffer. Each row stays on the same rank across epochs.
 
     Set ``materialize_row_ids=True`` to collect the matching row IDs on each
     rank before fetching any batches. With ``randomize=True``, all ranks
@@ -534,6 +556,15 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
     Use the same dataset version, filter, seed and epoch on all ranks.
     This option only affects filtered scans. Each rank stores all matching
     IDs in memory and fetches the projected columns for its own batches.
+
+    Ranks can receive different numbers of batches when the number of batches
+    is not a multiple of the world size. In distributed training the rank that
+    runs out first stops joining collective calls such as all-reduce, and the
+    other ranks wait until the process group times out. Set
+    ``even_batches=False`` to keep only complete groups of ``world_size``
+    batches, so every rank yields the same number of batches. Each epoch then
+    drops at most ``world_size - 1`` trailing batches. This option does not
+    support filtered reads.
 
     Examples
     --------
@@ -549,6 +580,8 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
 
     # Samplers pickled before this option was added use the streaming path.
     _materialize_row_ids = False
+    # Samplers pickled before this option was added keep every batch.
+    _even_batches = True
 
     def __init__(
         self,
@@ -558,8 +591,10 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         seed: int = 0,
         *,
         materialize_row_ids: bool = False,
+        even_batches: bool = True,
     ):
         self._materialize_row_ids = materialize_row_ids
+        self._even_batches = even_batches
         self._rank = rank
         self._world_size = world_size
         self._randomize = randomize
@@ -571,7 +606,11 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
 
     @staticmethod
     def from_torch(
-        randomize: bool = False, seed: int = 0, *, materialize_row_ids: bool = False
+        randomize: bool = False,
+        seed: int = 0,
+        *,
+        materialize_row_ids: bool = False,
+        even_batches: bool = True,
     ) -> ShardedBatchSampler:
         """Use it from a PyTorch distributed environment.
 
@@ -582,7 +621,12 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         rank = torch.distributed.get_rank()
         world_size = torch.distributed.get_world_size()
         return ShardedBatchSampler(
-            rank, world_size, randomize, seed, materialize_row_ids=materialize_row_ids
+            rank,
+            world_size,
+            randomize,
+            seed,
+            materialize_row_ids=materialize_row_ids,
+            even_batches=even_batches,
         )
 
     # Performs a filtered scan of the dataset and then throws away all but the Nth
@@ -599,6 +643,7 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         accumulated_batches = []
         rows_accumulated = 0
         rows_to_skip = self._rank
+        indices = None
         for batch in dataset.scanner(
             columns=columns,
             batch_readahead=batch_readahead,
@@ -611,12 +656,14 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
                 rows_to_skip -= batch.num_rows
                 continue
             batch = batch.slice(rows_to_skip)
-            # Take every Nth row
-            indices = list(range(0, batch.num_rows, self._world_size))
+            # After slicing, each batch uses a prefix of the same strided indices.
+            positions = range(0, batch.num_rows, self._world_size)
+            if indices is None or len(indices) < len(positions):
+                indices = pa.array(list(positions), type=pa.int64())
             rows_to_skip = (
                 self._world_size - (batch.num_rows % self._world_size)
             ) % self._world_size
-            batch = batch.take(indices)
+            batch = batch.take(indices.slice(0, len(positions)))
 
             # Add to our collection
             rows_accumulated += batch.num_rows
@@ -664,30 +711,25 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
             return
 
         rng = random.Random(self._seed + self._epoch)
-        heap = []
-        # We want to randomize the incoming sequence.  The normal approach
-        # is to pull the whole thing in memory and run fisher-yates.  We
-        # want to avoid buffering the entire input.  So, as an approximation,
-        # we are using a heap + random number in a style similar to reservoir
-        # sampling.
+        # A full Fisher-Yates shuffle would buffer the whole shard, so keep a
+        # bounded shuffle buffer instead. Each new batch replaces a uniformly
+        # chosen buffered batch, which is emitted. Fixed-range random
+        # priorities do not work here: the buffer fills with high priorities
+        # and later batches pass straight through in scan order.
         #
-        # We will keep up to k batches in the reservoir.  The higher
-        # k the more randomness we will get from the reservoir shuffle
-        # but the more memory we need.
-        #
-        # Picking 256 as a heuristic which should be 32Ki rows with
-        # the default batch size
+        # 256 batches is 32Ki rows with the default batch size. A larger
+        # buffer mixes more but needs more memory.
         k = 256
+        buffer = []
         for batch in shard_scan:
-            priority = rng.randint(0, k * 2 - 1)
-            entry = PrioritizedItem(priority, batch)
-            if len(heap) < k:
-                heappush(heap, entry)
+            if len(buffer) < k:
+                buffer.append(batch)
             else:
-                next_batch = heappushpop(heap, entry)
-                yield next_batch.item
-        for batch in heap:
-            yield batch.item
+                slot = rng.randrange(k)
+                yield buffer[slot]
+                buffer[slot] = batch
+        rng.shuffle(buffer)
+        yield from buffer
 
     def _sample_by_row_id(
         self,
@@ -723,14 +765,24 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         columns: Optional[Union[List[str], Dict[str, str]]],
         batch_readahead: int,
     ) -> Generator[pa.RecordBatch, None, None]:
+        # A computed projection calls take once per batch, unlike native take_scan.
+        # Keep every take on the version used to plan the ranges.
+        if isinstance(columns, dict):
+            dataset = copy.copy(dataset)
         total = dataset.count_rows()
+        stop = total
+        if not self._even_batches:
+            num_batches = -(-total // batch_size)
+            # Keep complete groups of world_size batches so every rank gets the
+            # same count; the last kept batch may still be shorter than batch_size.
+            kept_batches = num_batches - num_batches % self._world_size
+            stop = min(total, kept_batches * batch_size)
         starts: Union[range, List[int]] = range(
-            self._rank * batch_size, total, self._world_size * batch_size
+            self._rank * batch_size, stop, self._world_size * batch_size
         )
         if self._randomize:
             starts = list(starts)
-            random.seed(self._seed + self._epoch)
-            random.shuffle(starts)
+            random.Random(self._seed + self._epoch).shuffle(starts)
 
         if isinstance(columns, dict):
             # take_scan reads plain columns only; take evaluates the expressions.
@@ -758,6 +810,11 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         with_row_id: Optional[bool] = None,
         **kwargs,
     ) -> Generator[pa.RecordBatch, None, None]:
+        if filter is not None and not self._even_batches:
+            raise ValueError(
+                "even_batches=False is not supported with a filter, "
+                f"got filter={filter!r}"
+            )
         if filter is not None and not self._materialize_row_ids:
             return self._sample_filtered(
                 dataset, batch_size, columns, batch_readahead, filter, bool(with_row_id)
@@ -874,8 +931,7 @@ class ShardedFixedBatchSampler(ShardedBatchSampler):
 
         if self._randomize:
             batch_starts = list(batch_starts)
-            random.seed(self._seed + self._epoch)
-            random.shuffle(batch_starts)
+            random.Random(self._seed + self._epoch).shuffle(batch_starts)
 
         for current in batch_starts:
             yield list(range(current, min(current + self._batch_size, end)))

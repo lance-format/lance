@@ -733,8 +733,8 @@ impl RleEncoder {
             }
         };
         let encoding = EncodingUtils::rle(
-            EncodingUtils::flat(data.bits_per_value, None),
-            EncodingUtils::flat(self.run_length_width.bits_per_value(), None),
+            EncodingUtils::flat(data.bits_per_value),
+            EncodingUtils::flat(self.run_length_width.bits_per_value()),
         );
         Ok((compressed, encoding))
     }
@@ -1086,7 +1086,7 @@ impl RleEncoder {
         bits_per_value: u64,
     ) -> RleChildCandidate {
         RleChildCandidate {
-            encoding: EncodingUtils::flat(bits_per_value, None),
+            encoding: EncodingUtils::flat(bits_per_value),
             data: buffers[buffer_index].clone(),
             chunk_sizes: chunks
                 .iter()
@@ -1153,8 +1153,7 @@ impl RleEncoder {
             return Ok(None);
         }
 
-        let encoding =
-            EncodingUtils::wrapped(compression, EncodingUtils::flat(bits_per_value, None))?;
+        let encoding = EncodingUtils::wrapped(compression, EncodingUtils::flat(bits_per_value))?;
         Ok(Some(
             RleChildCandidate {
                 encoding,
@@ -1483,8 +1482,8 @@ impl MiniBlockCompressor for RleEncoder {
                         num_values,
                     };
                     let encoding = EncodingUtils::rle(
-                        EncodingUtils::flat(bits_per_value, None),
-                        EncodingUtils::flat(self.run_length_width.bits_per_value(), None),
+                        EncodingUtils::flat(bits_per_value),
+                        EncodingUtils::flat(self.run_length_width.bits_per_value()),
                     );
                     return Ok((compressed, encoding));
                 }
@@ -1553,8 +1552,8 @@ impl BlockCompressor for RleEncoder {
                 Ok((
                     Some(LanceBuffer::from(combined)),
                     EncodingUtils::rle(
-                        EncodingUtils::flat(bits_per_value, None),
-                        EncodingUtils::flat(self.run_length_width.bits_per_value(), None),
+                        EncodingUtils::flat(bits_per_value),
+                        EncodingUtils::flat(self.run_length_width.bits_per_value()),
                     ),
                 ))
             }
@@ -3448,8 +3447,8 @@ mod tests {
         compressed_frame.extend_from_slice(lengths.as_ref());
 
         let encoding = EncodingUtils::rle(
-            EncodingUtils::wrapped(compression, EncodingUtils::flat(16, None)).unwrap(),
-            EncodingUtils::flat(8, None),
+            EncodingUtils::wrapped(compression, EncodingUtils::flat(16)).unwrap(),
+            EncodingUtils::flat(8),
         );
         let decompressor = create_rle_decompressor(
             expect_rle(&encoding),
@@ -3686,7 +3685,7 @@ mod tests {
                 .0
                 .unwrap();
         let encoding = EncodingUtils::rle(
-            EncodingUtils::flat(32, None),
+            EncodingUtils::flat(32),
             EncodingUtils::out_of_line_bitpacking(8, 3),
         );
 
@@ -4498,13 +4497,18 @@ mod tests {
             .with_structural_encodings();
 
         // Test both explicit metadata and automatic selection
-        // 1. Test with explicit RLE threshold metadata (also disable BSS)
+        // 1. Test with explicit RLE threshold metadata (also disable BSS and dictionary
+        // encoding so RLE itself is verified).
         let mut metadata_explicit = HashMap::new();
         metadata_explicit.insert(
             "lance-encoding:rle-threshold".to_string(),
             "0.8".to_string(),
         );
         metadata_explicit.insert("lance-encoding:bss".to_string(), "off".to_string());
+        metadata_explicit.insert(
+            "lance-encoding:dict-divisor".to_string(),
+            "100000".to_string(),
+        );
 
         let values = array::cycle::<Int32Type>(vec![i32::MIN, i32::MIN + 1, i32::MIN + 2]);
         let mut generator = array::repeat(values, 4..=4).unwrap();
@@ -4516,9 +4520,13 @@ mod tests {
         // 80% repetition should trigger RLE (> default 50% threshold).
         //
         // Use values with the high bit set so bitpacking can't shrink the values.
-        // Explicitly disable BSS to ensure RLE is tested
+        // Explicitly disable BSS and dictionary encoding to ensure RLE is tested.
         let mut metadata = HashMap::new();
         metadata.insert("lance-encoding:bss".to_string(), "off".to_string());
+        metadata.insert(
+            "lance-encoding:dict-divisor".to_string(),
+            "100000".to_string(),
+        );
 
         let mut values = vec![i32::MIN; 8000]; // 80% repetition
         values.extend(
@@ -4542,6 +4550,10 @@ mod tests {
                 "0.8".to_string(),
             );
             metadata.insert("lance-encoding:bss".to_string(), "off".to_string());
+            metadata.insert(
+                "lance-encoding:dict-divisor".to_string(),
+                "100000".to_string(),
+            );
             metadata.insert(
                 "lance-encoding:compression".to_string(),
                 if cfg!(feature = "zstd") {

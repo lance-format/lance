@@ -9,6 +9,8 @@ use crate::scalar::inverted::search_memory::{FtsSearchMemory, FtsSearchResults, 
 use datafusion_execution::memory_pool::MemoryReservation;
 use smallvec::SmallVec;
 use std::collections::VecDeque;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 
 mod search_union;
 
@@ -193,19 +195,30 @@ impl Automaton for AsciiFuzzyAutomaton {
 pub(in crate::scalar::inverted) enum FuzzyAutomaton {
     Ascii(AsciiFuzzyAutomaton),
     Unicode(UnicodeLevenshtein),
+    /// Accepts every term that starts with these bytes.
+    Prefix(Vec<u8>),
 }
 
 pub(in crate::scalar::inverted) enum FuzzyAutomatonState {
     Ascii(AsciiFuzzyState),
     Unicode(Option<usize>),
+    /// Bytes of the prefix matched so far, `None` once a byte differs.
+    Prefix(Option<usize>),
 }
 
 impl FuzzyAutomaton {
+    /// The automaton for one query token. With `as_prefix` it accepts every
+    /// term that starts with `token`, as `last_as_prefix` asks for the last
+    /// query position. Otherwise it applies the fuzzy options in `params`.
     pub(in crate::scalar::inverted) fn new(
         token: &str,
         token_type: &DocType,
         params: &FtsSearchParams,
+        as_prefix: bool,
     ) -> Result<Self> {
+        if as_prefix {
+            return Ok(Self::Prefix(token.as_bytes().to_vec()));
+        }
         let fuzzy = fuzzy_term_options(token, token_type, params.fuzziness, params.prefix_length);
         if token.is_ascii() {
             let levenshtein = fst::automaton::Levenshtein::new(token, fuzzy.edit_distance)
@@ -258,6 +271,7 @@ impl Automaton for FuzzyAutomaton {
         match self {
             Self::Ascii(automaton) => FuzzyAutomatonState::Ascii(automaton.start()),
             Self::Unicode(automaton) => FuzzyAutomatonState::Unicode(automaton.start()),
+            Self::Prefix(_) => FuzzyAutomatonState::Prefix(Some(0)),
         }
     }
 
@@ -269,6 +283,9 @@ impl Automaton for FuzzyAutomaton {
             }
             (Self::Unicode(automaton), FuzzyAutomatonState::Unicode(state)) => {
                 automaton.is_match(state)
+            }
+            (Self::Prefix(prefix), FuzzyAutomatonState::Prefix(matched)) => {
+                *matched == Some(prefix.len())
             }
             _ => false,
         }
@@ -283,6 +300,7 @@ impl Automaton for FuzzyAutomaton {
             (Self::Unicode(automaton), FuzzyAutomatonState::Unicode(state)) => {
                 automaton.can_match(state)
             }
+            (Self::Prefix(_), FuzzyAutomatonState::Prefix(matched)) => matched.is_some(),
             _ => false,
         }
     }
@@ -300,7 +318,19 @@ impl Automaton for FuzzyAutomaton {
                 levenshtein: None,
                 exact_prefix_bytes_matched: None,
             }),
+            (Self::Prefix(prefix), FuzzyAutomatonState::Prefix(matched)) => {
+                FuzzyAutomatonState::Prefix(matched.and_then(|position| {
+                    if position == prefix.len() {
+                        Some(position)
+                    } else if prefix[position] == byte {
+                        Some(position + 1)
+                    } else {
+                        None
+                    }
+                }))
+            }
             (Self::Unicode(_), _) => FuzzyAutomatonState::Unicode(None),
+            (Self::Prefix(_), _) => FuzzyAutomatonState::Prefix(None),
         }
     }
 }
@@ -720,6 +750,10 @@ pub struct InvertedPartition {
     /// must, so tests can compare the lazy group with the eager union.
     #[cfg(test)]
     pub(super) is_same_position_union_eager: bool,
+    /// Test counter, shared with every group this partition loads, of the
+    /// `Wand::seek` calls that find a group split.
+    #[cfg(test)]
+    pub(super) member_split_probe: Option<Arc<AtomicUsize>>,
 }
 
 impl InvertedPartition {
@@ -916,42 +950,18 @@ impl InvertedPartition {
         index_cache: &LanceCache,
         token_set_format: TokenSetFormat,
     ) -> Result<Self> {
-        Self::load_with_paths(
-            store,
-            id,
-            &token_file_path(id),
-            &posting_file_path(id),
-            &doc_file_path(id),
-            frag_reuse_index,
-            index_cache,
-            token_set_format,
-        )
-        .await
-    }
-
-    /// Load a partition whose three files sit at explicit paths, such as a
-    /// staged partition that has not been renumbered into the final layout.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn load_with_paths(
-        store: Arc<dyn IndexStore>,
-        id: u64,
-        token_path: &str,
-        posting_path: &str,
-        docs_path: &str,
-        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
-        index_cache: &LanceCache,
-        token_set_format: TokenSetFormat,
-    ) -> Result<Self> {
-        let docs_path_owned = docs_path.to_string();
+        let token_path = token_file_path(id);
+        let posting_path = posting_file_path(id);
+        let docs_path_owned = doc_file_path(id);
         let (tokens, mut inverted_list, docs_reader) = tokio::try_join!(
             TokenSet::load_partition_dictionary(
                 index_cache,
                 store.as_ref(),
-                token_path,
+                &token_path,
                 token_set_format
             ),
             async {
-                let invert_list_file = store.open_index_file(posting_path).await?;
+                let invert_list_file = store.open_index_file(&posting_path).await?;
                 PostingListReader::try_new(invert_list_file, index_cache).await
             },
             store.open_index_file(&docs_path_owned),
@@ -977,6 +987,8 @@ impl InvertedPartition {
             token_set_format,
             #[cfg(test)]
             is_same_position_union_eager: false,
+            #[cfg(test)]
+            member_split_probe: None,
         })
     }
 
@@ -1027,6 +1039,8 @@ impl InvertedPartition {
             token_set_format,
             #[cfg(test)]
             is_same_position_union_eager: false,
+            #[cfg(test)]
+            member_split_probe: None,
         })
     }
 
@@ -1057,6 +1071,7 @@ impl InvertedPartition {
         let mut new_groups = Vec::with_capacity(new_tokens.capacity());
         let mut seen = HashSet::new();
         let mut seen_source_terms = HashSet::new();
+        let prefix_group = prefix_query_group(tokens, params);
         for token_idx in 0..tokens.len() {
             let remaining = params.max_expansions.saturating_sub(new_tokens.len());
             if remaining == 0 {
@@ -1069,7 +1084,12 @@ impl InvertedPartition {
                 continue;
             }
             let mut candidates = BTreeSet::new();
-            let automaton = FuzzyAutomaton::new(token, tokens.token_type(), params)?;
+            let automaton = FuzzyAutomaton::new(
+                token,
+                tokens.token_type(),
+                params,
+                prefix_group == Some(group),
+            )?;
             self.collect_fuzzy_candidates_with_automaton(&automaton, remaining, &mut candidates)?;
             for candidate in candidates {
                 if new_tokens.len() >= params.max_expansions {
@@ -1626,6 +1646,8 @@ impl InvertedPartition {
             docs_for_union,
             #[cfg(test)]
             is_same_position_union_eager,
+            #[cfg(test)]
+            member_split_probe: self.member_split_probe.clone(),
         }))
     }
 
@@ -2106,6 +2128,8 @@ pub(super) struct FetchedPostings {
     docs_for_union: Option<LoadedDocLengths>,
     #[cfg(test)]
     is_same_position_union_eager: bool,
+    #[cfg(test)]
+    member_split_probe: Option<Arc<AtomicUsize>>,
 }
 
 impl FetchedPostings {
@@ -2192,6 +2216,8 @@ impl FetchedPostings {
             docs_for_union,
             #[cfg(test)]
             is_same_position_union_eager,
+            #[cfg(test)]
+            member_split_probe,
         } = self;
         let has_same_position = loaded_postings
             .windows(2)
@@ -2385,6 +2411,8 @@ impl FetchedPostings {
                 else {
                     return Ok(LoadedPostings::empty());
                 };
+                #[cfg(test)]
+                let posting = posting.with_seek_probe(member_split_probe.clone());
                 grouped_expansions.push(GroupedExpansionTerms {
                     position,
                     first_term_index,
@@ -2542,6 +2570,7 @@ mod tests {
             exact_scoring_required: false,
             docs_for_union: None,
             is_same_position_union_eager: false,
+            member_split_probe: None,
         };
         let retained = fetched.retained_bytes();
         assert!(retained >= backing);
@@ -2658,7 +2687,7 @@ mod tests {
         let params = FtsSearchParams::new()
             .with_fuzziness(Some(1))
             .with_prefix_length(1);
-        let automaton = FuzzyAutomaton::new("cafe", &DocType::Text, &params).unwrap();
+        let automaton = FuzzyAutomaton::new("cafe", &DocType::Text, &params, false).unwrap();
 
         assert!(automaton_accepts(&automaton, "café".as_bytes()));
         assert!(!automaton_accepts(&automaton, "dafé".as_bytes()));
@@ -2669,7 +2698,7 @@ mod tests {
     #[case::unicode("éabcdefghijklmnopqrstuvwxyz")]
     fn excessive_fuzziness_is_an_input_error(#[case] token: &str) {
         let params = FtsSearchParams::new().with_fuzziness(Some(10));
-        let Err(error) = FuzzyAutomaton::new(token, &DocType::Text, &params) else {
+        let Err(error) = FuzzyAutomaton::new(token, &DocType::Text, &params, false) else {
             panic!("fuzziness=10 must exceed the automaton construction budget");
         };
 

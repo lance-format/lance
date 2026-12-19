@@ -57,9 +57,7 @@ class IndicesBuilder:
         """
         self.dataset = dataset
         self.column = self._normalize_column(column)
-        self.dimension = self._vector_dimension(
-            self.dataset.schema.field(self.column[0]).type
-        )
+        self.dimension = self._vector_dimension(self._field(self.column[0]).type)
 
     def train_ivf(
         self,
@@ -122,7 +120,7 @@ class IndicesBuilder:
         num_partitions = self._determine_num_partitions(num_partitions, num_rows)
         self._verify_ivf_sample_rate(sample_rate, num_partitions, num_rows)
         distance_type = self._normalize_distance_type(distance_type)
-        self._verify_ivf_params(num_partitions)
+        num_partitions = self._verify_ivf_params(num_partitions)
 
         if accelerator is None:
             from lance.lance import indices
@@ -142,6 +140,12 @@ class IndicesBuilder:
             if fragment_ids is not None:
                 raise NotImplementedError(
                     "fragment_ids is not supported with accelerator IVF training"
+                )
+            if self.column[0] not in self.dataset.schema.names:
+                # The accelerated trainer reads the column as a top-level one.
+                raise NotImplementedError(
+                    f"Accelerator IVF training does not support the nested column "
+                    f"{self.column[0]}; use accelerator=None"
                 )
             # Use accelerator to train ivf centroids
             from lance.vector import train_ivf_centroids_on_accelerator
@@ -599,6 +603,7 @@ class IndicesBuilder:
             num_partitions = int(num_partitions)
         elif not isinstance(num_partitions, int):
             raise TypeError(f"num_partitions must be int, got {type(num_partitions)}")
+        return num_partitions
 
     def _normalize_distance_type(self, distance_type):
         if not isinstance(distance_type, str) or distance_type.lower() not in [
@@ -619,9 +624,7 @@ class IndicesBuilder:
 
         # validate args
         for c in column:
-            if c not in self.dataset.schema.names:
-                raise KeyError(f"{c} not found in schema")
-            field = self.dataset.schema.field(c)
+            field = self._field(c)
             vector_type = self._describe_vector_type(field.type)
             if vector_type is None:
                 raise TypeError(
@@ -640,6 +643,14 @@ class IndicesBuilder:
                 )
 
         return column
+
+    def _field(self, column: str) -> pa.Field:
+        # Resolve the column the way create_index does, so nested vector
+        # columns such as "item.vector" are found by their field path.
+        lance_field = self.dataset._ds.lance_schema.field_case_insensitive(column)
+        if lance_field is None:
+            raise KeyError(f"{column} not found in schema")
+        return lance_field.to_arrow()
 
     def _vector_dimension(self, data_type):
         vector_type = self._describe_vector_type(data_type)

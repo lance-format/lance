@@ -296,7 +296,10 @@ fn fixed_width_chunk_size_is_configurable(encoding: &metadata::CompressiveEncodi
     use metadata::compressive_encoding::Compression;
     match encoding.compression.as_ref() {
         Some(
-            Compression::Flat(_) | Compression::FixedSizeList(_) | Compression::ByteStreamSplit(_),
+            Compression::Flat(_)
+            | Compression::FixedSizeList(_)
+            | Compression::ByteStreamSplit(_)
+            | Compression::Pcodec(_),
         ) => true,
         Some(Compression::General(general)) => general
             .values
@@ -2607,14 +2610,14 @@ impl PrimitiveStructuralEncoder {
         // estimating the size for other types.
         match data_block {
             DataBlock::FixedWidth(fixed) => {
-                if fixed.bits_per_value == 64
+                if matches!(fixed.bits_per_value, 32 | 64)
                     && dictionary_policy == DictionaryEncodingPolicy::LegacyU16
                 {
                     return None;
                 }
                 let vector = dictionary_policy == DictionaryEncodingPolicy::Planar
                     && matches!(field.data_type(), DataType::FixedSizeList(_, _));
-                if !vector && fixed.bits_per_value != 64 && fixed.bits_per_value != 128 {
+                if !vector && !matches!(fixed.bits_per_value, 32 | 64 | 128) {
                     return None;
                 }
                 if fixed.bits_per_value % 8 != 0 {
@@ -3642,6 +3645,42 @@ impl PrimitiveStructuralEncoder {
         Ok(make_array(builder.build()?))
     }
 
+    /// Removes the nulls that `mask` hides from the children of a struct or fixed-size list.
+    ///
+    /// A child with a visible null keeps all of its nulls. So does a dictionary child, which packed
+    /// structs do not support and whose dictionary can be too empty to hold a key for the null.
+    fn drop_masked_child_nulls(array: &ArrayRef, mask: &NullBuffer) -> Result<ArrayRef> {
+        let (children, mask) = if let Some(array) = array.as_struct_opt() {
+            (array.columns().to_vec(), mask.clone())
+        } else if let Some(array) = array.as_fixed_size_list_opt() {
+            let mask = mask.expand(array.value_length() as usize);
+            (vec![array.values().clone()], mask)
+        } else {
+            return Ok(array.clone());
+        };
+        let children = children
+            .iter()
+            .map(|child| {
+                if child.as_any_dictionary_opt().is_some()
+                    || child.nulls().is_some_and(|nulls| !mask.contains(nulls))
+                {
+                    return Ok(child.to_data());
+                }
+                let child = Self::drop_masked_child_nulls(child, &mask)?.to_data();
+                if child.nulls().is_none() {
+                    return Ok(child);
+                }
+                Ok(child.into_builder().nulls(None).build()?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let array = array
+            .to_data()
+            .into_builder()
+            .child_data(children)
+            .build()?;
+        Ok(make_array(array))
+    }
+
     fn extract_validity(
         mut array: Arc<dyn Array>,
         repdef: &mut RepDefBuilder,
@@ -3655,6 +3694,15 @@ impl PrimitiveStructuralEncoder {
             DataType::Dictionary(_, _) => {
                 array = dict::normalize_dict_nulls(array)?;
                 array = dict::clear_out_of_range_null_keys(array)?;
+                Self::extract_validity_buf(array, repdef, keep_original_array)
+            }
+            // Packed structs do not store child validity. Readers return null children for a null
+            // struct, so drop those nulls and leave only visible ones for the value encoders to
+            // reject.
+            DataType::Struct(_) => {
+                if let Some(validity) = array.nulls().cloned() {
+                    array = Self::drop_masked_child_nulls(&array, &validity)?;
+                }
                 Self::extract_validity_buf(array, repdef, keep_original_array)
             }
             // Extract our validity buf but NOT any child validity bufs. (they will be encoded in

@@ -1370,14 +1370,11 @@ class FtsIndex(UpgradeDowngradeTest):
     def create(self):
         """Create dataset with FTS index."""
         shutil.rmtree(self.path, ignore_errors=True)
-        data = pa.table(
-            {
-                "idx": pa.array(range(1000)),
-                "text": pa.array(
-                    [f"document with words {i} and more text" for i in range(1000)]
-                ),
-            }
-        )
+        texts = [f"document with words {i} and more text" for i in range(1000)]
+        # Put both terms in other fragments, but reversed or non-adjacent.
+        texts[107] = "document with 7 words"
+        texts[207] = "document with words separated 7"
+        data = pa.table({"idx": range(len(texts)), "text": texts})
         dataset = lance.write_dataset(
             data,
             self.path,
@@ -1399,21 +1396,30 @@ class FtsIndex(UpgradeDowngradeTest):
         )
         assert match_table.num_rows > 0
         assert 7 in match_table.column("idx").to_pylist()
+        self._check_phrase(ds)
+
+    def _check_phrase(self, ds):
+        # Every append adds a match. Check coverage too so an unindexed scan
+        # cannot hide a failure to maintain the positional postings.
+        assert ds.stats.index_stats("text_idx")["num_unindexed_rows"] == 0
+        matches = ds.to_table(
+            full_text_query={"query": '"words 7"', "columns": ["text"]}
+        )
+        assert sorted(matches["idx"].to_pylist()) == [7, *range(1000, ds.count_rows())]
 
     def check_write(self):
-        """Verify can insert data with FTS index."""
+        """Verify positional postings survive incremental indexing and compaction."""
         # Dataset::load_manifest does not do retain_supported_indices
         # so this can only work with no cache
         session = lance.Session(index_cache_size_bytes=0, metadata_cache_size_bytes=0)
         ds = lance.dataset(self.path, session=session)
-        data = pa.table(
-            {
-                "idx": pa.array([1000]),
-                "text": pa.array(["new document to index"]),
-            }
-        )
+        new_id = ds.count_rows()
+        data = pa.table({"idx": [new_id], "text": ["new document with words 7"]})
         ds.insert(data)
+        ds.optimize.optimize_indices()
         ds.optimize.compact_files()
+        assert ds.count_rows() == new_id + 1
+        self._check_phrase(ds)
 
     def skip_downgrade(self, version: str) -> bool:
         return version.startswith("0.")

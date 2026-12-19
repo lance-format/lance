@@ -20,6 +20,7 @@ pub mod decoder;
 pub mod encoder;
 pub mod encodings;
 pub mod format;
+pub mod output_pool;
 pub mod repdef;
 pub mod statistics;
 #[cfg(test)]
@@ -52,6 +53,12 @@ pub enum SubmittedIoRequest {
 /// In general, it is assumed that this trait will be implemented by some kind of "file reader"
 /// or "file scheduler".  The encodings here are all limited to accessing a single file.
 pub trait EncodingsIo: std::fmt::Debug + Send + Sync {
+    /// The optional recorder attached by [`Self::with_io_stats`]. A decoder can
+    /// charge intermediate buffers without retaining the I/O scheduler.
+    fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {
+        None
+    }
+
     /// Submit an I/O request
     ///
     /// The response must contain a `Bytes` object for each range requested even if the underlying

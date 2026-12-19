@@ -223,6 +223,7 @@ fn register_builtin_functions(ctx: &SessionContext) {
     ctx.register_udf(element::count_elements_udf());
     ctx.register_udf(element::find_element_udf());
     ctx.register_udf(element::filter_elements_udf());
+    ctx.register_udf(element::transform_elements_udf());
     // GEO functions
     #[cfg(feature = "geo")]
     {

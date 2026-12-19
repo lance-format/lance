@@ -18,6 +18,7 @@ use lance_core::datatypes::{
     LANCE_UNENFORCED_PRIMARY_KEY_POSITION,
 };
 use lance_core::deepsize::DeepSizeOf;
+use lance_core::utils::parse::str_is_truthy;
 use lance_core::{Error, Result};
 
 /// Apply config and metadata updates.
@@ -275,7 +276,7 @@ fn unenforced_clustering_key(state: &WorkingManifest) -> Vec<i32> {
 
 /// A field caches its reserved-key positions alongside the metadata they are
 /// parsed from, so the cache has to be rebuilt whenever the metadata changes.
-fn refresh_reserved_key_positions(field: &mut Field) {
+pub(in crate::transaction) fn refresh_reserved_key_positions(field: &mut Field) {
     field.unenforced_primary_key_position = field
         .metadata
         .get(LANCE_UNENFORCED_PRIMARY_KEY_POSITION)
@@ -284,7 +285,7 @@ fn refresh_reserved_key_positions(field: &mut Field) {
             field
                 .metadata
                 .get(LANCE_UNENFORCED_PRIMARY_KEY)
-                .filter(|value| matches!(value.to_lowercase().as_str(), "true" | "1" | "yes"))
+                .filter(|value| str_is_truthy(value))
                 .map(|_| 0)
         });
     field.unenforced_clustering_key_position = field

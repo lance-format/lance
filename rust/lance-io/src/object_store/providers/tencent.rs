@@ -123,6 +123,11 @@ impl TencentStoreProvider {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for TencentStoreProvider {
+    fn builtin_physical_provider_token(&self) -> Option<super::BuiltinPhysicalProviderToken> {
+        Some(super::BuiltinPhysicalProviderToken::new(
+            super::BuiltinPhysicalStoreKind::Tencent,
+        ))
+    }
     fn calculate_object_store_prefix(
         &self,
         url: &Url,
@@ -172,13 +177,15 @@ impl ObjectStoreProvider for TencentStoreProvider {
             commit_handler_type: Some((CommitHandlerType::TencentCos, Arc::downgrade(&inner))),
             opendal_path_encoding: Some(Arc::downgrade(&inner)),
             directory_store: Some((directory_store, Arc::downgrade(&inner))),
+            builtin_physical_store: Some((
+                super::BuiltinPhysicalStoreKind::Tencent,
+                Arc::downgrade(&inner),
+            )),
             inner,
             external_blob_inner: None,
             mutation_backend: None,
             _external_blob_origin: None,
             local_dir_operations: None,
-            table_scope: None,
-            hf_revision_can_change: false,
             local_fsync: false,
             block_size,
             has_explicit_block_size: params.block_size.is_some(),

@@ -23,10 +23,10 @@ use lance_table::format::IndexMetadata;
 
 use crate::Dataset;
 use crate::io::exec::PreFilterSource;
-use crate::io::exec::utils::{PreFilterMasks, build_prefilter_in_domain};
+use crate::io::exec::utils::{PreFilterMasks, build_prefilter};
 use lance_index::prefilter::PreFilter;
 use lance_index::scalar::inverted::query::{
-    FtsSearchParams, Operator, PhraseQuery, try_collect_query_tokens, uses_fuzzy_expansion,
+    FtsSearchParams, Operator, PhraseQuery, try_collect_query_tokens,
 };
 use lance_index::scalar::inverted::{
     DocumentGranularity, FtsIdentityDomain, FtsSearchMemory, FtsSearchResults, MemBM25Scorer,
@@ -632,23 +632,19 @@ impl ExecutionPlan for PhraseQueryExec {
             )
             .await?;
 
-            let mut pre_filter = build_prefilter_in_domain(
+            let mut pre_filter = build_prefilter(
                 context.clone(),
                 partition,
                 &prefilter_source,
                 ds,
                 &segments,
-                PreFilterMasks {
-                    overlay_block,
-                    external_mask,
-                },
+                PreFilterMasks::row_ids(overlay_block, external_mask),
                 &metrics_set,
                 // The whole FTS path is address domain
                 // (`fts_segments_are_address_domain`), so the masks pushed into the
                 // index's own search are read in that domain.
                 address_domain,
-            )
-            .await?;
+            )?;
             let deleted_fragments =
                 indices
                     .iter()
@@ -725,7 +721,7 @@ impl ExecutionPlan for PhraseQueryExec {
                 .then(|| FtsSearchMemory::for_pool(context.memory_pool()))
                 .flatten();
             let mut documents = if stable_bounded {
-                if uses_fuzzy_expansion(params.fuzziness) {
+                if params.expands_vocabulary() {
                     return Err(Error::invalid_input("fuzzy BM25 search cannot use an injected scorer without its prepared vocabulary; use bm25_search_prepared or bm25_search_prepared_documents").into());
                 }
                 let rank_key = indexed_stable_row_id_resolver(

@@ -839,7 +839,9 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
     // unreadable marker for the segment it visits. Without this, a readable
     // older segment would be replaced while an unreadable newer sibling of the
     // same logical index is still unaccounted for.
-    let listing = dataset.derived_index_listing().await?;
+    let listing = dataset
+        .derived_index_listing(Some(&curr_index_meta.name))
+        .await?;
     if listing.unverifiable.contains(&curr_index_meta.name) {
         return Err(Error::index(format!(
             "could not verify the coverage of index {} (segment {}): a segment's index \
@@ -5311,10 +5313,7 @@ mod tests {
             .await
             .unwrap();
 
-        let reopened = crate::utils::test::reopen_with_base_bindings(&clone)
-            .load()
-            .await
-            .unwrap();
+        let reopened = Dataset::open(&clone_uri).await.unwrap();
         let kept = reopened.load_index_by_name("i_idx").await.unwrap().unwrap();
         assert_eq!(kept.uuid, cloned_index.uuid);
         assert!(kept.dataset_version > cloned_index.dataset_version);

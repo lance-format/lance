@@ -62,9 +62,6 @@ pub const FLAG_COVERED_INDEX_METADATA: u64 = 1 << 7;
 /// contract before either can safely access the dataset.
 pub const FLAG_MIXED_DATA_FILE_VERSIONS: u64 = 1 << 8;
 /// The table uses stable row ids and carries a fragment reuse index.
-///
-/// Understood only by debug builds until support is released (see
-/// [`frag_reuse_with_stable_row_ids_enabled`]).
 pub const FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS: u64 = 1 << 9;
 /// Tagged FRI requires a reader that interprets its mappings and a writer that
 /// preserves them during maintenance. Legacy-only FRI does not set this bit.
@@ -114,9 +111,11 @@ pub const FLAG_INDEPENDENT_COVERING_FIELDS: u64 = 1 << 13;
 /// This capability is sticky, including across restore, and requires both words.
 pub const FLAG_MANAGED_BLOBS: u64 = 1 << 14;
 
-/// Schema metadata that explicitly opts writes and compaction into Managed blobs.
-/// Set `lance.blob.managed` to `true` to activate the sticky table capability.
-/// This requires Managed-aware readers and maintenance clients thereafter.
+/// Schema metadata controlling Managed blob storage for Blob v2 writes and compaction.
+/// Newly created v2.2+ tables containing Blob v2 fields set this to `"true"` by
+/// default unless `"false"` is explicitly supplied. On existing tables, absent or
+/// `"false"` keeps Packed/Dedicated sidecars, while committing `"true"` immediately
+/// activates [`FLAG_MANAGED_BLOBS`], even without new blob files.
 pub const MANAGED_BLOBS_META_KEY: &str = "lance.blob.managed";
 
 /// Field IDs are allocated from a persistent high-water mark and are never reused.
@@ -200,8 +199,10 @@ pub const FLAG_INDEX_FEATURE_FLAGS: u64 = 1 << 24;
 /// ([`INDEX_MINOR_VERSIONS_KEY`]), never cleared. Writer-only: writers that do
 /// not record minor versions would drop or misstate them.
 pub const FLAG_INDEX_MINOR_VERSIONS: u64 = 1 << 25;
+/// The manifest has a persistent table UUID. Older writers would discard it.
+pub const FLAG_TABLE_UUID: u64 = 1 << 26;
 /// The first bit that is unknown as a feature flag
-pub const FLAG_UNKNOWN: u64 = 1 << 26;
+pub const FLAG_UNKNOWN: u64 = 1 << 27;
 
 const _: () = assert!(FLAG_COVERED_INDEX_METADATA < FLAG_UNKNOWN);
 // The fence needs a bit the current released build already refuses, which means
@@ -249,7 +250,8 @@ pub(crate) const STICKY_READER_FLAGS: u64 = STICKY_PAIRED_FLAGS;
 pub(crate) const STICKY_WRITER_FLAGS: u64 = STICKY_PAIRED_FLAGS
     | FLAG_NON_REUSABLE_FIELD_IDS
     | FLAG_DELETION_FILE_PATHS
-    | FLAG_INDEX_MINOR_VERSIONS;
+    | FLAG_INDEX_MINOR_VERSIONS
+    | FLAG_TABLE_UUID;
 pub(crate) const COVERING_FLAGS: u64 =
     FLAG_COVERED_INDEX_METADATA | FLAG_INDEPENDENT_COVERING_FIELDS;
 
@@ -717,6 +719,9 @@ pub fn apply_feature_flags(
     if non_reusable_field_ids {
         manifest.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
     }
+    if manifest.table_uuid.is_some() {
+        manifest.writer_feature_flags |= FLAG_TABLE_UUID;
+    }
 
     // Clustering definitions, the allocation high-water mark, and object
     // references or generic metadata on fragments all need a writer that
@@ -863,14 +868,15 @@ pub fn inherit_sticky_feature_flags(destination: &mut Manifest, source: &Manifes
     let sticky_flags = validated_sticky_paired_flags(source)?;
     validate_non_reusable_field_id_flags(source)?;
     destination.reader_feature_flags |= sticky_flags;
-    destination.writer_feature_flags |= sticky_flags
-        | (source.writer_feature_flags
-            & (FLAG_NON_REUSABLE_FIELD_IDS | FLAG_DELETION_FILE_PATHS | FLAG_INDEX_MINOR_VERSIONS));
+    destination.writer_feature_flags |= source.writer_feature_flags & STICKY_WRITER_FLAGS;
     Ok(())
 }
 
-/// Whether a schema explicitly requests Managed blob storage. Absent or `false`
-/// keeps the existing Inline/Packed/Dedicated storage layout, in all build profiles.
+/// Whether a schema enables Managed blob storage. `"true"` enables Managed
+/// blobs; absent or `"false"` keeps Inline/Packed/Dedicated storage. Newly
+/// created v2.2+ Blob v2 tables automatically set `lance.blob.managed = "true"`
+/// via [`enable_managed_blobs_for_new_table`] unless the caller explicitly sets
+/// `"false"`.
 ///
 /// ```
 /// use lance_core::datatypes::Schema;
@@ -893,6 +899,27 @@ pub fn managed_blobs_enabled(schema: &Schema) -> Result<bool> {
             "Schema metadata {MANAGED_BLOBS_META_KEY} must be true or false, got {value:?}"
         ))),
     }
+}
+
+/// Enable Managed blob storage by default on a newly created v2.2+ table whose
+/// schema contains Blob v2 fields, unless the caller already specified
+/// [`MANAGED_BLOBS_META_KEY`] (for example `"false"` to opt out).
+pub fn enable_managed_blobs_for_new_table(
+    schema: &mut Schema,
+    version: ConcreteFileVersion,
+) -> Result<()> {
+    let _ = managed_blobs_enabled(schema)?;
+    if matches!(
+        version,
+        ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3
+    ) && !schema.metadata.contains_key(MANAGED_BLOBS_META_KEY)
+        && schema.fields_pre_order().any(|field| field.is_blob_v2())
+    {
+        schema
+            .metadata
+            .insert(MANAGED_BLOBS_META_KEY.to_string(), "true".to_string());
+    }
+    Ok(())
 }
 
 /// Whether this build understands data overlay files: always in debug builds,
@@ -939,13 +966,6 @@ fn validate_data_overlay_files_when(manifest: &Manifest, enabled: bool) -> Resul
     )))
 }
 
-/// Debug builds only, with no environment override, until continuous recording
-/// and retention land. Hidden because it is removed then.
-#[doc(hidden)]
-pub fn frag_reuse_with_stable_row_ids_enabled() -> bool {
-    cfg!(debug_assertions)
-}
-
 /// Clear `flag` from `flags` when its gating feature is not enabled in this
 /// build; leave it set otherwise. One call per unstable flag, so support for
 /// several unstable features chains cleanly.
@@ -958,20 +978,12 @@ fn mark_supported(flags: &mut u64, flag: u64, feature_enabled: bool) {
 /// The feature-flag bits this build understands, given which unstable features
 /// are enabled. Split out from [`supported_flags`] so the policy is testable
 /// without toggling the build profile or environment.
-fn supported_flags_when(
-    overlay_enabled: bool,
-    frag_reuse_with_stable_row_ids_enabled: bool,
-) -> u64 {
+fn supported_flags_when(overlay_enabled: bool) -> u64 {
     let mut supported = FLAG_UNKNOWN - 1;
     mark_supported(
         &mut supported,
         FLAG_UNSTABLE_DATA_OVERLAY_FILES,
         overlay_enabled,
-    );
-    mark_supported(
-        &mut supported,
-        FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS,
-        frag_reuse_with_stable_row_ids_enabled,
     );
     mark_supported(&mut supported, FLAG_LOCAL_FRAGMENT_ALIASES, true);
     mark_supported(&mut supported, FLAG_ZONE_WRITE_SEEDS, true);
@@ -985,10 +997,7 @@ fn supported_flags_when(
 }
 
 fn supported_flags() -> u64 {
-    supported_flags_when(
-        data_overlay_files_enabled(),
-        frag_reuse_with_stable_row_ids_enabled(),
-    )
+    supported_flags_when(data_overlay_files_enabled())
 }
 
 pub fn can_read_dataset(reader_flags: u64) -> bool {
@@ -1098,6 +1107,15 @@ pub fn has_deprecated_v2_feature_flag(writer_flags: u64) -> bool {
 /// commit path refuses to *produce* this, so seeing it on read means the
 /// manifest was written by something that did not.
 pub fn validate_paired_feature_flags(manifest: &Manifest) -> Result<()> {
+    if manifest.table_uuid.is_some_and(|uuid| uuid.is_nil())
+        || manifest.table_uuid.is_some() != (manifest.writer_feature_flags & FLAG_TABLE_UUID != 0)
+        || manifest.reader_feature_flags & FLAG_TABLE_UUID != 0
+    {
+        return Err(Error::corrupt_file_named(
+            "manifest",
+            "A non-nil table_uuid and its writer flag must occur together, without a reader flag",
+        ));
+    }
     if (manifest.reader_feature_flags ^ manifest.writer_feature_flags) & FLAG_FRAGMENT_REUSE_INDEX
         != 0
     {
@@ -1186,6 +1204,31 @@ mod tests {
     use arrow_schema::{Field as ArrowField, Schema as ArrowSchema};
     use std::collections::HashMap;
     use std::sync::Arc;
+    use uuid::Uuid;
+
+    #[rstest::rstest]
+    #[case::missing_flag(Some(Uuid::new_v4()), 0, 0)]
+    #[case::missing_uuid(None, 0, FLAG_TABLE_UUID)]
+    #[case::nil_uuid(Some(Uuid::nil()), 0, FLAG_TABLE_UUID)]
+    #[case::reader_flag(Some(Uuid::new_v4()), FLAG_TABLE_UUID, FLAG_TABLE_UUID)]
+    fn test_invalid_table_uuid_flags(
+        #[case] uuid: Option<Uuid>,
+        #[case] reader: u64,
+        #[case] writer: u64,
+    ) {
+        let mut manifest = empty_manifest();
+        manifest.table_uuid = uuid;
+        manifest.reader_feature_flags = reader;
+        manifest.writer_feature_flags = writer;
+        for result in [
+            ensure_can_read_manifest(&manifest),
+            ensure_can_write_manifest(&manifest),
+        ] {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::CorruptFile { .. }));
+            assert!(error.to_string().contains("table_uuid"));
+        }
+    }
 
     #[rstest::rstest]
     #[case::true_("true", Some(true))]
@@ -1307,7 +1350,10 @@ mod tests {
     #[case::absent(None, false)]
     #[case::disabled(Some("false"), false)]
     #[case::enabled(Some("true"), true)]
-    fn managed_blobs_require_explicit_opt_in(#[case] value: Option<&str>, #[case] enabled: bool) {
+    fn managed_blobs_enabled_parses_schema_metadata(
+        #[case] value: Option<&str>,
+        #[case] enabled: bool,
+    ) {
         let mut schema = empty_manifest().schema;
         if let Some(value) = value {
             schema
@@ -1329,6 +1375,71 @@ mod tests {
             error
                 .to_string()
                 .contains("lance.blob.managed must be true or false")
+        );
+    }
+
+    #[test]
+    fn enable_managed_blobs_for_new_table_sets_default_only_for_new_v2_2_blob_v2_tables() {
+        use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+        use lance_arrow::{ARROW_EXT_NAME_KEY, BLOB_V2_EXT_NAME};
+        use lance_core::datatypes::BLOB_V2_DESC_FIELDS;
+
+        let blob_schema = || {
+            let field =
+                ArrowField::new("blob", DataType::Struct(BLOB_V2_DESC_FIELDS.clone()), true)
+                    .with_metadata(HashMap::from([(
+                        ARROW_EXT_NAME_KEY.to_string(),
+                        BLOB_V2_EXT_NAME.to_string(),
+                    )]));
+            Schema::try_from(&ArrowSchema::new(vec![field])).unwrap()
+        };
+
+        // 1. Non-Blob table stays untouched.
+        let mut non_blob = empty_manifest().schema;
+        enable_managed_blobs_for_new_table(&mut non_blob, ConcreteFileVersion::V2_2).unwrap();
+        assert!(!non_blob.metadata.contains_key(MANAGED_BLOBS_META_KEY));
+
+        // 2. New v2.2 / v2.3 Blob v2 table gets lance.blob.managed = "true".
+        for version in [ConcreteFileVersion::V2_2, ConcreteFileVersion::V2_3] {
+            let mut schema = blob_schema();
+            enable_managed_blobs_for_new_table(&mut schema, version).unwrap();
+            assert_eq!(
+                schema
+                    .metadata
+                    .get(MANAGED_BLOBS_META_KEY)
+                    .map(String::as_str),
+                Some("true")
+            );
+            assert!(managed_blobs_enabled(&schema).unwrap());
+        }
+
+        // 3. v2.1 stays untouched.
+        let mut v21 = blob_schema();
+        enable_managed_blobs_for_new_table(&mut v21, ConcreteFileVersion::V2_1).unwrap();
+        assert!(!v21.metadata.contains_key(MANAGED_BLOBS_META_KEY));
+
+        // 4. Explicit opt-out ("false") is preserved.
+        let mut opted_out = blob_schema();
+        opted_out
+            .metadata
+            .insert(MANAGED_BLOBS_META_KEY.to_string(), "false".to_string());
+        enable_managed_blobs_for_new_table(&mut opted_out, ConcreteFileVersion::V2_2).unwrap();
+        assert_eq!(
+            opted_out
+                .metadata
+                .get(MANAGED_BLOBS_META_KEY)
+                .map(String::as_str),
+            Some("false")
+        );
+        assert!(!managed_blobs_enabled(&opted_out).unwrap());
+
+        // 5. Invalid metadata value is rejected.
+        let mut invalid = blob_schema();
+        invalid
+            .metadata
+            .insert(MANAGED_BLOBS_META_KEY.to_string(), "maybe".to_string());
+        assert!(
+            enable_managed_blobs_for_new_table(&mut invalid, ConcreteFileVersion::V2_2).is_err()
         );
     }
 
@@ -1425,7 +1536,7 @@ mod tests {
         assert_eq!(FLAG_INLINE_DELETIONS, 1 << 19);
         assert!(can_read_dataset(FLAG_INLINE_DELETIONS));
         assert!(can_write_dataset(FLAG_INLINE_DELETIONS));
-        assert_eq!(FLAG_UNKNOWN, 1 << 26);
+        assert_eq!(FLAG_UNKNOWN, 1 << 27);
         assert!(!can_read_dataset(FLAG_UNKNOWN));
         assert!(!can_write_dataset(FLAG_UNKNOWN));
 
@@ -1659,7 +1770,7 @@ mod tests {
     #[test]
     fn test_decimal32_and_decimal64_flag_is_supported_paired_and_sticky() {
         assert_eq!(FLAG_DECIMAL32_AND_DECIMAL64, 1 << 23);
-        assert_eq!(FLAG_UNKNOWN, 1 << 26);
+        assert_eq!(FLAG_UNKNOWN, 1 << 27);
         assert!(can_read_dataset(FLAG_DECIMAL32_AND_DECIMAL64));
         assert!(can_write_dataset(FLAG_DECIMAL32_AND_DECIMAL64));
 
@@ -1944,35 +2055,21 @@ mod tests {
     }
 
     #[test]
-    fn test_frag_reuse_with_stable_row_ids_flag_release_gating() {
-        // v12.0.0's unknown boundary, so every released client refuses it.
+    fn test_frag_reuse_with_stable_row_ids_flag_is_supported() {
+        // v12.0.0's unknown boundary, so clients released before this support refuse it.
         assert_eq!(FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS, 512);
-        let without_support = supported_flags_when(true, false);
-        assert_ne!(FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS & !without_support, 0);
-        assert_eq!(FLAG_STABLE_ROW_IDS & !without_support, 0);
-        let enabled = supported_flags_when(false, true);
-        assert_eq!(FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS & !enabled, 0);
-        for unrelated in [
-            FLAG_UNSTABLE_DATA_OVERLAY_FILES,
-            FLAG_FRAGMENT_TREE,
-            FLAG_UNKNOWN,
-        ] {
-            assert_ne!(unrelated & !enabled, 0);
-        }
-        assert_eq!(
-            can_read_dataset(FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS),
-            frag_reuse_with_stable_row_ids_enabled()
-        );
-        assert_eq!(
-            can_write_dataset(FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS),
-            frag_reuse_with_stable_row_ids_enabled()
-        );
+        // Support must not depend on enabling unrelated experimental formats.
+        let supported = supported_flags_when(false);
+        let flags = FLAG_STABLE_ROW_IDS | FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS;
+        assert_eq!(flags & !supported, 0);
+        assert!(can_read_dataset(flags));
+        assert!(can_write_dataset(flags));
     }
 
     #[test]
     fn test_independent_covering_fields_flag_is_supported() {
         assert_eq!(FLAG_INDEPENDENT_COVERING_FIELDS, 8192);
-        assert_eq!(COVERING_FLAGS & !supported_flags_when(false, false), 0);
+        assert_eq!(COVERING_FLAGS & !supported_flags_when(false), 0);
         let mut manifest = empty_manifest();
         assert_eq!(CoveringContract::of(&manifest), CoveringContract::Suffix);
         manifest.reader_feature_flags = COVERING_FLAGS;
@@ -2061,12 +2158,12 @@ mod tests {
     fn test_data_overlay_flag_release_gating() {
         // Release default (overlays disabled): the overlay flag is treated as
         // unknown so the dataset is refused, while other known flags still pass.
-        let supported = supported_flags_when(false, false);
+        let supported = supported_flags_when(false);
         assert_eq!(supported & FLAG_UNSTABLE_DATA_OVERLAY_FILES, 0);
         assert_eq!(FLAG_DELETION_FILES & !supported, 0);
         assert_ne!(FLAG_UNSTABLE_DATA_OVERLAY_FILES & !supported, 0);
         // Enabled (debug or env opt-in): the overlay flag is understood.
-        let supported = supported_flags_when(true, false);
+        let supported = supported_flags_when(true);
         assert_eq!(FLAG_UNSTABLE_DATA_OVERLAY_FILES & !supported, 0);
     }
 
@@ -2074,14 +2171,13 @@ mod tests {
     fn test_spilled_row_lineage_flag_is_stable() {
         assert_eq!(FLAG_SPILLED_ROW_LINEAGE, 2048);
         // Support must not depend on enabling unrelated experimental formats.
-        let supported = supported_flags_when(false, false);
+        let supported = supported_flags_when(false);
         let flags = FLAG_STABLE_ROW_IDS | FLAG_SPILLED_ROW_LINEAGE;
         assert_eq!(flags & !supported, 0);
         assert!(can_read_dataset(flags));
         assert!(can_write_dataset(flags));
         for unsupported in [
             FLAG_UNSTABLE_DATA_OVERLAY_FILES,
-            FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS,
             FLAG_FRAGMENT_TREE,
             FLAG_UNKNOWN,
         ] {
@@ -2581,7 +2677,7 @@ mod tests {
         assert_eq!(FLAG_DELETION_FILE_PATHS, 1 << 21);
         assert!(can_read_dataset(FLAG_DELETION_FILE_PATHS));
         assert!(can_write_dataset(FLAG_DELETION_FILE_PATHS));
-        assert_eq!(FLAG_UNKNOWN, 1 << 26);
+        assert_eq!(FLAG_UNKNOWN, 1 << 27);
         assert!(!can_read_dataset(FLAG_UNKNOWN));
         assert!(!can_write_dataset(FLAG_UNKNOWN));
     }

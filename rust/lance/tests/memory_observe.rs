@@ -26,7 +26,7 @@ use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::fragment::FileFragment;
 use lance::dataset::index::DatasetIndexRemapperOptions;
 use lance::dataset::mem_wal::scanner::SsTableWarmer;
-use lance::dataset::mem_wal::{DatasetMemWalExt, ShardWriterConfig};
+use lance::dataset::mem_wal::{DatasetMemWalExt, WriterOptions};
 use lance::dataset::optimize::{
     CompactionOptions, commit_compaction, compact_files, plan_compaction,
 };
@@ -46,7 +46,6 @@ use lance_core::utils::tracing::TRACE_MEMORY;
 use lance_datagen::{BatchCount, Dimension, RowCount, array, gen_batch};
 use lance_index::IndexType;
 use lance_index::optimize::OptimizeOptions;
-use lance_index::progress::NoopIndexBuildProgress;
 use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
 use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
 use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
@@ -117,21 +116,6 @@ const STAGES: &[(&str, Option<&str>, &str)] = &[
     ("create_index", Some("inverted"), "tokenize_docs"),
     ("create_index", Some("inverted"), "copy_partitions"),
     ("create_index", Some("inverted"), "write_metadata"),
-    (
-        "merge_index_metadata",
-        Some("inverted"),
-        "read_partition_metadata",
-    ),
-    (
-        "merge_index_metadata",
-        Some("inverted"),
-        "remap_partition_files",
-    ),
-    (
-        "merge_index_metadata",
-        Some("inverted"),
-        "write_merged_metadata",
-    ),
     ("optimize_indices", None, "load_data"),
     ("optimize_indices", None, "tokenize_docs"),
     ("optimize_indices", None, "copy_partitions"),
@@ -149,7 +133,7 @@ const STAGES: &[(&str, Option<&str>, &str)] = &[
 
 /// Observed operations below, as `(operation, index_type, started,
 /// completed)`. The inverted index is built once whole and once as one
-/// segment per fragment, which the merge then joins. The FM-Index builds one
+/// independent segment per fragment. The FM-Index builds one
 /// segment per fragment and commits them together. One BTREE and one
 /// FM-Index build, one compaction, one `optimize_indices`, the MemWAL flush
 /// of a fenced writer, the first attempt of a retried MemWAL flush, and one
@@ -164,7 +148,6 @@ const OPERATIONS: &[(&str, Option<&str>, usize, usize)] = &[
     ("create_index", Some("btree"), 5, 4),
     ("create_index", Some("bitmap"), 1, 1),
     ("create_index", Some("inverted"), 4, 4),
-    ("merge_index_metadata", Some("inverted"), 1, 1),
     ("create_index", Some("fm"), 2, 1),
     ("compaction", None, 6, 5),
     ("optimize_indices", None, 12, 11),
@@ -689,9 +672,7 @@ async fn build_indices() {
         .await
         .unwrap();
 
-    // The distributed workflow: one uncommitted segment per fragment, then a
-    // merge of their metadata.
-    let segment_uuid = Uuid::new_v4();
+    // The distributed build writes one independent segment per fragment.
     let fragment_ids: Vec<u32> = dataset
         .get_fragments()
         .iter()
@@ -706,20 +687,10 @@ async fn build_indices() {
         )
         .name("text_segments".to_string())
         .fragments(vec![fragment_id])
-        .index_uuid(segment_uuid)
         .execute_uncommitted()
         .await
         .unwrap();
     }
-    dataset
-        .merge_index_metadata(
-            &segment_uuid,
-            IndexType::Inverted,
-            None,
-            Arc::new(NoopIndexBuildProgress),
-        )
-        .await
-        .unwrap();
 
     // Retraining rebuilds the vector index as one step of another operation.
     dataset
@@ -1064,19 +1035,21 @@ async fn run_maintenance() {
         .execute()
         .await
         .unwrap();
-    let config = ShardWriterConfig {
-        durable_write: true,
-        max_wal_flush_interval: Some(Duration::from_millis(10)),
-        ..Default::default()
-    };
     let shard_id = Uuid::new_v4();
     let batch = small_fragments().next().unwrap().unwrap();
-    let warmer: Arc<dyn SsTableWarmer> = Arc::new(TestWarmer { fail: false });
-    let warmed = ShardWriterConfig {
-        warmer: Some(warmer),
-        ..config.clone()
+    let options = WriterOptions {
+        durable_write: Some(true),
+        max_wal_flush_interval: Some(Some(Duration::from_millis(10))),
+        ..Default::default()
     };
-    let writer = base.mem_wal_writer(shard_id, warmed).await.unwrap();
+    let warmer: Arc<dyn SsTableWarmer> = Arc::new(TestWarmer { fail: false });
+    let writer = base
+        .mem_wal_writer_builder(shard_id)
+        .with_options(options.clone())
+        .with_warmer(warmer)
+        .open()
+        .await
+        .unwrap();
     writer.put(vec![batch.clone()]).await.unwrap();
     writer.close().await.unwrap();
 
@@ -1093,11 +1066,13 @@ async fn run_maintenance() {
         .await
         .unwrap();
     let warmer: Arc<dyn SsTableWarmer> = Arc::new(TestWarmer { fail: true });
-    let cold = ShardWriterConfig {
-        warmer: Some(warmer),
-        ..config.clone()
-    };
-    let writer = plain.mem_wal_writer(Uuid::new_v4(), cold).await.unwrap();
+    let writer = plain
+        .mem_wal_writer_builder(Uuid::new_v4())
+        .with_options(options.clone())
+        .with_warmer(warmer)
+        .open()
+        .await
+        .unwrap();
     writer.put(vec![batch.clone()]).await.unwrap();
     writer.close().await.unwrap();
 
@@ -1106,33 +1081,41 @@ async fn run_maintenance() {
     // flushes twice, each time before an entry that no longer fits, and
     // flushes the fifth on close.
     let replayed_shard = Uuid::new_v4();
-    let wal_only = ShardWriterConfig {
-        enable_memtable: false,
-        ..config.clone()
-    };
     let writer = plain
-        .mem_wal_writer(replayed_shard, wal_only)
+        .mem_wal_writer_builder(replayed_shard)
+        .with_options(options.clone())
+        .with_enable_memtable(false)
+        .open()
         .await
         .unwrap();
     for _ in 0..5 {
         writer.put(vec![batch.clone()]).await.unwrap();
     }
     writer.close().await.unwrap();
-    let two_batches = ShardWriterConfig {
-        max_memtable_batches: 2,
-        ..config.clone()
-    };
     let writer = plain
-        .mem_wal_writer(replayed_shard, two_batches)
+        .mem_wal_writer_builder(replayed_shard)
+        .with_options(options.clone())
+        .with_max_memtable_batches(2)
+        .open()
         .await
         .unwrap();
     let manifest = writer.manifest().await.unwrap().unwrap();
     assert_eq!(manifest.sstables.len(), 2, "{manifest:?}");
     writer.close().await.unwrap();
 
-    let fenced = base.mem_wal_writer(shard_id, config.clone()).await.unwrap();
+    let fenced = base
+        .mem_wal_writer_builder(shard_id)
+        .with_options(options.clone())
+        .open()
+        .await
+        .unwrap();
     fenced.put(vec![batch]).await.unwrap();
-    let peer = base.mem_wal_writer(shard_id, config).await.unwrap();
+    let peer = base
+        .mem_wal_writer_builder(shard_id)
+        .with_options(options)
+        .open()
+        .await
+        .unwrap();
     let error = fenced.close().await.unwrap_err();
     assert!(error.fence_reason().is_some(), "{error:?}");
     peer.close().await.unwrap();
@@ -1210,13 +1193,11 @@ async fn run_retried_flush() {
         .load()
         .await
         .unwrap();
-    let config = ShardWriterConfig {
-        durable_write: true,
-        max_wal_flush_interval: Some(Duration::from_millis(10)),
-        ..Default::default()
-    };
     let writer = failing
-        .mem_wal_writer(Uuid::new_v4(), config)
+        .mem_wal_writer_builder(Uuid::new_v4())
+        .with_durable_write(true)
+        .with_max_wal_flush_interval(Duration::from_millis(10))
+        .open()
         .await
         .unwrap();
     let batch = small_fragments().next().unwrap().unwrap();

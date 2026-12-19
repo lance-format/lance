@@ -13,7 +13,6 @@ use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use futures::stream::{self, StreamExt, TryStreamExt};
-use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{Error, Result};
 use lance_index::prefilter::PreFilter;
 use lance_index::scalar::inverted::query::{
@@ -30,11 +29,12 @@ use lance_table::format::IndexMetadata;
 use crate::Dataset;
 use crate::dataset::rowids::get_row_id_index;
 use crate::io::exec::PreFilterSource;
-use crate::io::exec::utils::{PreFilterMasks, build_prefilter_in_domain};
+use crate::io::exec::utils::{PreFilterMasks, build_prefilter};
 
 use super::MatchQueryExec;
 use super::segments::{
-    fts_segments_are_address_domain, open_fts_segments, segments_the_prefilter_may_match,
+    fts_segments_are_address_domain, open_fts_segments, segment_parallelism,
+    segments_the_prefilter_may_match,
 };
 use super::selection::FtsIndexMetrics;
 
@@ -186,20 +186,16 @@ impl<'a> IndexedFtsSearch<'a> {
             return Ok(FtsSearchResults::unaccounted(Vec::new()));
         };
         let memory_pool = Some(Arc::clone(context.memory_pool()));
-        let mut pre_filter = build_prefilter_in_domain(
+        let mut pre_filter = build_prefilter(
             context,
             0,
             prefilter_source,
             dataset.clone(),
             segments,
-            PreFilterMasks {
-                overlay_block: None,
-                external_mask,
-            },
+            PreFilterMasks::row_ids(None, external_mask),
             &metrics_set,
             address_domain,
-        )
-        .await?;
+        )?;
 
         let deleted_fragments =
             indices
@@ -389,7 +385,7 @@ async fn search_segments_after(
     });
 
     let mut result_stream =
-        stream::iter(searches).buffer_unordered(get_num_compute_intensive_cpus());
+        stream::iter(searches).buffer_unordered(segment_parallelism(merge_memory.as_deref()));
 
     let mut heap = FtsCursorHeap::new(limit, after, merge_memory.as_deref());
     while let Some(segment_hits) = result_stream.try_next().await? {

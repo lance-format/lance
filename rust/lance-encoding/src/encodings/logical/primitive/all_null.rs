@@ -1759,7 +1759,7 @@ mod tests {
         let encoding = metadata::CompressiveEncoding {
             compression: Some(Compression::Rle(Box::new(metadata::Rle {
                 values: None,
-                run_lengths: Some(Box::new(EncodingUtils::flat(8, None))),
+                run_lengths: Some(Box::new(EncodingUtils::flat(8))),
             }))),
         };
 

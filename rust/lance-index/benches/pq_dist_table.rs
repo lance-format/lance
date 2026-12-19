@@ -3,14 +3,20 @@
 
 //! Benchmark of building PQ distance table.
 
-use arrow_array::types::{Float16Type, Float32Type, Float64Type};
-use arrow_array::{FixedSizeListArray, UInt8Array};
 use std::hint::black_box;
+use std::sync::Arc;
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use arrow_array::types::{Float16Type, Float32Type, Float64Type};
+use arrow_array::{Array, FixedSizeListArray, RecordBatch, UInt8Array, UInt64Array};
+use arrow_schema::{DataType, Field, Schema};
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use lance_arrow::{ArrowFloatType, FixedSizeListArrayExt, FloatArray};
+use lance_core::ROW_ID;
+use lance_index::vector::PQ_CODE_COLUMN;
 use lance_index::vector::pq::ProductQuantizer;
 use lance_index::vector::pq::distance::*;
+use lance_index::vector::pq::storage::ProductQuantizationStorage;
+use lance_index::vector::storage::VectorStore;
 use lance_linalg::distance::{DistanceType, Dot, L2, dot::DotPrepared, l2::L2Prepared};
 use lance_testing::datagen::generate_random_array_with_seed;
 use rand::{Rng, SeedableRng, prelude::StdRng};
@@ -189,17 +195,117 @@ fn compute_distances_for_type<T: ArrowFloatType>(
     }
 }
 
+fn construct_pairwise_dist_table(c: &mut Criterion) {
+    for (num_bits, num_sub_vectors, dimension) in
+        [(8u32, 96usize, 1536usize), (8, 96, 768), (4, 96, 1536)]
+    {
+        construct_pairwise_dist_table_for_type::<Float16Type>(
+            c,
+            "f16",
+            num_bits,
+            num_sub_vectors,
+            dimension,
+        );
+        construct_pairwise_dist_table_for_type::<Float32Type>(
+            c,
+            "f32",
+            num_bits,
+            num_sub_vectors,
+            dimension,
+        );
+        construct_pairwise_dist_table_for_type::<Float64Type>(
+            c,
+            "f64",
+            num_bits,
+            num_sub_vectors,
+            dimension,
+        );
+    }
+}
+
+fn construct_pairwise_dist_table_for_type<T: ArrowFloatType>(
+    c: &mut Criterion,
+    type_name: &str,
+    num_bits: u32,
+    num_sub_vectors: usize,
+    dimension: usize,
+) where
+    T::ArrayType: FloatArray<T>,
+{
+    let num_centroids = 2_usize.pow(num_bits);
+    let codebook_values = generate_random_array_with_seed::<T>(num_centroids * dimension, [88; 32]);
+    let codebook =
+        FixedSizeListArray::try_new_from_values(codebook_values, dimension as i32).unwrap();
+    let code_bytes = if num_bits == 4 {
+        num_sub_vectors / 2
+    } else {
+        num_sub_vectors
+    };
+    let row_ids = Arc::new(UInt64Array::from_iter_values(0..2u64));
+    let codes = Arc::new(
+        FixedSizeListArray::try_new_from_values(
+            UInt8Array::from_iter_values((0..2 * code_bytes).map(|i| {
+                let row = i / code_bytes;
+                let byte_idx = i % code_bytes;
+                if num_bits == 4 {
+                    let lo = ((row * 5 + byte_idx) & 0x0F) as u8;
+                    let hi = ((row * 11 + byte_idx + 1) & 0x0F) as u8;
+                    lo | (hi << 4)
+                } else {
+                    ((row * 17 + byte_idx) % num_centroids) as u8
+                }
+            })),
+            code_bytes as i32,
+        )
+        .unwrap(),
+    );
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(ROW_ID, DataType::UInt64, false),
+        Field::new(PQ_CODE_COLUMN, codes.data_type().clone(), false),
+    ]));
+    let batch = RecordBatch::try_new(schema, vec![row_ids, codes]).unwrap();
+
+    for dt in [DistanceType::L2, DistanceType::Dot] {
+        c.bench_function(
+            format!(
+                "construct_pairwise_dist_table: {},PQ{}={},DIM={},type={}",
+                dt, num_bits, num_sub_vectors, dimension, type_name
+            )
+            .as_str(),
+            |b| {
+                b.iter_batched_ref(
+                    || {
+                        ProductQuantizationStorage::new(
+                            codebook.clone(),
+                            batch.clone(),
+                            num_bits,
+                            num_sub_vectors,
+                            dimension,
+                            dt,
+                            true,
+                            None,
+                        )
+                        .unwrap()
+                    },
+                    |storage| black_box(storage.dist_between(0, 1)),
+                    BatchSize::PerIteration,
+                )
+            },
+        );
+    }
+}
+
 #[cfg(target_os = "linux")]
 criterion_group!(
     name=benches;
     config = Criterion::default().significance_level(0.1).sample_size(10)
         .with_profiler(PProfProfiler::new(100, Output::Flamegraph(None)));
-    targets = construct_dist_table, construct_prepared_table, compute_distances);
+    targets = construct_dist_table, construct_prepared_table, compute_distances, construct_pairwise_dist_table);
 
 #[cfg(not(target_os = "linux"))]
 criterion_group!(
     name=benches;
     config = Criterion::default().significance_level(0.1).sample_size(10);
-    targets = construct_dist_table, construct_prepared_table, compute_distances);
+    targets = construct_dist_table, construct_prepared_table, compute_distances, construct_pairwise_dist_table);
 
 criterion_main!(benches);

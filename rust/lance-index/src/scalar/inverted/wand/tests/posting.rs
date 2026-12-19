@@ -14,6 +14,7 @@ fn find_next_geq_candidates_match_partition_point_for_full_u32_domain() {
         vec![0, 1, 2, 3, 4, 5, 6, 7],
         vec![0, 1, 2, 3, 4, 5, 6, 7, 8],
         (0..32).collect(),
+        (0..256).collect(),
         vec![
             0,
             1,
@@ -64,6 +65,85 @@ fn find_next_geq_candidates_match_partition_point_for_full_u32_domain() {
                         kernel.call(docs, pos, target),
                         expected,
                         "{}: docs={docs:?}, pos={pos}, target={target}",
+                        candidate.name()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn find_next_geq_selects_neon_kernels() {
+    assert_eq!(FIND_NEXT_GEQ.selected().name(), "find_next_geq_linear_neon");
+    assert_eq!(
+        FIND_NEXT_GEQ.candidates()[0].name(),
+        "find_next_geq_linear_neon"
+    );
+    assert_eq!(
+        FIND_NEXT_GEQ_IN_BLOCK.selected().name(),
+        "find_next_geq_block_neon"
+    );
+    assert_eq!(
+        FIND_NEXT_GEQ_IN_BLOCK.candidates()[0].name(),
+        "find_next_geq_block_neon"
+    );
+}
+
+#[test]
+fn find_next_geq_candidates_cover_block_lengths_and_duplicates() {
+    let mut lengths: Vec<usize> = (0..=33).collect();
+    lengths.extend([64, 128, 256]);
+    for len in lengths {
+        // Sorted slice with duplicates and values spanning the full u32 domain.
+        let docs: Vec<u32> = (0..len)
+            .map(|i| match i {
+                0 => 0,
+                1 if len > 2 => 0,
+                i if i + 1 == len => u32::MAX,
+                i if i + 2 == len => u32::MAX - 1,
+                i if i == len / 2 => i32::MAX as u32,
+                i if i == len / 2 + 1 => i32::MAX as u32 + 1,
+                i => (i / 2 * 3) as u32 + 1,
+            })
+            .collect();
+        let mut sorted = docs;
+        sorted.sort_unstable();
+        let mut targets = vec![
+            0,
+            1,
+            i32::MAX as u32,
+            i32::MAX as u32 + 1,
+            u32::MAX - 1,
+            u32::MAX,
+        ];
+        if let Some(&mid) = sorted.get(len / 2) {
+            targets.push(mid);
+            if mid > 0 {
+                targets.push(mid - 1);
+            }
+        }
+        let positions = if len <= 33 {
+            (0..=len).collect()
+        } else {
+            vec![0, 1, 3, 4, 7, 8, 15, 16, 31, 32, len / 2, len - 1, len]
+        };
+        for pos in positions {
+            for &target in &targets {
+                let expected = pos + sorted[pos..].partition_point(|&doc_id| doc_id < target);
+                for candidate in FIND_NEXT_GEQ
+                    .candidates()
+                    .iter()
+                    .chain(FIND_NEXT_GEQ_IN_BLOCK.candidates())
+                {
+                    let Some(kernel) = candidate.kernel() else {
+                        continue;
+                    };
+                    assert_eq!(
+                        kernel.call(&sorted, pos, target),
+                        expected,
+                        "{}: len={len}, pos={pos}, target={target}",
                         candidate.name()
                     );
                 }

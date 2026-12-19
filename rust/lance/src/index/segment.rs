@@ -11,6 +11,7 @@
 #![allow(clippy::redundant_pub_crate)]
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use lance_index::registry::{
     plugin_name_from_details_url, scalar_index_details_are_known, scalar_index_version,
@@ -19,16 +20,12 @@ use lance_index::scalar::btree::BTREE_LOOKUP_NAME;
 use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_index::{INDEX_FILE_NAME, IndexType};
 use lance_table::feature_flags::tracks_index_minor_versions;
-use lance_table::format::{IndexDetailsType, IndexFile, IndexMetadata, Manifest};
+use lance_table::format::{IndexDetailsType, IndexMetadata, Manifest};
 use lance_table::system_index::is_system_index;
 use roaring::RoaringBitmap;
 
 use crate::index::scalar::{IndexDetails, index_details_type_matches};
 use crate::{Error, Result};
-
-pub(crate) fn retain_committed_inverted_files(files: &mut Vec<IndexFile>) {
-    files.retain(|file| !lance_index::scalar::inverted::builder::is_staged_path(&file.path));
-}
 
 /// Validate the segments and return the union of their stored fragment bitmaps.
 pub(crate) fn validate_segment_metadata(
@@ -131,28 +128,17 @@ pub(crate) fn validate_segment_index_details(
 }
 
 /// Whether optimize can fold several segments of this kind into one without
-/// rescanning the table: the kinds the single-process optimize merges rather
-/// than rebuilds, vector, BTree, Bitmap, BloomFilter, FMIndex, LabelList, NGram,
-/// MinHash LSH, RTree and ZoneMap (`merge_scalar_indices`), and Inverted
-/// (`InvertedIndex::merge_segments`). Includes JSON wrappers over BTree,
-/// Bitmap, and NGram.
+/// rescanning the table. Delegates scalar merge support to [`ScalarIndexPlugin::supports_merge`],
+/// plus legacy details-less BTree and JSON path wrappers over mergeable targets.
 pub(crate) fn segment_has_merge_primitive(segment: &IndexMetadata) -> bool {
     segment_has_vector_details(segment)
         || segment_has_btree_details(segment)
-        || segment_has_bitmap_details(segment)
-        || segment_has_bloomfilter_details(segment)
-        || segment_has_ngram_details(segment)
-        || segment_has_fmindex_details(segment)
-        || segment_has_minhashlsh_details(segment)
-        || (cfg!(feature = "geo") && segment_has_rtree_details(segment))
-        || segment_has_inverted_details(segment)
-        || segment_has_label_list_details(segment)
-        || segment_has_zonemap_details(segment)
-        || segment
-            .index_details
-            .as_deref()
-            .and_then(super::scalar::json::merge_target_type)
-            .is_some()
+        || segment.index_details.as_deref().is_some_and(|details| {
+            super::scalar::SCALAR_INDEX_PLUGIN_REGISTRY
+                .get_plugin_by_details(details)
+                .is_ok_and(|plugin| plugin.supports_merge())
+                || super::scalar::json::merge_target_type(details).is_some()
+        })
 }
 
 /// Detect vector segments while preserving the legacy pre-details fallback.
@@ -212,6 +198,14 @@ pub(crate) fn segment_has_inverted_details(segment: &IndexMetadata) -> bool {
         .index_details
         .as_ref()
         .is_some_and(|details| is_inverted_details_type(&details.type_url))
+}
+
+/// Whether deletions alone can require rewriting this segment on a stable-row-ID table.
+pub(super) fn needs_deletion_cleanup(segment: &IndexMetadata) -> bool {
+    // A stable row ID can point to a replacement row. Addresses name the
+    // deleted copy and are masked at query time. FTS also needs to remove
+    // deleted documents from the persisted BM25 corpus statistics.
+    !segment.results_are_row_addrs() || segment_has_inverted_details(segment)
 }
 
 pub(crate) fn segment_has_bitmap_details(segment: &IndexMetadata) -> bool {
@@ -347,22 +341,14 @@ pub fn current_minor_version(segment: &IndexMetadata) -> Option<u32> {
     }
     let index_version = u32::try_from(segment.index_version).unwrap_or_default();
     match &segment.index_details {
-        Some(details) if !super::vector::details::is_vector_details_type(&details.type_url) => {
-            IndexDetails(details.clone())
-                .get_plugin()
-                .ok()
-                .and_then(|plugin| plugin.current_minor_version(index_version, details))
-        }
-        Some(details) => Some(vector_minor_version(index_version, Some(details))),
+        Some(details) => current_minor_version_for_details(index_version, details),
         // BTree segments from before details were recorded.
         None if segment_has_btree_details(segment) => {
-            let details =
+            let details = Arc::new(
                 prost_types::Any::from_msg(&lance_index::pbold::BTreeIndexDetails::default())
-                    .expect("an empty message encodes");
-            IndexDetails(std::sync::Arc::new(details.clone()))
-                .get_plugin()
-                .ok()
-                .and_then(|plugin| plugin.current_minor_version(index_version, &details))
+                    .expect("an empty message encodes"),
+            );
+            current_minor_version_for_details(index_version, &details)
         }
         None if segment_has_vector_details(segment) => {
             Some(vector_minor_version(index_version, None))
@@ -371,9 +357,36 @@ pub fn current_minor_version(segment: &IndexMetadata) -> Option<u32> {
     }
 }
 
+fn current_minor_version_for_details(
+    index_version: u32,
+    details: &Arc<prost_types::Any>,
+) -> Option<u32> {
+    if super::vector::details::is_vector_details_type(&details.type_url) {
+        Some(vector_minor_version(index_version, Some(details)))
+    } else {
+        IndexDetails(details.clone())
+            .get_plugin()
+            .ok()
+            .and_then(|plugin| plugin.current_minor_version(index_version, details))
+    }
+}
+
 /// The minor version to record on a segment this build just wrote.
 pub(crate) fn written_minor_version(segment: &IndexMetadata) -> u32 {
     current_minor_version(segment).unwrap_or_default()
+}
+
+/// The minor version to record on an uncommitted segment this build just wrote.
+pub(crate) fn written_minor_version_for_segment(
+    index_version: i32,
+    details: &Arc<prost_types::Any>,
+) -> u32 {
+    #[cfg(test)]
+    if let Some(minor_version) = test_minor_version::get_version(index_version) {
+        return minor_version;
+    }
+    let index_version = u32::try_from(index_version).unwrap_or_default();
+    current_minor_version_for_details(index_version, details).unwrap_or_default()
 }
 
 /// The minor version of a vector segment, by how it stores its vectors. The
@@ -459,10 +472,12 @@ pub(crate) mod test_minor_version {
     }
 
     pub(super) fn get(segment: &lance_table::format::IndexMetadata) -> Option<u32> {
+        get_version(segment.index_version)
+    }
+
+    pub(super) fn get_version(index_version: i32) -> Option<u32> {
         match VERSIONED.get() {
-            Some((version, minor_version)) if version == segment.index_version => {
-                Some(minor_version)
-            }
+            Some((version, minor_version)) if version == index_version => Some(minor_version),
             _ => MINOR_VERSION.get(),
         }
     }

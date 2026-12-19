@@ -242,8 +242,8 @@ impl TryFrom<pb::Transaction> for Transaction {
                 fields_modified,
                 compacted_sstables: compacted_sstables
                     .into_iter()
-                    .map(|m| CompactedSsTable::try_from(m).unwrap())
-                    .collect(),
+                    .map(CompactedSsTable::try_from)
+                    .collect::<Result<_>>()?,
                 mem_wal_dir_id,
                 fields_for_preserving_frag_bitmap,
                 update_mode: match update_mode {
@@ -1220,6 +1220,8 @@ mod tests {
                         row_id_meta: None,
                         last_updated_at_version_meta: None,
                         created_at_version_meta: None,
+                        clustering_id: None,
+                        metadata: Default::default(),
                         data_change: true,
                     },
                 ))],
@@ -1310,6 +1312,8 @@ mod tests {
                         row_id_meta: None,
                         last_updated_at_version_meta: None,
                         created_at_version_meta: None,
+                        clustering_id: None,
+                        metadata: Default::default(),
                         data_change,
                     })),
                     Action::AddDataFile(

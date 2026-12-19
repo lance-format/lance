@@ -15,10 +15,12 @@ use datafusion::datasource::provider_as_source;
 use datafusion::execution::context::SessionState;
 use datafusion::functions::core::expr_fn::coalesce;
 use datafusion::functions_aggregate::expr_fn::sum;
+use datafusion::functions_aggregate::min_max::{max_udaf, min_udaf};
 use datafusion::functions_window::expr_fn::row_number;
+use datafusion_expr::expr::WindowFunction;
 use datafusion_expr::{
     Expr, ExprFunctionExt, ExprSchemable, LogicalPlan, LogicalPlanBuilder, TableType, Volatility,
-    cast, col, lit,
+    cast, col, lit, when,
 };
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_plan::ExecutionPlan;
@@ -42,6 +44,8 @@ use crate::io::exec::AddRowAddrExec;
 const RELEVANCE: &str = "_relevance_score";
 const RANK: &str = "__hybrid_rank";
 const CONTRIBUTION: &str = "__hybrid_contribution";
+const MINIMUM: &str = "__hybrid_minimum";
+const MAXIMUM: &str = "__hybrid_maximum";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,12 +60,31 @@ struct Options {
     vector_candidates: usize,
     fts_candidates: usize,
     limit: usize,
+    fusion: Option<FusionMode>,
     rrf_k: Option<f64>,
+    alpha: Option<f64>,
     filter: Option<String>,
     #[serde(default)]
     with_row_id: bool,
     /// Logical FTS index; vector selection is independent.
     index_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FusionMode {
+    Rrf,
+    Weighted,
+}
+
+/// Resolved fusion parameters for one hybrid evaluation.
+#[derive(Debug, Clone, Copy)]
+enum Fusion {
+    /// Reciprocal rank fusion with the given constant.
+    Rrf { k: f64 },
+    /// Min-max normalized scores weighted by `alpha` (vector) and
+    /// `1 - alpha` (full-text).
+    Weighted { alpha: f64 },
 }
 
 impl Options {
@@ -84,7 +107,37 @@ impl Options {
                 "hybrid rrf_k must be finite and positive, got {value}"
             )));
         }
+        // A NaN alpha fails the range comparison, so no separate finite check.
+        if let Some(value) = self.alpha
+            && !(0.0..=1.0).contains(&value)
+        {
+            return Err(DataFusionError::Plan(format!(
+                "hybrid alpha must be in [0, 1], got {value}"
+            )));
+        }
+        let weighted = matches!(self.fusion, Some(FusionMode::Weighted));
+        if weighted && self.rrf_k.is_some() {
+            return Err(DataFusionError::Plan(
+                "hybrid rrf_k requires fusion \"rrf\", got fusion \"weighted\"".to_string(),
+            ));
+        }
+        if !weighted && self.alpha.is_some() {
+            return Err(DataFusionError::Plan(
+                "hybrid alpha requires fusion \"weighted\"".to_string(),
+            ));
+        }
         Ok(())
+    }
+
+    fn fusion(&self) -> Fusion {
+        match self.fusion {
+            Some(FusionMode::Weighted) => Fusion::Weighted {
+                alpha: self.alpha.unwrap_or(0.5),
+            },
+            _ => Fusion::Rrf {
+                k: self.rrf_k.unwrap_or(60.0),
+            },
+        }
     }
 }
 
@@ -171,7 +224,7 @@ impl VectorQuery {
     }
 }
 
-/// Independent vector and full-text retrieval, fused with reciprocal rank fusion.
+/// Independent vector and full-text retrieval, fused by rank or weighted score.
 ///
 /// [`Dataset::sql`] registers this function for the selected dataset. Its first argument
 /// names the SQL table (`dataset` by default). The SQL builder's scan settings apply
@@ -183,11 +236,22 @@ impl VectorQuery {
 /// Float16 and Float32 values may round to the nearest representable value;
 /// overflow and nonzero values that underflow to zero are rejected.
 /// The FTS object uses the existing full-text query syntax. Options require positive
-/// `vector_candidates`, `fts_candidates` and `limit`; `rrf_k` defaults to 60.
+/// `vector_candidates`, `fts_candidates` and `limit`. `fusion` selects how the
+/// candidate sets combine: `"rrf"` (the default) or `"weighted"`.
+/// With `"rrf"`, each row's Float64 `_relevance_score` is the sum of
+/// `1 / (rrf_k + rank)` over its appearances, with one-based ranks in each
+/// independent candidate set; `rrf_k` defaults to 60 and requires `"rrf"`.
+/// With `"weighted"`, each branch min-max normalizes its candidate values so the
+/// best candidate maps to 1 and the worst to 0 — smaller distances and larger
+/// full-text scores are better — or every candidate to 0.5 when all values in
+/// the branch are equal. `_relevance_score` is then `alpha` times the vector
+/// value plus `1 - alpha` times the full-text value, counting only the branches
+/// a row appears in. `alpha` must be in [0, 1], defaults to 0.5 and requires
+/// `"weighted"`. Normalization uses the finite values of each candidate set;
+/// null and non-finite values contribute nothing. An `alpha` of 0 or 1 keeps
+/// the zero-weighted branch's rows, which score 0 and can fill unused `limit` slots.
 /// Optional `index_name` selects one logical FTS index for the full-text branch;
 /// absent or null preserves unnamed selection. Vector selection is independent.
-/// Each row's Float64 `_relevance_score` is the sum of `1 / (rrf_k + rank)`
-/// over its appearances, with one-based ranks in each independent candidate set.
 /// Ties within the returned candidates are resolved by logical row ID.
 /// Vector search inherits Scanner's index metric, or its column-type default
 /// (Hamming for UInt8 and L2 otherwise) when no index is used.
@@ -509,8 +573,7 @@ impl TableProvider for HybridTableProvider {
         }
         let vector = vector.create_plan_with_session(state).await?;
         let fts = fts.create_plan_with_session(state).await?;
-        let rrf_k = self.options.rrf_k.unwrap_or(60.0);
-        let logical = fuse_candidates(vector, fts, rrf_k, self.options.limit)?;
+        let logical = fuse_candidates(vector, fts, self.options.fusion(), self.options.limit)?;
         let mut plan = state.create_physical_plan(&logical).await?;
         let indices = projection
             .cloned()
@@ -561,11 +624,11 @@ impl TableProvider for HybridTableProvider {
 fn fuse_candidates(
     vector: Arc<dyn ExecutionPlan>,
     fts: Arc<dyn ExecutionPlan>,
-    rrf_k: f64,
+    fusion: Fusion,
     limit: usize,
 ) -> Result<LogicalPlan> {
-    contributions(vector, "_distance", true, rrf_k)?
-        .union(contributions(fts, "_score", false, rrf_k)?.build()?)?
+    contributions(vector, "_distance", true, fusion)?
+        .union(contributions(fts, "_score", false, fusion)?.build()?)?
         .aggregate(
             vec![col(ROW_ID)],
             vec![sum(col(CONTRIBUTION)).alias(CONTRIBUTION)],
@@ -621,36 +684,91 @@ impl TableProvider for CandidatePlan {
     }
 }
 
+/// True when `expr` is a finite floating-point value: NaN fails both
+/// comparisons and each infinity fails one of them. Nulls yield null, which
+/// conditional expressions treat as false.
+fn finite_value(expr: Expr) -> Expr {
+    let value = cast(expr, DataType::Float64);
+    value
+        .clone()
+        .lt(lit(f64::INFINITY))
+        .and(value.gt(lit(f64::NEG_INFINITY)))
+}
+
 fn contributions(
     plan: Arc<dyn ExecutionPlan>,
     metric: &str,
     ascending: bool,
-    rrf_k: f64,
+    fusion: Fusion,
 ) -> Result<LogicalPlanBuilder> {
-    let rank = row_number()
-        .order_by(vec![
-            col(metric).sort(ascending, false),
-            col(ROW_ID).sort(true, false),
-        ])
-        .build()?
-        .alias(RANK);
-    LogicalPlanBuilder::scan(
+    let scan = LogicalPlanBuilder::scan(
         "candidates",
         provider_as_source(Arc::new(CandidatePlan(plan))),
         None,
-    )?
-    .window(vec![rank])?
-    .project(vec![
-        col(ROW_ID),
-        (lit(1.0_f64) / (lit(rrf_k) + cast(col(RANK), DataType::Float64))).alias(CONTRIBUTION),
-    ])
+    )?;
+    match fusion {
+        Fusion::Rrf { k } => {
+            let rank = row_number()
+                .order_by(vec![
+                    col(metric).sort(ascending, false),
+                    col(ROW_ID).sort(true, false),
+                ])
+                .build()?
+                .alias(RANK);
+            scan.window(vec![rank])?.project(vec![
+                col(ROW_ID),
+                (lit(1.0_f64) / (lit(k) + cast(col(RANK), DataType::Float64))).alias(CONTRIBUTION),
+            ])
+        }
+        Fusion::Weighted { alpha } => {
+            // The vector branch sorts ascending and weights by alpha; the
+            // full-text branch sorts descending and weights by 1 - alpha.
+            let weight = if ascending { alpha } else { 1.0 - alpha };
+            // Normalization bounds skip null and non-finite values, such as
+            // the NaN cosine distance of a zero-norm vector.
+            let finite = when(finite_value(col(metric)), col(metric)).end()?;
+            let minimum = Expr::WindowFunction(Box::new(WindowFunction::new(
+                min_udaf(),
+                vec![finite.clone()],
+            )))
+            .alias(MINIMUM);
+            let maximum =
+                Expr::WindowFunction(Box::new(WindowFunction::new(max_udaf(), vec![finite])))
+                    .alias(MAXIMUM);
+            let scan = scan.window(vec![minimum, maximum])?;
+            let metric64 = cast(col(metric), DataType::Float64);
+            let minimum64 = cast(col(MINIMUM), DataType::Float64);
+            let maximum64 = cast(col(MAXIMUM), DataType::Float64);
+            // Smaller is better for ascending metrics, so their best value is
+            // the minimum; larger is better for descending ones. Normalization
+            // maps the best candidate to 1 and the worst to 0, or every
+            // candidate to 0.5 when all finite values in the branch are equal.
+            // Null and non-finite candidates contribute nothing to their
+            // branch, the same outcome as a missing branch candidate.
+            let (worst, best) = if ascending {
+                (maximum64.clone(), minimum64.clone())
+            } else {
+                (minimum64.clone(), maximum64.clone())
+            };
+            let normalized = when(
+                finite_value(col(metric)).is_not_true(),
+                lit(ScalarValue::Float64(None)),
+            )
+            .when(maximum64.eq(minimum64), lit(0.5_f64))
+            .otherwise((metric64 - worst.clone()) / (best - worst))?;
+            scan.project(vec![
+                col(ROW_ID),
+                (lit(weight) * normalized).alias(CONTRIBUTION),
+            ])
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use arrow_array::cast::AsArray;
-    use arrow_array::types::{Float16Type, Float64Type, UInt8Type};
+    use arrow_array::types::{Float16Type, Float64Type, UInt8Type, UInt64Type};
     use arrow_array::{RecordBatch, UInt64Array};
     use datafusion::execution::TaskContext;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
@@ -719,22 +837,25 @@ mod tests {
         }
     }
 
-    fn candidate_source(
+    fn candidate_exec(
         metric: &str,
+        rows: Vec<(u64, Option<f32>)>,
         live: Arc<AtomicUsize>,
         pending: bool,
         failure: Option<Arc<Notify>>,
     ) -> Arc<dyn ExecutionPlan> {
         let schema = Arc::new(Schema::new(vec![
             ROW_ID_FIELD.clone(),
-            Field::new(metric, DataType::Float32, false),
+            Field::new(metric, DataType::Float32, true),
         ]));
         let batch = RecordBatch::try_new(
             schema.clone(),
             vec![
-                Arc::new(UInt64Array::from((0..32).rev().collect::<Vec<_>>())),
+                Arc::new(UInt64Array::from(
+                    rows.iter().map(|(row, _)| *row).collect::<Vec<_>>(),
+                )),
                 Arc::new(Float32Array::from(
-                    (0..32).map(|i| i as f32).collect::<Vec<_>>(),
+                    rows.iter().map(|(_, value)| *value).collect::<Vec<_>>(),
                 )),
             ],
         )
@@ -751,8 +872,29 @@ mod tests {
         )
     }
 
+    fn candidate_source(
+        metric: &str,
+        live: Arc<AtomicUsize>,
+        pending: bool,
+        failure: Option<Arc<Notify>>,
+    ) -> Arc<dyn ExecutionPlan> {
+        let rows = (0..32)
+            .rev()
+            .zip(0..32)
+            .map(|(row, value)| (row as u64, Some(value as f32)))
+            .collect();
+        candidate_exec(metric, rows, live, pending, failure)
+    }
+
+    fn candidate_rows(metric: &str, rows: Vec<(u64, Option<f32>)>) -> Arc<dyn ExecutionPlan> {
+        candidate_exec(metric, rows, Arc::new(AtomicUsize::new(0)), false, None)
+    }
+
+    #[rstest]
+    #[case::rrf(Fusion::Rrf { k: 60.0 })]
+    #[case::weighted(Fusion::Weighted { alpha: 0.5 })]
     #[tokio::test]
-    async fn fusion_charges_caller_memory_pool() {
+    async fn fusion_charges_caller_memory_pool(#[case] fusion: Fusion) {
         let pool = Arc::new(GreedyMemoryPool::new(1));
         let runtime = RuntimeEnvBuilder::new()
             .with_memory_pool(pool.clone())
@@ -763,7 +905,7 @@ mod tests {
         let logical = fuse_candidates(
             candidate_source("_distance", live.clone(), false, None),
             candidate_source("_score", live.clone(), false, None),
-            60.0,
+            fusion,
             10,
         )
         .unwrap();
@@ -781,6 +923,60 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    // Null and non-finite candidates contribute nothing but keep their rows.
+    #[rstest]
+    // Finite vector distances are {0, 1}: row 0 normalizes to 1 and row 1 to 0.
+    // Finite full-text scores are {10, 20}: row 2 keeps its 0.5 contribution
+    // even though its vector distance is NaN. Row 4 is null in both branches.
+    #[case::mixed(
+        vec![
+            (0, Some(0.0)),
+            (1, Some(1.0)),
+            (2, Some(f32::NAN)),
+            (3, Some(f32::INFINITY)),
+            (4, None),
+        ],
+        vec![(1, Some(10.0)), (2, Some(20.0)), (4, None)],
+        vec![0, 2, 1, 3, 4],
+        vec![0.5, 0.5, 0.0, 0.0, 0.0]
+    )]
+    // The vector branch has no finite value, so its bounds are null and every
+    // vector candidate contributes nothing.
+    #[case::no_finite_branch(
+        vec![(0, Some(f32::NAN)), (1, None)],
+        vec![(0, Some(1.0)), (1, Some(2.0))],
+        vec![1, 0],
+        vec![0.5, 0.0]
+    )]
+    #[tokio::test]
+    async fn fusion_weighted_skips_null_and_non_finite_candidates(
+        #[case] vector: Vec<(u64, Option<f32>)>,
+        #[case] fts: Vec<(u64, Option<f32>)>,
+        #[case] expected_rows: Vec<u64>,
+        #[case] expected_relevance: Vec<f64>,
+    ) {
+        let ctx = SessionContext::new();
+        let logical = fuse_candidates(
+            candidate_rows("_distance", vector),
+            candidate_rows("_score", fts),
+            Fusion::Weighted { alpha: 0.5 },
+            8,
+        )
+        .unwrap();
+        let plan = ctx.state().create_physical_plan(&logical).await.unwrap();
+        let schema = plan.schema();
+        let batches = collect(plan, ctx.task_ctx()).await.unwrap();
+        let batch = arrow_select::concat::concat_batches(&schema, &batches).unwrap();
+        assert_eq!(
+            batch[ROW_ID].as_primitive::<UInt64Type>().values(),
+            expected_rows.as_slice()
+        );
+        assert_eq!(
+            batch[RELEVANCE].as_primitive::<Float64Type>().values(),
+            expected_relevance.as_slice()
+        );
     }
 
     #[rstest]
@@ -802,7 +998,7 @@ mod tests {
         let logical = fuse_candidates(
             candidate_source("_distance", live.clone(), true, Some(failure.clone())),
             candidate_source("_score", live.clone(), true, None),
-            60.0,
+            Fusion::Rrf { k: 60.0 },
             10,
         )
         .unwrap();

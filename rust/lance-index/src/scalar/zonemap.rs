@@ -2637,6 +2637,14 @@ impl ScalarIndexPlugin for ZoneMapIndexPlugin {
         true
     }
 
+    fn row_address_version(&self) -> Option<u32> {
+        Some(0)
+    }
+
+    fn supports_merge(&self) -> bool {
+        true
+    }
+
     async fn load_index_with_remapping(
         &self,
         index_store: Arc<dyn IndexStore>,

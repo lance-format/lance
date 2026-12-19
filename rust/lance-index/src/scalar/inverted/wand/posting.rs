@@ -35,6 +35,10 @@ use crate::scalar::inverted::{
 use super::TERMINATED_DOC_ID;
 use super::bounds::conservative_score_sum;
 
+mod member_split;
+
+pub(in crate::scalar::inverted) use member_split::MemberSplit;
+
 const LINEAR_BLOCK_SKIP_LIMIT: usize = 8;
 
 /// First index in `[pos, end)` where `docs[index] >= target` (scalar).
@@ -97,6 +101,154 @@ pub(super) unsafe fn find_next_geq_avx2(
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn count_below_4_neon(docs: *const u32, target: std::arch::aarch64::uint32x4_t) -> usize {
+    use std::arch::aarch64::*;
+    // SAFETY: the caller guarantees four readable `u32` values at `docs` and
+    // NEON is enabled by `target_feature`. Each `< target` lane is `u32::MAX`
+    // (`-1` mod 2^32), so `-sum` equals the prefix count in `0..=4` for sorted
+    // inputs without signedness conversion across the full `u32` domain.
+    unsafe { 0u32.wrapping_sub(vaddvq_u32(vcltq_u32(vld1q_u32(docs), target))) as usize }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn count_below_8_neon(docs: *const u32, target: std::arch::aarch64::uint32x4_t) -> usize {
+    use std::arch::aarch64::*;
+    // SAFETY: the caller guarantees eight readable `u32` values at `docs` and
+    // NEON is enabled by `target_feature`. Summing `-1`/`0` masks across eight
+    // lanes yields `-(count)` in `-8..=0` mod 2^32.
+    unsafe {
+        let lo = vld1q_u32(docs);
+        let hi = vld1q_u32(docs.add(4));
+        let below = vaddq_u32(vcltq_u32(lo, target), vcltq_u32(hi, target));
+        0u32.wrapping_sub(vaddvq_u32(below)) as usize
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn count_below_16_neon(docs: *const u32, target: std::arch::aarch64::uint32x4_t) -> usize {
+    use std::arch::aarch64::*;
+    // SAFETY: the caller guarantees sixteen readable `u32` values at `docs`
+    // and NEON is enabled by `target_feature`. Summing `-1`/`0` masks across
+    // sixteen lanes yields `-(count)` in `-16..=0` mod 2^32.
+    unsafe {
+        let v0 = vld1q_u32(docs);
+        let v1 = vld1q_u32(docs.add(4));
+        let v2 = vld1q_u32(docs.add(8));
+        let v3 = vld1q_u32(docs.add(12));
+        let b01 = vaddq_u32(vcltq_u32(v0, target), vcltq_u32(v1, target));
+        let b23 = vaddq_u32(vcltq_u32(v2, target), vcltq_u32(v3, target));
+        0u32.wrapping_sub(vaddvq_u32(vaddq_u32(b01, b23))) as usize
+    }
+}
+
+/// NEON `find_next_geq` for sequential cursor sweeps (such as bulk-AND merges):
+/// checks the first four elements with scalar loads to avoid the NEON-to-GP
+/// horizontal reduction latency (`vaddvq_u32`) on tight catch-up steps, then
+/// skips 16-document chunks before counting lanes `< target` with unsigned NEON
+/// comparisons (no sign-bit bias required).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn find_next_geq_neon(
+    docs: *const u32,
+    mut pos: usize,
+    end: usize,
+    target: u32,
+) -> usize {
+    use std::arch::aarch64::vdupq_n_u32;
+    // SAFETY: the caller provides `end` readable values and `pos <= end`, with
+    // `docs[pos..end]` sorted ascending. Every load stays strictly below `end`;
+    // NEON is enabled by `target_feature`.
+    unsafe {
+        for _ in 0..4 {
+            if pos >= end || *docs.add(pos) >= target {
+                return pos;
+            }
+            pos += 1;
+        }
+        let target_lanes = vdupq_n_u32(target);
+        while pos + 16 <= end {
+            if *docs.add(pos + 15) < target {
+                pos += 16;
+                continue;
+            }
+            return pos + count_below_16_neon(docs.add(pos), target_lanes);
+        }
+        if pos + 8 <= end {
+            if *docs.add(pos + 7) < target {
+                pos += 8;
+            } else {
+                return pos + count_below_8_neon(docs.add(pos), target_lanes);
+            }
+        }
+        if pos + 4 <= end {
+            if *docs.add(pos + 3) < target {
+                pos += 4;
+            } else {
+                return pos + count_below_4_neon(docs.add(pos), target_lanes);
+            }
+        }
+        find_next_geq_scalar(docs, pos, end, target)
+    }
+}
+
+/// NEON `find_next_geq` for whole-block seeks (up to 256 sorted DocIDs):
+/// skips 32-document chunks before halving to a 16-wide unsigned NEON count.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn find_next_geq_in_block_neon(
+    docs: *const u32,
+    mut pos: usize,
+    end: usize,
+    target: u32,
+) -> usize {
+    use std::arch::aarch64::vdupq_n_u32;
+    // SAFETY: the caller provides `end` readable values and `pos <= end`, with
+    // `docs[pos..end]` sorted ascending. Every load stays strictly below `end`;
+    // NEON is enabled by `target_feature`.
+    unsafe {
+        let target_lanes = vdupq_n_u32(target);
+        while pos + 32 <= end {
+            if *docs.add(pos + 31) < target {
+                pos += 32;
+                continue;
+            }
+            if *docs.add(pos + 15) < target {
+                return pos + 16 + count_below_16_neon(docs.add(pos + 16), target_lanes);
+            }
+            return pos + count_below_16_neon(docs.add(pos), target_lanes);
+        }
+        if pos + 16 <= end {
+            if *docs.add(pos + 15) < target {
+                pos += 16;
+            } else {
+                return pos + count_below_16_neon(docs.add(pos), target_lanes);
+            }
+        }
+        if pos + 8 <= end {
+            if *docs.add(pos + 7) < target {
+                pos += 8;
+            } else {
+                return pos + count_below_8_neon(docs.add(pos), target_lanes);
+            }
+        }
+        if pos + 4 <= end {
+            if *docs.add(pos + 3) < target {
+                pos += 4;
+            } else {
+                return pos + count_below_4_neon(docs.add(pos), target_lanes);
+            }
+        }
+        find_next_geq_scalar(docs, pos, end, target)
+    }
+}
+
 /// First index in `[pos, docs.len())` where `docs[index] >= target`, or
 /// `docs.len()` if there is none; `docs[pos..]` must be sorted.
 type FindNextGeqFn = unsafe fn(&[u32], usize, u32) -> usize;
@@ -107,7 +259,11 @@ lance_core::dispatch! {
         {
             &[FIND_NEXT_GEQ_LINEAR_AVX2, FIND_NEXT_GEQ_LINEAR]
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        {
+            &[FIND_NEXT_GEQ_LINEAR_NEON, FIND_NEXT_GEQ_LINEAR]
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             &[FIND_NEXT_GEQ_LINEAR]
         }
@@ -115,14 +271,18 @@ lance_core::dispatch! {
 }
 
 lance_core::dispatch! {
-    /// For a whole posting block. Without AVX2, a binary search beats the
-    /// linear catch-up.
+    /// For a whole posting block. Without AVX2 or NEON, a binary search beats
+    /// the linear catch-up.
     pub(super) static FIND_NEXT_GEQ_IN_BLOCK: Dispatch<FindNextGeqFn> = {
         #[cfg(target_arch = "x86_64")]
         {
             &[FIND_NEXT_GEQ_LINEAR_AVX2, FIND_NEXT_GEQ_BINARY]
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        {
+            &[FIND_NEXT_GEQ_BLOCK_NEON, FIND_NEXT_GEQ_BINARY]
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             &[FIND_NEXT_GEQ_BINARY]
         }
@@ -168,6 +328,38 @@ lance_core::target_kernel! {
         );
         // SAFETY: the AVX2 search reads only `docs[pos..docs.len()]`.
         unsafe { find_next_geq_avx2(docs.as_ptr(), pos, docs.len(), target) }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+lance_core::target_kernel! {
+    #[target_features("neon")]
+    #[candidate(FIND_NEXT_GEQ_LINEAR_NEON: FindNextGeqFn)]
+    fn find_next_geq_linear_neon(docs: &[u32], pos: usize, target: u32) -> usize {
+        assert!(
+            pos <= docs.len(),
+            "posting position {pos} exceeds document count {}",
+            docs.len()
+        );
+        // SAFETY: the assertion guarantees `pos <= docs.len()`, and the NEON
+        // search reads only `docs[pos..docs.len()]`.
+        unsafe { find_next_geq_neon(docs.as_ptr(), pos, docs.len(), target) }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+lance_core::target_kernel! {
+    #[target_features("neon")]
+    #[candidate(FIND_NEXT_GEQ_BLOCK_NEON: FindNextGeqFn)]
+    fn find_next_geq_block_neon(docs: &[u32], pos: usize, target: u32) -> usize {
+        assert!(
+            pos <= docs.len(),
+            "posting position {pos} exceeds document count {}",
+            docs.len()
+        );
+        // SAFETY: the assertion guarantees `pos <= docs.len()`, and the NEON
+        // search reads only `docs[pos..docs.len()]`.
+        unsafe { find_next_geq_in_block_neon(docs.as_ptr(), pos, docs.len(), target) }
     }
 }
 
@@ -315,9 +507,15 @@ pub struct PostingIterator {
     // identifier and its first subword, each iterated with its own block
     // skipping and bounds. `list` holds the first member's payload only so that
     // `is_compressed` reports the members' format; `has_grouped_terms` keeps
-    // groups off the bulk AND and score-first paths, which read `list` directly.
+    // groups off the score-first path, which reads `list` directly, and the
+    // bulk AND path reads a group of two through its members.
     // `None` for an ordinary posting list, an eagerly merged union included.
     members: Option<Box<[Self]>>,
+    // A group's member split for the current conjunction window; `None` for a
+    // posting that is not a group.
+    member_split: Option<Box<MemberSplit>>,
+    // Whether a split is in force: the one flag a group's step tests.
+    has_non_essential_members: bool,
     // Position cursors temporarily own this buffer and return it on drop. This
     // keeps repeated cursor creation allocation-free without lending a slice
     // out of the interior-mutable compressed state.
@@ -836,6 +1034,8 @@ impl PostingIterator {
             use_scorer_upper_bound: false,
             grouped_terms: None,
             members: None,
+            member_split: None,
+            has_non_essential_members: false,
             position_scratch: RefCell::new(Some(Vec::new())),
             compressed,
             memory: None,
@@ -854,12 +1054,17 @@ impl PostingIterator {
                 let state = state.get_mut();
                 (state.doc_ids.capacity() + state.freqs.capacity()) * size_of::<u32>()
             });
-            // A same-position group owns the slice that holds its members;
-            // each member reserved its own buffers when it was created.
+            // A same-position group owns the slice that holds its members and
+            // the state of their split; each member reserved its own buffers
+            // when it was created.
             let member_bytes = self.members.as_deref().map_or(0, size_of_val);
+            let split_bytes = self
+                .member_split
+                .as_deref()
+                .map_or(0, MemberSplit::retained_bytes);
             reserve_bytes(
                 Some(&reservation),
-                block_bytes + member_bytes + self.token.capacity(),
+                block_bytes + member_bytes + split_bytes + self.token.capacity(),
             )?;
             self.memory = Some(reservation);
         }
@@ -902,6 +1107,8 @@ impl PostingIterator {
             ),
             use_scorer_upper_bound: false,
             grouped_terms: None,
+            member_split: Some(Box::new(MemberSplit::new(members.len()))),
+            has_non_essential_members: false,
             members: Some(members),
             position_scratch: RefCell::new(Some(Vec::new())),
             compressed: None,
@@ -951,6 +1158,8 @@ impl PostingIterator {
                 use_scorer_upper_bound: false,
                 grouped_terms: None,
                 members: Some(members.iter().map(Self::fork_from_start).collect()),
+                member_split: Some(Box::new(MemberSplit::new(members.len()))),
+                has_non_essential_members: false,
                 position_scratch: RefCell::new(Some(Vec::new())),
                 compressed: None,
                 memory: None,
@@ -977,6 +1186,8 @@ impl PostingIterator {
             use_scorer_upper_bound: self.use_scorer_upper_bound,
             grouped_terms: self.grouped_terms.clone(),
             members: None,
+            member_split: None,
+            has_non_essential_members: false,
             position_scratch: RefCell::new(Some(Vec::new())),
             compressed,
             memory: None,
@@ -1126,6 +1337,17 @@ impl PostingIterator {
     #[inline]
     pub(in crate::scalar::inverted) fn has_grouped_terms(&self) -> bool {
         self.grouped_terms.is_some() || self.members.is_some()
+    }
+
+    /// A same-position group's members, which the bulk AND path reads
+    /// directly; empty for any other posting.
+    pub(super) fn group_members(&self) -> &[Self] {
+        self.members.as_deref().unwrap_or_default()
+    }
+
+    /// See `group_members`.
+    pub(super) fn group_members_mut(&mut self) -> &mut [Self] {
+        self.members.as_deref_mut().unwrap_or_default()
     }
 
     #[inline]
@@ -1591,6 +1813,24 @@ impl PostingIterator {
     /// intersection uses this until a document survives every required list.
     pub(super) fn next_doc_id(&mut self, least_id: u64, is_vectorized_search_enabled: bool) {
         if let Some(members) = self.members.as_deref_mut() {
+            if self.has_non_essential_members
+                && let Some(split) = self.member_split.as_deref()
+            {
+                let doc_id = Self::next_essential_doc_id(
+                    members,
+                    split,
+                    &mut self.has_non_essential_members,
+                    least_id,
+                    is_vectorized_search_enabled,
+                );
+                self.current_doc = doc_id.map(|doc_id| {
+                    DocInfo::Raw(RawDocInfo {
+                        doc_id: doc_id as u32,
+                        frequency: 0,
+                    })
+                });
+                return;
+            }
             for member in members {
                 if member
                     .current_doc_id()
@@ -1938,7 +2178,7 @@ impl PostingIterator {
             PostingList::Compressed(ref list) => {
                 Some(list.block_least_doc_id(self.block_idx) as u64)
             }
-            PostingList::Plain(ref plain) => plain.row_ids.get(self.index).cloned(),
+            PostingList::Plain(ref plain) => plain.row_ids.get(self.index).copied(),
         }
     }
 
@@ -1956,7 +2196,7 @@ impl PostingIterator {
                 }
                 Some(list.block_least_doc_id(self.block_idx + 1) as u64)
             }
-            PostingList::Plain(ref plain) => plain.row_ids.get(self.index + 1).cloned(),
+            PostingList::Plain(ref plain) => plain.row_ids.get(self.index + 1).copied(),
         }
     }
 

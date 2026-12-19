@@ -180,7 +180,10 @@ pub use compound::{
 };
 #[doc(hidden)]
 pub use cross_column::{
-    cross_column_compound_search, cross_column_compound_search_with_stable_row_ids,
+    CrossColumnScorerOverride, cross_column_compound_search,
+    cross_column_compound_search_prepared_leaves, cross_column_compound_search_with_base_scorers,
+    cross_column_compound_search_with_stable_row_ids,
+    cross_column_compound_search_with_stable_row_ids_and_override,
 };
 use datafusion_execution::SendableRecordBatchStream;
 use documents::DocumentRemapping;
@@ -196,7 +199,7 @@ pub use search_memory::{
 };
 pub use tokenizer::*;
 
-use crate::scalar::inverted::query::{FtsSearchParams, Operator, Tokens, uses_fuzzy_expansion};
+use crate::scalar::inverted::query::{FtsSearchParams, Operator, Tokens};
 
 /// Snapshot that supplied the optional stored values. Byte copies and row remaps
 /// preserve this hint. A reader without a verifiable source can still use table Take.
@@ -378,7 +381,7 @@ pub(crate) fn final_query_tokens(
     params: &FtsSearchParams,
     operator: Operator,
 ) -> Result<Tokens> {
-    if !uses_fuzzy_expansion(params.fuzziness) {
+    if !params.expands_vocabulary() {
         return Ok(query_tokens.clone());
     }
     expand_fuzzy_vocabulary(
@@ -555,6 +558,65 @@ pub async fn prepare_bm25_query(
     .await
 }
 
+fn expand_query_tokens(
+    indices: &[Arc<InvertedIndex>],
+    query_tokens: Tokens,
+    params: &FtsSearchParams,
+    operator: Operator,
+) -> Result<(Arc<Tokens>, bool)> {
+    if params.expands_vocabulary() {
+        let tokens = Arc::new(final_query_tokens(
+            indices,
+            &query_tokens,
+            params,
+            operator,
+        )?);
+        let has_all =
+            has_all_query_positions(&query_tokens, tokens.as_ref(), params.phrase_slop.is_some());
+        Ok((tokens, has_all))
+    } else {
+        Ok((Arc::new(query_tokens), true))
+    }
+}
+
+async fn load_bm25_stats_for_terms(
+    indices: &[Arc<InvertedIndex>],
+    terms: &[String],
+    term_by_token: Box<[usize]>,
+    metrics: Option<&dyn crate::scalar::MetricsCollector>,
+) -> Result<(Arc<MemBM25Scorer>, Option<Arc<PreparedTermIds>>)> {
+    if let Some((scorer, segment_token_ids)) = bm25_scorer_from_loaded_stats(indices, terms)? {
+        let term_ids =
+            PreparedTermIds::from_segments(indices, term_by_token, terms.len(), segment_token_ids)?;
+        return Ok((scorer, Some(Arc::new(term_ids))));
+    }
+    // Read the segments' statistics together rather than one segment
+    // after another, up to the largest IO parallelism among the segments'
+    // stores, so uncached statistics cost about one segment's read latency
+    // per window instead of the sum over all segments.
+    let parallelism = indices
+        .iter()
+        .map(|index| index.store.io_parallelism())
+        .max()
+        .unwrap_or(1)
+        .min(indices.len());
+    // Collected first: holding a lazily mapped iterator across the await
+    // makes rustc check `Send` for the closure over every lifetime
+    // (rust-lang/rust#64552), which fails where callers box this future.
+    let fetches = indices
+        .iter()
+        .map(|index| index.bm25_stats_for_terms(terms, metrics))
+        .collect::<Vec<_>>();
+    let segment_stats = stream::iter(fetches)
+        .buffered(parallelism)
+        .try_collect::<Vec<_>>()
+        .await?;
+    let scorer = merge_loaded_bm25_stats(terms, segment_stats)?.ok_or_else(|| {
+        lance_core::Error::internal("BM25 scorer aggregation requires at least one segment")
+    })?;
+    Ok((scorer, None))
+}
+
 /// Prepare a Match operator's bounded vocabulary and its corpus statistics. Replay
 /// this vocabulary on workers that search a subset of the corpus.
 ///
@@ -586,22 +648,10 @@ pub async fn prepare_bm25_query_with_operator(
             "FTS index requires at least one segment",
         ));
     }
-    let (tokens, has_all_query_positions) = if uses_fuzzy_expansion(params.fuzziness) {
-        let tokens = Arc::new(final_query_tokens(
-            indices,
-            &query_tokens,
-            params,
-            operator,
-        )?);
-        let has_all_query_positions =
-            has_all_query_positions(&query_tokens, tokens.as_ref(), params.phrase_slop.is_some());
-        (tokens, has_all_query_positions)
-    } else {
-        (Arc::new(query_tokens), true)
-    };
+    let (tokens, has_all_query_positions) =
+        expand_query_tokens(indices, query_tokens, params, operator)?;
     let (terms, term_by_token) = unique_terms(tokens.as_ref());
-    let mut term_ids = None;
-    let (scorer, can_reuse_scorer) = if let Some(scorer) = base_scorer {
+    let (scorer, can_reuse_scorer, term_ids) = if let Some(scorer) = base_scorer {
         if let Some(missing) = terms
             .iter()
             .find(|term| !scorer.token_docs.contains_key(term.as_str()))
@@ -610,42 +660,11 @@ pub async fn prepare_bm25_query_with_operator(
                 "injected BM25 scorer is missing compound FTS token '{missing}'"
             )));
         }
-        (scorer, false)
-    } else if let Some((scorer, segment_token_ids)) =
-        bm25_scorer_from_loaded_stats(indices, &terms)?
-    {
-        let mut prepared_term_ids = PreparedTermIds::new(term_by_token, terms.len());
-        for (index, token_ids) in indices.iter().zip(segment_token_ids) {
-            prepared_term_ids.push_segment(index, token_ids)?;
-        }
-        term_ids = Some(Arc::new(prepared_term_ids));
-        (scorer, true)
+        (scorer, false, None)
     } else {
-        // Read the segments' statistics together rather than one segment
-        // after another, up to the largest IO parallelism among the segments'
-        // stores, so uncached statistics cost about one segment's read latency
-        // per window instead of the sum over all segments.
-        let parallelism = indices
-            .iter()
-            .map(|index| index.store.io_parallelism())
-            .max()
-            .unwrap_or(1)
-            .min(indices.len());
-        // Collected first: holding a lazily mapped iterator across the await
-        // makes rustc check `Send` for the closure over every lifetime
-        // (rust-lang/rust#64552), which fails where callers box this future.
-        let fetches = indices
-            .iter()
-            .map(|index| index.bm25_stats_for_terms(&terms, metrics))
-            .collect::<Vec<_>>();
-        let segment_stats = stream::iter(fetches)
-            .buffered(parallelism)
-            .try_collect::<Vec<_>>()
-            .await?;
-        let scorer = merge_loaded_bm25_stats(&terms, segment_stats)?.ok_or_else(|| {
-            lance_core::Error::internal("BM25 scorer aggregation requires at least one segment")
-        })?;
-        (scorer, true)
+        let (scorer, term_ids) =
+            load_bm25_stats_for_terms(indices, &terms, term_by_token, metrics).await?;
+        (scorer, true, term_ids)
     };
 
     Ok(PreparedBm25Query {
@@ -714,18 +733,19 @@ impl InvertedIndexPlugin {
     /// value, so an older reader can still be served -- passes
     /// [`Self::legacy_index_version`] to
     /// [`Self::train_inverted_index_at_version`] instead.
+    /// The fragment IDs are retained for API compatibility and ignored.
+    /// The caller selects fragments when preparing the stream.
     pub async fn train_inverted_index(
         data: SendableRecordBatchStream,
         index_store: &dyn IndexStore,
         params: InvertedIndexParams,
-        fragment_ids: Option<Vec<u32>>,
+        _fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
         Self::train_inverted_index_at_version(
             data,
             index_store,
             params,
-            fragment_ids,
             progress,
             INVERTED_ROW_ADDR_DOMAIN_VERSION,
         )
@@ -746,21 +766,9 @@ impl InvertedIndexPlugin {
         data: SendableRecordBatchStream,
         index_store: &dyn IndexStore,
         params: InvertedIndexParams,
-        fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn IndexBuildProgress>,
         index_version: u32,
     ) -> Result<CreatedIndex> {
-        let fragment_mask = fragment_ids.as_ref().and_then(|frag_ids| {
-            if !frag_ids.is_empty() {
-                // Create a mask with fragment_id in high 32 bits for distributed indexing
-                // This mask is used to filter partitions belonging to specific fragments
-                // If multiple fragments processed, use first fragment_id <<32 as mask
-                Some((frag_ids[0] as u64) << 32)
-            } else {
-                None
-            }
-        });
-
         params.validate_format_version()?;
         let legacy_version = Self::legacy_index_version(&params);
         if index_version != INVERTED_ROW_ADDR_DOMAIN_VERSION && index_version != legacy_version {
@@ -771,10 +779,9 @@ impl InvertedIndexPlugin {
             )));
         }
         let details = pbold::InvertedIndexDetails::try_from(&params)?;
-        let mut inverted_index =
-            InvertedIndexBuilder::new_with_fragment_mask(params, fragment_mask)
-                .with_progress(progress)
-                .at_index_version(index_version);
+        let mut inverted_index = InvertedIndexBuilder::new(params)
+            .with_progress(progress)
+            .at_index_version(index_version);
         let files = inverted_index.update(data, index_store, None).await?;
         Ok(CreatedIndex {
             index_details: prost_types::Any::from_msg(&details).unwrap(),
@@ -912,7 +919,7 @@ impl BasicTrainer for InvertedIndexPlugin {
         data: SendableRecordBatchStream,
         index_store: &dyn IndexStore,
         request: Box<dyn TrainingRequest>,
-        fragment_ids: Option<Vec<u32>>,
+        _fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
         let request = (request as Box<dyn std::any::Any>)
@@ -926,7 +933,6 @@ impl BasicTrainer for InvertedIndexPlugin {
             data,
             index_store,
             request.parameters.clone(),
-            fragment_ids,
             progress,
             request.index_version,
         )
@@ -1080,6 +1086,22 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
 
     fn supports_batch_row_id_remapping(&self) -> bool {
         true
+    }
+
+    fn row_address_version(&self) -> Option<u32> {
+        Some(INVERTED_ROW_ADDR_DOMAIN_VERSION)
+    }
+
+    fn supports_eager_remap(&self) -> bool {
+        true
+    }
+
+    fn supports_merge(&self) -> bool {
+        true
+    }
+
+    fn supports_staged_v0_translation(&self) -> bool {
+        false
     }
 
     async fn load_index_with_remapping(

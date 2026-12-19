@@ -5,6 +5,7 @@ use super::*;
 use crate::scalar::inverted::FtsSearchMemory;
 use crate::scalar::inverted::InvertedIndexPlugin;
 use crate::scalar::registry::ScalarIndexPlugin;
+use datafusion_common::DataFusionError;
 use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use lance_io::object_store::WrappingObjectStore;
@@ -953,6 +954,182 @@ async fn prepared_results(
     results
 }
 
+#[rstest::rstest]
+#[case::match_query(None)]
+#[case::phrase(Some(0))]
+#[tokio::test]
+async fn test_posting_admission_preserves_ranked_hits(#[case] slop: Option<u32>) {
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::memory().into(),
+        object_store::path::Path::from("index"),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let phrase = slop.is_some();
+    let terms = if phrase {
+        vec!["alpha".to_owned(), "beta".to_owned()]
+    } else {
+        (0..16).map(|i| format!("word{i:02}")).collect()
+    };
+    for id in 0..2 {
+        let mut builder = InnerBuilder::new(id, phrase, TokenSetFormat::default());
+        for term in &terms {
+            builder.tokens.get_or_add(term);
+            builder.posting_lists.push(PostingListBuilder::new(phrase));
+        }
+        if phrase {
+            // A large position stream with a phrase in every other row.
+            for row in 0..1024u32 {
+                let doc = builder
+                    .docs
+                    .append(id * 1024 + u64::from(row), 192 * 128 + row);
+                builder.posting_lists[0].add(
+                    doc,
+                    PositionRecorder::Position((0..192).map(|i| i * 128).collect()),
+                );
+                builder.posting_lists[1]
+                    .add(doc, PositionRecorder::Position(vec![1 + row % 2].into()));
+            }
+        } else {
+            // Match skips positions. Vary frequencies across dense lists so
+            // their joint backing dominates lengths and scoring scratch.
+            for row in 0..8192u32 {
+                let frequency = if row % 2 == 0 { 1 } else { 16384 };
+                let doc = builder.docs.append(
+                    id * 8192 + u64::from(row),
+                    frequency * terms.len() as u32 + row,
+                );
+                for posting in &mut builder.posting_lists {
+                    posting.add(doc, PositionRecorder::Count(frequency));
+                }
+            }
+        }
+        builder.write(store.as_ref()).await.unwrap();
+    }
+    let (index, _cache) = load_prewarmed_index(
+        store,
+        vec![0, 1],
+        InvertedIndexParams::default().with_position(phrase),
+    )
+    .await;
+    let params = Arc::new(
+        FtsSearchParams::new()
+            .with_limit(Some(8))
+            .with_phrase_slop(slop),
+    );
+    let prepared = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query(
+            std::slice::from_ref(&index),
+            Tokens::new(terms, DocType::Text),
+            &params,
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let search = async |memory| {
+        let (docs, locations) = index
+            .bm25_search_prepared_with_locations(
+                prepared.clone(),
+                params.clone(),
+                Operator::And,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                memory,
+            )
+            .await?;
+        Result::Ok(
+            docs.iter()
+                .zip(locations.iter())
+                .map(|(doc, &location)| (doc.row_id, doc.score.0.to_bits(), location))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let expected = search(None).await.unwrap();
+    assert_eq!(expected.len(), 8);
+    if slop.is_some() {
+        assert!(expected.iter().all(|(row, _, _)| row % 2 == 0));
+    }
+
+    // Measure the exact joined inputs, including deduplication of shared
+    // backing. Neither query may fit two partitions in the scoring budget.
+    let probe: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 24));
+    let accounting = FtsSearchMemory::for_pool(&probe).unwrap();
+    let mut sizes = Vec::with_capacity(index.partitions.len());
+    for part in &index.partitions {
+        let _permit = accounting.admit_partition().await;
+        let postings = part
+            .fetch_posting_lists(
+                prepared.tokens(),
+                &params,
+                Operator::And,
+                &NoOpMetricsCollector,
+                PostingLoadOptions::cache_aware_exact(),
+                None,
+                Some(&accounting),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        sizes.push(probe.reserved());
+        drop(postings);
+        assert_eq!(probe.reserved(), 0);
+    }
+    let budget = sizes.iter().max().unwrap() + (160 << 10);
+    assert!(
+        sizes.iter().sum::<usize>() > budget,
+        "posting sizes: {sizes:?}"
+    );
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(budget));
+    let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+    let actual = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        search(Some(memory.clone())),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(pool.reserved(), 0);
+
+    // Posting progress cannot bypass the hard limit for other allocations.
+    let tiny: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1));
+    let error = search(FtsSearchMemory::for_pool(&tiny)).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::External { source }
+        if matches!(source.downcast_ref::<DataFusionError>(),
+            Some(DataFusionError::ResourcesExhausted(message)) if message.contains("FTS search"))),
+        "{error:?}"
+    );
+    assert_eq!(tiny.reserved(), 0);
+
+    let cursor = FtsSearchAfter::from_raw(expected[0].1, expected[0].0);
+    let page = async |pool, memory| {
+        index
+            .bm25_search_prepared_after_with_memory(
+                prepared.clone(),
+                params.clone(),
+                Operator::And,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                Some(cursor),
+                1.0,
+                None,
+                pool,
+                memory,
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|&(id, score)| (id, score.to_bits()))
+            .collect::<Vec<_>>()
+    };
+    let expected_page = page(None, None).await;
+    assert!(!expected_page.is_empty());
+    assert_eq!(page(Some(pool.clone()), Some(memory)).await, expected_page);
+    assert_eq!(pool.reserved(), 0);
+}
+
 #[tokio::test]
 async fn test_prepared_locations_follow_hits_and_hold_their_search_memory() {
     let store = Arc::new(LanceIndexStore::new(
@@ -1770,6 +1947,140 @@ async fn test_fuzzy_expansion_cap_is_global_across_partitions() {
 }
 
 #[tokio::test]
+async fn test_last_as_prefix_expands_only_the_last_query_term() {
+    let dir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        dir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    write_variant_partition(&store, 0, &["lazy", "lazz", "wal", "walk"], &[0, 1, 2, 3]).await;
+    write_variant_partition(
+        &store,
+        1,
+        &["walnut", "wax", "éclair", "éclat"],
+        &[4, 5, 6, 7],
+    )
+    .await;
+    let index = load_test_index(store, vec![0, 1]).await;
+    let expand = |query: &[&str], params: FtsSearchParams| {
+        let tokens = Tokens::new(
+            query.iter().map(|term| term.to_string()).collect(),
+            DocType::Text,
+        );
+        token_positions(&index.expand_fuzzy_tokens(&tokens, &params).unwrap())
+    };
+    let prefix = FtsSearchParams::new().with_last_as_prefix(true);
+
+    // `lazy` stays exact and `wal` matches every term that starts with it,
+    // including itself, across both partitions.
+    assert_eq!(
+        expand(&["lazy", "wal"], prefix.clone()),
+        vec![
+            ("lazy".into(), 0),
+            ("wal".into(), 1),
+            ("walk".into(), 1),
+            ("walnut".into(), 1),
+        ]
+    );
+    // Only the last position is a prefix. `la` matches nothing exactly.
+    assert_eq!(
+        expand(&["la", "wax"], prefix.clone()),
+        vec![("wax".into(), 1)]
+    );
+    // The prefix is a byte prefix of a whole character, so `é` finds both.
+    assert_eq!(
+        expand(&["écl"], prefix.clone()),
+        vec![("éclair".into(), 0), ("éclat".into(), 0)]
+    );
+    // Expansions share `max_expansions` and keep the smallest terms.
+    assert_eq!(
+        expand(&["wa"], prefix.clone().with_max_expansions(2)),
+        vec![("wal".into(), 0), ("walk".into(), 0)]
+    );
+    // Fuzzy options still apply to the other terms.
+    assert_eq!(
+        expand(&["lazx", "walk"], prefix.with_fuzziness(Some(1))),
+        vec![("lazy".into(), 0), ("lazz".into(), 0), ("walk".into(), 1)]
+    );
+    // Without the flag `wal` is an exact term.
+    assert_eq!(
+        expand(&["wal"], FtsSearchParams::new().with_fuzziness(Some(1))),
+        vec![("wal".into(), 0), ("walk".into(), 0), ("wax".into(), 0)]
+    );
+}
+
+#[tokio::test]
+async fn test_last_as_prefix_flat_search_expands_unindexed_terms() {
+    let dir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        dir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    write_variant_partition(&store, 0, &["walk"], &[0]).await;
+    let index = load_test_index(store, vec![0]).await;
+    let flat = arrow_array::record_batch!(
+        ("text", Utf8, ["lazy walrus", "lazy cat", "wall"]),
+        ("_rowid", UInt64, [1_u64, 2, 3])
+    )
+    .unwrap();
+    let input = Box::pin(RecordBatchStreamAdapter::new(
+        flat.schema(),
+        stream::iter([Ok(flat.clone())]),
+    ));
+    let tokenizer = index.tokenizer();
+    let (output, _, prepared) = flat_bm25_search_stream_with_fuzzy_and_scorer(
+        input,
+        "text".into(),
+        "lazy wal".into(),
+        tokenizer.clone(),
+        tokenizer,
+        std::slice::from_ref(&index),
+        None,
+        FlatBm25SearchOptions {
+            target_batch_size: 10,
+            elapsed_compute: None,
+            document_granularity: DocumentGranularity::Row,
+            operator: Operator::And,
+            boost: 1.0,
+            phrase_slop: None,
+        },
+        FlatBm25FuzzyOptions {
+            last_as_prefix: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut rows = output
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .iter()
+        .flat_map(|batch| {
+            batch[ROW_ID]
+                .as_primitive::<arrow_array::types::UInt64Type>()
+                .values()
+                .to_vec()
+        })
+        .collect::<Vec<_>>();
+    rows.sort_unstable();
+    assert_eq!(rows, vec![1]);
+    assert_eq!(
+        token_positions(prepared.unwrap().tokens()),
+        // The default analyzer stems `lazy` to `lazi`, and the prefix is the
+        // analyzed `wal`.
+        vec![
+            ("lazi".into(), 0),
+            ("walk".into(), 1),
+            ("wall".into(), 1),
+            ("walrus".into(), 1),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn test_fuzzy_and_mixed_vocabulary_with_indexed_statistics() {
     let dir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
@@ -1922,7 +2233,7 @@ async fn test_fuzzy_candidate_merge_stays_bounded_across_partitions() {
     let params = FtsSearchParams::new().with_fuzziness(Some(1));
     let limit = 2;
     let mut candidates = BTreeSet::new();
-    let automaton = FuzzyAutomaton::new("alphx", &DocType::Text, &params).unwrap();
+    let automaton = FuzzyAutomaton::new("alphx", &DocType::Text, &params, false).unwrap();
 
     index
         .collect_fuzzy_candidates_with_automaton(&automaton, limit, &mut candidates)

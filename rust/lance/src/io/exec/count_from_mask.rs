@@ -22,7 +22,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_array::{Array, BinaryArray, Int64Array, RecordBatch};
+use arrow_array::{Array, Int64Array, RecordBatch};
 use arrow_schema::{Schema, SchemaRef};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::physical_expr::PhysicalExpr;
@@ -36,11 +36,12 @@ use datafusion_physical_expr::EquivalenceProperties;
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Error, Result, utils::deletion::DeletionVector};
-use lance_select::{RowAddrMask, RowAddrSelection};
+use lance_select::{IndexExprResult, RowAddrMask, RowAddrSelection};
 use lance_table::format::Fragment;
 use roaring::RoaringBitmap;
 use tracing::instrument;
 
+use super::scalar_index::finalize_to_row_addrs;
 use super::utils::InstrumentedRecordBatchStreamAdapter;
 use crate::Dataset;
 use crate::dataset::fragment::FileFragment;
@@ -147,9 +148,10 @@ impl CountFromMaskExec {
         })
     }
 
-    /// Drain `prefilter_input` (a [`super::scalar_index::ScalarIndexExec`])
-    /// to produce the row-address mask it serialized.
+    /// Drain the prefilter and resolve the exact mask to physical addresses
+    /// before checking fragment coverage and deletions.
     async fn load_prefilter(
+        dataset: &Dataset,
         prefilter_input: Arc<dyn ExecutionPlan>,
         context: Arc<datafusion::execution::context::TaskContext>,
     ) -> Result<RowAddrMask> {
@@ -166,17 +168,13 @@ impl CountFromMaskExec {
         // Drain any remaining batches so the upstream sees a clean shutdown.
         while stream.try_next().await.map_err(Error::from)?.is_some() {}
 
-        let result_col = batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<BinaryArray>()
-            .ok_or_else(|| {
-                Error::internal(format!(
-                    "CountFromMaskExec: prefilter result column has type {:?}, expected Binary",
-                    batch.column(0).data_type()
-                ))
-            })?;
-        RowAddrMask::from_arrow(result_col)
+        let (result, _) = IndexExprResult::deserialize(&batch)?;
+        if !result.is_exact() {
+            return Err(Error::invalid_input(
+                "CountFromMaskExec requires an exact mask",
+            ));
+        }
+        Ok(finalize_to_row_addrs(dataset, result).await?.lower)
     }
 
     /// Count the rows selected by `mask`, looking up `Full`-marker fragments
@@ -339,7 +337,7 @@ impl CountFromMaskExec {
     ) -> Result<RecordBatch> {
         let prefilter = match prefilter_input {
             None => None,
-            Some(input) => Some(Self::load_prefilter(input, context.clone()).await?),
+            Some(input) => Some(Self::load_prefilter(&dataset, input, context.clone()).await?),
         };
 
         let count = Self::count_rows(dataset, prefilter, restrict_to_fragments).await?;
@@ -663,6 +661,7 @@ mod tests {
     use futures::TryStreamExt;
     use lance_core::utils::address::RowAddress;
     use lance_core::utils::tempfile::TempStrDir;
+    use lance_datafusion::exec::OneShotExec;
     use lance_datagen::gen_batch;
     use lance_index::IndexType;
     use lance_index::scalar::{
@@ -670,7 +669,7 @@ mod tests {
         expression::{ScalarIndexExpr, ScalarIndexSearch},
     };
     use lance_select::result::IndexExprResultWireFormat;
-    use lance_select::{RowAddrMask, RowAddrTreeMap};
+    use lance_select::{MaskDomain, RowAddrMask, RowAddrTreeMap};
 
     use super::*;
     use crate::Dataset;
@@ -949,6 +948,48 @@ mod tests {
             .unwrap();
             assert_eq!(run(plan).await, expected);
         }
+
+        // An ID mask from another worker still names the original rows.
+        let mask = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([1, 3, 24]));
+        let batch = IndexExprResult::exact(mask)
+            .with_domain(MaskDomain::RowId)
+            .serialize(
+                &[physical_id].into_iter().collect(),
+                IndexExprResultWireFormat::TwoMask,
+            )
+            .unwrap();
+        let plan = CountFromMaskExec::try_new(
+            dataset,
+            vec![count_star_expr(&input_schema())],
+            Some(Arc::new(OneShotExec::from_batch(batch))),
+        )
+        .unwrap();
+        assert_eq!(run(plan).await, 2); // Row 3 was deleted after compaction.
+    }
+
+    #[tokio::test]
+    async fn count_rejects_an_inexact_mask() {
+        let fixture = make_fixture().await;
+        let batch = IndexExprResult::at_most(RowAddrMask::all_rows())
+            .serialize(
+                &[0].into_iter().collect(),
+                IndexExprResultWireFormat::ThreeVariant,
+            )
+            .unwrap();
+
+        let error = CountFromMaskExec::load_prefilter(
+            &fixture.dataset,
+            Arc::new(OneShotExec::from_batch(batch)),
+            Arc::new(TaskContext::default()),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(
+            error.to_string().contains("requires an exact mask"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -1035,7 +1076,6 @@ mod tests {
         use crate::dataset::{ReadParams, WriteParams, builder::DatasetBuilder};
         use datafusion::datasource::memory::MemorySourceConfig;
         use lance_io::{object_store::ObjectStoreParams, utils::tracking_store::IOTracker};
-        use lance_select::IndexExprResult;
 
         let tmp = TempStrDir::default();
         let path = tmp.as_str();
@@ -1186,8 +1226,6 @@ mod tests {
     async fn exact_empty_count_propagates_late_prefilter_error() {
         use datafusion::error::DataFusionError;
         use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-        use lance_datafusion::exec::OneShotExec;
-        use lance_select::IndexExprResult;
         let fixture = make_fixture().await;
         let format = IndexExprResultWireFormat::default();
         let batch = IndexExprResult::exact(RowAddrMask::allow_nothing())

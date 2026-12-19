@@ -16,12 +16,10 @@ use crate::feature_flags::{FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS, FLAG_FRAGMENT_RE
 use crate::format::pb::fragment_reuse_index_details as pb_fri;
 use crate::format::{Fragment, IndexMetadata, Manifest};
 use crate::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
+use crate::system_index::frag_reuse::history::{FragReuseHistory, HistoryFormat, RetentionContext};
 use crate::system_index::frag_reuse::ledger::{FragReuseLedger, Mapping, content_field};
 use crate::system_index::frag_reuse::lineage::TaggedLineage;
 use crate::system_index::frag_reuse::metadata::is_tagged;
-use crate::system_index::frag_reuse::retention::{
-    TrimRecord, compute_tagged_retention, split_trim_elements, stable_v0_trimmable_versions,
-};
 use crate::system_index::is_system_index;
 use crate::transaction::Transaction;
 use crate::transaction::action::FragReuseMapping;
@@ -104,6 +102,28 @@ impl WorkingManifest {
         self.indices.iter().any(is_tagged)
     }
 
+    /// A tagged history translates row addresses, so on a table with stable
+    /// row ids it cannot coexist with an index that stores stable row ids.
+    /// [`Self::check_transitions`] enforces the rule from the history's side.
+    pub(in crate::transaction::action) fn check_index_beside_tagged_history(
+        &self,
+        action: &str,
+        index: &IndexMetadata,
+    ) -> ApplyResult<()> {
+        if self.uses_stable_row_ids()
+            && self.carries_tagged_history()
+            && stores_stable_row_ids(index)
+        {
+            return Err(ApplyError::rejected(format!(
+                "{action} cannot extend index '{}' (segment {}) on this table: the segment stores \
+                 stable row ids rather than row addresses, and the table carries a tagged \
+                 fragment reuse history, which translates row addresses",
+                index.name, index.uuid
+            )));
+        }
+        Ok(())
+    }
+
     /// Whether finishing reads the stored history. These are the two cases
     /// [`Self::finish_frag_reuse_history`] decodes it in, so validation cannot
     /// judge such an operation from the fragments a step touched.
@@ -179,49 +199,25 @@ impl WorkingManifest {
         }
 
         if changes.trim && current.is_some() {
-            let elements = split_trim_elements(&content).map_err(ApplyError::Internal)?;
-            let retained = if index_version == 0
-                && self.current_manifest.uses_stable_row_ids()
-                && elements
-                    .iter()
-                    .all(|element| matches!(element.record, TrimRecord::LegacyVersion(_)))
-            {
-                // Stable-row-id v0 history retains a complete suffix starting at
-                // the first version any index still needs, matching commit
-                // validation and `trimmable_versions`.
-                let trimmed = stable_v0_trimmable_versions(
-                    elements.iter().map(|element| match &element.record {
-                        TrimRecord::LegacyVersion(version) => version,
-                        TrimRecord::Transition(_) => unreachable!(),
-                    }),
-                    &self.indices,
-                );
-                (0..elements.len()).map(|idx| idx >= trimmed).collect()
-            } else {
-                // The fragments this operation publishes, so the verdict matches
-                // the manifest the trimmed history lands in.
-                let live: RoaringBitmap = self
-                    .fragments
-                    .live_ids()
-                    .filter_map(|id| u32::try_from(id).ok())
-                    .collect();
-                compute_tagged_retention(
-                    &elements,
-                    &self.indices,
-                    &live,
-                    self.frag_reuse_inputs.index_is_usable,
-                )
-            };
-            if retained.iter().any(|kept| !kept) {
-                content = elements
-                    .iter()
-                    .zip(retained)
-                    .filter(|(_, kept)| *kept)
-                    .flat_map(|(element, _)| element.raw.iter().copied())
-                    .collect();
-            } else if changes.transitions.is_empty() {
+            let format =
+                HistoryFormat::of(index_version, self.current_manifest.uses_stable_row_ids())
+                    .map_err(ApplyError::Unsupported)?;
+            let history = FragReuseHistory::decode(format, Bytes::from(content))
+                .map_err(ApplyError::Internal)?;
+            // The fragments this operation publishes, so the verdict matches
+            // the manifest the trimmed history lands in.
+            let live: RoaringBitmap = self
+                .fragments
+                .live_ids()
+                .filter_map(|id| u32::try_from(id).ok())
+                .collect();
+            let is_usable = self.frag_reuse_inputs.index_is_usable;
+            let context = RetentionContext::new(&self.indices, &live).with_usability(&is_usable);
+            match history.trim(&context).map_err(ApplyError::Internal)? {
+                Some(trimmed) => content = trimmed.content().to_vec(),
                 // Nothing to trim and nothing appended: the entry stands.
-                return Ok(false);
+                None if changes.transitions.is_empty() => return Ok(false),
+                None => content = history.content().to_vec(),
             }
         }
 
@@ -286,13 +282,14 @@ impl WorkingManifest {
             .flat_map(|transition| transition.destinations().iter().map(|frag| frag.id as u32))
             .collect();
         for index in self.indices.iter() {
+            let Some(added) = self.adjusted_index_coverage.get(&index.uuid) else {
+                continue;
+            };
+            self.check_index_beside_tagged_history("AdjustIndexCoverage", index)?;
             if self.current_manifest.uses_stable_row_ids() && index.can_follow_stable_row_ids() {
                 continue;
             }
-            if let (Some(added), Some(coverage)) = (
-                self.adjusted_index_coverage.get(&index.uuid),
-                index.fragment_bitmap.as_ref(),
-            ) {
+            if let Some(coverage) = index.fragment_bitmap.as_ref() {
                 let added = added & coverage;
                 if ledger.has_unsupported_transitions() || !added.is_disjoint(&destinations) {
                     return Err(ApplyError::rejected(format!(
@@ -379,7 +376,7 @@ impl WorkingManifest {
             && let Some(index) = self
                 .indices
                 .iter()
-                .find(|index| !is_system_index(index) && !index.results_are_row_addrs())
+                .find(|index| stores_stable_row_ids(index))
         {
             return Err(ApplyError::rejected(format!(
                 "AppendFragReuseTransition cannot record row moves on this table: index '{}' \
@@ -524,6 +521,12 @@ impl WorkingManifest {
             mapping: Some(staged.mapping.clone()),
         })
     }
+}
+
+/// Whether `index`, on a table with stable row ids, answers with stable row
+/// ids rather than row addresses. A system index answers no row queries.
+fn stores_stable_row_ids(index: &IndexMetadata) -> bool {
+    !is_system_index(index) && !index.results_are_row_addrs()
 }
 
 fn source_digest(fragment: &Fragment) -> ApplyResult<pb_fri::FragmentDigest> {

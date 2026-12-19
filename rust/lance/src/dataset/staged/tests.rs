@@ -28,10 +28,14 @@ fn id_batch(ids: impl IntoIterator<Item = i32>) -> RecordBatch {
 }
 
 async fn ids(dataset: &Dataset) -> Vec<i32> {
-    let batch = dataset.scan().try_into_batch().await.unwrap();
-    let mut ids = batch["id"].as_primitive::<Int32Type>().values().to_vec();
-    ids.sort_unstable();
-    ids
+    scan_ids(&dataset.scan()).await
+}
+
+async fn scan_ids(scanner: &Scanner) -> Vec<i32> {
+    let batch = scanner.try_into_batch().await.unwrap();
+    let mut values = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+    values.sort_unstable();
+    values
 }
 
 fn fragment_ids(dataset: &Dataset) -> Vec<u64> {
@@ -76,3 +80,5 @@ fn merge_small_fragments() -> CompactionOptions {
 }
 
 mod append;
+mod delete_update;
+mod isolation;

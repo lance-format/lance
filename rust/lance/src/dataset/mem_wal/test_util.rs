@@ -38,10 +38,16 @@ struct HeadBarrier {
 }
 
 #[derive(Debug)]
-struct RangeBarrier {
-    start: u64,
+struct GetBarrier {
+    request: HeldGet,
     started: oneshot::Sender<()>,
     resume: oneshot::Receiver<bool>,
+}
+
+#[derive(Debug)]
+enum HeldGet {
+    RangeStart(u64),
+    FullObject(Path),
 }
 
 /// Knobs controlling injected failures, shared with the test.
@@ -72,18 +78,27 @@ pub struct FailControls {
     /// Every location read through this store.
     get_paths: StdMutex<Vec<String>>,
     next_head: StdMutex<Option<HeadBarrier>>,
-    range_barriers: StdMutex<Vec<RangeBarrier>>,
+    get_barriers: StdMutex<Vec<GetBarrier>>,
     /// Fail every write whose path contains this substring.
     fail_writes_under: StdMutex<Option<String>>,
     /// Hold only writes to the selected object path until released.
     hold_write_path: StdMutex<Option<Path>>,
     held_put: StdMutex<Option<HeldPut>>,
+    held_blob_put: StdMutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     /// Fail the atomic rename to this exact shard manifest destination.
     manifest_rename_failure: StdMutex<Option<(Path, ShardManifestRenameFailure)>>,
     manifest_rename_failures: AtomicUsize,
 }
 
 impl FailControls {
+    /// Pause just the next `.blob` sidecar PUT before it writes to the inner store.
+    pub fn hold_next_blob_put(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, wait_for_put) = oneshot::channel();
+        let (release_put, release) = oneshot::channel();
+        *self.held_blob_put.lock().unwrap() = Some((entered, release));
+        (wait_for_put, release_put)
+    }
+
     /// Pause just the next PUT to a path, so a competing writer can publish first.
     pub fn hold_next_put(&self, path: Path) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (entered, wait_for_put) = oneshot::channel();
@@ -222,10 +237,21 @@ impl FailControls {
         &self,
         start: u64,
     ) -> (oneshot::Receiver<()>, oneshot::Sender<bool>) {
+        self.hold_get(HeldGet::RangeStart(start))
+    }
+
+    pub(crate) fn hold_next_full_get(
+        &self,
+        path: Path,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<bool>) {
+        self.hold_get(HeldGet::FullObject(path))
+    }
+
+    fn hold_get(&self, request: HeldGet) -> (oneshot::Receiver<()>, oneshot::Sender<bool>) {
         let (started, entered) = oneshot::channel();
         let (release, resume) = oneshot::channel();
-        self.range_barriers.lock().unwrap().push(RangeBarrier {
-            start,
+        self.get_barriers.lock().unwrap().push(GetBarrier {
+            request,
             started,
             resume,
         });
@@ -325,6 +351,11 @@ impl OSObjectStore for FailingObjectStore {
             self.controls
                 .blob_put_attempts
                 .fetch_add(1, Ordering::SeqCst);
+            let held_blob = self.controls.held_blob_put.lock().unwrap().take();
+            if let Some((entered, release)) = held_blob {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
             if self.controls.block_blob_puts.load(Ordering::SeqCst) {
                 std::future::pending::<()>().await;
             }
@@ -384,12 +415,18 @@ impl OSObjectStore for FailingObjectStore {
                 let _ = barrier.resume.await;
             }
         }
-        if let Some(GetRange::Bounded(range)) = &options.range {
+        if !options.head {
             let barrier = {
-                let mut barriers = self.controls.range_barriers.lock().unwrap();
+                let mut barriers = self.controls.get_barriers.lock().unwrap();
                 barriers
                     .iter()
-                    .position(|barrier| barrier.start == range.start)
+                    .position(|barrier| match (&barrier.request, &options.range) {
+                        (HeldGet::RangeStart(start), Some(GetRange::Bounded(range))) => {
+                            *start == range.start
+                        }
+                        (HeldGet::FullObject(path), None) => path == location,
+                        _ => false,
+                    })
                     .map(|position| barriers.swap_remove(position))
             };
             if let Some(barrier) = barrier {

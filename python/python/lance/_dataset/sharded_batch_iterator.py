@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import warnings
 from typing import TYPE_CHECKING, Dict, Generator, List, Literal, Optional, Union
 
@@ -128,7 +129,10 @@ class ShardedBatchIterator:
                 "with_row_id is not supported for batch sharding yet"
             )
 
-        total = self._ds.count_rows()
+        dataset = self._ds
+        if isinstance(self._columns, dict):
+            dataset = copy.copy(dataset)
+        total = dataset.count_rows()
 
         def _gen_ranges():
             for start in range(
@@ -138,7 +142,16 @@ class ShardedBatchIterator:
             ):
                 yield start, min(start + self._batch_size, total)
 
-        return self._ds._ds.take_scan(
+        if isinstance(self._columns, dict):
+            # take_scan reads plain columns only; take evaluates the expressions.
+            return (
+                batch
+                for start, end in _gen_ranges()
+                for batch in dataset.take(
+                    range(start, end), columns=self._columns
+                ).to_batches()
+            )
+        return dataset._ds.take_scan(
             _gen_ranges(),
             columns=self._columns,
         )

@@ -9,6 +9,7 @@ use lance_io::object_store::ObjectStore;
 use lance_table::feature_flags::ensure_can_write_manifest;
 use lance_table::format::{DETACHED_VERSION_MASK, Manifest, operation_may_change_schema, pb};
 use lance_table::io::commit::{CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme};
+use lance_table::transaction::action::Action;
 use lance_table::transaction::{
     FragReuseUpdate, Operation, Transaction, canonicalize_non_reusable_field_ids,
     validate_detached_non_reusable_field_ids, validate_non_reusable_field_id_transition,
@@ -27,8 +28,10 @@ use super::publish::{
     write_manifest_file_for_transaction, write_transaction_file,
 };
 use super::retry::{maybe_timeout, timeout_error};
-use super::transaction::{build_config_for_attempt, finish_built_manifest, prepare_attempt};
-use super::{CommitHooks, CommitTransactionOptions};
+use super::transaction::{
+    build_config_for_attempt, commit_attempt_budget, finish_built_manifest, prepare_attempt,
+};
+use super::{CommitHooks, CommitTransactionOptions, ManifestPublication};
 
 async fn do_commit_detached_transaction(
     dataset: &Table,
@@ -42,8 +45,12 @@ async fn do_commit_detached_transaction(
         build_config,
         commit_config,
         retry_timeout,
+        publication,
         ..
     } = options;
+    let mut local_publication = ManifestPublication::NotPublished;
+    let publication = publication.unwrap_or(&mut local_publication);
+    *publication = ManifestPublication::NotPublished;
     commit_handler.check_can_commit()?;
     ensure_can_write_manifest(&dataset.manifest)?;
     // Definitions are allocated against the version chain: a detached
@@ -51,6 +58,16 @@ async fn do_commit_detached_transaction(
     if build_config.clustering_definitions().is_some() {
         return Err(Error::invalid_input(
             "a clustering definitions list cannot be committed detached",
+        ));
+    }
+    if let Operation::CompositeOperation(composite) = &transaction.operation
+        && composite
+            .iter_actions()
+            .any(|action| matches!(action, Action::AddClustering(_)))
+    {
+        return Err(Error::invalid_input(
+            "AddClustering cannot be committed detached; allocate clustering definitions \
+             on the main version chain",
         ));
     }
     let mut transaction = transaction.clone();
@@ -112,7 +129,8 @@ async fn do_commit_detached_transaction(
             cleanup_transaction_file(object_store, &dataset.state.base, &transaction_file).await;
         }
     };
-    while backoff.attempt() < commit_config.num_retries {
+    let num_attempts = commit_attempt_budget(commit_config);
+    while backoff.attempt() < num_attempts {
         let random_version = draw_detached_version(|| rng().random::<u64>());
 
         let attempt_build_config =
@@ -217,12 +235,16 @@ async fn do_commit_detached_transaction(
 
         // Try to commit the manifest
         dataset.view().ensure_branch_exists().await?;
+        let prior_publication = *publication;
+        *publication = ManifestPublication::Unknown;
         let mut submitted = false;
         let result = write_manifest_file_for_transaction(
+            || dataset.state.to_storage(),
             object_store,
             commit_handler,
             &dataset.state.base,
             &mut manifest,
+            Some(&dataset.manifest),
             if indices.is_empty() {
                 None
             } else {
@@ -241,9 +263,15 @@ async fn do_commit_detached_transaction(
 
         match result {
             Ok(location) => {
+                *publication = ManifestPublication::Published(manifest.version);
                 return Ok((manifest, location));
             }
             Err(error) if !submitted => {
+                *publication = if may_still_land {
+                    ManifestPublication::Unknown
+                } else {
+                    prior_publication
+                };
                 cleanup_if_unpublished(may_still_land).await;
                 return Err(error.into());
             }
@@ -266,9 +294,14 @@ async fn do_commit_detached_transaction(
                         manifest: committed_manifest,
                         location,
                     } => {
+                        *publication = ManifestPublication::Published(committed_manifest.version);
                         return Ok((*committed_manifest, location));
                     }
-                    CommitOutcome::Foreign { .. } if commit_handler.is_manifest_write_once() => {}
+                    CommitOutcome::Foreign { .. } if commit_handler.is_manifest_write_once() => {
+                        if !may_still_land {
+                            *publication = prior_publication;
+                        }
+                    }
                     CommitOutcome::Absent => {
                         may_still_land = true;
                     }
@@ -281,6 +314,9 @@ async fn do_commit_detached_transaction(
                                 .into(),
                         ));
                     }
+                }
+                if backoff.attempt() + 1 == num_attempts {
+                    break;
                 }
                 if start.elapsed() > retry_timeout {
                     cleanup_if_unpublished(may_still_land).await;
@@ -317,12 +353,17 @@ async fn do_commit_detached_transaction(
                         manifest: committed_manifest,
                         location,
                     } => {
+                        *publication = ManifestPublication::Published(committed_manifest.version);
                         if commit_handler.propagate_commit_error_after_success() {
                             return Err(err);
                         }
                         return Ok((*committed_manifest, location));
                     }
-                    CommitOutcome::Foreign { .. } if commit_handler.is_manifest_write_once() => {}
+                    CommitOutcome::Foreign { .. } if commit_handler.is_manifest_write_once() => {
+                        if !may_still_land {
+                            *publication = prior_publication;
+                        }
+                    }
                     CommitOutcome::Absent => {
                         may_still_land = true;
                     }
@@ -341,6 +382,9 @@ async fn do_commit_detached_transaction(
 
     // This should be extremely unlikely.  There should not be *that* many detached commits.  If
     // this happens then it seems more likely there is a bug in our random u64 generation.
+    if !may_still_land {
+        *publication = ManifestPublication::NotPublished;
+    }
     cleanup_if_unpublished(may_still_land).await;
     Err(Error::commit_conflict_source(
         0,

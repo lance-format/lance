@@ -66,6 +66,10 @@ jobs:
         env:
           # Serialize Cargo jobs to leave memory headroom for compilation and linking.
           CARGO_BUILD_JOBS: "1"
+          # This build only checks that tests and benches link. Retaining symbols
+          # in every executable can fill the runner disk before the last link.
+          CARGO_PROFILE_CI_DEBUG: "0"
+          CARGO_PROFILE_CI_STRIP: symbols
         run: |
           printf 'Checkout: %s (tree %s)\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')"
           printf 'Runner logical CPUs: %s\n' "$(nproc)"

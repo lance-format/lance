@@ -5,6 +5,7 @@
 
 use super::input::{RawReplay, RawVectorSource, RecordingInput, bound_raw_input};
 use super::*;
+use lance_linalg::distance::l2::F32L2Kernel;
 
 mod join;
 use join::JoinAssignment;
@@ -75,16 +76,18 @@ pub(super) async fn update_ivf(
     sources: &[ExistingIndex],
     input: &RawVectorSource,
     target_size: usize,
+    f32_l2: F32L2Kernel,
 ) -> Result<(IvfModel, IvfUpdate)> {
     validate_target_size(target_size)?;
     let centroids = ivf
         .centroids_array()
         .ok_or_else(|| Error::invalid_input("IVF centroids missing before partition update"))?;
     let (_, element_type) = get_vector_type(dataset.schema(), column)?;
-    let transformer = Arc::new(IvfTransformer::new_partition_transformer(
+    let transformer = Arc::new(IvfTransformer::new_partition_transformer_with_l2(
         centroids.clone(),
         distance_type,
         column,
+        f32_l2,
     ));
     let mut sizes = vec![0usize; ivf.num_partitions()];
     let mut batches = input.open().await?;
@@ -208,10 +211,20 @@ pub(super) async fn update_ivf(
         })
         .collect::<Result<Vec<_>>>()?;
     let new_samples = sample_new_vectors(dataset, input, &samples).await?;
+    // A split re-reads the raw vectors of rows the partitions already hold, by
+    // the identifier those partitions store. Every source agrees on its domain.
+    let address_domain = sources.first().is_none_or(ExistingIndex::stores_row_addrs);
     let mut applied = Vec::new();
     for ((split, ids), new_sample) in splits.iter().zip(samples).zip(new_samples) {
-        let Some(vectors) =
-            sample_vectors(dataset, column, ids, new_sample, max_sample_vectors).await?
+        let Some(vectors) = sample_vectors(
+            dataset,
+            column,
+            ids,
+            new_sample,
+            max_sample_vectors,
+            address_domain,
+        )
+        .await?
         else {
             continue;
         };
@@ -221,18 +234,34 @@ pub(super) async fn update_ivf(
         let trained = spawn_cpu(move || {
             let vectors = utils::filter_finite_training_data(vectors)?;
             match element_type {
-                DataType::Float16 => {
-                    train_split_centroids::<Float16Type>(vectors, split, &model, distance_type)
-                }
-                DataType::Float32 => {
-                    train_split_centroids::<Float32Type>(vectors, split, &model, distance_type)
-                }
-                DataType::Float64 => {
-                    train_split_centroids::<Float64Type>(vectors, split, &model, distance_type)
-                }
-                DataType::UInt8 => {
-                    train_split_centroids::<UInt8Type>(vectors, split, &model, distance_type)
-                }
+                DataType::Float16 => train_split_centroids::<Float16Type>(
+                    vectors,
+                    split,
+                    &model,
+                    distance_type,
+                    f32_l2,
+                ),
+                DataType::Float32 => train_split_centroids::<Float32Type>(
+                    vectors,
+                    split,
+                    &model,
+                    distance_type,
+                    f32_l2,
+                ),
+                DataType::Float64 => train_split_centroids::<Float64Type>(
+                    vectors,
+                    split,
+                    &model,
+                    distance_type,
+                    f32_l2,
+                ),
+                DataType::UInt8 => train_split_centroids::<UInt8Type>(
+                    vectors,
+                    split,
+                    &model,
+                    distance_type,
+                    f32_l2,
+                ),
                 _ => Err(Error::invalid_input("unsupported split element type")),
             }
         })
@@ -682,6 +711,7 @@ async fn sample_vectors(
     mut ids: RoaringTreemap,
     new_sample: RawReplay,
     max_sample_vectors: Option<usize>,
+    address_domain: bool,
 ) -> Result<Option<FixedSizeListArray>> {
     let selected = ids.clone();
     let mut reservoir = BoundedVectorReservoir::new(max_sample_vectors);
@@ -728,7 +758,15 @@ async fn sample_vectors(
             default_prefetch
         };
         let ids = ids.iter().collect::<Vec<_>>();
-        let old = take_vectors_stream(dataset, column, &ids, rows_per_fetch, prefetch).await?;
+        let old = take_vectors_stream(
+            dataset,
+            column,
+            &ids,
+            rows_per_fetch,
+            prefetch,
+            address_domain,
+        )
+        .await?;
         let mut old = bound_raw_input(old.boxed(), column, batch_bytes);
         while let Some(batch) = old.try_next().await? {
             let batch = Flatten::new(column).transform(&batch)?;
@@ -743,6 +781,7 @@ pub(super) fn train_split_centroids<T: ArrowPrimitiveType>(
     split: PartitionSplit,
     ivf: &IvfModel,
     distance_type: DistanceType,
+    f32_l2: F32L2Kernel,
 ) -> Result<Option<Vec<ArrayRef>>>
 where
     T::Native: Dot + L2 + Normalize,
@@ -765,12 +804,13 @@ where
     let params =
         KMeansParams::new(None, 50, 1, normalized_dist_type).with_seed(split.partition as u64);
     let values = normalized_vectors.values().as_primitive::<T>();
-    let kmeans = match lance_index::vector::kmeans::train_kmeans::<T>(
+    let kmeans = match lance_index::vector::kmeans::train_kmeans_with_l2::<T>(
         values,
         params.clone(),
         dimension,
         ways,
         SPLIT_SAMPLE_RATE,
+        f32_l2,
     ) {
         Ok(kmeans) => kmeans,
         Err(err) => {
@@ -783,51 +823,40 @@ where
                 "retrying the {ways}-way split of partition {} with flat k-means: {err}",
                 split.partition
             );
-            lance_index::vector::kmeans::train_kmeans::<T>(
+            lance_index::vector::kmeans::train_kmeans_with_l2::<T>(
                 values,
                 params.with_hierarchical_k(1),
                 dimension,
                 ways,
                 SPLIT_SAMPLE_RATE,
+                f32_l2,
             )?
         }
     };
 
-    // The split partition's rows are reassigned among every centroid, so a
-    // new centroid only fills a partition if some sampled row is nearer to
-    // it than to its siblings and to the old centroids around the partition
-    // (the `REASSIGN_RANGE` nearest, the only ones its rows can reach). The
-    // others would produce empty partitions: near-duplicate rows collapse
-    // onto one centroid, and rows that k-means saw but a neighbor already
-    // holds stay there. Keep the centroids that win rows, and leave the
-    // partition alone when fewer than two do: it cannot be split by
-    // clustering. Same assignment routine as the IVF transformer that
-    // places the rows, and an exact tie goes to the old centroid, so the
-    // check never keeps a centroid the transformer would leave empty.
-    let trained_centroids =
-        FixedSizeListArray::try_new_from_values(kmeans.centroids.clone(), dimension as i32)?;
-    let (membership, new_dists) = lance_index::vector::kmeans::compute_partitions_arrow_array(
-        &trained_centroids,
-        &normalized_vectors,
-        normalized_dist_type,
-    )?;
     let c0 = ivf
         .centroid(split.partition)
         .ok_or(Error::invalid_input("original centroid not found"))?;
     let (_, neighbor_centroids) =
         select_reassign_candidates_impl(distance_type, ivf, split.partition, &c0, &HashSet::new())?;
-    let (_, old_dists) = lance_index::vector::kmeans::compute_partitions_arrow_array(
-        &neighbor_centroids,
+    // Assign against both groups together so a near tie takes the same
+    // reassignment path as the shuffle. Put neighbors first so an exact tie
+    // cannot be the only sample supporting a proposed centroid.
+    let candidates = arrow::compute::concat(&[
+        neighbor_centroids.values().as_ref(),
+        kmeans.centroids.as_ref(),
+    ])?;
+    let candidates = FixedSizeListArray::try_new_from_values(candidates, dimension as i32)?;
+    let (membership, _) = lance_index::vector::kmeans::compute_partitions_arrow_array_with_l2(
+        &candidates,
         &normalized_vectors,
         normalized_dist_type,
+        f32_l2,
     )?;
     let mut attracts_rows = vec![false; ways];
-    for ((cluster, new_dist), old_dist) in membership.into_iter().zip(new_dists).zip(old_dists) {
-        let (Some(cluster), Some(new_dist)) = (cluster, new_dist) else {
-            continue;
-        };
-        if old_dist.is_none_or(|old_dist| new_dist < old_dist) {
-            attracts_rows[cluster as usize] = true;
+    for winner in membership.into_iter().flatten() {
+        if let Some(proposal) = (winner as usize).checked_sub(neighbor_centroids.len()) {
+            attracts_rows[proposal] = true;
         }
     }
     let centroids: Vec<ArrayRef> = (0..ways)
@@ -872,13 +901,23 @@ mod tests {
             None,
         );
         let raw = RawVectorSource::Dataset {
+            address_domain: true,
             dataset: Arc::new(dataset.clone()),
             column: "vec".into(),
             fragments: None,
             replay: Default::default(),
         };
-        let (updated, result) =
-            update_ivf(&dataset, "vec", DistanceType::L2, &model, &[], &raw, 4).await?;
+        let (updated, result) = update_ivf(
+            &dataset,
+            "vec",
+            DistanceType::L2,
+            &model,
+            &[],
+            &raw,
+            4,
+            F32L2Kernel::Standard,
+        )
+        .await?;
         if duplicates {
             assert!(matches!(result, IvfUpdate::Join(_)));
             assert_eq!(updated.num_partitions(), 2);
@@ -965,6 +1004,7 @@ mod tests {
         let model = IvfModel::new(make_vectors(centers)?, None);
         validate_reference(&dataset, "vec", &model).await?;
         let raw = RawVectorSource::Dataset {
+            address_domain: true,
             dataset: Arc::new(dataset.clone()),
             column: "vec".into(),
             fragments: None,
@@ -978,6 +1018,7 @@ mod tests {
             &[],
             &raw,
             if join { 8 } else { 1 },
+            F32L2Kernel::Standard,
         )
         .await?;
         if join {
@@ -1079,6 +1120,7 @@ mod tests {
             &[],
             &RawVectorSource::Empty,
             4,
+            F32L2Kernel::Standard,
         )
         .await?;
         assert!(matches!(result, IvfUpdate::Unchanged));
@@ -1118,10 +1160,17 @@ mod tests {
             .finish(dataset.session().spill_store())
             .await?;
 
-        let bounded_a = sample_vectors(&dataset, "vec", all_ids.clone(), replay.clone(), Some(4))
-            .await?
-            .expect("expected bounded sample");
-        let bounded_b = sample_vectors(&dataset, "vec", all_ids, replay, Some(4))
+        let bounded_a = sample_vectors(
+            &dataset,
+            "vec",
+            all_ids.clone(),
+            replay.clone(),
+            Some(4),
+            true,
+        )
+        .await?
+        .expect("expected bounded sample");
+        let bounded_b = sample_vectors(&dataset, "vec", all_ids, replay, Some(4), true)
             .await?
             .expect("expected bounded sample");
         assert_eq!(bounded_a.len(), 4);
@@ -1179,7 +1228,7 @@ mod tests {
             .finish(dataset.session().spill_store())
             .await?;
 
-        let sample = sample_vectors(&dataset, "vec", all_ids, replay, Some(16))
+        let sample = sample_vectors(&dataset, "vec", all_ids, replay, Some(16), true)
             .await?
             .expect("expected bounded reservoir sample");
         assert_eq!(sample.len(), 16);
@@ -1213,6 +1262,7 @@ mod tests {
             },
             &ivf,
             DistanceType::L2,
+            F32L2Kernel::Standard,
         )?
         .expect("reservoir sample across clusters must produce a valid 2-way split");
         assert_eq!(centroids.len(), 2);

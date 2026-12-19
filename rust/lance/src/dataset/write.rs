@@ -40,12 +40,16 @@ pub(crate) mod seeds;
 pub mod update;
 
 pub use super::progress::{WriteProgressFn, WriteStats};
-pub use commit::{CommitBuilder, DEFAULT_COMMIT_TIMEOUT};
+pub use commit::{
+    CommitArtifacts, CommitBuilder, CommitDecision, DEFAULT_COMMIT_TIMEOUT, PreparedCommit,
+};
 pub use delete::{DeleteBuilder, DeleteResult, UncommittedDelete};
 pub use insert::InsertBuilder;
 pub use lance_table::feature_flags::ZONE_WRITE_SEEDS_VERSION_KEY;
 pub use lance_table_runtime::write::{
-    AutoCleanupParams, ExternalBlobMode, GenericWriter, PRIMARY_BASE_ID, TargetBaseInfo, WriteMode,
+    AutoCleanupParams, DeletionArtifacts, DeletionWriteOptions, ExternalBlobMode, FragmentDeletion,
+    GenericWriter, PRIMARY_BASE_ID, TargetBaseInfo, UpdatedDeletionFile, WriteMode,
+    WrittenFragments,
 };
 pub(crate) use lance_table_runtime::write::{
     cleanup_data_fragments, dictionary_budget, validate_and_resolve_target_bases_with_primary,
@@ -103,10 +107,11 @@ impl<S: StreamingWriteSource> RuntimeWriteSource for DataFusionWriteSource<S> {
 impl Dataset {
     /// Encode one managed part and return its serializable description.
     ///
-    /// Lance generates a unique staging name in the target's base. With schema
-    /// metadata `lance.blob.managed=true`, Managed Blob payloads use independent
-    /// `_blobs/<uuid>.blob` objects in that base. Otherwise payloads use sidecars
-    /// addressed relative to the final data file. Every
+    /// Lance generates a unique staging name in the target's base. When the
+    /// table has `lance.blob.managed=true` (the default for newly created v2.2+
+    /// Blob v2 tables), Managed Blob payloads use independent
+    /// `_blobs/<uuid>.blob` objects in that base. Otherwise payloads use
+    /// sidecars addressed relative to the final data file. Every
     /// non-empty logical Inline value is spilled so final concatenation never
     /// copies Blob payload bytes. Managed parts accept `blob_ids=None`; only
     /// file-relative sidecars require disjoint reservations. Supplied ranges
@@ -458,6 +463,7 @@ pub(in crate::dataset) async fn write_fragments_internal_impl(
             created_blob_payloads,
             sidecar_rewrite,
             seed_hook: hook.as_ref().map(|hook| hook as &dyn WriteSeedHook),
+            pending_single_puts: None,
         },
     ))
     .await
@@ -2092,10 +2098,7 @@ mod tests {
         }
 
         assert_eq!(scan_sorted_ids(&dataset).await, (0..5).collect::<Vec<_>>());
-        let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
-            .load()
-            .await
-            .unwrap();
+        let reopened = Dataset::open(&primary_uri).await.unwrap();
         assert_eq!(scan_sorted_ids(&reopened).await, (0..5).collect::<Vec<_>>());
 
         // Test validation: cannot specify both target_bases and target_base_names_or_paths
@@ -2195,18 +2198,62 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(file_bases, vec![Some(2), Some(1)]);
 
-        let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
-            .load()
-            .await
-            .unwrap();
+        let reopened = Dataset::open(&primary_uri).await.unwrap();
         assert_eq!(scan_sorted_ids(&reopened).await, vec![0, 1]);
     }
 
+    /// Initial bases may not repeat an ID, a name or a path. A repeated name
+    /// or path would make a later `target_base_names_or_paths` reference
+    /// ambiguous.
+    #[rstest]
+    #[case::duplicate_id(
+        "duplicate_id",
+        (1, "base1", "base1"),
+        (1, "base2", "base2"),
+        "Duplicate explicit base ID 1"
+    )]
+    #[case::duplicate_name_auto_ids(
+        "duplicate_name_auto_ids",
+        (0, "analytics", "a"),
+        (0, "analytics", "b"),
+        "Duplicate base name 'analytics'"
+    )]
+    #[case::duplicate_name_explicit_ids(
+        "duplicate_name_explicit_ids",
+        (3, "analytics", "a"),
+        (7, "analytics", "b"),
+        "Duplicate base name 'analytics'"
+    )]
+    #[case::duplicate_path_auto_ids(
+        "duplicate_path_auto_ids",
+        (0, "base1", "shared"),
+        (0, "base2", "shared"),
+        "Duplicate base path"
+    )]
+    #[case::duplicate_path_explicit_ids(
+        "duplicate_path_explicit_ids",
+        (3, "base1", "shared"),
+        (7, "base2", "shared"),
+        "Duplicate base path"
+    )]
     #[tokio::test]
-    async fn test_initial_base_ids_reject_duplicate_explicit_ids() {
+    async fn test_initial_bases_reject_duplicates(
+        #[case] case_name: &str,
+        #[case] first: (u32, &str, &str),
+        #[case] second: (u32, &str, &str),
+        #[case] expected: &str,
+    ) {
         use lance_testing::datagen::{BatchGenerator, IncrementingInt32};
 
-        let test_uri = "shared-memory://duplicate_initial_base_ids";
+        let test_uri = format!("shared-memory://duplicate_initial_bases_{case_name}");
+        let base = |(id, name, dir): (u32, &str, &str)| {
+            BasePath::new(
+                id,
+                format!("{test_uri}/{dir}"),
+                Some(name.to_string()),
+                true,
+            )
+        };
         let mut data_gen =
             BatchGenerator::new().col(Box::new(IncrementingInt32::new().named("id".to_owned())));
         let error = Dataset::write(
@@ -2214,30 +2261,59 @@ mod tests {
             &format!("{test_uri}/primary"),
             Some(WriteParams {
                 mode: WriteMode::Create,
-                initial_bases: Some(vec![
-                    BasePath::new(
-                        1,
-                        format!("{test_uri}/base1"),
-                        Some("base1".to_string()),
-                        true,
-                    ),
-                    BasePath::new(
-                        1,
-                        format!("{test_uri}/base2"),
-                        Some("base2".to_string()),
-                        true,
-                    ),
-                ]),
+                initial_bases: Some(vec![base(first), base(second)]),
                 ..Default::default()
             }),
         )
         .await
-        .expect_err("duplicate explicit base IDs must be rejected");
+        .expect_err("duplicate initial bases must be rejected");
         assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains(expected), "{error}");
+        let reopened = Dataset::open(&format!("{test_uri}/primary")).await;
         assert!(
-            error.to_string().contains("Duplicate explicit base ID 1"),
-            "{error}"
+            matches!(reopened, Err(Error::DatasetNotFound { .. })),
+            "a rejected create must not leave a dataset behind"
         );
+    }
+
+    /// A new base may not reuse the name or path of a base already in the
+    /// manifest, whether its ID is assigned automatically or given explicitly.
+    #[rstest]
+    #[case::name("existing", "memory://new", "already used by base ID 1")]
+    #[case::path("new", "memory://existing", "already registered as base ID 1")]
+    #[tokio::test]
+    async fn test_initial_bases_reject_existing_name_and_path_conflicts(
+        #[values(0, 2)] candidate_id: u32,
+        #[case] candidate_name: &str,
+        #[case] candidate_path: &str,
+        #[case] expected: &str,
+    ) {
+        let existing = HashMap::from([(
+            1,
+            BasePath::new(
+                1,
+                "memory://existing".to_string(),
+                Some("existing".to_string()),
+                true,
+            ),
+        )]);
+        let mut params = WriteParams {
+            mode: WriteMode::Create,
+            initial_bases: Some(vec![BasePath::new(
+                candidate_id,
+                candidate_path.to_string(),
+                Some(candidate_name.to_string()),
+                true,
+            )]),
+            ..Default::default()
+        };
+
+        let result = validate_and_resolve_target_bases(&mut params, Some(&existing)).await;
+        let Err(error) = result else {
+            panic!("a base that reuses an existing name or path must be rejected");
+        };
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains(expected), "{error}");
     }
 
     #[tokio::test]
@@ -2313,6 +2389,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_multi_base_write_read_with_base_scoped_storage_options() {
+        use crate::dataset::builder::DatasetBuilder;
         use lance_core::utils::tempfile::TempStrDir;
         use lance_testing::datagen::{BatchGenerator, IncrementingInt32};
 
@@ -2366,8 +2443,8 @@ mod tests {
             );
         }
 
-        // Reopen with the base options carried by the writer.
-        let dataset = crate::utils::test::reopen_with_base_bindings(&dataset)
+        // Reopen with the same flat options and scan through the base store.
+        let dataset = DatasetBuilder::from_uri(primary_dir.as_str())
             .with_storage_options(scoped_options)
             .load()
             .await
@@ -2473,10 +2550,7 @@ mod tests {
                 .all(|file| file.base_id == Some(2))
         }));
 
-        let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
-            .load()
-            .await
-            .unwrap();
+        let reopened = Dataset::open(&primary_uri).await.unwrap();
         assert_eq!(scan_sorted_ids(&reopened).await, (0..2).collect::<Vec<_>>());
 
         // Test validation: cannot specify initial_bases in OVERWRITE mode
@@ -2609,10 +2683,7 @@ mod tests {
 
         let mut expected: Vec<i32> = (0..3).chain(0..2).chain(0..4).collect();
         expected.sort_unstable();
-        let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
-            .load()
-            .await
-            .unwrap();
+        let reopened = Dataset::open(&primary_uri).await.unwrap();
         assert_eq!(scan_sorted_ids(&reopened).await, expected);
 
         // Test validation: cannot specify initial_bases in APPEND mode
@@ -3992,10 +4063,7 @@ mod tests {
 
         let mut expected: Vec<i32> = (0..6).chain(0..9).chain(0..6).collect();
         expected.sort_unstable();
-        let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
-            .load()
-            .await
-            .unwrap();
+        let reopened = Dataset::open(&primary_uri).await.unwrap();
         assert_eq!(scan_sorted_ids(&reopened).await, expected);
     }
 
@@ -4089,10 +4157,7 @@ mod tests {
 
         let mut expected: Vec<i32> = (0..3).chain(0..9).chain(0..6).collect();
         expected.sort_unstable();
-        let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
-            .load()
-            .await
-            .unwrap();
+        let reopened = Dataset::open(&primary_uri).await.unwrap();
         assert_eq!(scan_sorted_ids(&reopened).await, expected);
 
         // Cannot be combined with explicit target bases.
@@ -4220,10 +4285,7 @@ mod tests {
             .flat_map(|f| f.metadata().files.iter().map(|file| file.base_id))
             .collect();
         assert_eq!(file_bases, vec![None, Some(1), Some(2)]);
-        let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
-            .load()
-            .await
-            .unwrap();
+        let reopened = Dataset::open(&create_uri).await.unwrap();
         assert_eq!(scan_sorted_ids(&reopened).await, (0..9).collect::<Vec<_>>());
     }
 

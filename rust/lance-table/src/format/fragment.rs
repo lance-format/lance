@@ -418,12 +418,12 @@ pub struct DataFileFieldInterner {
     inline_bytes: InternCache<u8>,
 }
 
-/// A cache that uses linear scan for small sizes and HashMap for large.
+/// A cache that uses linear scan for small sizes and HashSet for large.
 /// The threshold is chosen so that scan + compare is cheaper than hash for
 /// typical payload sizes (20-200 bytes).
 enum InternCache<T: Eq + std::hash::Hash + Clone> {
     Small(Vec<Arc<[T]>>),
-    Large(HashMap<Arc<[T]>, ()>),
+    Large(HashSet<Arc<[T]>>),
 }
 
 const INTERN_CACHE_UPGRADE_THRESHOLD: usize = 16;
@@ -446,20 +446,17 @@ impl<T: Eq + std::hash::Hash + Clone> InternCache<T> {
                 let arc: Arc<[T]> = Arc::from(v);
                 entries.push(arc.clone());
                 if entries.len() > INTERN_CACHE_UPGRADE_THRESHOLD {
-                    let mut map = HashMap::with_capacity(entries.len());
-                    for e in entries.drain(..) {
-                        map.insert(e, ());
-                    }
-                    *self = Self::Large(map);
+                    let set: HashSet<Arc<[T]>> = entries.drain(..).collect();
+                    *self = Self::Large(set);
                 }
                 arc
             }
-            Self::Large(map) => {
-                if let Some((existing, _)) = map.get_key_value(v.as_slice()) {
+            Self::Large(set) => {
+                if let Some(existing) = set.get(v.as_slice()) {
                     existing.clone()
                 } else {
                     let arc: Arc<[T]> = Arc::from(v);
-                    map.insert(arc.clone(), ());
+                    set.insert(arc.clone());
                     arc
                 }
             }
@@ -1094,8 +1091,6 @@ impl Fragment {
         // compares `fields` as written.
         let replacement_ids = new_file.covered_field_ids(schema);
 
-        // TODO(rmeng): check new file and fragment are the same length
-
         let mut columns_covered = HashSet::new();
         // Set when an existing file covers exactly the replaced
         // fields, so the whole file swaps rather than part of it.
@@ -1151,18 +1146,12 @@ impl Fragment {
                 if file.file_version()? == ConcreteFileVersion::V1 {
                     continue;
                 }
-                file.fields = file
-                    .fields
-                    .iter()
-                    .map(|field| {
-                        if replacement_ids.contains(field) {
-                            TOMBSTONE_FIELD_ID
-                        } else {
-                            *field
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .into();
+                // Keep physical column boundaries for storage statistics.
+                for field in Arc::make_mut(&mut file.fields).iter_mut() {
+                    if replacement_ids.contains(field) {
+                        *field = TOMBSTONE_FIELD_ID;
+                    }
+                }
             }
             // Every data file must share at least one field with
             // the dataset schema: a file kept alive only by

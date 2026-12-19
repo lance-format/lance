@@ -222,6 +222,45 @@ impl CacheKey for BTreePageReaderKey<'_> {
     }
 }
 
+#[cfg(test)]
+pub async fn get_cached_page_reader(
+    cache: &lance_core::cache::LanceCache,
+    file_name: &str,
+) -> Option<Arc<dyn IndexReader>> {
+    let key = BTreePageReaderKey { file_name };
+    cache.get_with_key(&key).await.map(|c| c.reader.clone())
+}
+
+pub(super) async fn lookup_cached_page_file(
+    store: &Arc<dyn IndexStore>,
+    file_name: &str,
+    reader_cache: Option<&WeakLanceCache>,
+) -> Option<Arc<dyn IndexReader>> {
+    let cache =
+        reader_cache.filter(|cache| cache.is_enabled() && store.can_cache_readers_in(cache))?;
+    let key = BTreePageReaderKey { file_name };
+    let cached = cache.get_with_key(&key).await?;
+    store
+        .is_same_storage_binding(cached.store.as_ref())
+        .then(|| cached.reader.clone())
+}
+
+pub(super) async fn seed_prefetched_page_file(
+    store: &Arc<dyn IndexStore>,
+    file_name: &str,
+    reader: &Arc<dyn IndexReader>,
+    cache: &lance_core::cache::LanceCache,
+) {
+    let weak = WeakLanceCache::from(cache);
+    if !weak.is_enabled() || !store.can_cache_readers_in(&weak) {
+        return;
+    }
+    if let Some(entry) = CachedPageFileReader::try_new(store.clone(), reader.clone()) {
+        let key = BTreePageReaderKey { file_name };
+        cache.insert_with_key(&key, Arc::new(entry)).await;
+    }
+}
+
 async fn open_or_reuse_page_file(
     store: &Arc<dyn IndexStore>,
     file_name: &str,
@@ -233,15 +272,13 @@ async fn open_or_reuse_page_file(
         return store.open_index_file(file_name).await;
     };
 
-    let key = BTreePageReaderKey { file_name };
-    if let Some(cached) = cache.get_with_key(&key).await
-        && store.is_same_storage_binding(cached.store.as_ref())
-    {
-        return Ok(cached.reader.clone());
+    if let Some(reader) = lookup_cached_page_file(store, file_name, Some(cache)).await {
+        return Ok(reader);
     }
 
     // Open on miss or storage-binding rotation. Only admit readers that report
     // a complete retained-size estimate so legacy readers remain query scoped.
+    let key = BTreePageReaderKey { file_name };
     let reader = store.open_index_file(file_name).await?;
     if let Some(entry) = CachedPageFileReader::try_new(store.clone(), reader.clone()) {
         cache.insert_with_key(&key, Arc::new(entry)).await;
@@ -298,6 +335,29 @@ impl LazyIndexReader {
             ranges_to_files,
             reader_cache: Some(reader_cache),
         }
+    }
+
+    /// Create a request-scoped reader pre-populated with a prefetched default
+    /// page-file handle. Callers MUST only use this when `reader_cache` is
+    /// disabled (`LanceCache::no_cache()`) so cache-retained live indexes never
+    /// pin an uncharged reader.
+    pub(super) fn with_prefetched_reader(
+        store: Arc<dyn IndexStore>,
+        reader_cache: WeakLanceCache,
+        reader: Arc<dyn IndexReader>,
+    ) -> Self {
+        debug_assert!(!reader_cache.is_enabled());
+        Self {
+            index_reader: Arc::new(OnceCell::new_with(Some(reader))),
+            store,
+            ranges_to_files: None,
+            reader_cache: Some(reader_cache),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_initialized(&self) -> bool {
+        self.index_reader.initialized()
     }
 
     pub(super) async fn get(&self) -> Result<Arc<dyn IndexReader>> {
@@ -527,53 +587,29 @@ mod tests {
     use datafusion_common::ScalarValue;
     use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
     use futures::stream;
-    use lance_core::{
-        ROW_ADDR,
-        cache::LanceCache,
-        utils::{address::RowAddress, tempfile::TempDir},
-    };
+    use lance_core::{ROW_ADDR, cache::LanceCache, utils::address::RowAddress};
     use lance_file::version::ConcreteFileVersion;
     use lance_io::object_store::ObjectStore;
     use lance_select::RowAddrTreeMap;
     use object_store::path::Path;
-    use rand::{Rng, SeedableRng, rngs::SmallRng};
-    use rstest::rstest;
 
-    use super::super::{BTREE_PAGES_NAME, BTreeIndex, BTreeLookup, Matches, train_btree_index};
+    use super::super::{BTreeIndex, BTreeLookup, Matches, train_btree_index};
     use crate::metrics::LocalMetricsCollector;
     use crate::scalar::{SargableQuery, ScalarIndex, SearchResult, lance_format::LanceIndexStore};
 
-    #[rstest]
-    #[case::memory(false)]
-    #[case::scoped_local(true)]
     #[tokio::test]
-    async fn test_null_heavy_range_reads_projected_pages(#[case] scoped_local: bool) {
-        let tempdir = scoped_local.then(TempDir::default);
-        let (object_store, index_dir) = if let Some(tempdir) = &tempdir {
-            let root = tempdir.obj_path();
-            let object_store = Arc::new(ObjectStore::local()).scoped_to(&root).unwrap();
-            (object_store, root)
-        } else {
-            (Arc::new(ObjectStore::memory()), Path::default())
-        };
+    async fn test_null_heavy_range_reads_projected_pages() {
         let store = Arc::new(LanceIndexStore::with_format_version(
-            object_store.clone(),
-            index_dir.clone(),
+            Arc::new(ObjectStore::memory()),
+            Path::default(),
             Arc::new(LanceCache::no_cache()),
             ConcreteFileVersion::V2_2,
         ));
         // Eight all-null pages, one mixed page, and a run of fully covered
         // pages between two pages that still need predicate evaluation.
         let null_count = 8_u32 * 16 + 3;
-        // Keep the compressed page file large enough to use a native reader
-        // with the default local block size.
-        let mut rng = SmallRng::seed_from_u64(42);
         let values = std::iter::repeat_n(None, null_count as usize)
-            .chain((0..140).map(|key| {
-                let first: u128 = rng.random();
-                let second: u128 = rng.random();
-                Some(format!("{key:03}-{first:032x}{second:032x}"))
-            }))
+            .chain((0..140).map(|key| Some(format!("{key:03}"))))
             .collect::<Vec<_>>();
         let address = |row: u32| u64::from(RowAddress::new_from_parts(row % 3, row / 3));
         let ids = (0..null_count + 140).map(address).collect::<Vec<_>>();
@@ -585,13 +621,6 @@ mod tests {
         train_btree_index(input, store.as_ref(), 16, None, None)
             .await
             .unwrap();
-        if scoped_local {
-            let pages_size = object_store
-                .size(&index_dir.join(BTREE_PAGES_NAME))
-                .await
-                .unwrap();
-            assert!(pages_size > object_store.block_size() as u64);
-        }
 
         let cache = LanceCache::no_cache();
         let index = BTreeIndex::load(store, None, &cache, true).await.unwrap();
@@ -617,10 +646,9 @@ mod tests {
             "one projected read and one full read"
         );
 
-        assert_eq!(index.page_reader.index_reader.initialized(), !scoped_local);
         let reader = index.page_reader().get().await.unwrap();
         let reused = index.page_reader().get().await.unwrap();
-        assert_eq!(Arc::ptr_eq(&reader, &reused), !scoped_local);
+        assert!(Arc::ptr_eq(&reader, &reused));
         let rebound = index.with_io_buffer_size(1024 * 1024);
         let rebound_reader = rebound.page_reader().get().await.unwrap();
         assert!(!Arc::ptr_eq(&reader, &rebound_reader));

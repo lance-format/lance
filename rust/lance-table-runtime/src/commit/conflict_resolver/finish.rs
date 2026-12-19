@@ -57,12 +57,13 @@ impl<'a> TransactionRebase<'a> {
             | Operation::Clone { .. }
             | Operation::UpdateConfig { .. }
             | Operation::UpdateMemWalState { .. }
-            | Operation::UpdateBases { .. }
-            // An action set needs no rewriting to move to a newer version: its
-            // minted ids are allocated when the actions are applied, against
-            // whichever manifest they land on, and its committed references
-            // name parts that do not move.
-            | Operation::CompositeOperation(_) => Ok(self.transaction),
+            | Operation::UpdateBases { .. } => Ok(self.transaction),
+            // The check already left out the fields dropped since it read.
+            // Otherwise an action set needs no rewriting to move to a newer
+            // version: its minted ids are allocated when the actions are
+            // applied, against whichever manifest they land on, and its
+            // committed references name coordinates that do not move.
+            Operation::CompositeOperation(_) => Ok(self.transaction),
             Operation::Unknown { .. } => Err(Error::not_supported(format!(
                 "Transaction {} has an operation written by a newer version of Lance \
                  and cannot be committed by this version",
@@ -73,6 +74,20 @@ impl<'a> TransactionRebase<'a> {
 
     async fn finish_delete_update(mut self, dataset: &Table) -> Result<Transaction> {
         self.check_row_history(dataset).await?;
+        if let Operation::Delete {
+            updated_fragments, ..
+        } = &mut self.transaction.operation
+        {
+            for updated in updated_fragments {
+                if let Some(current) = dataset.manifest.find_present_fragment(updated.id)
+                    && updated.files != current.files
+                {
+                    // The manifest applies only the deletion file to the current
+                    // fragment. Record its file layout for later conflict checks.
+                    updated.files.clone_from(&current.files);
+                }
+            }
+        }
         if dataset.manifest.uses_stable_row_ids()
             && let Operation::Update {
                 updated_fragments,

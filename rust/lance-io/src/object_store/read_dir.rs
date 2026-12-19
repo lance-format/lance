@@ -210,9 +210,6 @@ impl ObjectStore {
         dir: &Path,
         options: PaginatedListOptions,
     ) -> object_store::Result<PaginatedListResult> {
-        if let Some(scope) = &self.table_scope {
-            scope.check(dir)?;
-        }
         let prefix = list_prefix(dir);
         let has_delimiter = options.delimiter.is_some();
         self.io_tracker.record_read(LIST_OP, dir.clone(), 0, None);
@@ -610,6 +607,7 @@ mod tests {
     /// in is [`test_an_unordered_store_is_still_paged`].
     #[rstest]
     #[case::whole_directory(TABLES, "db", vec!["a.lance", "b.lance", "c.lance", "loose.txt"])]
+    #[case::nested_table_directory(TABLES, "db/a.lance", vec!["_versions", "data"])]
     #[case::empty_directory(TABLES, "nonexistent", vec![])]
     // A directory and the sibling that follows it: `foo/` and `foo0` are adjacent in key order
     // with nothing between them, so resuming past `foo`'s contents must not swallow `foo0`.
@@ -714,38 +712,6 @@ mod tests {
         assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
         assert!(err.to_string().contains("limit must be at least 1"));
         assert!(store.requests.lock().unwrap().is_empty());
-    }
-
-    #[rstest]
-    #[case::full_listing(FullListing)]
-    #[case::pushdown(Pushdown)]
-    #[tokio::test]
-    async fn test_paging_respects_table_scope(#[case] backend: Backend) {
-        let TestStore { store, requests } = test_store(backend, TABLES).await;
-        let scoped = Arc::new(store)
-            .scoped_to(&Path::from("db/a.lance"))
-            .unwrap();
-
-        let page = scoped
-            .read_dir_page("db/a.lance", ReadDirOptions::default())
-            .await
-            .unwrap();
-        let mut names = page_names(&page);
-        names.sort();
-        assert_eq!(names, vec!["_versions", "data"]);
-        let requests_before = requests.lock().unwrap().len();
-
-        let error = scoped
-            .read_dir_page("db/b.lance", ReadDirOptions::default())
-            .await
-            .unwrap_err();
-        assert!(matches!(error, Error::IO { .. }), "{error:?}");
-        assert!(
-            error
-                .to_string()
-                .contains("outside the table root db/a.lance")
-        );
-        assert_eq!(requests.lock().unwrap().len(), requests_before);
     }
 
     /// Child directories and child objects stay in the two lists a listing reports them in, so

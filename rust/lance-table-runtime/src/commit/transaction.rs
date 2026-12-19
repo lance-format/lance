@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use chrono::DateTime;
 use lance_core::utils::backoff::SlotBackoff;
 use lance_core::{Error, Result};
-use lance_io::object_store::ObjectStore;
+use lance_io::object_store::{ObjectStore, strong_etag};
 use lance_select::RowAddrTreeMap;
 use lance_table::feature_flags::{CoveringContract, ensure_can_write_manifest};
 use lance_table::format::{
@@ -17,9 +17,10 @@ use lance_table::format::{
 };
 use lance_table::io::commit::{
     CommitConfig, CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme,
+    uses_version_hint,
 };
 use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
-use lance_table::transaction::action::ApplyError;
+use lance_table::transaction::action::{Action, ApplyError, Footprint};
 use lance_table::transaction::{
     FragReuseUpdate, Operation, PreparedIndices, Transaction, canonicalize_non_reusable_field_ids,
     validate_non_reusable_field_id_transition, validate_operation,
@@ -30,6 +31,7 @@ use uuid::Uuid;
 use crate::Table;
 use crate::caches::{IndexMetadataKey, ManifestTransactionKey};
 use crate::frag_reuse::history::{ReadSnapshot, validate_frag_reuse_history};
+use crate::manifest::etags_match;
 
 use super::conflict_resolver::{self, AppendIdempotencyKey, TransactionRebase};
 use super::index::{
@@ -38,12 +40,14 @@ use super::index::{
 use super::lineage::load_attempt_lineage;
 use super::migration::{check_fragment_ids, fix_schema, migrate_manifest};
 use super::publish::{
-    CommitOutcome, cleanup_transaction_file, verify_commit_outcome,
-    write_manifest_file_for_transaction, write_transaction_file,
+    CommitOutcome, cleanup_transaction_file, new_transaction_file_name, put_transaction_file,
+    verify_commit_outcome, write_manifest_file_for_transaction_with_barrier,
 };
-use super::retry::{default_commit_retry_timeout, maybe_timeout, timeout_error};
+use super::retry::{default_commit_retry_timeout, maybe_timeout, slot_backoff_unit, timeout_error};
 use super::transactions::{
-    TransactionReadSource, cache_catch_up_transaction, load_and_sort_new_transactions_with_location,
+    TransactionReadSource, cache_catch_up_transaction,
+    load_and_sort_new_transactions_with_location, prepare_managed_history,
+    validate_manifest_location,
 };
 use super::{CommitHooks, CommitIndexHook, CommitLifecycleHook};
 
@@ -62,6 +66,35 @@ pub(super) async fn build_config_for_attempt(
     let mut config = build_config
         .clone()
         .with_timestamp_nanos(hooks.timestamp_nanos());
+    if let Operation::DataReplacement { replacements, .. } = &transaction.operation {
+        let context = dataset.read_context().without_metadata_cache();
+        use futures::{StreamExt, TryStreamExt, stream};
+        // Read each replacement independently of the old fragment's cached row count.
+        // Preserve transaction order even when file opens finish out of order.
+        let mut reads = Vec::with_capacity(replacements.len());
+        for group in replacements {
+            let context = &context;
+            reads.push(async move {
+                let mut file = lance_table::format::Fragment::new(group.0);
+                file.files.push(group.1.clone());
+                let reader = context
+                    .open_reader(&file, &group.1, None, &Default::default(), None)
+                    .await?
+                    .ok_or_else(|| {
+                        Error::invalid_input(format!(
+                            "Replacement file {} has no matching fields",
+                            group.1.path
+                        ))
+                    })?;
+                Ok::<_, Error>(reader.footer_rows())
+            });
+        }
+        let rows = stream::iter(reads)
+            .buffered(dataset.state.object_store.io_parallelism())
+            .try_collect()
+            .await?;
+        config = config.with_replacement_rows(rows);
+    }
     if let Some(lineage) = load_attempt_lineage(dataset, &transaction.operation).await? {
         config = config.with_spilled_row_lineage(lineage);
     }
@@ -430,6 +463,10 @@ struct CommitAttemptState {
     /// rebased transaction.
     uuids: HashSet<Uuid>,
     publication: ManifestPublication,
+    #[cfg(feature = "metrics")]
+    manifest_submissions: u32,
+    #[cfg(feature = "metrics")]
+    retry_exhaustion: Option<&'static str>,
 }
 
 /// The index UUIDs whose directories `operation` minted for its caller. Only
@@ -470,6 +507,8 @@ pub struct CommitTransactionOptions<'a> {
     /// maintenance path against the current manifest entry (`FragReuseUpdate::Trim`).
     pub tagged_frag_reuse_trim: bool,
     reclaim_on_loss: ReclaimOnLoss,
+    allow_overwrite_rebase: bool,
+    pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
     pub(super) publication: Option<&'a mut ManifestPublication>,
 }
 
@@ -490,8 +529,18 @@ impl<'a> CommitTransactionOptions<'a> {
             expected_latest_version: None,
             tagged_frag_reuse_trim: false,
             reclaim_on_loss: ReclaimOnLoss::None,
+            allow_overwrite_rebase: false,
+            pending_data_uploads: None,
             publication: None,
         }
+    }
+
+    pub(crate) fn with_pending_data_uploads(
+        mut self,
+        pending: Option<lance_io::object_writer::PendingSinglePutCollector>,
+    ) -> Self {
+        self.pending_data_uploads = pending;
+        self
     }
 
     pub fn with_retry_timeout(mut self, retry_timeout: Duration) -> Self {
@@ -525,6 +574,11 @@ impl<'a> CommitTransactionOptions<'a> {
     /// Set the ownership policy for index directories on a verified commit loss.
     pub fn with_reclaim_on_loss(mut self, reclaim_on_loss: ReclaimOnLoss) -> Self {
         self.reclaim_on_loss = reclaim_on_loss;
+        self
+    }
+
+    pub(super) fn with_allow_overwrite_rebase(mut self, allow_overwrite_rebase: bool) -> Self {
+        self.allow_overwrite_rebase = allow_overwrite_rebase;
         self
     }
 
@@ -564,21 +618,97 @@ impl std::fmt::Display for ConcurrentVersion {
 
 impl std::error::Error for ConcurrentVersion {}
 
-/// The attempts `commit_config` allows a commit that rebases.
+/// The first commit attempt plus the configured number of retries, capped at `u32::MAX`.
 pub fn commit_attempt_budget(commit_config: &CommitConfig) -> u32 {
-    std::cmp::max(commit_config.num_retries, 1)
+    commit_config.num_retries.saturating_add(1)
 }
 
-/// The read-version schema whose field identity every transaction in an
-/// allocating clustering submission's window is judged against; see
-/// `refuse_field_identity_change`. `None` when no such judgement applies.
+/// The history check required by a clustering allocation from a reusable-ID
+/// read version. It remains fixed even if a concurrent commit activates IDs.
+enum ClusteringIdentityFence {
+    Named(lance_core::datatypes::Schema),
+    Actions,
+}
+
 fn clustering_identity_fence(
     read_version_dataset: &Table,
+    transaction: &Transaction,
     build_config: &ManifestBuildConfig,
-) -> Option<lance_core::datatypes::Schema> {
-    (!read_version_dataset.manifest.uses_non_reusable_field_ids()
-        && build_config.allocates_clustering_definitions(&read_version_dataset.manifest))
-    .then(|| read_version_dataset.schema().clone())
+) -> Option<ClusteringIdentityFence> {
+    if read_version_dataset.manifest.uses_non_reusable_field_ids() {
+        return None;
+    }
+    if build_config.allocates_clustering_definitions(&read_version_dataset.manifest) {
+        return Some(ClusteringIdentityFence::Named(
+            read_version_dataset.schema().clone(),
+        ));
+    }
+    match &transaction.operation {
+        Operation::CompositeOperation(operation)
+            if operation.iter_actions().any(|action| {
+                matches!(action, Action::AddClustering(clustering)
+                if clustering.columns().iter().any(|column| column.committed().is_some()))
+            }) =>
+        {
+            Some(ClusteringIdentityFence::Actions)
+        }
+        _ => None,
+    }
+}
+
+fn ensure_same_table(dataset: &Table, observed: &Manifest) -> Result<()> {
+    let expected = dataset.manifest();
+    if expected.table_uuid != observed.table_uuid {
+        let message = format!(
+            "Cannot commit across a change in table identity: version {} has table_uuid {:?}, version {} has table_uuid {:?}",
+            expected.version, expected.table_uuid, observed.version, observed.table_uuid
+        );
+        if expected.table_uuid.is_some() && observed.table_uuid.is_some() {
+            return Err(Error::dataset_not_found(dataset.uri(), message.into()));
+        }
+        return Err(Error::RefConflict { message });
+    }
+    Ok(())
+}
+
+/// Validate a head that we did not already load during rebase.
+async fn validate_commit_location(
+    dataset: &Table,
+    object_store: &ObjectStore,
+    location: &ManifestLocation,
+) -> Result<()> {
+    let base = dataset.manifest_location();
+    // Both the attached version and the V1 to V2 migration are monotonic.
+    let version_regressed =
+        !is_detached_version(dataset.version_id()) && location.version < dataset.version_id();
+    let scheme_regressed = base.naming_scheme == ManifestNamingScheme::V2
+        && location.naming_scheme == ManifestNamingScheme::V1;
+    if version_regressed || scheme_regressed {
+        return Err(Error::RefConflict {
+            message: format!(
+                "Cannot verify table identity: manifest regressed from {:?} version {} to {:?} version {}",
+                base.naming_scheme,
+                dataset.version_id(),
+                location.naming_scheme,
+                location.version
+            ),
+        });
+    }
+    // ETags are comparable only for the same object. A rewrite can change
+    // the ETag without changing the table, so confirm against the stored UUID.
+    if location.version == dataset.version_id()
+        && location.path == base.path
+        && let (Some(previous), Some(current)) = (&base.e_tag, &location.e_tag)
+        && strong_etag(previous)
+        && strong_etag(current)
+        && !etags_match(object_store.scheme(), previous, current)
+    {
+        let head = read_manifest(object_store, &location.path, location.size).await?;
+        validate_manifest_location(dataset, location, &head)?;
+        ensure_can_write_manifest(&head)?;
+        ensure_same_table(dataset, &head)?;
+    }
+    Ok(())
 }
 
 /// What [`check_commit_window`] checked a transaction against.
@@ -603,7 +733,8 @@ async fn check_commit_window<'a>(
     affected_rows: Option<&'a RowAddrTreeMap>,
     inserted_row_count: Option<u64>,
     append_idempotency_key: Option<AppendIdempotencyKey<'_>>,
-    identity_fence: Option<&lance_core::datatypes::Schema>,
+    identity_fence: Option<&ClusteringIdentityFence>,
+    registered: Option<Vec<ManifestLocation>>,
 ) -> Result<CommitWindow<'a>> {
     let checked_since = dataset.manifest.clone();
     let source = if append_idempotency_key.is_some() {
@@ -611,9 +742,32 @@ async fn check_commit_window<'a>(
     } else {
         TransactionReadSource::SessionCache
     };
+    // V1 already includes the base to detect naming migrations. An ordered
+    // listing sees it for free, but probing a V2 base by hint can add a HEAD.
+    let include_base = dataset.manifest_location().naming_scheme == ManifestNamingScheme::V1
+        || !uses_version_hint(&dataset.state.object_store);
+    let since_version = checked_since
+        .version
+        .saturating_sub(u64::from(include_base));
     let (dataset, other_transactions, latest_location) =
-        load_and_sort_new_transactions_with_location(dataset, source).await?;
+        load_and_sort_new_transactions_with_location(dataset, source, registered, since_version)
+            .await?;
 
+    match &latest_location {
+        Some(location) if location.version == checked_since.version => {
+            validate_commit_location(&dataset, &dataset.state.object_store, location).await?;
+        }
+        Some(_) => ensure_same_table(original_dataset, &dataset.manifest)?,
+        None if include_base => {
+            return Err(Error::RefConflict {
+                message: format!(
+                    "Cannot verify table identity: no manifest at or after version {}",
+                    checked_since.version
+                ),
+            });
+        }
+        None => {}
+    }
     ensure_can_write_manifest(&dataset.manifest)?;
 
     // See if we can retry the commit. Try to account for all
@@ -679,14 +833,42 @@ async fn check_commit_window<'a>(
         ));
     }
 
-    if let Some(read_schema) = identity_fence {
-        for (other_version, other_transaction) in other_transactions.iter() {
-            conflict_resolver::refuse_field_identity_change(
-                read_schema,
-                other_transaction,
-                *other_version,
-            )?;
+    match identity_fence {
+        Some(ClusteringIdentityFence::Named(read_schema)) => {
+            for (other_version, other_transaction) in other_transactions.iter() {
+                conflict_resolver::refuse_field_identity_change(
+                    read_schema,
+                    other_transaction,
+                    *other_version,
+                )?;
+            }
         }
+        Some(ClusteringIdentityFence::Actions) => {
+            // Explicit actions retain changes later undone. The endpoint check
+            // also catches implicit schema changes, such as blob promotion.
+            let changed_at = other_transactions
+                .iter()
+                .find_map(|(version, transaction)| {
+                    Footprint::of(transaction, &checked_since)
+                        .changes_schema()
+                        .then_some(*version)
+                })
+                .or_else(|| {
+                    (checked_since.schema != dataset.manifest.schema
+                        || checked_since.schema.metadata != dataset.manifest.schema.metadata)
+                        .then_some(dataset.manifest.version)
+                });
+            if let Some(version) = changed_at {
+                return Err(Error::retryable_commit_conflict_source(
+                    version,
+                    "AddClustering cannot replay committed keys from a reusable-field-ID \
+                     read version across a schema change; reload the table and rebuild \
+                     the definition"
+                        .into(),
+                ));
+            }
+        }
+        None => {}
     }
     let committed: Vec<(u64, &Transaction)> = other_transactions
         .iter()
@@ -718,17 +900,20 @@ pub async fn check_versions_since_read(
             transaction.read_version, dataset.manifest.version
         )));
     }
-    let identity_fence = clustering_identity_fence(dataset, build_config);
+    let mut current = dataset.clone();
+    let history = prepare_managed_history(&mut current).await?;
+    let identity_fence = clustering_identity_fence(&current, transaction, build_config);
     let window = check_commit_window(
-        dataset,
-        dataset,
-        dataset,
+        &current,
+        &current,
+        &current,
         transaction.read_version,
         transaction.clone(),
         None,
         None,
         None,
         identity_fence.as_ref(),
+        history,
     )
     .await?;
     Ok(window.dataset)
@@ -745,6 +930,7 @@ pub async fn commit_transaction(
 ) -> Result<(Manifest, ManifestLocation)> {
     let reclaim = options.reclaim_on_loss;
     let publication = options.publication.take();
+    let pending_guard = options.pending_data_uploads.clone();
     let mut attempt = CommitAttemptState {
         uuids: minted_index_uuids(&transaction.operation)
             .into_iter()
@@ -761,6 +947,11 @@ pub async fn commit_transaction(
         &mut attempt,
     ))
     .await;
+    if result.is_err()
+        && let Some(pending) = pending_guard
+    {
+        let _ = pending.wait_all().await;
+    }
     if let Some(publication) = publication {
         *publication = attempt.publication;
     }
@@ -769,6 +960,16 @@ pub async fn commit_transaction(
         && attempt.publication == ManifestPublication::NotPublished
     {
         cleanup_minted_index_dirs(dataset, object_store, &attempt.uuids).await;
+    }
+    #[cfg(feature = "metrics")]
+    if attempt.manifest_submissions > 0 {
+        let outcome = if result.is_ok() {
+            "success"
+        } else {
+            attempt.retry_exhaustion.unwrap_or("error")
+        };
+        metrics::histogram!("lance_manifest_commit_retries", "outcome" => outcome)
+            .record(f64::from(attempt.manifest_submissions - 1));
     }
     result
 }
@@ -816,9 +1017,20 @@ async fn commit_transaction_inner(
         append_idempotency_key,
         expected_latest_version,
         tagged_frag_reuse_trim,
+        allow_overwrite_rebase,
+        pending_data_uploads,
         ..
     } = options;
     commit_handler.check_can_commit()?;
+    // Direct callers can supply a distinct publication handler. Only a
+    // reader bound to the same catalog can select its commit history.
+    if let Some(reader) = dataset.state.commit_handler.version_tag_resolver() {
+        crate::table::validate_commit_handler(reader, commit_handler)?;
+    } else if commit_handler.version_tag_resolver().is_some() {
+        return Err(Error::invalid_input(
+            "A managed commit requires a catalog reader",
+        ));
+    }
     // The next attached version follows the one the transaction read. A
     // detached version has no place in the history to follow, so this is the
     // caller's mistake rather than an exhausted version space.
@@ -859,19 +1071,32 @@ async fn commit_transaction_inner(
     }
 
     // read_version sometimes defaults to zero for overwrite.
-    // If num_retries is zero, we are in "strict overwrite" mode.
+    // If num_retries is zero, we are in "strict overwrite" mode unless a
+    // decision loop narrowed a non-zero caller budget down to its last attempt.
     // Strict overwrites are not subject to any sort of automatic conflict resolution.
     let strict_overwrite = matches!(transaction.operation, Operation::Overwrite { .. })
-        && commit_config.num_retries == 0;
+        && commit_config.num_retries == 0
+        && !allow_overwrite_rebase;
     let mut dataset =
         if dataset.manifest.version != read_version && (read_version != 0 || strict_overwrite) {
             // If the dataset version is not the same as the read version, we need to
             // checkout the read version.
-            dataset.checkout_version(read_version).await?
+            let checked_out = dataset.checkout_version(read_version).await?;
+            ensure_same_table(dataset, &checked_out.manifest)?;
+            checked_out
         } else {
             // If the dataset version is the same as the read version, we can use it directly.
             dataset.clone()
         };
+
+    // A strict overwrite skips rebase but still allocates stable row IDs
+    // from its read version.
+    let mut registered = prepare_managed_history(&mut dataset).await?;
+    let original_dataset = if registered.is_some() {
+        dataset.clone()
+    } else {
+        original_dataset
+    };
 
     // The version this transaction read, captured before the retry loop moves
     // `dataset` forward. MemWAL index catch-up is derived from it: an index
@@ -919,7 +1144,8 @@ async fn commit_transaction_inner(
     // `refuse_field_identity_change`. Decided from the version the transaction
     // read, not from the handle it was submitted through, which may already
     // be at a later, activated version.
-    let identity_fence = clustering_identity_fence(&read_version_dataset, build_config);
+    let identity_fence =
+        clustering_identity_fence(&read_version_dataset, &transaction, build_config);
 
     // What committed since the read version, kept across attempts so an
     // action set the latest version rejects can say what landed in between.
@@ -927,6 +1153,9 @@ async fn commit_transaction_inner(
 
     while backoff.attempt() < num_attempts {
         let mut latest_location = None;
+        if backoff.attempt() > 0 && !strict_overwrite {
+            registered = prepare_managed_history(&mut dataset).await?;
+        }
         // We are pessimistic here and assume there may be other transactions
         // we need to check for. We could be optimistic here and blindly
         // attempt to commit, giving faster performance for sequence writes and
@@ -935,17 +1164,29 @@ async fn commit_transaction_inner(
         // for users. So we always check for other transactions.
         if let Some(expected_version) = expected_latest_version {
             ensure_can_write_manifest(&dataset.manifest)?;
-            let (latest_manifest, location) = dataset.latest_manifest().await?;
-            latest_location = Some(location);
-            if latest_manifest.version != expected_version {
+            let registered_head = registered.as_ref().and_then(|r| r.first());
+            let location = if let Some(head) = registered_head {
+                head.clone()
+            } else {
+                commit_handler
+                    .resolve_latest_location(&dataset.state.base, object_store)
+                    .await?
+            };
+            if location.version != expected_version {
                 return Err(ConcurrentVersion::conflict(
                     expected_version,
                     format!(
                         "latest version advanced from the expected {expected_version} to {} \
                          before the conditional commit could be applied",
-                        latest_manifest.version
+                        location.version
                     ),
                 ));
+            }
+            // The registered head pins the version even if the writer overrides
+            // the reader's bindings. Only use a write-side location for publication.
+            if registered_head.is_none() || reuse_read_location {
+                validate_commit_location(&dataset, object_store, &location).await?;
+                latest_location = Some(location);
             }
         } else if !strict_overwrite {
             let checked_since = dataset.manifest.version;
@@ -964,10 +1205,11 @@ async fn commit_transaction_inner(
                 inserted_row_count,
                 append_idempotency_key,
                 identity_fence.as_ref(),
+                registered.take(),
             )
             .await?;
             dataset = loaded_dataset;
-            latest_location = location;
+            latest_location = location.filter(|_| reuse_read_location);
 
             if matches!(
                 submitted_transaction.operation,
@@ -1003,13 +1245,14 @@ async fn commit_transaction_inner(
         // up the latest location, since their historical manifest may be pruned.
         // Keep an observed V2 scheme across retries: migration is one-way.
         if manifest_naming_scheme == ManifestNamingScheme::V1 {
-            manifest_naming_scheme = match latest_location.filter(|_| reuse_read_location) {
+            manifest_naming_scheme = match latest_location {
                 Some(location) => location.naming_scheme,
                 None => {
-                    commit_handler
+                    let location = commit_handler
                         .resolve_latest_location(&dataset.state.base, object_store)
-                        .await?
-                        .naming_scheme
+                        .await?;
+                    validate_commit_location(&dataset, object_store, &location).await?;
+                    location.naming_scheme
                 }
             };
         }
@@ -1041,8 +1284,12 @@ async fn commit_transaction_inner(
         // copy would tie the verdict to the payload size instead.
         let may_change_schema = operation_may_change_schema(&pb_transaction);
 
+        // Only the name is needed until publication: the manifest records it,
+        // but nothing reads the file before the manifest that names it is
+        // written. Writing it just before that point means a refusal by any
+        // check in between leaves nothing behind to clean up.
         let current_transaction_file = if !build_config.disable_transaction_file() {
-            write_transaction_file(object_store, &dataset.state.base, &pb_transaction).await?
+            new_transaction_file_name(&pb_transaction)
         } else {
             String::new()
         };
@@ -1057,8 +1304,17 @@ async fn commit_transaction_inner(
         // Build an up-to-date manifest from the transaction and current
         // manifest: prepare the index list against this attempt's manifest
         // first, then build from the prepared result.
-        let attempt_build_config =
+        let mut attempt_build_config =
             build_config_for_attempt(&dataset, &attempt_transaction, build_config, hooks).await?;
+        if matches!(identity_fence, Some(ClusteringIdentityFence::Actions))
+            && expected_latest_version.is_none()
+            && !strict_overwrite
+        {
+            // Every retry checked its complete window using the original read
+            // mode. Bind the accumulated proof to the exact build versions.
+            attempt_build_config = attempt_build_config
+                .with_verified_clustering_schema(read_version, dataset.manifest.version);
+        }
         let (mut manifest, mut indices) = match attempt_transaction.operation {
             Operation::Restore { version } => {
                 // A restore reinstates its snapshot's index list and entry
@@ -1162,62 +1418,71 @@ async fn commit_transaction_inner(
         // Runs after the coverage derivation and can replace a fragment bitmap
         // while keeping its UUID, so anything it narrowed loses its position.
         Box::pin(async {
-            let checked = async {
-                let recovered = finalize_index_coverage(
-                    &dataset,
-                    &attempt_transaction.operation,
-                    &mut indices,
-                    hooks.index,
-                )
-                .await?;
-                Transaction::withdraw_coverage_invalidated_after_build(
-                    &mut indices,
-                    &recovered,
-                    target_version,
-                )?;
-                validate_frag_reuse_history(
-                    &transaction.operation,
-                    &dataset,
-                    ReadSnapshot::Loaded {
-                        dataset: &read_version_dataset,
-                        indices: read_version_indices.as_slice(),
-                    },
-                    &manifest,
-                    &indices,
-                )
-                .await?;
-                validate_new_segments(
-                    hooks.index,
-                    &dataset,
-                    &attempt_transaction.operation,
-                    &manifest,
-                    &indices,
-                )
-                .await
-            }
-            .await;
-            if checked.is_err() {
-                cleanup_transaction_file(
-                    object_store,
-                    &dataset.state.base,
-                    &current_transaction_file,
-                )
-                .await;
-            }
-            checked
+            let recovered = finalize_index_coverage(
+                &dataset,
+                &attempt_transaction.operation,
+                &mut indices,
+                hooks.index,
+            )
+            .await?;
+            Transaction::withdraw_coverage_invalidated_after_build(
+                &mut indices,
+                &recovered,
+                target_version,
+            )?;
+            validate_frag_reuse_history(
+                &transaction.operation,
+                &dataset,
+                ReadSnapshot::Loaded {
+                    dataset: &read_version_dataset,
+                    indices: read_version_indices.as_slice(),
+                },
+                &manifest,
+                &indices,
+            )
+            .await?;
+            validate_new_segments(
+                hooks.index,
+                &dataset,
+                &attempt_transaction.operation,
+                &manifest,
+                &indices,
+            )
+            .await
         })
         .await?;
 
         // Try to commit the manifest
         original_dataset.view().ensure_branch_exists().await?;
+        if !current_transaction_file.is_empty() {
+            put_transaction_file(
+                object_store,
+                &dataset.state.base,
+                &current_transaction_file,
+                &pb_transaction,
+            )
+            .await?;
+        }
+        // Preserve `pending_data_uploads` across every retry attempt so a
+        // custom `CommitHandler::commit_with_barrier` returning
+        // `CommitConflict` without polling (or after partially polling) the
+        // barrier can never cause a later retry to publish without waiting for
+        // every deferred data PUT to succeed.
+        let durability_barrier = pending_data_uploads.as_ref().map(|pending| {
+            let pending = pending.clone();
+            Box::pin(async move { pending.wait_all().await })
+                as futures::future::BoxFuture<'static, Result<()>>
+        });
         let prior_publication = attempt.publication;
         attempt.publication = ManifestPublication::Unknown;
         let mut submitted = false;
-        let result = write_manifest_file_for_transaction(
+        let result = write_manifest_file_for_transaction_with_barrier(
+            || dataset.state.to_storage(),
             object_store,
             commit_handler,
             &dataset.state.base,
             &mut manifest,
+            Some(&dataset.manifest),
             if indices.is_empty() {
                 None
             } else {
@@ -1231,8 +1496,14 @@ async fn commit_transaction_inner(
             None,
             may_change_schema,
             hooks,
+            durability_barrier,
         )
         .await;
+        // A retry can fail before submission, including at the durability barrier.
+        #[cfg(feature = "metrics")]
+        if submitted && !conditional_commit && !strict_overwrite {
+            attempt.manifest_submissions += 1;
+        }
         let error = match result {
             Ok(manifest_location) => {
                 original_dataset.view().ensure_branch_exists().await?;
@@ -1353,8 +1624,7 @@ async fn commit_transaction_inner(
                     // attempt is excluded: it is not the window in which concurrent
                     // writers collide with this one.
                     // See SlotBackoff implementation for more details on how this works.
-                    backoff =
-                        backoff.with_unit((attempt_start.elapsed().as_millis() * 11 / 10) as u32);
+                    backoff = backoff.with_unit(slot_backoff_unit(attempt_start.elapsed()));
                 }
 
                 let versions_advanced = dataset
@@ -1370,8 +1640,13 @@ async fn commit_transaction_inner(
                             .await
                     };
                     if let Err(error) = backoff_result {
+                        let reason = "timeout";
+                        #[cfg(feature = "metrics")]
+                        {
+                            attempt.retry_exhaustion = Some(reason);
+                        }
                         log_manifest_retry_exhausted(
-                            "timeout",
+                            reason,
                             attempts,
                             versions_advanced,
                             retry_start,
@@ -1388,12 +1663,12 @@ async fn commit_transaction_inner(
                     continue;
                 }
                 if !conditional_commit && !strict_overwrite {
-                    log_manifest_retry_exhausted(
-                        "attempt_limit",
-                        attempts,
-                        versions_advanced,
-                        retry_start,
-                    );
+                    let reason = "attempt_limit";
+                    #[cfg(feature = "metrics")]
+                    {
+                        attempt.retry_exhaustion = Some(reason);
+                    }
+                    log_manifest_retry_exhausted(reason, attempts, versions_advanced, retry_start);
                 }
                 break;
             }
@@ -1414,9 +1689,18 @@ async fn commit_transaction_inner(
         commit_config.num_retries
     );
     // A conditional commit makes one attempt and reaches this point only
-    // after the handler reported the target version taken.
+    // after the handler reported the target version taken. Only report a
+    // retryable version conflict when verification proved our manifest did
+    // not land; otherwise a delayed write may still publish.
     if conditional_commit {
-        Err(ConcurrentVersion::conflict(target_version, message))
+        if attempt.publication == ManifestPublication::NotPublished {
+            Err(ConcurrentVersion::conflict(target_version, message))
+        } else {
+            Err(Error::commit_status_unknown_source(
+                target_version,
+                message.into(),
+            ))
+        }
     } else {
         Err(Error::commit_conflict_source(
             target_version,
@@ -1428,9 +1712,119 @@ async fn commit_transaction_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CommitBuilder;
+    use crate::test_util::test_commit_table;
     use lance_table::transaction::RewrittenIndex;
-    use lance_table::transaction::action::{CompositeOperation, UserStep};
+    use lance_table::transaction::action::{
+        AddClustering, AlterField, CompositeOperation, FieldRef, UserStep,
+    };
     use roaring::RoaringBitmap;
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn clustering_retry_keeps_the_original_field_identity_mode(
+        #[values(false, true)] is_read_after_activation: bool,
+    ) {
+        let legacy = Arc::new(test_commit_table(0, 0).await);
+        let cluster = |version, key| {
+            Transaction::new_from_version(
+                version,
+                Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                    "cluster",
+                    vec![Action::AddClustering(
+                        AddClustering::try_new(
+                            0,
+                            vec![FieldRef::Committed(key)],
+                            "provider".into(),
+                            1,
+                        )
+                        .unwrap(),
+                    )],
+                )])),
+            )
+        };
+        let active = Arc::new(
+            CommitBuilder::new(legacy.clone())
+                .with_experimental_composite_operations(true)
+                .execute(cluster(legacy.version_id(), 1))
+                .await
+                .unwrap(),
+        );
+        assert!(active.manifest.uses_non_reusable_field_ids());
+        let read = if is_read_after_activation {
+            active.clone()
+        } else {
+            legacy.clone()
+        };
+        let pending = cluster(read.version_id(), 0);
+        let fence = clustering_identity_fence(&read, &pending, &ManifestBuildConfig::default());
+        let window = check_commit_window(
+            &read,
+            &read,
+            &read,
+            read.version_id(),
+            pending.clone(),
+            None,
+            None,
+            None,
+            fence.as_ref(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(window.dataset.version_id(), active.version_id());
+
+        CommitBuilder::new(active.clone())
+            .with_experimental_composite_operations(true)
+            .execute(Transaction::new_from_version(
+                active.version_id(),
+                Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                    "rename",
+                    vec![Action::AlterField(
+                        AlterField::new(FieldRef::Committed(0)).with_name("renamed"),
+                    )],
+                )])),
+            ))
+            .await
+            .unwrap();
+        // The next attempt starts at the activated version, but its proof must
+        // still enforce the mode of the snapshot the definition was built from.
+        let result = check_commit_window(
+            &read,
+            &window.dataset,
+            &read,
+            read.version_id(),
+            pending,
+            None,
+            None,
+            None,
+            fence.as_ref(),
+            None,
+        )
+        .await;
+        if is_read_after_activation {
+            assert_eq!(
+                result
+                    .unwrap()
+                    .dataset
+                    .schema()
+                    .field_by_id(0)
+                    .unwrap()
+                    .name,
+                "renamed"
+            );
+        } else {
+            let error = result.err().unwrap();
+            assert!(
+                matches!(error, Error::RetryableCommitConflict { version: 3, .. }),
+                "{error:?}"
+            );
+            assert!(
+                error.to_string().contains("across a schema change"),
+                "{error}"
+            );
+        }
+    }
+
     fn test_index_metadata(uuid: Uuid, base_id: Option<u32>) -> IndexMetadata {
         IndexMetadata {
             uuid,

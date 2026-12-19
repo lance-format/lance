@@ -286,7 +286,7 @@ pub fn reconcile_batches(
 }
 
 pub use api::{
-    DatasetMemWalExt, InitializeMemWalBuilder, validate_maintained_indexes,
+    DatasetMemWalExt, InitializeMemWalBuilder, MemWalWriterBuilder, validate_maintained_indexes,
     validate_maintained_indexes_with,
 };
 pub use index::{MemIndexRegistry, MemIndexSpec, MemTableVisibility};
@@ -295,16 +295,17 @@ pub use memtable::scanner::MemTableScanner;
 pub use scanner::{LsmDataSource, LsmGeneration, LsmScanner, ShardSnapshot};
 pub use sharding::{
     evaluate_sharding_spec, evaluate_sharding_spec_with_embedded_columns,
-    evaluate_sharding_spec_with_source_columns,
+    evaluate_sharding_spec_with_source_columns, evaluate_sharding_spec_with_source_paths,
 };
 pub use wal::{
     BatchDurableWatcher, WalAppendResult, WalAppender, WalEntry, WalEntryData, WalFlushFailure,
     WalFlushResult, WalFlusher, WalReadEntry, WalTailer, fence_shard,
 };
 pub use write::FreezeFence;
+pub use write::MAX_WAL_FLUSH_INTERVAL;
 pub use write::ShardWriter;
-pub use write::ShardWriterConfig;
 pub use write::WriteResult;
+pub use write::{ShardWriterConfig, WriterOptions};
 
 #[cfg(test)]
 mod tests {

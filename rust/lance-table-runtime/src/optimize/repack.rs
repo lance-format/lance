@@ -611,7 +611,7 @@ pub async fn execute_repack_plan_with_output_bases(
             TargetBaseInfo {
                 base_id,
                 object_store: snapshot.object_store(Some(base_id)).await?,
-                base_dir: snapshot.view().blob_base_path(Some(base_id))?,
+                base_dir: base.extract_path(snapshot.state.session.store_registry())?,
                 is_dataset_root: base.is_dataset_root,
             },
         );

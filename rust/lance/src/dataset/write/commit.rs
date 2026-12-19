@@ -8,11 +8,12 @@ use std::time::Duration;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams};
 use lance_select::RowAddrTreeMap;
-use lance_table::format::ClusteringDefinition;
+use lance_table::format::{ClusteringDefinition, IndexMetadata};
 use lance_table::io::commit::{CommitHandler, InitialHistoryLock};
 use lance_table::transaction::Transaction;
-use lance_table_runtime::CommitBuilder as RuntimeCommitBuilder;
+use lance_table_runtime::{CommitBuilder as RuntimeCommitBuilder, Table};
 
+use crate::dataset::refs::{BranchReservation, Branches};
 use crate::io::commit::LanceCommitHook;
 use crate::session::Session;
 use crate::{Dataset, Result};
@@ -27,9 +28,12 @@ pub struct CommitBuilder<'a> {
     inner: RuntimeCommitBuilder<'a>,
     dataset: Option<Arc<Dataset>>,
     session: Option<Arc<Session>>,
+    local_built_indices: Vec<IndexMetadata>,
 }
 
-pub use lance_table_runtime::commit::DEFAULT_COMMIT_TIMEOUT;
+pub use lance_table_runtime::commit::{
+    CommitArtifacts, CommitDecision, DEFAULT_COMMIT_TIMEOUT, PreparedCommit,
+};
 
 impl<'a> CommitBuilder<'a> {
     pub fn new(dest: impl Into<WriteDestination<'a>>) -> Self {
@@ -38,11 +42,13 @@ impl<'a> CommitBuilder<'a> {
                 inner: RuntimeCommitBuilder::new(Arc::new(dataset.table_view().to_table())),
                 dataset: Some(dataset),
                 session: None,
+                local_built_indices: Vec::new(),
             },
             WriteDestination::Uri(uri) => Self {
                 inner: RuntimeCommitBuilder::new(uri),
                 dataset: None,
                 session: None,
+                local_built_indices: Vec::new(),
             },
         }
     }
@@ -57,6 +63,18 @@ impl<'a> CommitBuilder<'a> {
     /// **Default is false.**
     pub fn use_stable_row_ids(mut self, use_stable_row_ids: bool) -> Self {
         self.inner = self.inner.use_stable_row_ids(use_stable_row_ids);
+        self
+    }
+
+    /// Assign a persistent UUID when committing a staged create. Defaults to false.
+    /// Existing tables and clones keep their current or source setting.
+    ///
+    /// ```
+    /// use lance::dataset::CommitBuilder;
+    /// let _builder = CommitBuilder::new("memory://dataset").enable_table_uuid(true);
+    /// ```
+    pub fn enable_table_uuid(mut self, enabled: bool) -> Self {
+        self.inner = self.inner.enable_table_uuid(enabled);
         self
     }
 
@@ -117,42 +135,12 @@ impl<'a> CommitBuilder<'a> {
     /// Only used by `Operation::Clone`: the source manifest is read through this store
     /// while the new dataset is written through the destination store. This lets a clone
     /// cross object stores/accounts (e.g. between two Azure accounts), where the source
-    /// is not reachable with the destination's credentials. Defaults to the destination
-    /// store when not set, preserving same-store behavior.
+    /// is not reachable with the destination's credentials. Without a source
+    /// store, the source URI is opened with its own provider defaults. Supply
+    /// the source store whenever it needs custom configuration, even when both
+    /// URIs share an authority.
     pub fn with_source_store(mut self, source_store: Arc<ObjectStore>) -> Self {
         self.inner = self.inner.with_source_store(source_store);
-        self
-    }
-
-    /// Use a checked-out source snapshot and its read bindings for a clone transaction.
-    ///
-    /// The source URI, branch (`ref_name`), and version must match the
-    /// transaction. Use `None` or `Some("main".into())` for the main branch.
-    /// Keep the source version available until the clone completes. The builder
-    /// resolves the destination store and commit handler independently. Use
-    /// [`Self::with_base_store_params`] to authorize bases for the returned dataset.
-    ///
-    /// ```
-    /// # use lance::dataset::CommitBuilder;
-    /// # use lance::Dataset;
-    /// # use lance_io::object_store::ObjectStoreParams;
-    /// # use lance_table::transaction::Transaction;
-    /// # use std::collections::HashMap;
-    /// # async fn commit_clone(
-    /// #     target: &str,
-    /// #     source: &Dataset,
-    /// #     clone: Transaction,
-    /// #     grants: HashMap<String, ObjectStoreParams>,
-    /// # ) -> lance::Result<Dataset> {
-    /// CommitBuilder::new(target)
-    ///     .with_clone_source(source)
-    ///     .with_base_store_params(Some(grants))
-    ///     .execute(clone)
-    ///     .await
-    /// # }
-    /// ```
-    pub fn with_clone_source(mut self, source: &Dataset) -> Self {
-        self.inner = self.inner.with_clone_source(source.table_view().to_table());
         self
     }
 
@@ -218,13 +206,13 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
-    /// Authorize registered storage bases used by the commit and returned dataset.
-    #[doc(hidden)]
+    /// Supply explicit per-base store parameters when opening a URI destination
+    /// and retain them on the committed handle.
     pub fn with_base_store_params(
         mut self,
-        params: Option<HashMap<String, ObjectStoreParams>>,
+        base_store_params: Option<HashMap<String, ObjectStoreParams>>,
     ) -> Self {
-        self.inner = self.inner.with_base_store_params(params);
+        self.inner = self.inner.with_base_store_params(base_store_params);
         self
     }
 
@@ -484,22 +472,115 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    /// Attach uncommitted storage artifacts to reclaim best-effort if the commit
+    /// is confirmed not to have published.
+    ///
+    /// Artifacts are not reclaimed when [`Self::with_append_idempotency_property`]
+    /// is set, because a replay may reference files already published by an
+    /// earlier attempt.
+    #[doc(hidden)]
+    pub fn with_artifacts(mut self, artifacts: CommitArtifacts) -> Self {
+        self.inner = self.inner.with_artifacts(artifacts);
+        self
+    }
+
+    pub(crate) fn with_local_built_indices(mut self, indices: Vec<IndexMetadata>) -> Self {
+        self.local_built_indices = indices;
+        self
+    }
+
+    /// Publish a transaction decided against the current table, re-running the
+    /// callback on the advanced version when a pinned decision hits a
+    /// concurrent commit within the attempt budget.
+    #[doc(hidden)]
+    pub async fn execute_with_decision<F, Fut>(self, decide: F) -> Result<Dataset>
+    where
+        F: FnMut(Dataset) -> Fut,
+        Fut: std::future::Future<Output = Result<CommitDecision>>,
+    {
+        let Some(dataset) = self.dataset.as_ref() else {
+            return Err(crate::Error::invalid_input(
+                "execute_with_decision requires a Dataset destination",
+            ));
+        };
+        dataset.ensure_published()?;
+        let table = self.inner.decision_table().await?;
+        let mut current = dataset.as_ref().clone();
+        (current.table_state, current.manifest, current.refs) = table.into_parts();
+        let budget = self.inner.attempt_budget();
+        Box::pin(lance_table_runtime::commit::run_decision_loop(
+            budget,
+            current,
+            |table| table.manifest.version,
+            decide,
+            move |table, prepared, max_retries, expected_latest_version| {
+                let mut builder = self.for_dataset(Arc::new(table));
+                if let Some(max_retries) = max_retries {
+                    builder = builder.with_remaining_retries(max_retries);
+                }
+                if !prepared.artifacts.is_empty() {
+                    builder = builder.with_artifacts(prepared.artifacts);
+                }
+                if let Some(expected) = expected_latest_version {
+                    builder = builder.with_expected_latest_version(expected);
+                }
+                builder.execute(prepared.transaction)
+            },
+            |table, tx| async move {
+                crate::io::commit::check_versions_since_read(&table, &tx, &Default::default()).await
+            },
+        ))
+        .await
+    }
+
+    fn for_dataset(&self, dataset: Arc<Dataset>) -> Self {
+        Self {
+            inner: self
+                .inner
+                .for_table(Arc::new(dataset.table_view().to_table())),
+            dataset: Some(dataset),
+            session: self.session.clone(),
+            local_built_indices: self.local_built_indices.clone(),
+        }
+    }
+
+    fn with_remaining_retries(mut self, remaining_retries: u32) -> Self {
+        self.inner = self.inner.with_remaining_retries(remaining_retries);
+        self
+    }
+
     pub async fn execute(self, transaction: Transaction) -> Result<Dataset> {
-        self.execute_with_initial_history_lock(transaction, None)
+        self.execute_with_initial_history_lock(transaction, None, None)
             .await
+    }
+
+    pub(crate) async fn execute_branch_clone(
+        self,
+        branches: Branches<'_>,
+        reservation: &BranchReservation,
+    ) -> Result<Dataset> {
+        let (inner, hook, session) = self.into_runtime(Some(reservation.source_version()), None);
+        let table =
+            Box::pin(branches.complete_reservation(reservation, inner, Some(hook.as_ref())))
+                .await?;
+        Ok(Dataset::from_committed_table(table, session))
     }
 
     pub(crate) async fn execute_with_initial_history_lock(
         self,
         transaction: Transaction,
         lock: Option<InitialHistoryLock>,
+        source_snapshot: Option<&Table>,
     ) -> Result<Dataset> {
         if let Some(dataset) = &self.dataset {
             dataset.ensure_published()?;
         }
         let (inner, hook, session) = self.into_runtime(Some(transaction.read_version), lock);
-        let table =
-            Box::pin(inner.execute_with_lifecycle(transaction, Some(hook.as_ref()))).await?;
+        let table = if let Some(source) = source_snapshot {
+            Box::pin(inner.execute_with_clone_source(transaction, hook.as_ref(), source)).await?
+        } else {
+            Box::pin(inner.execute_with_lifecycle(transaction, Some(hook.as_ref()))).await?
+        };
         Ok(Dataset::from_committed_table(table, session))
     }
 
@@ -516,7 +597,8 @@ impl<'a> CommitBuilder<'a> {
         let hook = Arc::new(
             LanceCommitHook::new(destination_session.unwrap_or_else(|| session.clone()))
                 .with_read_dataset(self.dataset, read_version)
-                .with_initial_history_lock(lock),
+                .with_initial_history_lock(lock)
+                .with_local_built_indices(self.local_built_indices),
         );
         let inner = self
             .inner
@@ -563,7 +645,7 @@ pub struct BatchCommitResult {
 #[cfg(test)]
 mod tests {
     use arrow::array::{Int32Array, RecordBatch};
-    use arrow_array::{RecordBatchIterator, record_batch};
+    use arrow_array::record_batch;
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 
     use crate::Error;
@@ -572,20 +654,18 @@ mod tests {
     use lance_io::{assert_io_eq, assert_io_gt};
     use lance_table::format::is_detached_version;
     use lance_table::format::{
-        DataFile, Fragment, IndexMetadata, Manifest, Transaction as TableTransaction,
+        BasePath, DataFile, Fragment, IndexMetadata, Manifest, Transaction as TableTransaction,
     };
     use lance_table::io::commit::{
         CommitError, ManifestLocation, ManifestNamingScheme, ManifestWriter,
     };
-    use lance_table::transaction::Operation;
-    use lance_table::transaction::resolve_arrow_field_ids;
+    use lance_table::transaction::{Operation, UpdateMap, resolve_arrow_field_ids};
     use std::time::Duration;
 
     use object_store::throttle::ThrottleConfig;
 
     use crate::utils::test::ThrottledStoreWrapper;
 
-    use crate::dataset::cleanup::CleanupPolicy;
     use crate::dataset::{InsertBuilder, WriteMode, WriteParams};
 
     use super::*;
@@ -623,6 +703,90 @@ mod tests {
         };
         assert_eq!(schema.field("a").unwrap().id, 42);
         assert_eq!(schema.metadata, metadata);
+    }
+
+    #[rstest::rstest]
+    #[case::append(false, 2)]
+    #[case::raw_commit(true, 1)]
+    #[tokio::test]
+    async fn test_uri_write_reopens_with_independent_base_params(
+        #[case] is_raw_commit: bool,
+        #[case] expected_rows: usize,
+    ) {
+        let uri = TempStrDir::default();
+        let base_uri = "memory:///independent-base";
+        let session = Arc::new(Session::default());
+        let base_store_params = HashMap::from([(
+            base_uri.to_owned(),
+            ObjectStoreParams {
+                block_size: Some(8192),
+                ..Default::default()
+            },
+        )]);
+        // The registry holds weak references, so keep the in-memory base alive
+        // across the write and reopen.
+        let (_base_store, _) = ObjectStore::from_uri_and_params(
+            session.store_registry(),
+            base_uri,
+            &base_store_params[base_uri],
+        )
+        .await
+        .unwrap();
+        let batch = record_batch!(("id", Int32, [1])).unwrap();
+        let dataset = InsertBuilder::new(uri.as_str())
+            .with_params(&WriteParams {
+                session: Some(session.clone()),
+                initial_bases: Some(vec![BasePath::new(1, base_uri.to_owned(), None, false)]),
+                target_bases: Some(vec![1]),
+                base_store_params: Some(base_store_params.clone()),
+                ..Default::default()
+            })
+            .execute(vec![batch.clone()])
+            .await
+            .unwrap();
+        let version = dataset.version().version;
+
+        let committed = if is_raw_commit {
+            let transaction = Transaction::new(
+                version,
+                Operation::UpdateConfig {
+                    config_updates: Some(UpdateMap {
+                        update_entries: vec![("test.config", "updated").into()],
+                        replace: false,
+                    }),
+                    table_metadata_updates: None,
+                    schema_metadata_updates: None,
+                    field_metadata_updates: HashMap::new(),
+                },
+                None,
+            );
+            CommitBuilder::new(uri.as_str())
+                .with_session(session)
+                .with_base_store_params(Some(base_store_params))
+                .execute(transaction)
+                .await
+                .unwrap()
+        } else {
+            InsertBuilder::new(uri.as_str())
+                .with_params(&WriteParams {
+                    mode: WriteMode::Append,
+                    session: Some(session),
+                    base_store_params: Some(base_store_params),
+                    ..Default::default()
+                })
+                .execute(vec![batch])
+                .await
+                .unwrap()
+        };
+
+        assert_eq!(committed.version().version, version + 1);
+        let base = &committed.manifest.base_paths[&1];
+        let store_params = committed.store_params_for_base(Some(base));
+        assert_eq!(store_params.block_size, Some(8192));
+        assert_eq!(
+            committed.scan().try_into_batch().await.unwrap().num_rows(),
+            expected_rows
+        );
     }
 
     #[rstest::rstest]
@@ -1037,10 +1201,6 @@ mod tests {
         // A shallow clone reads the source files in place, so it stays allowed.
         let shallow_dir = TempStrDir::default();
         let shallow = CommitBuilder::new(shallow_dir.as_str())
-            .with_base_store_params(Some(HashMap::from([(
-                source.uri().to_string(),
-                Default::default(),
-            )])))
             .execute(clone_txn(true))
             .await
             .unwrap();
@@ -1048,111 +1208,6 @@ mod tests {
             shallow.scan().try_into_batch().await.unwrap().num_rows(),
             10
         );
-    }
-
-    #[tokio::test]
-    async fn clone_from_bound_snapshot_preserves_multiple_bases() {
-        let source_dir = TempStrDir::default();
-        let first_clone_dir = TempStrDir::default();
-        let final_clone_dir = TempStrDir::default();
-        let mut source = InsertBuilder::new(source_dir.as_str())
-            .execute(vec![record_batch!(("i", Int32, [0, 1])).unwrap()])
-            .await
-            .unwrap();
-        let version = source.version().version;
-        let mut first_clone = source
-            .shallow_clone(first_clone_dir.as_str(), version, None)
-            .await
-            .unwrap();
-        let appended = record_batch!(("i", Int32, [2, 3])).unwrap();
-        let schema = appended.schema();
-        first_clone
-            .append(RecordBatchIterator::new([Ok(appended)], schema), None)
-            .await
-            .unwrap();
-
-        let version = first_clone.version().version;
-        let clone_transaction = |branch: &str| {
-            Transaction::new(
-                version,
-                Operation::Clone {
-                    is_shallow: true,
-                    ref_name: Some(branch.to_string()),
-                    ref_version: version,
-                    ref_path: first_clone.uri().to_string(),
-                    branch_name: None,
-                },
-                None,
-            )
-        };
-        let grants = HashMap::from([
-            (source.uri().to_string(), ObjectStoreParams::default()),
-            (first_clone.uri().to_string(), ObjectStoreParams::default()),
-        ]);
-        let builder = CommitBuilder::new(final_clone_dir.as_str())
-            .with_clone_source(&first_clone)
-            .with_base_store_params(Some(grants));
-        let error = builder
-            .clone()
-            .execute(clone_transaction("other"))
-            .await
-            .unwrap_err();
-        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-        assert!(error.to_string().contains("branch other"), "{error}");
-
-        let cloned = builder.execute(clone_transaction("main")).await.unwrap();
-        assert_eq!(cloned.version().version, version);
-        let batch = cloned.scan().try_into_batch().await.unwrap();
-        assert_eq!(batch["i"].as_ref(), &Int32Array::from(vec![0, 1, 2, 3]));
-    }
-
-    #[tokio::test]
-    async fn clone_rejects_a_source_snapshot_cleaned_up_after_open() {
-        let source_dir = TempStrDir::default();
-        let target_dir = TempStrDir::default();
-        let source = InsertBuilder::new(source_dir.as_str())
-            .execute(vec![record_batch!(("i", Int32, [0, 1])).unwrap()])
-            .await
-            .unwrap();
-        let latest = InsertBuilder::new(source_dir.as_str())
-            .with_params(&WriteParams {
-                mode: WriteMode::Overwrite,
-                ..Default::default()
-            })
-            .execute(vec![record_batch!(("i", Int32, [2, 3])).unwrap()])
-            .await
-            .unwrap();
-        latest
-            .cleanup_with_policy(CleanupPolicy {
-                before_version: Some(latest.version().version),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-
-        let version = source.version().version;
-        let operation = Operation::Clone {
-            is_shallow: true,
-            ref_name: None,
-            ref_version: version,
-            ref_path: source.uri().to_string(),
-            branch_name: None,
-        };
-        let error = CommitBuilder::new(target_dir.as_str())
-            .with_clone_source(&source)
-            .with_base_store_params(Some(HashMap::from([(
-                source.uri().to_string(),
-                ObjectStoreParams::default(),
-            )])))
-            .execute(Transaction::new(version, operation, None))
-            .await
-            .unwrap_err();
-        assert!(matches!(error, Error::NotFound { .. }), "{error}");
-        assert!(error.to_string().contains("_versions"), "{error}");
-        assert!(matches!(
-            Dataset::open(target_dir.as_str()).await,
-            Err(Error::DatasetNotFound { .. })
-        ));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1420,6 +1475,82 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(committed.manifest.version, 5);
+    }
+
+    #[rstest::rstest]
+    #[case::before(0)]
+    #[case::between(1)]
+    #[case::after(2)]
+    #[tokio::test]
+    async fn mixed_batch_rejects_all_members_before_a_corrected_submission(
+        #[case] position: usize,
+    ) {
+        let dir = TempStrDir::default();
+        let base = Arc::new(
+            InsertBuilder::new(dir.as_str())
+                .execute(vec![record_batch!(("id", Int32, [0])).unwrap()])
+                .await
+                .unwrap(),
+        );
+        let original_id = base.read_transaction().await.unwrap().unwrap().uuid;
+        let params = WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        };
+        let mut valid = Vec::new();
+        for id in [1, 2] {
+            valid.push(
+                InsertBuilder::new(base.clone())
+                    .with_params(&params)
+                    .execute_uncommitted(vec![record_batch!(("id", Int32, [id])).unwrap()])
+                    .await
+                    .unwrap(),
+            );
+        }
+        let mut mixed = valid.clone();
+        mixed.insert(
+            position,
+            Transaction::new(
+                base.version_id(),
+                Operation::Restore {
+                    version: base.version_id(),
+                },
+                None,
+            ),
+        );
+        let Err(error) = CommitBuilder::new(base).execute_batch(mixed).await else {
+            panic!("a batch containing a restore must be rejected");
+        };
+        assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+        assert!(
+            error.to_string().contains("Only append transactions"),
+            "{error}"
+        );
+        let public = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(public.version_id(), 1);
+        assert_eq!(
+            public.read_transaction().await.unwrap().unwrap().uuid,
+            original_id
+        );
+        assert_eq!(
+            public.scan().try_into_batch().await.unwrap(),
+            record_batch!(("id", Int32, [0])).unwrap()
+        );
+
+        let result = CommitBuilder::new(Arc::new(public))
+            .execute_batch(valid)
+            .await
+            .unwrap();
+        let head = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(head.version_id(), 2);
+        assert_eq!(
+            head.read_transaction().await.unwrap().unwrap().uuid,
+            result.merged.uuid
+        );
+        assert_eq!(
+            head.scan().try_into_batch().await.unwrap(),
+            record_batch!(("id", Int32, [0, 1, 2])).unwrap()
+        );
     }
 
     #[tokio::test]

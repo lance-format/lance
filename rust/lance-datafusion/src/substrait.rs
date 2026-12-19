@@ -5,6 +5,11 @@ use arrow_schema::{DataType, Schema as ArrowSchema};
 use datafusion::{
     catalog::TableProvider,
     execution::SessionState,
+    functions_aggregate::{
+        array_agg::ArrayAgg,
+        first_last::{FirstValue, LastValue},
+        string_agg::StringAgg,
+    },
     logical_expr::{
         Expr, ExprSchemable, LogicalPlan, ScalarUDF, expr::ScalarFunction,
         registry::FunctionRegistry,
@@ -26,12 +31,12 @@ use datafusion_substrait::logical_plan::consumer::{
 };
 use datafusion_substrait::substrait::proto::{
     AggregateRel, Expression, ExpressionReference, ExtendedExpression, ExtensionLeafRel,
-    ExtensionMultiRel, ExtensionSingleRel, NamedStruct, Plan, Type,
+    ExtensionMultiRel, ExtensionSingleRel, NamedStruct, Plan, ReadRel, Type,
     expression::{
         FieldReference, Literal, ReferenceSegment, RexType, SingularOrList,
         field_reference::{ReferenceType, RootType},
         literal::{
-            LiteralType, PrecisionTimestamp,
+            LiteralType, PrecisionTime, PrecisionTimestamp,
             user_defined::{TypeAnchorType, Val},
         },
         nested::NestedType,
@@ -40,11 +45,15 @@ use datafusion_substrait::substrait::proto::{
     expression_reference::ExprType,
     extensions::{SimpleExtensionDeclaration, simple_extension_declaration::MappingType},
     function_argument::ArgType,
+    read_rel::ReadType,
     rel::RelType,
+    rel_common::EmitKind,
+    sort_field::{SortDirection, SortKind},
     r#type::{self, Kind, Struct},
 };
 use datafusion_substrait::variation_const::{
-    LARGE_CONTAINER_TYPE_VARIATION_REF, UNSIGNED_INTEGER_TYPE_VARIATION_REF,
+    DATE_64_TYPE_VARIATION_REF, LARGE_CONTAINER_TYPE_VARIATION_REF, TIME_32_TYPE_VARIATION_REF,
+    TIME_64_TYPE_VARIATION_REF, UNSIGNED_INTEGER_TYPE_VARIATION_REF,
 };
 use lance_core::{Error, Result};
 use prost::Message;
@@ -510,7 +519,13 @@ enum AceroType {
     UInt64,
     LargeUtf8,
     LargeBinary,
+    Date64,
+    Time32Second,
+    Time32Millisecond,
+    Time64Nanosecond,
 }
+
+const MILLISECONDS_PER_DAY: i64 = 86_400_000;
 
 impl AceroType {
     /// The names Arrow gives these types in its Substrait extension types.
@@ -522,6 +537,10 @@ impl AceroType {
             "u64" => Some(Self::UInt64),
             "large_string" => Some(Self::LargeUtf8),
             "large_binary" => Some(Self::LargeBinary),
+            "date_millis" => Some(Self::Date64),
+            "time_seconds" => Some(Self::Time32Second),
+            "time_millis" => Some(Self::Time32Millisecond),
+            "time_nanos" => Some(Self::Time64Nanosecond),
             _ => None,
         }
     }
@@ -554,6 +573,27 @@ impl AceroType {
                 type_variation_reference: large,
                 nullability,
             }),
+            Self::Date64 => Kind::Date(r#type::Date {
+                type_variation_reference: DATE_64_TYPE_VARIATION_REF,
+                nullability,
+            }),
+            Self::Time32Second | Self::Time32Millisecond | Self::Time64Nanosecond => {
+                let (precision, type_variation_reference) = self.time_precision();
+                Kind::PrecisionTime(r#type::PrecisionTime {
+                    precision,
+                    type_variation_reference,
+                    nullability,
+                })
+            }
+        }
+    }
+
+    /// The Substrait precision and type variation of a time type.
+    fn time_precision(self) -> (i32, u32) {
+        match self {
+            Self::Time32Second => (0, TIME_32_TYPE_VARIATION_REF),
+            Self::Time32Millisecond => (3, TIME_32_TYPE_VARIATION_REF),
+            _ => (9, TIME_64_TYPE_VARIATION_REF),
         }
     }
 
@@ -564,6 +604,8 @@ impl AceroType {
             Self::UInt8 | Self::UInt16 | Self::UInt32 | Self::UInt64 => "UInt64Value",
             Self::LargeUtf8 => "StringValue",
             Self::LargeBinary => "BytesValue",
+            Self::Time32Second | Self::Time32Millisecond => "Int32Value",
+            Self::Date64 | Self::Time64Nanosecond => "Int64Value",
         };
         if type_url != format!("type.googleapis.com/google.protobuf.{wrapper}") {
             return Err(Error::invalid_input(format!(
@@ -592,6 +634,31 @@ impl AceroType {
                 LiteralType::Binary(Vec::<u8>::decode(bytes).map_err(invalid)?),
                 LARGE_CONTAINER_TYPE_VARIATION_REF,
             ),
+            // DataFusion only decodes a date literal as days. A date64 holds whole days, and
+            // comparing the column with the day literal coerces it back to milliseconds.
+            Self::Date64 => {
+                let millis = i64::decode(bytes).map_err(invalid)?;
+                if millis % MILLISECONDS_PER_DAY != 0 {
+                    return Err(Error::invalid_input(format!(
+                        "date64 literal {millis} is not a whole number of days"
+                    )));
+                }
+                let days = i32::try_from(millis / MILLISECONDS_PER_DAY).map_err(|_| {
+                    Error::invalid_input(format!("date64 literal {millis} is out of range"))
+                })?;
+                (LiteralType::Date(days), 0)
+            }
+            Self::Time32Second | Self::Time32Millisecond | Self::Time64Nanosecond => {
+                let value = match self {
+                    Self::Time64Nanosecond => i64::decode(bytes).map_err(invalid)?,
+                    _ => i64::from(i32::decode(bytes).map_err(invalid)?),
+                };
+                let (precision, variation) = self.time_precision();
+                (
+                    LiteralType::PrecisionTime(PrecisionTime { precision, value }),
+                    variation,
+                )
+            }
         })
     }
 }
@@ -673,6 +740,33 @@ fn resolve_acero_literal(lit: &mut Literal, acero_types: &HashMap<u32, AceroType
     Ok(())
 }
 
+/// DataFusion unwraps an empty list's element type and a map entry's key and value when it
+/// decodes a literal, so report them missing instead.
+fn validate_literal(lit: &Literal) -> Result<()> {
+    match &lit.literal_type {
+        Some(LiteralType::EmptyList(list)) if list.r#type.is_none() => Err(Error::invalid_input(
+            "filter expression has an empty list literal without an element type",
+        )),
+        Some(LiteralType::List(list)) => list.values.iter().try_for_each(validate_literal),
+        Some(LiteralType::Struct(fields)) => fields.fields.iter().try_for_each(validate_literal),
+        Some(LiteralType::Map(map)) => map.key_values.iter().try_for_each(|entry| {
+            validate_literal(
+                entry
+                    .key
+                    .as_ref()
+                    .ok_or_else(|| missing_field("map literal key"))?,
+            )?;
+            validate_literal(
+                entry
+                    .value
+                    .as_ref()
+                    .ok_or_else(|| missing_field("map literal value"))?,
+            )
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// Reject operators we cannot push down, normalize ambiguous literals, and remap field
 /// references onto the schema `remove_extension_types` left behind.
 fn normalize_expr(
@@ -687,7 +781,8 @@ fn normalize_expr(
     {
         RexType::Literal(lit) => {
             normalize_deprecated_timestamp_literal(lit);
-            resolve_acero_literal(lit, acero_types)
+            resolve_acero_literal(lit, acero_types)?;
+            validate_literal(lit)
         }
         // List, struct and map constructors hold full expressions, so their elements can
         // reference fields too.
@@ -900,13 +995,13 @@ fn reject_list_and_map_segments(mut segment: Option<&ReferenceSegment>) -> Resul
 /// Decodes like [`DefaultSubstraitConsumer`], and also decodes a reference to a field inside a
 /// struct column, which DataFusion rejects. PyArrow encodes `pc.field("s", "x")` that way, and
 /// DuckDB pushes `WHERE s.x = 1` down as that expression.
-struct FilterConsumer<'a> {
+struct ExpressionConsumer<'a> {
     inner: DefaultSubstraitConsumer<'a>,
     is_acero: bool,
 }
 
 #[async_trait]
-impl SubstraitConsumer for FilterConsumer<'_> {
+impl SubstraitConsumer for ExpressionConsumer<'_> {
     async fn resolve_table_ref(
         &self,
         table_ref: &TableReference,
@@ -1037,14 +1132,14 @@ impl SubstraitConsumer for FilterConsumer<'_> {
         field_ref: &FieldReference,
         input_schema: &DFSchema,
     ) -> datafusion_common::Result<Expr> {
-        let column = match (&field_ref.reference_type, &field_ref.root_type) {
-            (
-                Some(ReferenceType::DirectReference(ReferenceSegment {
-                    reference_type: Some(reference_segment::ReferenceType::StructField(column)),
-                })),
-                None | Some(RootType::RootReference(_)),
-            ) if column.child.is_some() => column,
-            _ => return from_field_reference(self, field_ref, input_schema).await,
+        let (
+            Some(ReferenceType::DirectReference(ReferenceSegment {
+                reference_type: Some(reference_segment::ReferenceType::StructField(column)),
+            })),
+            None | Some(RootType::RootReference(_)),
+        ) = (&field_ref.reference_type, &field_ref.root_type)
+        else {
+            return from_field_reference(self, field_ref, input_schema).await;
         };
         let index = usize::try_from(column.field)
             .ok()
@@ -1101,7 +1196,7 @@ impl SubstraitConsumer for FilterConsumer<'_> {
 }
 
 /// The single-expression case of `from_substrait_extended_expr`, decoded with
-/// [`FilterConsumer`].
+/// [`ExpressionConsumer`].
 async fn decode_filter(
     state: &SessionState,
     extended_expr: &ExtendedExpression,
@@ -1110,7 +1205,7 @@ async fn decode_filter(
     if !extensions.type_variations.is_empty() {
         return not_impl_err!("Type variation extensions are not supported");
     }
-    let consumer = FilterConsumer {
+    let consumer = ExpressionConsumer {
         inner: DefaultSubstraitConsumer::new(&extensions, state),
         is_acero: extended_expr
             .version
@@ -1274,17 +1369,74 @@ fn extract_aggregate_from_plan(plan: &Plan) -> Result<(Box<AggregateRel>, Vec<St
     }
 }
 
+// The scanner supplies the rows and resolves field indices against the dataset
+// schema. A read can name that input, but cannot change rows or remap fields.
+fn is_plain_aggregate_read(read: &ReadRel) -> bool {
+    let table_extension = match &read.read_type {
+        None => None,
+        Some(ReadType::NamedTable(table)) => table.advanced_extension.as_ref(),
+        Some(_) => return false,
+    };
+    let common = read.common.as_ref();
+    // DataFusion can emit an explicit projection even for COUNT(*) or a
+    // scan of every column. Keeping a prefix preserves every field index.
+    let projection = read.projection.as_ref().and_then(|p| p.select.as_ref());
+    if let Some(select) = projection {
+        for (index, item) in select.struct_items.iter().enumerate() {
+            if item.field as usize != index || item.child.is_some() {
+                return false;
+            }
+        }
+    }
+    if let Some(EmitKind::Emit(emit)) = common.and_then(|c| c.emit_kind.as_ref()) {
+        for (index, &field) in emit.output_mapping.iter().enumerate() {
+            if field as usize != index {
+                return false;
+            }
+        }
+    }
+    read.filter.is_none()
+        && read.best_effort_filter.is_none()
+        && [
+            table_extension,
+            read.advanced_extension.as_ref(),
+            common.and_then(|c| c.advanced_extension.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+        .all(|extension| extension.enhancement.is_none())
+}
+
 /// Parse an AggregateRel proto with provided extensions.
+///
+/// The input may be omitted or a plain table read with dataset field positions.
+/// Apply row filters on the scanner.
 pub async fn parse_aggregate_rel_with_extensions(
     aggregate_rel: &AggregateRel,
     input_schema: Arc<ArrowSchema>,
     state: &SessionState,
     extensions: &Extensions,
 ) -> Result<Aggregate> {
+    if let Some(input) = &aggregate_rel.input {
+        let kind = input.rel_type.as_ref().ok_or_else(|| {
+            Error::invalid_input("Substrait AggregateRel input is missing its relation type")
+        })?;
+        if !matches!(kind, RelType::Read(read) if is_plain_aggregate_read(read)) {
+            return Err(Error::not_supported(
+                "Substrait AggregateRel input must be a plain ReadRel with unchanged field positions. \
+                 Use the scanner filter for WHERE clauses.",
+            ));
+        }
+    }
     let df_schema = DFSchema::try_from(input_schema.as_ref().clone())?;
     let state = decode_state(state)?;
-    let consumer = DefaultSubstraitConsumer::new(extensions, &state);
-    let group_by = parse_groupings(aggregate_rel, &df_schema, &consumer).await?;
+    // Use checked field references for sort keys. The default consumer
+    // indexes the input schema directly, even for a malformed field index.
+    let consumer = ExpressionConsumer {
+        inner: DefaultSubstraitConsumer::new(extensions, &state),
+        is_acero: false,
+    };
+    let group_by = parse_groupings(aggregate_rel, &df_schema, &consumer.inner).await?;
     let aggregates = parse_measures(aggregate_rel, &df_schema, &consumer).await?;
 
     Ok(Aggregate::new(group_by, aggregates))
@@ -1349,8 +1501,9 @@ async fn parse_groupings(
 async fn parse_measures(
     agg_rel: &AggregateRel,
     schema: &DFSchema,
-    consumer: &DefaultSubstraitConsumer<'_>,
+    sort_consumer: &ExpressionConsumer<'_>,
 ) -> Result<Vec<Expr>> {
+    let consumer = &sort_consumer.inner;
     let mut aggregates = Vec::new();
 
     for measure in &agg_rel.measures {
@@ -1367,18 +1520,49 @@ async fn parse_measures(
                 None
             };
 
-            // Parse ordering (for ordered aggregates like ARRAY_AGG)
-            let order_by = from_substrait_sorts(consumer, &agg_func.sorts, schema)
-                .await
-                .map_err(|e| {
-                    Error::invalid_input(format!("Failed to parse aggregate sorts: {}", e))
-                })?;
+            // DataFusion 55 unwraps both the expression and the direction
+            // in from_substrait_sorts. Validate both before calling it.
+            for (i, key) in agg_func.sorts.iter().enumerate() {
+                if key.expr.is_none() {
+                    return Err(Error::invalid_input(format!(
+                        "aggregate sort key {i} is missing its expression"
+                    )));
+                }
+                let direction = match key.sort_kind {
+                    Some(SortKind::Direction(dir)) => SortDirection::try_from(dir).ok(),
+                    Some(SortKind::ComparisonFunctionReference(id)) => {
+                        return Err(Error::not_supported(format!(
+                            "aggregate sort key {i} uses comparison function {id}"
+                        )));
+                    }
+                    None => None,
+                };
+                if direction == Some(SortDirection::Clustered) {
+                    return Err(Error::not_supported(format!(
+                        "aggregate sort key {i} uses clustered ordering"
+                    )));
+                }
+                if matches!(direction, None | Some(SortDirection::Unspecified)) {
+                    return Err(Error::invalid_input(format!(
+                        "aggregate sort key {i} has missing or invalid direction: {:?}",
+                        key.sort_kind
+                    )));
+                }
+            }
+            let order_by = from_substrait_sorts(sort_consumer, &agg_func.sorts, schema).await?;
 
             // Check for DISTINCT invocation
             let distinct = matches!(
                 agg_func.invocation,
                 i if i == datafusion_substrait::substrait::proto::aggregate_function::AggregationInvocation::Distinct as i32
             );
+            // DataFusion rewrites zero-argument COUNT to COUNT(1). Doing that
+            // for DISTINCT would silently turn a missing argument into a value.
+            if distinct && agg_func.arguments.is_empty() {
+                return Err(Error::invalid_input(
+                    "DISTINCT aggregate requires an argument",
+                ));
+            }
 
             // Convert Substrait AggregateFunction to DataFusion Expr
             let df_expr =
@@ -1388,6 +1572,23 @@ async fn parse_measures(
                         Error::invalid_input(format!("Failed to parse aggregate function: {}", e))
                     })?;
 
+            // DataFusion drops aggregate options, so an IGNORE NULLS request
+            // would otherwise silently change the selected values.
+            if let Some(option) = agg_func.options.first()
+                && let Expr::AggregateFunction(function) = df_expr.as_ref()
+                && (function.func.inner().is::<FirstValue>()
+                    || function.func.inner().is::<LastValue>()
+                    || (!function.params.order_by.is_empty()
+                        && (function.func.inner().is::<ArrayAgg>()
+                            || function.func.inner().is::<StringAgg>())))
+            {
+                return Err(Error::not_supported(format!(
+                    "{} does not support Substrait option {} {:?}",
+                    function.func.name(),
+                    option.name,
+                    option.preference
+                )));
+            }
             aggregates.push(df_expr.as_ref().clone());
         }
     }
@@ -1417,7 +1618,7 @@ mod tests {
             ScalarFunction,
             field_reference::{ReferenceType, RootReference, RootType},
             if_then::IfClause,
-            literal::LiteralType,
+            literal::{self, LiteralType},
             nested::{self, NestedType},
             reference_segment::{self, ListElement, StructField},
         },
@@ -1851,6 +2052,85 @@ mod tests {
         );
     }
 
+    fn substrait_literal(literal_type: LiteralType) -> Literal {
+        Literal {
+            literal_type: Some(literal_type),
+            ..Default::default()
+        }
+    }
+
+    /// The proto leaves these parts of a literal optional, but DataFusion unwraps them when it
+    /// decodes the literal.
+    #[rstest]
+    #[case::empty_list(
+        LiteralType::EmptyList(Default::default()),
+        "empty list literal without an element type"
+    )]
+    #[case::map_without_key(
+        LiteralType::Map(literal::Map {
+            key_values: vec![literal::map::KeyValue {
+                key: None,
+                value: Some(substrait_literal(LiteralType::I32(1))),
+            }],
+        }),
+        "map literal key"
+    )]
+    #[case::map_without_value(
+        LiteralType::Map(literal::Map {
+            key_values: vec![literal::map::KeyValue {
+                key: Some(substrait_literal(LiteralType::I32(1))),
+                value: None,
+            }],
+        }),
+        "map literal value"
+    )]
+    #[case::empty_list_in_list(
+        LiteralType::List(literal::List {
+            values: vec![substrait_literal(LiteralType::EmptyList(Default::default()))],
+        }),
+        "empty list literal without an element type"
+    )]
+    #[case::empty_list_in_struct(
+        LiteralType::Struct(literal::Struct {
+            fields: vec![substrait_literal(LiteralType::EmptyList(Default::default()))],
+        }),
+        "empty list literal without an element type"
+    )]
+    #[tokio::test]
+    async fn test_incomplete_literals_are_errors(
+        #[case] literal_type: LiteralType,
+        #[case] missing: &str,
+    ) {
+        let error = parse_unpruned_expr(RexType::Literal(substrait_literal(literal_type)))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, lance_core::Error::InvalidInput { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains(missing), "{error}");
+    }
+
+    #[tokio::test]
+    async fn test_empty_list_literal_with_element_type() {
+        let expr = parse_unpruned_expr(RexType::Literal(substrait_literal(
+            LiteralType::EmptyList(r#type::List {
+                r#type: Some(Box::new(i32_type())),
+                ..Default::default()
+            }),
+        )))
+        .await
+        .unwrap();
+
+        assert_eq!(
+            expr,
+            Expr::Literal(
+                ScalarValue::List(ScalarValue::new_list_nullable(&[], &DataType::Int32)),
+                None
+            )
+        );
+    }
+
     /// Cast targets use the same deprecated types, so they read the same unit as the literals.
     #[rstest]
     #[case::timestamp(
@@ -2245,6 +2525,153 @@ mod tests {
                 .to_string()
                 .contains("not yet supported by Substrait conversion"),
             "{error}"
+        );
+    }
+
+    /// PyArrow (Acero) also encodes `date64`, `time32` and `time64("ns")` columns as Arrow's
+    /// user-defined Substrait types, with literals in an `Int64Value` or `Int32Value` wrapper.
+    /// A filter such as `pc.field("x") > datetime.time(1, 0, 1)` on such a column must select
+    /// the same rows as the SQL filter.
+    #[rstest]
+    #[case::date64(
+        "date_millis",
+        DataType::Date64,
+        "Int64Value",
+        (19_723i64 * 86_400_000).encode_to_vec(),
+        Arc::new(arrow_array::Date64Array::from(vec![
+            19_722 * 86_400_000,
+            19_723 * 86_400_000,
+            19_724 * 86_400_000,
+        ])) as arrow_array::ArrayRef
+    )]
+    #[case::time32_second(
+        "time_seconds",
+        DataType::Time32(TimeUnit::Second),
+        "Int32Value",
+        3_601i32.encode_to_vec(),
+        Arc::new(arrow_array::Time32SecondArray::from(vec![3_600, 3_601, 3_602])) as arrow_array::ArrayRef
+    )]
+    #[case::time32_millisecond(
+        "time_millis",
+        DataType::Time32(TimeUnit::Millisecond),
+        "Int32Value",
+        3_601_000i32.encode_to_vec(),
+        Arc::new(arrow_array::Time32MillisecondArray::from(vec![
+            3_600_000, 3_601_000, 3_602_000,
+        ])) as arrow_array::ArrayRef
+    )]
+    #[case::time64_nanosecond(
+        "time_nanos",
+        DataType::Time64(TimeUnit::Nanosecond),
+        "Int64Value",
+        3_601_000_000_000i64.encode_to_vec(),
+        Arc::new(arrow_array::Time64NanosecondArray::from(vec![
+            3_600_000_000_000,
+            3_601_000_000_000,
+            3_602_000_000_000,
+        ])) as arrow_array::ArrayRef
+    )]
+    #[tokio::test]
+    async fn test_pyarrow_user_defined_temporal_types(
+        #[case] name: &str,
+        #[case] data_type: DataType,
+        #[case] wrapper_name: &str,
+        #[case] wrapper: Vec<u8>,
+        #[case] values: arrow_array::ArrayRef,
+    ) {
+        use datafusion_substrait::substrait::proto::{
+            expression::literal::{
+                UserDefined as UserDefinedLiteral,
+                user_defined::{TypeAnchorType, Val},
+            },
+            extensions::simple_extension_declaration::ExtensionType,
+            r#type::UserDefined,
+        };
+
+        // Encode `x > 0` on an integer column, then give the column and the literal the
+        // user-defined types PyArrow writes for `data_type`.
+        let int_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("x", DataType::Int64, true),
+        ]));
+        let state = session_state();
+        let bytes = encode_substrait(col("x").gt(lit(0i64)), int_schema, &state).unwrap();
+        let mut envelope = ExtendedExpression::decode(bytes.as_slice()).unwrap();
+        envelope.version.as_mut().unwrap().producer = "Acero 26.0.1".into();
+        let anchor = 900;
+        envelope.extensions.push(SimpleExtensionDeclaration {
+            mapping_type: Some(MappingType::ExtensionType(ExtensionType {
+                type_anchor: anchor,
+                name: name.into(),
+                ..Default::default()
+            })),
+        });
+        envelope
+            .base_schema
+            .as_mut()
+            .unwrap()
+            .r#struct
+            .as_mut()
+            .unwrap()
+            .types[1]
+            .kind = Some(Kind::UserDefined(UserDefined {
+            type_reference: anchor,
+            nullability: Nullability::Nullable as i32,
+            ..Default::default()
+        }));
+        let Some(ExprType::Expression(Expression {
+            rex_type: Some(RexType::ScalarFunction(function)),
+        })) = envelope.referred_expr[0].expr_type.as_mut()
+        else {
+            panic!("expected a scalar function");
+        };
+        let Some(ArgType::Value(Expression {
+            rex_type: Some(RexType::Literal(literal)),
+        })) = function.arguments[1].arg_type.as_mut()
+        else {
+            panic!("expected a literal argument");
+        };
+        let mut value_literal = Val::Value(Default::default());
+        if let Val::Value(any) = &mut value_literal {
+            any.type_url = format!("type.googleapis.com/google.protobuf.{wrapper_name}");
+            any.value = wrapper.into();
+        }
+        literal.type_variation_reference = 0;
+        literal.literal_type = Some(LiteralType::UserDefined(UserDefinedLiteral {
+            type_anchor_type: Some(TypeAnchorType::TypeReference(anchor)),
+            val: Some(value_literal),
+            ..Default::default()
+        }));
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("x", data_type, true),
+        ]));
+        let filter = parse_substrait(&envelope.encode_to_vec(), schema.clone(), &state)
+            .await
+            .unwrap();
+
+        // Only the last of the three rows is after the literal.
+        let planner = crate::planner::Planner::new(schema.clone());
+        let filter = planner.optimize_expr(filter).unwrap();
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(arrow_array::Int64Array::from(vec![0, 1, 2])),
+                values,
+            ],
+        )
+        .unwrap();
+        let selected = planner
+            .create_physical_expr(&filter)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        assert_eq!(
+            selected.as_boolean(),
+            &arrow_array::BooleanArray::from(vec![false, false, true])
         );
     }
 
@@ -2720,10 +3147,18 @@ mod tests {
     // ==================== Aggregate parsing tests ====================
 
     use datafusion_substrait::substrait::proto::{
-        AggregateFunction, AggregateRel, Plan, PlanRel, Rel, RelRoot,
+        AggregateFunction, AggregateRel, Plan, PlanRel, ReadRel, Rel, RelCommon, RelRoot,
+        SortField,
         aggregate_function::AggregationInvocation,
         aggregate_rel::{Grouping, Measure},
+        expression::{
+            MaskExpression,
+            mask_expression::{Select, StructItem, StructSelect},
+        },
+        read_rel::{NamedTable, ReadType},
         rel::RelType,
+        rel_common::{Emit, EmitKind},
+        sort_field::{SortDirection, SortKind},
     };
 
     /// Helper to create a field reference expression for a column index
@@ -2763,7 +3198,7 @@ mod tests {
     ) -> Vec<u8> {
         let aggregate_rel = AggregateRel {
             common: None,
-            input: None, // Input is ignored for pushdown
+            input: None, // The scanner supplies the input rows.
             groupings,
             measures,
             grouping_expressions,
@@ -2843,6 +3278,96 @@ mod tests {
         }
     }
 
+    fn aggregate_projection(field: i32, child: Option<Select>) -> MaskExpression {
+        MaskExpression {
+            select: Some(StructSelect {
+                struct_items: vec![StructItem { field, child }],
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[rstest]
+    #[case::filter(|r: &mut ReadRel| r.filter = Some(Box::new(agg_field_ref(0))))]
+    #[case::best_effort(|r: &mut ReadRel| r.best_effort_filter = Some(Box::new(agg_field_ref(0))))]
+    #[case::projection(|r: &mut ReadRel| r.projection = Some(aggregate_projection(1, None)))]
+    #[case::nested(|r: &mut ReadRel| r.projection = Some(aggregate_projection(0, Some(Select::default()))))]
+    #[case::emit(|r: &mut ReadRel| {
+        r.common.get_or_insert_default().emit_kind = Some(EmitKind::Emit(Emit {
+            output_mapping: vec![1, 0],
+        }));
+    })]
+    #[case::values(|r: &mut ReadRel| r.read_type = Some(ReadType::VirtualTable(Default::default())))]
+    #[case::enhancement(|r: &mut ReadRel| {
+        r.advanced_extension.get_or_insert_default().enhancement = Some(Default::default());
+    })]
+    #[tokio::test]
+    async fn test_reject_unsupported_aggregate_read(#[case] change: fn(&mut ReadRel)) {
+        let mut read = ReadRel {
+            read_type: Some(ReadType::NamedTable(NamedTable {
+                names: vec!["source".into()],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        change(&mut read);
+        let aggregate = AggregateRel {
+            input: Some(Box::new(Rel {
+                rel_type: Some(RelType::Read(Box::new(read))),
+            })),
+            groupings: vec![Grouping::default()],
+            ..Default::default()
+        };
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("keep", DataType::Boolean, true),
+            Field::new("x", DataType::Int32, true),
+        ]));
+        let err = super::parse_aggregate_rel(&aggregate, schema, &session_state())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, lance_core::Error::NotSupported { .. }),
+            "{err}"
+        );
+        assert!(err.to_string().contains("AggregateRel input"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_aggregate_missing_input_type() {
+        let aggregate = AggregateRel {
+            input: Some(Box::default()),
+            groupings: vec![Grouping::default()],
+            ..Default::default()
+        };
+        let err =
+            super::parse_aggregate_rel(&aggregate, Arc::new(Schema::empty()), &session_state())
+                .await
+                .unwrap_err();
+        assert!(
+            matches!(err, lance_core::Error::InvalidInput { .. }),
+            "{err}"
+        );
+        assert!(
+            err.to_string().contains("missing its relation type"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_aggregate_read_preserves_field_positions() {
+        let read = ReadRel {
+            projection: Some(aggregate_projection(0, None)),
+            common: Some(RelCommon {
+                emit_kind: Some(EmitKind::Emit(Emit {
+                    output_mapping: vec![0],
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(super::is_plain_aggregate_read(&read));
+    }
+
     #[tokio::test]
     async fn test_parse_substrait_aggregate_count_star() {
         let bytes = create_aggregate_plan(
@@ -2870,6 +3395,162 @@ mod tests {
             agg_expr.schema_name().to_string().contains("count"),
             "Expected COUNT aggregate, got: {}",
             agg_expr.schema_name()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_parse_distinct_measure_with_filter() {
+        let mut measure = simple_agg_measure(0, 0);
+        measure.measure.as_mut().unwrap().invocation = AggregationInvocation::Distinct as i32;
+        measure.filter = Some(agg_field_ref(1));
+        let mut pairs = measure.clone();
+        let count = pairs.measure.as_mut().unwrap();
+        count.function_reference = 1;
+        count.arguments.push(FunctionArgument {
+            arg_type: Some(ArgType::Value(agg_field_ref(2))),
+        });
+        count.sorts = vec![
+            SortField {
+                expr: Some(agg_field_ref(2)),
+                sort_kind: Some(SortKind::Direction(SortDirection::DescNullsFirst as i32)),
+            },
+            SortField {
+                expr: Some(agg_field_ref(0)),
+                sort_kind: Some(SortKind::Direction(SortDirection::AscNullsLast as i32)),
+            },
+        ];
+        let bytes = create_aggregate_plan(
+            vec![measure, pairs],
+            vec![],
+            vec![],
+            vec![agg_extension(0, "sum"), agg_extension(1, "count")],
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("x", DataType::Int32, true),
+            Field::new("keep", DataType::Boolean, true),
+            Field::new("tag", DataType::Utf8, true),
+        ]));
+        let agg = crate::substrait::parse_substrait_aggregate(&bytes, schema, &session_state())
+            .await
+            .unwrap();
+        let [Expr::AggregateFunction(sum), Expr::AggregateFunction(count)] =
+            agg.aggregates.as_slice()
+        else {
+            panic!("expected two aggregate functions, got {:?}", agg.aggregates);
+        };
+        for function in [sum, count] {
+            assert!(function.params.distinct);
+            assert_eq!(function.params.filter.as_deref(), Some(&col("keep")));
+        }
+        assert_eq!(sum.params.args, [col("x")]);
+        assert!(sum.params.order_by.is_empty());
+        assert_eq!(count.params.args, [col("x"), col("tag")]);
+        assert_eq!(
+            count.params.order_by,
+            [col("tag").sort(false, true), col("x").sort(true, false)]
+        );
+    }
+
+    #[rstest]
+    #[case::first("first_value")]
+    #[case::last("last_value")]
+    #[case::array("array_agg")]
+    #[case::string("string_agg")]
+    #[tokio::test]
+    async fn test_ordered_aggregates_reject_unsupported_options(#[case] name: &str) {
+        let mut measure = simple_agg_measure(0, 0);
+        let function = measure.measure.as_mut().unwrap();
+        if name == "string_agg" {
+            function.arguments.push(FunctionArgument {
+                arg_type: Some(ArgType::Value(Expression {
+                    rex_type: Some(RexType::Literal(Literal {
+                        literal_type: Some(LiteralType::String(",".into())),
+                        ..Default::default()
+                    })),
+                })),
+            });
+        }
+        function.sorts.push(SortField {
+            expr: Some(agg_field_ref(0)),
+            sort_kind: Some(SortKind::Direction(SortDirection::AscNullsLast as i32)),
+        });
+        function.options.push(FunctionOption {
+            name: "null_treatment".into(),
+            preference: vec!["IGNORE_NULLS".into()],
+        });
+        let bytes =
+            create_aggregate_plan(vec![measure], vec![], vec![], vec![agg_extension(0, name)]);
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Utf8, true)]));
+        let err = crate::substrait::parse_substrait_aggregate(&bytes, schema, &session_state())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, lance_core::Error::NotSupported { .. })
+                && err.to_string().contains("IGNORE_NULLS"),
+            "{err}"
+        );
+    }
+
+    #[rstest]
+    #[case::missing_expr(None, Some(SortKind::Direction(SortDirection::AscNullsLast as i32)), "missing its expression")]
+    #[case::bad_field(Some(1), Some(SortKind::Direction(SortDirection::AscNullsLast as i32)), "out of range")]
+    #[case::missing_direction(Some(0), None, "missing or invalid direction")]
+    #[case::unspecified(Some(0), Some(SortKind::Direction(SortDirection::Unspecified as i32)), "invalid direction")]
+    #[case::clustered(Some(0), Some(SortKind::Direction(SortDirection::Clustered as i32)), "clustered")]
+    #[case::comparison(
+        Some(0),
+        Some(SortKind::ComparisonFunctionReference(7)),
+        "comparison function 7"
+    )]
+    #[tokio::test]
+    async fn test_parse_invalid_aggregate_sort(
+        #[case] field: Option<i32>,
+        #[case] sort_kind: Option<SortKind>,
+        #[case] message: &str,
+    ) {
+        let mut measure = simple_agg_measure(0, 0);
+        measure.measure.as_mut().unwrap().sorts.push(SortField {
+            expr: field.map(agg_field_ref),
+            sort_kind,
+        });
+        let bytes = create_aggregate_plan(
+            vec![measure],
+            vec![],
+            vec![],
+            vec![agg_extension(0, "last_value")],
+        );
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)]));
+        let err = crate::substrait::parse_substrait_aggregate(&bytes, schema, &session_state())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(message), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_parse_distinct_count_requires_argument() {
+        let mut measure = count_star_measure(0);
+        measure.measure.as_mut().unwrap().invocation = AggregationInvocation::Distinct as i32;
+        let bytes = create_aggregate_plan(
+            vec![measure],
+            vec![],
+            vec![],
+            vec![agg_extension(0, "count")],
+        );
+        let err = crate::substrait::parse_substrait_aggregate(
+            &bytes,
+            Arc::new(Schema::empty()),
+            &session_state(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, lance_core::Error::InvalidInput { .. }),
+            "{err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("DISTINCT aggregate requires an argument"),
+            "{err}"
         );
     }
 

@@ -3,6 +3,10 @@
 
 from __future__ import annotations
 
+import datetime
+import decimal
+import itertools
+import math
 from dataclasses import dataclass
 from functools import singledispatch
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Optional, Union
@@ -62,9 +66,15 @@ def _casting_recordbatch_iter(
         if not isinstance(batch, pa.RecordBatch):
             raise TypeError(f"Expected RecordBatch, got {type(batch)}")
         if batch.schema != schema:
+            table = pa.Table.from_batches([batch])
+            if table.column_names != schema.names and sorted(
+                table.column_names
+            ) == sorted(schema.names):
+                # Table.cast matches fields by position, so line them up by name.
+                table = table.select(schema.names)
             try:
                 # RecordBatch doesn't have a cast method, but table does.
-                cast = pa.Table.from_batches([batch]).cast(schema).to_batches()
+                cast = table.cast(schema).to_batches()
                 # An empty batch can come back as no batches at all.
                 batch = cast[0] if cast else pa.RecordBatch.from_pylist([], schema)
             except pa.lib.ArrowInvalid:
@@ -255,13 +265,32 @@ def _dict_source(data_obj: dict[str, object], schema=None) -> _WriteSource:
     if _check_for_hugging_face(data_obj):
         _coerce_source.register(type(data_obj), _hugging_face_source)
         return _hugging_face_source(data_obj, schema)
-    batch = pa.RecordBatch.from_pydict(data_obj, schema=schema)
-    return _coerce_source(batch)
+    return _coerce_source(pa.Table.from_pydict(data_obj, schema=schema))
+
+
+def _fill_missing_keys(rows: list[object]) -> list[object]:
+    # Arrow infers columns from the first row only, dropping keys that appear later.
+    if not all(isinstance(row, dict) for row in rows):
+        return rows
+    keys = dict.fromkeys(key for row in rows for key in row)
+    if all(len(row) == len(keys) for row in rows):
+        return rows
+    # Arrow fills absent values with null once the first row names every column.
+    # Keep the existing get() behavior for custom mappings.
+    if type(rows) is list and all(type(row) is dict for row in rows):
+        if len(rows[0]) == len(keys):
+            return rows
+        result = rows.copy()
+        result[0] = keys | rows[0]
+        return result
+    return [{key: row.get(key) for key in keys} for row in rows]
 
 
 @_coerce_source.register(list)
 def _list_source(data_obj: list[object], schema=None) -> _WriteSource:
     if data_obj and isinstance(data_obj[0], dict):
+        if schema is None:
+            data_obj = _fill_missing_keys(data_obj)
         batch = pa.RecordBatch.from_pylist(data_obj, schema=schema)
         return _coerce_source(batch)
     if data_obj and _is_pydantic_base_model(data_obj[0]):
@@ -331,21 +360,193 @@ def _hugging_face_source(data_obj, schema=None) -> _WriteSource:
             "`write_dataset`. "
         )
     if isinstance(data_obj, hf_datasets.IterableDataset):
-        if schema is None:
-            schema = data_obj.features.arrow_schema
+        rows = iter(_undecoded_iterable(data_obj))
 
-        def batch_iter():
+        def batch_iter(batch_schema, inferred=False):
             # Callers can supply their own reader to control the batch size.
-            for dict_batch in data_obj.iter(batch_size=1000):
-                yield pa.RecordBatch.from_pydict(dict_batch, schema=schema)
+            while batch := list(itertools.islice(rows, 1000)):
+                if batch_schema is None:
+                    # The first batch sets the schema, and is checked against it
+                    # like the rest: Arrow infers one type for a column and
+                    # converts every value to it.
+                    batch_schema = pa.RecordBatch.from_pylist(
+                        _fill_missing_keys(batch)
+                    ).schema
+                    inferred = True
+                if inferred:
+                    yield _conform_to_inferred_schema(batch, batch_schema)
+                    continue
+                yield pa.RecordBatch.from_pylist(batch, schema=batch_schema)
 
+        if schema is None and data_obj.features is not None:
+            schema = data_obj.features.arrow_schema
+        if schema is None:
+            # Generators without declared features, and maps that change the
+            # columns, only reveal their schema in the data.
+            batches = batch_iter(None)
+            first = next(batches, None)
+            if first is None:
+                raise ValueError(
+                    "Cannot infer the schema of an empty Hugging Face "
+                    "IterableDataset without features; pass a schema"
+                )
+            schema = first.schema
+            batches = itertools.chain([first], batch_iter(schema, inferred=True))
+        else:
+            batches = batch_iter(schema)
         return _WriteSource.from_reader(
-            pa.RecordBatchReader.from_batches(schema, batch_iter())
+            pa.RecordBatchReader.from_batches(schema, batches)
         )
     raise TypeError(
         f"Unknown HuggingFace dataset type: {type(data_obj)}. "
         "Please provide a single Dataset or DatasetDict."
     )
+
+
+def _conform_to_inferred_schema(rows: list[dict[str, Any]], schema: pa.Schema):
+    """Convert rows to the schema the first 1000 rows inferred, without losing data.
+
+    Converting a value to a column type can change it without an error: Arrow
+    drops struct fields the type lacks, ``1.5`` becomes ``1`` in an integer
+    column, a timestamp loses its time of day in a date column, and ``1e40``
+    becomes ``inf`` in a float32 column. Compare every converted value with the
+    row's own value, and fail if a field was dropped or a value changed.
+    """
+    new = list(dict.fromkeys(k for row in rows for k in row if k not in schema.names))
+    columns = []
+    unfit = None
+    for field in schema:
+        values = [row.get(field.name) for row in rows]
+        try:
+            column = pa.array(values, type=field.type)
+        except (pa.ArrowInvalid, pa.ArrowTypeError, pa.ArrowNotImplementedError):
+            # Arrow converts some values, such as a date for a timestamp
+            # column, only by casting their own inferred type.
+            try:
+                column = pa.array(values).cast(field.type)
+            except (
+                pa.ArrowInvalid,
+                pa.ArrowTypeError,
+                pa.ArrowNotImplementedError,
+            ) as e:
+                raise _unfit_column_error(field) from e
+        changed = []
+        for value, converted in zip(values, column.to_pylist()):
+            _find_changes(value, converted, field.name, new, changed)
+        if changed and unfit is None:
+            unfit = field
+        columns.append(column)
+    if new:
+        raise ValueError(
+            f"Hugging Face IterableDataset rows gained fields {new} that the "
+            "schema inferred from the first 1000 rows does not have; pass a "
+            "schema or declare the dataset's features"
+        )
+    if unfit is not None:
+        raise _unfit_column_error(unfit)
+    return pa.RecordBatch.from_arrays(columns, schema=schema)
+
+
+def _unfit_column_error(field: pa.Field) -> ValueError:
+    return ValueError(
+        f"Hugging Face IterableDataset column {field.name!r} has values that do "
+        f"not fit its type {field.type}, which the first 1000 rows inferred; "
+        "pass a schema or declare the dataset's features"
+    )
+
+
+def _find_changes(value, converted, path: str, dropped: list, changed: list):
+    """Record where ``converted`` lost a field or a value of ``value``.
+
+    ``value`` is a row's own Python value and ``converted`` the same value read
+    back from its column. A struct may be written as a tuple, a dict, or a
+    sequence of fields; widening an int to a float or a date to a timestamp
+    keeps the value.
+    """
+    if hasattr(value, "tolist") and type(value).__module__ == "numpy":
+        value = value.tolist()
+    if value is None or converted is None:
+        if value is not converted:
+            changed.append(path)
+        return
+    if isinstance(value, dict):
+        if isinstance(converted, dict):
+            for key, item in value.items():
+                if key in converted:
+                    _find_changes(
+                        item, converted[key], f"{path}.{key}", dropped, changed
+                    )
+                elif f"{path}.{key}" not in dropped:
+                    dropped.append(f"{path}.{key}")
+            return
+        value = list(value.items())
+    if isinstance(value, (list, tuple)):
+        if isinstance(converted, dict):
+            if len(value) != len(converted):
+                changed.append(path)
+                return
+            for item, (key, new_item) in zip(value, converted.items()):
+                _find_changes(item, new_item, f"{path}.{key}", dropped, changed)
+        elif isinstance(converted, (list, tuple)) and len(value) == len(converted):
+            for item, new_item in zip(value, converted):
+                _find_changes(item, new_item, f"{path}[]", dropped, changed)
+        else:
+            changed.append(path)
+        return
+    if not _same_scalar(value, converted):
+        changed.append(path)
+
+
+def _same_scalar(value, converted) -> bool:
+    if isinstance(value, bool) or isinstance(converted, bool):
+        return type(value) is type(converted) and value == converted
+    if isinstance(value, _NUMBERS) and isinstance(converted, _NUMBERS):
+        if isinstance(value, float) and math.isnan(value):
+            return isinstance(converted, float) and math.isnan(converted)
+        return value == converted
+    if isinstance(value, datetime.datetime) or isinstance(converted, datetime.datetime):
+        if type(value) is datetime.date:
+            return (
+                converted.tzinfo is None
+                and converted.time() == datetime.time()
+                and converted.date() == value
+            )
+        return isinstance(value, datetime.datetime) and value == converted
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return isinstance(converted, bytes) and bytes(value) == converted
+    return type(value) is type(converted) and value == converted
+
+
+_NUMBERS = (int, float, decimal.Decimal)
+
+
+def _undecoded_iterable(data_obj):
+    """Return ``data_obj`` with media decoding turned off.
+
+    Decoded features such as ``Image`` become objects (``PIL.Image``) that
+    Arrow cannot convert back, so iterate their stored ``{bytes, path}``
+    form instead. The copy keeps the epoch and any checkpoint loaded with
+    ``load_state_dict``, so a resumed write starts where the dataset would.
+    """
+    from datasets.features.features import require_decoding
+
+    features = data_obj.features
+    if features is None or not require_decoding(features):
+        return data_obj
+    undecoded = data_obj.decode(False)
+    undecoded.set_epoch(data_obj.epoch)
+    state = data_obj._starting_state_dict
+    if state is not None:
+        if type(undecoded._ex_iterable) is not type(data_obj._ex_iterable):
+            # The checkpoint was taken through a decoding step that the
+            # undecoded copy does not have, so it cannot be resumed there.
+            raise ValueError(
+                "Cannot write a resumed Hugging Face IterableDataset whose "
+                "media features are decoded in worker threads; call "
+                "decode(False) before load_state_dict"
+            )
+        undecoded.load_state_dict(state)
+    return undecoded
 
 
 def _coerce_reader(

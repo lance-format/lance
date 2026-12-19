@@ -34,8 +34,6 @@ impl MemoryStoreProvider {
             _external_blob_origin: None,
             local_dir_operations: None,
             directory_store: None,
-            table_scope: None,
-            hf_revision_can_change: false,
             local_fsync: false,
             scheme: String::from("memory"),
             block_size,
@@ -53,6 +51,7 @@ impl MemoryStoreProvider {
             // the directory does.
             paginated_lister: None,
             native_s3_lister_backend: None,
+            builtin_physical_store: None,
             commit_handler_type: None,
         })
     }

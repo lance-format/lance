@@ -91,16 +91,6 @@ public class RestAdapter implements Closeable, AutoCloseable {
   }
 
   /**
-   * Creates a new REST adapter with the given backend namespace.
-   *
-   * @param namespaceImpl The namespace implementation type (e.g., "dir" for DirectoryNamespace)
-   * @param backendConfig Configuration properties for the backend namespace
-   * @param host Host to bind the server to, or null for default (127.0.0.1)
-   * @param port Port to bind the server to. Use 0 to let the OS assign an available port, or null
-   *     for default (2333).
-   */
-
-  /**
    * Start the REST server in the background.
    *
    * <p>This method returns immediately after starting the server. The server runs in a background

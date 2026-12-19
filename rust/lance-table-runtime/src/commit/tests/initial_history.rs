@@ -5,12 +5,12 @@ use std::fs::{self, File};
 use std::path::{Path as FsPath, PathBuf};
 use std::process::{Child, Command};
 
-use lance_io::object_store::ObjectStoreParams;
+use lance_table::feature_flags::FLAG_TABLE_UUID;
 use lance_table::io::commit::InitialManifestPublication;
 
 use super::publication::{PauseNewHistory, create_local, initial_batch};
 use super::*;
-use crate::{InsertBuilder, TableBuilder, WriteMode, WriteParams};
+use crate::{InsertBuilder, WriteMode, WriteParams};
 
 async fn wait_until(mut ready: impl FnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -38,11 +38,6 @@ fn attached_manifest_count(path: &FsPath) -> usize {
 
 async fn read_winner(uri: &str, version: u64, expected: &[i32]) -> Table {
     let table = Table::open(uri).await.unwrap();
-    assert_winner(&table, version, expected).await;
-    table
-}
-
-async fn assert_winner(table: &Table, version: u64, expected: &[i32]) {
     assert_eq!(table.version_id(), version);
     assert_eq!(table.count_rows().await.unwrap(), expected.len());
     let indices = (0..expected.len() as u64).collect::<Vec<_>>();
@@ -54,6 +49,7 @@ async fn assert_winner(table: &Table, version: u64, expected: &[i32]) {
         .downcast_ref::<Int32Array>()
         .unwrap();
     assert_eq!(column.values().as_ref(), expected);
+    table
 }
 
 #[rstest::rstest]
@@ -86,6 +82,7 @@ async fn local_initial_transaction_retry(
         let uri = uri.to_owned();
         let task = tokio::spawn(async move {
             CommitBuilder::new(uri.as_str())
+                .enable_table_uuid(true)
                 .enable_v2_manifest_paths(use_v2)
                 .execute_with_lifecycle(transaction, Some(hook.as_ref()))
                 .await
@@ -106,6 +103,10 @@ async fn local_initial_transaction_retry(
     );
     assert_eq!(attached_manifest_count(directory.path()), 1);
     let reopened = read_winner(uri, 1, &[11]).await;
+    let table_uuid = winner.manifest().table_uuid.unwrap();
+    assert_ne!(winner.manifest().writer_feature_flags & FLAG_TABLE_UUID, 0);
+    assert_eq!(retry.manifest().table_uuid, Some(table_uuid));
+    assert_eq!(reopened.manifest().table_uuid, Some(table_uuid));
     assert_eq!(reopened.manifest().transaction_section.is_none(), spilled);
     assert_eq!(
         reopened.read_transaction().await.unwrap().unwrap().uuid,
@@ -222,12 +223,7 @@ async fn local_initial_history_can_begin_at_clone_version(#[case] clone_wins: bo
     if clone_wins {
         clone_process.finish("published 2");
         create_process.finish("conflict");
-        let winner = TableBuilder::from_uri(uri)
-            .with_base_store_params(source_uri, ObjectStoreParams::default())
-            .load()
-            .await
-            .unwrap();
-        assert_winner(&winner, 2, &[11, 22]).await;
+        read_winner(uri, 2, &[11, 22]).await;
     } else {
         create_process.finish("published 1");
         clone_process.finish("conflict");
@@ -454,13 +450,23 @@ impl CommitHandler for AlternateSchemeThenConflict {
     }
 }
 
+#[rstest::rstest]
+#[case::alternate_scheme(Arc::new(AlternateSchemeThenConflict), false)]
+#[case::missing_table_uuid(Arc::new(ConflictHandler {
+    conflict: InjectedConflict::MissingTableUuid,
+    ..Default::default()
+}), true)]
 #[tokio::test]
-async fn local_initial_custom_conflict_keeps_the_published_files() {
+async fn local_initial_custom_conflict_keeps_the_published_files(
+    #[case] handler: Arc<dyn CommitHandler>,
+    #[case] missing_uuid: bool,
+) {
     let directory = tempfile::tempdir().unwrap();
     let uri = directory.path().to_str().unwrap();
     let error = InsertBuilder::new(uri)
         .with_params(&WriteParams {
-            commit_handler: Some(Arc::new(AlternateSchemeThenConflict)),
+            commit_handler: Some(handler),
+            enable_table_uuid: missing_uuid,
             enable_v2_manifest_paths: true,
             ..Default::default()
         })
@@ -468,8 +474,13 @@ async fn local_initial_custom_conflict_keeps_the_published_files() {
         .await
         .unwrap_err();
     assert!(error.is_commit_status_unknown(), "{error}");
-    let reopened = read_winner(uri, 1, &[11]).await;
-    assert!(reopened.read_transaction().await.unwrap().is_some());
+    if missing_uuid {
+        let error = Table::open(uri).await.unwrap_err();
+        assert!(error.to_string().contains("table_uuid"), "{error}");
+    } else {
+        let reopened = read_winner(uri, 1, &[11]).await;
+        assert!(reopened.read_transaction().await.unwrap().is_some());
+    }
     assert_eq!(attached_manifest_count(directory.path()), 1);
     assert_eq!(
         fs::read_dir(directory.path().join("_transactions"))

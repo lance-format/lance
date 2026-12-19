@@ -20,6 +20,7 @@ import org.lance.index.IndexType;
 import org.lance.index.vector.VectorIndexParams;
 import org.lance.merge.MergeInsertParams;
 import org.lance.merge.MergeInsertResult;
+import org.lance.schema.LanceSchema;
 
 import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.c.Data;
@@ -31,11 +32,13 @@ import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.complex.FixedSizeListVector;
+import org.apache.arrow.vector.complex.StructVector;
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.apache.arrow.vector.ipc.ArrowStreamWriter;
 import org.apache.arrow.vector.types.FloatingPointPrecision;
 import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.DictionaryEncoding;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
@@ -260,6 +263,67 @@ public class MemWalTest {
   }
 
   @Test
+  void testShardingEvaluatorStructChild() throws Exception {
+    ArrowType.Int int32 = new ArrowType.Int(32, true);
+    Field key =
+        new Field("key", new FieldType(true, int32, null, Map.of("lance:field_id", "7")), null);
+    Field parent =
+        new Field(
+            "s",
+            new FieldType(true, ArrowType.Struct.INSTANCE, null, Map.of("lance:field_id", "3")),
+            List.of(key));
+    Field region =
+        new Field("region", new FieldType(true, int32, null, Map.of("lance:field_id", "1")), null);
+    LanceSchema table =
+        LanceSchema.fromArrowSchemaWithFieldIds(new Schema(List.of(parent, region)));
+    ShardingSpec spec =
+        new ShardingSpec(
+            1,
+            List.of(
+                new ShardingField("value", List.of(7), "identity", null, "int32", Map.of()),
+                new ShardingField(
+                    "bucket", List.of(7), "bucket", null, "int32", Map.of("num_buckets", "8")),
+                new ShardingField("region", List.of(1), "identity", null, "int32", Map.of())));
+
+    // The input has an unrelated top-level column with the same dotted name.
+    Schema input =
+        new Schema(
+            List.of(
+                table.asArrowSchema().findField("s"),
+                Field.nullable("region", int32),
+                Field.nullable("s.key", int32)));
+    try (BufferAllocator allocator = new RootAllocator();
+        VectorSchemaRoot root = VectorSchemaRoot.create(input, allocator)) {
+      root.allocateNew();
+      StructVector s = (StructVector) root.getVector("s");
+      IntVector child = s.getChild("key", IntVector.class);
+      s.setIndexDefined(0);
+      child.setSafe(0, 1);
+      s.setNull(1);
+      child.setSafe(1, 2);
+      IntVector regions = (IntVector) root.getVector("region");
+      regions.setSafe(0, 10);
+      regions.setSafe(1, 20);
+      IntVector literal = (IntVector) root.getVector("s.key");
+      literal.setSafe(0, 98);
+      literal.setSafe(1, 99);
+      root.setRowCount(2);
+
+      try (ArrowReader reader = ShardingEvaluator.evaluate(allocator, root, spec, table)) {
+        assertTrue(reader.loadNextBatch());
+        VectorSchemaRoot result = reader.getVectorSchemaRoot();
+        IntVector values = (IntVector) result.getVector("value");
+        IntVector buckets = (IntVector) result.getVector("bucket");
+        assertEquals(1, values.get(0));
+        assertTrue(values.isNull(1));
+        assertEquals(2, buckets.get(0));
+        assertEquals(0, buckets.get(1));
+        assertEquals(20, ((IntVector) result.getVector("region")).get(1));
+      }
+    }
+  }
+
+  @Test
   void testShardingEvaluatorBucketAndIdentity(@TempDir Path tempDir) throws Exception {
     String path = tempDir.resolve("append_only").toString();
     try (BufferAllocator allocator = new RootAllocator();
@@ -360,13 +424,24 @@ public class MemWalTest {
     String shardId = UUID.randomUUID().toString();
     try (BufferAllocator allocator = new RootAllocator();
         Dataset dataset = writeLookupDataset(allocator, path, new long[] {0}, "base")) {
-      dataset.initializeMemWal(new InitializeMemWalParams());
+      dataset.initializeMemWal(
+          new InitializeMemWalParams()
+              .withWriterConfigDefaults(new ShardWriterConfig().withMaxMemtableRows(1)));
+
+      try (ShardWriter writer = dataset.memWalWriter(shardId);
+          VectorSchemaRoot root = lookupRoot(allocator, new long[] {1, 2}, "writer");
+          ArrowReader reader = toReader(allocator, root)) {
+        IllegalArgumentException error =
+            assertThrows(IllegalArgumentException.class, () -> writer.put(reader));
+        assertTrue(error.getMessage().contains("max_memtable_rows=1"));
+      }
 
       ShardWriterConfig config =
           new ShardWriterConfig()
               .withDurableWrite(true)
               .withMaxWalBufferSize(1)
               .withMaxWalFlushIntervalMs(10)
+              .withMaxMemtableRows(100_000)
               .withMaxMemtableBatches(1);
 
       try (ShardWriter writer = dataset.memWalWriter(shardId, config)) {
@@ -479,6 +554,30 @@ public class MemWalTest {
           ArrowReader reader = scanner.scanBatches()) {
         Map<Long, String> byId = readByName(reader);
         assertEquals(2, byId.size(), "Offset-only LSM scan should not require a limit");
+      }
+    }
+  }
+
+  @Test
+  void testPointLookupDictionarySchema(@TempDir Path tempDir) throws Exception {
+    DictionaryEncoding encoding = new DictionaryEncoding(0, false, new ArrowType.Int(16, true));
+    Field name = new Field("name", new FieldType(true, ArrowType.Utf8.INSTANCE, encoding), null);
+    Schema schema = new Schema(List.of(LOOKUP_SCHEMA.findField("id"), name));
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset =
+            Dataset.write()
+                .allocator(allocator)
+                .uri(tempDir.resolve("base").toString())
+                .schema(schema)
+                .execute();
+        BigIntVector key = new BigIntVector("id", allocator)) {
+      dataset.initializeMemWal(new InitializeMemWalParams());
+      key.setSafe(0, 1L);
+      key.setValueCount(1);
+      try (LsmPointLookupPlanner planner = new LsmPointLookupPlanner(dataset, List.of());
+          ExecutionPlan plan = planner.planLookup(key)) {
+        assertEquals(name, plan.datasetSchema().findField("name"));
+        assertEquals(name, plan.schema().findField("name"));
       }
     }
   }

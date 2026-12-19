@@ -45,10 +45,6 @@ impl std::fmt::Debug for DatasetBuilder {
 
 impl DatasetBuilder {
     /// Build an opener for a Lance dataset URI or local path.
-    ///
-    /// A physical branch URI limits primary reads to that prefix. To open a
-    /// branch with access to inherited files and table refs, supply the table
-    /// root URI and select the branch with [`Self::with_branch`].
     pub fn from_uri<T: AsRef<str>>(table_uri: T) -> Self {
         Self::from_table_builder(TableBuilder::from_uri(table_uri))
     }
@@ -210,9 +206,7 @@ impl DatasetBuilder {
 
     /// Use a serialized manifest instead of loading it from the object store.
     ///
-    /// This is common when transferring a dataset across IPC boundaries. To
-    /// restore table-wide access for a branch, supply the table root URI and
-    /// select the branch with [`Self::with_branch`].
+    /// This is common when transferring a dataset across IPC boundaries.
     pub fn with_serialized_manifest(mut self, manifest: &[u8]) -> Result<Self> {
         self.table = self.table.with_serialized_manifest(manifest)?;
         Ok(self)
@@ -337,11 +331,13 @@ impl DatasetBuilder {
         self
     }
 
-    /// Authorize registered bases below a storage URI prefix.
+    /// Set runtime-only object store params for a registered base path or URI prefix.
     ///
-    /// The most specific matching prefix supplies the base's independent store
-    /// configuration. Matching uses whole path components and the storage
-    /// authority, including the revision for `hf://` locations.
+    /// These params are not persisted in the manifest. They are matched by
+    /// exact URI or longest matching URI prefix (within the same canonical
+    /// scheme and storage authority) whenever the dataset resolves a base
+    /// store, taking precedence over primary store reuse and `base_<id>.<key>`
+    /// storage options.
     pub fn with_base_store_params(
         mut self,
         base_path: impl AsRef<str>,
@@ -351,14 +347,10 @@ impl DatasetBuilder {
         self
     }
 
-    /// Allow legacy storage references from a trusted table.
-    /// Prefer [`Self::with_base_store_params`] for specific registered bases.
+    /// Allow reading unregistered External Blobs (`base_id = 0`) and ungranted
+    /// cross-store registered bases for trusted legacy tables.
     ///
-    /// ```
-    /// use lance::dataset::builder::DatasetBuilder;
-    /// let builder = DatasetBuilder::from_uri("./legacy.lance")
-    ///     .with_allow_external_blob_outside_bases(true);
-    /// ```
+    /// Defaults to `false`. Independent of [`WriteParams::allow_external_blob_outside_bases`].
     pub fn with_allow_external_blob_outside_bases(mut self, allow: bool) -> Self {
         self.table = self.table.with_allow_external_blob_outside_bases(allow);
         self
@@ -382,7 +374,10 @@ impl DatasetBuilder {
         if let Some(file_reader_options) = read_params.file_reader_options {
             self.table = self.table.with_file_reader_options(file_reader_options);
         }
-        self.with_allow_external_blob_outside_bases(read_params.allow_external_blob_outside_bases)
+        if read_params.allow_external_blob_outside_bases {
+            self.table = self.table.with_allow_external_blob_outside_bases(true);
+        }
+        self
     }
 
     /// Set options based on [WriteParams].
@@ -390,11 +385,13 @@ impl DatasetBuilder {
         if let Some(options) = write_params.store_params {
             self.table = self.table.with_store_params(options);
         }
+        if let Some(base_store_params) = write_params.base_store_params {
+            for (base_path, store_params) in base_store_params {
+                self.table = self.table.with_base_store_params(base_path, store_params);
+            }
+        }
         if let Some(commit_handler) = write_params.commit_handler {
             self.table = self.table.with_commit_handler(commit_handler);
-        }
-        for (prefix, params) in write_params.base_store_params.into_iter().flatten() {
-            self.table = self.table.with_base_store_params(prefix, params);
         }
         self
     }
@@ -481,6 +478,7 @@ impl DatasetBuilder {
             commit_handler,
             store_params,
             base_store_params,
+            false,
         )
         .await?;
         Ok(Dataset::from_table(table, session))

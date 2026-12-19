@@ -3595,11 +3595,19 @@ mod tests {
                 true,
             ),
             (
-                "boolean",
+                "single_clause_boolean",
                 FullTextSearchQuery::new_query(FtsQuery::Boolean(BooleanQuery::new([(
                     Occur::Must,
                     FtsQuery::Match(text("hello")),
                 )]))),
+                true,
+            ),
+            (
+                "boolean",
+                FullTextSearchQuery::new_query(FtsQuery::Boolean(BooleanQuery::new([
+                    (Occur::Must, FtsQuery::Match(text("hello"))),
+                    (Occur::Must, FtsQuery::Match(text("world"))),
+                ]))),
                 false,
             ),
             // Two target columns, each with its own segments: every excluded

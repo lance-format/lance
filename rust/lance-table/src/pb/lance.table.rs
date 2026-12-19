@@ -933,6 +933,8 @@ pub struct Manifest {
     ///    A writer must preserve the word on every segment it carries forward, and
     ///    must leave alone every segment whose declared flags it does not
     ///    recognize.
+    /// * 1 << 26: table_uuid is present. Writers must preserve the UUID across
+    ///    versions and branches. This bit must never be set in reader_feature_flags.
     #[prost(uint64, tag = "10")]
     pub writer_feature_flags: u64,
     /// Highest fragment id ever allocated or reserved in this lineage.
@@ -1027,6 +1029,7 @@ pub struct Manifest {
     pub max_allocated_field_id: ::core::option::Option<i32>,
     /// Immutable definitions referenced by fragment and index segment clustering_id.
     /// IDs are unique and non-zero. Keep every referenced definition in this snapshot.
+    /// Allocating the first definition activates non-reusable field IDs in the same commit.
     /// Requires writer flag 1 << 17; no clustering reader flag.
     #[prost(message, repeated, tag = "25")]
     pub clustering: ::prost::alloc::vec::Vec<Clustering>,
@@ -1034,8 +1037,16 @@ pub struct Manifest {
     /// Allocate max_clustering_id + 1 and update this value in the same commit.
     /// Never decreases, including after definition removal or restore.
     /// u32::MAX exhausts the ID space. A nonzero value requires FLAG_OBJECT_METADATA.
+    /// A manifest with a nonzero value must also set max_allocated_field_id and
+    /// FLAG_NON_REUSABLE_FIELD_IDS, even after all definitions have been removed.
     #[prost(uint32, tag = "26")]
     pub max_clustering_id: u32,
+    /// Optional identity shared by all versions and branches. Absent by default.
+    /// When enabled at creation, generate a random UUID and set writer bit 26.
+    /// Independent clones of an enabled table generate their own random UUID.
+    /// This field must be present if and only if writer bit 26 is set.
+    #[prost(message, optional, tag = "27")]
+    pub table_uuid: ::core::option::Option<Uuid>,
 }
 /// Nested message and enum types in `Manifest`.
 pub mod manifest {
@@ -1303,8 +1314,7 @@ pub struct IndexMetadata {
     ///
     /// Requires flag 1 << 20 (FLAG_LOCAL_FRAGMENT_ALIASES) in both reader and
     /// writer feature flags while nonempty. Both bits are cleared when no
-    /// retained segment has a nonempty map. Reserved until readers and index
-    /// maintenance support aliases.
+    /// retained segment has a nonempty map.
     #[prost(map = "uint32, uint32", tag = "14")]
     pub local_fragment_aliases: ::std::collections::HashMap<u32, u32>,
     /// Capabilities a client must implement to use this index segment, as a
@@ -1717,6 +1727,25 @@ pub struct SsTable {
     /// Absent also on a table with no primary key.
     #[prost(uint64, optional, tag = "5")]
     pub primary_key_bytes: ::core::option::Option<u64>,
+    /// Earliest write wall-clock time covered by this SSTable, in UTC
+    /// milliseconds since the Unix epoch.
+    ///
+    /// Recorded from the writer's clock on the MemTable's first write, or
+    /// recovered from the oldest replayed WAL entry after a crash. Base-table
+    /// cleanup uses this timestamp to protect uncompacted managed blobs under
+    /// `_blobs/`.
+    ///
+    /// Absent on an SSTable written before this field existed; cleanup treats an
+    /// absent value on a live SSTable conservatively and skips `_blobs/` orphan
+    /// collection for that run.
+    #[prost(int64, optional, tag = "6")]
+    pub oldest_write_millis: ::core::option::Option<i64>,
+    /// Total payload size of out-of-line blob values (managed blobs or legacy
+    /// sidecars) referenced by this SSTable, summed over every row in
+    /// `physical_rows`. Absent when the SSTable has no out-of-line blobs or
+    /// predates this field.
+    #[prost(uint64, optional, tag = "7")]
+    pub blob_bytes: ::core::option::Option<u64>,
 }
 impl ::prost::Name for SsTable {
     const NAME: &'static str = "SsTable";

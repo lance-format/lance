@@ -4,12 +4,14 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
 use lance_io::object_store::{
-    EXPIRES_AT_MILLIS_KEY, ObjectStore, ObjectStoreParams, ObjectStoreRegistry,
-    parse_base_scoped_key, uri_to_url,
+    EXPIRES_AT_MILLIS_KEY, OBJECT_STORE_CACHE_PRUNE_THRESHOLD_OPTION, ObjectStore,
+    ObjectStoreParams, ObjectStoreRegistry, REFRESH_OFFSET_MILLIS_KEY, parse_base_scoped_key,
+    uri_to_url,
 };
 use lance_namespace::LanceNamespace;
 use lance_namespace::models::{
@@ -18,9 +20,9 @@ use lance_namespace::models::{
 };
 use lance_table::io::commit::external_manifest::ExternalManifestStore;
 use lance_table::io::commit::{
-    ManifestLocation, ManifestNamingScheme, VersionTagResolver, VersionTags,
+    ManifestLocation, ManifestNamingScheme, VersionTagResolver, VersionTags, VersionTimestamps,
 };
-use lance_table::io::manifest::read_manifest;
+use lance_table::io::manifest::{read_manifest, read_manifest_with_size};
 use object_store::path::Path;
 use object_store::{ObjectStore as OSObjectStore, ObjectStoreExt};
 use url::{Position, Url};
@@ -62,6 +64,7 @@ pub struct LanceNamespaceExternalManifestStore {
     /// trait methods receive is resolved against this to derive which branch a
     /// request targets, so a single store serves every branch of the table.
     table_root: Path,
+    caller_option_keys: HashSet<String>,
 }
 
 impl LanceNamespaceExternalManifestStore {
@@ -74,6 +77,7 @@ impl LanceNamespaceExternalManifestStore {
             namespace_client,
             table_id,
             table_root,
+            caller_option_keys: HashSet::new(),
         }
     }
 
@@ -89,6 +93,21 @@ impl LanceNamespaceExternalManifestStore {
             table_uri,
         )?;
         Ok(Self::new(namespace_client, table_id, table_root))
+    }
+
+    /// Record keys supplied only by the caller before merging namespace options.
+    /// Timestamp reads can then preserve them while checking for a moved table.
+    ///
+    /// ```
+    /// # use lance_table_runtime::namespace_manifest::LanceNamespaceExternalManifestStore;
+    /// # fn example(store: LanceNamespaceExternalManifestStore) {
+    /// let store = store.with_caller_option_keys(["endpoint".to_owned()].into());
+    /// # }
+    /// ```
+    #[doc(hidden)]
+    pub fn with_caller_option_keys(mut self, keys: HashSet<String>) -> Self {
+        self.caller_option_keys = keys;
+        self
     }
 
     /// Derive the branch targeted by `base` (the table root for main, or a
@@ -158,6 +177,123 @@ impl LanceNamespaceExternalManifestStore {
             })?);
         }
         Ok(location)
+    }
+
+    async fn check_table_location(
+        &self,
+        table_uri: &str,
+        object_store: &ObjectStore,
+        registry: &ObjectStoreRegistry,
+        store_params: Option<&ObjectStoreParams>,
+        caller_keys: Option<&HashSet<String>>,
+    ) -> Result<()> {
+        let table = self
+            .namespace_client
+            .describe_table(DescribeTableRequest {
+                id: Some(self.table_id.clone()),
+                vend_credentials: Some(true),
+                ..Default::default()
+            })
+            .await?;
+        let location = table.location.ok_or_else(|| {
+            Error::invalid_input(format!(
+                "Namespace returned no location for table {:?}",
+                self.table_id
+            ))
+        })?;
+        let url = uri_to_url(&location)?;
+        let provider = registry.get_provider(url.scheme()).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "Cannot verify namespace table location for scheme {}",
+                url.scheme()
+            ))
+        })?;
+        let opened_options = store_params.and_then(ObjectStoreParams::storage_options);
+        let mut storage_options = table.storage_options;
+        if let (Some(keys), Some(opened)) = (caller_keys, opened_options) {
+            for (key, value) in opened {
+                if keys.contains(key) || is_client_tuning(key, object_store) {
+                    storage_options
+                        .get_or_insert_with(HashMap::new)
+                        .entry(key.clone())
+                        .or_insert_with(|| value.clone());
+                }
+            }
+        }
+        let current = storage_options.as_ref();
+        let empty = HashMap::new();
+        if retention_location(&url) != retention_location(&uri_to_url(table_uri)?)
+            || provider.extract_path(&url)? != self.table_root
+            || !retention_options_match(
+                url.scheme(),
+                opened_options.unwrap_or(&empty),
+                current.unwrap_or(&empty),
+            )
+            || provider.calculate_object_store_prefix(&url, current)? != object_store.store_prefix
+        {
+            return Err(Error::invalid_input(format!(
+                "Namespace table {:?} no longer refers to the opened location",
+                self.table_id
+            )));
+        }
+        Ok(())
+    }
+
+    async fn registered_timestamp(
+        &self,
+        base: &Path,
+        branch: Option<&str>,
+        store: &ObjectStore,
+        record: TableVersion,
+    ) -> Result<DateTime<Utc>> {
+        let version = record.version as u64;
+        let mut location = Self::manifest_location(version, record)?;
+        // Outside the table root the path alone cannot tie this object to the
+        // opened table. Confirm it against the branch's exact registration.
+        if !location.path.prefix_matches(&self.table_root) {
+            let exact = self.describe_version(base.as_ref(), version).await?;
+            if exact.version as u64 != version
+                || Path::parse(&exact.manifest_path)? != location.path
+            {
+                return Err(Error::invalid_input(format!(
+                    "Listed manifest {} does not match version {version} for {base}",
+                    location.path
+                )));
+            }
+        }
+        if location.path.extension() != Some("manifest") {
+            return Err(Error::invalid_input(format!(
+                "Expected a committed manifest for version {version} on {base}, got {}",
+                location.path
+            )));
+        }
+        // As-of is read-only. Never run the staged-manifest finalizer. Only a
+        // canonical key can move to its counterpart during a naming migration.
+        let (manifest, size) =
+            match read_manifest_with_size(store, &location.path, location.size).await {
+                Err(e) if e.is_not_found() => {
+                    let alternate = match location.naming_scheme {
+                        ManifestNamingScheme::V1 => ManifestNamingScheme::V2,
+                        ManifestNamingScheme::V2 => ManifestNamingScheme::V1,
+                    };
+                    if location.path != location.naming_scheme.manifest_path(base, version) {
+                        return Err(e);
+                    }
+                    location.path = alternate.manifest_path(base, version);
+                    read_manifest_with_size(store, &location.path, location.size).await?
+                }
+                result => result?,
+            };
+        if manifest.version != version
+            || manifest.branch.as_deref() != branch
+            || location.size.is_some_and(|expected| expected != size)
+        {
+            return Err(Error::invalid_input(format!(
+                "Expected version {version} on branch {branch:?} with size {:?} at {}, found version {} on branch {:?} with size {size}",
+                location.size, location.path, manifest.version, manifest.branch
+            )));
+        }
+        Ok(manifest.timestamp())
     }
 
     async fn tagged_manifest(
@@ -232,6 +368,45 @@ fn retention_location(url: &Url) -> (&str, &str, &str) {
     )
 }
 
+// Explicit handlers can receive an already merged map from a binding. Without
+// provenance, only restore tuning that cannot select a different store. In
+// particular, a missing endpoint, proxy or provider option may be a withdrawal.
+fn is_client_tuning(key: &str, store: &ObjectStore) -> bool {
+    let key = key.to_ascii_lowercase();
+    if matches!(
+        key.as_str(),
+        "local_fsync" | "local_tag_external_coordination"
+    ) {
+        return store.is_local();
+    }
+    matches!(
+        key.as_str(),
+        "scheduler_error_mode"
+            | "download_retry_count"
+            | "client_max_retries"
+            | "client_retry_timeout"
+            | "client_backoff_init_ms"
+            | "client_backoff_max_ms"
+            | "client_backoff_base"
+            | OBJECT_STORE_CACHE_PRUNE_THRESHOLD_OPTION
+            | REFRESH_OFFSET_MILLIS_KEY
+            | "block_size"
+            | "default_content_type"
+            | "user_agent"
+            | "connect_timeout"
+            | "read_timeout"
+            | "timeout"
+            | "pool_idle_timeout"
+            | "pool_max_idle_per_host"
+            | "http1_only"
+            | "http2_only"
+            | "http2_keep_alive_interval"
+            | "http2_keep_alive_timeout"
+            | "http2_keep_alive_while_idle"
+            | "http2_max_frame_size"
+    )
+}
+
 // The URI and store prefix omit provider-specific routing options. Before
 // deletion, require an exact match for the primary store except for credentials
 // that the namespace can rotate. Merging options would hide withdrawals.
@@ -284,6 +459,101 @@ impl VersionTagResolver for LanceNamespaceExternalManifestStore {
         )
     }
 
+    fn versions_derived_from_storage(&self) -> bool {
+        self.namespace_client.versions_derived_from_storage()
+    }
+
+    fn registered_timestamps<'a>(
+        &'a self,
+        base: &'a Path,
+        uri: &'a str,
+        store: &'a ObjectStore,
+        registry: Arc<ObjectStoreRegistry>,
+        params: Option<&'a ObjectStoreParams>,
+    ) -> Option<VersionTimestamps<'a>> {
+        if self.versions_derived_from_storage() {
+            return None;
+        }
+        const PAGE_SIZE: usize = 16;
+        let start = (None::<String>, None, HashSet::<String>::new());
+        let pages = stream::try_unfold(Some(start), move |cursor| {
+            let registry = registry.clone();
+            async move {
+                let Some((token, mut previous, mut skipped)) = cursor else {
+                    return Ok::<_, Error>(None);
+                };
+                let branch = self.branch_for_base(base.as_ref())?;
+                let request = ListTableVersionsRequest {
+                    id: Some(self.table_id.clone()),
+                    branch: branch.clone(),
+                    descending: Some(true),
+                    limit: Some(PAGE_SIZE as i32),
+                    page_token: token.clone(),
+                    ..Default::default()
+                };
+                let mut page = match self.namespace_client.list_table_versions(request).await {
+                    Ok(page) => page,
+                    // Match latest and numbered checkout for a physical branch
+                    // that predates registration. Losing a live cursor is fatal.
+                    Err(e) if token.is_none() && is_chain_not_found(&e) => Default::default(),
+                    Err(e) => return Err(e),
+                };
+                // Validate the binding after each page, including the page
+                // that supplies the selected version.
+                let root = BranchLocation::root_uri(uri, branch.as_deref())?;
+                self.check_table_location(
+                    &root,
+                    store,
+                    &registry,
+                    params,
+                    Some(&self.caller_option_keys),
+                )
+                .await?;
+                let next = page.page_token.filter(|t| !t.is_empty());
+                if next.as_ref().is_some_and(|t| {
+                    Some(t) == token.as_ref() || skipped.contains(t) || page.versions.is_empty()
+                }) {
+                    return Err(Error::invalid_input(format!(
+                        "Version page did not advance for {base}"
+                    )));
+                }
+                page.versions.retain(|record| {
+                    !lance_table::format::is_detached_version(record.version as u64)
+                });
+                for record in &page.versions {
+                    if record.version <= 0 || previous.is_some_and(|v| record.version >= v) {
+                        return Err(Error::invalid_input(format!(
+                            "Expected descending version history for {base}, got version {} after {previous:?}",
+                            record.version
+                        )));
+                    }
+                    previous = Some(record.version);
+                }
+                // Pages with no attached records cannot rely on version order for progress.
+                if page.versions.is_empty() {
+                    skipped.extend(token);
+                } else {
+                    skipped.clear();
+                }
+                let continuation = next.map(|token| (Some(token), previous, skipped));
+                let reads = stream::iter(page.versions)
+                    .map(move |record| {
+                        let branch = branch.clone();
+                        async move {
+                            let version = record.version as u64;
+                            let timestamp = self
+                                .registered_timestamp(base, branch.as_deref(), store, record)
+                                .await;
+                            Ok::<_, Error>((version, timestamp))
+                        }
+                    })
+                    .buffered(store.io_parallelism().min(PAGE_SIZE));
+                Ok(Some((reads, continuation)))
+            }
+        });
+        Some(pages.try_flatten().boxed())
+    }
+
     async fn resolve_version_tags(
         &self,
         table_uri: &str,
@@ -292,45 +562,8 @@ impl VersionTagResolver for LanceNamespaceExternalManifestStore {
         store_params: Option<&ObjectStoreParams>,
         tags: &mut VersionTags,
     ) -> Result<Vec<(String, ManifestLocation)>> {
-        // Reject a visible relocation before consulting the catalog for retention roots.
-        let table = self
-            .namespace_client
-            .describe_table(DescribeTableRequest {
-                id: Some(self.table_id.clone()),
-                vend_credentials: Some(true),
-                ..Default::default()
-            })
+        self.check_table_location(table_uri, object_store, registry, store_params, None)
             .await?;
-        let location = table.location.ok_or_else(|| {
-            Error::invalid_input(format!(
-                "Namespace returned no location for table {:?}",
-                self.table_id
-            ))
-        })?;
-        let url = uri_to_url(&location)?;
-        let provider = registry.get_provider(url.scheme()).ok_or_else(|| {
-            Error::invalid_input(format!(
-                "Cannot verify namespace table location for scheme {}",
-                url.scheme()
-            ))
-        })?;
-        let opened_options = store_params.and_then(ObjectStoreParams::storage_options);
-        let current = table.storage_options.as_ref();
-        let empty = HashMap::new();
-        if retention_location(&url) != retention_location(&uri_to_url(table_uri)?)
-            || provider.extract_path(&url)? != self.table_root
-            || !retention_options_match(
-                url.scheme(),
-                opened_options.unwrap_or(&empty),
-                current.unwrap_or(&empty),
-            )
-            || provider.calculate_object_store_prefix(&url, current)? != object_store.store_prefix
-        {
-            return Err(Error::invalid_input(format!(
-                "Cannot resolve retention tags: table {:?} no longer refers to the opened location",
-                self.table_id
-            )));
-        }
 
         // A storage tag may predate catalog registration. Only a catalog pin
         // requires a corresponding version record.
@@ -450,6 +683,89 @@ impl ExternalManifestStore for LanceNamespaceExternalManifestStore {
             .await?
             .map(|v| Self::manifest_location(v.version as u64, v))
             .transpose()
+    }
+
+    async fn list_versions(
+        &self,
+        base_uri: &str,
+        since: Option<u64>,
+    ) -> Result<Option<Vec<ManifestLocation>>> {
+        // Full inventory must still see physical files for storage maintenance.
+        // Timestamp lookup uses a separate, read-only catalog cursor.
+        let Some(since) = since else {
+            return Ok(None);
+        };
+        let mut request = ListTableVersionsRequest {
+            id: Some(self.table_id.clone()),
+            branch: self.branch_for_base(base_uri)?,
+            descending: Some(true),
+            // An up-to-date V2 writer needs only the head.
+            limit: Some(1),
+            ..Default::default()
+        };
+        let mut seen = HashSet::new();
+        let mut locations = Vec::new();
+        let mut previous = None;
+        loop {
+            let page = self
+                .namespace_client
+                .list_table_versions(request.clone())
+                .await?;
+            for record in page.versions {
+                if record.version <= 0 || previous.is_some_and(|p| record.version >= p) {
+                    return Err(Error::invalid_input(format!(
+                        "Expected descending version history for {base_uri}, got version {} after {previous:?}",
+                        record.version
+                    )));
+                }
+                let version = record.version as u64;
+                if previous.is_none() && version < since {
+                    return Err(Error::invalid_input(format!(
+                        "Managed head {version} for {base_uri} is behind version {since}"
+                    )));
+                }
+                let head = previous.is_none();
+                previous = Some(record.version);
+                if !head && version <= since {
+                    continue;
+                }
+                let location = Self::manifest_location(version, record)?;
+                if !location.path.prefix_matches(&self.table_root)
+                    || location.path.extension() != Some("manifest")
+                {
+                    return Err(Error::invalid_input(format!(
+                        "Expected a committed manifest under {} for version {version}, got {}",
+                        self.table_root, location.path
+                    )));
+                }
+                if version > since {
+                    locations.push(location);
+                }
+            }
+            if previous.is_some_and(|v| v as u64 <= since.saturating_add(1)) {
+                break;
+            }
+            let Some(next) = page.page_token.filter(|token| !token.is_empty()) else {
+                break;
+            };
+            if !seen.insert(next.clone()) {
+                return Err(Error::invalid_input(format!(
+                    "Repeated version page token for {base_uri}"
+                )));
+            }
+            request.page_token = Some(next);
+            // Directory namespaces restart the listing on each page. Request
+            // the remaining window at once, honoring any server-side cap.
+            if let Some(last) = previous {
+                request.limit = Some(i32::try_from(last as u64 - since - 1).unwrap_or(i32::MAX));
+            }
+        }
+        if previous.is_none() {
+            return Err(Error::invalid_input(format!(
+                "No registered versions for {base_uri} while checking commits since version {since}"
+            )));
+        }
+        Ok(Some(locations))
     }
 
     /// Put the manifest to the namespace store.
@@ -627,6 +943,111 @@ mod tests {
         )
     }
 
+    mod as_of;
+
+    #[derive(Debug)]
+    struct History {
+        pages: std::sync::Mutex<std::collections::VecDeque<ListTableVersionsResponse>>,
+    }
+
+    #[async_trait]
+    impl LanceNamespace for History {
+        fn namespace_id(&self) -> String {
+            "history".into()
+        }
+
+        async fn list_table_versions(
+            &self,
+            request: ListTableVersionsRequest,
+        ) -> Result<ListTableVersionsResponse> {
+            assert_eq!(request.id, Some(vec!["t".to_string()]));
+            assert_eq!(request.branch.as_deref(), Some("dev"));
+            assert_eq!(request.descending, Some(true));
+            let mut pages = self.pages.lock().unwrap();
+            if request.page_token.is_none() {
+                assert_eq!(request.limit, Some(1));
+            } else {
+                assert_eq!(request.page_token.as_deref(), Some("cursor"));
+                assert_eq!(request.limit, Some(2));
+            }
+            Ok(pages.pop_front().unwrap())
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::pruned(5, None, None)]
+    #[case::at_bound(4, Some("unused"), None)]
+    #[case::cycle(6, Some("cursor"), Some("page token"))]
+    #[case::duplicate(7, None, Some("descending"))]
+    #[case::ascending(8, None, Some("descending"))]
+    #[case::invalid(-1, None, Some("version -1"))]
+    #[tokio::test]
+    async fn managed_commit_window(
+        #[case] older: i64,
+        #[case] token: Option<&str>,
+        #[case] error: Option<&str>,
+    ) {
+        let version = |n| TableVersion::new(n, format!("data/t.lance/registered/{n}.manifest"));
+        let mut first = ListTableVersionsResponse::new(vec![version(7)]);
+        first.page_token = Some("cursor".into());
+        let mut second = ListTableVersionsResponse::new(vec![version(older)]);
+        second.page_token = token.map(str::to_string);
+        let catalog = Arc::new(History {
+            pages: std::sync::Mutex::new([first, second].into()),
+        });
+        let store = LanceNamespaceExternalManifestStore::new(
+            catalog.clone(),
+            vec!["t".into()],
+            Path::from("data/t.lance"),
+        );
+        let branch = "data/t.lance/tree/dev";
+        assert!(store.list_versions(branch, None).await.unwrap().is_none());
+        let result = store.list_versions(branch, Some(4)).await;
+        assert!(catalog.pages.lock().unwrap().is_empty());
+        if let Some(message) = error {
+            let err = result.unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+            assert!(err.to_string().contains(message), "{err}");
+        } else {
+            let versions = result.unwrap().unwrap();
+            let expected = if older == 4 { vec![7] } else { vec![7, 5] };
+            assert_eq!(
+                versions.iter().map(|v| v.version).collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::empty(None, "No registered versions")]
+    #[case::regressed(Some((3, "data/t.lance/3.manifest")), "behind version 4")]
+    #[case::sibling(Some((4, "data/t.lance.other/4.manifest")), "under data/t.lance")]
+    #[case::staging(Some((5, "data/t.lance/5.manifest-temp")), "committed manifest")]
+    #[tokio::test]
+    async fn managed_commit_rejects_invalid_head(
+        #[case] record: Option<(i64, &str)>,
+        #[case] message: &str,
+    ) {
+        let versions = record
+            .into_iter()
+            .map(|(v, path)| TableVersion::new(v, path.into()))
+            .collect();
+        let catalog = Arc::new(History {
+            pages: std::sync::Mutex::new([ListTableVersionsResponse::new(versions)].into()),
+        });
+        let store = LanceNamespaceExternalManifestStore::new(
+            catalog,
+            vec!["t".into()],
+            Path::from("data/t.lance"),
+        );
+        let err = store
+            .list_versions("data/t.lance/tree/dev", Some(4))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+        assert!(err.to_string().contains(message), "{err}");
+    }
+
     /// A chain that does not exist (missing table or branch) has no latest
     /// version and no record of any version, and a missing version has no
     /// record. Everything else is a real failure and must propagate so an
@@ -703,6 +1124,11 @@ mod tests {
             ),
         ];
         for (store, is_expected_error) in failures {
+            let history = store.list_versions("data/t.lance", Some(42)).await;
+            assert!(
+                history.as_ref().is_err_and(is_expected_error),
+                "{history:?}"
+            );
             let latest = store.get_latest_version("data/t.lance/tree/dev").await;
             assert!(
                 latest.as_ref().is_err_and(is_expected_error),

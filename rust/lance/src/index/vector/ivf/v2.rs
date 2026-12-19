@@ -117,9 +117,12 @@ mod partition_bytes;
 mod partition_search;
 #[cfg(test)]
 use partition_search::balanced_query_ranges;
+mod pq_cache;
 mod rabit_direct;
 pub mod rabit_scan;
 mod request_planning;
+
+use pq_cache::{PqPartitionData, PqPartitionKey};
 
 use partition_search::{
     BatchPartition, NativeRabitScan, PartitionSearchRequest, PartitionSearchSource,
@@ -689,10 +692,17 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> PrewarmCache
 {
     fn is_cached(&self, partition_id: usize) -> BoxFuture<'_, bool> {
         async move {
-            self.index_cache
-                .get_with_key(&IVFPartitionKey::<S, Q>::new(partition_id))
-                .await
-                .is_some()
+            if Q::quantization_type() == QuantizationType::Product {
+                self.index_cache
+                    .get_with_key(&PqPartitionKey::<S>::new(partition_id))
+                    .await
+                    .is_some()
+            } else {
+                self.index_cache
+                    .get_with_key(&IVFPartitionKey::<S, Q>::new(partition_id))
+                    .await
+                    .is_some()
+            }
         }
         .boxed()
     }
@@ -703,6 +713,19 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> PrewarmCache
         load: BoxFuture<'a, Result<PartitionPrewarmBatches>>,
     ) -> BoxFuture<'a, Result<bool>> {
         async move {
+            if Q::quantization_type() == QuantizationType::Product {
+                let (_, was_cached) = self
+                    .index_cache
+                    .get_or_insert_with_key_hit(PqPartitionKey::<S>::new(partition_id), || async {
+                        PqPartitionData::from_entry(
+                            self.index
+                                .materialize_prewarm_partition(partition_id, load.await?)
+                                .await?,
+                        )
+                    })
+                    .await?;
+                return Ok(was_cached);
+            }
             let (_, was_cached) = self
                 .index_cache
                 .get_or_insert_with_key_hit(IVFPartitionKey::<S, Q>::new(partition_id), || async {
@@ -732,7 +755,14 @@ async fn prewarm_partition_window(
         Some(projection) => projection.schema.as_ref().into(),
         None => files.index_reader.schema().as_ref().into(),
     });
-    let storage_schema = Arc::new(files.storage_reader.schema().as_ref().into());
+    // Named the way the quantizer storages read it, not the way the file
+    // spells it: an auxiliary file from `VECTOR_ROW_ADDR_DOMAIN_VERSION`
+    // onward calls its identity column `_rowaddr`.
+    let storage_schema = Arc::new(
+        lance_index::vector::storage::schema_with_row_id_identity(files.storage_reader.schema())
+            .as_ref()
+            .into(),
+    );
     let mut partition_id = partitions.start;
     while partition_id < partitions.end {
         if cache.is_cached(partition_id).await {
@@ -770,6 +800,17 @@ async fn prewarm_partition_window(
                     None,
                 )
             )?;
+            // Decoded straight off the reader, so the batches are named by the
+            // file; every quantizer storage reads the identity under one name.
+            let storage_batches = storage_batches
+                .into_iter()
+                .map(|batches| {
+                    batches
+                        .into_iter()
+                        .map(lance_index::vector::storage::batch_with_row_id_identity)
+                        .collect::<Result<Vec<_>>>()
+                })
+                .collect::<Result<Vec<_>>>()?;
             if index_batches.len() != run.len() || storage_batches.len() != run.len() {
                 return Err(Error::internal(format!(
                     "IVF prewarm run {:?} produced {} index and {} storage partitions",
@@ -1084,16 +1125,16 @@ impl PartitionRows {
     }
 
     /// The smallest `distance(offset)` over each row's vectors, in `row_ids` order.
-    fn min_per_row(&self, distance: impl Fn(u32) -> f32) -> Vec<f32> {
+    fn min_per_row(&self, mut distance: impl FnMut(u32) -> f32) -> Vec<f32> {
         let mut start = 0;
         self.group_ends
             .iter()
             .map(|&end| {
                 let end = end as usize;
-                let closest = self.offsets[start..end]
-                    .iter()
-                    .map(|&offset| distance(offset))
-                    .fold(f32::INFINITY, f32::min);
+                let mut closest = f32::INFINITY;
+                for &offset in &self.offsets[start..end] {
+                    closest = closest.min(distance(offset));
+                }
                 start = end;
                 closest
             })
@@ -1986,7 +2027,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         partition_id: usize,
         partition: &Arc<PartitionEntry<S, Q>>,
     ) -> Result<Arc<RowAddrTreeMap>> {
-        if !partition.cache_whole_partition {
+        if Q::quantization_type() == QuantizationType::Product || !partition.cache_whole_partition {
             let partition = partition.clone();
             let reservation = partition_memory();
             return index_cache
@@ -2954,6 +2995,11 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         let _stage_timer = IndexTimer::new(metrics, IndexTiming::PartitionLoad);
         self.validate_partition_id(partition_id)?;
 
+        if Q::quantization_type() == QuantizationType::Product {
+            return self
+                .load_pq_partition(partition_id, write_cache, metrics)
+                .await;
+        }
         if self.caches_partition_codes() {
             return self
                 .load_code_only_partition(partition_id, write_cache, attach, metrics)
@@ -3659,6 +3705,10 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> Index for IVFIndex<S, 
                         .raw_cache
                         .peek_resident_with_key(&self.storage.plane_key(partition, 1))
                         .await
+            } else if Q::quantization_type() == QuantizationType::Product {
+                self.index_cache
+                    .peek_resident_with_key(&PqPartitionKey::<S>::new(partition))
+                    .await
             } else if self.caches_partition_codes() {
                 self.raw_cache
                     .peek_resident_with_key(&PartitionCodesKey { partition })
@@ -3960,6 +4010,176 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         })
     }
 
+    fn score_prepared_partition_rows_canonical(
+        &self,
+        prepared: PreparedPartitionRows,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<PartitionRowDistances> {
+        let PartitionRowsScan {
+            partition_id,
+            part_entry,
+            pre_filter,
+            partition_centroid,
+            queries,
+            _in_flight,
+        } = *prepared
+            .handle
+            .downcast::<PartitionRowsScan<S, Q>>()
+            .map_err(|_| Error::internal("failed to downcast prepared partition rows"))?;
+        if queries.is_empty() || pre_filter.selects_nothing() {
+            return Ok(PartitionRowDistances {
+                row_ids: Arc::from([]),
+                distances: vec![Vec::new(); queries.len()],
+            });
+        }
+        let _search_timer = IndexTimer::new(metrics, IndexTiming::Search);
+        let storage = &part_entry.storage;
+        let mask = (!pre_filter.is_empty()).then(|| pre_filter.mask());
+        let rows = PartitionRows::new(storage.row_ids(), mask.as_deref());
+        metrics.record_comparisons(rows.num_vectors() * queries.len());
+
+        // Path 1: IVF_FLAT — score directly with canonical non-FMA kernels (cross-ISA bit-identical;
+        // Float64 vectors preserve f64 precision prior to the final f32 score cast).
+        if let Some(vectors) = storage.canonical_flat_vectors() {
+            let metric = storage.distance_type();
+            let mut row_scratch = Vec::with_capacity(vectors.value_length() as usize);
+            let mut distances = Vec::with_capacity(queries.len());
+            for (_query, original_key) in queries {
+                let per_row = if vectors.value_type() == arrow_schema::DataType::Float64 {
+                    let query_f64 =
+                        lance_index::vector::canonical::array_to_f64_vec(original_key.as_ref())?;
+                    rows.min_per_row(|offset| {
+                        lance_index::vector::canonical::canonical_score_fsl_row_f64(
+                            metric,
+                            &query_f64,
+                            vectors,
+                            offset as usize,
+                        )
+                        .ok()
+                        .flatten()
+                        .unwrap_or(f32::NAN)
+                    })
+                } else {
+                    let query_f32 =
+                        lance_index::vector::canonical::array_to_f32_vec(original_key.as_ref())?;
+                    rows.min_per_row(|offset| {
+                        lance_index::vector::canonical::canonical_score_fsl_row(
+                            metric,
+                            &query_f32,
+                            vectors,
+                            offset as usize,
+                            &mut row_scratch,
+                        )
+                        .ok()
+                        .flatten()
+                        .unwrap_or(f32::NAN)
+                    })
+                };
+                distances.push(per_row);
+            }
+            return Ok(PartitionRowDistances {
+                row_ids: rows.row_ids,
+                distances,
+            });
+        }
+
+        // Path 2: IVF_RQ — isolate canonical rotated centroid & query context from native
+        // `self.rq_search_cache` so native AVX-512/FMA rotations are never reused.
+        if Q::quantization_type() == QuantizationType::Rabit {
+            let rq_opt = match self.storage.quantizer()? {
+                Quantizer::Rabit(rq) => Some(rq),
+                _ => None,
+            };
+            let canonical_rotated_centroid: Option<Box<[f32]>> = if !self.use_query_residual
+                && S::name() != HNSW::name()
+                && let Some(rq) = rq_opt.as_ref()
+                && let Some(centroids) = self.ivf.centroids.as_ref()
+                && partition_id < centroids.len()
+                && rq.validate_centroid_rotation(centroids).is_ok()
+            {
+                Some(rq.canonical_rotate_single_fsl_to_f32_validated(centroids, partition_id))
+            } else {
+                None
+            };
+            let rotated_centroid_slice = canonical_rotated_centroid.as_deref();
+            let distances = self.scratch_pool.with_scratch(|scratch| {
+                queries
+                    .into_iter()
+                    .map(|(query, original_key)| {
+                        let raw_query_context = if !self.use_query_residual
+                            && S::name() != HNSW::name()
+                            && let Some(rq) = rq_opt.as_ref()
+                            && rq.metadata_ref().query_estimator == RabitQueryEstimator::RawQuery
+                        {
+                            Some(Arc::new(
+                                rq.metadata_ref()
+                                    .prepare_canonical_raw_query_context(original_key.as_ref())?,
+                            ))
+                        } else {
+                            None
+                        };
+                        let residual = Self::query_context_for_scratch(
+                            self.use_query_residual,
+                            self.use_residual_scratch,
+                            partition_id,
+                            partition_centroid.as_ref(),
+                            rotated_centroid_slice,
+                            raw_query_context.as_deref(),
+                        )?;
+                        let dist_calc = storage.dist_calculator_canonical_with_scratch(
+                            query.key,
+                            query.dist_q_c,
+                            residual,
+                            &mut scratch.query_f32,
+                            DistanceCalculatorOptions {
+                                approx_mode: query.approx_mode,
+                            },
+                        );
+                        // Always score via per-row `distance(offset)` on the canonical path so
+                        // SIMD/FastScan LUT batch paths are bypassed and scores stay bit-identical
+                        // across x86-SSE/AVX2/AVX-512 and ARM64-NEON.
+                        Ok(rows.min_per_row(|offset| dist_calc.distance(offset)))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })?;
+            return Ok(PartitionRowDistances {
+                row_ids: rows.row_ids,
+                distances,
+            });
+        }
+
+        // Path 3: IVF_PQ / IVF_SQ — canonical non-FMA distance table + deterministic scalar sum.
+        let distances = self.scratch_pool.with_scratch(|scratch| {
+            queries
+                .into_iter()
+                .map(|(query, _original_key)| {
+                    let residual = Self::query_context_for_scratch(
+                        self.use_query_residual,
+                        self.use_residual_scratch,
+                        partition_id,
+                        partition_centroid.as_ref(),
+                        None,
+                        None,
+                    )?;
+                    let dist_calc = storage.dist_calculator_canonical_with_scratch(
+                        query.key,
+                        query.dist_q_c,
+                        residual,
+                        &mut scratch.query_f32,
+                        DistanceCalculatorOptions {
+                            approx_mode: query.approx_mode,
+                        },
+                    );
+                    Ok(rows.min_per_row(|offset| dist_calc.distance(offset)))
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
+        Ok(PartitionRowDistances {
+            row_ids: rows.row_ids,
+            distances,
+        })
+    }
+
     async fn search_in_partition_with_candidates(
         &self,
         partition_id: usize,
@@ -4101,6 +4321,60 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         } else {
             cpu_pool_size.max(1)
         }
+    }
+
+    fn preloads_partitions(&self) -> bool {
+        Self::preloads_partitions(self)
+    }
+
+    async fn count_cold_partitions(&self, partition_ids: &[u32], stop_at: usize) -> usize {
+        if stop_at == 0 || partition_ids.is_empty() {
+            return 0;
+        }
+        let index_enabled = self.index_cache.is_enabled();
+        let raw_enabled = self.raw_cache.is_enabled();
+        if !index_enabled && !raw_enabled {
+            return partition_ids.len().min(stop_at);
+        }
+        let mut cold = 0usize;
+        let check_rabit_planes = raw_enabled && self.storage.supports_rabit_planes();
+        for &part_id in partition_ids {
+            let part_id = part_id as usize;
+            // Check RaBitQ plane key FIRST on IVF-RQ indices so warm partitions hit on
+            // the first read-only cache peek instead of missing two unused keys first.
+            if check_rabit_planes
+                && self
+                    .raw_cache
+                    .peek_tier_with_key(&self.storage.plane_key(part_id, 0))
+                    .await
+                    != CacheTier::Absent
+            {
+                continue;
+            }
+            if raw_enabled
+                && self
+                    .raw_cache
+                    .peek_tier_with_key(&PartitionCodesKey { partition: part_id })
+                    .await
+                    != CacheTier::Absent
+            {
+                continue;
+            }
+            if index_enabled
+                && self
+                    .index_cache
+                    .peek_tier_with_key(&IVFPartitionKey::<S, Q>::new(part_id))
+                    .await
+                    != CacheTier::Absent
+            {
+                continue;
+            }
+            cold += 1;
+            if cold >= stop_at {
+                break;
+            }
+        }
+        cold
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4421,9 +4695,18 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         {
             return Ok(None);
         }
-        let key = IVFPartitionKey::<S, Q>::new(partition_id);
-        if is_resident(&self.index_cache, &key).await {
-            return Ok(Some(0));
+        if Q::quantization_type() == QuantizationType::Product {
+            // Product partitions are cached as PQ code bodies, not as full
+            // partition entries, so residency lives under `PqPartitionKey`.
+            let key = PqPartitionKey::<S>::new(partition_id);
+            if is_resident(&self.index_cache, &key).await {
+                return Ok(Some(0));
+            }
+        } else {
+            let key = IVFPartitionKey::<S, Q>::new(partition_id);
+            if is_resident(&self.index_cache, &key).await {
+                return Ok(Some(0));
+            }
         }
         if let Some(bytes) = self
             .payload_bytes()?

@@ -4,6 +4,7 @@
 pub mod clone;
 #[cfg(test)]
 mod compaction;
+mod evacuation;
 mod managed;
 mod materialize;
 mod rewrite;
@@ -31,12 +32,12 @@ pub use lance_table_runtime::blob::{
     prepared_blob_batch_to_descriptors, prepared_blob_ids, prepared_sidecar_bytes,
 };
 pub(super) use lance_table_runtime::blob::{
-    ExternalBaseResolver, SidecarRewrite, field_contains_blob, live_list_items,
-    validate_external_blob_references, validate_updated_external_blob_references,
+    ExternalBaseResolver, SidecarRewrite, live_list_items, validate_external_blob_references,
+    validate_updated_external_blob_references,
 };
 pub(super) use locate::data_file_key_from_path;
-pub use managed::preserve_managed_descriptors;
 pub(super) use managed::{managed_paths, may_be_same_store};
+pub use managed::{prepare_blob_descriptors_for_target, preserve_managed_descriptors};
 pub use materialize::{
     BlobMaterializationAdmission, BlobMaterializationContext, MaterializedBlobBatch,
     blob_v2_descriptor_schema, materialize_blob_v2_binary_batch_with_admission,

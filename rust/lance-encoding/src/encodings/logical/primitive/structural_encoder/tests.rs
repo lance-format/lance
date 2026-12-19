@@ -6,6 +6,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use arrow_array::builder::{ListBuilder, StringBuilder};
+use arrow_array::cast::AsArray;
 use arrow_array::types::{Int8Type, Int32Type};
 use arrow_array::{
     Array, ArrayRef, DictionaryArray, FixedSizeListArray, Float32Array, Float64Array, Int8Array,
@@ -21,17 +22,19 @@ use prost::Message;
 
 use crate::EncodingsIo;
 use crate::buffer::LanceBuffer;
-#[cfg(feature = "bitpacking")]
-use crate::compression::try_bitpacking_block;
 use crate::compression::{
     BlockCompressor, CompressionStrategy, DefaultDecompressionStrategy, PlanarDecompressionStrategy,
+};
+#[cfg(feature = "bitpacking")]
+use crate::compression::{
+    DecompressionStrategy, field_metadata_params, try_bitpacking_block, try_pcodec_miniblock,
 };
 use crate::compression_config::{BssMode, CompressionFieldParams};
 use crate::constants::{
     AXIS_DELTA_META_KEY, COMPRESSION_LEVEL_META_KEY, COMPRESSION_META_KEY, DICT_DIVISOR_META_KEY,
     DICT_SIZE_RATIO_META_KEY, DICT_VALUES_COMPRESSION_LEVEL_META_KEY,
-    DICT_VALUES_COMPRESSION_META_KEY, STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK,
-    STRUCTURAL_ENCODING_SPARSE,
+    DICT_VALUES_COMPRESSION_META_KEY, PACKED_STRUCT_META_KEY, STRUCTURAL_ENCODING_META_KEY,
+    STRUCTURAL_ENCODING_MINIBLOCK, STRUCTURAL_ENCODING_SPARSE,
 };
 use crate::data::{BlockInfo, DataBlock, FixedWidthDataBlock};
 use crate::decoder::PageEncoding;
@@ -43,6 +46,10 @@ use crate::encodings::logical::primitive::dict::dictionary_encode;
 use crate::encodings::logical::primitive::fullzip::PerValueCompressor;
 use crate::encodings::logical::primitive::miniblock::{
     MiniBlockChunk, MiniBlockCompressed, MiniBlockCompressor,
+};
+#[cfg(feature = "bitpacking")]
+use crate::encodings::logical::primitive::miniblock_decode::{
+    MiniBlockBuffers, inspect_miniblock_frames,
 };
 use crate::encodings::logical::primitive::{MiniBlockScheduler, StructuralPageScheduler};
 #[cfg(feature = "bitpacking")]
@@ -322,10 +329,8 @@ async fn test_large_dictionary_general_compression() {
                         // Verify it's using LZ4 or Zstd
                         let compression = general.compression.as_ref().unwrap();
                         assert!(
-                            compression.scheme()
-                                == metadata::CompressionScheme::CompressionAlgorithmLz4
-                                || compression.scheme()
-                                    == metadata::CompressionScheme::CompressionAlgorithmZstd,
+                            compression.scheme() == metadata::CompressionScheme::Lz4
+                                || compression.scheme() == metadata::CompressionScheme::Zstd,
                             "Expected LZ4 or Zstd compression for large dictionary"
                         );
                     }
@@ -416,10 +421,7 @@ async fn test_dict_values_general_compression_default_lz4_for_variable_dict_valu
         panic!("Expected General compression for dictionary values");
     };
     let compression = general.compression.as_ref().unwrap();
-    assert_eq!(
-        compression.scheme(),
-        metadata::CompressionScheme::CompressionAlgorithmLz4
-    );
+    assert_eq!(compression.scheme(), metadata::CompressionScheme::Lz4);
 }
 
 #[tokio::test]
@@ -430,10 +432,7 @@ async fn test_dict_values_general_compression_default_lz4_for_fixed_dict_values(
         panic!("Expected General compression for dictionary values");
     };
     let compression = general.compression.as_ref().unwrap();
-    assert_eq!(
-        compression.scheme(),
-        metadata::CompressionScheme::CompressionAlgorithmLz4
-    );
+    assert_eq!(compression.scheme(), metadata::CompressionScheme::Lz4);
 }
 
 #[tokio::test]
@@ -449,10 +448,7 @@ async fn test_dict_values_general_compression_zstd() {
         panic!("Expected General compression for dictionary values");
     };
     let compression = general.compression.as_ref().unwrap();
-    assert_eq!(
-        compression.scheme(),
-        metadata::CompressionScheme::CompressionAlgorithmZstd
-    );
+    assert_eq!(compression.scheme(), metadata::CompressionScheme::Zstd);
 }
 
 #[tokio::test]
@@ -596,6 +592,101 @@ async fn test_dictionary_encode_float64() {
         .with_expected_encoding("dictionary");
 
     check_round_trip_encoding_of_data(vec![array], &test_cases, metadata).await;
+}
+
+#[rstest::rstest]
+#[case::int32(DataType::Int32)]
+#[case::uint32(DataType::UInt32)]
+#[case::float32(DataType::Float32)]
+#[case::date32(DataType::Date32)]
+#[case::time32_second(DataType::Time32(arrow_schema::TimeUnit::Second))]
+#[tokio::test]
+async fn test_dictionary_encode_32bit_types(#[case] data_type: DataType) {
+    use crate::constants::STRUCTURAL_ENCODING_META_KEY;
+    use crate::testing::{TestCases, check_round_trip_encoding_of_data};
+    use arrow_array::{
+        ArrayRef, Date32Array, Float32Array, Int32Array, Time32SecondArray, UInt32Array,
+    };
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    // Low cardinality with poor RLE opportunity (cycle of 3).
+    let array: ArrayRef = match &data_type {
+        DataType::Int32 => Arc::new(Int32Array::from_iter_values(
+            (0..1000).map(|i| [10i32, 20, 30][i % 3]),
+        )),
+        DataType::UInt32 => Arc::new(UInt32Array::from_iter_values(
+            (0..1000).map(|i| [10u32, 20, 30][i % 3]),
+        )),
+        DataType::Float32 => Arc::new(Float32Array::from_iter_values(
+            (0..1000).map(|i| [0.1f32, 0.2, 0.3][i % 3]),
+        )),
+        DataType::Date32 => Arc::new(Date32Array::from_iter_values(
+            (0..1000).map(|i| [100i32, 200, 300][i % 3]),
+        )),
+        DataType::Time32(arrow_schema::TimeUnit::Second) => Arc::new(
+            Time32SecondArray::from_iter_values((0..1000).map(|i| [100i32, 200, 300][i % 3])),
+        ),
+        other => panic!("unexpected 32-bit test type: {other:?}"),
+    };
+
+    let metadata = HashMap::from([(
+        STRUCTURAL_ENCODING_META_KEY.to_string(),
+        STRUCTURAL_ENCODING_MINIBLOCK.to_string(),
+    )]);
+
+    let test_cases = TestCases::default()
+        .with_u32_structural_encodings()
+        .with_batch_size(1000)
+        .with_range(0..1000)
+        .with_indices(vec![0, 1, 10, 999])
+        .with_expected_encoding("dictionary");
+
+    check_round_trip_encoding_of_data(vec![array], &test_cases, metadata).await;
+}
+
+#[rstest::rstest]
+#[case::int32(false)]
+#[case::float32(true)]
+#[tokio::test]
+async fn test_high_cardinality_32bit_skips_dictionary(#[case] is_float: bool) {
+    use crate::constants::STRUCTURAL_ENCODING_META_KEY;
+
+    let array: ArrayRef = if is_float {
+        Arc::new(Float32Array::from_iter_values(
+            (0..2000).map(|i| i as f32 * 0.5),
+        ))
+    } else {
+        Arc::new(arrow_array::Int32Array::from_iter_values(0..2000))
+    };
+    let metadata = HashMap::from([(
+        STRUCTURAL_ENCODING_META_KEY.to_string(),
+        STRUCTURAL_ENCODING_MINIBLOCK.to_string(),
+    )]);
+    let field = ArrowField::new("test", array.data_type().clone(), false).with_metadata(metadata);
+    for encoding in [TestEncoding::StructuralU32, TestEncoding::StructuralSparse] {
+        let page = encode_first_page(field.clone(), array.clone(), encoding).await;
+        match &page.description {
+            PageEncoding::Structural(_) => {
+                assert!(
+                    miniblock_layout(&page).dictionary.is_none(),
+                    "high-cardinality 32-bit page must not dictionary encode under {encoding:?}"
+                );
+            }
+            PageEncoding::Planar(layout) => {
+                let pb23::value_plane::Codec::Chunked(chunked) =
+                    layout.values.as_ref().unwrap().codec.as_ref().unwrap()
+                else {
+                    panic!("expected chunked planar page");
+                };
+                assert!(
+                    chunked.dictionary.is_none(),
+                    "high-cardinality 32-bit planar page must not dictionary encode"
+                );
+            }
+            other => panic!("unexpected page encoding: {other:?}"),
+        }
+    }
 }
 
 #[rstest::rstest]
@@ -979,6 +1070,12 @@ fn create_test_fixed_data_block(
 
     assert_eq!(bits_per_value % 8, 0);
     let data = match bits_per_value {
+        16 => {
+            let values = (0..num_values)
+                .map(|i| (i % cardinality) as u16)
+                .collect::<Vec<_>>();
+            crate::buffer::LanceBuffer::reinterpret_vec(values)
+        }
         32 => {
             let values = (0..num_values)
                 .map(|i| (i % cardinality) as u32)
@@ -1211,8 +1308,37 @@ fn test_should_not_dictionary_encode_unsupported_bits() {
 
     assert!(
         result.is_none(),
-        "Should not use dictionary encode for unsupported bit width"
+        "Should not use dictionary encode for 32-bit values under LegacyU16"
     );
+
+    let low_card_32 = create_test_fixed_data_block(1000, 10, 32);
+    for policy in [
+        DictionaryEncodingPolicy::LegacyU32,
+        DictionaryEncodingPolicy::BoundedU32,
+        DictionaryEncodingPolicy::Planar,
+    ] {
+        assert!(
+            PrimitiveStructuralEncoder::should_dictionary_encode(&low_card_32, &field, policy)
+                .is_some(),
+            "Should allow 32-bit dictionary encoding under {policy:?}"
+        );
+    }
+
+    let block_16 = create_test_fixed_data_block(1000, 10, 16);
+    let field_16 =
+        LanceField::try_from(&arrow_schema::Field::new("test", DataType::Int16, false)).unwrap();
+    for policy in [
+        DictionaryEncodingPolicy::LegacyU16,
+        DictionaryEncodingPolicy::LegacyU32,
+        DictionaryEncodingPolicy::BoundedU32,
+        DictionaryEncodingPolicy::Planar,
+    ] {
+        assert!(
+            PrimitiveStructuralEncoder::should_dictionary_encode(&block_16, &field_16, policy)
+                .is_none(),
+            "Should not use dictionary encode for 16-bit values under {policy:?}"
+        );
+    }
 }
 
 #[rstest::rstest]
@@ -1416,11 +1542,13 @@ fn test_v2_1_miniblock_serializes_log_num_values_15() {
 
 #[cfg(feature = "bitpacking")]
 #[rstest::rstest]
-#[case::level_count(true, 49_150)]
-#[case::level_buffer_bytes(false, 16_384)]
+#[case::level_count(true, 49_150, None)]
+#[case::level_buffer_bytes(false, 16_384, None)]
+#[cfg_attr(feature = "pcodec", case::pcodec(false, 16_384, Some("pcodec")))]
 fn test_explicit_minichunk_size_reduces_to_fit_dense_levels(
     #[case] compressed_levels: bool,
     #[case] first_chunk_levels: u16,
+    #[case] compression: Option<&str>,
 ) {
     // The raw case overflows only the level buffer length. The bitpacked case
     // has small buffers but more levels than the count field can hold.
@@ -1453,10 +1581,13 @@ fn test_explicit_minichunk_size_reduces_to_fit_dense_levels(
 
         fn create_miniblock_compressor(
             &self,
-            _field: &Field,
-            _data: &DataBlock,
+            field: &Field,
+            data: &DataBlock,
         ) -> Result<Box<dyn MiniBlockCompressor>> {
-            Ok(Box::new(ValueEncoder::default()))
+            Ok(
+                try_pcodec_miniblock(field, data, &field_metadata_params(field))?
+                    .unwrap_or_else(|| Box::new(ValueEncoder::default())),
+            )
         }
     }
 
@@ -1487,7 +1618,12 @@ fn test_explicit_minichunk_size_reduces_to_fit_dense_levels(
     };
     let num_rows = def.len() as u64;
     let repdef = SerializedRepDefs::new(rep, Some(def), layers);
-    let field = Field::new_arrow("value", DataType::UInt64, true).unwrap();
+    let mut field = Field::new_arrow("value", DataType::UInt64, true).unwrap();
+    if let Some(codec) = compression {
+        field
+            .metadata
+            .insert(COMPRESSION_META_KEY.into(), codec.into());
+    }
     let encoded = PrimitiveStructuralEncoder::encode_miniblock(
         0,
         &field,
@@ -1509,6 +1645,50 @@ fn test_explicit_minichunk_size_reduces_to_fit_dense_levels(
         u16::from_le_bytes(encoded.data[1][..2].try_into().unwrap()),
         first_chunk_levels
     );
+
+    if compression == Some("pcodec") {
+        // The first attempt needs 65,536 bytes for raw definition levels.
+        // Verify that the retry kept Pcodec and rewrote all three frames.
+        let layout = miniblock_layout(&encoded);
+        let encoding = layout.value_compression.as_ref().unwrap();
+        assert!(matches!(encoding.compression, Some(Compression::Pcodec(_))));
+        let strategy = DefaultDecompressionStrategy::default();
+        let decoder = strategy
+            .create_miniblock_decompressor(encoding, &strategy)
+            .unwrap();
+        let metadata_size = encoded.data[0].len() as u64;
+        let offsets = [
+            (0, metadata_size),
+            (metadata_size, encoded.data[1].len() as u64),
+        ];
+        let bytes = Bytes::from([encoded.data[0].as_ref(), encoded.data[1].as_ref()].concat());
+        let mut start = 0;
+        inspect_miniblock_frames(
+            &layout,
+            MiniBlockBuffers::try_new(&offsets, &layout).unwrap(),
+            0..num_values,
+            &|range| Ok(bytes.slice(range.start as usize..range.end as usize)),
+            |frame| {
+                let rows = (num_values - start).min(16_384);
+                let block = decoder
+                    .decompress(vec![LanceBuffer::from(frame.to_vec())], rows)?
+                    .as_fixed_width()
+                    .unwrap();
+                assert!(
+                    block
+                        .data
+                        .borrow_to_typed_slice::<u64>()
+                        .iter()
+                        .copied()
+                        .eq(start..start + rows)
+                );
+                start += rows;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(start, num_values);
+    }
 }
 
 async fn encode_first_page(
@@ -2523,6 +2703,33 @@ async fn test_dictionary_round_trip_variable_width_with_nulls_and_tricky_keys() 
     }
 }
 
+/// 32-bit values with nulls, including the extremes, round-trip through the
+/// fixed-width dictionary encoder.
+#[tokio::test]
+async fn test_dictionary_round_trip_u32_with_nulls() {
+    use arrow_array::UInt32Array;
+
+    let keys = [0u32, 1, u32::MAX, 1 << 31, 0xdead_beef];
+    let values: Vec<Option<u32>> = (0..10_000)
+        .map(|i| (i % 13 != 0).then(|| keys[(i * 3 + i / 7) % keys.len()]))
+        .collect();
+    let test_cases = TestCases::default()
+        .with_u32_structural_encodings()
+        .with_batch_size(1000)
+        .with_range(0..1000)
+        .with_indices(vec![0, 1, 13, 26, 5_000, 9_999])
+        .with_expected_encoding("dictionary");
+    check_round_trip_encoding_of_data(
+        vec![Arc::new(UInt32Array::from(values)) as ArrayRef],
+        &test_cases,
+        HashMap::from([(
+            STRUCTURAL_ENCODING_META_KEY.to_string(),
+            STRUCTURAL_ENCODING_MINIBLOCK.to_string(),
+        )]),
+    )
+    .await;
+}
+
 /// 64-bit values with nulls, including the extremes, round-trip through the
 /// fixed-width dictionary encoder.
 #[tokio::test]
@@ -2627,6 +2834,49 @@ async fn test_per_value_zstd_round_trip_large_values_with_nulls() {
     }
 }
 
+/// A batch that selects only empty lists decodes no vectors from a compressed page.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_compressed_vector_list_reads_only_empty_lists(
+    #[values("zstd", "lz4")] compression: &str,
+    #[values(None, Some("fullzip"))] structure: Option<&str>,
+) {
+    const DIM: i32 = 128;
+    // Rows 1 to 3 are empty lists and rows 0 and 4 hold two vectors each.
+    let offsets = OffsetBuffer::new(ScalarBuffer::from(vec![0, 2, 2, 2, 2, 4]));
+    let vectors = Arc::new(FixedSizeListArray::new(
+        Arc::new(ArrowField::new("item", DataType::Int32, true)),
+        DIM,
+        Arc::new(arrow_array::Int32Array::from_iter_values(
+            (0..4 * DIM).map(|i| i % 50),
+        )),
+        None,
+    ));
+    let item =
+        ArrowField::new("item", vectors.data_type().clone(), true).with_metadata(HashMap::from([
+            (COMPRESSION_META_KEY.to_string(), compression.to_string()),
+        ]));
+    let array = Arc::new(ListArray::new(Arc::new(item), offsets, vectors, None)) as ArrayRef;
+
+    let test_cases = TestCases::default()
+        .with_encoding(TestEncoding::StructuralSparse)
+        .with_batch_size(1)
+        .with_range(1..4)
+        .with_indices(vec![2])
+        .with_indices(vec![0, 4])
+        .with_expected_encoding(compression);
+    let metadata = structure
+        .map(|structure| {
+            (
+                STRUCTURAL_ENCODING_META_KEY.to_string(),
+                structure.to_string(),
+            )
+        })
+        .into_iter()
+        .collect();
+    check_round_trip_encoding_of_data(vec![array], &test_cases, metadata).await;
+}
+
 /// A full-zip page above the fan-out threshold exercises the async chunk path
 /// through the real page encoder and preserves the page-level frame layout.
 #[tokio::test]
@@ -2658,6 +2908,102 @@ async fn test_per_value_zstd_parallel_page_round_trip() {
         metadata,
     )
     .await;
+}
+
+/// Readers return null children for a null struct, so the writer has to accept them.
+#[rstest::rstest]
+#[case::nullable_fixed(
+    Arc::new(UInt64Array::from(vec![Some(1), None, Some(3), None])),
+    true,
+    TestEncoding::StructuralU16
+)]
+#[case::required_fixed(
+    Arc::new(UInt64Array::from(vec![Some(1), None, Some(3), None])),
+    false,
+    TestEncoding::StructuralU16
+)]
+#[case::required_string(
+    Arc::new(StringArray::from(vec![Some("a"), None, Some("ccc"), None])),
+    false,
+    TestEncoding::StructuralU32
+)]
+#[case::required_vector(
+    Arc::new(FixedSizeListArray::new(
+        Arc::new(ArrowField::new("item", DataType::UInt16, true)),
+        2,
+        Arc::new(UInt16Array::from(vec![
+            Some(1), Some(2), None, None, Some(5), Some(6), None, None,
+        ])),
+        Some(NullBuffer::from(vec![true, false, true, false])),
+    )),
+    false,
+    TestEncoding::StructuralU32
+)]
+#[case::nested_struct(
+    Arc::new(StructArray::new(
+        vec![ArrowField::new("leaf", DataType::UInt64, false)].into(),
+        vec![Arc::new(UInt64Array::from(vec![Some(1), None, Some(3), None]))],
+        Some(NullBuffer::from(vec![true, false, true, false])),
+    )),
+    false,
+    TestEncoding::StructuralSparse
+)]
+#[tokio::test]
+async fn test_packed_struct_accepts_masked_child_nulls(
+    #[case] child: ArrayRef,
+    #[case] nullable: bool,
+    #[case] min_encoding: TestEncoding,
+) {
+    let fields = vec![
+        ArrowField::new("child", child.data_type().clone(), nullable),
+        ArrowField::new("id", DataType::UInt32, false),
+    ];
+    let ids = Arc::new(UInt32Array::from(vec![Some(1), None, Some(3), None]));
+    let array = Arc::new(StructArray::new(
+        fields.into(),
+        vec![child, ids],
+        Some(NullBuffer::from(vec![true, false, true, false])),
+    )) as ArrayRef;
+
+    let encodings = [
+        TestEncoding::StructuralU16,
+        TestEncoding::StructuralU32,
+        TestEncoding::StructuralSparse,
+    ];
+    let first = encodings
+        .iter()
+        .position(|encoding| *encoding == min_encoding)
+        .unwrap();
+    let test_cases = TestCases::default()
+        .with_encodings(encodings[first..].iter().copied())
+        .with_range(0..3)
+        .with_range(1..2)
+        .with_indices(vec![0, 1, 3]);
+    let metadata = HashMap::from([(PACKED_STRUCT_META_KEY.to_string(), "true".to_string())]);
+    check_round_trip_encoding_of_data(vec![array], &test_cases, metadata).await;
+}
+
+/// A null in a valid struct has to survive so that the value encoders can reject it.
+#[test]
+fn test_drop_masked_child_nulls_keeps_visible_nulls() {
+    let validity = NullBuffer::from(vec![true, false, true]);
+    let masked = Arc::new(UInt64Array::from(vec![Some(1), None, Some(3)])) as ArrayRef;
+    let visible = Arc::new(UInt64Array::from(vec![Some(1), None, None])) as ArrayRef;
+    let array = Arc::new(StructArray::new(
+        vec![
+            ArrowField::new("masked", DataType::UInt64, true),
+            ArrowField::new("visible", DataType::UInt64, true),
+        ]
+        .into(),
+        vec![masked, visible.clone()],
+        Some(validity.clone()),
+    )) as ArrayRef;
+
+    let result = PrimitiveStructuralEncoder::drop_masked_child_nulls(&array, &validity).unwrap();
+    let result = result.as_struct();
+    assert_eq!(result.nulls(), Some(&validity));
+    assert_eq!(result.column(0).null_count(), 0);
+    assert_eq!(result.column(1), &visible);
 }
 
 #[rstest::rstest]
@@ -3025,7 +3371,7 @@ async fn test_planar_parallel_single_column_round_trip(
             let values: Vec<f32> = (0..2304 * 1024)
                 .map(|i| {
                     let v = i as u32;
-                    f32::from_bits(0x3f80_0000 | ((v & 0x3fff) << 8))
+                    f32::from_bits(0x3f80_0000 | (v & 0x3f_ffff))
                 })
                 .collect();
             Arc::new(Float32Array::from(values))
@@ -3342,9 +3688,9 @@ async fn test_planar_fsl_bss_general_async_matches_sync(
         Some(Compression::ByteStreamSplit(_))
     ));
     let expected_scheme = if compression == "zstd" {
-        metadata::CompressionScheme::CompressionAlgorithmZstd
+        metadata::CompressionScheme::Zstd
     } else {
-        metadata::CompressionScheme::CompressionAlgorithmLz4
+        metadata::CompressionScheme::Lz4
     };
     assert_eq!(
         general.compression.as_ref().unwrap().scheme,
@@ -3472,7 +3818,7 @@ async fn test_sparse_narrow_fsl_bss_general_async_matches_sync() {
         }
     }
 
-    // Narrow FSL<Float32, 8> with sparse nulls: 280_000 * 8 * 4 = 8.96 MiB (> PARALLEL_MIN_BYTES).
+    // Even after omitting nulls, 262,500 vectors occupy more than 8 MiB.
     let rows = 280_000usize;
     let dim = 8usize;
     let values: Vec<f32> = (0..rows * dim)
@@ -3550,10 +3896,12 @@ async fn test_sparse_narrow_fsl_bss_general_async_matches_sync() {
         Some(Compression::General(_))
     ));
 
-    // Confirm deferred_bss_config triggered and async output matches sync FixedSizeListPage bit-for-bit.
-    let data_block =
-        DataBlock::from_arrays_with_deferred_bit_width(std::slice::from_ref(&array), rows as u64)
-            .remove_outer_validity();
+    // Compare with synchronous encoding of just the materialized rows.
+    let valid = arrow_array::BooleanArray::new(array.nulls().unwrap().inner().clone(), None);
+    let compact = arrow_select::filter::filter(array.as_ref(), &valid).unwrap();
+    assert_eq!(chunked.num_items, compact.len() as u64);
+    let data_block = DataBlock::from_arrays_with_deferred_bit_width(&[compact], chunked.num_items)
+        .remove_outer_validity();
     let repdef = SerializedRepDefs::empty(vec![DefinitionInterpretation::AllValidItem]);
     let list_page = FixedSizeListPage {
         column_idx: 0,

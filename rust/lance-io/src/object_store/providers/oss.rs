@@ -106,6 +106,11 @@ impl OssStoreProvider {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for OssStoreProvider {
+    fn builtin_physical_provider_token(&self) -> Option<super::BuiltinPhysicalProviderToken> {
+        Some(super::BuiltinPhysicalProviderToken::new(
+            super::BuiltinPhysicalStoreKind::Oss,
+        ))
+    }
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         let block_size = params.block_size.unwrap_or(DEFAULT_CLOUD_BLOCK_SIZE);
         let storage_options =
@@ -142,13 +147,15 @@ impl ObjectStoreProvider for OssStoreProvider {
             scheme: "oss".to_string(),
             opendal_path_encoding: Some(Arc::downgrade(&inner)),
             directory_store: Some((directory_store, Arc::downgrade(&inner))),
+            builtin_physical_store: Some((
+                super::BuiltinPhysicalStoreKind::Oss,
+                Arc::downgrade(&inner),
+            )),
             inner,
             external_blob_inner: None,
             mutation_backend: None,
             _external_blob_origin: None,
             local_dir_operations: None,
-            table_scope: None,
-            hf_revision_can_change: false,
             local_fsync: false,
             block_size,
             has_explicit_block_size: params.block_size.is_some(),

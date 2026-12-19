@@ -9,14 +9,14 @@ use std::{
 
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
-use futures::{StreamExt, join};
+use futures::{StreamExt, TryStreamExt, join};
 use lance_core::datatypes::{BlobHandling, Field as LanceField, OnMissing, OnTypeMismatch, Schema};
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_file::version::ConcreteFileVersion;
 use lance_file::writer::FileWriterOptions;
 use lance_table::format::{DataFile, Fragment};
-use lance_table::utils::stream::ReadBatchFutStream;
+use lance_table::utils::stream::ReadBatchTaskStream;
 
 use crate::write::{
     GenericWriter, SchemaAdapter, SeedCollector, TargetBaseInfo, WriteSeedHook,
@@ -168,14 +168,19 @@ pub struct Updater {
     fragment: FileFragment,
 
     /// The reader over the [`Fragment`]
-    input_stream: ReadBatchFutStream,
+    input_stream: ReadBatchTaskStream,
 
     /// The last batch read from the file, with deleted rows removed
     last_input: Option<RecordBatch>,
 
+    /// Pre-deletion physical row count of `last_input` (from `ReadBatchTask.num_rows`),
+    /// keeping `DeletionRestorer` aligned even when `batch_size_bytes` produces variable
+    /// physical-row batch sizes.
+    current_batch_physical_rows: Option<u32>,
+
     /// A batch discovered by `finish` while checking that the input stream is
     /// exhausted. It has not been handed to the caller yet.
-    prefetched_input: Option<RecordBatch>,
+    prefetched_input: Option<(RecordBatch, u32)>,
 
     writer: Option<Box<dyn GenericWriter>>,
     /// Write seeds for the columns of the data file being written.
@@ -221,14 +226,17 @@ impl Updater {
     ///
     /// If the schemas are not known, they can be None and will be inferred from
     /// the first batch of results.
+    #[allow(clippy::too_many_arguments)]
     async fn try_new(
         fragment: FileFragment,
         reader: FragmentReader,
+        read_schema: &Schema,
         deletion_vector: DeletionVector,
         schemas: Option<(Schema, Schema)>,
         batch_size: Option<u32>,
         write_version: ConcreteFileVersion,
         default_batch_size: impl FnOnce() -> usize,
+        v1_pool_budget: Option<u64>,
     ) -> Result<Self> {
         if batch_size == Some(0) {
             return Err(Error::invalid_input(format!(
@@ -256,10 +264,47 @@ impl Updater {
                     .lance_file_format()
             });
         let legacy_batch_size = if source_version == ConcreteFileVersion::V1 {
-            fragment
-                .open_v1_fragment_reader(fragment.schema(), &FragReadConfig::default())
-                .await?
-                .num_rows_in_batch(0)
+            let v1_proj = if read_schema.fields.is_empty() {
+                fragment.schema()
+            } else {
+                read_schema
+            };
+            let v1_reader = fragment
+                .open_v1_fragment_reader(v1_proj, &FragReadConfig::default())
+                .await?;
+            if let Some(pool_budget) = v1_pool_budget
+                && !read_schema.fields.is_empty()
+            {
+                let frag_id = fragment.id();
+                let v1_ref = &v1_reader;
+                futures::stream::iter((0..v1_reader.num_batches()).map(Result::Ok))
+                    .try_for_each_concurrent(32, move |batch_id| async move {
+                        let est = v1_ref
+                            .estimate_row_group_decoded_bytes(batch_id as i32)
+                            .await?;
+                        if est.max_32bit_col_bytes > i32::MAX as u64 {
+                            return Err(Error::not_supported(format!(
+                                "Legacy V1 fragment {frag_id} row group {batch_id} contains a 32-bit \
+                                 offset column of {} bytes (> i32::MAX); compact or migrate to \
+                                 Lance V2 first",
+                                est.max_32bit_col_bytes
+                            )));
+                        }
+                        if est.decoded_bytes.saturating_mul(2) > pool_budget {
+                            return Err(Error::not_supported(format!(
+                                "Legacy V1 fragment {frag_id} row group {batch_id} requires {} decoded \
+                                 bytes (2x={} > pool budget {pool_budget} bytes) and cannot be \
+                                 streamed sub-row-group; rewrite or compact to Lance V2 before \
+                                 updating wide columns under tight memory",
+                                est.decoded_bytes,
+                                est.decoded_bytes.saturating_mul(2)
+                            )));
+                        }
+                        Ok(())
+                    })
+                    .await?;
+            }
+            v1_reader.num_rows_in_batch(0)
         } else {
             None
         };
@@ -297,12 +342,13 @@ impl Updater {
             }
         })?;
 
-        let input_stream = reader.read_all(batch_size.get()).await?;
+        let input_stream = reader.read_all_tasks(batch_size.get()).await?;
 
         Ok(Self {
             fragment,
             input_stream,
             last_input: None,
+            current_batch_physical_rows: None,
             prefetched_input: None,
             writer: None,
             seeds: SeedCollector::disabled(),
@@ -361,12 +407,13 @@ impl Updater {
                 "Fragment Updater: the previous input batch must be updated before reading the next batch",
             ));
         }
-        if let Some(batch) = self.prefetched_input.take() {
+        if let Some((batch, physical_rows)) = self.prefetched_input.take() {
             self.last_input = Some(batch);
+            self.current_batch_physical_rows = Some(physical_rows);
             return Ok(self.last_input.as_ref());
         }
-        let batch = self.input_stream.next().await;
-        match batch {
+        let batch_task = self.input_stream.next().await;
+        match batch_task {
             None => {
                 if !self.deletion_restorer.is_exhausted() {
                     // The stream cannot supply rows the restorer still needs. In
@@ -393,8 +440,10 @@ impl Updater {
                 self.finished = true;
                 Ok(None)
             }
-            Some(batch) => {
-                self.last_input = Some(batch.await?);
+            Some(batch_task) => {
+                let physical_rows = batch_task.num_rows;
+                self.last_input = Some(batch_task.task.await?);
+                self.current_batch_physical_rows = Some(physical_rows);
                 Ok(self.last_input.as_ref())
             }
         }
@@ -609,9 +658,17 @@ impl Updater {
             if expected_rows != 0 {
                 return Ok(());
             }
-            // Fully deleted V2 input batch: defer its deleted rows, then flush immediately
-            // if a blank source is already available from an earlier live batch.
-            let _ = self.deletion_restorer.restore(chunk, Some(&write_schema))?;
+            // Fully deleted V2 input batch: defer its deleted rows (bounded by this
+            // batch's exact physical row count), then flush immediately if a blank
+            // source is already available from an earlier live batch.
+            let batch_physical_rows = self
+                .current_batch_physical_rows
+                .unwrap_or(self.deletion_restorer.max_output_rows.get());
+            let _ = self.deletion_restorer.restore_with_max_rows(
+                chunk,
+                Some(&write_schema),
+                batch_physical_rows,
+            )?;
             if let Some(blank_source) = self.blank_source.clone()
                 && self.deletion_restorer.has_pending_blanks()
             {
@@ -668,8 +725,11 @@ impl Updater {
 
         // Split any contiguous leading deleted rows before live row 0 of `chunk` into
         // bounded blank-only chunks.
-        let max_output_rows = self.deletion_restorer.max_output_rows.get();
-        let remaining_physical = max_output_rows.saturating_sub(self.batch_chunks_physical_rows);
+        let batch_physical_rows = self
+            .current_batch_physical_rows
+            .unwrap_or(self.deletion_restorer.max_output_rows.get());
+        let remaining_physical =
+            batch_physical_rows.saturating_sub(self.batch_chunks_physical_rows);
         let leading_deleted = self
             .deletion_restorer
             .drain_contiguous_deleted_run(remaining_physical)?;
@@ -785,9 +845,11 @@ impl Updater {
 
         if expected_rows > 0 {
             let max_restored_bytes = max_restored_bytes.max(1);
-            let max_output_rows = self.deletion_restorer.max_output_rows.get();
+            let batch_physical_rows = self
+                .current_batch_physical_rows
+                .unwrap_or(self.deletion_restorer.max_output_rows.get());
             let remaining_physical =
-                max_output_rows.saturating_sub(self.batch_chunks_physical_rows);
+                batch_physical_rows.saturating_sub(self.batch_chunks_physical_rows);
             let trailing_deleted = self
                 .deletion_restorer
                 .drain_contiguous_deleted_run(remaining_physical)?;
@@ -814,6 +876,7 @@ impl Updater {
         }
         self.batch_chunks_rows_written = 0;
         self.batch_chunks_physical_rows = 0;
+        self.current_batch_physical_rows = None;
         self.last_input = None;
         Ok(())
     }
@@ -921,9 +984,22 @@ impl Updater {
         // Add back deletions that belong to this input batch. Blanks deferred by
         // earlier empty batches are emitted separately below so each write stays
         // bounded by the updater's chosen batch size.
+        let mut remaining_physical = self
+            .current_batch_physical_rows
+            .unwrap_or(self.deletion_restorer.max_output_rows.get());
         let mut restored = Vec::with_capacity(batches.len());
         for batch in batches {
-            if let Some(batch) = self.deletion_restorer.restore(batch, Some(&write_schema))? {
+            let max_rows = if self.deletion_restorer.can_defer() {
+                remaining_physical
+            } else {
+                self.deletion_restorer.max_output_rows.get()
+            };
+            if let Some(batch) = self.deletion_restorer.restore_with_max_rows(
+                batch,
+                Some(&write_schema),
+                max_rows,
+            )? {
+                remaining_physical = remaining_physical.saturating_sub(batch.num_rows() as u32);
                 restored.push(batch);
             }
         }
@@ -982,6 +1058,7 @@ impl Updater {
         // `last_input` is the state token pairing one successful `next` with one
         // successful `update`. Clearing it rejects duplicate updates and lets the
         // next input batch advance the restorer exactly once.
+        self.current_batch_physical_rows = None;
         self.last_input = None;
 
         Ok(())
@@ -1004,9 +1081,10 @@ impl Updater {
         // calls cannot discard the stream one batch at a time.
         if !self.finished {
             if self.prefetched_input.is_none()
-                && let Some(batch) = self.input_stream.next().await
+                && let Some(batch_task) = self.input_stream.next().await
             {
-                self.prefetched_input = Some(batch.await?);
+                let physical_rows = batch_task.num_rows;
+                self.prefetched_input = Some((batch_task.task.await?, physical_rows));
             }
             if self.prefetched_input.is_some() {
                 return Err(Error::invalid_input(
@@ -1428,10 +1506,14 @@ impl DeletionRestorer {
     ///
     /// In v2 files we stop at the configured output batch size. Any remaining deleted rows
     /// are handled by later input batches or emitted as bounded blank-only batches.
-    fn deleted_batch_offsets_in_range(&mut self, mut num_rows: u32) -> Result<Vec<u32>> {
+    fn deleted_batch_offsets_in_range(
+        &mut self,
+        num_rows: u32,
+        max_output_rows: u32,
+    ) -> Result<Vec<u32>> {
+        let mut num_rows = num_rows;
         let mut deleted = Vec::new();
         let first_row_id = self.current_row_id;
-        let max_output_rows = self.max_output_rows.get();
         debug_assert!(num_rows <= max_output_rows);
         // The last row id (exclusive) in the batch
         let mut last_row_id = first_row_id.checked_add(num_rows).ok_or_else(|| {
@@ -1501,10 +1583,21 @@ impl DeletionRestorer {
     /// how many blanks we owe. [`Self::take_pending_blanks_with_plans`] later
     /// materializes them in bounded batches using a live row as the source for
     /// fixed-width values.
+    #[cfg(test)]
     fn restore(
         &mut self,
         batch: RecordBatch,
         write_schema: Option<&Schema>,
+    ) -> Result<Option<RecordBatch>> {
+        let max_rows = self.max_output_rows.get();
+        self.restore_with_max_rows(batch, write_schema, max_rows)
+    }
+
+    fn restore_with_max_rows(
+        &mut self,
+        batch: RecordBatch,
+        write_schema: Option<&Schema>,
+        max_output_rows: u32,
     ) -> Result<Option<RecordBatch>> {
         // Holds by construction today — deferring is the only thing that sets
         // pending_blank_rows and it is gated on non-legacy — so this documents the
@@ -1520,7 +1613,8 @@ impl DeletionRestorer {
                 batch.num_rows()
             ))
         })?;
-        let deleted_batch_offsets = self.deleted_batch_offsets_in_range(num_live_rows)?;
+        let deleted_batch_offsets =
+            self.deleted_batch_offsets_in_range(num_live_rows, max_output_rows)?;
 
         // Legacy files must reproduce the original row group size, which deferring
         // would break, so they keep reporting the pre-existing error instead.
@@ -1619,6 +1713,38 @@ impl FileFragment {
         default_batch_size: impl FnOnce() -> usize,
         read_config: FragReadConfig,
     ) -> Result<Updater> {
+        self.updater_with_version_and_budget(
+            columns,
+            schemas,
+            batch_size,
+            blob_handling,
+            write_version,
+            default_batch_size,
+            read_config,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Like [`Self::updater_with_version`], also enforcing an optional pre-decode
+    /// decoded-byte budget on legacy V1 row groups (reading only 16 bytes of offsets
+    /// per variable-width column, zero payload I/O) and/or an explicit V2.0 codec
+    /// memory-pool budget independent of `batch_size_bytes`.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn updater_with_version_and_budget<T: AsRef<str>>(
+        &self,
+        columns: Option<&[T]>,
+        schemas: Option<(Schema, Schema)>,
+        batch_size: Option<u32>,
+        blob_handling: Option<BlobHandling>,
+        write_version: ConcreteFileVersion,
+        default_batch_size: impl FnOnce() -> usize,
+        read_config: FragReadConfig,
+        v1_pool_budget: Option<u64>,
+        v20_codec_pool_budget: Option<u64>,
+    ) -> Result<Updater> {
         let mut schema = self.schema().clone();
 
         let mut with_row_addr = false;
@@ -1648,11 +1774,12 @@ impl FileFragment {
         // If there is no projection, we at least need to read the row addresses
         with_row_addr |= !with_row_id && schema.fields.is_empty();
 
-        let reader = self.open(
+        let reader = self.open_with_v20_codec_pool_budget(
             &schema,
             read_config
                 .with_row_address(with_row_addr)
                 .with_row_id(with_row_id),
+            v20_codec_pool_budget,
         );
         let deletion_vector = self.get_deletion_vector();
         let (reader, deletion_vector) = join!(reader, deletion_vector);
@@ -1662,11 +1789,13 @@ impl FileFragment {
         Updater::try_new(
             self.clone(),
             reader,
+            &schema,
             deletion_vector,
             schemas,
             batch_size,
             write_version,
             default_batch_size,
+            v1_pool_budget,
         )
         .await
     }

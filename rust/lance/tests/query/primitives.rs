@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arrow::datatypes::*;
 use arrow_array::{
@@ -25,6 +26,7 @@ use crate::utils::DatasetTestCases;
 
 #[tokio::test]
 async fn test_query_bool() {
+    let completed_cases = AtomicUsize::new(0);
     let batch = gen_batch()
         .col("id", array::step::<Int32Type>())
         .col(
@@ -42,13 +44,22 @@ async fn test_query_bool() {
             // [None, Some(IndexType::Bitmap), Some(IndexType::BTree), Some(IndexType::BloomFilter), Some(IndexType::ZoneMap)],
             [None],
         )
-        .run(|ds: Dataset, original: RecordBatch| async move {
-            test_scan(&original, &ds).await;
-            test_take(&original, &ds).await;
-            test_filter(&original, &ds, "value").await;
-            test_filter(&original, &ds, "NOT value").await;
+        .run(|ds: Dataset, original: RecordBatch| {
+            let completed_cases = &completed_cases;
+            async move {
+                test_scan(&original, &ds).await;
+                test_take(&original, &ds).await;
+                test_filter(&original, &ds, "value").await;
+                test_filter(&original, &ds, "NOT value").await;
+                completed_cases.fetch_add(1, Ordering::Relaxed);
+            }
         })
-        .await
+        .await;
+    assert_eq!(
+        completed_cases.load(Ordering::Relaxed),
+        6,
+        "expected both fragmentation modes with all three deletion states"
+    );
 }
 
 #[tokio::test]

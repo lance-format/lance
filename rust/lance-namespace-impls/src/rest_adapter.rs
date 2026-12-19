@@ -420,6 +420,14 @@ fn error_to_response(err: Error) -> Response {
                 (StatusCode::INTERNAL_SERVER_ERROR, Json(resp)).into_response()
             }
         }
+        // An operation the backend does not implement, such as a trait
+        // default, so a client can tell it apart from a failure.
+        Error::NotSupported { source, .. } => error_to_response(
+            NamespaceError::Unsupported {
+                message: source.to_string(),
+            }
+            .into(),
+        ),
         _ => {
             let mut resp = ErrorResponse::new(18);
             resp.error = Some(err.to_string());
@@ -1754,6 +1762,30 @@ mod tests {
         assert_eq!(
             merge_insert_on_params(Some("on=%60a.b%60&on=nested.leaf")),
             Some(vec!["`a.b`".to_string(), "nested.leaf".to_string()])
+        );
+    }
+
+    /// The status and error code a client receives for `err`.
+    async fn status_and_code(err: Error) -> (StatusCode, i64) {
+        let response = error_to_response(err);
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        (status, body["code"].as_i64().unwrap())
+    }
+
+    #[tokio::test]
+    async fn test_not_supported_is_not_an_internal_error() {
+        assert_eq!(
+            status_and_code(Error::not_supported("list_tables not implemented")).await,
+            (StatusCode::NOT_ACCEPTABLE, 0)
+        );
+        // Any other error the backend raises is still an internal one.
+        assert_eq!(
+            status_and_code(Error::io("disk failed")).await,
+            (StatusCode::INTERNAL_SERVER_ERROR, 18)
         );
     }
 
@@ -4485,6 +4517,55 @@ mod tests {
             assert_eq!(scan_ids(&tag_open).await, vec![1, 2, 3]);
 
             fixture.server_handle.shutdown();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn test_reference_pages_over_rest() -> Result<()> {
+            let fixture = RestServerFixture::new().await;
+            let ns = &fixture.namespace;
+            let id = Some(vec!["refs".to_string()]);
+            ns.create_table(
+                CreateTableRequest {
+                    id: id.clone(),
+                    ..Default::default()
+                },
+                create_test_arrow_data(),
+            )
+            .await?;
+            for name in ["界", "é"] {
+                let mut tag = CreateTableTagRequest::new(name.into(), 1);
+                tag.id = id.clone();
+                ns.create_table_tag(tag).await?;
+                ns.create_table_branch(CreateTableBranchRequest {
+                    id: id.clone(),
+                    name: format!("feature/{name}"),
+                    ..Default::default()
+                })
+                .await?;
+            }
+            let mut tags = ListTableTagsRequest {
+                id: id.clone(),
+                limit: Some(1),
+                ..Default::default()
+            };
+            let mut branches = ListTableBranchesRequest {
+                id,
+                limit: Some(1),
+                ..Default::default()
+            };
+            for name in ["é", "界"] {
+                let page = ns.list_table_tags(tags.clone()).await?;
+                assert_eq!(page.tags.len(), 1);
+                assert_eq!(page.tags[name].version, 1);
+                tags.page_token = page.page_token;
+                let page = ns.list_table_branches(branches.clone()).await?;
+                assert_eq!(page.branches.len(), 1);
+                assert_eq!(page.branches[&format!("feature/{name}")].parent_version, 1);
+                branches.page_token = page.page_token;
+            }
+            assert!(tags.page_token.is_none() && branches.page_token.is_none());
+            fixture.server_handle.shutdown();
+            Ok(())
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

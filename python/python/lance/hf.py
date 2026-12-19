@@ -20,17 +20,19 @@ class HuggingFaceConverter:
         """Create HuggingFaceConverter from Huggingface dataset info"""
         self.ds_info = ds_info
 
-    def _to_pil_image(self, scalar: pa.StructScalar) -> "PIL.Image.Image":
+    def _to_pil_image(self, scalar: pa.StructScalar) -> Optional["PIL.Image.Image"]:
         import PIL.Image
 
         row = scalar.as_py()
+        if row is None:
+            return None
         if row.get("bytes") is None:
             return PIL.Image.open(row["path"])
         return PIL.Image.open(io.BytesIO(row["bytes"]))
 
     def to_pytorch(
         self, col: str, array: pa.Array
-    ) -> Optional[Union["torch.Tensor", list["PIL.Image.Image"]]]:
+    ) -> Optional[Union["torch.Tensor", list[Optional["PIL.Image.Image"]]]]:
         try:
             feature = self.ds_info["info"]["features"][col]
         except KeyError:

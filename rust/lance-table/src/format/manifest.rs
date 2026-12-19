@@ -17,6 +17,7 @@ use prost_types::Timestamp;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
+use uuid::Uuid;
 
 use super::encoded_fragments::{EncodedFragmentCache, carry_encoded_fragments};
 use super::{ClusteringDefinition, Fragment, InlineRowIds, RowIdMeta};
@@ -40,6 +41,9 @@ use lance_io::utils::read_struct;
 pub struct Manifest {
     /// Dataset schema.
     pub schema: Schema,
+
+    /// Optional persistent identity shared by all versions and branches.
+    pub table_uuid: Option<Uuid>,
 
     /// Dataset version
     pub version: u64,
@@ -221,6 +225,7 @@ impl Manifest {
 
         Self {
             schema,
+            table_uuid: None,
             version: 1,
             branch: None,
             writer_version: Some(WriterVersion::default()),
@@ -256,6 +261,7 @@ impl Manifest {
 
         Self {
             schema,
+            table_uuid: previous.table_uuid,
             version: previous.version + 1,
             branch: previous.branch.clone(),
             writer_version: Some(WriterVersion::default()),
@@ -317,6 +323,7 @@ impl Manifest {
 
         Self {
             schema: self.schema.clone(),
+            table_uuid: self.table_uuid,
             version: self.version,
             branch: branch_name,
             writer_version: self.writer_version.clone(),
@@ -951,6 +958,9 @@ pub struct ManifestBuildConfig {
     /// on a table with reusable field ids activates non-reusable field ids in
     /// the same commit, since definitions key on field ids.
     clustering_definitions: Option<Vec<ClusteringDefinition>>,
+    /// Read and landing versions whose complete intervening history was
+    /// checked for schema changes before replaying committed clustering keys.
+    verified_clustering_schema: Option<(u64, u64)>,
     /// Row lineage sequences of the current manifest's fragments that live
     /// outside the manifest, read ahead of the build. An update that rewrites
     /// rows needs the existing row ids and created-at versions to carry each
@@ -958,6 +968,8 @@ pub struct ManifestBuildConfig {
     /// last-updated-at versions; the build cannot read a data file itself. Only
     /// consulted for fragments whose sequences are spilled.
     spilled_row_lineage: Arc<crate::rowids::version::SpilledRowLineage>,
+    /// Physical counts from the replacement files, in transaction order.
+    pub(crate) replacement_rows: Option<Arc<[u64]>>,
 }
 
 impl Default for ManifestBuildConfig {
@@ -970,12 +982,21 @@ impl Default for ManifestBuildConfig {
             disable_transaction_file: false,
             activate_non_reusable_field_ids: false,
             clustering_definitions: None,
+            replacement_rows: None,
+            verified_clustering_schema: None,
             spilled_row_lineage: Default::default(),
         }
     }
 }
 
 impl ManifestBuildConfig {
+    /// File footer row counts in transaction order, loaded by the commit runtime.
+    #[doc(hidden)]
+    pub fn with_replacement_rows(mut self, rows: Vec<u64>) -> Self {
+        self.replacement_rows = Some(rows.into());
+        self
+    }
+
     /// Create a new [`ManifestBuildConfig`] with default settings.
     pub fn new() -> Self {
         Self::default()
@@ -1090,6 +1111,34 @@ impl ManifestBuildConfig {
     /// The desired clustering definitions list for an `UpdateConfig` commit, if provided.
     pub fn clustering_definitions(&self) -> Option<&[ClusteringDefinition]> {
         self.clustering_definitions.as_deref()
+    }
+
+    /// Certify that every commit after `read_version` through `landing_version`
+    /// was checked and none changed the schema. Required when replaying an
+    /// `AddClustering` with committed keys from a reusable-field-ID snapshot.
+    /// Missing history must be rejected before calling this method. The proof
+    /// applies only to this pair of versions and is never persisted.
+    ///
+    /// ```
+    /// use lance_table::format::ManifestBuildConfig;
+    /// // After checking every transaction in versions 8 through 10:
+    /// let config = ManifestBuildConfig::new().with_verified_clustering_schema(7, 10);
+    /// ```
+    pub fn with_verified_clustering_schema(
+        mut self,
+        read_version: u64,
+        landing_version: u64,
+    ) -> Self {
+        self.verified_clustering_schema = Some((read_version, landing_version));
+        self
+    }
+
+    pub(crate) fn has_verified_clustering_schema(
+        &self,
+        read_version: u64,
+        landing_version: u64,
+    ) -> bool {
+        self.verified_clustering_schema == Some((read_version, landing_version))
     }
 
     /// Whether the definitions list names an id the `read` manifest does not
@@ -1385,6 +1434,14 @@ impl TryFrom<pb::Manifest> for Manifest {
 
         Ok(Self {
             schema,
+            table_uuid: p
+                .table_uuid
+                .as_ref()
+                .map(Uuid::try_from)
+                .transpose()
+                .map_err(|err| {
+                    Error::corrupt_file_named("manifest", format!("Invalid table_uuid: {err}"))
+                })?,
             version: p.version,
             branch: p.branch,
             writer_version,
@@ -1462,6 +1519,7 @@ pub fn pb_manifest_without_fragments(m: &Manifest) -> pb::Manifest {
         branch: m.branch.clone(),
         clustering: m.clustering.iter().map(pb::Clustering::from).collect(),
         max_clustering_id: m.max_clustering_id,
+        table_uuid: m.table_uuid.as_ref().map(Into::into),
         writer_version: m
             .writer_version
             .as_ref()

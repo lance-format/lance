@@ -46,6 +46,7 @@ use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::stream::{RecordBatchStreamAdapter, SendableRecordBatchStream};
 use lance_table::feature_flags::managed_blobs_enabled;
+use lance_table::format::index_seed::SEED_META_KEY_PREFIX;
 use lance_table::format::{Fragment, RowDatasetVersionSequence};
 use lance_table::rowids::RowIdSequence;
 use roaring::RoaringTreemap;
@@ -112,7 +113,7 @@ async fn prepare_binary_copy<'a>(
         {
             return Ok(false);
         }
-        can_use_binary_copy_current(dataset, options, &mut inputs).await
+        can_use_binary_copy_current(dataset, options, version, &mut inputs).await
     };
     check
         .await
@@ -141,6 +142,7 @@ fn first_binary_copy_version_mismatch(
 async fn can_use_binary_copy_current(
     dataset: &Table,
     options: &CompactionOptions,
+    version: ConcreteFileVersion,
     inputs: &mut BinaryCopyInputs<'_>,
 ) -> Result<bool> {
     let fragments = inputs.fragments;
@@ -172,7 +174,8 @@ async fn can_use_binary_copy_current(
     }
     let ref_fields = &fragments[0].files[0].fields;
     let ref_cols = &fragments[0].files[0].column_indices;
-    let version = dataset.manifest.data_storage_format.lance_file_format();
+    // Nested column layouts differ by file version. This is the write version
+    // chosen for the compaction.
     let (schema_fields, schema_column_indices) =
         lance_file::versions::data_file_columns(version, dataset.schema());
     if ref_fields.as_ref() != schema_fields.as_slice()
@@ -230,7 +233,12 @@ async fn can_use_binary_copy_current(
             // drops by explicit per-column rules. Anything unrecognized keeps
             // disqualifying the file, so no unknown buffer is ever silently
             // dropped.
-            if file_meta.file_buffers.len() > 1
+            if (file_meta.file_buffers.len() > 1
+                || file_meta
+                    .file_schema
+                    .metadata
+                    .keys()
+                    .any(|key| key.starts_with(SEED_META_KEY_PREFIX)))
                 && let Err(e) = binary_copy::seed_carry::extract_source_seeds(
                     file_meta,
                     &input.scheduler,
@@ -407,7 +415,7 @@ pub(super) async fn resolve_rewrite_output_base(
     Ok(TargetBaseInfo {
         base_id,
         object_store: dataset.object_store(Some(base_id)).await?,
-        base_dir: dataset.view().blob_base_path(Some(base_id))?,
+        base_dir: base.extract_path(dataset.state.session.store_registry())?,
         is_dataset_root: base.is_dataset_root,
     })
 }
