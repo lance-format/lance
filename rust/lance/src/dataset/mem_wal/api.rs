@@ -651,6 +651,56 @@ pub trait DatasetMemWalExt {
         Ok(Vec::new())
     }
 
+    /// The flushed state of one MemWAL shard, as [`Self::mem_wal_shard_snapshots`]
+    /// reports it, read from that shard's latest manifest alone.
+    ///
+    /// The snapshot lists the shard's published SSTables except those this
+    /// version of the dataset records as compacted into the base table, so
+    /// `sstables.len()` is the number of SSTables a merge of this shard still
+    /// has to fold in. Rows in a writer's MemTable or WAL are not included.
+    /// Reads the requested shard's latest manifest without listing the table's
+    /// shards or reading another shard's manifest.
+    ///
+    /// The shard manifest is read when this is called, but the compaction
+    /// progress is this dataset handle's version, so a handle from before a
+    /// compaction still lists the SSTables it retired. Refresh the dataset
+    /// before this call when the decision needs the latest committed
+    /// compaction progress.
+    ///
+    /// Returns `None` when the shard has no manifest: it was never claimed, its
+    /// directory holds no manifest yet, or MemWAL is not initialized on this
+    /// dataset. A shard whose SSTables are all compacted, or that has flushed
+    /// none, is `Some` with no SSTables. A manifest that cannot be read or
+    /// decoded is an error, never a missing or empty shard.
+    ///
+    /// The default implementation returns [`Error::NotSupported`], so a
+    /// dataset type that does not override this method is not mistaken for a
+    /// shard with nothing to merge.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use lance::Result;
+    /// # use lance::dataset::mem_wal::DatasetMemWalExt;
+    /// # use uuid::Uuid;
+    /// # async fn merge_is_due(
+    /// #     dataset: &lance::Dataset,
+    /// #     shard_id: Uuid,
+    /// #     threshold: usize,
+    /// # ) -> Result<bool> {
+    /// let unmerged = dataset
+    ///     .mem_wal_shard_snapshot(shard_id)
+    ///     .await?
+    ///     .map_or(0, |snapshot| snapshot.sstables.len());
+    /// Ok(unmerged >= threshold)
+    /// # }
+    /// ```
+    async fn mem_wal_shard_snapshot(&self, _shard_id: Uuid) -> Result<Option<ShardSnapshot>> {
+        Err(Error::not_supported(
+            "mem_wal_shard_snapshot on this dataset type",
+        ))
+    }
+
     /// Prewarm the SSTables of the given MemWAL shards into this
     /// dataset's session caches.
     ///
@@ -855,22 +905,24 @@ impl DatasetMemWalExt for Dataset {
         Ok(manifests
             .into_iter()
             .flatten()
-            .map(|manifest| {
-                // The first entry wins, as in `MemWalIndex::compacted_generation_for_shard`.
-                let compacted = details
-                    .compacted_sstables
-                    .iter()
-                    .find(|sstable| sstable.shard_id == manifest.shard_id)
-                    .map(|sstable| sstable.generation);
-                let mut snapshot = ShardSnapshot::from(manifest);
-                if let Some(compacted) = compacted {
-                    snapshot
-                        .sstables
-                        .retain(|sstable| sstable.generation > compacted);
-                }
-                snapshot
-            })
+            .map(|manifest| snapshot_less_compacted(&details, manifest))
             .collect())
+    }
+
+    async fn mem_wal_shard_snapshot(&self, shard_id: Uuid) -> Result<Option<ShardSnapshot>> {
+        let Some(details) = self.mem_wal_index_details().await? else {
+            return Ok(None);
+        };
+        let object_store = self.object_store(None).await?;
+        let store = ShardManifestStore::new(
+            object_store,
+            &self.branch_location().path,
+            &details.dir_id,
+            shard_id,
+            ShardWriterConfig::default().manifest_scan_batch_size,
+        );
+        let manifest = store.latest().await?;
+        Ok(manifest.map(|manifest| snapshot_less_compacted(&details, manifest)))
     }
 
     async fn prewarm_mem_wal(
@@ -985,6 +1037,29 @@ enum OnMissingIndex {
     /// here would refuse every read on the table for something that costs only
     /// the fresh tier's copy of one index.
     Skip,
+}
+
+/// `manifest` as a reader sees its shard: the manifest's SSTables less those
+/// `details` records as compacted into the base table.
+///
+/// The first `compacted_sstables` entry for the shard wins, as in
+/// `MemWalIndex::compacted_generation_for_shard`. Both dataset-level reads of
+/// a shard's flushed state, [`DatasetMemWalExt::mem_wal_shard_snapshots`] and
+/// [`DatasetMemWalExt::mem_wal_shard_snapshot`], go through here, so they
+/// agree on which SSTables a merge still owes.
+fn snapshot_less_compacted(details: &MemWalIndexDetails, manifest: ShardManifest) -> ShardSnapshot {
+    let compacted = details
+        .compacted_sstables
+        .iter()
+        .find(|sstable| sstable.shard_id == manifest.shard_id)
+        .map(|sstable| sstable.generation);
+    let mut snapshot = ShardSnapshot::from(manifest);
+    if let Some(compacted) = compacted {
+        snapshot
+            .sstables
+            .retain(|sstable| sstable.generation > compacted);
+    }
+    snapshot
 }
 
 /// Loads the MemWAL index details, failing if MemWAL is not initialized.
@@ -3188,6 +3263,73 @@ mod tests {
         snapshot.sstables.iter().map(|s| s.generation).collect()
     }
 
+    /// Folds `rows` into the base table the way a merge of `shard_id`'s
+    /// SSTables does, recording the shard compacted through `generation`, and
+    /// returns the dataset as of that commit.
+    async fn compact_shard_through(
+        dataset: &Dataset,
+        dir_id: &str,
+        shard_id: Uuid,
+        generation: u64,
+        rows: &[(i32, i32)],
+    ) -> Dataset {
+        use crate::dataset::write::merge_insert::{
+            MergeInsertBuilder, WhenMatched, WhenNotMatched,
+        };
+        use lance_index::mem_wal::CompactedSsTable;
+
+        let (merged, _) =
+            MergeInsertBuilder::try_new(Arc::new(dataset.clone()), vec!["id".to_string()])
+                .unwrap()
+                .when_matched(WhenMatched::UpdateAll)
+                .when_not_matched(WhenNotMatched::InsertAll)
+                .mark_sstables_as_compacted(
+                    dir_id,
+                    vec![CompactedSsTable::new(shard_id, generation)],
+                )
+                .try_build()
+                .unwrap()
+                .execute_reader(Box::new(RecordBatchIterator::new(
+                    vec![Ok(id_v_values_batch(rows))],
+                    id_v_schema_with_primary_key(),
+                )))
+                .await
+                .unwrap();
+        Dataset::clone(&merged)
+    }
+
+    /// Asserts the per-shard read of `shard_id` is the entry the full snapshot
+    /// carries for it, and returns it.
+    async fn assert_shard_snapshot_is_full_entry(
+        dataset: &Dataset,
+        shard_id: Uuid,
+    ) -> Option<ShardSnapshot> {
+        let per_shard = dataset.mem_wal_shard_snapshot(shard_id).await.unwrap();
+        let full = dataset.mem_wal_shard_snapshots().await.unwrap();
+        let expected = full
+            .into_iter()
+            .find(|snapshot| snapshot.shard_id == shard_id);
+        let fields = |snapshot: &ShardSnapshot| {
+            (
+                snapshot.shard_id,
+                snapshot.spec_id,
+                snapshot.current_generation,
+                generations(snapshot),
+                snapshot
+                    .sstables
+                    .iter()
+                    .map(|sstable| sstable.path.clone())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(
+            per_shard.as_ref().map(fields),
+            expected.as_ref().map(fields),
+            "per-shard snapshot of {shard_id} differs from the full snapshot's entry"
+        );
+        per_shard
+    }
+
     /// A reader that has only the table URI finds every shard's flushed
     /// SSTables and reads them over the base table, newest row per key.
     #[tokio::test]
@@ -3249,11 +3391,6 @@ mod tests {
     /// the base table changed after the compaction is not shadowed by it.
     #[tokio::test]
     async fn test_mem_wal_shard_snapshots_skip_compacted_sstables() {
-        use crate::dataset::write::merge_insert::{
-            MergeInsertBuilder, WhenMatched, WhenNotMatched,
-        };
-        use lance_index::mem_wal::CompactedSsTable;
-
         let tmp = tempfile::tempdir().unwrap();
         let uri = format!("{}/base", tmp.path().display());
         let mut dataset = id_v_dataset_with_primary_key(&uri, &[1, 2, 3]).await;
@@ -3275,21 +3412,7 @@ mod tests {
         flush_shard(&dataset, shard_id, &[(5, 500)]).await;
 
         // Compact generation 1, then delete one of its keys in the base table.
-        let schema = id_v_schema_with_primary_key();
-        MergeInsertBuilder::try_new(Arc::new(dataset.clone()), vec!["id".to_string()])
-            .unwrap()
-            .when_matched(WhenMatched::UpdateAll)
-            .when_not_matched(WhenNotMatched::InsertAll)
-            .mark_sstables_as_compacted(dir_id, vec![CompactedSsTable::new(shard_id, 1)])
-            .try_build()
-            .unwrap()
-            .execute_reader(Box::new(RecordBatchIterator::new(
-                vec![Ok(id_v_values_batch(&gen1))],
-                schema,
-            )))
-            .await
-            .unwrap();
-        let mut compacted = Dataset::open(&uri).await.unwrap();
+        let mut compacted = compact_shard_through(&dataset, &dir_id, shard_id, 1, &gen1).await;
         compacted.delete("id = 4").await.unwrap();
 
         // The version read before the compaction still needs generation 1.
@@ -3302,6 +3425,228 @@ mod tests {
         assert_eq!(
             read_latest(&uri).await,
             vec![(1, 10), (2, 200), (3, 30), (5, 500)]
+        );
+    }
+
+    /// At every stage of a merge the per-shard read is what filtering the full
+    /// snapshot leaves for that shard: before any compaction, after the first
+    /// generation is folded in, and after the last. A handle from before a
+    /// compaction still lists what it retired, and one shard's compaction
+    /// leaves another shard's count alone.
+    #[tokio::test]
+    async fn test_mem_wal_shard_snapshot_matches_full_snapshot_across_compaction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let uri = format!("{}/base", tmp.path().display());
+        let mut dataset = id_v_dataset_with_primary_key(&uri, &[1, 2, 3]).await;
+        dataset
+            .initialize_mem_wal()
+            .unsharded()
+            .execute()
+            .await
+            .unwrap();
+        let dir_id = dataset
+            .mem_wal_index_details()
+            .await
+            .unwrap()
+            .unwrap()
+            .dir_id;
+        let (shard_a, shard_b) = {
+            let mut ids = [Uuid::new_v4(), Uuid::new_v4()];
+            ids.sort();
+            (ids[0], ids[1])
+        };
+        let a_gen1 = [(2, 200), (4, 400)];
+        let a_gen2 = [(7, 700)];
+        flush_shard(&dataset, shard_a, &a_gen1).await;
+        flush_shard(&dataset, shard_a, &a_gen2).await;
+        flush_shard(&dataset, shard_b, &[(6, 600)]).await;
+
+        // Nothing compacted: every flushed generation is still owed.
+        let reader = Dataset::open(&uri).await.unwrap();
+        let snapshot = assert_shard_snapshot_is_full_entry(&reader, shard_a)
+            .await
+            .unwrap();
+        assert_eq!(generations(&snapshot), vec![1, 2]);
+        let snapshot = assert_shard_snapshot_is_full_entry(&reader, shard_b)
+            .await
+            .unwrap();
+        assert_eq!(generations(&snapshot), vec![1]);
+
+        // Partial merge: generation 1 of shard A is in the base table, and
+        // shard B is untouched.
+        let partially_merged = compact_shard_through(&reader, &dir_id, shard_a, 1, &a_gen1).await;
+        let snapshot = assert_shard_snapshot_is_full_entry(&partially_merged, shard_a)
+            .await
+            .unwrap();
+        assert_eq!(generations(&snapshot), vec![2]);
+        let snapshot = assert_shard_snapshot_is_full_entry(&partially_merged, shard_b)
+            .await
+            .unwrap();
+        assert_eq!(generations(&snapshot), vec![1]);
+        // The handle from before the compaction still owes generation 1.
+        let snapshot = assert_shard_snapshot_is_full_entry(&reader, shard_a)
+            .await
+            .unwrap();
+        assert_eq!(generations(&snapshot), vec![1, 2]);
+
+        // Full merge: shard A has nothing left to fold in, yet is still a
+        // shard with a manifest.
+        let fully_merged =
+            compact_shard_through(&partially_merged, &dir_id, shard_a, 2, &a_gen2).await;
+        let snapshot = assert_shard_snapshot_is_full_entry(&fully_merged, shard_a)
+            .await
+            .unwrap();
+        assert!(snapshot.sstables.is_empty());
+
+        // The manifest is read on every call, so a generation flushed after
+        // the handle was opened is visible to that same handle, filtered by
+        // the handle's compaction progress.
+        flush_shard(&fully_merged, shard_a, &[(8, 800)]).await;
+        let snapshot = assert_shard_snapshot_is_full_entry(&fully_merged, shard_a)
+            .await
+            .unwrap();
+        assert_eq!(generations(&snapshot), vec![3]);
+    }
+
+    /// A shard with no manifest, or any shard of a dataset without MemWAL, is
+    /// absent. A manifest that is present but cannot be decoded is an error,
+    /// not an absent shard.
+    #[tokio::test]
+    async fn test_mem_wal_shard_snapshot_distinguishes_missing_and_unreadable() {
+        use super::super::util::shard_manifest_path;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let uri = format!("{}/base", tmp.path().display());
+        let mut dataset = id_v_dataset_with_primary_key(&uri, &[1, 2, 3]).await;
+        assert!(
+            dataset
+                .mem_wal_shard_snapshot(Uuid::new_v4())
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        dataset
+            .initialize_mem_wal()
+            .unsharded()
+            .execute()
+            .await
+            .unwrap();
+        let dir_id = dataset
+            .mem_wal_index_details()
+            .await
+            .unwrap()
+            .unwrap()
+            .dir_id;
+        assert!(
+            dataset
+                .mem_wal_shard_snapshot(Uuid::new_v4())
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Every manifest version of a flushed shard, present but not decodable.
+        let shard_id = Uuid::new_v4();
+        flush_shard(&dataset, shard_id, &[(2, 200)]).await;
+        let store = dataset.object_store(None).await.unwrap();
+        let manifest_dir = shard_manifest_path(&dataset.branch_location().path, &dir_id, &shard_id);
+        let mut listing = store.list_objects(Some(&manifest_dir));
+        while let Some(meta) = listing.next().await {
+            let meta = meta.unwrap();
+            if meta
+                .location
+                .filename()
+                .is_some_and(|name| name.ends_with(".binpb"))
+            {
+                store.put(&meta.location, b"not a manifest").await.unwrap();
+            }
+        }
+        let error = dataset.mem_wal_shard_snapshot(shard_id).await.unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(error.to_string().contains("manifest"), "{error}");
+    }
+
+    /// The per-shard read touches only the shard asked for: unlike the full
+    /// snapshot it never lists the MemWAL directory, and every request it
+    /// makes under that directory is inside that shard's own directory.
+    #[tokio::test]
+    async fn test_mem_wal_shard_snapshot_reads_only_the_shard_asked_for() {
+        use lance_io::object_store::ObjectStoreParams;
+        use lance_io::utils::tracking_store::IOTracker;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let uri = format!("{}/base", tmp.path().display());
+        let mut dataset = id_v_dataset_with_primary_key(&uri, &[1, 2, 3]).await;
+        dataset
+            .initialize_mem_wal()
+            .unsharded()
+            .execute()
+            .await
+            .unwrap();
+        let dir_id = dataset
+            .mem_wal_index_details()
+            .await
+            .unwrap()
+            .unwrap()
+            .dir_id;
+        let (shard_a, shard_b) = {
+            let mut ids = [Uuid::new_v4(), Uuid::new_v4()];
+            ids.sort();
+            (ids[0], ids[1])
+        };
+        flush_shard(&dataset, shard_a, &[(2, 200)]).await;
+        flush_shard(&dataset, shard_b, &[(6, 600)]).await;
+
+        let tracker = Arc::new(IOTracker::default());
+        let reader = DatasetBuilder::from_uri(&uri)
+            .with_store_params(ObjectStoreParams {
+                object_store_wrapper: Some(tracker.clone()),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap();
+        let mem_wal_dir = mem_wal_path(&reader.branch_location().path, &dir_id);
+        // With the trailing separator a match is on the directory, not on a
+        // string prefix that another directory could share.
+        let mem_wal_prefix = format!("{mem_wal_dir}/");
+        let shard_a_prefix = format!("{mem_wal_prefix}{shard_a}/");
+
+        // The detector sees a listing of the MemWAL directory when there is
+        // one: the full snapshot enumerates the shards.
+        tracker.incremental_stats();
+        reader.mem_wal_shard_snapshots().await.unwrap();
+        let full = tracker.incremental_stats();
+        assert!(
+            full.requests
+                .iter()
+                .any(|request| request.method == "list_with_delimiter"
+                    && request.path == mem_wal_dir),
+            "{full}"
+        );
+
+        tracker.incremental_stats();
+        let snapshot = reader
+            .mem_wal_shard_snapshot(shard_a)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(generations(&snapshot), vec![1]);
+        let per_shard = tracker.incremental_stats();
+        // The shard's own manifest was read, and nothing else under the
+        // MemWAL directory was touched.
+        let under_mem_wal: Vec<_> = per_shard
+            .requests
+            .iter()
+            .filter(|request| request.path.as_ref().starts_with(mem_wal_prefix.as_str()))
+            .collect();
+        assert!(!under_mem_wal.is_empty(), "{per_shard}");
+        assert!(
+            under_mem_wal
+                .iter()
+                .all(|request| request.path.as_ref().starts_with(shard_a_prefix.as_str())),
+            "{per_shard}"
         );
     }
 }
