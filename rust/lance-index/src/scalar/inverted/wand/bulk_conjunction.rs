@@ -21,6 +21,8 @@ use super::collector::TopKCollector;
 use super::doc_source::{DocCandidate, WandDocuments};
 #[cfg(target_arch = "x86_64")]
 use super::posting::find_next_geq_avx2;
+#[cfg(target_arch = "aarch64")]
+use super::posting::find_next_geq_neon;
 use super::posting::{PostingIterator, find_next_geq, find_next_geq_scalar};
 use super::{TERMINATED_DOC_ID, Wand, intersection};
 
@@ -152,7 +154,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // two and three clauses so cursors and bounds stay in registers; the
         // generic kernel covers other widths. Offsets fit u8 because a block
         // holds at most `MAX_POSTING_BLOCK_SIZE` (256) entries. The macro
-        // stamps a scalar and an AVX2 variant — `#[target_feature]` must
+        // stamps a scalar variant plus x86_64 AVX2 and aarch64 NEON variants
+        // — `#[target_feature]` must
         // cover the whole kernel for the vector catch-up scans to inline.
         // Kernels prune a lead doc before any follower advance when its
         // frequency-bucketed score bound (plus the other clauses' block
@@ -416,6 +419,16 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             MERGE_WINDOW_DOCS_2_AVX2 = merge_window_docs_2_avx2,
             MERGE_WINDOW_DOCS_3_AVX2 = merge_window_docs_3_avx2,
         );
+        #[cfg(target_arch = "aarch64")]
+        merge_kernels!(
+            #[target_features("neon")]
+            find_next_geq_neon,
+            MERGE_WINDOW_2_NEON = merge_window_2_neon,
+            MERGE_WINDOW_3_NEON = merge_window_3_neon,
+            MERGE_WINDOW_N_NEON = merge_window_n_neon,
+            MERGE_WINDOW_DOCS_2_NEON = merge_window_docs_2_neon,
+            MERGE_WINDOW_DOCS_3_NEON = merge_window_docs_3_neon,
+        );
 
         type MergeWindowFn =
             unsafe fn(&[WindowList], &[bool; FREQ_LUT_BUCKETS], &mut Vec<u32>, &mut Vec<u8>);
@@ -428,19 +441,33 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         );
         type MergeWindowDocsFn = unsafe fn(&[WindowList], &mut Vec<u32>, &mut Vec<u8>);
 
-        // One dispatch per kernel, so each picks its AVX2 variant whenever
-        // the host has AVX2.
+        // One dispatch per kernel, so each picks its AVX2 or NEON variant
+        // whenever the host supports it.
         crate::arch_dispatch! {
             static MERGE_WINDOW_2: Dispatch<MergeWindowFn> =
-                x86_64[MERGE_WINDOW_2_AVX2], portable MERGE_WINDOW_2_PORTABLE;
+                x86_64[MERGE_WINDOW_2_AVX2], aarch64[MERGE_WINDOW_2_NEON], portable MERGE_WINDOW_2_PORTABLE;
             static MERGE_WINDOW_3: Dispatch<MergeWindowFn> =
-                x86_64[MERGE_WINDOW_3_AVX2], portable MERGE_WINDOW_3_PORTABLE;
+                x86_64[MERGE_WINDOW_3_AVX2], aarch64[MERGE_WINDOW_3_NEON], portable MERGE_WINDOW_3_PORTABLE;
             static MERGE_WINDOW_N: Dispatch<MergeWindowNFn> =
-                x86_64[MERGE_WINDOW_N_AVX2], portable MERGE_WINDOW_N_PORTABLE;
+                x86_64[MERGE_WINDOW_N_AVX2], aarch64[MERGE_WINDOW_N_NEON], portable MERGE_WINDOW_N_PORTABLE;
             static MERGE_WINDOW_DOCS_2: Dispatch<MergeWindowDocsFn> =
-                x86_64[MERGE_WINDOW_DOCS_2_AVX2], portable MERGE_WINDOW_DOCS_2_PORTABLE;
+                x86_64[MERGE_WINDOW_DOCS_2_AVX2], aarch64[MERGE_WINDOW_DOCS_2_NEON], portable MERGE_WINDOW_DOCS_2_PORTABLE;
             static MERGE_WINDOW_DOCS_3: Dispatch<MergeWindowDocsFn> =
-                x86_64[MERGE_WINDOW_DOCS_3_AVX2], portable MERGE_WINDOW_DOCS_3_PORTABLE;
+                x86_64[MERGE_WINDOW_DOCS_3_AVX2], aarch64[MERGE_WINDOW_DOCS_3_NEON], portable MERGE_WINDOW_DOCS_3_PORTABLE;
+        }
+        #[cfg(all(test, target_arch = "aarch64"))]
+        {
+            assert_eq!(MERGE_WINDOW_2.selected().name(), "merge_window_2_neon");
+            assert_eq!(MERGE_WINDOW_3.selected().name(), "merge_window_3_neon");
+            assert_eq!(MERGE_WINDOW_N.selected().name(), "merge_window_n_neon");
+            assert_eq!(
+                MERGE_WINDOW_DOCS_2.selected().name(),
+                "merge_window_docs_2_neon"
+            );
+            assert_eq!(
+                MERGE_WINDOW_DOCS_3.selected().name(),
+                "merge_window_docs_3_neon"
+            );
         }
 
         #[inline]
