@@ -1970,6 +1970,8 @@ async fn test_concurrent_tag_creation_conflict() {
 #[case::filesystem(false)]
 #[tokio::test]
 async fn test_observed_tag_promotion(#[case] shared_memory: bool) {
+    // Publication needs a nonzero commit timestamp to verify the target.
+    MockClock::set_system_time(Duration::from_secs(1));
     let temp = TempDir::default();
     let uri = if shared_memory {
         format!("shared-memory://release-{}/table", uuid::Uuid::new_v4())
@@ -2027,8 +2029,44 @@ async fn test_observed_tag_promotion(#[case] shared_memory: bool) {
         3
     );
 
+    let pinned = peer.checkout_version(2).await.unwrap();
+    let observed = tags.observe("release").await.unwrap();
+    let created = observed.contents().created_at;
+    let metadata = HashMap::from([("qa".into(), "passed-v2".into())]);
+    observed.publish(&pinned, metadata.clone()).await.unwrap();
+    let published = peer.tags().get("release").await.unwrap();
+    assert_eq!(published.version, 2);
+    assert_eq!(published.created_at, created);
+    assert!(published.updated_at.is_some());
+    assert_eq!(published.metadata, metadata);
+    assert_eq!(
+        peer.checkout_version("release")
+            .await
+            .unwrap()
+            .count_rows(None)
+            .await
+            .unwrap(),
+        2
+    );
+    let first = peer.checkout_version(1).await.unwrap();
+    tags.observe("release")
+        .await
+        .unwrap()
+        .publish(&first, HashMap::new())
+        .await
+        .unwrap();
+    assert!(
+        peer.tags()
+            .get("release")
+            .await
+            .unwrap()
+            .metadata
+            .is_empty()
+    );
+
     for change in ["retarget", "metadata", "delete", "recreate"] {
         let observed = tags.observe("release").await.unwrap();
+        let release = tags.observe("release").await.unwrap();
         match change {
             "retarget" => {
                 peer.tags().update("release", 2).await.unwrap();
@@ -2053,6 +2091,13 @@ async fn test_observed_tag_promotion(#[case] shared_memory: bool) {
         }
         assert!(
             matches!(observed.update(3).await, Err(Error::RefConflict { .. })),
+            "{change}"
+        );
+        assert!(
+            matches!(
+                release.publish(&pinned, metadata.clone()).await,
+                Err(Error::RefConflict { .. })
+            ),
             "{change}"
         );
         if change == "delete" {

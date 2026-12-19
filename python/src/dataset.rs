@@ -633,6 +633,23 @@ impl PyTagSnapshot {
         tag_update_result(rt().block_on(None, snapshot.update(target))?)
     }
 
+    /// Publish a checked-out LanceDataset and replace all metadata in one
+    /// conditional write. Keep the target unchanged after validation.
+    /// For example, ``observed.publish(target, {"qa": "passed"})``.
+    fn publish(
+        &mut self,
+        target: &Bound<'_, PyAny>,
+        metadata: HashMap<String, String>,
+    ) -> PyResult<()> {
+        let dataset = target.getattr("_ds")?.cast_into::<Dataset>()?;
+        let target = dataset.try_borrow()?.ds.clone();
+        let snapshot = self
+            .0
+            .take()
+            .ok_or_else(|| PyValueError::new_err("Tag observation is closed"))?;
+        tag_update_result(rt().block_on(None, snapshot.publish(target.as_ref(), metadata))?)
+    }
+
     /// Release the observation without updating the tag.
     fn close(&mut self) {
         self.0 = None;

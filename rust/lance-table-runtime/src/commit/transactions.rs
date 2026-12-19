@@ -447,7 +447,7 @@ async fn finish_transaction(
 
 // Schema equality omits schema metadata. File sizes, on the other hand,
 // can be learned by a read without changing the published snapshot.
-fn same_read_snapshot(held: &Manifest, registered: &Manifest) -> bool {
+pub fn same_read_snapshot(held: &Manifest, registered: &Manifest) -> bool {
     if held.schema.metadata != registered.schema.metadata {
         return false;
     }

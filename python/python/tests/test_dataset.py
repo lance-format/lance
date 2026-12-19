@@ -1819,6 +1819,38 @@ def test_observed_tag_promotion():
         fresh.update(1)
 
 
+def test_observed_tag_publication():
+    uri = f"shared-memory://publish-{uuid.uuid4()}/table"
+    lance.write_dataset(pa.table({"id": [1, 2]}), uri, max_rows_per_file=1)
+    # Branch checkout drops the main URI's trailing directory separator.
+    ds = lance.dataset(uri + "/")
+    ds.tags.create("prod", 1, metadata={"old": "approval"})
+    release = ds.tags.observe("prod")
+    stale = ds.tags.observe("prod")
+    branch = ds.create_branch("candidate")
+    target = lance.write_dataset(pa.table({"id": [3]}), branch, mode="append")
+    latest = lance.write_dataset(pa.table({"id": [4]}), target, mode="append")
+    assert latest.version == 3
+    release.publish(target, metadata={"qa": "passed"})
+    record = ds.tags.get("prod")
+    assert (record["branch"], record["version"]) == ("candidate", 2)
+    assert record["metadata"] == {"qa": "passed"}
+    assert lance.dataset(uri, version="prod").to_table()["id"].to_pylist() == [1, 2, 3]
+    with pytest.raises(ValueError, match="prod changed"):
+        stale.publish(ds, {"qa": "obsolete"})
+    with pytest.raises(ValueError, match="closed"):
+        release.publish(ds, {})
+    other = lance.write_dataset(pa.table({"id": [5]}), uri + "-other")
+    with pytest.raises(ValueError, match="different table"):
+        ds.tags.observe("prod").publish(other, {})
+    unverified = lance.write_dataset(
+        pa.table({"id": [6]}), ds, mode="append", disable_transaction_file=True
+    )
+    with pytest.raises(NotImplementedError, match="transaction and timestamp"):
+        ds.tags.observe("prod").publish(unverified, {})
+    assert ds.tags.get("prod") == record
+
+
 def test_tag(tmp_path: Path):
     table = pa.Table.from_pydict({"colA": [1, 2, 3], "colB": [4, 5, 6]})
     base_dir = tmp_path / "test"
