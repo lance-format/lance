@@ -11,10 +11,10 @@
 //! neighbours and drops the index, so every build starts from the same
 //! dataset.
 //!
-//! The file builds as an example of the `lance` crate both on this branch and
-//! on `main`: copy it to `rust/lance/examples/`, and for `main` delete the
-//! lines between the `kmeans_algorithm` markers, which name a field `main`
-//! lacks.
+//! The file builds as an example of the `lance` crate: copy it to
+//! `rust/lance/examples/`. For a build that predates the optional
+//! `IvfBuildParams::kmeans_algorithm`, delete the lines between the
+//! `kmeans_algorithm` markers.
 
 #![allow(clippy::print_stdout)]
 
@@ -512,19 +512,19 @@ async fn build(flags: &Flags) {
 
     let mut ivf = IvfBuildParams::new(k);
     ivf.sample_rate = sample_rate;
-    let mut pq = PQBuildParams {
+    let pq = PQBuildParams {
         num_sub_vectors,
         num_bits: 8,
         ..Default::default()
     };
     // kmeans_algorithm: begin
-    let algorithm = match variant {
-        "lloyd" => KMeansAlgorithm::Lloyd,
-        "emeans" => KMeansAlgorithm::EMeans(Default::default()),
-        other => panic!("--variant {other}: this build runs lloyd or emeans"),
+    // Only IVF training varies; PQ keeps its default Lloyd codebooks.
+    ivf.kmeans_algorithm = match variant {
+        "default" => None,
+        "lloyd" => Some(KMeansAlgorithm::Lloyd),
+        "emeans" => Some(KMeansAlgorithm::EMeans(Default::default())),
+        other => panic!("--variant {other}: this build runs default, lloyd or emeans"),
     };
-    ivf.kmeans_algorithm = algorithm.clone();
-    pq.kmeans_algorithm = algorithm;
     // kmeans_algorithm: end
     let params = VectorIndexParams::with_ivf_pq_params(MetricType::L2, ivf, pq);
 
