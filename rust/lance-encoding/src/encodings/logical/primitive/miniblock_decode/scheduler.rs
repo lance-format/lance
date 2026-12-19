@@ -87,6 +87,16 @@ impl MiniBlockBuffers {
         (self.chunk_metadata.1 / self.metadata_word_bytes).max(1)
     }
 
+    /// Conservative scratch bound for [`Self::touched_data_ranges`], covering
+    /// per-chunk log analysis, byte and row prefix sums, chunk selection flags,
+    /// and coalesced output byte ranges before any vector is allocated.
+    #[doc(hidden)]
+    pub fn touched_data_ranges_workspace(&self) -> Option<u64> {
+        let chunks = self.num_chunks();
+        usize::try_from(chunks).ok()?;
+        chunks.checked_add(1)?.checked_mul(64)?.checked_add(512)
+    }
+
     /// Return coalesced file byte ranges in `chunk_data` touched by `ranges`.
     #[doc(hidden)]
     pub fn touched_data_ranges(
@@ -98,18 +108,26 @@ impl MiniBlockBuffers {
         let words = Words::from_bytes(chunk_metadata, layout.has_large_chunk)?;
         let (data_start, data_size) = self.chunk_data;
         let index = build_chunk_index(&words, layout.num_items, data_start, data_size, None)?;
-        let mut chunks = Vec::new();
+        let num_chunks = words.len();
+        let mut selected = vec![false; num_chunks];
+        let mut selected_count = 0usize;
         for rows in ranges {
             if rows.start < rows.end {
-                for chunk in index.find_chunk(rows.start)..=index.find_chunk(rows.end - 1) {
-                    chunks.push(chunk);
+                let first = index.find_chunk(rows.start);
+                let last = index.find_chunk(rows.end - 1);
+                for flag in &mut selected[first..=last] {
+                    if !*flag {
+                        *flag = true;
+                        selected_count += 1;
+                    }
                 }
             }
         }
-        chunks.sort_unstable();
-        chunks.dedup();
-        let mut byte_ranges: Vec<Range<u64>> = Vec::with_capacity(chunks.len());
-        for chunk in chunks {
+        let mut byte_ranges: Vec<Range<u64>> = Vec::with_capacity(selected_count);
+        for (chunk, &is_selected) in selected.iter().enumerate() {
+            if !is_selected {
+                continue;
+            }
             let next = index.byte_range(chunk);
             if let Some(prev) = byte_ranges.last_mut()
                 && prev.end >= next.start
@@ -1002,9 +1020,10 @@ impl StructuralPageScheduler for MiniBlockScheduler {
     fn init_from_buffers<'a>(
         &'a mut self,
         buffers: PageInitializationBuffers,
-        _io: &Arc<dyn EncodingsIo>,
+        io: &Arc<dyn EncodingsIo>,
     ) -> BoxFuture<'a, Result<Arc<dyn CachedPageData>>> {
         let (base, data_buf_size) = self.buffers.chunk_data;
+        let decode_reservation = io.decode_reservation();
 
         async move {
             let [meta_bytes, dictionary_bytes, rep_index_bytes] =
@@ -1037,6 +1056,7 @@ impl StructuralPageScheduler for MiniBlockScheduler {
                     let num_items = dictionary.num_dictionary_items;
                     let decoded = if dictionary_data.len() >= ASYNC_DICTIONARY_DECODE_MIN_BYTES {
                         spawn_cpu(move || {
+                            let _decode_reservation = decode_reservation;
                             decompressor.decompress(
                                 Some(LanceBuffer::from_bytes(dictionary_data, alignment)),
                                 num_items,
@@ -1044,6 +1064,7 @@ impl StructuralPageScheduler for MiniBlockScheduler {
                         })
                         .await?
                     } else {
+                        let _decode_reservation = decode_reservation;
                         decompressor.decompress(
                             Some(LanceBuffer::from_bytes(dictionary_data, alignment)),
                             num_items,

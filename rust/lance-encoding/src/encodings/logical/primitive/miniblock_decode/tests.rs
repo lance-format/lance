@@ -2030,3 +2030,150 @@ fn test_miniblock_planned_packed_struct_bytes(
     assert_eq!(start, 8);
     assert_eq!(decoder.decoded_bytes(0).unwrap(), 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dictionary_init_keeps_decode_lease_after_cancellation() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    use futures::FutureExt;
+
+    use crate::EncodingsIo;
+
+    #[derive(Debug)]
+    struct AdmittedIo(Arc<()>);
+
+    impl EncodingsIo for AdmittedIo {
+        fn decode_reservation(&self) -> Option<Arc<dyn Send + Sync>> {
+            Some(self.0.clone())
+        }
+
+        fn submit_request(
+            &self,
+            _: Vec<std::ops::Range<u64>>,
+            _: u64,
+        ) -> futures::future::BoxFuture<'static, crate::Result<Vec<Bytes>>> {
+            async { unreachable!() }.boxed()
+        }
+    }
+
+    struct ReleaseOnDrop(Arc<AtomicBool>);
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Debug)]
+    struct CpuDictionary {
+        started: Arc<AtomicBool>,
+        release: Arc<AtomicBool>,
+        finished: Arc<AtomicBool>,
+    }
+
+    impl BlockDecompressor for CpuDictionary {
+        fn decompress(
+            &self,
+            data: Option<LanceBuffer>,
+            num_values: u64,
+        ) -> crate::Result<DataBlock> {
+            self.started.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !self.release.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::hint::spin_loop();
+            }
+            let result = BlockDecompressor::decompress(
+                &ValueDecompressor::from_flat(&metadata::Flat { bits_per_value: 32 }),
+                data,
+                num_values,
+            );
+            self.finished.store(true, Ordering::SeqCst);
+            result
+        }
+    }
+
+    let started = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let _release_guard = ReleaseOnDrop(release.clone());
+    let finished = Arc::new(AtomicBool::new(false));
+    let lease = Arc::new(());
+    let weak = Arc::downgrade(&lease);
+    let io: Arc<dyn EncodingsIo> = Arc::new(AdmittedIo(lease));
+    let chunk = miniblock_chunk(&0u32.to_le_bytes(), false);
+    let word = (((chunk.len() / MINIBLOCK_ALIGNMENT - 1) << 4) as u16).to_le_bytes();
+    let dict = Bytes::from(vec![0u8; 16 * 1024]);
+    let dict_location = (chunk.len() as u64, dict.len() as u64);
+    let mut scheduler = MiniBlockScheduler {
+        allow_sharding: false,
+        structural_projection: None,
+        structural_cache: None,
+        buffers: super::MiniBlockBuffers {
+            chunk_data: (0, chunk.len() as u64),
+            chunk_metadata: (0, 2),
+            dictionary: Some(dict_location),
+            repetition_index: None,
+            metadata_word_bytes: 2,
+        },
+        priority: 0,
+        items_in_page: 1,
+        repetition_index: None,
+        num_buffers: 1,
+        rep_decompressor: None,
+        def_decompressor: None,
+        value_decompressor: Arc::new(ValueDecompressor::from_flat(&metadata::Flat {
+            bits_per_value: 32,
+        })),
+        def_meaning: Arc::from([DefinitionInterpretation::AllValidItem]),
+        dictionary: Some(MiniBlockSchedulerDictionary {
+            dictionary_decompressor: Arc::new(CpuDictionary {
+                started: started.clone(),
+                release: release.clone(),
+                finished: finished.clone(),
+            }),
+            dictionary_buf_position_and_size: dict_location,
+            dictionary_data_alignment: 4,
+            num_dictionary_items: 4096,
+        }),
+        page_meta: None,
+        has_large_chunk: false,
+    };
+    let init = scheduler
+        .init_layout()
+        .unwrap()
+        .with_buffers(vec![Bytes::copy_from_slice(&word), dict])
+        .unwrap();
+    let waiter = tokio::spawn(async move { scheduler.init_from_buffers(init, &io).await });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !started.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    waiter.abort();
+    assert!(waiter.await.map(|_| ()).unwrap_err().is_cancelled());
+    assert!(
+        !finished.load(Ordering::SeqCst),
+        "CPU work must still be in flight at the assertion"
+    );
+    assert!(
+        weak.upgrade().is_some(),
+        "detached dictionary initialization released the decode lease while CPU work was in flight"
+    );
+    release.store(true, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !finished.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while weak.upgrade().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("decode lease must be released once detached dictionary CPU work finishes");
+}
