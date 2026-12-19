@@ -61,8 +61,8 @@ use super::aggregate::AggregateExpr;
 use super::vector::VectorRefinement;
 use super::{
     BATCH_SIZE_FALLBACK, ColumnOrdering, DecodedColumnWidths, ExprFilter, LanceFilter,
-    MaterializationStyle, OrderedIndexMode, QueryFilter, ScalarIndexSelection, Scanner,
-    get_default_batch_size,
+    MaterializationStyle, OrderedIndexMode, QueryFilter, ScalarIndexPolicy, ScalarIndexSelection,
+    Scanner, get_default_batch_size,
 };
 
 impl Scanner {
@@ -109,6 +109,7 @@ impl Scanner {
             index_segments: None,
             fast_search: false,
             use_scalar_index: true,
+            scalar_index_policy: ScalarIndexPolicy::default(),
             ignored_scalar_index_names: HashSet::new(),
             ordered_index: OrderedIndexMode::default(),
             include_deleted_rows: false,
@@ -807,6 +808,33 @@ impl Scanner {
     /// This option allows users to disable scalar indices for a query.
     pub fn use_scalar_index(&mut self, use_scalar_index: bool) -> &mut Self {
         self.use_scalar_index = use_scalar_index;
+        self
+    }
+
+    /// Set the scalar index coverage policy for this scan.
+    ///
+    /// [`ScalarIndexPolicy::Auto`] preserves the usual fallback behavior.
+    /// [`ScalarIndexPolicy::RequireFull`] fails planning with [`Error::InvalidInput`]
+    /// unless indices can answer the entire filter on every selected fragment
+    /// without a residual filter, recheck or replay of stale overlay rows.
+    /// Matching rows may still require data reads. This does not bound selectivity.
+    ///
+    /// Requires an ordinary filtered scan on V2 storage with scalar indices enabled.
+    /// Searches, ordering, pagination, row masks, explicit index segments, deleted
+    /// row inclusion and [`Self::fast_search`] are incompatible with this policy.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # use lance::dataset::scanner::ScalarIndexPolicy;
+    /// # async fn example(dataset: &Dataset) -> Result<()> {
+    /// let mut scan = dataset.scan();
+    /// scan.filter("id = 42")?.scalar_index_policy(ScalarIndexPolicy::RequireFull);
+    /// let rows = scan.try_into_stream().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn scalar_index_policy(&mut self, policy: ScalarIndexPolicy) -> &mut Self {
+        self.scalar_index_policy = policy;
         self
     }
 

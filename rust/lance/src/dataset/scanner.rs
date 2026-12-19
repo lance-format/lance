@@ -57,6 +57,7 @@ pub use split::SplitOptions;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::pin::Pin;
+use std::str::FromStr;
 use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 
@@ -166,6 +167,40 @@ impl ColumnOrdering {
             ascending: false,
             nulls_first: false,
             column_name,
+        }
+    }
+}
+
+/// Coverage required from scalar indices for an expression filter.
+///
+/// See [`Scanner::scalar_index_policy`] for the supported scans.
+///
+/// ```
+/// # use lance::dataset::scanner::ScalarIndexPolicy;
+/// assert_eq!("require_full".parse::<ScalarIndexPolicy>()?, ScalarIndexPolicy::RequireFull);
+/// # Ok::<(), lance::Error>(())
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScalarIndexPolicy {
+    /// Allow fallback to evaluating the filter on data, subject to [`Scanner::fast_search`].
+    #[default]
+    Auto,
+    /// Require an exact index result for every selected fragment before execution.
+    RequireFull,
+}
+
+impl FromStr for ScalarIndexPolicy {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        if value.eq_ignore_ascii_case("auto") {
+            Ok(Self::Auto)
+        } else if value.eq_ignore_ascii_case("require_full") {
+            Ok(Self::RequireFull)
+        } else {
+            Err(Error::invalid_input(format!(
+                "unknown scalar_index_policy '{value}', expected auto or require_full"
+            )))
         }
     }
 }
@@ -649,6 +684,7 @@ pub struct Scanner {
     /// scalar indices do not work well (though we should also improve our planning
     /// to handle this better in the future as well)
     use_scalar_index: bool,
+    scalar_index_policy: ScalarIndexPolicy,
 
     /// Scalar indices that must not participate in expression-filter planning.
     ignored_scalar_index_names: HashSet<String>,

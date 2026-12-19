@@ -8968,6 +8968,68 @@ def test_row_address_index_maintenance(tmp_path, index_type):
     _assert_row_address_case(index_type, dataset, 16)
 
 
+def test_require_full_scalar_index(tmp_path):
+    ds = lance.write_dataset(
+        pa.table({"id": [0, None, 2, 3]}), tmp_path, max_rows_per_file=2
+    )
+    ds.create_scalar_index("id", "BTREE")
+    ds = lance.write_dataset(pa.table({"id": [4, None]}), ds, mode="append")
+    opts = dict(filter="id IS NULL", scalar_index_policy="require_full")
+    assert ds.to_table(filter="id IS NULL").num_rows == 2
+    assert ds.to_table(filter="id IS NULL", fast_search=True).num_rows == 1
+    covered = ds.scanner(fragments=ds.get_fragments()[:2], **opts)
+    assert covered.to_table().num_rows == 1
+
+    pinned = ds.scanner(**opts)
+    for call in (pinned.explain_plan, pinned.count_rows, pinned.to_reader):
+        with pytest.raises(ValueError, match="require_full.*2 of 3 fragments"):
+            call()
+
+    ds.optimize.optimize_indices()
+    assert ds.to_table(**opts).equals(
+        ds.to_table(filter="id IS NULL", use_scalar_index=False)
+    )
+    with pytest.raises(ValueError, match="require_full.*2 of 3 fragments"):
+        pinned.to_table()
+
+
+@pytest.mark.parametrize("bitmaps", [(True, False), (False, True), (True, True)])
+def test_require_full_scalar_index_zonemap_nulls(tmp_path, bitmaps):
+    ds = lance.write_dataset(
+        pa.table({"v": [1, None, 2, None], "id": [1, 2, 3, 4]}),
+        tmp_path,
+        max_rows_per_file=2,
+    )
+    segments = [
+        ds.create_index_uncommitted(
+            column="v",
+            index_type=IndexConfig(
+                "ZONEMAP", {"rows_per_zone": 2, "store_null_bitmap": bitmap}
+            ),
+            name="v_z",
+            fragment_ids=[fragment.fragment_id],
+        )
+        for fragment, bitmap in zip(ds.get_fragments(), bitmaps)
+    ]
+    ds = ds.commit_existing_index_segments("v_z", "v", segments)
+    expected = ds.to_table(filter="v IS NULL", use_scalar_index=False)
+    assert ds.to_table(filter="v IS NULL").equals(expected)
+    assert ds.to_table(filter="v IS NOT NULL").equals(
+        ds.to_table(filter="v IS NOT NULL", use_scalar_index=False)
+    )
+    strict = ds.scanner(filter="v IS NULL", scalar_index_policy="require_full")
+    if all(bitmaps):
+        assert strict.to_table().equals(expected)
+    else:
+        with pytest.raises(ValueError, match="require_full.*exact"):
+            strict.explain_plan()
+
+
+def test_scalar_index_policy_validation(ts_index_dataset):
+    with pytest.raises(ValueError, match="unknown scalar_index_policy 'always'"):
+        ts_index_dataset.scanner(scalar_index_policy="always")
+
+
 @pytest.mark.parametrize(
     "options",
     [{}, {"ordered_index": "off"}, {"use_scalar_index": False}],

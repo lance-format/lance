@@ -946,6 +946,7 @@ class ScannerBuilder:
         self._fast_search = False
         self._full_text_query = None
         self._use_scalar_index = None
+        self._scalar_index_policy = None
         self._ignored_scalar_indices = None
         self._ordered_index = None
         self._include_deleted_rows = None
@@ -1234,6 +1235,23 @@ class ScannerBuilder:
         parameter allows users to disable scalar indices in these cases.
         """
         self._use_scalar_index = use_scalar_index
+        return self
+
+    def scalar_index_policy(self, policy: str) -> ScannerBuilder:
+        """Set the index coverage required for a filtered scan.
+
+        The default ``"auto"`` allows fallback scans. Use ``"require_full"`` to
+        fail planning with ``ValueError`` if any selected fragment needs a scan,
+        a filter recheck or replay of rows changed by an overlay. Reading the
+        matching rows can still be expensive.
+
+        This requires an ordinary V2 scan with scalar indices enabled. Searches,
+        ordering, pagination, row masks, fragment slices, deleted-row inclusion
+        and ``fast_search`` are incompatible with ``"require_full"``.
+
+        For example, ``builder.filter("id = 42").scalar_index_policy("require_full")``.
+        """
+        self._scalar_index_policy = policy
         return self
 
     def ignored_scalar_indices(self, index_names: Iterable[str]) -> ScannerBuilder:
@@ -1735,6 +1753,7 @@ class ScannerBuilder:
             self._ordered_results,
             self._ordered_index,
             self._fragment_slices,
+            self._scalar_index_policy,
         )
         return LanceScanner(scanner, dataset, _snapshot_scanner_builder(self))
 
