@@ -3731,6 +3731,23 @@ impl Dataset {
         version: impl Into<refs::Ref>,
         store_params: Option<ObjectStoreParams>,
     ) -> Result<Self> {
+        self.deep_clone_with_resume(target_path, version, store_params, false)
+            .await
+    }
+
+    /// Deep clone a snapshot, optionally reusing completed copies after interruption.
+    ///
+    /// Resume currently requires a native local destination, a source with a
+    /// persisted transaction identity, and no managed blobs or external bases.
+    /// Incomplete destinations are not published. Retry the same snapshot and
+    /// target; ordinary deep clone discards any resume receipts.
+    pub async fn deep_clone_with_resume(
+        &mut self,
+        target_path: &str,
+        version: impl Into<refs::Ref>,
+        store_params: Option<ObjectStoreParams>,
+        resume: bool,
+    ) -> Result<Self> {
         use futures::StreamExt;
 
         // Resolve source dataset and its manifest using checkout_version
@@ -3745,6 +3762,24 @@ impl Dataset {
             &store_params,
         )
         .await?;
+        let resume_snapshot = if resume {
+            if !target_store.is_local()
+                || src_ds.manifest.has_managed_blobs()
+                || !src_ds.manifest.base_paths.is_empty()
+            {
+                return Err(Error::invalid_input(
+                    "Deep clone resume requires a native local target and a source without managed blobs or external bases",
+                ));
+            }
+            let transaction = src_ds.manifest.transaction_file.as_ref().ok_or_else(|| {
+                Error::invalid_input(
+                    "Deep clone resume requires a persisted source transaction identity",
+                )
+            })?;
+            Some(format!("{}:{transaction}", src_ds.manifest.version))
+        } else {
+            None
+        };
         // Resolve file keys for both backends and validate the tagged FRI
         // history before copying anything into the target.
         let src_paths = src_ds.collect_paths(&target_store).await?;
@@ -3764,13 +3799,19 @@ impl Dataset {
         // initial publication before touching files under those names.
         #[cfg(all(test, target_os = "linux"))]
         tests::pause_initial_deep_clone().await;
-        let initial_history_lock = InitialHistoryLock::for_deep_clone(
+        let initial_history_lock = InitialHistoryLock::for_deep_clone_with_resume(
             self.table_state.commit_handler.as_ref(),
             &target_store,
             &target_base,
             target_path,
+            resume_snapshot,
         )
         .await?;
+        if resume && initial_history_lock.is_none() {
+            return Err(Error::invalid_input(
+                "Deep clone resume requires a supported native local publication lock",
+            ));
+        }
 
         // Limit the number of concurrently buffered transfers by default while
         // preserving efficient local copies and the operation-specific override.
@@ -3778,6 +3819,12 @@ impl Dataset {
             &src_ds.table_state.object_store,
             &target_store,
         )?;
+        #[cfg(all(test, unix))]
+        let io_parallelism = if std::env::var_os("LANCE_RESUMABLE_DATASET_TEST_MARKER").is_some() {
+            1
+        } else {
+            io_parallelism
+        };
         let copy_futures = src_paths
             .iter()
             .map(|(relative_path, source_path, base_id)| {
@@ -3795,7 +3842,13 @@ impl Dataset {
                         &target_store,
                         &target_path,
                     )
-                    .await
+                    .await?;
+                    #[cfg(all(test, unix))]
+                    if let Some(marker) = std::env::var_os("LANCE_RESUMABLE_DATASET_TEST_MARKER") {
+                        std::fs::write(marker, relative_path.to_string())?;
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(())
                 }
             })
             .collect::<Vec<_>>();
@@ -3830,6 +3883,11 @@ impl Dataset {
             .manifest
             .has_managed_blobs()
             .then(|| src_ds.table_view().to_table());
+        let resume_guard = if resume {
+            initial_history_lock.clone()
+        } else {
+            None
+        };
         let mut new_ds = builder
             .execute_with_initial_history_lock(
                 txn,
@@ -3837,6 +3895,11 @@ impl Dataset {
                 managed_blob_source.as_ref(),
             )
             .await?;
+        if let Some(guard) = resume_guard
+            && let Err(error) = guard.finish_clone_resume().await
+        {
+            tracing::warn!(%error, "Failed to remove receipts after publishing deep clone");
+        }
         if !new_ds.manifest.base_paths.is_empty() {
             new_ds.table_state.base_store_params = Some(Arc::new(
                 new_ds
