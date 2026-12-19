@@ -975,6 +975,25 @@ In this scenario:
 - The commit fails with a non-retryable error
 - If the caller retries the deletion operation against version 4, it would either delete nothing (if those rows don't exist in v1) or delete different rows (if similar row IDs exist in v1), producing semantically different results than originally intended
 
+### Primary Key Conflict Detection
+
+When a `merge_insert` operation joins on the table's [unenforced primary key](index.md#unenforced-primary-key), its `Update` transaction records a Bloom filter (`inserted_rows_filter`) of the primary key values it inserts. Lance uses this filter during conflict resolution to detect potential duplicate-key inserts across concurrent transactions:
+
+- **Concurrent `Update` with `inserted_rows_filter` vs. `Update` with `inserted_rows_filter`**: the incoming commit fails with a **retryable** conflict if any of the following holds:
+    - The two filters have different key field IDs.
+    - Either transaction modifies a key field.
+    - The two filters intersect or cannot be compared (for example, Bloom filters with different configurations). Bloom filters are probabilistic, so false positives are also treated as conflicts.
+    - The committed `Update` adds new fragments, the incoming `Update` may have inserted rows, and the filters cannot be relied on to cover all inserted keys. Disjoint filters prove nothing unless both do, because some writers omit keys they cannot encode. Both filters cover a key field only if it is non-nullable and its type is `int32`, `int64`, `uint32`, `uint64`, `large_string`, or `large_binary` (excluding JSON), or if its type is `string`, `binary`, or `fixed_size_binary` and both filters are non-empty. Every other key type, such as `int16`, is treated as not covered.
+
+    Otherwise the filters do not cause a conflict. The other conflict rules for concurrent `Update` transactions still apply.
+
+- **Concurrent `Update` with `inserted_rows_filter` vs. unfiltered `Update`**: the incoming commit fails with a **retryable** conflict, because an unfiltered update can change a key or value read by the `merge_insert` predicate. There is one exception, which depends on commit order:
+    - If the filtered `Update` committed first and the incoming unfiltered `Update` is a blind append (it only adds new fragments, without modifying existing fragments or fields), the incoming commit does not conflict.
+    - If the blind append committed first, the incoming filtered `Update` still fails with a **retryable** conflict, because the appended rows may contain the keys it inserts.
+- **Why `Append` does not run primary key detection**:
+    - Primary keys in Lance are *unenforced*. `Append` is a blind append that does not read existing keys or promise uniqueness, so it does not build an `inserted_rows_filter` and does not conflict with other concurrent `Append`s or with already-committed `Update`s.
+    - In the reverse order, if an `Update` carrying `inserted_rows_filter` attempts to commit after a concurrent `Append` has committed, the `Update` fails with a **retryable** conflict: because `Append` does not record an `inserted_rows_filter`, Lance cannot verify whether the appended rows overlap with the `Update`'s inserted keys.
+
 ## External Manifest Store
 
 If the backing object store does not support atomic operations (rename-if-not-exists or put-if-not-exists), an external manifest store can be used to enable concurrent writers.
