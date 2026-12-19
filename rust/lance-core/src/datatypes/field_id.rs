@@ -23,7 +23,7 @@ use crate::deepsize::DeepSizeOf;
 /// assert!(FieldId::TOMBSTONE.is_tombstone());
 /// assert!(FieldId::ROW_ID.is_row_lineage());
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, DeepSizeOf)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, DeepSizeOf)]
 #[repr(transparent)]
 pub struct FieldId(i32);
 
@@ -61,6 +61,13 @@ impl FieldId {
             self,
             Self::ROW_ID | Self::ROW_CREATED_AT_VERSION | Self::ROW_LAST_UPDATED_AT_VERSION
         )
+    }
+}
+
+// Python's format_schema and lance-tools rely on Debug printing bare integer IDs.
+impl std::fmt::Debug for FieldId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0, f)
     }
 }
 
@@ -115,12 +122,14 @@ mod tests {
     }
 
     #[test]
-    fn test_raw_conversions_and_display() {
+    fn test_raw_conversions_and_formatting() {
         for raw in [-5, -1, 0, 42, i32::MIN, i32::MAX] {
             let id = FieldId::from(raw);
             assert_eq!(id.get(), raw);
             assert_eq!(i32::from(id), raw);
             assert_eq!(id.to_string(), raw.to_string());
+            assert_eq!(format!("{id:?}"), format!("{raw:?}"));
+            assert_eq!(format!("{id:#?}"), format!("{raw:#?}"));
         }
     }
 
