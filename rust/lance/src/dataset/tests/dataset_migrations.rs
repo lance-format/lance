@@ -1540,7 +1540,7 @@ async fn test_memwal_flush_keeps_base_ids_past_the_new_table_limit(
     let shard_id = uuid::Uuid::new_v4();
     let writer = dataset
         .mem_wal_writer_builder(shard_id)
-        .with_max_wal_flush_interval(Some(Duration::from_millis(5)))
+        .with_max_wal_flush_interval(Duration::from_millis(5))
         .open()
         .await
         .unwrap();

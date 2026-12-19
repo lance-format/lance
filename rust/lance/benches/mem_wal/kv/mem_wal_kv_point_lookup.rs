@@ -786,15 +786,12 @@ async fn run_lance(
     let big = args.rows.saturating_mul(args.value_size + 256).max(1 << 30);
     let writer = dataset
         .mem_wal_writer_builder(shard_id)
-        .with_max_wal_persist_retries(3)
-        .with_wal_persist_retry_base_delay(Duration::from_millis(50))
-        .with_shard_spec_id(0)
         .with_durable_write(true)
         .with_max_memtable_size(big)
         .with_max_memtable_rows(args.rows * 4 + 1_000_000)
         .with_max_memtable_batches(args.rows / args.batch_rows + 1_000_000)
         .with_max_unflushed_memtable_bytes(big)
-        .with_max_wal_flush_interval(Some(Duration::from_millis(100)))
+        .with_max_wal_flush_interval(Duration::from_millis(100))
         .open()
         .await?;
 

@@ -432,7 +432,7 @@ fn shard_writer_builder<'a>(
         .with_max_unflushed_memtable_bytes(args.max_unflushed_memtable_bytes)
         .with_max_memtable_rows(max_rows)
         .with_max_memtable_batches(max_rows.div_ceil(args.batch_rows).saturating_add(64))
-        .with_max_wal_flush_interval(Some(Duration::from_millis(args.max_wal_flush_interval_ms)))
+        .with_max_wal_flush_interval(Duration::from_millis(args.max_wal_flush_interval_ms))
 }
 
 fn percentile(values: &[f64], pct: f64) -> f64 {

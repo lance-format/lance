@@ -383,14 +383,11 @@ async fn run_checkpoint(
     }
     let writer = dataset
         .mem_wal_writer_builder(shard_id)
-        .with_max_wal_persist_retries(3)
-        .with_wal_persist_retry_base_delay(Duration::from_millis(50))
-        .with_shard_spec_id(0)
         .with_durable_write(false)
         .with_max_memtable_size(cp.saturating_mul(row_size_estimate).saturating_mul(4))
         .with_max_memtable_rows(cp.saturating_mul(2))
         .with_max_memtable_batches(total_batches_max.saturating_mul(2).max(8_000))
-        .with_max_wal_flush_interval(Some(Duration::from_millis(200)))
+        .with_max_wal_flush_interval(Duration::from_millis(200))
         .with_max_unflushed_memtable_bytes(usize::MAX / 2)
         .with_options(WriterOptions {
             hnsw_params,

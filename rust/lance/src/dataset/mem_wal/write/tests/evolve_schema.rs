@@ -292,7 +292,7 @@ mod evolve {
         let shard_id = Uuid::new_v4();
         let writer = dataset
             .mem_wal_writer_builder(shard_id)
-            .with_max_wal_flush_interval(Some(std::time::Duration::from_millis(10)))
+            .with_max_wal_flush_interval(std::time::Duration::from_millis(10))
             .with_frozen_memtable_grace(std::time::Duration::from_secs(3600))
             .open()
             .await
@@ -719,7 +719,7 @@ mod evolve {
         let shard_id = Uuid::new_v4();
         let writer = dataset
             .mem_wal_writer_builder(shard_id)
-            .with_max_wal_flush_interval(Some(std::time::Duration::from_millis(10)))
+            .with_max_wal_flush_interval(std::time::Duration::from_millis(10))
             .with_frozen_memtable_grace(std::time::Duration::from_secs(3600))
             .open()
             .await

@@ -197,7 +197,7 @@ impl Fixture {
             .mem_wal_writer_builder(self.config.shard_id)
             .with_durable_write(self.config.durable_write)
             .with_max_wal_buffer_size(self.config.max_wal_buffer_size)
-            .with_max_wal_flush_interval(self.config.max_wal_flush_interval);
+            .with_max_wal_flush_interval(self.config.max_wal_flush_interval.unwrap());
         if let Some(warmer) = &self.config.warmer {
             builder = builder.with_warmer(warmer.clone());
         }

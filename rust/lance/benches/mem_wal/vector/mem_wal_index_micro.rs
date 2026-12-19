@@ -210,9 +210,6 @@ async fn main() -> lance_core::Result<()> {
     let total_batches_max = max_rows.div_ceil(batch_size);
     let writer = dataset
         .mem_wal_writer_builder(shard_id)
-        .with_max_wal_persist_retries(3)
-        .with_wal_persist_retry_base_delay(Duration::from_millis(50))
-        .with_shard_spec_id(0)
         .with_durable_write(durable_write)
         .with_max_memtable_size(max_rows.saturating_mul(row_size_estimate).saturating_mul(4))
         .with_max_memtable_rows(max_rows.saturating_mul(2))
@@ -220,7 +217,7 @@ async fn main() -> lance_core::Result<()> {
         // Keep the time-based WAL flush trigger short so the last batch
         // before each checkpoint isn't stranded in the buffer below the
         // size threshold (which would block the index-catchup poll).
-        .with_max_wal_flush_interval(Some(Duration::from_millis(200)))
+        .with_max_wal_flush_interval(Duration::from_millis(200))
         .with_max_unflushed_memtable_bytes(usize::MAX / 2)
         .open()
         .await?;

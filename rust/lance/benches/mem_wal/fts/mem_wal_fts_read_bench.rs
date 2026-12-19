@@ -684,13 +684,12 @@ async fn run_search(args: &Args) -> Result<serde_json::Value> {
         .mem_wal_writer_builder(shard_id)
         .with_max_wal_persist_retries(3)
         .with_wal_persist_retry_base_delay(Duration::from_millis(50))
-        .with_shard_spec_id(0)
         .with_durable_write(false)
         .with_max_memtable_size(args.max_memtable_rows * row_bytes * 100)
         .with_max_memtable_rows(args.max_memtable_rows)
         .with_max_memtable_batches(batches_per_gen)
         .with_max_unflushed_memtable_bytes(args.max_memtable_rows * row_bytes * 20)
-        .with_max_wal_flush_interval(Some(Duration::from_secs(60)))
+        .with_max_wal_flush_interval(Duration::from_secs(60))
         .open()
         .await?;
 

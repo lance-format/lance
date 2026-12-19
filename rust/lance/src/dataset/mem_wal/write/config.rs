@@ -498,9 +498,18 @@ impl ShardWriterConfig {
     }
 }
 
+impl MemWalWriterBuilder<'_> {
+    /// Override the WAL flush interval. Omit this call to inherit the interval.
+    /// The interval must be positive and at most [`MAX_WAL_FLUSH_INTERVAL`].
+    pub fn with_max_wal_flush_interval(mut self, interval: Duration) -> Self {
+        self.options.max_wal_flush_interval = Some(Some(interval));
+        self
+    }
+}
+
 // Keep the sparse fields, full snapshots and override precedence in sync.
 macro_rules! writer_options {
-    ($($field:ident: $ty:ty => $setter:ident),* $(,)?) => {
+    ($($field:ident: $ty:ty $(=> $setter:ident)?),* $(,)?) => {
         /// Tunables shared by table initialization and individual writers.
         ///
         /// Omitted fields inherit the table setting, falling back to the built-in
@@ -544,13 +553,13 @@ macro_rules! writer_options {
                 self
             }
 
-            $(
+            $($(
                 #[doc = concat!("Override [`ShardWriterConfig::", stringify!($field), "`] for this writer.")]
                 pub fn $setter(mut self, value: $ty) -> Self {
                     self.options.$field = Some(value);
                     self
                 }
-            )*
+            )?)*
         }
 
         impl WriterOptions {
@@ -568,7 +577,7 @@ macro_rules! writer_options {
 writer_options! {
     durable_write: bool => with_durable_write,
     max_wal_buffer_size: usize => with_max_wal_buffer_size,
-    max_wal_flush_interval: Option<Duration> => with_max_wal_flush_interval,
+    max_wal_flush_interval: Option<Duration>,
     max_wal_persist_retries: usize => with_max_wal_persist_retries,
     wal_persist_retry_base_delay: Duration => with_wal_persist_retry_base_delay,
     max_memtable_size: usize => with_max_memtable_size,

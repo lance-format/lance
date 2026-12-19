@@ -1196,7 +1196,7 @@ async fn run_retried_flush() {
     let writer = failing
         .mem_wal_writer_builder(Uuid::new_v4())
         .with_durable_write(true)
-        .with_max_wal_flush_interval(Some(Duration::from_millis(10)))
+        .with_max_wal_flush_interval(Duration::from_millis(10))
         .open()
         .await
         .unwrap();

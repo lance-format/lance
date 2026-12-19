@@ -1617,10 +1617,18 @@ mod tests {
             .unwrap()
             .unwrap()
             .writer_config_defaults;
-        assert_eq!(defaults["max_wal_flush_interval_ms"], "1");
+        let inherited = dataset
+            .mem_wal_writer_builder(Uuid::new_v4())
+            .resolve_config(&defaults)
+            .unwrap();
+        assert_eq!(
+            inherited.max_wal_flush_interval,
+            Some(Duration::from_millis(1))
+        );
+
         let builder = dataset
             .mem_wal_writer_builder(Uuid::new_v4())
-            .with_max_wal_flush_interval(Some(Duration::from_micros(500)));
+            .with_max_wal_flush_interval(Duration::from_micros(500));
         let config = builder
             .with_options(WriterOptions {
                 hnsw_params: HashMap::from([("other".into(), HnswBuildParams::default())]),

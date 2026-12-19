@@ -153,7 +153,7 @@ async fn latest_scanner(
 async fn open_fast_writer(dataset: &Dataset, shard: Uuid) -> ShardWriter {
     dataset
         .mem_wal_writer_builder(shard)
-        .with_max_wal_flush_interval(Some(Duration::from_millis(10)))
+        .with_max_wal_flush_interval(Duration::from_millis(10))
         .open()
         .await
         .unwrap()

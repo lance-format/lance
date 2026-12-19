@@ -1025,7 +1025,7 @@ async fn test_shard_writer_e2e_correctness() {
         .with_durable_write(true) // Ensure WAL files are written
         .with_max_memtable_size(50 * 1024) // 50KB - triggers flush after ~8 batches
         .with_max_wal_buffer_size(10 * 1024) // 10KB WAL buffer
-        .with_max_wal_flush_interval(Some(Duration::from_millis(50))) // Fast flush
+        .with_max_wal_flush_interval(Duration::from_millis(50)) // Fast flush
         .open()
         .await
         .expect("Failed to create writer");
