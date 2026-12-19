@@ -11261,11 +11261,21 @@ async fn test_vector_search_rejects_mixed_identity_domains() {
 }
 
 /// A filtered vector search consults its prefilter against the addresses the
-/// index stores, so the mask has to be translated out of the row-id domain the
-/// plan builds it in. Without that, a row whose id collides with another row's
-/// address is admitted or excluded in its place.
+/// index stores. A filtered scan produces that mask as row ids, which have to
+/// be translated; a scalar index produces it as addresses, which must not be.
+/// Getting either wrong admits or excludes a row whose id collides with
+/// another row's address.
+///
+/// The nearest row to the query is deleted after both indices were built, so
+/// each still lists it. It sits among live neighbours in its fragment, so only
+/// the deletion mask keeps it out: the scalar index's address mask names it.
+#[rstest]
+#[case::filtered_scan(false)]
+#[case::scalar_index(true)]
 #[tokio::test]
-async fn test_filtered_vector_search_matches_the_filter_under_stable_row_ids() {
+async fn test_filtered_vector_search_matches_the_filter_under_stable_row_ids(
+    #[case] has_scalar_index: bool,
+) {
     const ROWS: usize = 256;
     let dir = TempStrDir::default();
     let (mut dataset, batch) = multi_fragment_stable_row_id_dataset(dir.as_str(), ROWS).await;
@@ -11279,18 +11289,39 @@ async fn test_filtered_vector_search_matches_the_filter_under_stable_row_ids() {
         )
         .await
         .unwrap();
+    if has_scalar_index {
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::BTree,
+                None,
+                &lance_index::scalar::ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+    }
 
     // Only the last fragment's rows pass, which is exactly where a row id and
     // a row address are furthest apart.
     let predicate = format!("id >= {}", ROWS - ROWS / 4);
+    let nearest = ROWS - 1;
+    let before_delete = row_ids_matching(&dataset, &predicate).await;
+    dataset.delete(&format!("id = {nearest}")).await.unwrap();
     let allowed = row_ids_matching(&dataset, &predicate).await;
+    assert_eq!(allowed.len(), before_delete.len() - 1);
+
     let mut scan = dataset.scan();
-    scan.nearest("vector", &batch["vector"].as_fixed_size_list().value(0), 16)
-        .unwrap()
-        .filter(&predicate)
-        .unwrap()
-        .prefilter(true)
-        .with_row_id();
+    scan.nearest(
+        "vector",
+        &batch["vector"].as_fixed_size_list().value(nearest),
+        16,
+    )
+    .unwrap()
+    .filter(&predicate)
+    .unwrap()
+    .prefilter(true)
+    .with_row_id();
     let results = scan.try_into_batch().await.unwrap();
     let hits = results[ROW_ID]
         .as_primitive::<UInt64Type>()
