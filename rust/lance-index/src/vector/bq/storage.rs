@@ -1920,7 +1920,7 @@ impl<'a> RabitDistCalculator<'a> {
                         let start = next_id * self.ex_code_len;
                         let end = (start + self.ex_code_len.min(256)).min(ctx.ex_codes.len());
                         if start < end {
-                            do_prefetch(ctx.ex_codes[start..end].as_ptr_range());
+                            do_prefetch(&ctx.ex_codes[start..end]);
                         }
                     }
                     let binary_ip = tile_f32[local_off + lane];
@@ -2787,7 +2787,7 @@ impl<'a> RabitDistCalculator<'a> {
                     let start = next_id * self.ex_code_len;
                     let end = (start + self.ex_code_len.min(256)).min(ctx.ex_codes.len());
                     if start < end {
-                        do_prefetch(ctx.ex_codes[start..end].as_ptr_range());
+                        do_prefetch(&ctx.ex_codes[start..end]);
                     }
                 }
                 let binary_ip = dists[id];
@@ -2970,7 +2970,7 @@ impl<'a> RabitDistCalculator<'a> {
                         let start = next_id * self.ex_code_len;
                         let end = (start + self.ex_code_len.min(256)).min(ctx.ex_codes.len());
                         if start < end {
-                            do_prefetch(ctx.ex_codes[start..end].as_ptr_range());
+                            do_prefetch(&ctx.ex_codes[start..end]);
                         }
                     }
                     let binary_ip = tile_f32[local_off + lane];
@@ -3516,14 +3516,14 @@ impl DistCalculator for RabitDistCalculator<'_> {
         if let Some(walk) = &self.walk {
             // The walk reads the sign words and the add/scale columns.
             walk.prefetch(id);
-            do_prefetch(self.add_factors[id..id + 1].as_ptr_range());
-            do_prefetch(self.scale_factors[id..id + 1].as_ptr_range());
+            do_prefetch(&self.add_factors[id..id + 1]);
+            do_prefetch(&self.scale_factors[id..id + 1]);
         } else if let Some(ex) = self.ex_codes
             && self.ex_code_len > 0
         {
             // `rerank` rescores with the ex codes.
             let off = id * self.ex_code_len;
-            do_prefetch(ex[off..off + self.ex_code_len].as_ptr_range());
+            do_prefetch(&ex[off..off + self.ex_code_len]);
         }
     }
 
