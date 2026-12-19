@@ -1131,7 +1131,7 @@ impl BitmapIndex {
         offsets: &[usize],
         metrics: &dyn MetricsCollector,
         admitted_plan: Option<AdmittedRangeRead>,
-        merge_cached_hits: bool,
+        in_list: bool,
     ) -> Result<RowAddrTreeMap> {
         let mut result = RowAddrTreeMap::default();
         let budgeted = metrics.read_budget().is_some();
@@ -1151,6 +1151,10 @@ impl BitmapIndex {
         let mut misses = Vec::with_capacity(offsets.len().min(RANGE_READ_ROWS));
         let mut points = Vec::with_capacity(misses.capacity());
         let mut cached_hits = Vec::new();
+        // Cache hits can split a long IN selection into many short runs.
+        // Apply its batching threshold to the misses, keeping short runs in
+        // the concurrent point-read queue instead of fetching them serially.
+        let min_batch_rows = if in_list { MIN_IN_LIST_POSTING_RUN } else { 2 };
         for chunk in offsets.chunks(RANGE_READ_ROWS) {
             for &row in chunk {
                 // The outer range reservation covers both cold reads and cache
@@ -1158,7 +1162,7 @@ impl BitmapIndex {
                 let key = BitmapKey::try_new(row)?;
                 if let Some(value) = self.index_cache.get_with_key(&key).await {
                     metrics.record_index_cache_hit();
-                    if merge_cached_hits {
+                    if in_list {
                         cached_hits.push(value);
                     } else {
                         result |= value.as_ref();
@@ -1181,7 +1185,9 @@ impl BitmapIndex {
                 cached_hits.clear();
             }
             for run in misses.chunk_by(|left, right| *left + 1 == *right) {
-                if let [first, .., last] = run {
+                if run.len() >= min_batch_rows
+                    && let [first, .., last] = run
+                {
                     if batch_plan.is_none() {
                         let reader = self.lazy_reader.opened().await?;
                         batch_plan = Some(
@@ -4213,6 +4219,73 @@ mod tests {
         );
         assert_eq!(test_util::row_addrs(rows.null_rows()), vec![100]);
         assert_eq!(metrics.batch_reads(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_bitmap_in_keeps_short_cache_miss_runs_concurrent() {
+        use std::time::Duration;
+
+        use crate::scalar::budget_test_util::PausedBitmapLoads;
+
+        const ROWS: u64 = 300;
+        let (_dir, store) = test_util::index_store();
+        let mut writer =
+            new_bitmap_batch_writer(store.as_ref(), BITMAP_LOOKUP_NAME, &DataType::Int32)
+                .await
+                .unwrap();
+        for row in 0..ROWS {
+            let mut posting = RowAddrTreeMap::default();
+            posting.insert(row);
+            writer
+                .emit(ScalarValue::Int32(Some(row as i32)), &posting)
+                .await
+                .unwrap();
+        }
+        writer.finish().await.unwrap();
+        let paused = Arc::new(PausedBitmapLoads::with_capacity(1024 * 1024));
+        let cache = LanceCache::with_backend(paused.clone());
+        let index = BitmapIndex::load(store, None, &cache, true).await.unwrap();
+        // Seed every third physical posting. The query has one contiguous
+        // 300-key selection, but every run of uncached postings has length two.
+        for row in (0..ROWS).step_by(3) {
+            let mut posting = RowAddrTreeMap::default();
+            posting.insert(row);
+            index
+                .index_cache
+                .insert_with_key(
+                    &BitmapKey::try_new(row as usize).unwrap(),
+                    Arc::new(posting),
+                )
+                .await;
+        }
+        let query = SargableQuery::IsIn(Arc::new(Int32Array::from_iter_values(0..ROWS as i32)));
+        let metrics = LocalMetricsCollector::default();
+        let mut search = Box::pin(index.search(&query, &metrics));
+        let width = get_num_compute_intensive_cpus().min(2) as u32;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut search => panic!("query finished without concurrent point misses: {result:?}"),
+                started = paused.started.acquire_many(width) => started.unwrap().forget(),
+            }
+        })
+        .await
+        .expect("all available point-load slots should start before any is released");
+        paused.resume.add_permits((ROWS * 2 / 3) as usize);
+        let SearchResult::Exact(rows) = tokio::time::timeout(Duration::from_secs(5), search)
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected exact IN result");
+        };
+        assert_eq!(
+            test_util::row_addrs(&rows.true_rows()),
+            (0..ROWS).collect::<Vec<_>>()
+        );
+        assert!(rows.null_rows().is_empty());
+        assert_eq!(metrics.batch_reads(), 0);
+        assert_eq!(metrics.index_cache_hits(), (ROWS / 3) as usize);
+        assert_eq!(metrics.index_cache_misses(), (ROWS * 2 / 3) as usize);
     }
 
     #[tokio::test]
