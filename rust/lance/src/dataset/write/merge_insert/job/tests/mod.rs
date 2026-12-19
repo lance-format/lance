@@ -51,3 +51,29 @@ pub(super) use lance_table::format::RowIdMeta;
 pub(super) use lance_table::rowids::version::RowDatasetVersionMeta;
 pub(super) use std::collections::HashMap;
 pub(super) use std::io::Write;
+
+/// Planning entry points for tests, resolving the route as execution does.
+impl MergeInsertJob {
+    /// Plans the merge as `execute` runs a streamed source: replayed when
+    /// retries can spill, one-shot otherwise.
+    async fn create_plan(self, provider: Arc<dyn TableProvider>) -> Result<Arc<dyn ExecutionPlan>> {
+        let source_mode = self.stream_source_mode();
+        Ok(self
+            .plan_with_source(provider, source_mode, None, BuildSideChoice::Auto)
+            .await?
+            .plan)
+    }
+
+    /// [`Self::create_plan_with_source`] on the route resolved for `provider`.
+    async fn plan_with_source(
+        self,
+        provider: Arc<dyn TableProvider>,
+        source_mode: SourceProviderMode,
+        prepared_source: Option<&PreparedSource>,
+        build_side: BuildSideChoice,
+    ) -> Result<PlannedMerge> {
+        let (route, _) = self.resolve_route(provider.schema().as_ref()).await?;
+        self.create_plan_with_source(&route, provider, source_mode, prepared_source, build_side)
+            .await
+    }
+}

@@ -111,6 +111,7 @@ mod exec;
 mod job;
 mod logical_plan;
 mod merger;
+mod route;
 mod row_ids;
 mod update_fragments;
 
@@ -666,11 +667,6 @@ async fn resolve_target_bases(
     .await
 }
 
-enum SchemaComparison {
-    FullCompatible,
-    Subschema,
-}
-
 /// Wrap a one-shot stream in a non-replayable [`StreamingTable`] provider.
 ///
 /// The provider can only be scanned once (its single partition hands out the
@@ -1161,7 +1157,7 @@ pub struct MergeInsertAnalysis {
 }
 
 /// Resolved physical write behavior, distinct from the caller's rewrite policy.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MergeInsertWriteStrategy {
     /// Write whole rows, replacing matched rows or appending unmatched inserts.
     /// An insert-only merge also reports this strategy, even though it only appends.

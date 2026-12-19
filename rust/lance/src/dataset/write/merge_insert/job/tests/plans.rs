@@ -321,7 +321,7 @@ async fn test_source_stats_uses_optimized_target_projection(
         .try_build()
         .unwrap();
     let plan = job
-        .create_plan_with_source(
+        .plan_with_source(
             one_shot_provider(Box::pin(stream)).unwrap(),
             SourceProviderMode::OneShot,
             None,
@@ -1053,7 +1053,11 @@ async fn test_merge_insert_reordered_columns() {
         .try_build()
         .unwrap();
     assert!(
-        job.can_use_create_plan(&new_data.schema()).await.unwrap(),
+        job.resolve_route(&new_data.schema())
+            .await
+            .unwrap()
+            .0
+            .uses_plan(),
         "Reordered schema should be able to use fast path"
     );
 
@@ -1534,15 +1538,13 @@ async fn test_when_matched_delete_no_matches(
     assert_eq!(remaining_keys, vec![1, 2, 3, 4, 5, 6]);
 }
 
-/// Test that MergeInsertPlanner::is_delete_only correctly identifies delete-only operations.
-///
-/// Delete-only is true only when:
-/// - when_matched = Delete
-/// - insert_not_matched = false (WhenNotMatched::DoNothing)
-/// - delete_not_matched_by_source = Keep
+/// Test that the planner builds the delete-only exec exactly for the merges whose
+/// route resolves to `MergeInsertWriteStrategy::DeleteOnly`:
+/// - when_matched = Delete, no inserts, delete_not_matched_by_source = Keep
+/// - when_matched = DoNothing, no inserts, delete_not_matched_by_source = Delete
 ///
 /// This test iterates through all valid combinations of WhenMatched, WhenNotMatched,
-/// and WhenNotMatchedBySource to verify the is_delete_only logic.
+/// and WhenNotMatchedBySource; `route::tests` covers the decision itself.
 #[tokio::test]
 async fn test_is_delete_only() {
     use itertools::iproduct;
