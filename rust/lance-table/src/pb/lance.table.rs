@@ -820,6 +820,11 @@ pub struct Manifest {
     #[prost(map = "string, bytes", tag = "5")]
     pub schema_metadata:
         ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::vec::Vec<u8>>,
+    /// At most one entry per live field, in any order. An entry permits
+    /// narrower types in existing data files and index segments until all
+    /// use the current type. A nonempty list requires bit 27 in both feature words.
+    #[prost(message, repeated, tag = "28")]
+    pub field_promotions: ::prost::alloc::vec::Vec<FieldPromotion>,
     /// Fragments of the dataset.
     #[prost(message, repeated, tag = "2")]
     pub fragments: ::prost::alloc::vec::Vec<DataFragment>,
@@ -911,6 +916,9 @@ pub struct Manifest {
     ///    writers implement these logical types.
     /// * 1 << 24: some index segment retained by this manifest sets
     ///    IndexMetadata.index_feature_flags to a nonzero value.
+    /// * 1 << 27: this snapshot or an ancestor promoted a field in place.
+    ///    Readers must interpret field_promotions when reading data and indices.
+    ///    Both feature words retain this bit, including on clone and restore.
     #[prost(uint64, tag = "9")]
     pub reader_feature_flags: u64,
     /// Feature flags for writers.
@@ -935,6 +943,8 @@ pub struct Manifest {
     ///    recognize.
     /// * 1 << 26: table_uuid is present. Writers must preserve the UUID across
     ///    versions and branches. This bit must never be set in reader_feature_flags.
+    /// * 1 << 27: paired with the reader bit for field_promotions. Requires
+    ///    non-reusable field IDs. New data and index keys use the target type.
     #[prost(uint64, tag = "10")]
     pub writer_feature_flags: u64,
     /// Highest fragment id ever allocated or reserved in this lineage.
@@ -1136,6 +1146,30 @@ impl ::prost::Name for Manifest {
     }
     fn type_url() -> ::prost::alloc::string::String {
         "/lance.table.Manifest".into()
+    }
+}
+/// Snapshot state for one promoted field. Together with the file schema,
+/// this entry lets readers interpret existing values without reading the
+/// transaction that promoted the field.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FieldPromotion {
+    /// Required live top-level field ID. Zero is valid, absence is invalid.
+    #[prost(int32, optional, tag = "1")]
+    pub field_id: ::core::option::Option<i32>,
+    /// Original type in the same encoding as lance.file.Field.logical_type.
+    /// Together with the manifest field's current type it must form a supported
+    /// pair. Further decimal widening preserves this lower bound on precision.
+    #[prost(string, tag = "2")]
+    pub source_logical_type: ::prost::alloc::string::String,
+}
+impl ::prost::Name for FieldPromotion {
+    const NAME: &'static str = "FieldPromotion";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.FieldPromotion".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.FieldPromotion".into()
     }
 }
 /// external dataset base path

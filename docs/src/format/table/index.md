@@ -42,6 +42,10 @@ references. It then records the largest ID assigned after activation. When a man
   set the new high-water mark to at least the largest ID it assigned. The writer must fail if an
   assigned ID does not fit in an `int32`.
 
+`field_promotions` identifies fields whose data files or index segments
+may still use a narrower type. The [type promotion rules](schema.md#table-level-type-promotion)
+define how to interpret them.
+
 <details>
 <summary>Manifest protobuf message</summary>
 
@@ -204,16 +208,28 @@ or independently of column indices due to variable encoding widths (for Lance fi
 
 </details>
 
-!!! note "Field-to-column mapping differs between data storage versions"
+### Field-to-column mapping
 
-    In **2.0**, all fields (including non-leaf fields like struct and list containers) are assigned
-    sequential column indices in `column_indices`.
+For a V2 data file, find the field ID in `DataFile.fields` and take the
+`column_indices` entry at the same position. A nonnegative value selects
+a physical column. An entry of `-1` denotes a field without its own
+column. The file-local ID, name and position need not match the table schema.
 
-    In **2.1+**, non-leaf fields (unpacked structs, list containers) are assigned `-1` in
-    `column_indices` because their validity information is folded into repetition/definition
-    levels. Only leaf fields and packed structs have column indices.
+To identify the stored field for a column, read `FileDescriptor.schema`
+from global buffer 0. Walk the schema depth first in field order,
+numbering physical columns from zero. Count each leaf, packed struct or
+[Blob descriptor](schema.md#blob-identity-namespace) as one column and
+skip its descendants. For other containers, **2.0** assigns a column to
+the container before its children. In **2.1 and later**, count only the
+children recursively. Their repetition and definition levels capture
+the container's validity.
 
-    See the [5.0.0 migration guide](../../guide/migration.md#500) for a detailed example.
+This lookup requires a descriptor, a nonnegative index within bounds
+and a column count matching the [file footer](../file/index.md#detailed-overview).
+Some older files request packing in the schema but store the struct's
+children separately.
+
+See the [5.0.0 migration guide](../../guide/migration.md#500) for an example.
 
 ### File Metadata Size Hints
 
