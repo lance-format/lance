@@ -62,7 +62,7 @@ use datafusion_functions::core::getfield::GetFieldFunc;
 use lance_core::datatypes::{Schema, parse_field_path};
 use lance_core::error::LanceOptionExt;
 
-use chrono::{FixedOffset, Utc};
+use chrono::{DateTime, FixedOffset, Utc};
 use lance_core::{Error, Result};
 
 pub(crate) const IS_VALID_FUNCTION: &str = "is_valid";
@@ -1475,6 +1475,17 @@ impl Planner {
 
     /// Optimize the filter expression and coerce data types.
     pub fn optimize_expr(&self, expr: Expr) -> Result<Expr> {
+        self.optimize_expr_at(expr, Utc::now())
+    }
+
+    /// Like [`Self::optimize_expr`], but binds `now()` and the other query-time
+    /// functions to `query_execution_start_time`, so that expressions optimized
+    /// for one query agree on it.
+    pub fn optimize_expr_at(
+        &self,
+        expr: Expr,
+        query_execution_start_time: DateTime<Utc>,
+    ) -> Result<Expr> {
         let df_schema = Arc::new(DFSchema::try_from(self.schema.as_ref().clone())?);
 
         // DataFusion rewrites arrow_cast to Expr::Cast, whose Arrow kernel does not support
@@ -1518,7 +1529,7 @@ impl Planner {
         // expressions can be handled by the physical planner.
         let simplify_context = SimplifyContext::builder()
             .with_schema(df_schema.clone())
-            .with_query_execution_start_time(Some(Utc::now()))
+            .with_query_execution_start_time(Some(query_execution_start_time))
             .build();
         let simplifier =
             datafusion::optimizer::simplify_expressions::ExprSimplifier::new(simplify_context);
