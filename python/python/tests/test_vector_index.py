@@ -3129,6 +3129,53 @@ def test_create_ivf_pq_skip_transpose(dataset, tmp_path: Path):
     assert stats["indices"][0]["sub_index"]["transposed"] is False
 
 
+def test_create_ivf_pq_merge_write_pipeline_depth(dataset, tmp_path: Path):
+    table = dataset.to_table()
+    dim = table["vector"].type.list_size
+    rng = np.random.default_rng(0)
+    query = rng.random(dim).astype("float32")
+    # Supply the model so the two builds cannot differ through random training.
+    ivf_centroids = rng.standard_normal((4, dim), dtype=np.float32)
+    pq_codebook = rng.standard_normal((16, 256, dim // 16), dtype=np.float32)
+
+    def build(name, **kwargs):
+        ds = lance.write_dataset(table, tmp_path / name)
+        ds = ds.create_index(
+            "vector",
+            index_type="IVF_PQ",
+            num_partitions=4,
+            num_sub_vectors=16,
+            ivf_centroids=ivf_centroids,
+            pq_codebook=pq_codebook,
+            **kwargs,
+        )
+        return ds.to_table(
+            nearest={"column": "vector", "q": query, "k": 20, "nprobes": 4}
+        )
+
+    baseline = build("depth0.lance")
+    pipelined = build("depth4.lance", merge_write_pipeline_depth=4)
+    assert pipelined.equals(baseline)
+
+
+@pytest.mark.parametrize(
+    "value,error",
+    [(-1, ValueError), (True, TypeError), ("4", TypeError), (1.5, TypeError)],
+)
+def test_create_index_rejects_bad_merge_write_pipeline_depth(
+    dataset, tmp_path: Path, value, error
+):
+    ds = lance.write_dataset(dataset.to_table(), tmp_path / "bad_depth.lance")
+    with pytest.raises(error):
+        ds.create_index(
+            "vector",
+            index_type="IVF_PQ",
+            num_partitions=4,
+            num_sub_vectors=16,
+            merge_write_pipeline_depth=value,
+        )
+
+
 def test_optimize_index(dataset, tmp_path):
     dataset_uri = tmp_path / "dataset.lance"
     assert not dataset.has_index

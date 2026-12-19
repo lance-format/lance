@@ -5115,6 +5115,14 @@ class LanceDataset(pa.dataset.Dataset):
         if skip_transpose:
             kwargs["skip_transpose"] = True
 
+        if "merge_write_pipeline_depth" in kwargs:
+            depth = kwargs["merge_write_pipeline_depth"]
+            if isinstance(depth, bool):
+                raise TypeError("merge_write_pipeline_depth must be an int, not bool")
+            kwargs["merge_write_pipeline_depth"] = operator.index(depth)
+            if kwargs["merge_write_pipeline_depth"] < 0:
+                raise ValueError("merge_write_pipeline_depth must not be negative")
+
         if rabitq_model is not None:
             kwargs["rabitq_model"] = rabitq_model
 
@@ -5403,6 +5411,13 @@ class LanceDataset(pa.dataset.Dataset):
                 Only 4, 8 are supported.
             - index_file_version
                 The version of the index file. Default is "V3".
+            - merge_write_pipeline_depth
+                Number of storage batches whose page writes the merge step may leave
+                pending while the next batches are encoded. The default, 0, writes
+                each batch before starting the next. A deeper pipeline holds roughly
+                this many partitions of encoded pages in memory. It applies to
+                single-node builds of vector indices, not to distributed builds or
+                ``optimize_indices``, and has been tested only with ``IVF_PQ``.
             - cuvs_batch_size
                 Rows per encoding batch with ``accelerator="cuvs"``. The
                 default is 131072 rows. ``sample_rate``, ``max_iters``,

@@ -5716,6 +5716,11 @@ fn prepare_vector_index_params(
         if let Some(value) = kwargs.get_item("skip_transpose")? {
             skip_transpose = value.extract()?;
         }
+
+        if let Some(value) = kwargs.get_item("merge_write_pipeline_depth")? {
+            ivf_params.merge_write_pipeline_depth =
+                extract_in_range("merge_write_pipeline_depth", &value)?;
+        }
     }
 
     let mut params = match index_type {
