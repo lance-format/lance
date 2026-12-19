@@ -12,11 +12,11 @@ use datafusion::common::{
     tree_node::{TreeNode, TreeNodeRecursion},
 };
 use datafusion::dataframe::DataFrame;
-use datafusion::datasource::{MemTable, TableProvider, provider_as_source, source_as_provider};
+use datafusion::datasource::{MemTable, TableProvider, source_as_provider};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::{
-    Expr as LogicalExpr, LogicalPlan, TableSource,
-    logical_plan::{Projection, TableScanBuilder},
+    Expr as LogicalExpr, LogicalPlan,
+    logical_plan::{Projection, TableScan, TableScanBuilder},
 };
 use datafusion::physical_plan::execute_stream;
 use datafusion::prelude::{SessionConfig, SessionContext};
@@ -356,7 +356,7 @@ impl SqlQueryBuilder {
             // operation inputs before we can check whether appending them is safe.
             let base_plan = state.statement_to_plan(statement.clone()).await;
             match base_plan {
-                Ok(plan) if !safe_to_inject_system_columns(&plan, &columns, &data_provider) => plan,
+                Ok(plan) if system_column_scan(&plan, &columns, &data_provider).is_none() => plan,
                 base_plan => {
                     // Use the system fields for row-preserving queries. Also try
                     // this schema when the base query cannot plan (e.g. it
@@ -379,18 +379,16 @@ impl SqlQueryBuilder {
                     let mut projected = statement.clone();
                     match state.statement_to_plan(statement).await {
                         Ok(plan) => {
-                            let allow_injection =
-                                safe_to_inject_system_columns(&plan, &columns, &provider);
+                            let system_scan = system_column_scan(&plan, &columns, &provider);
                             if let Ok(base_plan) = base_plan
-                                && (!allow_injection
+                                && (system_scan.is_none()
                                     || subquery_projects_system_columns(&plan, &columns))
                             {
-                                if allow_injection {
-                                    let with_system = provider_as_source(provider.clone());
+                                if let Some(system_scan) = system_scan {
                                     graft_outer_system_columns(
                                         &base_plan,
                                         &data_provider,
-                                        &with_system,
+                                        system_scan,
                                         &columns,
                                     )
                                     .ok()
@@ -399,7 +397,7 @@ impl SqlQueryBuilder {
                                 } else {
                                     base_plan
                                 }
-                            } else if allow_injection
+                            } else if system_scan.is_some()
                                 && project_system_columns(&mut projected, &columns)
                             {
                                 state.statement_to_plan(projected).await.unwrap_or(plan)
@@ -458,30 +456,44 @@ fn subquery_projects_system_columns(plan: &LogicalPlan, columns: &[(bool, &str)]
 
 /// Add metadata along a proven row-preserving spine of the data-only plan.
 /// Reuse its expressions verbatim so scalar subqueries keep their original
-/// datasets, wildcard arity, grouping keys, and results. A source other than
-/// the registered dataset (e.g. hybrid) keeps the old data-only fallback.
+/// datasets, wildcard arity, grouping keys, and results. Reuse the resolved
+/// source from the enriched plan, including any already configured Hybrid query.
 fn graft_outer_system_columns(
     plan: &LogicalPlan,
     data_provider: &Arc<LanceTableProvider>,
-    with_system: &Arc<dyn TableSource>,
+    system_scan: &TableScan,
     columns: &[(bool, &str)],
 ) -> datafusion::error::Result<Option<LogicalPlan>> {
     match plan {
         LogicalPlan::TableScan(scan) => {
-            let is_dataset = source_as_provider(&scan.source).is_ok_and(|source| {
-                source
-                    .downcast_ref::<LanceTableProvider>()
-                    .is_some_and(|table| std::ptr::eq(table, data_provider.as_ref()))
-            });
-            if !is_dataset {
+            let base = source_as_provider(&scan.source)?;
+            let with_system = &system_scan.source;
+            let enriched = source_as_provider(with_system)?;
+            let same_source = if let Some(table) = base.downcast_ref::<LanceTableProvider>() {
+                std::ptr::eq(table, data_provider.as_ref())
+                    && enriched.downcast_ref::<LanceTableProvider>().is_some()
+            } else if let Some(hybrid) = base.downcast_ref::<HybridTableProvider>() {
+                hybrid.reads_from(data_provider)
+                    && enriched.downcast_ref::<HybridTableProvider>().is_some()
+            } else {
+                false
+            };
+            let schema = with_system.schema();
+            // Original projection indices still refer to the same fields.
+            if !same_source
+                || scan.table_name != system_scan.table_name
+                || !schema.fields().starts_with(scan.source.schema().fields())
+            {
                 return Ok(None);
             }
             let projection = if let Some(indices) = &scan.projection {
                 let mut indices = indices.clone();
-                let schema = with_system.schema();
                 for &(enabled, name) in columns {
                     if enabled {
-                        indices.push(schema.index_of(name)?);
+                        let index = schema.index_of(name)?;
+                        if !indices.contains(&index) {
+                            indices.push(index);
+                        }
                     }
                 }
                 Some(indices)
@@ -498,7 +510,7 @@ fn graft_outer_system_columns(
         }
         LogicalPlan::Projection(project) => {
             let Some(input) =
-                graft_outer_system_columns(&project.input, data_provider, with_system, columns)?
+                graft_outer_system_columns(&project.input, data_provider, system_scan, columns)?
             else {
                 return Ok(None);
             };
@@ -524,7 +536,7 @@ fn graft_outer_system_columns(
         | LogicalPlan::Limit(_)
         | LogicalPlan::SubqueryAlias(_) => {
             let Some(input) =
-                graft_outer_system_columns(plan.inputs()[0], data_provider, with_system, columns)?
+                graft_outer_system_columns(plan.inputs()[0], data_provider, system_scan, columns)?
             else {
                 return Ok(None);
             };
@@ -839,8 +851,8 @@ fn protect_implicit_wildcards(
     }
 }
 
-/// Returns true when appending the enabled system columns to the query's
-/// top-level SELECT list is provably safe:
+/// Returns the source scan when appending the enabled system columns to the
+/// query's top-level SELECT list is provably safe:
 ///
 /// 1. Row identity: every output row maps to exactly one scanned source row
 ///    (whitelist of row-preserving operators; aggregates, DISTINCT, joins,
@@ -851,20 +863,22 @@ fn protect_implicit_wildcards(
 ///    the injected identifiers can only bind to the real scan columns.
 /// 3. Table identity: the scan reads the selected dataset directly or through
 ///    its hybrid function. Other registered tables may use system-like names.
-fn safe_to_inject_system_columns(
-    plan: &LogicalPlan,
+fn system_column_scan<'a>(
+    plan: &'a LogicalPlan,
     columns: &[(bool, &str)],
     dataset_table: &Arc<LanceTableProvider>,
-) -> bool {
+) -> Option<&'a TableScan> {
     match plan {
-        LogicalPlan::TableScan(scan) => source_as_provider(&scan.source).is_ok_and(|source| {
-            source
+        LogicalPlan::TableScan(scan) => {
+            let source = source_as_provider(&scan.source).ok()?;
+            (source
                 .downcast_ref::<LanceTableProvider>()
                 .is_some_and(|table| std::ptr::eq(table, dataset_table.as_ref()))
                 || source
                     .downcast_ref::<HybridTableProvider>()
-                    .is_some_and(|hybrid| hybrid.reads_from(dataset_table))
-        }),
+                    .is_some_and(|hybrid| hybrid.reads_from(dataset_table)))
+            .then_some(scan)
+        }
         LogicalPlan::Projection(projection) => {
             let shadows_system_column = projection
                 .schema
@@ -883,17 +897,19 @@ fn safe_to_inject_system_columns(
                     }
                     !matches!(expr, LogicalExpr::Column(column) if &column.name == field.name())
                 });
-            !shadows_system_column
-                && safe_to_inject_system_columns(&projection.input, columns, dataset_table)
+            if shadows_system_column {
+                None
+            } else {
+                system_column_scan(&projection.input, columns, dataset_table)
+            }
         }
         LogicalPlan::Filter(_)
         | LogicalPlan::Sort(_)
         | LogicalPlan::Limit(_)
-        | LogicalPlan::SubqueryAlias(_) => plan
-            .inputs()
-            .iter()
-            .all(|input| safe_to_inject_system_columns(input, columns, dataset_table)),
-        _ => false,
+        | LogicalPlan::SubqueryAlias(_) => {
+            system_column_scan(plan.inputs()[0], columns, dataset_table)
+        }
+        _ => None,
     }
 }
 
@@ -902,7 +918,7 @@ fn safe_to_inject_system_columns(
 /// Returns true if the statement was modified.
 ///
 /// Only rewrites top-level `SELECT` statements; the caller must separately
-/// verify that the injection is safe (see [`safe_to_inject_system_columns`])
+/// verify that the injection is safe (see [`system_column_scan`])
 /// before planning the rewritten statement.
 fn project_system_columns(statement: &mut DFStatement, columns: &[(bool, &str)]) -> bool {
     let DFStatement::Statement(statement) = statement else {
@@ -1877,6 +1893,158 @@ mod tests {
         );
         assert_eq!(result[0]["id"].as_primitive::<Int32Type>().value(0), 1);
         assert_eq!(result[0]["n"].as_primitive::<Int64Type>().value(0), 42);
+    }
+
+    const HYBRID_SCALAR_INPUT: &str = r#"hybrid(
+        'dataset', '{"column":"vec","q":[0,0]}',
+        '{"match":{"column":"body","terms":"lake"}}',
+        '{"vector_candidates":3,"fts_candidates":3,"limit":4}')"#;
+
+    async fn hybrid_scalar_dataset() -> Dataset {
+        use crate::index::DatasetIndexExt;
+        use arrow_array::{ArrayRef, FixedSizeListArray, types::Float32Type};
+        use lance_index::{IndexType, scalar::InvertedIndexParams};
+
+        let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            [0.0, 1.0, 1.0, 3.0, 8.0].map(|value| Some([Some(value), Some(0.0)])),
+            2,
+        );
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int32Array::from(vec![0, 1, 1, 2, 3])) as ArrayRef,
+            ),
+            (
+                "body",
+                Arc::new(StringArray::from(vec![
+                    "quiet",
+                    "lake",
+                    "lake",
+                    "lake lake",
+                    "other",
+                ])) as ArrayRef,
+            ),
+            ("vec", Arc::new(vectors) as ArrayRef),
+        ])
+        .unwrap();
+        let schema = batch.schema();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index(
+                &["body"],
+                IndexType::Inverted,
+                None,
+                &InvertedIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        dataset
+    }
+
+    async fn hybrid_scalar_result(
+        dataset: &Dataset,
+        sql: &str,
+        flags: (bool, bool),
+    ) -> RecordBatch {
+        let batches = dataset
+            .sql(sql)
+            .with_row_id(flags.0)
+            .with_row_addr(flags.1)
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap()
+    }
+
+    #[rstest]
+    #[case::ordinary_same_name("SELECT DISTINCT * FROM ordinary")]
+    #[case::nested_using("SELECT DISTINCT * FROM dataset d JOIN ordinary_ids o USING(id)")]
+    #[tokio::test]
+    async fn test_sql_hybrid_scalar_outer_metadata(
+        #[case] distinct: &str,
+        #[values((false, false), (true, false), (false, true), (true, true))] flags: (bool, bool),
+    ) {
+        let dataset = hybrid_scalar_dataset().await;
+        let sql = format!(
+            "WITH ordinary(id, _rowid, _rowaddr) AS (VALUES (7, 1, 91), (7, 2, 92)), \
+             ordinary_ids(id) AS (VALUES (1), (2)) \
+             SELECT h.id, h._relevance_score, (SELECT COUNT(*) FROM ({distinct}) d) AS n \
+             FROM {HYBRID_SCALAR_INPUT} h ORDER BY h._relevance_score DESC, h.id",
+        );
+        let control_sql = format!(
+            "SELECT h.id, h._relevance_score FROM {HYBRID_SCALAR_INPUT} h \
+             ORDER BY h._relevance_score DESC, h.id",
+        );
+        let result = hybrid_scalar_result(&dataset, &sql, flags).await;
+        let control = hybrid_scalar_result(&dataset, &control_sql, flags).await;
+        assert_eq!(result.num_rows(), 4);
+        assert_eq!(
+            result["n"].as_primitive::<Int64Type>().values().as_ref(),
+            &[2, 2, 2, 2],
+        );
+        let mut expected_fields = vec!["id", "_relevance_score", "n"];
+        for (enabled, name) in [(flags.0, ROW_ID), (flags.1, ROW_ADDR)] {
+            if enabled {
+                expected_fields.push(name);
+            }
+        }
+        assert_eq!(result.schema().field_names(), expected_fields);
+        for name in control.schema().field_names() {
+            assert_eq!(result[&name].to_data(), control[&name].to_data(), "{name}");
+        }
+    }
+
+    #[rstest]
+    #[case::explicit_rowid(false, "h._rowid", (true, false), "_rowid", None)]
+    #[case::explicit_rowaddr(false, "h._rowaddr", (false, true), "_rowaddr", None)]
+    #[case::explicit_udtf_rowid(true, "h._rowid", (true, true), "_rowid", Some("_rowaddr"))]
+    #[tokio::test]
+    async fn test_sql_hybrid_scalar_explicit_metadata(
+        #[case] udtf_rowid: bool,
+        #[case] explicit: &str,
+        #[case] flags: (bool, bool),
+        #[case] metadata: &str,
+        #[case] appended: Option<&str>,
+    ) {
+        let dataset = hybrid_scalar_dataset().await;
+        let relation = if udtf_rowid {
+            HYBRID_SCALAR_INPUT.replace("\"limit\":4", "\"limit\":4,\"with_row_id\":true")
+        } else {
+            HYBRID_SCALAR_INPUT.to_string()
+        };
+        let sql = format!(
+            "WITH ordinary(id, _rowid, _rowaddr) AS (VALUES (7, 1, 91), (7, 2, 92)) \
+             SELECT {explicit}, h.id, h._relevance_score, \
+             (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM ordinary) d) AS n \
+             FROM {relation} h ORDER BY h._relevance_score DESC, h.id",
+        );
+        let control_sql = format!(
+            "SELECT {explicit}, h.id, h._relevance_score FROM {relation} h \
+             ORDER BY h._relevance_score DESC, h.id",
+        );
+        let result = hybrid_scalar_result(&dataset, &sql, flags).await;
+        let control = hybrid_scalar_result(&dataset, &control_sql, flags).await;
+        assert_eq!(result.num_rows(), 4);
+        assert_eq!(
+            result["n"].as_primitive::<Int64Type>().values().as_ref(),
+            &[2; 4]
+        );
+        let mut fields = vec![metadata, "id", "_relevance_score", "n"];
+        fields.extend(appended);
+        assert_eq!(result.schema().field_names(), fields);
+        for name in control.schema().field_names() {
+            assert_eq!(result[&name].to_data(), control[&name].to_data(), "{name}");
+        }
     }
 
     #[tokio::test]
