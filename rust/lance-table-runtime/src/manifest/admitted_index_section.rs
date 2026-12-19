@@ -19,7 +19,7 @@ const LENGTH_BYTES: u64 = 4;
 /// Read the pinned manifest message without prefetching any index, dictionary,
 /// or history sections. Its caller retains the construction lease with the
 /// resulting table, including its fragment and schema bindings.
-pub(crate) async fn read_admitted_manifest(
+pub async fn read_admitted_manifest(
     store: &ObjectStore,
     location: &ManifestLocation,
     budget: &dyn PayloadReadBudget,
@@ -353,7 +353,7 @@ fn bitmap_workspace(bitmap: &[u8]) -> Result<u64> {
     // Container owners including inline fields, the description and offset
     // vectors, and the bitmap header. Adds both run representations below.
     let mut bytes = 128 + count as u64 * 128;
-    for (index, description) in descriptions.chunks_exact(4).enumerate() {
+    for (index, description) in descriptions.as_chunks::<4>().0.iter().enumerate() {
         let cardinality = u16::from_le_bytes([description[2], description[3]]) as usize + 1;
         let has_runs = run_map
             .get(index / 8)

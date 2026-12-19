@@ -1284,7 +1284,8 @@ impl IndexReader for CurrentIndexReader {
         let batch_size = u32::try_from(rows).unwrap_or(u32::MAX);
         let admitted_reader = self
             .0
-            .admit_flat_index_ranges(std::slice::from_ref(&range), &projection)?;
+            .admit_flat_index_ranges(std::slice::from_ref(&range), &projection)
+            .await?;
         let reader = admitted_reader.as_ref().unwrap_or(&self.0);
         let mut batches = reader
             .read_stream_projected(
@@ -1354,7 +1355,7 @@ impl IndexReader for CurrentIndexReader {
             return empty_batch();
         }
         let projection = self.resolve_projection(projection)?;
-        let admitted_reader = self.0.admit_flat_index_ranges(ranges, &projection)?;
+        let admitted_reader = self.0.admit_flat_index_ranges(ranges, &projection).await?;
         let reader = admitted_reader.as_ref().unwrap_or(&self.0);
         // `DecodeBatchScheduler::schedule_ranges` requires sorted,
         // non-overlapping ranges; sort internally and permute the

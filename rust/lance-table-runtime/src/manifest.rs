@@ -36,7 +36,7 @@ mod tagged_manifest;
 mod tagged_reader;
 #[doc(hidden)]
 pub use admitted_index_section::AdmittedIndexSection;
-pub(crate) use admitted_index_section::read_admitted_manifest;
+pub use admitted_index_section::read_admitted_manifest;
 pub use tagged_manifest::TaggedManifest;
 
 pub fn decode_index_metadata(

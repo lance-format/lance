@@ -204,6 +204,7 @@ impl WindowScores {
 /// All segments must use the supplied admission context. Callers retain the
 /// reservations for the vocabulary, scorer, mask and opened segment roster.
 #[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
 pub async fn combined_fields_score_window_admitted(
     columns: &[CombinedFieldColumn],
     terms: &[String],

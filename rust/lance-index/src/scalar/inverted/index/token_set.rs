@@ -65,12 +65,12 @@ impl TokenMap {
 }
 
 #[derive(Clone, Debug, DeepSizeOf)]
-pub(crate) enum TokenBacking {
+pub enum TokenBacking {
     Owned(TokenMap),
     Admitted(Arc<AdmittedTokenMap>),
 }
 
-pub(crate) struct AdmittedTokenMap {
+pub struct AdmittedTokenMap {
     map: TokenMap,
     _reservation: Box<dyn Send + Sync>,
 }

@@ -491,7 +491,7 @@ impl InvertedIndex {
             index_payload_budget(store).is_some_and(|budget| std::ptr::addr_eq(budget, memory))
         };
         if !same_budget(self.store.as_ref())
-            || !self.results_are_row_addresses
+            || !self.identities_are_row_addresses
             || self.params().get_document_granularity() != DocumentGranularity::Row
             || !self.deleted_fragments().is_empty()
             || self.partitions.iter().any(|partition| {

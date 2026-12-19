@@ -1626,7 +1626,10 @@ impl<'a> AdmittedFtsSnapshot<'a> {
             .with_payload_read_budget(self.memory.clone())
             .with_admitted_file_roster(roster_memory);
         let cache = lance_core::cache::LanceCache::no_cache();
-        let index = InvertedIndex::load(Arc::new(store), None, &cache).await?;
+        let index = InvertedIndex::load(Arc::new(store), None, &cache)
+            .in_domain_of_version(stored.index_version as u32)
+            .with_row_ids_as_addresses(!dataset.manifest().uses_stable_row_ids())
+            .await?;
         if index.params().get_document_granularity() != DocumentGranularity::Row {
             return Err(Error::backpressure("admitted FTS requires row documents"));
         }
@@ -1647,10 +1650,13 @@ impl<'a> AdmittedFtsSnapshot<'a> {
             proto,
             CoveringContract::of(self.dataset.manifest()),
         )?;
+        let valid_domain = matches!(stored.index_version, 0..=4)
+            && (stored.results_are_row_addrs() || !self.dataset.manifest().uses_stable_row_ids());
         if input_field_ids(&stored)?.as_ref() != [field_id]
-            || !stored.index_details.as_ref().is_some_and(|details| {
-                is_inverted_details_type(&details.type_url) && stored.results_are_row_addrs()
-            })
+            || !stored
+                .index_details
+                .as_ref()
+                .is_some_and(|details| is_inverted_details_type(&details.type_url) && valid_domain)
         {
             return Err(Error::backpressure(
                 "admitted FTS requires a native row-address index for the requested field",

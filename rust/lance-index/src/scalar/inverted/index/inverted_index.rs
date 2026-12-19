@@ -47,6 +47,11 @@ pub struct InvertedIndex {
     /// [`INVERTED_ROW_ADDR_DOMAIN_VERSION`]). See
     /// [`ScalarIndex::results_are_row_addresses`].
     pub(super) results_are_row_addresses: bool,
+    /// Whether the stored document identities are untranslated physical row
+    /// addresses (either a `>= INVERTED_ROW_ADDR_DOMAIN_VERSION` `_rowaddr`
+    /// segment, or a `< INVERTED_ROW_ADDR_DOMAIN_VERSION` `_rowid` segment on a
+    /// dataset without stable row IDs or fragment reuse).
+    pub(super) identities_are_row_addresses: bool,
     _admitted_settings: Option<Arc<dyn Send + Sync>>,
 }
 
@@ -77,6 +82,7 @@ pub struct InvertedIndexLoad<'a> {
     remapping: InvertedLoadRemapping,
     index_cache: &'a LanceCache,
     results_are_row_addresses: bool,
+    row_ids_are_addresses: bool,
     partition_ids: Option<Arc<[u64]>>,
 }
 
@@ -98,6 +104,15 @@ impl InvertedIndexLoad<'_> {
         } else {
             self
         }
+    }
+
+    /// Mark a `< INVERTED_ROW_ADDR_DOMAIN_VERSION` `_rowid` segment as storing
+    /// physical row addresses directly when opened on a dataset without stable
+    /// row IDs or fragment reuse.
+    #[doc(hidden)]
+    pub fn with_row_ids_as_addresses(mut self, row_ids_are_addresses: bool) -> Self {
+        self.row_ids_are_addresses = row_ids_are_addresses;
+        self
     }
 
     /// Restrict the load to an explicit non-empty subset of physical
@@ -123,6 +138,7 @@ impl<'a> std::future::IntoFuture for InvertedIndexLoad<'a> {
             remapping,
             index_cache,
             results_are_row_addresses,
+            row_ids_are_addresses,
             partition_ids,
         } = self;
         match remapping {
@@ -132,6 +148,7 @@ impl<'a> std::future::IntoFuture for InvertedIndexLoad<'a> {
                     frag_reuse_index,
                     index_cache,
                     results_are_row_addresses,
+                    row_ids_are_addresses,
                     partition_ids,
                 ))
             }
@@ -141,6 +158,7 @@ impl<'a> std::future::IntoFuture for InvertedIndexLoad<'a> {
                     remapping,
                     index_cache,
                     results_are_row_addresses,
+                    row_ids_are_addresses,
                     partition_ids,
                 ))
             }
@@ -721,6 +739,7 @@ impl InvertedIndex {
             deleted_fragments: self.deleted_fragments.clone(),
             allowed_rows: self.allowed_rows.clone(),
             results_are_row_addresses: self.results_are_row_addresses,
+            identities_are_row_addresses: self.identities_are_row_addresses,
             _admitted_settings: self._admitted_settings.clone(),
         }))
     }
@@ -795,6 +814,7 @@ impl InvertedIndex {
             // This ancient (pre-partitioned, no `metadata.lance`) format
             // predates the row-address-domain migration entirely.
             results_are_row_addresses: false,
+            identities_are_row_addresses: false,
         }))
     }
 
@@ -870,6 +890,7 @@ impl InvertedIndex {
             // This ancient (pre-partitioned, no `metadata.lance`) format
             // predates the row-address-domain migration entirely.
             results_are_row_addresses: false,
+            identities_are_row_addresses: false,
         }))
     }
 
@@ -1063,6 +1084,7 @@ impl InvertedIndex {
             remapping: InvertedLoadRemapping::RowId(frag_reuse_index),
             index_cache,
             results_are_row_addresses: true,
+            row_ids_are_addresses: false,
             partition_ids: None,
         }
     }
@@ -1072,13 +1094,16 @@ impl InvertedIndex {
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         index_cache: &LanceCache,
         results_are_row_addresses: bool,
+        row_ids_are_addresses: bool,
         requested_partitions: Option<Arc<[u64]>>,
     ) -> Result<Arc<Self>>
     where
         Self: Sized,
     {
         let admitted = index_payload_budget(store.as_ref()).is_some();
-        if admitted && (!results_are_row_addresses || frag_reuse_index.is_some()) {
+        let identities_are_row_addresses =
+            results_are_row_addresses || (row_ids_are_addresses && frag_reuse_index.is_none());
+        if admitted && (!identities_are_row_addresses || frag_reuse_index.is_some()) {
             return Err(Error::backpressure(
                 "admitted FTS search requires the native address domain without remapping",
             ));
@@ -1170,6 +1195,7 @@ impl InvertedIndex {
                     deleted_fragments,
                     allowed_rows: None,
                     results_are_row_addresses,
+                    identities_are_row_addresses,
                     _admitted_settings: admission,
                 }))
             }
@@ -1200,6 +1226,7 @@ impl InvertedIndex {
             remapping: InvertedLoadRemapping::Batch(remapping),
             index_cache,
             results_are_row_addresses: true,
+            row_ids_are_addresses: false,
             partition_ids: None,
         }
     }
@@ -1209,11 +1236,14 @@ impl InvertedIndex {
         remapping: Option<Arc<dyn BatchRowIdRemapper>>,
         index_cache: &LanceCache,
         results_are_row_addresses: bool,
+        row_ids_are_addresses: bool,
         requested_partitions: Option<Arc<[u64]>>,
     ) -> Result<Arc<Self>> {
         lance_index_core::remapping::check_batch_remapping_entry()?;
         let admitted = index_payload_budget(store.as_ref()).is_some();
-        if admitted && (!results_are_row_addresses || remapping.is_some()) {
+        let identities_are_row_addresses =
+            results_are_row_addresses || (row_ids_are_addresses && remapping.is_none());
+        if admitted && (!identities_are_row_addresses || remapping.is_some()) {
             return Err(Error::backpressure(
                 "admitted FTS search requires the native address domain without remapping",
             ));
@@ -1305,6 +1335,7 @@ impl InvertedIndex {
                     deleted_fragments,
                     allowed_rows: None,
                     results_are_row_addresses,
+                    identities_are_row_addresses,
                     _admitted_settings: admission,
                 }))
             }
