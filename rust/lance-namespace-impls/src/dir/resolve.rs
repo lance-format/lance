@@ -198,16 +198,18 @@ impl DirectoryNamespace {
                     })
                 })?;
 
-            let candidates: Vec<String> = page
+            // Keep the listed directory next to the name. Its segment is already in the form
+            // the store uses, percent-encoded on some (`t%5B1%5D.lance` for `t[1]` in memory),
+            // so deriving the path from the name again would encode it twice.
+            let candidates: Vec<(String, Path)> = page
                 .result
                 .common_prefixes
                 .iter()
                 .chain(page.result.objects.iter().map(|o| &o.location))
                 .filter_map(|p| {
-                    p.filename()?
-                        .trim_end_matches('/')
-                        .strip_suffix(".lance")
-                        .map(|name| name.to_string())
+                    let dir_name = p.parts().next_back()?;
+                    let table_name = dir_name.as_ref().strip_suffix(".lance")?.to_string();
+                    Some((table_name, self.base_path.clone().join(dir_name)))
                 })
                 .collect();
 
@@ -215,8 +217,8 @@ impl DirectoryNamespace {
             // for a deregistration marker), so this is linear in the number of listed entries;
             // run a bounded number concurrently rather than one at a time.
             let mut stream =
-                futures::stream::iter(candidates.into_iter().map(|table_name| async move {
-                    let status = self.check_table_status(&table_name).await?;
+                futures::stream::iter(candidates.into_iter().map(|(table_name, dir)| async move {
+                    let status = self.check_table_status_at(&table_name, dir).await?;
                     // An empty directory, such as one a drop left behind on a local store, is
                     // not a table: `table_exists` fails for it too.
                     Ok::<Option<String>, Error>(
@@ -827,9 +829,18 @@ impl DirectoryNamespace {
     /// that state. Only the marker files are read there: other files under that
     /// name belong to a different table.
     pub(crate) async fn check_table_status(&self, table_name: &str) -> Result<TableStatus> {
-        let mut status = self
-            .read_table_dir_status(self.table_path(table_name))
-            .await?;
+        self.check_table_status_at(table_name, self.table_path(table_name))
+            .await
+    }
+
+    /// [`Self::check_table_status`] for a table whose directory is already known,
+    /// such as one found by listing.
+    async fn check_table_status_at(
+        &self,
+        table_name: &str,
+        table_path: Path,
+    ) -> Result<TableStatus> {
+        let mut status = self.read_table_dir_status(table_path).await?;
         if let Some(legacy) = self.legacy_marker_dir(table_name) {
             let legacy = self.read_table_dir_status(legacy).await?;
             status.is_deregistered |= legacy.is_deregistered;

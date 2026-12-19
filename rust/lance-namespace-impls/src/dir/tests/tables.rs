@@ -755,6 +755,21 @@ async fn test_table_name_with_path_escaped_characters(
         .await
         .unwrap();
 
+    // A listing reports the directory name as the store keeps it, which is the
+    // raw name on a local store and percent-encoded in memory.
+    let table_dir = namespace.table_path(table_name);
+    let listed_name = table_dir
+        .filename()
+        .unwrap()
+        .strip_suffix(".lance")
+        .unwrap()
+        .to_string();
+    assert_eq!(listed_name == table_name, !in_memory);
+    let mut list_request = ListTablesRequest::new();
+    list_request.id = Some(vec![]);
+    let tables = namespace.list_tables(list_request).await.unwrap().tables;
+    assert_eq!(tables, vec![listed_name]);
+
     let mut drop_request = DropTableRequest::new();
     drop_request.id = id;
     namespace.drop_table(drop_request).await.unwrap();
