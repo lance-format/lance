@@ -374,6 +374,17 @@ impl PreparedBm25Query {
         self.has_all_query_positions
     }
 
+    /// Keep the admitted input backing alive with the prepared query. This
+    /// includes tokens and masks captured by a started native scoring task.
+    #[doc(hidden)]
+    pub fn with_input_reservation(
+        mut self,
+        reservation: datafusion_execution::memory_pool::MemoryReservation,
+    ) -> Self {
+        self._admitted_stats = Some(Arc::new((self._admitted_stats.take(), reservation)));
+        self
+    }
+
     pub(in crate::scalar::inverted) fn term_ids(&self) -> Option<&PreparedTermIds> {
         self.term_ids.as_deref()
     }
@@ -735,6 +746,15 @@ pub async fn prepare_bm25_query_with_operator(
         if params.expands_vocabulary() {
             return Err(lance_core::Error::backpressure(
                 "cannot size admitted FTS vocabulary expansion before preparing the query",
+            ));
+        }
+        let analyzer = indices[0].params();
+        if indices
+            .iter()
+            .any(|index| !analyzer.same_tokenization(index.params()))
+        {
+            return Err(lance_core::Error::backpressure(
+                "admitted FTS requires one analyzer for the entire indexed corpus",
             ));
         }
         return prepare_exact_bm25_admitted(indices, query_tokens, shared, metrics, base_scorer)

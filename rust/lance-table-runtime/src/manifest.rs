@@ -30,9 +30,13 @@ use sha2::{Digest, Sha256};
 use crate::caches::{IndexMetadataKey, ManifestKey, ManifestTransactionKey, TransactionKey};
 use crate::{Table, TableSession, TableState, TableView, VersionTransaction, refs};
 
+mod admitted_index_section;
 pub mod loads;
 mod tagged_manifest;
 mod tagged_reader;
+#[doc(hidden)]
+pub use admitted_index_section::AdmittedIndexSection;
+pub(crate) use admitted_index_section::read_admitted_manifest;
 pub use tagged_manifest::TaggedManifest;
 
 pub fn decode_index_metadata(

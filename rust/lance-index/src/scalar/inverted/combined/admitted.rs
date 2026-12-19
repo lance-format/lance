@@ -28,6 +28,7 @@ struct TermFrequency {
 struct WindowScores {
     lengths: Vec<f32>,
     source_lengths: Vec<u64>,
+    candidates: Vec<bool>,
     frequencies: Vec<TermFrequency>,
     idfs: Vec<f32>,
     _lease: MemoryReservation,
@@ -175,6 +176,7 @@ impl WindowScores {
         let lease = memory.reservation();
         reserve_bytes(Some(&lease), allocation_size::<f32>(rows)?)?;
         reserve_bytes(Some(&lease), allocation_size::<u64>(rows)?)?;
+        reserve_bytes(Some(&lease), allocation_size::<bool>(rows)?)?;
         reserve_bytes(Some(&lease), allocation_size::<f32>(terms.len())?)?;
         reserve_bytes(Some(&lease), allocation_size::<TermFrequency>(cells)?)?;
         // Two decoder vectors, each at most one posting block, including the
@@ -186,6 +188,7 @@ impl WindowScores {
         Ok(Self {
             lengths: vec![0.0; rows],
             source_lengths: vec![0; rows],
+            candidates: vec![false; rows],
             frequencies: vec![TermFrequency::default(); cells],
             idfs: terms.iter().map(|term| scorer.query_weight(term)).collect(),
             _lease: lease,
@@ -235,6 +238,11 @@ pub async fn combined_fields_score_window_admitted(
     for column in columns {
         let weight = column.weight;
         for index in &column.indices {
+            let allowed = index.allowed_rows();
+            for (selected, address) in scratch.candidates.iter_mut().zip(window.clone()) {
+                *selected = mask.selected(address)
+                    && allowed.is_none_or(|allowed| allowed.selected(address));
+            }
             for partition in &index.partitions {
                 let docs = partition.docs.modern().ok_or_else(|| {
                     Error::backpressure("admitted BM25F requires native document lengths")
@@ -244,17 +252,13 @@ pub async fn combined_fields_score_window_admitted(
                     .await?;
                 let lengths = docs.lengths_with_io_stats(io_stats.clone()).await?;
                 let range = window.clone();
-                let allowed = index.allowed_rows().cloned();
-                let candidates = mask.clone();
                 let (ready, projection, has_candidates) = spawn_cpu(move || {
                     let mut has_candidates = false;
                     projection.visit_address_window(range, |address, doc_id| {
-                        if candidates.selected(address)
-                            && allowed.as_ref().is_none_or(|mask| mask.selected(address))
-                        {
+                        let row = (address - start) as usize;
+                        if scratch.candidates[row] {
                             has_candidates = true;
-                            scratch.source_lengths[(address - start) as usize] +=
-                                u64::from(lengths.exact(doc_id));
+                            scratch.source_lengths[row] += u64::from(lengths.exact(doc_id));
                         }
                     })?;
                     if has_candidates {
@@ -296,16 +300,15 @@ pub async fn combined_fields_score_window_admitted(
                     };
                     let range = window.clone();
                     let projection = projection.clone();
-                    let allowed = index.allowed_rows().cloned();
-                    let candidates = mask.clone();
                     scratch = spawn_cpu(move || {
                         for (doc_id, frequency, _) in posting.iter() {
                             if let Some(address) = projection.address(DocId::new(doc_id))
                                 && range.contains(&address)
-                                && candidates.selected(address)
-                                && allowed.as_ref().is_none_or(|mask| mask.selected(address))
                             {
                                 let row = (address - start) as usize;
+                                if !scratch.candidates[row] {
+                                    continue;
+                                }
                                 let cell = &mut scratch.frequencies[row * term_count + ordinal];
                                 cell.frequency += weight * frequency as f32;
                                 cell.present = true;

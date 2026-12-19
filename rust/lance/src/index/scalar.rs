@@ -70,7 +70,7 @@ use lance_index::scalar::btree::BTREE_LOOKUP_NAME;
 use lance_index::scalar::inverted::builder::resolve_num_workers;
 use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_index::scalar::inverted::{
-    DocumentGranularity, FtsSearchMemory, InvertedIndex, METADATA_FILE,
+    DocumentGranularity, FtsSearchMemory, InvertedIndex, METADATA_FILE, reserve_bytes,
 };
 use lance_index::scalar::label_list::{
     LABEL_LIST_NULLS_METADATA_KEY, LABEL_LIST_NULLS_MIN_VERSION,
@@ -89,6 +89,7 @@ use lance_index::scalar::{
 };
 use lance_index::{Index, IndexCriteria, IndexType};
 use lance_io::scheduler::SchedulerConfig;
+use lance_table::feature_flags::CoveringContract;
 use lance_table::format::{Fragment, IndexMetadata};
 use log::info;
 use prost::Message;
@@ -1431,48 +1432,232 @@ pub async fn open_inverted_index_admitted(
     segment: &IndexMetadata,
     memory: Arc<FtsSearchMemory>,
 ) -> Result<Arc<InvertedIndex>> {
-    let field = inverted::resolve_fts_field(dataset.schema(), column, DocumentGranularity::Row)?;
-    let indices = super::loading::load_all_indices(dataset).await?;
-    let stored = indices
-        .iter()
-        .find(|index| index.uuid == segment.uuid)
-        .ok_or_else(|| Error::index(format!("Index {} not found", segment.uuid)))?;
-    if input_field_ids(stored)?.as_ref() != [field.final_field_id]
-        || !stored.index_details.as_ref().is_some_and(|details| {
-            is_inverted_details_type(&details.type_url) && stored.results_are_row_addrs()
-        })
-    {
-        return Err(Error::backpressure(
-            "admitted FTS requires a native row-address index for the requested field",
-        ));
-    }
-    let coverage = stored.fragment_bitmap.as_ref();
-    if dataset.staged_indices.is_some()
-        || !stored.local_fragment_aliases.is_empty()
-        || coverage != segment.fragment_bitmap.as_ref()
-        || coverage
-            .is_none_or(|bitmap| bitmap.is_empty() || !bitmap.is_subset(dataset.fragment_bitmap()))
-        || indices
-            .iter()
-            .any(|index| index.name == lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME)
-        || dataset
-            .fragments()
-            .iter()
-            .any(|fragment| fragment.deletion_file.is_some() || !fragment.overlays.is_empty())
-    {
-        return Err(Error::backpressure(
-            "admitted FTS requires committed coverage without overlays, deletions or remapping",
-        ));
-    }
-    let store = LanceIndexStore::from_dataset_for_existing(dataset, stored)
+    AdmittedFtsSnapshot::open(dataset, memory)
         .await?
-        .with_payload_read_budget(memory);
-    let cache = lance_core::cache::LanceCache::no_cache();
-    let index = InvertedIndex::load(Arc::new(store), None, &cache).await?;
-    if index.params().get_document_granularity() != DocumentGranularity::Row {
-        return Err(Error::backpressure("admitted FTS requires row documents"));
+        .open_segment(column, segment)
+        .await
+}
+
+/// A query-owned view of the raw index listing of an already-open dataset.
+/// Reuse it across the segments and columns that contribute to one FTS query.
+#[doc(hidden)]
+pub struct AdmittedFtsSnapshot<'a> {
+    dataset: &'a Dataset,
+    memory: Arc<FtsSearchMemory>,
+    indices: lance_table_runtime::AdmittedIndexSection,
+}
+
+/// The complete selected segment roster for one column of a pinned snapshot.
+#[doc(hidden)]
+pub struct AdmittedFtsColumn {
+    segments: Vec<IndexMetadata>,
+    _memory: datafusion::execution::memory_pool::MemoryReservation,
+}
+
+impl AdmittedFtsColumn {
+    pub fn segments(&self) -> &[IndexMetadata] {
+        &self.segments
     }
-    Ok(index)
+}
+
+impl<'a> AdmittedFtsSnapshot<'a> {
+    /// Verify the manifest generation and admit its raw index section before
+    /// selecting or opening native FTS segment files.
+    pub async fn open(dataset: &'a Dataset, memory: Arc<FtsSearchMemory>) -> Result<Self> {
+        if dataset.staged_indices.is_some()
+            || dataset
+                .fragments()
+                .iter()
+                .any(|fragment| fragment.deletion_file.is_some() || !fragment.overlays.is_empty())
+        {
+            return Err(Error::backpressure(
+                "admitted FTS requires committed coverage without overlays or deletions",
+            ));
+        }
+        let snapshot = dataset.manifest();
+        let location = dataset.manifest_location();
+        if location.version != snapshot.version {
+            return Err(Error::backpressure(
+                "admitted FTS requires the selected manifest version",
+            ));
+        }
+        let position = snapshot
+            .index_section
+            .ok_or_else(|| Error::index("dataset snapshot has no index metadata"))?;
+        let object_store = dataset.object_store(None).await?;
+        let section = lance_table_runtime::AdmittedIndexSection::open(
+            &object_store,
+            location,
+            position,
+            memory.as_ref(),
+        )
+        .await?;
+        Ok(Self {
+            dataset,
+            memory,
+            indices: section,
+        })
+    }
+
+    /// Resolve one unambiguous, fully covered native index directly from the
+    /// admitted listing. Preserve its committed segment order for scoring.
+    pub fn select_column(&self, column: &str) -> Result<AdmittedFtsColumn> {
+        let field =
+            inverted::resolve_fts_field(self.dataset.schema(), column, DocumentGranularity::Row)?;
+        let memory = self.memory.reservation();
+        let mut segments = Vec::<IndexMetadata>::new();
+        self.indices.visit_fts_entries(
+            field.final_field_id,
+            is_inverted_details_type,
+            |entry, bytes| {
+                // Include vector growth with the old and new element storage live.
+                let bytes = usize::try_from(bytes)
+                    .ok()
+                    .and_then(|bytes| bytes.checked_add(4 * size_of::<IndexMetadata>()))
+                    .ok_or_else(|| {
+                        Error::backpressure("FTS index roster exceeds its size bound")
+                    })?;
+                reserve_bytes(Some(&memory), bytes)?;
+                let stored = self.decode_segment(entry, field.final_field_id)?;
+                if segments
+                    .first()
+                    .is_some_and(|first| stored.name != first.name)
+                    || segments.iter().any(|segment| stored.uuid == segment.uuid)
+                {
+                    return Err(Error::backpressure(
+                        "admitted FTS requires a single native index per query column",
+                    ));
+                }
+                segments.push(stored);
+                Ok(())
+            },
+        )?;
+        if segments.is_empty() {
+            return Err(Error::backpressure(
+                "admitted FTS requires a native index for each query column",
+            ));
+        }
+        self.validate_complete_coverage(&segments)?;
+        Ok(AdmittedFtsColumn {
+            segments,
+            _memory: memory,
+        })
+    }
+
+    /// Validate the coordinator's indexed-only source assignment for one
+    /// column before starting corpus statistics. With disjoint subsets, the
+    /// total cardinality proves coverage without allocating a bitmap union.
+    pub fn validate_complete_coverage(&self, segments: &[IndexMetadata]) -> Result<()> {
+        let live = self.dataset.fragment_bitmap();
+        let mut covered = 0_u64;
+        for (ordinal, segment) in segments.iter().enumerate() {
+            let bitmap = segment.fragment_bitmap.as_ref().ok_or_else(|| {
+                Error::backpressure("admitted FTS requires committed fragment coverage")
+            })?;
+            if bitmap.is_empty()
+                || !bitmap.is_subset(live)
+                || segments[..ordinal].iter().any(|previous| {
+                    previous
+                        .fragment_bitmap
+                        .as_ref()
+                        .is_some_and(|other| !bitmap.is_disjoint(other))
+                })
+            {
+                return Err(Error::backpressure(
+                    "admitted FTS requires disjoint live index coverage",
+                ));
+            }
+            covered += bitmap.len();
+        }
+        if covered != live.len() {
+            return Err(Error::backpressure(
+                "admitted FTS requires indexed coverage for every pinned fragment",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Admit just the selected committed segment and keep its file roster
+    /// charged for as long as the physical index remains live.
+    pub async fn open_segment(
+        &self,
+        column: &str,
+        segment: &IndexMetadata,
+    ) -> Result<Arc<InvertedIndex>> {
+        let coverage = segment.fragment_bitmap.as_ref().ok_or_else(|| {
+            Error::backpressure("admitted FTS requires committed fragment coverage")
+        })?;
+        self.open_index(column, segment.uuid, coverage).await
+    }
+
+    /// Bind a subordinate scoring window to the coordinator's selected UUID
+    /// and fragment coverage using only the verified raw snapshot listing.
+    pub async fn open_index(
+        &self,
+        column: &str,
+        uuid: Uuid,
+        expected_coverage: &roaring::RoaringBitmap,
+    ) -> Result<Arc<InvertedIndex>> {
+        let dataset = self.dataset;
+        let (entry, bytes) = self
+            .indices
+            .fts_entry(uuid)?
+            .ok_or_else(|| Error::index(format!("Index {uuid} not found")))?;
+        let roster_memory = self.memory.reservation();
+        let bytes = usize::try_from(bytes)
+            .map_err(|_| Error::backpressure("FTS manifest index workspace exceeds usize"))?;
+        reserve_bytes(Some(&roster_memory), bytes)?;
+        let field =
+            inverted::resolve_fts_field(dataset.schema(), column, DocumentGranularity::Row)?;
+        let stored = self.decode_segment(entry, field.final_field_id)?;
+        let coverage = stored.fragment_bitmap.as_ref();
+        if stored.uuid != uuid
+            || coverage != Some(expected_coverage)
+            || coverage.is_none_or(|bitmap| {
+                bitmap.is_empty() || !bitmap.is_subset(dataset.fragment_bitmap())
+            })
+        {
+            return Err(Error::backpressure(
+                "admitted FTS requires committed coverage without overlays, deletions or remapping",
+            ));
+        }
+        let store = LanceIndexStore::from_dataset_for_existing(dataset, &stored)
+            .await?
+            .with_payload_read_budget(self.memory.clone())
+            .with_admitted_file_roster(roster_memory);
+        let cache = lance_core::cache::LanceCache::no_cache();
+        let index = InvertedIndex::load(Arc::new(store), None, &cache).await?;
+        if index.params().get_document_granularity() != DocumentGranularity::Row {
+            return Err(Error::backpressure("admitted FTS requires row documents"));
+        }
+        Ok(index)
+    }
+
+    fn decode_segment(&self, entry: &[u8], field_id: i32) -> Result<IndexMetadata> {
+        let proto = lance_table::format::pb::IndexMetadata::decode(entry)?;
+        if proto.base_id.is_some()
+            || !proto.local_fragment_aliases.is_empty()
+            || !proto.covering_fields.is_empty()
+        {
+            return Err(Error::backpressure(
+                "admitted FTS requires primary-base index files with native row addresses and no covering fields",
+            ));
+        }
+        let stored = IndexMetadata::from_manifest_proto(
+            proto,
+            CoveringContract::of(self.dataset.manifest()),
+        )?;
+        if input_field_ids(&stored)?.as_ref() != [field_id]
+            || !stored.index_details.as_ref().is_some_and(|details| {
+                is_inverted_details_type(&details.type_url) && stored.results_are_row_addrs()
+            })
+        {
+            return Err(Error::backpressure(
+                "admitted FTS requires a native row-address index for the requested field",
+            ));
+        }
+        Ok(stored)
+    }
 }
 
 /// Open a committed FTS [`InvertedIndex`] segment for query execution,

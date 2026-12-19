@@ -29,6 +29,7 @@ use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
 
 use crate::FtsPrewarmDocumentStatus;
+use crate::scalar::lance_format::index_payload_budget;
 use crate::scalar::{IndexReader, IndexStore, OldIndexDataFilter, RowIdRemapper};
 
 use super::index::{
@@ -129,12 +130,22 @@ impl CacheKey for DocRowIdsKey {
 }
 
 /// Exact document lengths plus the optional quantized scoring representation.
-#[derive(Debug)]
 pub(super) struct DocLengths {
     values: ScalarBuffer<u32>,
     total_tokens: u64,
     quantized_scoring: bool,
     norms: OnceLock<Box<[u8]>>,
+    admitted_norms: Option<Box<dyn Send + Sync>>,
+}
+
+impl std::fmt::Debug for DocLengths {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DocLengths")
+            .field("num_docs", &self.values.len())
+            .field("total_tokens", &self.total_tokens)
+            .field("quantized_scoring", &self.quantized_scoring)
+            .finish()
+    }
 }
 
 impl DeepSizeOf for DocLengths {
@@ -185,6 +196,7 @@ impl DocLengths {
             total_tokens,
             quantized_scoring,
             norms: OnceLock::new(),
+            admitted_norms: None,
         })
     }
 
@@ -210,7 +222,11 @@ impl DocLengths {
             Arc::as_ptr(self) as usize,
             2 * size_of::<usize>() + size_of::<Self>()
             // This shared slot can be populated by scoring on any clone.
-            + if self.quantized_scoring { self.values.len() } else { 0 },
+            + if self.quantized_scoring && self.admitted_norms.is_none() {
+                self.values.len()
+            } else {
+                0
+            },
         );
         memory.pin_lengths(allocations)
     }
@@ -2339,13 +2355,24 @@ impl PartitionDocuments {
                 format!("{NUM_TOKEN_COL} contains null values"),
             ));
         }
-        Ok(Arc::new(DocLengths::try_new(
+        let mut lengths = DocLengths::try_new(
             column.values().clone(),
             self.num_docs,
             self.persisted_total_tokens,
             self.quantized_scoring,
             &self.path,
-        )?))
+        )?;
+        if self.quantized_scoring
+            && let Some(budget) = index_payload_budget(self.store.as_ref())
+        {
+            // The lengths cell survives the scoring caller. The quantized
+            // backing stays admitted until the last owner drops the cell.
+            let bytes = (self.num_docs as u64)
+                .checked_mul(2)
+                .ok_or_else(|| Error::backpressure("FTS document norms exceed their size bound"))?;
+            lengths.admitted_norms = Some(budget.reserve(bytes)?);
+        }
+        Ok(Arc::new(lengths))
     }
 
     #[cfg(test)]

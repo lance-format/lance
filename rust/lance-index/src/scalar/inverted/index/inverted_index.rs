@@ -4,7 +4,8 @@
 use super::*;
 use crate::scalar::RowAddrTranslatorRef;
 use crate::scalar::inverted::documents::DocumentRemapping;
-use crate::scalar::lance_format::index_payload_budget;
+use crate::scalar::inverted::search_memory::{FtsSearchMemory, reserve_bytes};
+use crate::scalar::lance_format::{admitted_index_path_len, index_payload_budget};
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_index_core::metrics::{IndexTiming, LocalMetricsCollector};
@@ -46,6 +47,15 @@ pub struct InvertedIndex {
     /// [`INVERTED_ROW_ADDR_DOMAIN_VERSION`]). See
     /// [`ScalarIndex::results_are_row_addresses`].
     pub(super) results_are_row_addresses: bool,
+    _admitted_settings: Option<Arc<dyn Send + Sync>>,
+}
+
+struct IndexOpenSettings {
+    params: InvertedIndexParams,
+    partitions: Vec<u64>,
+    token_set_format: TokenSetFormat,
+    format_version: InvertedListFormatVersion,
+    admission: Option<Arc<dyn Send + Sync>>,
 }
 
 enum InvertedLoadRemapping {
@@ -255,6 +265,35 @@ impl InvertedIndex {
 
     pub fn tokenizer(&self) -> Box<dyn LanceTokenizer> {
         self.tokenizer.clone()
+    }
+
+    /// Tokenize one exact plain-text query with the index's own analyzer.
+    /// Retain the returned reservation with the tokens, including when they
+    /// are moved to a prepared scorer or shared across physical row windows.
+    #[doc(hidden)]
+    pub fn tokenize_exact_admitted(
+        &self,
+        text: &str,
+        memory: &FtsSearchMemory,
+    ) -> Result<(Tokens, datafusion_execution::memory_pool::MemoryReservation)> {
+        self.validate_admitted_row_documents(memory)?;
+        if self._admitted_settings.is_none() {
+            return Err(Error::backpressure(
+                "FTS analyzer settings were not admitted",
+            ));
+        }
+        // The admitted analyzers emit one token per source word. Allow for
+        // tokenizer cloning, transient normalization and stemmer scratch,
+        // token strings and simultaneous old/new position and group arrays.
+        let bytes = text
+            .len()
+            .checked_mul(512)
+            .and_then(|bytes| bytes.checked_add(32 * 1024))
+            .ok_or_else(|| Error::backpressure("FTS tokenizer workspace exceeds its size bound"))?;
+        let lease = memory.reservation();
+        reserve_bytes(Some(&lease), bytes)?;
+        let tokens = try_collect_query_tokens(text, &mut self.tokenizer())?;
+        Ok((tokens, lease))
     }
 
     /// Get the configured tokenizer with the query syntax for the requested fuzziness.
@@ -481,6 +520,75 @@ impl MergeCompatibility {
 }
 
 impl InvertedIndex {
+    fn read_open_settings(
+        reader: &dyn IndexReader,
+        store: &dyn IndexStore,
+        requested: Option<Arc<[u64]>>,
+    ) -> Result<IndexOpenSettings> {
+        let metadata = &reader.schema().metadata;
+        let params = metadata
+            .get("params")
+            .ok_or_else(|| Error::index("params not found in metadata"))?;
+        let partitions = metadata
+            .get("partitions")
+            .ok_or_else(|| Error::index("partitions not found in metadata"))?;
+        let admission = if let Some(budget) = index_payload_budget(store) {
+            let overflows = || Error::backpressure("FTS index settings exceed their size bound");
+            let partitions_count = partitions.bytes().filter(|byte| *byte == b',').count() + 1;
+            // Include decoded JSON strings and vectors, the simple text
+            // analyzer and built-in English stop-word table, and the limited
+            // per-partition owners that are not stored in file read leases.
+            let partition_bytes = (admitted_index_path_len(store) as u64)
+                .checked_mul(12)
+                .and_then(|bytes| bytes.checked_add(8192))
+                .ok_or_else(overflows)?;
+            let workspace = (params.len() as u64)
+                .checked_mul(96)
+                .and_then(|bytes| bytes.checked_add(128 * 1024))
+                .and_then(|bytes| {
+                    bytes.checked_add((partitions_count as u64).checked_mul(partition_bytes)?)
+                })
+                .and_then(|bytes| {
+                    bytes.checked_add(
+                        (requested.as_deref().map_or(0, <[u64]>::len) as u64).checked_mul(64)?,
+                    )
+                })
+                .ok_or_else(overflows)?;
+            Some(Arc::from(budget.reserve(workspace)?))
+        } else {
+            None
+        };
+        let params: InvertedIndexParams = serde_json::from_str(params)?;
+        if admission.is_some()
+            && (!matches!(
+                params.base_tokenizer.as_str(),
+                "simple" | "whitespace" | "raw"
+            ) || !matches!(params.lance_tokenizer.as_deref(), None | Some("text"))
+                || params.language != super::super::tokenizer::Language::English
+                || params.custom_stop_words.is_some()
+                || params.max_token_length.is_none_or(|length| length > 256))
+        {
+            return Err(Error::backpressure(
+                "admitted FTS requires a bounded plain-text analyzer",
+            ));
+        }
+        let partitions: Vec<u64> = serde_json::from_str(partitions)?;
+        let partitions = Self::select_requested_partitions(partitions, requested)?;
+        let token_set_format = metadata
+            .get(TOKEN_SET_FORMAT_KEY)
+            .map(|name| TokenSetFormat::from_str(name))
+            .transpose()?
+            .unwrap_or(TokenSetFormat::Arrow);
+        let format_version = parse_format_version_from_metadata(metadata)?;
+        Ok(IndexOpenSettings {
+            params,
+            partitions,
+            token_set_format,
+            format_version,
+            admission,
+        })
+    }
+
     async fn read_deleted_fragments(
         reader: &dyn IndexReader,
         admitted: bool,
@@ -613,6 +721,7 @@ impl InvertedIndex {
             deleted_fragments: self.deleted_fragments.clone(),
             allowed_rows: self.allowed_rows.clone(),
             results_are_row_addresses: self.results_are_row_addresses,
+            _admitted_settings: self._admitted_settings.clone(),
         }))
     }
 
@@ -682,6 +791,7 @@ impl InvertedIndex {
             document_projections_resident: Arc::new(AtomicBool::new(false)),
             deleted_fragments: RoaringBitmap::new(),
             allowed_rows: None,
+            _admitted_settings: None,
             // This ancient (pre-partitioned, no `metadata.lance`) format
             // predates the row-address-domain migration entirely.
             results_are_row_addresses: false,
@@ -756,6 +866,7 @@ impl InvertedIndex {
             document_projections_resident: Arc::new(AtomicBool::new(false)),
             deleted_fragments: RoaringBitmap::new(),
             allowed_rows: None,
+            _admitted_settings: None,
             // This ancient (pre-partitioned, no `metadata.lance`) format
             // predates the row-address-domain migration entirely.
             results_are_row_addresses: false,
@@ -985,29 +1096,17 @@ impl InvertedIndex {
 
         match store.open_index_file(METADATA_FILE).await {
             Ok(reader) => {
-                let params = reader
-                    .schema()
-                    .metadata
-                    .get("params")
-                    .ok_or(Error::index("params not found in metadata".to_owned()))?;
-                let mut params = serde_json::from_str::<InvertedIndexParams>(params)?;
-                let partitions = reader
-                    .schema()
-                    .metadata
-                    .get("partitions")
-                    .ok_or(Error::index("partitions not found in metadata".to_owned()))?;
-                let partitions: Vec<u64> = serde_json::from_str(partitions)?;
-                let partitions =
-                    Self::select_requested_partitions(partitions, requested_partitions)?;
-                let token_set_format = reader
-                    .schema()
-                    .metadata
-                    .get(TOKEN_SET_FORMAT_KEY)
-                    .map(|name| TokenSetFormat::from_str(name))
-                    .transpose()?
-                    .unwrap_or(TokenSetFormat::Arrow);
-                let format_version = parse_format_version_from_metadata(&reader.schema().metadata)?;
-
+                let IndexOpenSettings {
+                    mut params,
+                    partitions,
+                    token_set_format,
+                    format_version,
+                    admission,
+                } = Self::read_open_settings(
+                    reader.as_ref(),
+                    store.as_ref(),
+                    requested_partitions,
+                )?;
                 let deleted_fragments =
                     Self::read_deleted_fragments(reader.as_ref(), admitted).await?;
 
@@ -1071,6 +1170,7 @@ impl InvertedIndex {
                     deleted_fragments,
                     allowed_rows: None,
                     results_are_row_addresses,
+                    _admitted_settings: admission,
                 }))
             }
             Err(metadata_error) if admitted => Err(metadata_error),
@@ -1131,29 +1231,17 @@ impl InvertedIndex {
 
         match store.open_index_file(METADATA_FILE).await {
             Ok(reader) => {
-                let params = reader
-                    .schema()
-                    .metadata
-                    .get("params")
-                    .ok_or(Error::index("params not found in metadata".to_owned()))?;
-                let mut params = serde_json::from_str::<InvertedIndexParams>(params)?;
-                let partitions = reader
-                    .schema()
-                    .metadata
-                    .get("partitions")
-                    .ok_or(Error::index("partitions not found in metadata".to_owned()))?;
-                let partitions: Vec<u64> = serde_json::from_str(partitions)?;
-                let partitions =
-                    Self::select_requested_partitions(partitions, requested_partitions)?;
-                let token_set_format = reader
-                    .schema()
-                    .metadata
-                    .get(TOKEN_SET_FORMAT_KEY)
-                    .map(|name| TokenSetFormat::from_str(name))
-                    .transpose()?
-                    .unwrap_or(TokenSetFormat::Arrow);
-                let format_version = parse_format_version_from_metadata(&reader.schema().metadata)?;
-
+                let IndexOpenSettings {
+                    mut params,
+                    partitions,
+                    token_set_format,
+                    format_version,
+                    admission,
+                } = Self::read_open_settings(
+                    reader.as_ref(),
+                    store.as_ref(),
+                    requested_partitions,
+                )?;
                 let deleted_fragments =
                     Self::read_deleted_fragments(reader.as_ref(), admitted).await?;
 
@@ -1217,6 +1305,7 @@ impl InvertedIndex {
                     deleted_fragments,
                     allowed_rows: None,
                     results_are_row_addresses,
+                    _admitted_settings: admission,
                 }))
             }
             Err(metadata_error) if admitted => Err(metadata_error),

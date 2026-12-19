@@ -7,7 +7,8 @@ use crate::scalar::inverted::search_memory::{
     FtsSearchMemory, FtsSearchResults, reserve_bytes, reserve_heap,
 };
 use crate::scalar::lance_format::index_payload_budget;
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion_execution::memory_pool::{MemoryPool, MemoryReservation};
+use lance_core::utils::address::RowAddress;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 async fn acquire_opt_permit(permits: &Option<Arc<Semaphore>>) -> Option<OwnedSemaphorePermit> {
@@ -23,6 +24,27 @@ async fn acquire_opt_permit(permits: &Option<Arc<Semaphore>>) -> Option<OwnedSem
 }
 
 const LANCE_FTS_REUSE_PREPARED_SCORER_ENV: &str = "LANCE_FTS_REUSE_PREPARED_SCORER";
+
+struct WindowPreFilter(Arc<RowAddrMask>);
+
+#[async_trait::async_trait]
+impl PreFilter for WindowPreFilter {
+    async fn wait_for_ready(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn is_empty(&self) -> bool {
+        false
+    }
+
+    fn mask(&self) -> Arc<RowAddrMask> {
+        self.0.clone()
+    }
+
+    fn filter_row_ids<'a>(&self, row_ids: Box<dyn Iterator<Item = &'a u64> + 'a>) -> Vec<u64> {
+        self.0.selected_indices(row_ids)
+    }
+}
 
 /// Segment BM25 statistics read without I/O, with the dictionary lookups they
 /// were derived from.
@@ -457,6 +479,7 @@ impl InvertedIndex {
                 }
             }
         }
+        let _ = self.corpus_stats.set((total_tokens, num_docs));
         Ok((total_tokens, num_docs))
     }
 
@@ -741,6 +764,21 @@ impl InvertedIndex {
     ) -> Result<(u64, usize)> {
         self.corpus_stats
             .get_or_try_init(|| async {
+                if let Some(budget) = index_payload_budget(self.store.as_ref()) {
+                    self.validate_admitted_row_documents(budget)?;
+                    let mut total_tokens = 0_u64;
+                    let mut num_docs = 0_usize;
+                    for partition in &self.partitions {
+                        let stats = partition.docs.stats_with_io_stats(io_stats.clone()).await?;
+                        total_tokens = total_tokens
+                            .checked_add(stats.total_tokens)
+                            .ok_or_else(|| Error::index("FTS corpus token count overflows u64"))?;
+                        num_docs = num_docs.checked_add(stats.num_docs).ok_or_else(|| {
+                            Error::index("FTS corpus document count overflows usize")
+                        })?;
+                    }
+                    return Ok((total_tokens, num_docs));
+                }
                 let io_parallelism = self.store.io_parallelism().max(1);
                 let futures = self
                     .partitions
@@ -1162,6 +1200,75 @@ impl InvertedIndex {
         .map(|results| results.rows)
     }
 
+    /// Produce all exact Match/Phrase scores in one pinned physical window.
+    /// Use the same prepared corpus statistics when the window moves between
+    /// workers. The bound is the window's cardinality, including ties, so no
+    /// result is lost before the parent combines its clauses.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn bm25_score_window_admitted(
+        &self,
+        prepared: &PreparedBm25Query,
+        params: &FtsSearchParams,
+        operator: Operator,
+        boost: f32,
+        window: Range<u64>,
+        mask: &RowAddrMask,
+        metrics: Arc<dyn MetricsCollector>,
+        pool: Arc<dyn MemoryPool>,
+        memory: Arc<FtsSearchMemory>,
+    ) -> Result<FtsSearchResults<(u64, f32)>> {
+        if window.start > window.end
+            || (!window.is_empty()
+                && RowAddress::from(window.start).fragment_id()
+                    != RowAddress::from(window.end - 1).fragment_id())
+        {
+            return Err(Error::invalid_input(
+                "FTS requires one physical fragment window",
+            ));
+        }
+        if params.limit.is_some() || params.wand_factor != 1.0 || params.expands_vocabulary() {
+            return Err(Error::invalid_input(
+                "FTS window requires exact prepared terms and no leaf limit",
+            ));
+        }
+        self.validate_admitted_row_documents(memory.as_ref())?;
+        if self.allowed_rows().is_some() {
+            return Err(Error::backpressure(
+                "admitted FTS windows require native segment ownership",
+            ));
+        }
+        let rows = usize::try_from(window.end - window.start)
+            .map_err(|_| Error::backpressure("FTS row window does not fit in usize"))?;
+        if rows == 0 || prepared.tokens().is_empty() {
+            return Ok(FtsSearchResults::new(Some(memory.as_ref())));
+        }
+        let workspace = rows
+            .checked_mul(8)
+            .and_then(|bytes| bytes.checked_add(8192))
+            .ok_or_else(|| Error::backpressure("FTS row mask exceeds its size bound"))?;
+        let lease = memory.reservation();
+        reserve_bytes(Some(&lease), workspace)?;
+        let allowed = window.filter(|&address| mask.selected(address)).collect();
+        let filter = Arc::new(WindowPreFilter(Arc::new(RowAddrMask::from_allowed(
+            allowed,
+        ))));
+        let prepared = Arc::new(prepared.clone().with_input_reservation(lease));
+        self.bm25_search_prepared_after_with_memory(
+            prepared,
+            Arc::new(params.clone().with_limit(Some(rows))),
+            operator,
+            filter,
+            metrics,
+            None,
+            boost,
+            None,
+            Some(pool),
+            Some(memory),
+        )
+        .await
+    }
+
     /// Execute a cursor search with shared posting and scoring accounting.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
@@ -1350,7 +1457,7 @@ impl InvertedIndex {
             .term_ids()
             .and_then(|term_ids| term_ids.for_segment(self, tokens.len()));
         self.bm25_search_modern_after(
-            tokens,
+            prepared.clone(),
             params,
             operator,
             mask,
@@ -1372,7 +1479,7 @@ impl InvertedIndex {
     #[allow(clippy::too_many_arguments)]
     async fn bm25_search_modern_after<T: Send>(
         &self,
-        tokens: Arc<Tokens>,
+        prepared: Arc<PreparedBm25Query>,
         params: Arc<FtsSearchParams>,
         operator: Operator,
         mask: Arc<RowAddrMask>,
@@ -1388,7 +1495,9 @@ impl InvertedIndex {
         memory: Option<Arc<FtsSearchMemory>>,
         mut output: impl FnMut(ScoredDoc, u64) -> T + Send,
     ) -> Result<FtsSearchResults<T>> {
+        let tokens = prepared.tokens();
         let stable_order = stable_resolver.is_some();
+        let strict = index_payload_budget(self.store.as_ref()).is_some();
         let impact_shared_threshold = Arc::new(AtomicU32::new(f32::NEG_INFINITY.to_bits()));
         let shared_norm_addends = SharedNormAddends::default();
         let is_phrase_query = params.phrase_slop.is_some();
@@ -1426,6 +1535,7 @@ impl InvertedIndex {
         let mut parts = stream::iter(searched_partitions)
             .chunks(chunk_size)
             .map(|chunk| {
+                let prepared = prepared.clone();
                 let tokens = tokens.clone();
                 let params = params.clone();
                 let mask = mask.clone();
@@ -1462,7 +1572,10 @@ impl InvertedIndex {
                             if mask.max_len() == Some(0) {
                                 return Result::Ok(None);
                             }
-                            let materialize_selected = operator == Operator::Or
+                            // The admitted path uses the exact address mask
+                            // without a retained reverse-lookup permutation.
+                            let materialize_selected = !strict
+                                && operator == Operator::Or
                                 && mask.max_len().is_some_and(|selected| {
                                     u128::from(selected).saturating_mul(100)
                                         <= u128::from(*FLAT_SEARCH_PERCENT_THRESHOLD)
@@ -1598,6 +1711,7 @@ impl InvertedIndex {
                                 )
                         },
                         move |loaded| {
+                            let _prepared = &prepared;
                             let mut results =
                                 FtsSearchResults::with_capacity(loaded.len(), memory.as_deref())?;
                             for (
@@ -1637,13 +1751,12 @@ impl InvertedIndex {
                                     Arc::new(AtomicU32::new(f32::NEG_INFINITY.to_bits()))
                                 };
                                 let wand_scorer = exact_wand_score.then(|| impact_scorer.clone());
-                                let idf_by_position =
-                                    idf_by_position(&postings, impact_scorer.as_ref());
                                 let idf_memory =
                                     memory.as_deref().map(FtsSearchMemory::reservation);
-                                reserve_bytes(
+                                let idf_by_position = idf_by_position(
+                                    &postings,
+                                    impact_scorer.as_ref(),
                                     idf_memory.as_ref(),
-                                    idf_by_position.capacity() * size_of::<f32>(),
                                 )?;
                                 let candidate_memory =
                                     memory.as_deref().map(FtsSearchMemory::reservation);
@@ -2025,7 +2138,7 @@ impl InvertedIndex {
                                 boost: *boost,
                             });
                             let idf_by_position =
-                                idf_by_position(&postings, impact_scorer.as_ref());
+                                idf_by_position(&postings, impact_scorer.as_ref(), None)?;
                             let candidates = part.bm25_search_legacy(
                                 docs.as_ref(),
                                 params.as_ref(),
@@ -2377,13 +2490,12 @@ impl InvertedIndex {
                                     Arc::new(AtomicU32::new(f32::NEG_INFINITY.to_bits()))
                                 };
                                 let wand_scorer = use_global_scorer.then(|| impact_scorer.clone());
-                                let idf_by_position =
-                                    idf_by_position(&postings, impact_scorer.as_ref());
                                 let idf_memory =
                                     memory.as_deref().map(FtsSearchMemory::reservation);
-                                reserve_bytes(
+                                let idf_by_position = idf_by_position(
+                                    &postings,
+                                    impact_scorer.as_ref(),
                                     idf_memory.as_ref(),
-                                    idf_by_position.capacity() * size_of::<f32>(),
                                 )?;
                                 let candidate_memory =
                                     memory.as_deref().map(FtsSearchMemory::reservation);

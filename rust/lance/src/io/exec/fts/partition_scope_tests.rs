@@ -222,7 +222,7 @@ async fn admitted_pages_match_the_default_dataset_writer(#[case] positional: boo
     use lance_index::scalar::inverted::FtsSearchMemory;
 
     use crate::dataset::index::dataset_format_version;
-    use crate::index::scalar::open_inverted_index_admitted;
+    use crate::index::scalar::AdmittedFtsSnapshot;
 
     let (text, documents, second_offset, index_params) = if positional {
         (
@@ -245,9 +245,10 @@ async fn admitted_pages_match_the_default_dataset_writer(#[case] positional: boo
         )
     };
     let batch = record_batch!(("text", Utf8, documents)).unwrap();
+    let uri = format!("shared-memory://{}/table", Uuid::new_v4());
     let mut dataset = Dataset::write(
         RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
-        "memory://",
+        uri.as_str(),
         Some(WriteParams {
             enable_stable_row_ids: true,
             ..Default::default()
@@ -318,10 +319,47 @@ async fn admitted_pages_match_the_default_dataset_writer(#[case] positional: boo
     for (page_number, expected) in expected.iter().copied().map(Some).chain([None]).enumerate() {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
         let memory = FtsSearchMemory::for_pool(&pool).unwrap();
-        let index = open_inverted_index_admitted(&dataset, "text", segment, memory.clone())
+        let builder = crate::dataset::builder::DatasetBuilder::from_uri(dataset.uri())
+            .with_session(dataset.session())
+            .with_version(dataset.version().version);
+        let etag = dataset.manifest_location().e_tag.as_deref().unwrap();
+        if page_number == 0 {
+            let stale = builder
+                .clone()
+                .load_admitted_fts_snapshot("wrong-generation", memory.clone())
+                .await
+                .err()
+                .expect("the loader must reject the stale manifest generation");
+            assert!(
+                matches!(stale, lance_core::Error::RefConflict { .. }),
+                "{stale:?}"
+            );
+            assert_eq!(pool.reserved(), 0);
+        }
+        let cold = builder
+            .load_admitted_fts_snapshot(etag, memory.clone())
             .await
             .unwrap();
-        let tokens = try_collect_query_tokens(text, &mut index.tokenizer()).unwrap();
+        let snapshot = AdmittedFtsSnapshot::open(cold.dataset(), cold.memory().clone())
+            .await
+            .unwrap();
+        let binding = snapshot.select_column("text").unwrap();
+        let [selected] = binding.segments() else {
+            panic!("the admitted listing must select one segment");
+        };
+        assert_eq!(selected.uuid, segment.uuid);
+        if page_number == 0 {
+            assert!(
+                snapshot
+                    .validate_complete_coverage(&[segment.clone(), segment.clone()])
+                    .unwrap_err()
+                    .is_backpressure()
+            );
+        }
+        let index = snapshot.open_segment("text", selected).await.unwrap();
+        drop(binding);
+        drop(snapshot);
+        let (tokens, query_memory) = index.tokenize_exact_admitted(text, &memory).unwrap();
         let prepared = Arc::new(
             prepare_bm25_query_with_operator(
                 std::slice::from_ref(&index),
@@ -332,8 +370,31 @@ async fn admitted_pages_match_the_default_dataset_writer(#[case] positional: boo
                 None,
             )
             .await
-            .unwrap(),
+            .unwrap()
+            .with_input_reservation(query_memory),
         );
+        if page_number == 0 {
+            let (_, score) = expected.unwrap();
+            let window = index
+                .bm25_score_window_admitted(
+                    &prepared,
+                    &params.as_ref().clone().with_limit(None),
+                    operator,
+                    1.0,
+                    first_address + 1..first_address + second_offset + 1,
+                    &lance_select::RowAddrMask::all_rows(),
+                    Arc::new(NoOpMetricsCollector),
+                    pool.clone(),
+                    memory.clone(),
+                )
+                .await
+                .unwrap();
+            let [(address, actual_score)] = window.rows.as_slice() else {
+                panic!("the window must emit exactly one hit");
+            };
+            assert_eq!(*address, first_address + second_offset);
+            assert_eq!(actual_score.to_bits(), score.to_bits());
+        }
         let page = index
             .bm25_search_prepared_after_with_memory(
                 prepared,
@@ -362,7 +423,10 @@ async fn admitted_pages_match_the_default_dataset_writer(#[case] positional: boo
             }
             None => assert!(page.is_empty()),
         }
-        drop((page, index));
+        let retained_snapshot = cold.dataset().clone();
+        drop((page, index, cold));
+        assert!(pool.reserved() > 0);
+        drop(retained_snapshot);
         assert_eq!(pool.reserved(), 0);
 
         if page_number == 0 {

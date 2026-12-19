@@ -20,17 +20,25 @@ pub(in super::super) struct PartitionCandidates<C> {
 ///
 /// `scorer` must carry the query's final corpus statistics. Positions without
 /// a posting keep 0.0; no candidate reports a frequency for them.
-pub(super) fn idf_by_position(postings: &[PostingIterator], scorer: &MemBM25Scorer) -> Vec<f32> {
+pub(super) fn idf_by_position(
+    postings: &[PostingIterator],
+    scorer: &MemBM25Scorer,
+    memory: Option<&MemoryReservation>,
+) -> Result<Vec<f32>> {
     let num_positions = postings
         .iter()
         .map(|posting| posting.term_index() as usize + 1)
         .max()
         .unwrap_or_default();
+    let bytes = num_positions
+        .checked_mul(size_of::<f32>())
+        .ok_or_else(|| Error::backpressure("FTS scoring positions exceed their size bound"))?;
+    reserve_bytes(memory, bytes)?;
     let mut idf_by_position = vec![0.0_f32; num_positions];
     for posting in postings {
         idf_by_position[posting.term_index() as usize] = scorer.query_weight(posting.token());
     }
-    idf_by_position
+    Ok(idf_by_position)
 }
 
 pub(super) struct ModernSearchRequest<'a> {

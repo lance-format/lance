@@ -154,6 +154,13 @@ pub(crate) fn index_payload_budget(store: &dyn IndexStore) -> Option<&dyn Payloa
         .as_deref()
 }
 
+pub(crate) fn admitted_index_path_len(store: &dyn IndexStore) -> usize {
+    store
+        .as_any()
+        .downcast_ref::<LanceIndexStore>()
+        .map_or(0, |store| store.index_dir.as_ref().len())
+}
+
 type PrefetchPermitEntry = (Weak<dyn object_store::ObjectStore>, Weak<Semaphore>);
 
 fn prefetch_permits_for(inner: &Arc<dyn object_store::ObjectStore>) -> Arc<Semaphore> {
