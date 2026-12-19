@@ -848,8 +848,11 @@ feature. Readers are affected in two places:
   undecodable inline `CompositeOperation` does not prevent reading data.
 
 Conflict resolution between two `CompositeOperation`s is computed from the
-actions themselves. Between a `CompositeOperation` and any named operation it
-fails closed: the commit is rejected as a conflict rather than compared.
+actions themselves. A named operation can also be compared with a composite
+when its effects and dependencies are known. For example, a named `Append`
+and an append-only composite can both commit when their fragment allocations
+are compatible. A writer that cannot determine whether the operations are
+compatible must reject the commit.
 
 ## Conflict Resolution
 

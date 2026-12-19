@@ -32,9 +32,9 @@ pub use update::StagedUpdateBuilder;
 /// An experimental staged transaction committed as one dataset version.
 ///
 /// Supports appending, deleting, and updating rows against the staged table
-/// view built by preceding steps in the same transaction. Appends that have not
-/// been scanned can rebase over concurrent commits, though a concurrent legacy
-/// `Append` still conflicts until `CompositeOperation` rebases over it.
+/// view built by preceding steps in the same transaction. An append-only
+/// transaction that has not scanned the table can rebase over a compatible
+/// concurrent append, including a named `Append` operation.
 /// [`Self::scan`], [`Self::delete`], and [`Self::update`] pin or assert against
 /// read state where needed so concurrent commits cannot invalidate staged reads.
 /// A commit with no staged steps returns the base dataset and does not check for
