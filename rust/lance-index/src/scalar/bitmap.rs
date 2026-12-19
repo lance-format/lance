@@ -114,9 +114,36 @@ const MAX_ROWS_PER_CHUNK: usize = 2 * 1024;
 
 /// Bound the rows submitted together, independently of the size of their payload.
 const RANGE_READ_ROWS: usize = 512;
+/// Only take the batched path when a run can amortize planning and decoding.
+const MIN_IN_LIST_POSTING_RUN: usize = 8;
 /// Limit transient posting I/O and decode memory even with no user read budget.
 const POSTING_READ_BYTES: u64 = 128 * 1024 * 1024;
 const BITMAP_PROJECTION: &[&str] = &["bitmaps"];
+
+/// Partition sorted, unique misses into the exact ranges the reader can batch.
+fn posting_run_chunks(misses: &[usize]) -> impl Iterator<Item = &[usize]> {
+    misses
+        .chunk_by(|left, right| left.checked_add(1) == Some(*right))
+        .flat_map(|run| run.chunks(RANGE_READ_ROWS))
+}
+
+/// Return the largest batched run only if the entire mixed plan clearly wins.
+/// Charge two serial read waves per batch (offsets and payload) and one wave
+/// per available lane for point reads. This is a conservative comparison,
+/// not a latency prediction; ties keep the concurrent point path.
+fn in_list_batch_rows(misses: &[usize], parallelism: usize) -> Option<usize> {
+    let (mut batches, mut points, mut max_rows) = (0usize, 0usize, 0usize);
+    for run in posting_run_chunks(misses) {
+        if run.len() < MIN_IN_LIST_POSTING_RUN {
+            points += run.len();
+        } else {
+            batches += 1;
+            max_rows = max_rows.max(run.len());
+        }
+    }
+    let mixed_waves = batches.saturating_mul(2) + points.div_ceil(parallelism);
+    (max_rows != 0 && mixed_waves < misses.len().div_ceil(parallelism)).then_some(max_rows)
+}
 
 mod posting_union;
 use posting_union::{MAX_UNION_SCRATCH_BYTES, PostingUnion};
@@ -1056,6 +1083,52 @@ impl BitmapIndex {
         Ok(bitmap.into_owned())
     }
 
+    async fn load_in_list(
+        &self,
+        values: &dyn Array,
+        has_null: bool,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<RowAddrTreeMap> {
+        let mut offsets = (0..values.len())
+            .filter_map(|row| in_list_offset(&self.index_map, values, row).transpose())
+            .collect::<Result<Vec<_>>>()?;
+        // Reuse range decoding only for exact runs of physical posting offsets.
+        // Do not reuse the range result cache: equal endpoints can describe
+        // different IN sets. Explicitly budgeted reads retain their existing
+        // per-posting admission.
+        if offsets.len() >= MIN_IN_LIST_POSTING_RUN && metrics.read_budget().is_none() {
+            offsets.sort_unstable();
+            offsets.dedup();
+            if offsets
+                .chunk_by(|left, right| *left + 1 == *right)
+                .any(|run| run.len() >= MIN_IN_LIST_POSTING_RUN)
+            {
+                let parallelism =
+                    get_num_compute_intensive_cpus().min(self.store.io_parallelism().max(1));
+                let mut result = self
+                    .union_in_postings(&offsets, metrics, parallelism)
+                    .await?;
+                if has_null {
+                    result |= self.null_map.as_ref();
+                }
+                return Ok(result);
+            }
+        }
+
+        let mut bitmaps: Vec<_> =
+            stream::iter(offsets.into_iter().map(|offset| async move {
+                self.load_bitmap_at(offset, Some(metrics), true).await
+            }))
+            .buffer_unordered(get_num_compute_intensive_cpus())
+            .try_collect()
+            .await?;
+        if has_null && !self.null_map.is_empty() {
+            bitmaps.push(Held::unheld(self.null_map.clone()));
+        }
+        let bitmap_refs: Vec<_> = bitmaps.iter().map(|bitmap| bitmap.as_ref()).collect();
+        Ok(RowAddrTreeMap::union_all(&bitmap_refs))
+    }
+
     fn posting_range_plan(
         &self,
         file: &OpenedIndexFile,
@@ -1080,6 +1153,78 @@ impl BitmapIndex {
             },
             read_bytes.checked_add(union_scratch_bytes)?,
         ))
+    }
+
+    async fn union_in_postings(
+        &self,
+        offsets: &[usize],
+        metrics: &dyn MetricsCollector,
+        parallelism: usize,
+    ) -> Result<RowAddrTreeMap> {
+        let mut result = RowAddrTreeMap::default();
+        let mut misses = Vec::new();
+        let mut hits = Vec::new();
+        // Merge hits in bounded chunks, but keep one miss layout for the
+        // entire selection. Planning per chunk could waste point-read waves
+        // at chunk boundaries or choose many serial reads across the query.
+        for chunk in offsets.chunks(RANGE_READ_ROWS) {
+            for &row in chunk {
+                if let Some(value) = self
+                    .index_cache
+                    .get_with_key(&BitmapKey::try_new(row)?)
+                    .await
+                {
+                    metrics.record_index_cache_hit();
+                    hits.push(value);
+                } else {
+                    misses.push(row);
+                }
+            }
+            if !hits.is_empty() {
+                let refs: Vec<_> = hits.iter().map(Arc::as_ref).collect();
+                let merged = RowAddrTreeMap::union_all(&refs);
+                if result.is_empty() {
+                    result = merged;
+                } else {
+                    result |= merged;
+                }
+                hits.clear();
+            }
+        }
+
+        let plan = if let Some(rows) = in_list_batch_rows(&misses, parallelism) {
+            let reader = self.lazy_reader.opened().await?;
+            self.posting_range_plan(&reader, rows, metrics)
+                .map(|(plan, _)| plan)
+        } else {
+            None
+        };
+        let points = if let Some(plan) = plan {
+            let cache_enabled = self.index_cache.is_enabled();
+            let mut points = Vec::new();
+            for run in posting_run_chunks(&misses) {
+                if run.len() >= MIN_IN_LIST_POSTING_RUN
+                    && let [first, .., last] = run
+                {
+                    self.union_posting_run(
+                        *first..*last + 1,
+                        &plan,
+                        cache_enabled,
+                        metrics,
+                        &mut result,
+                    )
+                    .await?;
+                } else {
+                    points.extend_from_slice(run);
+                }
+            }
+            points
+        } else {
+            misses
+        };
+        self.union_point_postings(points, parallelism, metrics, &mut result)
+            .await?;
+        Ok(result)
     }
 
     async fn union_postings(
@@ -1131,51 +1276,83 @@ impl BitmapIndex {
                         );
                     }
                     if let Some(Some(plan)) = &batch_plan {
-                        let mut batches = plan
-                            .reader
-                            .read_posting_stream(*first..*last + 1, BITMAP_PROJECTION)
-                            .await?;
-                        let mut group = PostingUnion::new(plan.union_scratch_bytes);
-                        metrics.record_batch_read();
-                        for &row in run {
-                            let batch = batches.try_next().await?.ok_or_else(|| {
-                                Error::corrupt_file_named(
-                                    BITMAP_LOOKUP_NAME,
-                                    format!("bitmap range ended before row {row}"),
-                                )
-                            })?;
-                            let bitmap =
-                                Arc::new(self.remap_stored_bitmap(decode_posting(&batch)?).await?);
-                            if cache_enabled {
-                                self.index_cache
-                                    .insert_with_key(&BitmapKey::try_new(row)?, bitmap.clone())
-                                    .await;
-                            }
-                            group.push(bitmap, &mut result);
-                            metrics.record_part_load();
-                            metrics.record_index_cache_miss();
-                        }
-                        if batches.try_next().await?.is_some() {
-                            return Err(Error::corrupt_file_named(
-                                BITMAP_LOOKUP_NAME,
-                                "bitmap range returned excess rows",
-                            ));
-                        }
-                        group.flush(&mut result);
+                        self.union_posting_run(
+                            *first..*last + 1,
+                            plan,
+                            cache_enabled,
+                            metrics,
+                            &mut result,
+                        )
+                        .await?;
                         continue;
                     }
                 }
                 points.extend_from_slice(run);
             }
-            let mut loaded = stream::iter(points.drain(..))
-                .map(|row| self.load_bitmap_at(row, Some(metrics), false))
-                .buffer_unordered(point_parallelism);
-            while let Some(bitmap) = loaded.try_next().await? {
-                result |= bitmap.as_ref();
-            }
+            self.union_point_postings(points.drain(..), point_parallelism, metrics, &mut result)
+                .await?;
             misses.clear();
         }
         Ok(result)
+    }
+
+    async fn union_posting_run(
+        &self,
+        range: std::ops::Range<usize>,
+        plan: &PostingRangePlan,
+        cache_enabled: bool,
+        metrics: &dyn MetricsCollector,
+        result: &mut RowAddrTreeMap,
+    ) -> Result<()> {
+        let mut batches = plan
+            .reader
+            .read_posting_stream(range.clone(), BITMAP_PROJECTION)
+            .await?;
+        let mut group = PostingUnion::new(plan.union_scratch_bytes);
+        metrics.record_batch_read();
+        for row in range {
+            let batch = batches.try_next().await?.ok_or_else(|| {
+                Error::corrupt_file_named(
+                    BITMAP_LOOKUP_NAME,
+                    format!("bitmap range ended before row {row}"),
+                )
+            })?;
+            let bitmap = Arc::new(self.remap_stored_bitmap(decode_posting(&batch)?).await?);
+            if cache_enabled {
+                self.index_cache
+                    .insert_with_key(&BitmapKey::try_new(row)?, bitmap.clone())
+                    .await;
+            }
+            group.push(bitmap, result);
+            metrics.record_part_load();
+            metrics.record_index_cache_miss();
+        }
+        if batches.try_next().await?.is_some() {
+            return Err(Error::corrupt_file_named(
+                BITMAP_LOOKUP_NAME,
+                "bitmap range returned excess rows",
+            ));
+        }
+        group.flush(result);
+        Ok(())
+    }
+
+    async fn union_point_postings(
+        &self,
+        points: impl IntoIterator<Item = usize>,
+        parallelism: usize,
+        metrics: &dyn MetricsCollector,
+        result: &mut RowAddrTreeMap,
+    ) -> Result<()> {
+        let mut loaded = std::pin::pin!(
+            stream::iter(points)
+                .map(|row| self.load_bitmap_at(row, Some(metrics), false))
+                .buffer_unordered(parallelism)
+        );
+        while let Some(bitmap) = loaded.try_next().await? {
+            *result |= bitmap.as_ref();
+        }
+        Ok(())
     }
 
     /// Read one row set straight from the lookup file, remapped through the
@@ -1551,28 +1728,9 @@ impl ScalarIndex for BitmapIndex {
                 metrics.record_comparisons(values.len());
 
                 let has_null = values.logical_null_count() > 0;
-                let row_offsets = (0..values.len()).filter_map(|row| {
-                    in_list_offset(&self.index_map, values.as_ref(), row).transpose()
-                });
-                let mut bitmaps: Vec<_> = stream::iter(row_offsets.map(|offset| async move {
-                    self.load_bitmap_at(offset?, Some(metrics), true).await
-                }))
-                .buffer_unordered(get_num_compute_intensive_cpus())
-                .try_collect()
-                .await?;
-
-                // Add null bitmap if needed
-                if has_null && !self.null_map.is_empty() {
-                    bitmaps.push(Held::unheld(self.null_map.clone()));
-                }
-
-                let result = if bitmaps.is_empty() {
-                    RowAddrTreeMap::default()
-                } else {
-                    // Convert Arc<RowAddrTreeMap> to &RowAddrTreeMap for union_all
-                    let bitmap_refs: Vec<_> = bitmaps.iter().map(|b| b.as_ref()).collect();
-                    RowAddrTreeMap::union_all(&bitmap_refs)
-                };
+                let result = self
+                    .load_in_list(values.as_ref(), has_null, metrics)
+                    .await?;
 
                 // If the query explicitly includes null, then nulls are TRUE (not NULL)
                 // Otherwise, nulls remain NULL (unknown)
@@ -4104,6 +4262,181 @@ mod tests {
             actual.sort();
             assert_eq!(actual, expected_in_rows);
         }
+    }
+
+    #[test]
+    fn test_bitmap_in_plans_the_full_miss_layout() {
+        assert_eq!(in_list_batch_rows(&(0..7).collect::<Vec<_>>(), 1), None);
+        let exact_threshold = (0..8).collect::<Vec<_>>();
+        assert_eq!(in_list_batch_rows(&exact_threshold, 2), Some(8));
+        assert_eq!(in_list_batch_rows(&exact_threshold, 4), None); // tie
+        assert_eq!(in_list_batch_rows(&[], 8), None);
+        let scattered = (0..1024).step_by(2).collect::<Vec<_>>();
+        assert_eq!(in_list_batch_rows(&scattered, 1), None);
+
+        let every_ninth_hit = (0..72).filter(|row| row % 9 != 0).collect::<Vec<_>>();
+        assert_eq!(in_list_batch_rows(&every_ninth_hit, 2), Some(8));
+        assert_eq!(in_list_batch_rows(&every_ninth_hit, 8), None);
+        assert_eq!(in_list_batch_rows(&every_ninth_hit, 16), None);
+
+        // There are both short and eligible runs, and the last run crosses
+        // the reader's chunk limit. Only actual physical neighbors can batch.
+        let mixed = (0..7)
+            .chain(20..28)
+            .chain(40..40 + RANGE_READ_ROWS + 8)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            posting_run_chunks(&mixed)
+                .map(<[usize]>::len)
+                .collect::<Vec<_>>(),
+            [7, 8, RANGE_READ_ROWS, 8]
+        );
+        assert_eq!(in_list_batch_rows(&mixed, 16), Some(RANGE_READ_ROWS));
+
+        // A nine-posting run alone wins at width four, but the scattered
+        // points can make the complete mixed plan tie the all-point plan.
+        assert_eq!(in_list_batch_rows(&(0..9).collect::<Vec<_>>(), 4), Some(9));
+        let mostly_scattered = (0..9).chain([20, 22, 24]).collect::<Vec<_>>();
+        assert_eq!(in_list_batch_rows(&mostly_scattered, 4), None);
+    }
+
+    #[tokio::test]
+    async fn test_bitmap_in_batches_only_selected_posting_runs() {
+        let (_dir, store) = test_util::index_store();
+        let mut writer =
+            new_bitmap_batch_writer(store.as_ref(), BITMAP_LOOKUP_NAME, &DataType::Int32)
+                .await
+                .unwrap();
+        // A null inside the posting file and a reversed physical key order
+        // ensure the scan groups by posting position, not by key order.
+        for key in (16..40)
+            .rev()
+            .map(Some)
+            .chain([None])
+            .chain((0..16).rev().map(Some))
+        {
+            let mut rows = RowAddrTreeMap::default();
+            rows.insert(key.map_or(100, |value| value as u64));
+            writer.emit(ScalarValue::Int32(key), &rows).await.unwrap();
+        }
+        writer.finish().await.unwrap();
+        let cache = LanceCache::with_capacity(1024 * 1024);
+        let index = BitmapIndex::load(store, None, &cache, true).await.unwrap();
+
+        let selected = (1..10).chain(20..29).collect::<Vec<_>>();
+        let mut keys = selected.iter().copied().rev().map(Some).collect::<Vec<_>>();
+        keys.extend([Some(1), Some(99), None]);
+        let query = SargableQuery::IsIn(Arc::new(Int32Array::from(keys)));
+        for batches in [2, 0] {
+            let metrics = LocalMetricsCollector::default();
+            let result = lance_core::utils::tokio::with_compute_concurrency(
+                std::num::NonZeroUsize::new(2).unwrap(),
+                index.search(&query, &metrics),
+            )
+            .await
+            .unwrap();
+            let SearchResult::Exact(rows) = result else {
+                panic!("expected exact IN result");
+            };
+            assert_eq!(
+                test_util::row_addrs(&rows.true_rows()),
+                selected
+                    .iter()
+                    .map(|&key| key as u64)
+                    .chain([100])
+                    .collect::<Vec<_>>()
+            );
+            assert!(rows.null_rows().is_empty());
+            assert_eq!(metrics.batch_reads(), batches);
+        }
+
+        // Same endpoints, different interior. Reuse point postings if cached,
+        // but never reuse the previous union.
+        let scattered = (1..29).step_by(3).collect::<Vec<_>>();
+        let query = SargableQuery::IsIn(Arc::new(Int32Array::from_iter_values(
+            scattered.iter().copied(),
+        )));
+        let metrics = LocalMetricsCollector::default();
+        let SearchResult::Exact(rows) = index.search(&query, &metrics).await.unwrap() else {
+            panic!("expected exact IN result");
+        };
+        assert_eq!(
+            test_util::row_addrs(&rows.true_rows()),
+            scattered
+                .into_iter()
+                .map(|key| key as u64)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(test_util::row_addrs(rows.null_rows()), vec![100]);
+        assert_eq!(metrics.batch_reads(), 0);
+    }
+
+    #[rstest::rstest]
+    #[case::two_misses(300, 3)]
+    #[case::eight_misses(72, 9)]
+    #[tokio::test]
+    async fn test_bitmap_in_keeps_short_cache_miss_runs_concurrent(
+        #[case] rows: usize,
+        #[case] cache_every: usize,
+    ) {
+        use std::time::Duration;
+
+        use crate::scalar::budget_test_util::PausedBitmapLoads;
+
+        let (_dir, store) = test_util::index_store();
+        let mut writer =
+            new_bitmap_batch_writer(store.as_ref(), BITMAP_LOOKUP_NAME, &DataType::Int32)
+                .await
+                .unwrap();
+        for row in 0..rows {
+            let mut posting = RowAddrTreeMap::default();
+            posting.insert(row as u64);
+            writer
+                .emit(ScalarValue::Int32(Some(row as i32)), &posting)
+                .await
+                .unwrap();
+        }
+        writer.finish().await.unwrap();
+        let paused = Arc::new(PausedBitmapLoads::with_capacity(1024 * 1024));
+        let cache = LanceCache::with_backend(paused.clone());
+        let index = BitmapIndex::load(store, None, &cache, true).await.unwrap();
+        // Both cases start as one large run, but cache hits break it into
+        // short runs. Eight misses meet the minimum batch size on their own.
+        for row in (0..rows).step_by(cache_every) {
+            let mut posting = RowAddrTreeMap::default();
+            posting.insert(row as u64);
+            index
+                .index_cache
+                .insert_with_key(&BitmapKey::try_new(row).unwrap(), Arc::new(posting))
+                .await;
+        }
+        let offsets = (0..rows).collect::<Vec<_>>();
+        let metrics = LocalMetricsCollector::default();
+        // An explicit width keeps the concurrency proof independent of CI
+        // CPU count. The public search passes its compute/store limit here.
+        let mut search = Box::pin(index.union_in_postings(&offsets, &metrics, 8));
+        let width = 2;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut search => panic!("query finished without concurrent point misses: {result:?}"),
+                started = paused.started.acquire_many(width) => started.unwrap().forget(),
+            }
+        })
+        .await
+        .expect("all available point-load slots should start before any is released");
+        let expected_misses = rows - rows.div_ceil(cache_every);
+        paused.resume.add_permits(expected_misses);
+        let found = tokio::time::timeout(Duration::from_secs(5), search)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            test_util::row_addrs(&found),
+            (0..rows as u64).collect::<Vec<_>>()
+        );
+        assert_eq!(metrics.batch_reads(), 0);
+        assert_eq!(metrics.index_cache_hits(), rows.div_ceil(cache_every));
+        assert_eq!(metrics.index_cache_misses(), expected_misses);
     }
 
     #[tokio::test]
