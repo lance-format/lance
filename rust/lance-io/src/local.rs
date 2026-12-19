@@ -239,7 +239,7 @@ pub(crate) async fn join_local_io<T>(
 /// Try a page-cache read with `RWF_NOWAIT`. The blocking path handles cache
 /// misses, short reads and errors.
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-fn read_cached(
+pub(crate) fn read_cached(
     file: &File,
     offset: u64,
     len: usize,

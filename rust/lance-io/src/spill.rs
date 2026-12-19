@@ -36,8 +36,12 @@ use std::fs::File;
 use std::future::Future;
 use std::io::{self, Write};
 use std::ops::Range;
+#[cfg(all(unix, not(all(target_os = "linux", target_pointer_width = "64"))))]
+use std::os::unix::fs::FileExt;
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, FileExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -46,8 +50,11 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+use bytes::BytesMut;
 use futures::{StreamExt, future::BoxFuture};
 use lance_core::deepsize::{Context as DeepSizeContext, DeepSizeOf};
+use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_derive::async_trait;
 use object_store::path::Path;
 use tokio::io::AsyncWrite;
@@ -56,6 +63,14 @@ use lance_core::{Error, Result};
 
 use crate::object_writer::WriteResult;
 use crate::traits::{ByteStream, Reader, Writer, buffer_length, checked_usize, range_length};
+
+/// Largest spill read served inline with `RWF_NOWAIT`, matching
+/// `scheduler::MAX_SYNC_IOP_BYTES`. Larger reads go through `spawn_blocking`
+/// so they do not hold a Tokio worker for a multi-megabyte copy and so
+/// concurrent chunk reads such as `read_range_in_chunks_u64` with
+/// `buffered(io_parallelism)` keep copying large manifest chunks in parallel.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+const MAX_INLINE_NOWAIT_BYTES: usize = 512 * 1024;
 
 #[cfg(feature = "metrics")]
 struct AggregateUsage {
@@ -598,9 +613,8 @@ impl Default for LocalSpillStore {
     }
 }
 
-#[async_trait]
-impl SpillStore for LocalSpillStore {
-    async fn new_spill(&self) -> Result<(Box<dyn Writer>, Box<dyn Spill>)> {
+impl LocalSpillStore {
+    async fn new_spill_inner(&self) -> Result<(Box<dyn Writer>, LocalSpill)> {
         let state = Self {
             temp_dir: self.temp_dir.clone(),
             file_counter: self.file_counter.clone(),
@@ -669,8 +683,15 @@ impl SpillStore for LocalSpillStore {
             inner: Box::new(inner),
             backing: backing.clone(),
         });
-        let spill = Box::new(LocalSpill { os_path, backing });
-        Ok((writer, spill))
+        Ok((writer, LocalSpill { os_path, backing }))
+    }
+}
+
+#[async_trait]
+impl SpillStore for LocalSpillStore {
+    async fn new_spill(&self) -> Result<(Box<dyn Writer>, Box<dyn Spill>)> {
+        let (writer, spill) = self.new_spill_inner().await?;
+        Ok((writer, Box::new(spill)))
     }
 }
 
@@ -873,9 +894,11 @@ struct LocalSpill {
     backing: Arc<SpillBacking>,
 }
 
-#[async_trait]
-impl Spill for LocalSpill {
-    async fn reader(&self) -> Result<Box<dyn Reader>> {
+impl LocalSpill {
+    async fn open_spill_reader(
+        &self,
+        #[allow(unused_variables)] disable_nowait: bool,
+    ) -> Result<SpillReader> {
         if !self.backing.finished.load(Ordering::Relaxed) {
             return Err(Error::invalid_input(
                 "spill reader requested before the writer was shut down",
@@ -887,17 +910,85 @@ impl Spill for LocalSpill {
         tokio::task::spawn_blocking(move || {
             let file = File::open(&backing.fs_path)?;
             let size = file.metadata()?.len();
-            Ok(Box::new(SpillReader {
+            Ok::<_, Error>(SpillReader {
                 file: Arc::new(SpillReadFile {
                     file: Arc::new(file),
                     _backing: backing,
+                    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+                    nowait_unsupported: AtomicBool::new(disable_nowait),
                 }),
                 path,
                 size,
-            }) as Box<dyn Reader>)
+            })
         })
         .await?
     }
+}
+
+#[async_trait]
+impl Spill for LocalSpill {
+    async fn reader(&self) -> Result<Box<dyn Reader>> {
+        self.open_spill_reader(false)
+            .await
+            .map(|reader| Box::new(reader) as Box<dyn Reader>)
+    }
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+const _: () = assert!(std::mem::size_of::<libc::off_t>() == 8);
+
+/// Fills `buf` with `len` bytes read from `file` at `offset` without exposing
+/// uninitialized memory as a slice. The buffer length is only extended after
+/// every byte has been written by `pread`.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn read_exact_at_uninit(
+    file: &File,
+    offset: u64,
+    len: usize,
+    buf: &mut BytesMut,
+) -> io::Result<()> {
+    debug_assert!(buf.is_empty() && buf.capacity() >= len);
+    if len == 0 {
+        return Ok(());
+    }
+    let mut filled = 0usize;
+    while filled < len {
+        let position = offset
+            .checked_add(filled as u64)
+            .and_then(|position| libc::off_t::try_from(position).ok())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "spill read offset overflow")
+            })?;
+        let remaining = len - filled;
+        let dst = buf.spare_capacity_mut()[filled..len]
+            .as_mut_ptr()
+            .cast::<libc::c_void>();
+        // SAFETY: `file` stays open for the call, `dst` points into the
+        // buffer's spare capacity for at least `remaining` bytes, and the
+        // buffer length stays 0 until the whole range is initialized.
+        let read = unsafe { libc::pread(file.as_raw_fd(), dst, remaining, position) };
+        if read < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "failed to fill whole buffer: read {filled} of {len} bytes at offset {offset}"
+                ),
+            ));
+        }
+        filled += read as usize;
+    }
+    debug_assert_eq!(filled, len);
+    // SAFETY: `filled == len`, and every byte in `0..len` was initialized by
+    // `pread` into the buffer's spare capacity.
+    unsafe { buf.set_len(len) };
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -905,41 +996,91 @@ struct SpillReadFile {
     // Close the OS file before releasing its backing (required on Windows).
     file: Arc<File>,
     _backing: Arc<SpillBacking>,
+    /// Set once the kernel or filesystem rejects `RWF_NOWAIT`, so later reads
+    /// skip the probe and go straight to the blocking path.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    nowait_unsupported: AtomicBool,
 }
 
 impl SpillReadFile {
+    fn record_read_time(&self, elapsed: Duration) {
+        self._backing
+            .metrics
+            .read_time_ns
+            .fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
+        #[cfg(feature = "metrics")]
+        metrics::histogram!("lance_spill_io_duration_seconds", "operation" => "read")
+            .record(elapsed.as_secs_f64());
+    }
+
+    fn record_read_bytes(&self, len: usize) {
+        // Failed reads never get here, so this counts transferred bytes only.
+        self._backing
+            .metrics
+            .bytes_read
+            .fetch_add(len as u64, Ordering::Relaxed);
+        #[cfg(feature = "metrics")]
+        metrics::counter!("lance_spill_read_bytes_total").increment(len as u64);
+    }
+
     fn read_range(
         self: Arc<Self>,
         range: Range<u64>,
+        #[allow(unused_variables)] probe_cache: bool,
     ) -> BoxFuture<'static, object_store::Result<Bytes>> {
         Box::pin(async move {
             let len = buffer_length(&range)?;
+            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+            if probe_cache && len <= MAX_INLINE_NOWAIT_BYTES {
+                let start = Instant::now();
+                if let Some(bytes) = crate::local::read_cached(
+                    &self.file,
+                    range.start,
+                    len,
+                    &self.nowait_unsupported,
+                ) {
+                    self.record_read_time(start.elapsed());
+                    self.record_read_bytes(bytes.len());
+                    return Ok(bytes);
+                }
+            }
             crate::local::join_local_io(tokio::task::spawn_blocking(move || {
                 // Keep both the file and quota in the blocking closure, whose
                 // lifetime can exceed the future awaiting its result.
-                let mut bytes = vec![0; len];
-                let start = Instant::now();
-                #[cfg(unix)]
-                let result = self.file.read_exact_at(&mut bytes, range.start);
+                #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+                {
+                    let mut buf = BytesMut::with_capacity(len);
+                    let start = Instant::now();
+                    let result = read_exact_at_uninit(&self.file, range.start, len, &mut buf);
+                    let elapsed = start.elapsed();
+                    self.record_read_time(elapsed);
+                    result?;
+                    self.record_read_bytes(len);
+                    Ok(buf.freeze())
+                }
+                #[cfg(all(unix, not(all(target_os = "linux", target_pointer_width = "64"))))]
+                {
+                    let mut bytes = vec![0; len];
+                    let start = Instant::now();
+                    let result = self.file.read_exact_at(&mut bytes, range.start);
+                    let elapsed = start.elapsed();
+                    self.record_read_time(elapsed);
+                    result?;
+                    self.record_read_bytes(len);
+                    Ok(Bytes::from(bytes))
+                }
                 #[cfg(windows)]
-                let result =
-                    crate::local::read_exact_at(self.file.clone(), &mut bytes, range.start);
-                let elapsed = start.elapsed();
-                self._backing
-                    .metrics
-                    .read_time_ns
-                    .fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
-                #[cfg(feature = "metrics")]
-                metrics::histogram!("lance_spill_io_duration_seconds", "operation" => "read")
-                    .record(elapsed.as_secs_f64());
-                result?;
-                self._backing
-                    .metrics
-                    .bytes_read
-                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                #[cfg(feature = "metrics")]
-                metrics::counter!("lance_spill_read_bytes_total").increment(bytes.len() as u64);
-                Ok(Bytes::from(bytes))
+                {
+                    let mut bytes = vec![0; len];
+                    let start = Instant::now();
+                    let result =
+                        crate::local::read_exact_at(self.file.clone(), &mut bytes, range.start);
+                    let elapsed = start.elapsed();
+                    self.record_read_time(elapsed);
+                    result?;
+                    self.record_read_bytes(len);
+                    Ok(Bytes::from(bytes))
+                }
             }))
             .await
         })
@@ -951,7 +1092,7 @@ impl SpillReadFile {
                 return Ok(None);
             }
             let end = range.start.saturating_add(chunk_size as u64).min(range.end);
-            let bytes = file.clone().read_range(range.start..end).await?;
+            let bytes = file.clone().read_range(range.start..end, true).await?;
             Ok(Some((bytes, (file, end..range.end))))
         })
         .boxed()
@@ -998,7 +1139,43 @@ impl Reader for SpillReader {
     }
 
     fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, object_store::Result<Bytes>> {
-        self.file.clone().read_range(range)
+        self.file.clone().read_range(range, true)
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn try_get_range_sync(&self, range: Range<u64>) -> Option<object_store::Result<Bytes>> {
+        let len = match buffer_length(&range) {
+            Ok(len) => len,
+            Err(err) => return Some(Err(err)),
+        };
+        if len > MAX_INLINE_NOWAIT_BYTES {
+            return None;
+        }
+        let start = Instant::now();
+        let bytes = crate::local::read_cached(
+            &self.file.file,
+            range.start,
+            len,
+            &self.file.nowait_unsupported,
+        )?;
+        self.file.record_read_time(start.elapsed());
+        self.file.record_read_bytes(bytes.len());
+        Some(Ok(bytes))
+    }
+
+    fn get_range_after_sync_miss_u64(
+        &self,
+        range: Range<u64>,
+    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+        self.file.clone().read_range(range, false)
+    }
+
+    fn get_range_with_stats_after_sync_miss_u64(
+        &self,
+        range: Range<u64>,
+        _stats: Arc<dyn IoStatsRecorder>,
+    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+        self.file.clone().read_range(range, false)
     }
 
     fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
@@ -1034,6 +1211,8 @@ impl Reader for SpillReader {
 mod tests {
     use super::*;
     use crate::object_store::ObjectStore;
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    use crate::scheduler::{ScanScheduler, SchedulerConfig, SubmittedRequest};
     #[cfg(feature = "metrics")]
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
     use rstest::rstest;
@@ -1692,9 +1871,11 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let store = LocalSpillStore::with_cap(100).unwrap();
-            let (writer, spill) = store.new_spill().await.unwrap();
+            let (writer, spill) = store.new_spill_inner().await.unwrap();
             finish_writer(writer, &[0; 100]).await.unwrap();
-            let reader = spill.reader().await.unwrap();
+            // Disable the RWF_NOWAIT probe so this freshly written, page-cache
+            // hot file deterministically queues on the blocked worker.
+            let reader: Box<dyn Reader> = Box::new(spill.open_spill_reader(true).await.unwrap());
             let (release, wait) = std::sync::mpsc::channel();
             let (started, ready) = tokio::sync::oneshot::channel();
             let blocker = tokio::task::spawn_blocking(move || {
@@ -1913,5 +2094,289 @@ mod tests {
         drop(writer);
         assert_eq!(quota.used.load(Ordering::Relaxed), 0);
         assert_eq!(store.metrics.snapshot().charged_bytes, 0);
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn test_hot_cache_sync_reads_bypass_blocking_pool() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let store = LocalSpillStore::new().unwrap();
+            let (writer, spill) = store.new_spill_inner().await.unwrap();
+            let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+            finish_writer(writer, &data).await.unwrap();
+            let reader = Arc::new(spill.open_spill_reader(false).await.unwrap());
+
+            // Warm the probe state and confirm RWF_NOWAIT is usable here.
+            let probe = match reader.try_get_range_sync(0..16) {
+                Some(Ok(bytes)) => bytes,
+                Some(Err(err)) => panic!("warm page-cache read failed: {err}"),
+                None => {
+                    assert!(
+                        reader.file.nowait_unsupported.load(Ordering::Relaxed),
+                        "a cache-path miss must only happen when RWF_NOWAIT is unsupported"
+                    );
+                    return;
+                }
+            };
+            assert_eq!(probe.as_ref(), &data[..16]);
+            // A read extending past EOF is a cache-path miss, not a partial hit.
+            let past_eof_start = data.len() as u64 - 50;
+            assert!(
+                reader
+                    .try_get_range_sync(past_eof_start..past_eof_start + 100)
+                    .is_none()
+            );
+
+            let before = store.metrics().snapshot();
+            let (release, wait) = std::sync::mpsc::channel();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                wait.recv().unwrap();
+            });
+            ready.await.unwrap();
+
+            let result = tokio::time::timeout(Duration::from_secs(5), async {
+                let sync = reader.try_get_range_sync(100..220).unwrap().unwrap();
+                assert_eq!(sync.as_ref(), &data[100..220]);
+                assert!(
+                    reader
+                        .try_get_range_sync(10..10)
+                        .unwrap()
+                        .unwrap()
+                        .is_empty()
+                );
+
+                let range = reader.get_range_u64(1000..1500).await.unwrap();
+                assert_eq!(range.as_ref(), &data[1000..1500]);
+                assert!(reader.get_range_u64(50..50).await.unwrap().is_empty());
+
+                let all = reader.get_all().await.unwrap();
+                assert_eq!(all.as_ref(), data.as_slice());
+
+                let mut stream = reader.get_stream().await.unwrap();
+                let mut streamed = Vec::new();
+                while let Some(chunk) = stream.next().await {
+                    streamed.extend_from_slice(chunk.unwrap().as_ref());
+                }
+                assert_eq!(streamed, data);
+
+                let scheduler = ScanScheduler::new(
+                    Arc::new(ObjectStore::memory()),
+                    SchedulerConfig::default_for_testing(),
+                );
+                let dyn_reader: Arc<dyn Reader> = reader.clone();
+                let file = scheduler.open_reader(dyn_reader);
+                match file.submit_request_or_sync(vec![10..110], 0) {
+                    SubmittedRequest::Ready(Ok(bufs), reservation) => {
+                        assert_eq!(bufs.len(), 1);
+                        assert_eq!(bufs[0].as_ref(), &data[10..110]);
+                        drop(reservation);
+                    }
+                    SubmittedRequest::Ready(Err(err), _) => {
+                        panic!("synchronous scheduler read failed: {err}")
+                    }
+                    SubmittedRequest::Pending(_) => {
+                        panic!("scheduler read unexpectedly fell back to async I/O")
+                    }
+                }
+            })
+            .await;
+
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            result.expect("sync fast path must not wait for the blocking pool");
+
+            let after = store.metrics().snapshot();
+            let expected_bytes = 120 + 500 + data.len() as u64 + data.len() as u64 + 100;
+            assert_eq!(after.bytes_read - before.bytes_read, expected_bytes);
+            assert!(after.read_duration > before.read_duration);
+        });
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn test_reads_above_inline_nowait_limit_use_blocking_pool() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let store = LocalSpillStore::new().unwrap();
+            let (writer, spill) = store.new_spill_inner().await.unwrap();
+            let len = MAX_INLINE_NOWAIT_BYTES + 1;
+            let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            finish_writer(writer, &data).await.unwrap();
+            let reader = Arc::new(spill.open_spill_reader(false).await.unwrap());
+
+            // A range exactly at the cap is still eligible for the inline probe.
+            let cap = MAX_INLINE_NOWAIT_BYTES;
+            match reader.try_get_range_sync(0..cap as u64) {
+                Some(Ok(at_cap)) => assert_eq!(at_cap.as_ref(), &data[..cap]),
+                Some(Err(err)) => panic!("range at the inline cap failed: {err}"),
+                None => assert!(
+                    reader.file.nowait_unsupported.load(Ordering::Relaxed),
+                    "a cache-path miss must only happen when RWF_NOWAIT is unsupported"
+                ),
+            }
+
+            let before = store.metrics().snapshot();
+            assert!(reader.try_get_range_sync(0..len as u64).is_none());
+            let after_miss = store.metrics().snapshot();
+            assert_eq!(after_miss.bytes_read, before.bytes_read);
+            assert_eq!(after_miss.read_duration, before.read_duration);
+
+            let (release, wait) = std::sync::mpsc::channel();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                wait.recv().unwrap();
+            });
+            ready.await.unwrap();
+
+            let mut read = reader.get_range_u64(0..len as u64);
+            let first_poll = futures::poll!(read.as_mut());
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            assert!(
+                first_poll.is_pending(),
+                "reads above the inline cap must be dispatched to the blocking pool"
+            );
+
+            let bytes = tokio::time::timeout(Duration::from_secs(5), read)
+                .await
+                .expect("blocking fallback should complete after the blocker releases")
+                .unwrap();
+            assert_eq!(bytes.as_ref(), data.as_slice());
+            let after = store.metrics().snapshot();
+            assert_eq!(after.bytes_read - after_miss.bytes_read, len as u64);
+            assert!(after.read_duration > after_miss.read_duration);
+        });
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[tokio::test]
+    async fn test_spill_fallback_metrics_and_edges() {
+        let store = LocalSpillStore::new().unwrap();
+        let (writer, spill) = store.new_spill_inner().await.unwrap();
+        let data: Vec<u8> = (0..100u32).map(|i| (i % 251) as u8).collect();
+        finish_writer(writer, &data).await.unwrap();
+        // Deterministically force the blocking fallback even though the file
+        // was just written and is page-cache hot.
+        let reader: Box<dyn Reader> = Box::new(spill.open_spill_reader(true).await.unwrap());
+
+        assert!(reader.try_get_range_sync(0..100).is_none());
+        let reversed_start = 10u64;
+        let reversed_end = 5u64;
+        let Err(err) = reader
+            .try_get_range_sync(reversed_start..reversed_end)
+            .unwrap()
+        else {
+            panic!("reversed range must fail");
+        };
+        let object_store::Error::Generic {
+            store: store_name, ..
+        } = err
+        else {
+            panic!("expected a reader error, got {err:?}");
+        };
+        assert_eq!(store_name, "Reader");
+
+        let before = store.metrics().snapshot();
+        let bytes = reader.get_range_after_sync_miss_u64(10..60).await.unwrap();
+        assert_eq!(bytes.as_ref(), &data[10..60]);
+        let mid = store.metrics().snapshot();
+        assert_eq!(mid.bytes_read - before.bytes_read, 50);
+        assert!(mid.read_duration > before.read_duration);
+
+        let err = reader
+            .get_range_after_sync_miss_u64(50..150)
+            .await
+            .unwrap_err();
+        let object_store::Error::Generic {
+            store: store_name,
+            source,
+        } = err
+        else {
+            panic!("expected a local filesystem error, got {err:?}");
+        };
+        assert_eq!(store_name, "LocalFileSystem");
+        assert_eq!(
+            source.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        let after_err = store.metrics().snapshot();
+        assert_eq!(after_err.bytes_read, mid.bytes_read);
+        assert!(after_err.read_duration > mid.read_duration);
+
+        let empty = reader.get_range_after_sync_miss_u64(10..10).await.unwrap();
+        assert!(empty.is_empty());
+        let after_empty = store.metrics().snapshot();
+        assert_eq!(after_empty.bytes_read, mid.bytes_read);
+        assert!(after_empty.read_duration > after_err.read_duration);
+
+        assert!(
+            reader
+                .get_range_after_sync_miss_u64(reversed_start..reversed_end)
+                .await
+                .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_spill_reader_offset_past_2gib() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let store = LocalSpillStore::new().unwrap();
+        let (writer, spill) = store.new_spill_inner().await.unwrap();
+        finish_writer(writer, b"").await.unwrap();
+
+        let offset = (1u64 << 31) + 16;
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&spill.backing.fs_path)
+                .unwrap();
+            file.seek(SeekFrom::Start(offset)).unwrap();
+            match Write::write_all(&mut file, b"data") {
+                Ok(()) => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::StorageFull | std::io::ErrorKind::FileTooLarge
+                    ) =>
+                {
+                    return;
+                }
+                Err(err) => panic!("failed to write sparse spill data: {err}"),
+            }
+            file.flush().unwrap();
+        }
+
+        let reader = spill.reader().await.unwrap();
+        assert_eq!(reader.size_u64().await.unwrap(), offset + 4);
+        assert_eq!(
+            reader
+                .get_range_u64(offset..offset + 4)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"data"
+        );
+        assert_eq!(
+            reader
+                .get_range_after_sync_miss_u64(offset..offset + 4)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"data"
+        );
     }
 }
