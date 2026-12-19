@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::{RecordBatch, RecordBatchIterator};
+use futures::future::join_all;
 use humantime::format_duration;
 use lance_core::datatypes::{NullabilityComparison, Schema};
 use lance_core::memory::{ObservedOperation, OperationScope, StageReporter};
@@ -244,17 +245,39 @@ impl<'a> InsertBuilder<'a> {
     ///
     /// This writes the data fragments and commits them into the dataset.
     pub async fn execute_stream(&self, source: impl StreamingWriteSource) -> Result<Table> {
+        self.execute_stream_impl(source, None).await
+    }
+
+    async fn execute_stream_impl<S: StreamingWriteSource>(
+        &self,
+        source: S,
+        additional_sources: Option<Vec<S>>,
+    ) -> Result<Table> {
         let scope = self.observe()?;
         let stages = scope.stages();
         // Started before the source is read: reading its schema reads its
         // first batch.
         let write_stage = stages.start("write_fragments");
         let (stream, schema) = source.into_stream_and_schema().await?;
+        // Every partition writes with the schema inferred from the first source.
+        let additional_streams = additional_sources.map(|sources| {
+            sources
+                .into_iter()
+                .map(StreamingWriteSource::into_stream)
+                .collect()
+        });
         let pending = self
             .should_overlap_data_manifest(Some(&schema))
             .then(lance_io::object_writer::PendingSinglePutCollector::new);
         let write_res = self
-            .write_uncommitted_fragments_stream_impl(stream, schema, false, true, pending.clone())
+            .write_uncommitted_fragments_stream_impl(
+                stream,
+                schema,
+                false,
+                true,
+                pending.clone(),
+                additional_streams,
+            )
             .await;
         let (written, context) = match write_res {
             Ok(ok) => ok,
@@ -280,6 +303,40 @@ impl<'a> InsertBuilder<'a> {
             .await?;
         scope.finish();
         Ok(table)
+    }
+
+    /// Write contiguous partitions of one input in parallel and commit one overwrite.
+    /// All partitions use the same destination snapshot and schema.
+    #[doc(hidden)]
+    pub async fn execute_overwrite_partitions<S: StreamingWriteSource>(
+        &self,
+        first: S,
+        remaining: Vec<S>,
+    ) -> Result<Table> {
+        if !matches!(
+            self.params.map(|params| params.mode),
+            Some(WriteMode::Overwrite)
+        ) {
+            return Err(Error::invalid_input(
+                "Partitioned writes require overwrite mode",
+            ));
+        }
+        if self.preassigned_data_file_name.is_some() {
+            return Err(Error::invalid_input(
+                "Partitioned writes cannot share a fixed data file name",
+            ));
+        }
+        let arrow_schema = first.arrow_schema();
+        if remaining
+            .iter()
+            .any(|source| source.arrow_schema() != arrow_schema)
+        {
+            return Err(Error::invalid_input(
+                "All write partitions must have the same Arrow schema",
+            ));
+        }
+
+        self.execute_stream_impl(first, Some(remaining)).await
     }
 
     /// Write data files and return the physical [`WrittenFragments`] without
@@ -326,7 +383,7 @@ impl<'a> InsertBuilder<'a> {
         let write_stage = scope.stages().start("write_fragments");
         let (stream, schema) = source.into_stream_and_schema().await?;
         let (written, _) = self
-            .write_uncommitted_fragments_stream_impl(stream, schema, true, false, None)
+            .write_uncommitted_fragments_stream_impl(stream, schema, true, false, None, None)
             .await?;
         write_stage.complete();
         scope.finish();
@@ -345,7 +402,7 @@ impl<'a> InsertBuilder<'a> {
         let write_stage = scope.stages().start("write_fragments");
         let (stream, schema) = source.into_stream_and_schema().await?;
         let (written, context) = self
-            .write_uncommitted_fragments_stream_impl(stream, schema, true, true, None)
+            .write_uncommitted_fragments_stream_impl(stream, schema, true, true, None, None)
             .await?;
         let artifacts = Self::build_commit_artifacts(&written, &context);
         write_stage.complete();
@@ -510,6 +567,7 @@ impl<'a> InsertBuilder<'a> {
             staged,
             track_blob_payloads,
             pending_single_puts,
+            None,
         )
         .await
     }
@@ -525,7 +583,7 @@ impl<'a> InsertBuilder<'a> {
         let write_stage = scope.stages().start("write_fragments");
         let (stream, schema) = source.into_stream_and_schema().await?;
         let (written, context) = self
-            .write_uncommitted_fragments_stream_impl(stream, schema, true, false, None)
+            .write_uncommitted_fragments_stream_impl(stream, schema, true, false, None, None)
             .await?;
         let transaction = Self::build_transaction(written, &context)?;
         write_stage.complete();
@@ -540,8 +598,22 @@ impl<'a> InsertBuilder<'a> {
         staged: bool,
         track_blob_payloads: bool,
         pending_single_puts: Option<lance_io::object_writer::PendingSinglePutCollector>,
+        additional_streams: Option<Vec<SendableRecordBatchStream>>,
     ) -> Result<(WrittenFragments, WriteContext<'_>)> {
+        // Resolve the destination once for fragment staging and final publication.
         let mut context = Box::pin(self.resolve_context()).await?;
+        // An empty list of additional streams still carries the format requirement.
+        if additional_streams.is_some()
+            && matches!(
+                context.storage_version,
+                ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0
+            )
+        {
+            return Err(Error::invalid_input(format!(
+                "Partitioned writes require data storage version 2.1 or later, got {}",
+                context.storage_version
+            )));
+        }
 
         info!(
             target: TRACE_DATASET_EVENTS,
@@ -572,35 +644,68 @@ impl<'a> InsertBuilder<'a> {
                 "a fixed data file name cannot be combined with target bases",
             ));
         }
-        // Reclaimed if the commit in this call fails conclusively. A staged
-        // write hands its transaction, and the files it references, to a
-        // caller that commits them itself.
+        // All partitions share one inventory for cleanup or transfer to the caller.
         let created_blob_payloads =
             if (!track_blob_payloads && staged) || self.preassigned_data_file_name.is_some() {
                 None
             } else {
                 Some(BlobPayloadInventory::default())
             };
-        let (written_fragments, written_schema) = Box::pin(write_fragments(
-            context.storage_version,
-            context.dest.table(),
-            context.object_store.clone(),
-            &context.base_path,
-            schema.clone(),
-            stream,
-            context.params.clone(),
-            FragmentWriteOptions {
-                target_bases_info: target_base_info.clone(),
-                preassigned_data_file_name: self.preassigned_data_file_name.clone(),
-                inherited_field_ids: self.inherited_field_ids,
-                disable_dictionary_split: self.disable_dictionary_split,
-                created_blob_payloads: created_blob_payloads.clone(),
-                seed_hook: self.seed_hook.as_deref(),
-                pending_single_puts,
-                ..Default::default()
-            },
-        ))
-        .await?;
+        let write_partition = |stream| {
+            Box::pin(write_fragments(
+                context.storage_version,
+                context.dest.table(),
+                context.object_store.clone(),
+                &context.base_path,
+                schema.clone(),
+                stream,
+                context.params.clone(),
+                FragmentWriteOptions {
+                    target_bases_info: target_base_info.clone(),
+                    preassigned_data_file_name: self.preassigned_data_file_name.clone(),
+                    inherited_field_ids: self.inherited_field_ids,
+                    disable_dictionary_split: self.disable_dictionary_split,
+                    created_blob_payloads: created_blob_payloads.clone(),
+                    seed_hook: self.seed_hook.as_deref(),
+                    pending_single_puts: pending_single_puts.clone(),
+                    ..Default::default()
+                },
+            ))
+        };
+        let (written_fragments, written_schema) = match additional_streams {
+            None => write_partition(stream).await?,
+            Some(additional_streams) => {
+                let remaining_writes =
+                    join_all(additional_streams.into_iter().map(&write_partition));
+                // Drain every partition before reclaiming the files and payloads.
+                let (first, remaining) = futures::join!(write_partition(stream), remaining_writes);
+                let mut fragments = Vec::new();
+                let mut write_result = first.map(|(first_fragments, written_schema)| {
+                    fragments = first_fragments;
+                    written_schema
+                });
+                // join_all returns results in input order, regardless of completion order.
+                for result in remaining {
+                    match result {
+                        Ok((partition_fragments, _)) => fragments.extend(partition_fragments),
+                        Err(error) if write_result.is_ok() => write_result = Err(error),
+                        Err(_) => {}
+                    }
+                }
+                match write_result {
+                    Ok(written_schema) => (fragments, written_schema),
+                    Err(error) => {
+                        CommitArtifacts::new()
+                            .with_data_fragments(fragments)
+                            .with_target_bases(target_base_info)
+                            .with_blob_payloads(created_blob_payloads)
+                            .reclaim(&context.object_store, &context.base_path)
+                            .await;
+                        return Err(error);
+                    }
+                }
+            }
+        };
 
         let written = WrittenFragments {
             fragments: written_fragments,
