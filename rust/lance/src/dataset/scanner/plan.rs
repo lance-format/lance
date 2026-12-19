@@ -76,7 +76,7 @@ use super::sort_view::{bound_sort_input, sort_with_byte_views};
 use super::source::TakeOperation;
 use super::{
     ColumnOrdering, DatasetRecordBatchStream, FilterPlan, MaterializationStyle,
-    OrderedIndexDecline, OrderedIndexMode, QueryFilter, ScanRangePlan, Scanner,
+    OrderedIndexDecline, OrderedIndexMode, QueryFilter, ScalarIndexPolicy, ScanRangePlan, Scanner,
     validate_batch_size,
 };
 
@@ -773,7 +773,50 @@ impl Scanner {
         }
     }
 
+    fn validate_full_scalar_index_options(&self) -> Result<()> {
+        let incompatible = [
+            ("use_scalar_index=false", !self.use_scalar_index),
+            ("fast_search", self.fast_search),
+            ("nearest", self.nearest.is_some()),
+            ("full_text_search", self.full_text_query.is_some()),
+            ("minhash_search", self.minhash_query.is_some()),
+            ("query filter", self.filter.query_filter.is_some()),
+            ("order_by", self.ordering.is_some()),
+            ("pagination", self.pagination.is_some()),
+            ("include_deleted_rows", self.include_deleted_rows),
+            ("row mask", self.external_row_mask.is_some()),
+            (
+                "physical row selection",
+                self.physical_row_addr_prefilter.is_some(),
+            ),
+            ("index segments", self.scalar_index_selection.is_some()),
+            (
+                "legacy storage",
+                !self.dataset.supports_physical_row_selection(),
+            ),
+        ];
+        if let Some((option, _)) = incompatible.into_iter().find(|(_, set)| *set) {
+            return Err(Error::invalid_input(format!(
+                "scalar_index_policy=require_full is incompatible with {option}"
+            )));
+        }
+        if let Some(fragments) = &self.fragments
+            && (has_repeated_fragment_ids(fragments)
+                || fragments
+                    .iter()
+                    .any(|f| self.dataset.find_fragment(f.id) != Some(f)))
+        {
+            return Err(Error::invalid_input(
+                "scalar_index_policy=require_full requires unique fragments from the scan snapshot",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn validate_options(&self) -> Result<()> {
+        if self.scalar_index_policy == ScalarIndexPolicy::RequireFull {
+            self.validate_full_scalar_index_options()?;
+        }
         if let Some(index_name) = self.fts_index_name()
             && self.full_text_query.is_none()
             && !matches!(self.filter.query_filter, Some(QueryFilter::Fts(_)))
@@ -940,6 +983,9 @@ impl Scanner {
                 &derived_columns,
             )?)?;
             let (early_expr, late_expr) = self.split_row_offset_predicate(expr);
+            let fragment_scope = (self.scalar_index_policy == ScalarIndexPolicy::RequireFull
+                && self.fragments.is_some())
+            .then(|| self.get_fragments_as_bitmap());
             let index_info = self
                 .dataset
                 .scalar_index_info_for_filter(
@@ -947,6 +993,7 @@ impl Scanner {
                     self.scalar_index_selection
                         .as_ref()
                         .map(|selection| selection.segments.as_slice()),
+                    fragment_scope.as_ref(),
                     &self.ignored_scalar_index_names,
                     use_scalar_index,
                 )
@@ -1257,7 +1304,18 @@ impl Scanner {
                 .data_storage_format
                 .lance_file_format()
                 != ConcreteFileVersion::V1;
+        // An empty selection has no rows to recheck. Still plan the expression
+        // to validate it and preserve the normal projection and aggregate semantics.
+        let require_full = self.scalar_index_policy == ScalarIndexPolicy::RequireFull;
+        let empty_scope = require_full
+            && self.filter.expr_filter.is_some()
+            && self
+                .fragments
+                .as_ref()
+                .unwrap_or_else(|| self.dataset.fragments())
+                .is_empty();
         let use_scalar_index = self.use_scalar_index
+            && !empty_scope
             && !scan_deleted_storage_rows
             && (self.prefilter || self.nearest.is_none());
         let mut filter_plan = self
@@ -1265,6 +1323,14 @@ impl Scanner {
             .await?;
 
         let has_deferred_filter = filter_plan.post_materialization_expr().is_some();
+        if require_full
+            && !empty_scope
+            && (has_deferred_filter || !filter_plan.expr_filter_plan.is_exact_index_search())
+        {
+            return Err(Error::invalid_input(
+                "scalar_index_policy=require_full requires an exact scalar index query for the entire filter",
+            ));
+        }
         if has_deferred_filter
             && (self.nearest.is_some() || full_text_query.is_some() || self.minhash_query.is_some())
         {
@@ -2292,6 +2358,103 @@ mod tests {
             .await?;
         assert_eq!(selected.scan_range_after_filter, Some(2..6));
         assert_eq!(scan.try_into_batch().await?, full.slice(2, 4));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn require_full_scalar_index_checks_selected_fragments_before_reading() -> Result<()> {
+        let dir = TempStrDir::default();
+        let mut dataset = write_scalar_page_fixture(dir.as_str()).await?;
+        dataset
+            .create_index(
+                &["idx"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await?;
+        let stale = dataset.fragments()[0].clone();
+        dataset.delete("idx = 1").await?;
+        let appended = arrow_array::record_batch!(("idx", Int32, [40]), ("payload", Utf8, ["d"]))?;
+        dataset
+            .append(
+                RecordBatchIterator::new([Ok(appended.clone())], appended.schema()),
+                None,
+            )
+            .await?;
+        let tracker = Arc::new(IOTracker::default());
+        let dataset = DatasetBuilder::from_uri(dir.as_str())
+            .with_store_params(ObjectStoreParams {
+                object_store_wrapper: Some(tracker.clone()),
+                ..Default::default()
+            })
+            .load()
+            .await?;
+        let mut scan = dataset.scan();
+        scan.filter("idx >= 0")?
+            .scalar_index_policy(ScalarIndexPolicy::RequireFull);
+        scan.limit(Some(1), None)?;
+        let error = scan.try_into_stream().await.err().unwrap();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("4 of 5 fragments"), "{error}");
+        let stats = tracker.incremental_stats();
+        for file in dataset.fragments().iter().flat_map(|f| &f.files) {
+            assert!(
+                !stats
+                    .requests
+                    .iter()
+                    .any(|r| r.path.as_ref().ends_with(&file.path))
+            );
+        }
+
+        scan.with_fragments(vec![]);
+        assert_eq!(scan.try_into_batch().await?.num_rows(), 0);
+
+        scan.with_fragments(vec![stale]);
+        let error = scan.create_plan().await.unwrap_err();
+        assert!(error.to_string().contains("scan snapshot"), "{error}");
+        scan.with_fragments(dataset.fragments()[..2].to_vec());
+        scan.limit(None, None)?;
+        assert!(scan.explain_plan(false).await?.contains("ScalarIndexQuery"));
+        let result = scan.try_into_batch().await?;
+        assert_eq!(result.num_rows(), 19);
+        scan.scalar_index_policy(ScalarIndexPolicy::Auto)
+            .use_scalar_index(false);
+        assert_eq!(result, scan.try_into_batch().await?);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::missing("payload = 'a'", "exact scalar index query", |_: &mut Scanner| {})]
+    #[case::residual("idx > 1 AND payload = 'a'", "exact scalar index query", |_: &mut Scanner| {})]
+    #[case::disabled("idx > 1", "use_scalar_index=false", |s: &mut Scanner| { s.use_scalar_index(false); })]
+    #[case::fast("idx > 1", "fast_search", |s: &mut Scanner| { s.fast_search(); })]
+    #[case::ignored("idx > 1", "exact scalar index query", |s: &mut Scanner| { s.with_ignored_scalar_indices(["idx_btree"]); })]
+    #[tokio::test]
+    async fn require_full_scalar_index_refuses_fallback(
+        #[case] predicate: &str,
+        #[case] reason: &str,
+        #[case] configure: fn(&mut Scanner),
+    ) -> Result<()> {
+        let dir = TempStrDir::default();
+        let mut dataset = write_scalar_page_fixture(dir.as_str()).await?;
+        dataset
+            .create_index(
+                &["idx"],
+                IndexType::BTree,
+                Some("idx_btree".into()),
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await?;
+        let mut scan = dataset.scan();
+        scan.filter(predicate)?
+            .scalar_index_policy(ScalarIndexPolicy::RequireFull);
+        configure(&mut scan);
+        let error = scan.create_plan().await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains(reason), "{error}");
         Ok(())
     }
 

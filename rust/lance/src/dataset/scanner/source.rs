@@ -58,8 +58,8 @@ use crate::io::exec::{
 use crate::{Error, Result};
 
 use super::{
-    LEGACY_DEFAULT_FRAGMENT_READAHEAD, PlannedFilteredScan, Scanner, default_io_buffer_size,
-    validate_batch_size,
+    LEGACY_DEFAULT_FRAGMENT_READAHEAD, PlannedFilteredScan, ScalarIndexPolicy, Scanner,
+    default_io_buffer_size, validate_batch_size,
 };
 
 // Carried descriptors and payloads share field identities but cannot satisfy each other's layout.
@@ -527,6 +527,13 @@ impl Scanner {
             overlay_stale_rows = self
                 .overlay_stale_index_rows(index_query, &candidate_frags)
                 .await?;
+            if self.scalar_index_policy == ScalarIndexPolicy::RequireFull
+                && !overlay_stale_rows.is_empty()
+            {
+                return Err(Error::invalid_input(
+                    "scalar_index_policy=require_full cannot replay stale index rows after an overlay",
+                ));
+            }
             // This feeds `FilteredReadExec`'s `EvaluatedIndex::without_rows`, which
             // ANDs it with a `ScalarIndexExec`-produced `IndexExprResult` — always
             // address-domain on the wire — so the block must be address-domain too.
@@ -557,6 +564,15 @@ impl Scanner {
             )
             .await?
                 & target_fragments;
+            if self.scalar_index_policy == ScalarIndexPolicy::RequireFull
+                && fragment_scope.len() != fragments_in_scope.len() as u64
+            {
+                return Err(Error::invalid_input(format!(
+                    "scalar_index_policy=require_full: scalar indices cover {} of {} fragments in the scan",
+                    fragment_scope.len(),
+                    fragments_in_scope.len()
+                )));
+            }
             // Manifest row counts are already in memory, so reporting coverage
             // in rows needs no extra I/O. Unknown counts (legacy manifests,
             // unknown deletion sizes) leave the whole figure unreported.

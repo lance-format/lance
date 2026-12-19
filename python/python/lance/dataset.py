@@ -827,6 +827,7 @@ class LanceDataset(pa.dataset.Dataset):
             Literal["all_binary", "blobs_descriptions", "all_descriptions"]
         ] = None,
         use_scalar_index: Optional[bool] = None,
+        scalar_index_policy: Optional[str] = None,
         ignored_scalar_indices: Optional[Iterable[str]] = None,
         ordered_index: Optional[str] = None,
         include_deleted_rows: Optional[bool] = None,
@@ -1011,6 +1012,13 @@ class LanceDataset(pa.dataset.Dataset):
             Lance will automatically use scalar indices to optimize a query.  In some
             corner cases this can make query performance worse and this parameter can
             be used to disable scalar indices in these cases.
+        scalar_index_policy: str, default "auto"
+            Set to ``"require_full"`` to raise ``ValueError`` at planning time if
+            scalar indices cannot answer the entire filter on every selected
+            fragment. For example, ``ds.scanner(filter="id = 42",
+            scalar_index_policy="require_full").to_table()`` fails after an
+            unindexed append. See ``ScannerBuilder.scalar_index_policy`` for
+            supported scans.
         ignored_scalar_indices: iterable of str, default None
             Logical scalar index names to ignore during expression-filter planning
             and ordered reads.
@@ -1223,6 +1231,7 @@ class LanceDataset(pa.dataset.Dataset):
         setopt(builder.with_row_address, with_row_address)
         setopt(builder.use_stats, use_stats)
         setopt(builder.use_scalar_index, use_scalar_index)
+        setopt(builder.scalar_index_policy, scalar_index_policy)
         setopt(builder.ignored_scalar_indices, ignored_scalar_indices)
         setopt(builder.ordered_index, ordered_index)
         setopt(builder.fast_search, fast_search)
@@ -1274,8 +1283,10 @@ class LanceDataset(pa.dataset.Dataset):
         """
         if self._default_scan_options is None:
             return self._ds.schema
-        else:
-            return self.scanner().projected_schema
+        if "scalar_index_policy" in self._default_scan_options:
+            # The view schema has no caller predicate to check for index coverage.
+            return self.scanner(scalar_index_policy="auto").projected_schema
+        return self.scanner().projected_schema
 
     @property
     def lance_schema(self) -> "LanceSchema":
@@ -1474,6 +1485,7 @@ class LanceDataset(pa.dataset.Dataset):
         late_materialization: Optional[bool | List[str]] = None,
         blob_handling: Optional[str] = None,
         use_scalar_index: Optional[bool] = None,
+        scalar_index_policy: Optional[str] = None,
         ignored_scalar_indices: Optional[Iterable[str]] = None,
         ordered_index: Optional[str] = None,
         include_deleted_rows: Optional[bool] = None,
@@ -1544,6 +1556,8 @@ class LanceDataset(pa.dataset.Dataset):
         use_scalar_index: bool, default True
             Allows custom control over scalar index usage.  See
             ``ScannerBuilder.use_scalar_index`` for more information.
+        scalar_index_policy: str, default "auto"
+            See ``ScannerBuilder.scalar_index_policy`` for the coverage rules.
         ignored_scalar_indices: iterable of str, default None
             Scalar index names to ignore during expression-filter planning and
             ordered reads. See ``ScannerBuilder.ignored_scalar_indices`` for more
@@ -1628,6 +1642,7 @@ class LanceDataset(pa.dataset.Dataset):
             late_materialization=late_materialization,
             blob_handling=blob_handling,
             use_scalar_index=use_scalar_index,
+            scalar_index_policy=scalar_index_policy,
             ignored_scalar_indices=ignored_scalar_indices,
             ordered_index=ordered_index,
             scan_in_order=scan_in_order,
@@ -1667,6 +1682,7 @@ class LanceDataset(pa.dataset.Dataset):
         blob_mode: str = _BLOB_PANDAS_MODE_LAZY,
         batch_size_bytes: Optional[int] = None,
         use_scalar_index: Optional[bool] = None,
+        scalar_index_policy: Optional[str] = None,
         ignored_scalar_indices: Optional[Iterable[str]] = None,
         ordered_index: Optional[str] = None,
         include_deleted_rows: Optional[bool] = None,
@@ -1710,6 +1726,7 @@ class LanceDataset(pa.dataset.Dataset):
             fragment_readahead=fragment_readahead,
             late_materialization=late_materialization,
             use_scalar_index=use_scalar_index,
+            scalar_index_policy=scalar_index_policy,
             ignored_scalar_indices=ignored_scalar_indices,
             ordered_index=ordered_index,
             scan_in_order=scan_in_order,
@@ -2215,6 +2232,7 @@ class LanceDataset(pa.dataset.Dataset):
         late_materialization: Optional[bool | List[str]] = None,
         blob_handling: Optional[str] = None,
         use_scalar_index: Optional[bool] = None,
+        scalar_index_policy: Optional[str] = None,
         ignored_scalar_indices: Optional[Iterable[str]] = None,
         ordered_index: Optional[str] = None,
         strict_batch_size: Optional[bool] = None,
@@ -2256,6 +2274,7 @@ class LanceDataset(pa.dataset.Dataset):
             late_materialization=late_materialization,
             blob_handling=blob_handling,
             use_scalar_index=use_scalar_index,
+            scalar_index_policy=scalar_index_policy,
             ignored_scalar_indices=ignored_scalar_indices,
             ordered_index=ordered_index,
             scan_in_order=scan_in_order,
@@ -2807,17 +2826,25 @@ class LanceDataset(pa.dataset.Dataset):
         return self.scanner(offset=start, limit=end - start, columns=columns).to_table()
 
     def count_rows(
-        self, filter: Optional[Union[str, Expression]] = None, **kwargs: Any
+        self,
+        filter: Optional[Union[str, Expression]] = None,
+        *,
+        scalar_index_policy: Optional[str] = None,
+        **kwargs: Any,
     ) -> int:
         """Count rows in the dataset matching the filter.
 
-        Arrow-filtered counts on ordinary scans ignore saved ``limit``,
-        ``offset``, and ``order_by``.
+        Ordinary scans with an Arrow filter or a scalar index policy ignore
+        saved ``limit``, ``offset``, and ``order_by``.
 
         Parameters
         ----------
         filter : str or pyarrow.compute.Expression, optional
             Count only rows matching this predicate.
+        scalar_index_policy : str, optional
+            Override the saved policy for this count. For example,
+            ``ds.count_rows(filter="id = 42", scalar_index_policy="require_full")``
+            requires full index coverage. See ``ScannerBuilder.scalar_index_policy``.
         **kwargs : dict, optional
             PyArrow scan tuning arguments are accepted for compatibility.
             To count rows in a selected fragment, use :meth:`LanceFragment.count_rows`.
@@ -2833,9 +2860,19 @@ class LanceDataset(pa.dataset.Dataset):
                 "LanceDataset.count_rows() does not support fragments. "
                 "Call LanceFragment.count_rows() on the selected fragments."
             )
-        if isinstance(filter, pa.compute.Expression):
-            # TODO: consolidate all to use scanner
-            scanner = self.scanner(columns=[], with_row_id=True, filter=filter)
+        # Native SQL counts create a fresh scanner without the saved scan scope.
+        defaults = self._default_scan_options or {}
+        if (
+            isinstance(filter, pa.compute.Expression)
+            or scalar_index_policy is not None
+            or (filter is not None and defaults.get("scalar_index_policy") is not None)
+        ):
+            scanner = self.scanner(
+                columns=[],
+                with_row_id=True,
+                filter=filter,
+                scalar_index_policy=scalar_index_policy,
+            )
             return _without_pagination_and_ordering(scanner).count_rows()
 
         return self._ds.count_rows(filter)
