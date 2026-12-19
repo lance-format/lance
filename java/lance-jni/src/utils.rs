@@ -604,7 +604,6 @@ pub fn get_vector_index_params(
                 stages,
                 version: IndexFileVersion::V3,
                 skip_transpose: false,
-                merge_write_pipeline_depth: 0,
                 runtime_hints: Default::default(),
             })
         },
