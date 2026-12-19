@@ -62,7 +62,13 @@ use lance_index::{
     INDEX_AUXILIARY_FILE_NAME, INDEX_FILE_NAME, pb,
     vector::{
         DISTANCE_TYPE_KEY,
-        ivf::{IvfBuildParams, storage::IVF_METADATA_KEY},
+        ivf::{
+            IvfBuildParams,
+            storage::{
+                IVF_METADATA_KEY, IVF_VECTOR_NORM_STATS_KEY, NormStatsAccumulator, VectorNormStats,
+                reconcile_vector_norm_stats,
+            },
+        },
         quantizer::Quantization,
         storage::{StorageBuilder, VectorStore},
         transform::Transformer,
@@ -1063,11 +1069,13 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
 
     fn restore_input(&mut self, input: pipeline::VectorInput) {
         match input {
-            pipeline::VectorInput::Prepared(reader) => {
-                self.shuffle_reader = Some(pipeline::PreparedShuffle::ordinary(reader))
+            pipeline::VectorInput::Prepared { reader, norm_stats } => {
+                self.shuffle_reader = Some(pipeline::PreparedShuffle::ordinary_with_norm_stats(
+                    reader, norm_stats,
+                ));
             }
             pipeline::VectorInput::PreparedGroupedArtifact(reader) => {
-                self.shuffle_reader = Some(reader)
+                self.shuffle_reader = Some(reader);
             }
             input => *self.shuffle_data_input.lock().unwrap() = Some(input),
         }
@@ -1453,7 +1461,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                 .as_deref()
                 .ok_or_else(|| Error::invalid_input("shuffler not set before shuffle data"))?;
             if let Some(source) = raw {
-                let reader = pipeline::shuffle_and_quantize(
+                let (reader, norm_stats) = pipeline::shuffle_and_quantize(
                     &options,
                     ivf,
                     quantizer,
@@ -1462,17 +1470,21 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                     None,
                 )
                 .await?;
-                guard.input.vectors = pipeline::VectorInput::Shuffled { source, reader };
+                guard.input.vectors = pipeline::VectorInput::Shuffled {
+                    source,
+                    reader,
+                    norm_stats,
+                };
             } else {
                 let pipeline::VectorInput::Stream(data) =
                     std::mem::replace(&mut guard.input.vectors, pipeline::VectorInput::Consumed)
                 else {
                     return Err(Error::internal("explicit shuffle lost its stream"));
                 };
-                let reader =
+                let (reader, norm_stats) =
                     pipeline::shuffle_and_quantize(&options, ivf, quantizer, data, shuffler, None)
                         .await?;
-                guard.input.vectors = pipeline::VectorInput::Prepared(reader);
+                guard.input.vectors = pipeline::VectorInput::Prepared { reader, norm_stats };
             }
         }
         Ok(self)
@@ -1522,6 +1534,17 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             self.transpose_codes,
             self.writes_row_addr_identity(),
         )?;
+        let norm_stats_input = NormStatsMergeInput {
+            sources: self
+                .existing_indices
+                .iter()
+                .filter(|src| src.index.num_rows() > 0)
+                .map(|src| src.index.vector_norm_stats().cloned())
+                .collect(),
+            // Pigeonhole reconciliation against `storage_ivf.num_rows()` inside
+            // `merge_partitions` proves lossless row preservation for remap.
+            allow_exact_moments: true,
+        };
         let target = MergeTarget {
             store: &self.store,
             index_dir: &self.index_dir,
@@ -1536,6 +1559,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                 .as_ref()
                 .map(|shuffle| shuffle.reader.total_loss()),
             write_pipeline_depth: self.merge_write_pipeline_depth,
+            norm_stats_input,
         };
         merge_partitions(ivf, target, layout, build_stream).await
     }
@@ -1879,6 +1903,13 @@ async fn take_partition_batches(
     Ok((batches, loss))
 }
 
+/// Norm statistics inputs reconciled against final auxiliary storage row count.
+#[derive(Default)]
+struct NormStatsMergeInput {
+    sources: Vec<Option<VectorNormStats>>,
+    allow_exact_moments: bool,
+}
+
 /// Where and how `merge_partitions` writes the index files.
 struct MergeTarget<'a> {
     store: &'a ObjectStore,
@@ -1893,6 +1924,8 @@ struct MergeTarget<'a> {
     /// Storage batches whose page writes may stay pending behind the next batch's encodes
     /// (`FileWriter::write_batch_deferred`); 0 writes each batch before the next.
     write_pipeline_depth: usize,
+    /// Per-source norm statistics reconciled against final written rows.
+    norm_stats_input: NormStatsMergeInput,
 }
 
 /// Heuristic ceiling on estimated `auxiliary.idx` page descriptors
@@ -1942,6 +1975,7 @@ async fn merge_partitions(
         progress,
         shuffle_loss,
         write_pipeline_depth,
+        norm_stats_input,
     } = target;
     let MergeLayout {
         quantization_type,
@@ -2090,7 +2124,11 @@ async fn merge_partitions(
 
                         if storage_writer.is_none() {
                             check_identity_column(batch.schema_ref(), &identity_field)?;
-                            let storage_schema: Schema = batch.schema_ref().as_ref().try_into()?;
+                            let mut storage_schema: Schema =
+                                batch.schema_ref().as_ref().try_into()?;
+                            // Explicitly strip inherited norm metadata so an IVF_FLAT
+                            // merge/remap never carries stale stats from the first input schema.
+                            storage_schema.metadata.remove(IVF_VECTOR_NORM_STATS_KEY);
                             storage_writer = Some(file_versions::create_writer(
                                 format_version,
                                 store.create(&storage_path).await?,
@@ -2225,6 +2263,18 @@ async fn merge_partitions(
         serde_json::to_string(&partition_index_metadata)?,
     );
 
+    if distance_type == DistanceType::Dot
+        && let Some(stats) = reconcile_vector_norm_stats(
+            &norm_stats_input.sources,
+            storage_ivf.num_rows(),
+            norm_stats_input.allow_exact_moments,
+        )
+    {
+        let stats_json = stats.to_metadata_json()?;
+        storage_writer.add_schema_metadata(IVF_VECTOR_NORM_STATS_KEY, stats_json.clone());
+        index_writer.add_schema_metadata(IVF_VECTOR_NORM_STATS_KEY, stats_json);
+    }
+
     let storage_result = storage_writer.finish_with_metadata_size().await?;
     let index_result = index_writer.finish_with_metadata_size().await?;
 
@@ -2345,6 +2395,7 @@ async fn shuffle_transformed(
     ivf_params: Option<&IvfBuildParams>,
     shuffler: &dyn Shuffler,
     split_budget: Option<Arc<SplitShuffleBudget>>,
+    norm_observer: Option<Arc<NormStatsAccumulator>>,
 ) -> Result<Option<Box<dyn ShuffleReader>>> {
     let precomputed_partitions = if let Some(params) = ivf_params {
         load_precomputed_partitions_if_available(params)
@@ -2377,6 +2428,7 @@ async fn shuffle_transformed(
             let partition_map = partition_map.clone();
             let ivf_transformer = transformer.clone();
             let split_budget = split_budget.clone();
+            let norm_observer = norm_observer.clone();
             lance_core::utils::tokio::spawn(async move {
                 // A task can outlive its caller. Retain admission until it
                 // drops the raw data and any transform intermediates.
@@ -2423,7 +2475,11 @@ async fn shuffle_transformed(
 
                 match batch.schema().column_with_name(code_column) {
                     Some(_) => {
-                        // this batch is already transformed (in case of GPU training)
+                        // this batch is already transformed (in case of GPU training):
+                        // raw vectors were not observed, so fail closed on norm stats.
+                        if let Some(observer) = norm_observer.as_ref() {
+                            observer.mark_unknown();
+                        }
                         Ok(batch)
                     }
                     None => ivf_transformer.transform(&batch),
@@ -5659,6 +5715,7 @@ mod tests {
             progress: Arc::new(NoopIndexBuildProgress),
             shuffle_loss: None,
             write_pipeline_depth: depth,
+            norm_stats_input: NormStatsMergeInput::default(),
         };
         let stream: BuildStream = stream::iter(0..num_partitions)
             .map(move |partition_id| async move {
