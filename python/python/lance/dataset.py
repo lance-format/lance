@@ -924,7 +924,8 @@ class LanceDataset(pa.dataset.Dataset):
                 }
 
             ``q`` may also be a 2-D array-like value, a list of vectors, or an Arrow
-            list, large-list, or fixed-size-list array, including chunked arrays.
+            list, large-list, or fixed-size-list array. Arrow arrays of one-dimensional
+            fixed-shape tensors are also accepted. Arrow inputs may be chunked.
             For fixed-size vector columns, Lance runs a batch nearest-neighbor
             query, returns up to ``k`` rows for each query vector, and adds
             an Int32 non-null ``query_index`` as the first output column to identify
