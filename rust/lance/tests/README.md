@@ -11,6 +11,11 @@ tests/
 ├── dataset_suite/        # formerly src/dataset/tests
 │   ├── main.rs           # declares the area's modules
 │   └── <module>.rs
+├── maintenance_suite/    # compaction, commit and fragment tests, formerly
+│   ├── main.rs           # under src/dataset/optimize, src/io/commit and
+│   ├── commit/           # src/dataset/fragment
+│   ├── fragment/
+│   └── optimize/
 └── <area>_suite/         # one target per area, same layout
 ```
 

@@ -408,7 +408,22 @@ impl RepackPlanWithOutputBases {
     }
 }
 
+/// Runs one compaction task against `dataset`, as a worker would.
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub async fn rewrite_files(
+    dataset: std::borrow::Cow<'_, Dataset>,
+    task: TaskData,
+    options: &CompactionOptions,
+) -> Result<RewriteResult> {
+    CompactionTask {
+        task,
+        read_version: dataset.manifest.version,
+        options: options.clone(),
+    }
+    .execute(&dataset)
+    .await
+}
+
 #[cfg(test)]
-pub(crate) mod tests;
-#[cfg(test)]
-use tests::rewrite_files;
+mod tests;

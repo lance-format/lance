@@ -5,7 +5,7 @@
 //!
 //! A task only writes replacement fragments and returns [`RewriteResult`];
 //! publication is exclusively a commit responsibility. Tests live in
-//! `optimize/tests/execution.rs` and `optimize/tests/lineage.rs`.
+//! `rust/lance/tests/maintenance_suite/optimize/execution.rs` and `lineage.rs`.
 
 use std::borrow::Cow;
 use std::ops::AddAssign;

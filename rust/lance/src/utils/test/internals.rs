@@ -17,28 +17,30 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::{Arc, LazyLock};
 
+use arrow_array::RecordBatch;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::Expr;
 use futures::future::BoxFuture;
 use lance_core::Result;
 use lance_core::cache::LanceCache;
-use lance_core::datatypes::{Projection, Schema};
+use lance_core::datatypes::{BlobHandling, Projection, Schema};
 use lance_datafusion::exec::LanceExecutionOptions;
+use lance_file::reader::ReaderProjection;
 use lance_file::version::ConcreteFileVersion;
-use lance_index::frag_reuse::CompactFragReuseIndex;
+use lance_index::frag_reuse::{CompactFragReuseIndex, FragReuseIndexDetails};
 use lance_index::vector::quantizer::Quantization;
 use lance_index::vector::v3::subindex::IvfSubIndex;
 use lance_io::object_store::{ObjectStore, ObjectStoreParams};
 use lance_io::read_budget::QueryId;
-use lance_io::scheduler::IoStats;
+use lance_io::scheduler::{IoStats, ScanScheduler};
 use lance_select::RowAddrMask;
-use lance_table::format::{BasePath, Fragment, IndexMetadata, ManifestBuildConfig};
-use lance_table::io::commit::CommitConfig;
+use lance_table::format::{BasePath, Fragment, IndexMetadata, Manifest, ManifestBuildConfig};
+use lance_table::io::commit::{CommitConfig, CommitHandler, ManifestLocation};
 use lance_table::system_index::frag_reuse::ledger::FragReuseLedger;
 use lance_table::transaction::Transaction;
 use lance_table_runtime::TableView;
 use lance_table_runtime::caches::GlobalMetadataCache;
-use lance_table_runtime::commit::TransactionReadSource;
+use lance_table_runtime::commit::{CommitTransactionOptions, TransactionReadSource};
 use lance_table_runtime::fragment::{FragReadConfig, V1FragmentReader};
 use object_store::path::Path;
 use rand::Rng;
@@ -49,6 +51,7 @@ use crate::Dataset;
 use crate::dataset::CommitBuilder;
 use crate::dataset::fragment::FileFragment;
 use crate::dataset::scanner::Scanner;
+use crate::dataset::updater::Updater;
 use crate::index::prefilter::DatasetPreFilter;
 use crate::index::vector::ivf::search_memory::PartitionReservation as Reservation;
 use crate::index::vector::ivf::v2::IVFIndex;
@@ -132,6 +135,67 @@ pub fn parse_deep_clone_stream_concurrency(value: &str) -> Result<usize> {
 
 pub fn sample_row_offsets(rng: &mut impl Rng, num_rows: usize, n: usize) -> Vec<u64> {
     crate::dataset::sample_row_offsets(rng, num_rows, n)
+}
+
+/// Mirrors `index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY`.
+pub const VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY: &str =
+    crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY;
+
+pub async fn commit_transaction(
+    dataset: &Dataset,
+    object_store: &ObjectStore,
+    commit_handler: &dyn CommitHandler,
+    transaction: &Transaction,
+    options: CommitTransactionOptions<'_>,
+) -> Result<(Manifest, ManifestLocation)> {
+    crate::io::commit::commit_transaction(
+        dataset,
+        object_store,
+        commit_handler,
+        transaction,
+        options,
+    )
+    .await
+}
+
+/// Staged remapping plans are crate-private, so callers outside the crate can
+/// only pass `None` for `staged`.
+pub async fn tagged_segment_coverage(
+    dataset: &Dataset,
+    segments: &[&IndexMetadata],
+    staged: Option<Infallible>,
+) -> Result<Option<HashMap<Uuid, RoaringBitmap>>> {
+    let staged = staged.map(|never| match never {});
+    crate::index::append::tagged_segment_coverage(dataset, segments, staged).await
+}
+
+pub async fn open_frag_reuse_index(
+    uuid: Uuid,
+    details: &FragReuseIndexDetails,
+) -> Result<CompactFragReuseIndex> {
+    crate::index::frag_reuse::open_frag_reuse_index(uuid, details).await
+}
+
+pub async fn build_frag_reuse_index_metadata(
+    dataset: &Dataset,
+    index_meta: Option<&IndexMetadata>,
+    details: FragReuseIndexDetails,
+    fragment_bitmap: RoaringBitmap,
+) -> Result<IndexMetadata> {
+    crate::index::frag_reuse::build_frag_reuse_index_metadata(
+        dataset,
+        index_meta,
+        details,
+        fragment_bitmap,
+    )
+    .await
+}
+
+pub async fn load_raw_frag_reuse_content(
+    dataset: &Dataset,
+    entry: &IndexMetadata,
+) -> Result<Vec<u8>> {
+    crate::index::frag_reuse::load_raw_frag_reuse_content(dataset, entry).await
 }
 
 pub trait ScannerInternals {
@@ -251,6 +315,27 @@ pub trait FileFragmentInternals {
         projection: &Schema,
         read_config: &FragReadConfig,
     ) -> Result<V1FragmentReader>;
+    #[allow(async_fn_in_trait)]
+    async fn take_rows(
+        &self,
+        row_offsets: &[u32],
+        projection: &Schema,
+        read_config: FragReadConfig,
+    ) -> Result<RecordBatch>;
+    #[allow(async_fn_in_trait)]
+    async fn updater<T: AsRef<str>>(
+        &self,
+        columns: Option<&[T]>,
+        schemas: Option<(Schema, Schema)>,
+        batch_size: Option<u32>,
+        blob_handling: Option<BlobHandling>,
+    ) -> Result<Updater>;
+    #[allow(async_fn_in_trait)]
+    async fn storage_stats_with(
+        &self,
+        dataset_schema: &Schema,
+        scan_scheduler: Arc<ScanScheduler>,
+    ) -> Result<Vec<(u32, u64)>>;
 }
 
 impl FileFragmentInternals for FileFragment {
@@ -260,6 +345,33 @@ impl FileFragmentInternals for FileFragment {
         read_config: &FragReadConfig,
     ) -> Result<V1FragmentReader> {
         Self::open_v1_fragment_reader(self, projection, read_config).await
+    }
+
+    async fn take_rows(
+        &self,
+        row_offsets: &[u32],
+        projection: &Schema,
+        read_config: FragReadConfig,
+    ) -> Result<RecordBatch> {
+        Self::take_rows(self, row_offsets, projection, read_config).await
+    }
+
+    async fn updater<T: AsRef<str>>(
+        &self,
+        columns: Option<&[T]>,
+        schemas: Option<(Schema, Schema)>,
+        batch_size: Option<u32>,
+        blob_handling: Option<BlobHandling>,
+    ) -> Result<Updater> {
+        Self::updater(self, columns, schemas, batch_size, blob_handling).await
+    }
+
+    async fn storage_stats_with(
+        &self,
+        dataset_schema: &Schema,
+        scan_scheduler: Arc<ScanScheduler>,
+    ) -> Result<Vec<(u32, u64)>> {
+        Self::storage_stats_with(self, dataset_schema, scan_scheduler).await
     }
 }
 
@@ -328,6 +440,13 @@ pub trait IvfIndexInternals: Sized {
         storage_rows: usize,
         io_stats: Option<&IoStats>,
     ) -> Result<Option<Vec<Option<u32>>>>;
+    #[allow(async_fn_in_trait)]
+    async fn read_sub_index_batch(
+        &self,
+        partition_id: usize,
+        projection: Option<&ReaderProjection>,
+        io_stats: Option<IoStats>,
+    ) -> Result<RecordBatch>;
 }
 
 impl<S: IvfSubIndex + 'static, Q: Quantization> IvfIndexInternals for IVFIndex<S, Q> {
@@ -361,5 +480,14 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IvfIndexInternals for IVFIndex<S
         io_stats: Option<&IoStats>,
     ) -> Result<Option<Vec<Option<u32>>>> {
         Self::dropped_row_positions(self, partition_id, storage_rows, io_stats).await
+    }
+
+    async fn read_sub_index_batch(
+        &self,
+        partition_id: usize,
+        projection: Option<&ReaderProjection>,
+        io_stats: Option<IoStats>,
+    ) -> Result<RecordBatch> {
+        Self::read_sub_index_batch(self, partition_id, projection, io_stats).await
     }
 }

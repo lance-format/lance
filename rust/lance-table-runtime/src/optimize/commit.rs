@@ -8,7 +8,7 @@
 //! for dataset GC because a replayed result may already be referenced by an
 //! earlier, ambiguous commit. `commit_fresh_compaction` is the exception for
 //! results produced by the same call. Tests live in
-//! `optimize/tests/commit.rs` and `optimize/tests/frag_reuse.rs`.
+//! `rust/lance/tests/maintenance_suite/optimize/commit.rs` and `frag_reuse.rs`.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};

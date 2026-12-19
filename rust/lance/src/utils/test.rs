@@ -30,6 +30,7 @@ use crate::dataset::{WriteDestination, WriteParams};
 
 mod budgeted_failing_reads;
 pub mod covering;
+mod failing_reads;
 mod failing_store;
 pub mod internals;
 pub mod serializing_cache;
@@ -37,6 +38,7 @@ mod throttle_store;
 
 pub use crate::dataset::blob::test_util as blob;
 pub use budgeted_failing_reads::open_with_budgeted_failing_reads;
+pub use failing_reads::{FailingReadStore, open_with_failing_reads};
 pub use failing_store::FailingProxyStore;
 pub use throttle_store::ThrottledStoreWrapper;
 

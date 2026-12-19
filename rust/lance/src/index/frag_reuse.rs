@@ -1296,10 +1296,11 @@ pub(crate) async fn open_frag_reuse_index(
     CompactFragReuseIndex::try_new(uuid, details.clone())
 }
 
-#[cfg(test)]
-pub(crate) async fn build_new_frag_reuse_index(
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub async fn build_new_frag_reuse_index(
     dataset: &Dataset,
-    frag_reuse_groups: Vec<FragReuseGroup>,
+    frag_reuse_groups: Vec<lance_index::frag_reuse::FragReuseGroup>,
     new_fragment_bitmap: RoaringBitmap,
     dataset_version: u64,
 ) -> lance_core::Result<IndexMetadata> {
@@ -1376,8 +1377,9 @@ async fn build_frag_reuse_rewrite_entry(
     .await
 }
 
-#[cfg(test)]
-pub(crate) async fn undeferrable_rewrite_segments(
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub async fn undeferrable_rewrite_segments(
     dataset: &Dataset,
     rewritten: &RoaringBitmap,
 ) -> lance_core::Result<Vec<Uuid>> {
@@ -1390,8 +1392,9 @@ pub(crate) async fn undeferrable_rewrite_segments(
     .await
 }
 
-#[cfg(test)]
-pub(crate) async fn undeferrable_segments_covering<'a>(
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub async fn undeferrable_segments_covering<'a>(
     dataset: &Dataset,
     segments: impl Iterator<Item = &'a IndexMetadata>,
     fragments: &RoaringBitmap,

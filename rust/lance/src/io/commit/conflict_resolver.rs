@@ -94,6 +94,3 @@ impl<'a> TransactionRebase<'a> {
         .await
     }
 }
-
-#[cfg(test)]
-mod tests;
