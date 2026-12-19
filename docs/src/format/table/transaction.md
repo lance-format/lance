@@ -729,6 +729,13 @@ correctness. Apply rejects an unchanged tombstone whose fields are not all
 re-bound that way, and an `AddDataFile` whose `data_unchanged` differs from
 that of the tombstone it re-binds.
 
+`ConfigUpdate` must preserve the presence and exact value of each packing
+key (`packed` and `lance-encoding:packed`). Compare every field ID present
+in both the target manifest (including concurrent commits) and the resulting
+manifest (after all actions). This applies even if the field has no stored
+data or is rewritten under the same ID. A concurrent writer can still
+commit a file in the original layout.
+
 ### Column Order
 
 `AddField` appends a field to its parent's children or to the top-level
@@ -753,16 +760,27 @@ step. Reject the entire operation if a required reference or position is
 missing, a reference is reserved or does not resolve to a live field, or
 the anchor is not a distinct sibling of the field being moved.
 
-For a nested move, the immediate parent must be a struct. Reject moves
-under any [packed struct](../file/encoding.md#struct-packing) because its
-children are decoded by position. Also reject moves where the type fixes
-the order of its children, as it does for a map entry's key and value or
-the fields of a [Blob v2](blob.md#table-schema). The map, blob or packed
-struct can itself move as a unit among its siblings.
+For a nested move, the immediate parent must be a struct. Neither the
+parent nor any ancestor may be [packed](../file/encoding.md#struct-packing)
+because readers decode packed children by position. Also reject moves
+where the type fixes the order of its children, as it does for a map
+entry's key and value or the fields of a [Blob v2](blob.md#table-schema).
+The map, blob or packed struct can itself move as a unit among its siblings.
 
-Check the layout before replay, at the move and in the final schema
-wherever the parent exists. A temporary metadata change must not allow
-a writer to reorder packed children.
+Check these restrictions in the target schema before applying any pending
+actions, at `MoveField` after the preceding actions, and in the schema
+after all actions. Check each field by ID wherever it exists. Clearing a
+packing key for the duration of a move cannot make the move valid.
+
+Reject the move unless the writer can rule out packed storage of the
+parent and its ancestors in every live base or [overlay](data_overlay_file.md)
+column of the resulting manifest. Use each file's version and
+[field-to-column mapping](index.md#data-files) and, if needed, its stored
+encoding. Missing packing keys alone do not establish how a file was written.
+
+If the move commits first, a writer replaying `AddDataFile` or `AddOverlays`
+must ensure that any packed values it binds still match the resulting
+schema's layout and child order.
 
 Remove the field with its entire subtree from its sibling list. For
 `first`, insert it at the start of that list. For `after`, locate the
@@ -812,10 +830,12 @@ if that operation also resets the table before moving a field.
 | `MoveField` | Only if the order check applies and the lists differ. Committed moves that restore the original order are compatible. |
 | `AlterField` | No. Either referenced field can change its name or nullability. |
 | `PromoteField` (when supported) | No. A promotion keeps the field ID and position. |
-| `AddFragment`, `RemoveFragment`, `AddDataFile`, `TombstoneFieldData`, `SetDeletionFile`, `AddOverlays`, `RefreshRowVersionMetadata` | No. |
+| `ConfigUpdate` | No. Changing either packing key on a surviving field is invalid even without a move. |
+| `AddDataFile`, `AddOverlays` | Only if an added file may supply packed values for the parent or an ancestor in the resulting manifest. |
+| `AddFragment`, `RemoveFragment`, `TombstoneFieldData`, `SetDeletionFile`, `RefreshRowVersionMetadata` | No. |
 | `AddIndexSegment`, `RemoveIndexSegment`, `AdjustIndexCoverage`, `DropIndex`, `AppendFragReuseTransition`, `TrimFragReuse`, `UpdateCompactedSsTables` | No. |
 | `add_fragment_with_metadata`, `add_index_segment_with_metadata` | No. |
-| `ConfigUpdate`, `AddBase`, `AddClustering`, `ReserveFragmentIds`, `ReserveRowIds` | No. |
+| `AddBase`, `AddClustering`, `ReserveFragmentIds`, `ReserveRowIds` | No. |
 | `AssertUniqueKeys`, `AssertCellsUnchanged` | No. |
 
 ### Fragment Reuse History

@@ -326,9 +326,10 @@ message AddField {
  * Move a live field within the top-level fields or the children of a struct.
  * For `after`, the anchor must be a different live field with the same parent.
  * Either reference can name a committed field or one minted earlier in this
- * operation. Reject moves inside packed structs or child lists with a fixed
- * order. Remove the field before locating its destination. A missing position
- * is invalid.
+ * operation. Reject moves within fixed-order child lists or inside packed
+ * structs. For the parent and its ancestors, rule out packing in live base
+ * and overlay columns even if the schema lacks a packing key. Remove the
+ * field before locating its destination. A missing position is invalid.
  */
 message MoveField {
   // Required field to move, together with its entire subtree.
@@ -463,7 +464,9 @@ message ConfigUpdate {
   optional UpdateMap schema_metadata = 3;
   /*
    * Per-field metadata updates, keyed by Ref so a field minted in the same
-   * operation (Local) can receive metadata.
+   * operation (Local) can receive metadata. For each field id present in both
+   * the target and resulting manifests, preserve the presence and exact value
+   * of each packing key (`packed` and `lance-encoding:packed`).
    */
   repeated FieldMetadata field_metadata = 4;
 
