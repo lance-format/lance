@@ -1802,7 +1802,7 @@ async fn test_crash_replay_skips_post_gap_orphan_and_multi_gap_bridges_cleanly()
     assert_eq!(entry6.writer_epoch, 2);
     assert!(
         !entry6.pipelined,
-        "Phase-1 default K=1 writer must not stamp mem_wal_pipelined"
+        "Phase-1 default K=1 writer must emit canonical non-pipelined writer_epoch"
     );
     writer2.abort().await.unwrap();
 
@@ -1937,7 +1937,7 @@ async fn test_zone1_serial_skips_late_orphan_and_zone2_conflict_self_poisons() {
     let tailer = WalTailer::new(Arc::clone(&store), base.clone(), dir_id, shard_id);
     assert!(
         tailer.read_entry(4).await.unwrap().unwrap().pipelined,
-        "K=4 pipelined WalFlushLoop must stamp mem_wal_pipelined=true"
+        "K=4 pipelined WalFlushLoop must emit leading-zero pipelined writer_epoch"
     );
 
     // Next Zone-1 write lands at pos=5 (crossing into Zone 2 at next_pos = 6).
@@ -2651,7 +2651,7 @@ async fn test_rolling_upgrade_non_pipelined_entry_after_higher_epoch_sentinel_is
     let schema = test_schema();
 
     // Shard A: Reproduces rolling-upgrade mixed-version sequence where an old
-    // K=1 `WalAppender` (epoch 1, no `mem_wal_pipelined` marker, lacking
+    // K=1 `WalAppender` (epoch 1, canonical `writer_epoch`, lacking
     // post-discovery fence check) pauses before its first append, epoch 2
     // writes a fence sentinel at pos=1 and exits, and old epoch 1 resumes,
     // discovers pos=2, and writes an acknowledged entry at pos=2.
@@ -2669,19 +2669,21 @@ async fn test_rolling_upgrade_non_pipelined_entry_after_higher_epoch_sentinel_is
         )
         .await
         .unwrap();
-    // Construct a raw pre-upgrade Arrow IPC stream directly (bypassing the new
-    // serializer) whose caller metadata includes arbitrary values for both
-    // `mem_wal_pipelined=true` and `lance:mem_wal:pipelined_put_epoch=false`
-    // (a pre-upgrade writer did not reserve these keys). Decoding must neither
-    // error nor misclassify the entry as a pipelined orphan.
+    // Construct a raw pre-upgrade Arrow IPC stream directly (simulating a
+    // legacy serial writer that always overwrote `writer_epoch` with canonical
+    // `e1.to_string()` while copying arbitrary caller metadata verbatim,
+    // including the exact `v1:{e1}` and `mem_wal_pipelined=true` values).
+    // Decoding must neither error nor misclassify the entry as pipelined, and
+    // replay must preserve all acknowledged rows without dropping any metadata.
     let old_acked_batch = make_batch(&schema, 1, 5, 32);
     let mut legacy_meta = schema.metadata().clone();
     legacy_meta.insert(super::WRITER_EPOCH_KEY.to_string(), e1.to_string());
     legacy_meta.insert("mem_wal_pipelined".to_string(), "true".to_string());
     legacy_meta.insert(
         "lance:mem_wal:pipelined_put_epoch".to_string(),
-        "false".to_string(),
+        format!("v1:{e1}"),
     );
+    legacy_meta.insert("custom_flag".to_string(), "false".to_string());
     let legacy_ipc_schema = Arc::new(Schema::new_with_metadata(
         schema.fields().to_vec(),
         legacy_meta,
@@ -2704,9 +2706,10 @@ async fn test_rolling_upgrade_non_pipelined_entry_after_higher_epoch_sentinel_is
 
     let legacy_tailer = WalTailer::new(Arc::clone(&store), base.clone(), dir_id, shard_old);
     let legacy_decoded = legacy_tailer.read_entry(2).await.unwrap().unwrap();
+    assert_eq!(legacy_decoded.writer_epoch, e1);
     assert!(
         !legacy_decoded.pipelined,
-        "pre-upgrade IPC metadata with non-matching value must not be treated as pipelined"
+        "legacy canonical writer_epoch must never be misclassified as pipelined regardless of caller metadata"
     );
     assert_eq!(
         legacy_decoded.batches[0]
@@ -2714,8 +2717,16 @@ async fn test_rolling_upgrade_non_pipelined_entry_after_higher_epoch_sentinel_is
             .metadata()
             .get("lance:mem_wal:pipelined_put_epoch")
             .map(String::as_str),
-        Some("false"),
-        "non-matching pre-upgrade caller metadata must round-trip without aborting decoding"
+        Some(format!("v1:{e1}").as_str()),
+        "legacy caller metadata (including exact v1:{{epoch}}) must round-trip verbatim"
+    );
+    assert_eq!(
+        legacy_decoded.batches[0]
+            .schema()
+            .metadata()
+            .get("mem_wal_pipelined")
+            .map(String::as_str),
+        Some("true"),
     );
 
     let w3_old = ShardWriter::open(
@@ -2742,10 +2753,9 @@ async fn test_rolling_upgrade_non_pipelined_entry_after_higher_epoch_sentinel_is
     );
     w3_old.close().await.unwrap();
 
-    // Shard B: Same positions and epochs, EXCEPT pos=2 carries the exact
-    // writer-bound `lance:mem_wal:pipelined_put_epoch = v1:{epoch}` marker
-    // (from a K>1 pipelined writer). Epoch-3 replay MUST skip that
-    // unacknowledged pipelined orphan.
+    // Shard B: Same positions and epochs, EXCEPT pos=2 carries the writer-owned
+    // leading-zero `writer_epoch = "0{pe1}"` pipelined provenance (from a K>1
+    // pipelined writer). Epoch-3 replay MUST skip that unacknowledged orphan.
     let shard_pipe = Uuid::new_v4();
     let manifest_pipe = ShardManifestStore::new(Arc::clone(&store), &base, dir_id, shard_pipe, 0);
     let (pe1, _) = manifest_pipe.claim_epoch(0).await.unwrap();
