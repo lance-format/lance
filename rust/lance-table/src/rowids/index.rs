@@ -627,11 +627,13 @@ impl RowIdIndex {
         }
 
         let mut chunks = merged.iter().peekable();
+        let mut rank = BitmapRank::default();
         for (id, orig_idx) in sorted {
             // Advance past chunks that end before this id.
             while let Some((range, _)) = chunks.peek() {
                 if *range.end() < id {
                     chunks.next();
+                    rank = BitmapRank::default();
                 } else {
                     break;
                 }
@@ -643,7 +645,11 @@ impl RowIdIndex {
             if id < *range.start() {
                 continue; // falls in a gap between chunks
             }
-            if let Some(pos) = row_id_seg.position(id)
+            let pos = match row_id_seg {
+                U64Segment::RangeWithBitmap { range, bitmap } => rank.position(range, bitmap, id),
+                _ => row_id_seg.position(id),
+            };
+            if let Some(pos) = pos
                 && let Some(addr) = addr_seg.get(pos)
             {
                 let address = RowAddress::from(addr);
@@ -725,6 +731,39 @@ fn merged_get(merged: &MergedIndex, row_id: u64) -> Option<RowAddress> {
     let pos = row_id_segment.position(row_id)?;
     let address = address_segment.get(pos)?;
     Some(RowAddress::from(address))
+}
+
+/// Running rank over one bitmap segment for ascending ids, so a sorted batch
+/// counts the bitmap once instead of its prefix per id.
+#[derive(Debug, Default)]
+struct BitmapRank {
+    /// Bit offset counted up to.
+    offset: usize,
+    /// Set bits strictly before `offset`.
+    ones: usize,
+}
+
+impl BitmapRank {
+    /// Position of `row_id` in the segment, as [`U64Segment::position`]
+    /// returns it. Ids must not decrease between calls on one segment.
+    fn position(
+        &mut self,
+        range: &std::ops::Range<u64>,
+        bitmap: &Bitmap,
+        row_id: u64,
+    ) -> Option<usize> {
+        if !range.contains(&row_id) {
+            return None;
+        }
+        let offset = (row_id - range.start) as usize;
+        if !bitmap.get(offset) {
+            return None;
+        }
+        debug_assert!(offset >= self.offset, "ids must be ascending");
+        self.ones += bitmap.slice(self.offset, offset - self.offset).count_ones();
+        self.offset = offset;
+        Some(self.ones)
+    }
 }
 
 /// One segment of a sequence, and the offset its first row sits at.
@@ -2846,6 +2885,148 @@ mod tests {
                 addr(199),
                 addr(200),
                 None
+            ]
+        );
+    }
+
+    /// Ids in `range` that `keep` accepts, encoded by the default encoder.
+    fn holed_sequence(range: std::ops::Range<u64>, keep: impl Fn(u64) -> bool) -> RowIdSequence {
+        let ids: Vec<u64> = range.filter(|id| keep(*id)).collect();
+        RowIdSequence::from(ids.as_slice())
+    }
+
+    fn merged_bitmap_chunks(index: &RowIdIndex) -> usize {
+        index
+            .merged
+            .as_ref()
+            .expect("index should be merged")
+            .iter()
+            .filter(|(_, chunk)| matches!(chunk.segments.0, U64Segment::RangeWithBitmap { .. }))
+            .count()
+    }
+
+    fn assert_get_many_matches_get(index: &RowIdIndex, requests: &[u64]) {
+        let expected: Vec<_> = requests.iter().map(|id| index.get(*id).unwrap()).collect();
+        assert_eq!(index.get_many(requests).unwrap(), expected);
+    }
+
+    const BITMAP_SPAN: u64 = 10_000;
+
+    fn bitmap_index() -> RowIdIndex {
+        let sequence = holed_sequence(0..BITMAP_SPAN, |id| id % 3 != 0);
+        RowIdIndex::new(&[fragment(0, sequence)]).unwrap()
+    }
+
+    #[test]
+    fn test_get_many_merged_bitmap_matches_get() {
+        let index = bitmap_index();
+        assert_eq!(merged_bitmap_chunks(&index), 1);
+
+        let ascending: Vec<u64> = (0..BITMAP_SPAN + 10).collect();
+        let descending: Vec<u64> = ascending.iter().rev().copied().collect();
+        // The first kept id is 1, so bitmap offsets 7, 8, 9, 15, 16 are ids
+        // 8, 9, 10, 16, 17; ids 3 and 9 are absent.
+        let mut duplicates = vec![1, 1, 8, 9, 10, 16, 17, 3, 17, 16, 10, 9, 8, 3, 1];
+        duplicates.extend(0..batch::LANES as u64);
+        duplicates.extend([8, 1, 9]);
+        let sparse: Vec<u64> = (0..BITMAP_SPAN).step_by(97).collect();
+        for requests in [&ascending, &descending, &duplicates, &sparse] {
+            assert!(requests.len() >= batch::LANES);
+            assert_get_many_matches_get(&index, requests);
+        }
+        assert_get_many_matches_get(&index, &[]);
+        assert_get_many_matches_get(&index, &[4]);
+
+        assert_eq!(
+            index.get_many(&[5, 3, 1, 5, 2]).unwrap(),
+            vec![
+                Some(RowAddress::new_from_parts(0, 3)),
+                None,
+                Some(RowAddress::new_from_parts(0, 0)),
+                Some(RowAddress::new_from_parts(0, 3)),
+                Some(RowAddress::new_from_parts(0, 1)),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_get_many_merged_bitmap_across_chunks() {
+        let far = 1_000_000;
+        let index = RowIdIndex::new(&[
+            fragment(0, holed_sequence(0..5_000, |id| id % 3 != 0)),
+            fragment(1, holed_sequence(far..far + 5_000, |id| id % 5 != 0)),
+        ])
+        .unwrap();
+        assert_eq!(merged_bitmap_chunks(&index), 2);
+
+        let mut requests = Vec::new();
+        for i in 0..2_000u64 {
+            requests.extend([i * 2, far + i * 3, 5_000 + i * 400]);
+        }
+        requests.extend([far - 1, far + 5_000, far + 10_000, u64::MAX]);
+        assert_get_many_matches_get(&index, &requests);
+
+        let addr = |fragment_id, offset| Some(RowAddress::new_from_parts(fragment_id, offset));
+        assert_eq!(
+            index
+                .get_many(&[far + 6, 4, far, far + 1, 3, 2, 500_000, far + 4, 1])
+                .unwrap(),
+            vec![
+                addr(1, 4),
+                addr(0, 2),
+                None,
+                addr(1, 0),
+                None,
+                addr(0, 1),
+                None,
+                addr(1, 3),
+                addr(0, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_get_many_with_filter_merged_bitmap_applies_visibility() {
+        let index = bitmap_index();
+        assert_eq!(merged_bitmap_chunks(&index), 1);
+        let is_visible = |addr: RowAddress| addr.row_offset().is_multiple_of(2);
+
+        let requests: Vec<u64> = (0..BITMAP_SPAN + 10).rev().chain(0..100).collect();
+        let expected: Vec<_> = requests
+            .iter()
+            .map(|id| index.get(*id).unwrap().filter(|addr| is_visible(*addr)))
+            .collect();
+        assert_eq!(
+            index.get_many_with_filter(&requests, is_visible).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn test_get_many_merged_bitmap_with_deletions() {
+        let source = FragmentRowIdIndex {
+            fragment_id: 4,
+            row_id_sequence: Arc::new(holed_sequence(0..BITMAP_SPAN, |id| id % 3 != 0)),
+            deletion_vector: Arc::new(DeletionVector::from_iter(vec![0, 5, 100, 101])),
+        };
+        let index = RowIdIndex::new(&[source]).unwrap();
+        assert!(merged_bitmap_chunks(&index) >= 1);
+
+        let ascending: Vec<u64> = (0..BITMAP_SPAN + 10).collect();
+        let descending: Vec<u64> = ascending.iter().rev().copied().collect();
+        assert_get_many_matches_get(&index, &ascending);
+        assert_get_many_matches_get(&index, &descending);
+
+        // Kept ids are 1, 2, 4, 5, 7, 8, 10, ...: offset 0 is id 1, offset 1
+        // id 2, offset 5 id 8, offset 6 id 10.
+        assert_eq!(
+            index.get_many(&[10, 8, 2, 1, 10]).unwrap(),
+            vec![
+                Some(RowAddress::new_from_parts(4, 6)),
+                None,
+                Some(RowAddress::new_from_parts(4, 1)),
+                None,
+                Some(RowAddress::new_from_parts(4, 6)),
             ]
         );
     }
