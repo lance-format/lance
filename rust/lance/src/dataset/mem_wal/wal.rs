@@ -1551,7 +1551,16 @@ impl WalAppender {
                     pos = pos.checked_add(1).ok_or_else(position_overflow)?;
                 }
                 Err(AtomicPutError::Other(error)) => {
-                    self.check_fenced().await?;
+                    // Transient manifest read failure after an unconfirmed PUT
+                    // must not exit with a non-terminal error (which would drop
+                    // `io_attempts` and let a fresh retry misclassify our own
+                    // landed entry as a first-touch conflict). Stay in-loop and
+                    // either retry with the same bytes or poison on exhaustion.
+                    if let Err(fence_err) = self.check_fenced().await
+                        && is_terminal_failure(&fence_err)
+                    {
+                        return Err(fence_err);
+                    }
                     if io_attempts >= self.retry.max_retries {
                         return Err(Error::writer_poisoned(format!(
                             "WAL persistence failed for shard {} at position {} after {} retries; \

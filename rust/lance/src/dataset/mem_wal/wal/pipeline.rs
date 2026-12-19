@@ -857,7 +857,7 @@ pub struct WalFlushLoop {
     /// Next contiguous WAL entry position required to advance `durable`.
     next_commit_pos: u64,
     /// `assigned_pos -> global_end` for every slot currently in `in_flight_puts`
-    /// or `completed_puts` (used for safe rollback when `K = 1`).
+    /// (combined with `completed_puts` for exact rollback).
     uncommitted_global_ends: BTreeMap<u64, usize>,
     /// Start timestamp of the most recently launched PUT (used for `K = 1` JIT
     /// double-buffering).
@@ -1773,6 +1773,7 @@ impl WalFlushLoop {
                 .uncommitted_global_ends
                 .values()
                 .copied()
+                .chain(self.completed_puts.values().map(|slot| slot.global_end))
                 .max()
                 .unwrap_or_else(|| self.wal_flusher.durable());
             self.submitted_global = rollback_global;

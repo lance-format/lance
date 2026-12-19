@@ -2221,3 +2221,167 @@ async fn test_standalone_wal_appender_bridges_crash_gaps_before_append() {
     );
     w3.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn test_put_encoded_at_position_lost_ack_transient_fence_read_recovers_without_duplicate() {
+    use crate::dataset::mem_wal::util::{manifest_filename, shard_manifest_path};
+
+    let (store, base, controls) = failing_memory_store().await;
+    let shard_id = Uuid::new_v4();
+    let appender = WalAppender::open(Arc::clone(&store), base.clone(), "", shard_id, 0)
+        .await
+        .unwrap();
+    let schema = test_schema();
+    let batch = make_batch(&schema, 1, 4, 32);
+    let wal_data = bytes::Bytes::from(
+        serialize_appender_batches(&[batch], appender.writer_epoch(), None, Some(1)).unwrap(),
+    );
+
+    // First WAL PUT lands on the store but returns a transient I/O error (lost ack),
+    // and the immediate `check_fenced()` manifest read ALSO fails transiently.
+    controls.set_lost_ack(true);
+    controls.fail_wal_puts(1);
+    let manifest_path = shard_manifest_path(&base, "", &shard_id).join(manifest_filename(1));
+    let (read_started, resume_read) = controls.hold_next_full_get(manifest_path);
+
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            appender.put_encoded_at_position(1, wal_data, 1, 4, true),
+            async {
+                read_started.await.unwrap();
+                // Fail the manifest read transiently while `check_fenced()` runs.
+                resume_read.send(true).unwrap();
+            }
+        )
+    })
+    .await
+    .unwrap();
+
+    let recovered = result
+        .expect("lost-ack PUT must recover cleanly in-place despite transient fence read error");
+    assert_eq!(
+        recovered.entry_position, 1,
+        "must recover the landed entry at pos=1 instead of advancing to pos=2 and duplicating"
+    );
+    let tailer = WalTailer::new(store, base, "", shard_id);
+    assert!(tailer.read_entry(1).await.unwrap().is_some());
+    assert!(
+        tailer.read_entry(2).await.unwrap().is_none(),
+        "no duplicate WAL entry may be written at pos=2"
+    );
+}
+
+#[tokio::test]
+async fn test_put_encoded_at_position_lost_ack_transient_verify_epoch_fails_closed() {
+    use crate::dataset::mem_wal::util::{manifest_filename, shard_manifest_path};
+
+    let (store, base, controls) = failing_memory_store().await;
+    let shard_id = Uuid::new_v4();
+    let appender = WalAppender::open(Arc::clone(&store), base.clone(), "", shard_id, 0)
+        .await
+        .unwrap();
+    let schema = test_schema();
+    let batch = make_batch(&schema, 1, 4, 32);
+    let wal_data = bytes::Bytes::from(
+        serialize_appender_batches(&[batch], appender.writer_epoch(), None, Some(1)).unwrap(),
+    );
+
+    // First WAL PUT is a lost ack; first `check_fenced()` succeeds, then the
+    // retry hits `AlreadyExists` and `verify_writer_epoch()` hits a manifest
+    // read error, which must fail closed as terminal `PersistenceFailure` so no
+    // rollback/duplicate can occur.
+    controls.set_lost_ack(true);
+    controls.fail_wal_puts(1);
+    let manifest_path = shard_manifest_path(&base, "", &shard_id).join(manifest_filename(1));
+    let wal_path = appender.wal_entry_path(1);
+    let (wal_get_started, resume_wal_get) = controls.hold_next_full_get(wal_path);
+
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            appender.put_encoded_at_position(1, wal_data, 1, 4, true),
+            async {
+                // Wait until retry enters `wal_entry_matches` on `AlreadyExists`.
+                wal_get_started.await.unwrap();
+                // Arm a transient manifest read failure right before `verify_writer_epoch`.
+                let (manifest_started, resume_manifest) =
+                    controls.hold_next_full_get(manifest_path);
+                resume_wal_get.send(false).unwrap();
+                manifest_started.await.unwrap();
+                resume_manifest.send(true).unwrap();
+            }
+        )
+    })
+    .await
+    .unwrap();
+
+    let err = result.unwrap_err();
+    assert_eq!(
+        err.fence_reason(),
+        Some(lance_core::FenceReason::PersistenceFailure),
+        "manifest read failure during verify_writer_epoch must fail closed as terminal PersistenceFailure, got: {err}"
+    );
+    let tailer = WalTailer::new(store, base, "", shard_id);
+    assert!(tailer.read_entry(1).await.unwrap().is_some());
+    assert!(tailer.read_entry(2).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn test_put_encoded_at_position_lost_ack_transient_fence_read_poisons_with_zero_retries() {
+    use crate::dataset::mem_wal::util::{manifest_filename, shard_manifest_path};
+
+    let (store, base, controls) = failing_memory_store().await;
+    let shard_id = Uuid::new_v4();
+    let manifest_store = Arc::new(ShardManifestStore::new(
+        Arc::clone(&store),
+        &base,
+        "",
+        shard_id,
+        0,
+    ));
+    let (epoch, _manifest) = manifest_store.claim_epoch(0).await.unwrap();
+    let appender = WalAppender::with_claimed_epoch(
+        Arc::clone(&store),
+        base.clone(),
+        "",
+        shard_id,
+        manifest_store,
+        epoch,
+        1,
+        WalRetryConfig {
+            max_retries: 0,
+            base_delay: Duration::from_millis(1),
+        },
+    );
+    let schema = test_schema();
+    let batch = make_batch(&schema, 1, 4, 32);
+    let wal_data = bytes::Bytes::from(
+        serialize_appender_batches(&[batch], appender.writer_epoch(), None, Some(1)).unwrap(),
+    );
+
+    controls.set_lost_ack(true);
+    controls.fail_wal_puts(1);
+    let manifest_path = shard_manifest_path(&base, "", &shard_id).join(manifest_filename(1));
+    let (read_started, resume_read) = controls.hold_next_full_get(manifest_path);
+
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            appender.put_encoded_at_position(1, wal_data, 1, 4, true),
+            async {
+                read_started.await.unwrap();
+                resume_read.send(true).unwrap();
+            }
+        )
+    })
+    .await
+    .unwrap();
+
+    let err = result.unwrap_err();
+    assert_eq!(
+        err.fence_reason(),
+        Some(lance_core::FenceReason::PersistenceFailure),
+        "lost-ack PUT + transient fence read with max_retries=0 must fail closed as terminal WriterPoisoned, got: {err}"
+    );
+    let tailer = WalTailer::new(store, base, "", shard_id);
+    assert!(tailer.read_entry(1).await.unwrap().is_some());
+    assert!(tailer.read_entry(2).await.unwrap().is_none());
+}
