@@ -99,7 +99,7 @@ pub struct TrackedExternalBlob {
 }
 
 impl TrackedExternalBlob {
-    pub(crate) fn new(base_id: u32, name: &str, payload: &[u8]) -> Self {
+    pub fn new(base_id: u32, name: &str, payload: &[u8]) -> Self {
         let directory = TempDir::default();
         std::fs::write(directory.std_path().join("payload.bin"), payload).unwrap();
         // Route file access through the object store so the wrapper sees payload I/O.
@@ -116,14 +116,14 @@ impl TrackedExternalBlob {
         }
     }
 
-    pub(crate) fn store_params(&self) -> ObjectStoreParams {
+    pub fn store_params(&self) -> ObjectStoreParams {
         ObjectStoreParams {
             object_store_wrapper: Some(self.tracker.clone()),
             ..Default::default()
         }
     }
 
-    pub(crate) fn assert_no_payload_io(&self) {
+    pub fn assert_no_payload_io(&self) {
         let stats = self.tracker.incremental_stats();
         assert!(
             stats.requests.iter().all(|request| matches!(

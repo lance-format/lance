@@ -104,6 +104,12 @@ async_cell = "0.2.2"
 semver.workspace = true
 tokio-stream = { workspace = true }
 tokio-util = { workspace = true }
+# Test-support dependencies, enabled only by the `test-util` feature.
+lance-datagen = { workspace = true, optional = true }
+lance-testing = { workspace = true, optional = true }
+geoarrow-array = { workspace = true, optional = true }
+geoarrow-schema = { workspace = true, optional = true }
+geo-types = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 pprof.workspace = true
@@ -111,6 +117,10 @@ pprof.workspace = true
 lzma-sys = { version = "0.1" }
 
 [dev-dependencies]
+# Turns on `test-util` for every test target of this package, so integration
+# suites under `tests/` can reach the test-support surface under a plain
+# `cargo test -p lance`. Path-only dev-dependencies are stripped on publish.
+lance = { path = ".", features = ["test-util"] }
 metrics.workspace = true
 metrics-util.workspace = true
 lance-test-macros = { workspace = true }
@@ -187,6 +197,16 @@ metrics = ["dep:metrics", "lance-core/metrics", "lance-io/metrics", "lance-table
 geo = ["dep:lance-geo", "lance-datafusion/geo"]
 # Enable slow integration tests (disabled by default in CI)
 slow_tests = []
+# Expose test-support helpers (`lance::utils::test` and `#[doc(hidden)]`
+# accessors) to this package's integration tests. Not a stable API; see
+# `tests/README.md`.
+test-util = [
+    "dep:lance-datagen",
+    "dep:lance-testing",
+    "dep:geoarrow-array",
+    "dep:geoarrow-schema",
+    "dep:geo-types",
+]
 # Expose internal update-join controls to the dedicated benchmark target.
 update-join-bench = []
 # Compile the RocksDB comparison arm of the (disabled) mem_wal_kv_point_lookup

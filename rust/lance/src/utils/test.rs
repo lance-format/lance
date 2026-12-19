@@ -24,17 +24,25 @@ use rand::{Rng, SeedableRng};
 use tokio::{sync::oneshot, task::JoinHandle};
 
 use crate::Dataset;
-use crate::dataset::WriteParams;
 use crate::dataset::fragment::write::FragmentCreateBuilder;
 use crate::dataset::transaction::Operation;
+use crate::dataset::{WriteDestination, WriteParams};
 
 pub mod covering;
 mod failing_store;
+pub mod internals;
 pub mod serializing_cache;
 mod throttle_store;
 
+pub use crate::dataset::blob::test_util as blob;
 pub use failing_store::FailingProxyStore;
 pub use throttle_store::ThrottledStoreWrapper;
+
+impl<'a> From<&'a TempStrDir> for WriteDestination<'a> {
+    fn from(value: &'a TempStrDir) -> Self {
+        WriteDestination::Uri(value.as_str())
+    }
+}
 
 /// A dataset generator that can generate random layouts. This is used to test
 /// dataset operations are robust to different layouts.
@@ -264,6 +272,7 @@ impl TestDatasetGenerator {
     }
 }
 
+#[cfg(test)]
 fn get_field_structure(dataset: &Dataset) -> Vec<Vec<Vec<i32>>> {
     dataset
         .get_fragments()
@@ -673,8 +682,6 @@ pub fn inline_padding_capacity() -> usize {
 mod tests {
     use std::sync::Arc;
 
-    use crate::dataset::WriteDestination;
-
     use super::*;
     use arrow_array::{ArrayRef, BooleanArray, Float64Array, Int32Array, StringArray, StructArray};
     use arrow_schema::{DataType, Field as ArrowField, Fields as ArrowFields};
@@ -856,12 +863,6 @@ mod tests {
                     assert_ne!(field_structure[0], field_structure[1]);
                 }
             }
-        }
-    }
-
-    impl<'a> From<&'a TempStrDir> for WriteDestination<'a> {
-        fn from(value: &'a TempStrDir) -> Self {
-            WriteDestination::Uri(value.as_str())
         }
     }
 }
@@ -1371,7 +1372,6 @@ pub async fn data_file_schema(dataset: &Dataset, path: &str) -> Schema {
 /// would read addresses as ids and silently produce wrong rows. For a
 /// queryable legacy segment the identities have to be remapped too, not just
 /// relabeled.
-#[cfg(test)]
 pub fn as_legacy_row_id_segment(
     segment: lance_table::format::IndexMetadata,
 ) -> lance_table::format::IndexMetadata {
@@ -1383,7 +1383,6 @@ pub fn as_legacy_row_id_segment(
 
 /// Construct a two-partition fixture without letting a merge coalesce the
 /// small inputs. Both inputs must be single-partition builds with the same params.
-#[cfg(test)]
 pub async fn two_partition_fts_segment(
     dataset: &Dataset,
     first: &lance_table::format::IndexMetadata,
@@ -1448,7 +1447,6 @@ pub async fn two_partition_fts_segment(
 /// did. The values are untouched: on a dataset that turned stable row ids on
 /// after the index was built, they are exactly the addresses such a writer
 /// would have stored.
-#[cfg(test)]
 pub async fn rewrite_fts_docs_to_row_id_column(
     dataset: &Dataset,
     uuid: &uuid::Uuid,
@@ -1518,7 +1516,6 @@ pub async fn rewrite_fts_docs_to_row_id_column(
 /// relabel would produce a file no writer makes. The stored identifiers are
 /// still row addresses, which is what a dataset that enabled stable row ids
 /// after the index was built would have.
-#[cfg(test)]
 pub async fn as_legacy_row_id_fts_segment(
     dataset: &Dataset,
     segment: lance_table::format::IndexMetadata,

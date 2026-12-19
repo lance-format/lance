@@ -7,9 +7,9 @@ use arrow_array::{RecordBatchIterator, record_batch};
 use lance_file::version::LanceFileVersion;
 use rstest::rstest;
 
-use crate::Dataset;
-use crate::dataset::WriteParams;
-use crate::dataset::fragment::FileFragment;
+use lance::Dataset;
+use lance::dataset::WriteParams;
+use lance::dataset::fragment::FileFragment;
 
 /// Rewriting a column with `update_columns` tombstones the field in the file
 /// that held it, leaving `-2` behind while a new file answers for it.

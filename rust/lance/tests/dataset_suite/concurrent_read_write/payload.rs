@@ -22,14 +22,15 @@ use lance_datafusion::exec::{OneShotExec, execute_plan};
 use lance_index::{IndexType, scalar::ScalarIndexParams};
 use tokio::sync::Notify;
 
-use crate::Dataset;
-use crate::dataset::{
+use lance::Dataset;
+use lance::dataset::{
     UpdateBuilder,
     scanner::{MaterializationStyle, Scanner},
     write::{InsertBuilder, WriteParams},
 };
-use crate::index::DatasetIndexExt;
-use crate::io::exec::{filtered_read::EvaluatedIndex, scalar_index::ScalarIndexExec};
+use lance::index::DatasetIndexExt;
+use lance::io::exec::{filtered_read::EvaluatedIndex, scalar_index::ScalarIndexExec};
+use lance::utils::test::internals::ScannerInternals;
 use lance_file::version::LanceFileVersion;
 
 fn query(dataset: &Dataset, indexed: bool) -> Scanner {

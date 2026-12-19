@@ -13,8 +13,8 @@ use arrow_array::{Array, ArrayRef, Int32Array, RecordBatch, RecordBatchIterator}
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use lance_file::version::LanceFileVersion;
 
-use crate::Dataset;
-use crate::dataset::{NewColumnTransform, WriteParams};
+use lance::Dataset;
+use lance::dataset::{NewColumnTransform, WriteParams};
 
 /// Rows: `{k: 1}`, `{k: 2, j: 3}` and a null map.
 async fn map_dataset() -> Dataset {

@@ -20,15 +20,15 @@ mod payload;
 mod store;
 use store::{ReadGate, Request};
 
-use crate::Dataset;
-use crate::dataset::{
+use lance::Dataset;
+use lance::dataset::{
     builder::DatasetBuilder,
     optimize::compact_files,
     scanner::{ColumnOrdering, Scanner},
     write::{InsertBuilder, WriteMode, WriteParams},
 };
-use crate::index::DatasetIndexExt;
-use crate::session::Session;
+use lance::index::DatasetIndexExt;
+use lance::session::Session;
 
 fn base_rows() -> RecordBatch {
     record_batch!(

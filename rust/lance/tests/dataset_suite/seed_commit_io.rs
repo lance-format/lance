@@ -13,10 +13,10 @@ use lance_core::utils::tempfile::TempStrDir;
 use lance_index::IndexType;
 use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
 
-use crate::Dataset;
-use crate::dataset::write::merge_insert::{WhenMatched, WhenNotMatched};
-use crate::dataset::{MergeInsertBuilder, UpdateBuilder, WriteParams};
-use crate::index::DatasetIndexExt;
+use lance::Dataset;
+use lance::dataset::write::merge_insert::{WhenMatched, WhenNotMatched};
+use lance::dataset::{MergeInsertBuilder, UpdateBuilder, WriteParams};
+use lance::index::DatasetIndexExt;
 
 fn schema() -> Arc<ArrowSchema> {
     Arc::new(ArrowSchema::new(vec![
@@ -49,7 +49,7 @@ async fn commit_requests(dataset: &mut Dataset) -> [(u64, u64); 3] {
         )
         .await
         .unwrap();
-    dataset.table_state.object_store.io_stats_incremental();
+    dataset.table_state().object_store.io_stats_incremental();
     dataset
         .append(
             RecordBatchIterator::new([Ok(rows(100..110))], schema()),
@@ -57,7 +57,7 @@ async fn commit_requests(dataset: &mut Dataset) -> [(u64, u64); 3] {
         )
         .await
         .unwrap();
-    let io = dataset.table_state.object_store.io_stats_incremental();
+    let io = dataset.table_state().object_store.io_stats_incremental();
     out[0] = (io.read_iops, io.write_iops);
 
     let updated = UpdateBuilder::new(Arc::new(dataset.clone()))
@@ -71,7 +71,7 @@ async fn commit_requests(dataset: &mut Dataset) -> [(u64, u64); 3] {
         .await
         .unwrap();
     *dataset = updated.new_dataset.as_ref().clone();
-    let io = dataset.table_state.object_store.io_stats_incremental();
+    let io = dataset.table_state().object_store.io_stats_incremental();
     out[1] = (io.read_iops, io.write_iops);
 
     let (merged, _) =
@@ -85,7 +85,7 @@ async fn commit_requests(dataset: &mut Dataset) -> [(u64, u64); 3] {
             .await
             .unwrap();
     *dataset = merged.as_ref().clone();
-    let io = dataset.table_state.object_store.io_stats_incremental();
+    let io = dataset.table_state().object_store.io_stats_incremental();
     out[2] = (io.read_iops, io.write_iops);
     out
 }

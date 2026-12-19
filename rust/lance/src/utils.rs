@@ -5,5 +5,6 @@
 
 pub(crate) mod future;
 pub(crate) mod temporal;
-#[cfg(test)]
-pub(crate) mod test;
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub mod test;

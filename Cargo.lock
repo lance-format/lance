@@ -4716,6 +4716,7 @@ dependencies = [
  "hex",
  "humantime",
  "itertools 0.14.0",
+ "lance",
  "lance-arrow",
  "lance-bitpacking",
  "lance-core",

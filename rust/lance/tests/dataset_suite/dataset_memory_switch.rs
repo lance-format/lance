@@ -17,16 +17,16 @@ use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::ScalarIndexParams;
 use uuid::Uuid;
 
-use crate::dataset::fragment::FileFragment;
-use crate::dataset::mem_wal::DatasetMemWalExt;
-use crate::dataset::optimize::{CompactionOptions, compact_files, plan_compaction};
-use crate::dataset::{
+use lance::dataset::fragment::FileFragment;
+use lance::dataset::mem_wal::DatasetMemWalExt;
+use lance::dataset::optimize::{CompactionOptions, compact_files, plan_compaction};
+use lance::dataset::{
     DeleteBuilder, InsertBuilder, MergeInsertBuilder, UpdateBuilder, WhenMatched, WriteMode,
     WriteParams,
 };
-use crate::index::DatasetIndexExt;
-use crate::index::optimize::plan_optimize_indices;
-use crate::{Dataset, Error};
+use lance::index::DatasetIndexExt;
+use lance::index::optimize::plan_optimize_indices;
+use lance::{Dataset, Error};
 
 const CHILD_URI: &str = "LANCE_INVALID_MEMORY_SWITCH_TEST_URI";
 const CHILD_DONE: &str = "every observed operation refused the invalid switch";
@@ -54,7 +54,7 @@ async fn test_an_invalid_memory_switch_fails_observed_operations() {
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "dataset::tests::dataset_memory_switch::test_an_invalid_memory_switch_fails_observed_operations_child",
+            "dataset_memory_switch::test_an_invalid_memory_switch_fails_observed_operations_child",
             "--nocapture",
         ])
         .env(CHILD_URI, &*dir)

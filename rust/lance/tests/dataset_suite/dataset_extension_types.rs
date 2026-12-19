@@ -17,10 +17,10 @@ use lance_arrow::{ARROW_EXT_META_KEY, ARROW_EXT_NAME_KEY};
 use lance_core::utils::tempfile::{TempDir, TempStrDir};
 use lance_file::version::LanceFileVersion;
 
-use crate::Dataset;
-use crate::blob::{BlobArrayBuilder, blob_field};
-use crate::dataset::optimize::compact_files;
-use crate::dataset::{ColumnAlteration, NewColumnTransform, UpdateBuilder, WriteMode, WriteParams};
+use lance::Dataset;
+use lance::blob::{BlobArrayBuilder, blob_field};
+use lance::dataset::optimize::compact_files;
+use lance::dataset::{ColumnAlteration, NewColumnTransform, UpdateBuilder, WriteMode, WriteParams};
 
 fn with_extension(field: Field, name: &str, metadata: &str) -> Field {
     field.with_metadata(HashMap::from([
@@ -259,7 +259,7 @@ async fn test_extension_struct_with_blob_source_round_trips() {
     .await
     .unwrap();
 
-    let dataset = crate::dataset::blob::test_util::with_legacy_blob_reads(&dataset).await;
+    let dataset = lance::utils::test::blob::with_legacy_blob_reads(&dataset).await;
     // The struct keeps its name; its blob child keeps blob v2.
     assert_extension(&dataset, "media", MEDIA, "{}").await;
     assert!(dataset.schema().field("media.source").unwrap().is_blob_v2());

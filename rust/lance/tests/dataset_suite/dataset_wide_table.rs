@@ -29,9 +29,9 @@ use std::sync::Arc;
 use arrow_array::{ArrayRef, Int32Array, RecordBatch, RecordBatchIterator};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 
-use crate::Dataset;
-use crate::dataset::optimize::{CompactionOptions, compact_files};
-use crate::dataset::{NewColumnTransform, WriteParams};
+use lance::Dataset;
+use lance::dataset::optimize::{CompactionOptions, compact_files};
+use lance::dataset::{NewColumnTransform, WriteParams};
 
 const NUM_COLUMNS: usize = 256;
 const NUM_FRAGMENTS: usize = 8;
@@ -81,7 +81,7 @@ async fn test_add_column_rewrites_full_manifest() {
     // This is the whole manifest: the flat format has no way to express "one
     // column changed".
     let base_manifest = dataset
-        .table_state
+        .table_state()
         .manifest_location
         .size
         .expect("the writer should report the size of the manifest it wrote");
@@ -110,7 +110,7 @@ async fn test_add_column_rewrites_full_manifest() {
     // manifest object itself collapses to a small delta in that case and fails
     // here - the signal this test exists to provide.
     let after_manifest = dataset
-        .table_state
+        .table_state()
         .manifest_location
         .size
         .expect("the writer should report the size of the manifest it wrote");
@@ -118,7 +118,7 @@ async fn test_add_column_rewrites_full_manifest() {
         after_manifest >= base_manifest,
         "expected a one-column add to rewrite the whole {base_manifest} byte manifest, \
          but v{}'s manifest is only {after_manifest} bytes",
-        dataset.table_state.manifest_location.version
+        dataset.table_state().manifest_location.version
     );
 
     let grown = dataset.manifest().serialized().len();
@@ -139,7 +139,7 @@ async fn test_cold_open_reads_full_manifest() {
     // Cold open with a fresh session: opening the dataset reads the full
     // manifest before any query can run.
     let ds = Dataset::open(uri).await.unwrap();
-    let io = ds.table_state.object_store.as_ref().io_stats_snapshot();
+    let io = ds.table_state().object_store.as_ref().io_stats_snapshot();
     assert!(
         io.read_bytes >= manifest,
         "expected a cold open to read at least the manifest size \
@@ -176,14 +176,14 @@ async fn test_version_refresh_rereads_manifest() {
     // The reader's next version refresh reads the full manifest for the new
     // version.
     reader
-        .table_state
+        .table_state()
         .object_store
         .as_ref()
         .io_stats_incremental();
     reader.checkout_latest().await.unwrap();
     assert_eq!(reader.version().version, 2);
     let io = reader
-        .table_state
+        .table_state()
         .object_store
         .as_ref()
         .io_stats_incremental();
@@ -246,7 +246,7 @@ async fn test_compaction_rewrites_every_column() {
         .expect("the backfilled file should report its size");
 
     dataset
-        .table_state
+        .table_state()
         .object_store
         .as_ref()
         .io_stats_incremental();
@@ -254,7 +254,7 @@ async fn test_compaction_rewrites_every_column() {
         .await
         .unwrap();
     let io = dataset
-        .table_state
+        .table_state()
         .object_store
         .as_ref()
         .io_stats_incremental();
@@ -311,7 +311,7 @@ async fn test_compaction_rewrites_every_column() {
     // of eight - but it still carries the whole schema and every fragment, so
     // it is at least as large as the manifest it serializes.
     let after_manifest = dataset
-        .table_state
+        .table_state()
         .manifest_location
         .size
         .expect("the writer should report the size of the manifest it wrote");

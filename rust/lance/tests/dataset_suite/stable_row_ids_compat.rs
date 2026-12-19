@@ -12,8 +12,8 @@ use lance_table::format::{Fragment, RowDatasetVersionMeta, RowIdMeta};
 use prost::Message;
 use serde_json::Value;
 
-use crate::Dataset;
-use crate::utils::test::copy_test_data_to_tmp;
+use lance::Dataset;
+use lance::utils::test::copy_test_data_to_tmp;
 
 fn i64_column(value: &Value) -> Vec<i64> {
     value

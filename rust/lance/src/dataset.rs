@@ -314,6 +314,21 @@ impl std::fmt::Debug for Dataset {
     }
 }
 
+/// Crate-internal state exposed to this package's integration tests through
+/// the `test-util` feature. Not part of the public API.
+#[cfg(feature = "test-util")]
+impl Dataset {
+    #[doc(hidden)]
+    pub fn table_state(&self) -> &TableState {
+        &self.table_state
+    }
+
+    #[doc(hidden)]
+    pub fn table_state_mut(&mut self) -> &mut TableState {
+        &mut self.table_state
+    }
+}
+
 /// Customize read behavior of a dataset.
 #[derive(Clone, Debug)]
 pub struct ReadParams {
@@ -4461,7 +4476,7 @@ impl DatasetTakeRows for Dataset {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn write_manifest_file(
     object_store: &ObjectStore,

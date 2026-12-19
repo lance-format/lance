@@ -5,15 +5,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::vec;
 
-use crate::dataset::WriteDestination;
-use crate::{Dataset, Error, Result};
+use lance::dataset::WriteDestination;
+use lance::{Dataset, Error, Result};
 
-use crate::dataset::write::{WriteMode, WriteParams};
-use crate::index::DatasetIndexExt;
 use arrow_array::RecordBatch;
 use arrow_array::{Int32Array, RecordBatchIterator, record_batch};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use futures::TryStreamExt;
+use lance::dataset::write::{WriteMode, WriteParams};
+use lance::index::DatasetIndexExt;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_index::{IndexType, scalar::ScalarIndexParams};
 use lance_table::format::BasePath;

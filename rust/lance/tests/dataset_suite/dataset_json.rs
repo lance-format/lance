@@ -6,11 +6,11 @@ use arrow_array::cast::AsArray;
 use lance_arrow::json::is_arrow_json_field;
 use lance_index::{IndexType, scalar::ScalarIndexParams};
 
-use crate::Dataset;
-use crate::dataset::ProjectionRequest;
-use crate::dataset::ROW_ID;
-use crate::index::DatasetIndexExt;
-use crate::utils::test::copy_test_data_to_tmp;
+use lance::Dataset;
+use lance::dataset::ProjectionRequest;
+use lance::dataset::ROW_ID;
+use lance::index::DatasetIndexExt;
+use lance::utils::test::copy_test_data_to_tmp;
 
 /// A `lance.json` column whose values are JSON text rather than JSONB, as
 /// `@lancedb/lancedb` 0.42.1 wrote them, reads back as those documents. The

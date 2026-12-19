@@ -1068,7 +1068,7 @@ impl Scanner {
         Ok(self)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub(super) fn nearest_mut(&mut self) -> Option<&mut Query> {
         self.nearest.as_mut()
     }
