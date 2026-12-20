@@ -13,18 +13,21 @@ pub trait Scorer: Send + Sync {
     fn doc_weight(&self, freq: u32, doc_tokens: u32) -> f32;
 
     /// Finite upper bound for every non-negative value returned by
-    /// [`Self::doc_weight`]. Returning `None` disables score-independent
-    /// pruning where the posting format has no stored impact bounds.
+    /// [`Self::doc_weight`]. Used for postings without impact data and as
+    /// the default for [`Self::impact_doc_weight_upper_bound`]. Return `None`
+    /// if the scorer cannot provide a finite bound.
     fn doc_weight_upper_bound(&self) -> Option<f32> {
         None
     }
 
-    /// Upper bound for a posting with frequency at most `max_freq` and length
-    /// at least `min_doc_tokens`. The default is for scorers whose evaluated
-    /// weights are non-decreasing in frequency and non-increasing in length.
-    /// Other scorers can supply their own bound or return `f32::INFINITY`.
-    fn impact_doc_weight_upper_bound(&self, max_freq: u32, min_doc_tokens: u32) -> f32 {
-        self.doc_weight(max_freq, min_doc_tokens)
+    /// Bound all evaluated weights for frequencies up to `max_freq` and
+    /// document lengths of at least `min_doc_tokens`. The default uses
+    /// [`Self::doc_weight_upper_bound`] or disables impact pruning.
+    /// Override this method for tighter bounds. Evaluating `doc_weight` at
+    /// the corner is safe only if the actual floating-point weights never
+    /// decrease with frequency or increase with document length.
+    fn impact_doc_weight_upper_bound(&self, _max_freq: u32, _min_doc_tokens: u32) -> f32 {
+        finite_doc_weight_upper_bound(self).unwrap_or(f32::INFINITY)
     }
 
     /// Stable identity for the corpus-level inputs used by [`Self::doc_weight`].
@@ -114,7 +117,7 @@ pub(super) fn bm25_length_norm(doc_tokens: f32, avg_doc_length: f32) -> f32 {
 /// Bound the existing f32 evaluation for all lower frequencies and greater
 /// norms. For a positive average length each operation in bm25_length_norm is
 /// monotone in length, so its rounded output at the shortest length suffices.
-fn bm25_impact_doc_weight_upper_bound(max_freq: u32, min_doc_norm: f32) -> f32 {
+pub(super) fn bm25_impact_doc_weight_upper_bound(max_freq: u32, min_doc_norm: f32) -> f32 {
     if !min_doc_norm.is_finite() || min_doc_norm <= 0.0 {
         return f32::INFINITY;
     }
