@@ -99,6 +99,12 @@ async fn test_append_conflict_at_existing_position(#[case] is_retry: bool) {
 async fn test_append_first_conflict_can_retry_after_failed_fence_read() {
     let (store, base, controls, predecessor) = open_appender().await;
     let shard_id = predecessor.shard_id();
+    // Model a predecessor that had already resolved position 1 before the
+    // successor claimed epoch 2, so its delayed PUT races the successor's
+    // PUT at position 1 instead of aborting during lazy position discovery.
+    predecessor
+        .seed_next_position(FIRST_WAL_ENTRY_POSITION)
+        .await;
     let appender = WalAppender::open(store.clone(), base.clone(), "", shard_id, 0)
         .await
         .unwrap();

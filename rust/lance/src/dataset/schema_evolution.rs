@@ -19,8 +19,10 @@ use crate::{Error, Result, io::exec::Planner};
 use arrow::compute::can_cast_types;
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, RecordBatch, RecordBatchReader};
+use arrow_buffer::NullBuffer;
 use arrow_ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteOptions};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+use datafusion::common::Column;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::Expr;
 use futures::stream::{StreamExt, TryStreamExt};
@@ -29,11 +31,13 @@ use lance_arrow::{
     BLOB_INLINE_SIZE_THRESHOLD_META_KEY, BLOB_META_KEY, BLOB_PACK_FILE_SIZE_THRESHOLD_META_KEY,
     FieldExt, SchemaExt,
 };
+use lance_core::ROW_ID;
 use lance_core::datatypes::{
     Field, LANCE_FIELD_ID_KEY, LANCE_UNENFORCED_CLUSTERING_KEY_POSITION,
     LANCE_UNENFORCED_PRIMARY_KEY, LANCE_UNENFORCED_PRIMARY_KEY_POSITION, Schema,
     format_field_path_minimal,
 };
+use lance_datafusion::projection::{OutputColumn, ProjectionPlan};
 use lance_datafusion::utils::StreamingWriteSource;
 use lance_encoding::constants::{
     ALP_META_KEY, AXIS_DELTA_META_KEY, BSS_META_KEY, COMPRESSION_LEVEL_META_KEY,
@@ -196,24 +200,18 @@ async fn validate_no_nulls_before_making_non_nullable(dataset: &Dataset, path: &
     // fragment's physical rows (the updater behind `add_columns`, an
     // `include_deleted_rows` scan) reject a null in a non-nullable field.
     let mut null_in_deleted_row = false;
-    scan_with_deleted_rows(dataset, path, |column, row_ids| {
-        if column.null_count() == 0 {
-            return Ok(());
+    scan_unmasked_nulls(dataset, field, path, |is_deleted| {
+        if !is_deleted {
+            return Err(Error::invalid_input(format!(
+                "Column \"{}\" contains NULL values and cannot be made non-nullable",
+                path
+            )));
         }
-        // A deleted row reads with a null row id.
-        for row in (0..column.len()).filter(|row| column.is_null(*row)) {
-            if row_ids.is_valid(row) {
-                return Err(Error::invalid_input(format!(
-                    "Column \"{}\" contains NULL values and cannot be made non-nullable",
-                    path
-                )));
-            }
-            null_in_deleted_row = true;
-        }
+        null_in_deleted_row = true;
         Ok(())
     })
     .await?;
-    if null_in_deleted_row && has_unmasked_null(dataset, field, path).await? {
+    if null_in_deleted_row {
         return Err(Error::invalid_input(format!(
             "Column \"{}\" cannot be made non-nullable: deleted rows still store NULL values \
              for it. Compact the dataset with materialize_deletions_threshold=0 to remove them \
@@ -224,50 +222,18 @@ async fn validate_no_nulls_before_making_non_nullable(dataset: &Dataset, path: &
 
     // An overlay only shadows a base value on read; the base file keeps it.
     if let Some(base) = overlaid_fragments_without_overlays(dataset) {
-        let mut null_in_base = false;
-        scan_with_deleted_rows(&base, path, |column, _| {
-            null_in_base |= column.null_count() > 0;
-            Ok(())
-        })
-        .await?;
-        if null_in_base && has_unmasked_null(&base, field, path).await? {
-            return Err(Error::invalid_input(format!(
+        scan_unmasked_nulls(&base, field, path, |_| {
+            Err(Error::invalid_input(format!(
                 "Column \"{}\" cannot be made non-nullable: data overlays hide NULL values \
                  the base data files still store for it. Compact the dataset with \
                  max_overlays_per_fragment=0 to fold the overlays in first",
                 path
-            )));
-        }
+            )))
+        })
+        .await?;
     }
 
     Ok(())
-}
-
-/// Whether a NULL of `field`, which a scan of `path` found, is not masked by a NULL
-/// parent struct. Readers of physical rows accept a masked one.
-async fn has_unmasked_null(dataset: &Dataset, field: &Field, path: &str) -> Result<bool> {
-    let schema = dataset.schema();
-    let ancestry = schema
-        .field_ancestry_by_id(field.id)
-        .ok_or_else(|| Error::internal(format!("No ancestry for field \"{}\"", path)))?;
-    let [.., parent, _] = ancestry.as_slice() else {
-        return Ok(true);
-    };
-    let mut unmasked_null = false;
-    scan_with_deleted_rows(dataset, &schema.field_path(parent.id)?, |column, _| {
-        unmasked_null |= match column.as_struct_opt() {
-            Some(parent_array) => {
-                let child = parent_array.column_by_name(&field.name).ok_or_else(|| {
-                    Error::internal(format!("Validation scan for {} lost the column", path))
-                })?;
-                (0..parent_array.len()).any(|row| parent_array.is_valid(row) && child.is_null(row))
-            }
-            None => true,
-        };
-        Ok(())
-    })
-    .await?;
-    Ok(unmasked_null)
 }
 
 /// A view of `dataset` holding only its fragments that carry overlays, with the
@@ -291,29 +257,74 @@ fn overlaid_fragments_without_overlays(dataset: &Dataset) -> Option<Dataset> {
     Some(dataset.with_manifest_view(Arc::new(manifest)))
 }
 
-/// Scan `path`, deleted rows included, and hand each batch's column and row ids to `f`.
-async fn scan_with_deleted_rows(
+/// Visit NULLs in a field that are not masked by a NULL ancestor struct.
+async fn scan_unmasked_nulls(
     dataset: &Dataset,
+    field: &Field,
     path: &str,
-    mut f: impl FnMut(&dyn Array, &dyn Array) -> Result<()>,
+    mut visit: impl FnMut(bool) -> Result<()>,
 ) -> Result<()> {
+    let schema = dataset.schema();
+    let ancestry = schema
+        .field_ancestry_by_id(field.id)
+        .ok_or_else(|| Error::internal(format!("No ancestry for field \"{path}\"")))?;
+    let [root, children @ ..] = ancestry.as_slice() else {
+        return Err(Error::internal(format!("No root for field \"{path}\"")));
+    };
+
+    // A flattened leaf projection propagates ancestor NULLs onto the leaf.
+    // Read just this branch as a struct so we can distinguish the two.
+    let dataset = Arc::new(dataset.clone());
+    let projection = dataset
+        .empty_projection()
+        .union_schema(&schema.project_by_ids(&[field.id], true));
     let mut scanner = dataset.scan();
     scanner
-        .project(&[path])?
+        .set_projection_plan(ProjectionPlan::from_physical_projection(
+            projection,
+            vec![OutputColumn {
+                expr: Expr::Column(Column::from_name(&root.name)),
+                name: root.name.clone(),
+            }],
+        ))
         .with_row_id()
         .include_deleted_rows();
     let mut stream = scanner.try_into_stream().await?;
     while let Some(batch) = stream.try_next().await? {
-        // `path` can be a nested path (e.g. "b.c") which will not be found by
-        // `RecordBatch::column_by_name`. We project exactly one column, plus the row id.
-        if batch.num_columns() != 2 {
-            return Err(Error::internal(format!(
-                "Expected exactly one column and the row id in validation scan for {}, got {} columns",
-                path,
-                batch.num_columns()
-            )));
+        let mut column = batch
+            .column_by_name(&root.name)
+            .ok_or_else(|| Error::internal(format!("Validation scan lost field \"{path}\"")))?
+            .as_ref();
+        let mut ancestor_nulls = None;
+        for child in children {
+            let parent = column.as_struct_opt().ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "Cannot validate nullability of field \"{path}\" through a non-struct ancestor"
+                ))
+            })?;
+            ancestor_nulls = NullBuffer::union(ancestor_nulls.as_ref(), parent.nulls());
+            column = parent
+                .column_by_name(&child.name)
+                .ok_or_else(|| Error::internal(format!("Validation scan lost field \"{path}\"")))?
+                .as_ref();
         }
-        f(batch.column(0), batch.column(1))?;
+        if column.null_count() == 0 {
+            continue;
+        }
+
+        let row_ids = batch
+            .column_by_name(ROW_ID)
+            .ok_or_else(|| Error::internal(format!("Validation scan lost {ROW_ID}")))?;
+        for row in 0..column.len() {
+            if column.is_null(row)
+                && ancestor_nulls
+                    .as_ref()
+                    .is_none_or(|nulls| nulls.is_valid(row))
+            {
+                // The scanner emits a NULL row ID for physical rows that were deleted.
+                visit(row_ids.is_null(row))?;
+            }
+        }
     }
     Ok(())
 }
@@ -7208,6 +7219,133 @@ mod test {
         let metrics = compact_files(&mut dataset, Default::default(), None).await?;
         assert_eq!(metrics.fragments_removed, 2);
         assert_eq!(metrics.fragments_added, 1);
+        assert_eq!(dataset.scan().try_into_batch().await?, expected);
+        dataset.validate().await?;
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_cast_nested_columns_with_swapped_names(
+        #[values(LanceFileVersion::V2_0, LanceFileVersion::Stable)]
+        data_storage_version: LanceFileVersion,
+        #[values(false, true)] reverse_alterations: bool,
+    ) -> Result<()> {
+        let children = record_batch!(
+            ("first", Int32, [Some(12), None, Some(34)]),
+            ("second", Int32, [Some(98), Some(76), None]),
+            ("untouched", Int32, [1, 2, 3])
+        )?;
+        let batch = RecordBatch::try_from_iter(vec![(
+            "parent",
+            Arc::new(StructArray::from(children)) as ArrayRef,
+        )])?;
+        let test_dir = TempStrDir::default();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            &test_dir,
+            Some(WriteParams {
+                data_storage_version: Some(data_storage_version),
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        assert_eq!(dataset.fragments().len(), 2);
+
+        let mut alterations = [
+            ColumnAlteration::new("parent.first".into())
+                .rename("second".into())
+                .cast_to(DataType::Int64),
+            ColumnAlteration::new("parent.second".into())
+                .rename("first".into())
+                .cast_to(DataType::Int64),
+        ];
+        if reverse_alterations {
+            alterations.reverse();
+        }
+        dataset.alter_columns(&alterations).await?;
+
+        let expected = record_batch!(
+            ("second", Int64, [Some(12), None, Some(34)]),
+            ("first", Int64, [Some(98), Some(76), None]),
+            ("untouched", Int32, [1, 2, 3])
+        )?;
+        let expected = RecordBatch::try_from_iter(vec![(
+            "parent",
+            Arc::new(StructArray::from(expected)) as ArrayRef,
+        )])?;
+        let dataset = Dataset::open(&test_dir).await?;
+        assert_eq!(dataset.version().version, 2);
+        assert_eq!(dataset.scan().try_into_batch().await?, expected);
+        dataset.validate().await?;
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::list("list")]
+    #[case::large_list("large")]
+    #[tokio::test]
+    async fn test_cast_list_struct_columns_with_swapped_names(#[case] layout: &str) -> Result<()> {
+        let wrap = |children: RecordBatch| -> ArrayRef {
+            let item = Arc::new(ArrowField::new(
+                "item",
+                DataType::Struct(children.schema().fields().clone()),
+                true,
+            ));
+            let values: ArrayRef = Arc::new(StructArray::from(children));
+            let nulls = Some(arrow_buffer::NullBuffer::from(vec![true, false, true]));
+            match layout {
+                "list" => Arc::new(ListArray::new(
+                    item,
+                    OffsetBuffer::from_lengths([2, 0, 1]),
+                    values,
+                    nulls,
+                )),
+                "large" => Arc::new(arrow_array::LargeListArray::new(
+                    item,
+                    OffsetBuffer::from_lengths([2, 0, 1]),
+                    values,
+                    nulls,
+                )),
+                _ => unreachable!(),
+            }
+        };
+        let children = record_batch!(
+            ("first", Int32, [Some(12), Some(34), None]),
+            ("second", Int32, [Some(98), None, Some(76)]),
+            ("untouched", Int32, [1, 2, 3])
+        )?;
+        let batch = RecordBatch::try_from_iter([("parent", wrap(children))])?;
+        let test_dir = TempStrDir::default();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            &test_dir,
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::Stable),
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        dataset
+            .alter_columns(&[
+                ColumnAlteration::new("parent.item.second".into())
+                    .rename("first".into())
+                    .cast_to(DataType::Int64),
+                ColumnAlteration::new("parent.item.first".into())
+                    .rename("second".into())
+                    .cast_to(DataType::Int64),
+            ])
+            .await?;
+        let expected = record_batch!(
+            ("second", Int64, [Some(12), Some(34), None]),
+            ("first", Int64, [Some(98), None, Some(76)]),
+            ("untouched", Int32, [1, 2, 3])
+        )?;
+        let expected = RecordBatch::try_from_iter([("parent", wrap(expected))])?;
+        let dataset = Dataset::open(&test_dir).await?;
+        assert_eq!(dataset.version().version, 2);
         assert_eq!(dataset.scan().try_into_batch().await?, expected);
         dataset.validate().await?;
         Ok(())

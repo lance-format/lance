@@ -3129,6 +3129,53 @@ def test_create_ivf_pq_skip_transpose(dataset, tmp_path: Path):
     assert stats["indices"][0]["sub_index"]["transposed"] is False
 
 
+def test_create_ivf_pq_merge_write_pipeline_depth(dataset, tmp_path: Path):
+    table = dataset.to_table()
+    dim = table["vector"].type.list_size
+    rng = np.random.default_rng(0)
+    query = rng.random(dim).astype("float32")
+    # Supply the model so the two builds cannot differ through random training.
+    ivf_centroids = rng.standard_normal((4, dim), dtype=np.float32)
+    pq_codebook = rng.standard_normal((16, 256, dim // 16), dtype=np.float32)
+
+    def build(name, **kwargs):
+        ds = lance.write_dataset(table, tmp_path / name)
+        ds = ds.create_index(
+            "vector",
+            index_type="IVF_PQ",
+            num_partitions=4,
+            num_sub_vectors=16,
+            ivf_centroids=ivf_centroids,
+            pq_codebook=pq_codebook,
+            **kwargs,
+        )
+        return ds.to_table(
+            nearest={"column": "vector", "q": query, "k": 20, "nprobes": 4}
+        )
+
+    baseline = build("depth0.lance")
+    pipelined = build("depth4.lance", merge_write_pipeline_depth=4)
+    assert pipelined.equals(baseline)
+
+
+@pytest.mark.parametrize(
+    "value,error",
+    [(-1, ValueError), (True, TypeError), ("4", TypeError), (1.5, TypeError)],
+)
+def test_create_index_rejects_bad_merge_write_pipeline_depth(
+    dataset, tmp_path: Path, value, error
+):
+    ds = lance.write_dataset(dataset.to_table(), tmp_path / "bad_depth.lance")
+    with pytest.raises(error):
+        ds.create_index(
+            "vector",
+            index_type="IVF_PQ",
+            num_partitions=4,
+            num_sub_vectors=16,
+            merge_write_pipeline_depth=value,
+        )
+
+
 def test_optimize_index(dataset, tmp_path):
     dataset_uri = tmp_path / "dataset.lance"
     assert not dataset.has_index
@@ -4080,6 +4127,36 @@ def test_drop_indices(indexed_dataset):
     )
 
     assert len(results) == 15
+
+
+def test_partition_reader_keeps_index_snapshot(tmp_path):
+    points = np.array([[i, 0] for i in range(8)], dtype=np.float32)
+    ds = lance.write_dataset(
+        vec_to_table(points).append_column("id", pa.array(range(8))),
+        tmp_path,
+        max_rows_per_file=4,
+    )
+    ds.create_index("vector", "IVF_FLAT", num_partitions=1, ivf_centroids=points[[0]])
+    reader = VectorIndexReader(ds, "vector_idx")
+    before = reader.read_partition(0)
+    ds.create_index(
+        "vector",
+        "IVF_FLAT",
+        num_partitions=2,
+        ivf_centroids=points[[0, 7]],
+        replace=True,
+    )
+
+    assert reader.num_partitions() == 1
+    assert reader.read_partition(0).equals(before)
+    fresh = VectorIndexReader(ds, "vector_idx")
+    assert fresh.num_partitions() == 2
+    assert [fresh.read_partition(i).num_rows for i in range(2)] == [4, 4]
+    hits = ds.to_table(
+        columns=["id"],
+        nearest={"column": "vector", "q": points[0], "k": 2, "nprobes": 2},
+    )
+    assert set(hits["id"].to_pylist()) == {0, 1}
 
 
 def test_read_partition(indexed_dataset):

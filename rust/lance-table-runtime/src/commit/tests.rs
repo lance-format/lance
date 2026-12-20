@@ -38,6 +38,8 @@ use lance_table::transaction::action::{
     FieldRef, Ref, ReserveFragmentIds, SetDeletionFile, TombstoneFieldData, UserStep,
 };
 use lance_table::transaction::{Operation, Transaction, UpdateMap, translate_config_updates};
+#[cfg(feature = "metrics")]
+use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStoreExt,
@@ -396,6 +398,28 @@ fn assert_conflict_log(log: &(log::Level, String), level: log::Level, prefix: &s
         elapsed.parse::<u128>().is_ok(),
         "invalid elapsed time: {log:?}"
     );
+}
+
+#[cfg(feature = "metrics")]
+fn assert_manifest_retries(recorder: &DebuggingRecorder, expected: Option<(&str, f64)>) {
+    let samples: Vec<_> = recorder
+        .snapshotter()
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, _, _, _)| key.key().name() == "lance_manifest_commit_retries")
+        .collect();
+    let Some((outcome, retries)) = expected else {
+        assert!(samples.is_empty(), "{samples:?}");
+        return;
+    };
+    let [(key, _, _, DebugValue::Histogram(values))] = samples.as_slice() else {
+        panic!("expected one manifest retry histogram, got {samples:?}");
+    };
+    let labels: Vec<_> = key.key().labels().map(|l| (l.key(), l.value())).collect();
+    assert_eq!(labels, [("outcome", outcome)]);
+    assert_eq!(values.len(), 1);
+    assert_eq!(values[0].into_inner(), retries);
 }
 
 /// Model a lazy backend with two keys per listing request.
@@ -829,7 +853,14 @@ async fn standalone_manifest_conflict_rebase_and_retry() {
         .unwrap();
     assert_eq!(competing.version_id(), 2);
 
-    let handler = Arc::new(ConflictHandler::default());
+    let handler = Arc::new(ConflictHandler {
+        conflicts: 2,
+        ..Default::default()
+    });
+    #[cfg(feature = "metrics")]
+    let recorder = DebuggingRecorder::new();
+    #[cfg(feature = "metrics")]
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let (result, logs) = capture_conflict_logs(
         CommitBuilder::new(Arc::new(initial.clone()))
             .with_commit_handler(handler.clone())
@@ -838,7 +869,9 @@ async fn standalone_manifest_conflict_rebase_and_retry() {
     )
     .await;
     let committed = result.unwrap();
-    assert_eq!(handler.attempts.load(Ordering::Relaxed), 2);
+    assert_eq!(handler.attempts.load(Ordering::Relaxed), 3);
+    #[cfg(feature = "metrics")]
+    assert_manifest_retries(&recorder, Some(("success", 2.0)));
     assert_eq!(committed.version_id(), 3);
     assert_eq!(initial.version_id(), 1);
     let reopened = crate::TableBuilder::from_uri(initial.uri())
@@ -866,11 +899,16 @@ async fn standalone_manifest_conflict_rebase_and_retry() {
     let actual = actual["a"].as_any().downcast_ref::<Int32Array>().unwrap();
     assert_eq!(actual, &Int32Array::from(vec![0, 1, 2, 3, 4]));
     if let Some(logs) = logs {
-        assert_eq!(logs.len(), 1, "{logs:?}");
+        assert_eq!(logs.len(), 2, "{logs:?}");
         assert_conflict_log(
             &logs[0],
             log::Level::Debug,
             "Manifest commit conflict retry attempts=1 versions_advanced=1 elapsed_ms=",
+        );
+        assert_conflict_log(
+            &logs[1],
+            log::Level::Debug,
+            "Manifest commit conflict retry attempts=2 versions_advanced=1 elapsed_ms=",
         );
     }
 }
@@ -896,9 +934,22 @@ async fn standalone_manifest_conflict_retry_exhaustion(#[case] timeout: bool) {
         } else {
             Duration::from_secs(30)
         });
+    #[cfg(feature = "metrics")]
+    let recorder = DebuggingRecorder::new();
+    #[cfg(feature = "metrics")]
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let (result, logs) = capture_conflict_logs(builder.execute(staged)).await;
     let error = result.unwrap_err();
 
+    #[cfg(feature = "metrics")]
+    assert_manifest_retries(
+        &recorder,
+        Some(if timeout {
+            ("timeout", 0.0)
+        } else {
+            ("attempt_limit", 2.0)
+        }),
+    );
     assert_eq!(initial.latest_version_id().await.unwrap(), 1);
     assert_eq!(initial.count_rows().await.unwrap(), 2);
     if timeout {
@@ -963,6 +1014,10 @@ async fn max_retries_buys_retries_after_the_first_attempt() {
     let initial = test_commit_table(2, 1).await;
     let staged = append_transaction(&initial, "staged.lance", &[2]).await;
     let handler = Arc::new(ConflictHandler::default());
+    #[cfg(feature = "metrics")]
+    let recorder = DebuggingRecorder::new();
+    #[cfg(feature = "metrics")]
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let committed = CommitBuilder::new(Arc::new(initial.clone()))
         .with_commit_handler(handler.clone())
         .with_max_retries(1)
@@ -970,6 +1025,8 @@ async fn max_retries_buys_retries_after_the_first_attempt() {
         .await
         .unwrap();
     assert_eq!(handler.attempts.load(Ordering::Relaxed), 2);
+    #[cfg(feature = "metrics")]
+    assert_manifest_retries(&recorder, Some(("success", 1.0)));
     assert_eq!(committed.version_id(), 2);
     assert_eq!(committed.count_fragments(), 2);
 }
@@ -987,6 +1044,10 @@ async fn zero_retries_makes_a_single_attempt(#[case] detached: bool, #[case] ver
         conflicts: u32::MAX,
         ..Default::default()
     });
+    #[cfg(feature = "metrics")]
+    let recorder = DebuggingRecorder::new();
+    #[cfg(feature = "metrics")]
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let error = CommitBuilder::new(Arc::new(initial.clone()))
         .with_detached(detached)
         .with_commit_handler(handler.clone())
@@ -1001,6 +1062,8 @@ async fn zero_retries_makes_a_single_attempt(#[case] detached: bool, #[case] ver
     );
     assert!(error.to_string().contains("after 0 retries"), "{error}");
     assert_eq!(handler.attempts.load(Ordering::Relaxed), 1);
+    #[cfg(feature = "metrics")]
+    assert_manifest_retries(&recorder, (!detached).then_some(("attempt_limit", 0.0)));
 }
 
 /// The detached loop's random-version collision retry shares the
@@ -1060,6 +1123,10 @@ async fn standalone_manifest_commit_emits_no_conflict_retry_without_retry_decisi
         conflicts,
         ..Default::default()
     });
+    #[cfg(feature = "metrics")]
+    let recorder = DebuggingRecorder::new();
+    #[cfg(feature = "metrics")]
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let (result, logs) = capture_conflict_logs(
         CommitBuilder::new(Arc::new(initial.clone()))
             .with_commit_handler(handler.clone())
@@ -1068,6 +1135,11 @@ async fn standalone_manifest_commit_emits_no_conflict_retry_without_retry_decisi
     )
     .await;
 
+    #[cfg(feature = "metrics")]
+    assert_manifest_retries(
+        &recorder,
+        Some((if result.is_ok() { "success" } else { "error" }, 0.0)),
+    );
     if matches!(conflict, InjectedConflict::AfterWriteWithoutVerification) {
         let error = result.unwrap_err();
         assert!(error.is_commit_status_unknown(), "{error}");

@@ -53,6 +53,7 @@ pub use transaction::{
     commit_attempt_budget, commit_transaction,
 };
 #[doc(hidden)]
+pub(crate) use transactions::same_read_snapshot;
 pub use transactions::{TransactionReadSource, load_and_sort_new_transactions};
 
 #[cfg(feature = "dynamodb")]

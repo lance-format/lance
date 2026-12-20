@@ -1071,10 +1071,21 @@ pub(super) fn flat_bm25_score(
         .values()
         .as_primitive::<UInt64Type>()
         .values();
-    let query_weights = query_tokens
+    let mut query_weights = query_tokens
         .into_iter()
         .map(|token| idf(scorer.num_docs_containing_token(token), scorer.num_docs()))
         .collect::<Vec<_>>();
+    if query_tokens.has_repeated_terms() {
+        // The inverted scan loads each term once per logical position. Keep
+        // the flat count slots aligned while suppressing duplicate weights.
+        let mut seen = HashSet::with_capacity(query_tokens.len());
+        for (idx, (token, weight)) in query_tokens.into_iter().zip(&mut query_weights).enumerate() {
+            let position = query_tokens.position_for_query(idx, phrase_slop.is_some());
+            if !seen.insert((position, token)) {
+                *weight = 0.0;
+            }
+        }
+    }
     let phrase_matches = phrase_slop
         .map(|_| {
             counted_input
@@ -1154,6 +1165,16 @@ pub(super) fn query_position_groups(
     let mut current_position = None;
     for idx in 0..query_tokens.len() {
         let position = query_tokens.position_for_query(idx, is_phrase_query);
+        if is_phrase_query && current_position.is_some_and(|previous| position < previous) {
+            // Some tokenizers emit phrase offsets out of order. Sort token
+            // indices so each group still addresses the original token columns.
+            return (0..query_tokens.len())
+                .sorted_unstable_by_key(|&index| (query_tokens.position(index), index))
+                .chunk_by(|&index| query_tokens.position(index))
+                .into_iter()
+                .map(|(_, group)| group.collect())
+                .collect();
+        }
         if current_position != Some(position) {
             current_position = Some(position);
             groups.push(Vec::new());

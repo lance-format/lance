@@ -26,8 +26,8 @@ use crate::{
         },
         physical::{
             block::{
-                BufferCompressor, CompressionConfig, GeneralBufferCompressor, LargePagesInFlight,
-                PARALLEL_MIN_BYTES, chunk_bounds, stitch_chunks,
+                BufferCompressor, COMPRESSION_PARALLEL_MIN_BYTES, CompressionConfig,
+                GeneralBufferCompressor, LargePagesInFlight, chunk_bounds, stitch_chunks,
             },
             value::ValueEncoder,
         },
@@ -200,7 +200,7 @@ impl PerValueCompressor for FixedWidthGeneralPerValueCompressor {
                         "Per-row general compression requires fixed-width rows",
                     ));
                 };
-                if data.data.len() < PARALLEL_MIN_BYTES {
+                if data.data.len() < COMPRESSION_PARALLEL_MIN_BYTES {
                     return Ok(FixedWidthCompressStage::Done(Self::compress_encoded(
                         data,
                         encoding,
@@ -630,7 +630,7 @@ impl MiniBlockCompressor for GeneralMiniBlockCompressor {
     }
 
     fn prefers_async(&self, page: &DataBlock) -> bool {
-        page.data_size() >= PARALLEL_MIN_BYTES as u64
+        page.data_size() >= COMPRESSION_PARALLEL_MIN_BYTES as u64
     }
 
     fn compress_async(
@@ -761,7 +761,7 @@ mod tests {
     use crate::compression::{DecompressionStrategy, DefaultDecompressionStrategy};
     use crate::data::{BlockInfo, FixedWidthDataBlock};
     use crate::encodings::physical::binary::{BinaryMiniBlockDecompressor, BinaryMiniBlockEncoder};
-    use crate::encodings::physical::block::CompressionScheme;
+    use crate::encodings::physical::block::{CompressionScheme, PARALLEL_MIN_BYTES};
     use crate::encodings::physical::byte_stream_split::ByteStreamSplitEncoder;
     use crate::encodings::physical::fsst::FsstMiniBlockDecompressor;
     use crate::encodings::physical::rle::RleEncoder;
@@ -1638,6 +1638,9 @@ mod tests {
         assert!(compressor.prefers_async(&data));
         let small = DataBlock::from_array(Float32Array::from(vec![1.0_f32; 1024]));
         assert!(!compressor.prefers_async(&small));
+        // One MiB is below `PARALLEL_MIN_BYTES` but at the compression fan-out floor.
+        let medium = DataBlock::from_array(Float32Array::from(vec![1.0_f32; 256 * 1024]));
+        assert!(compressor.prefers_async(&medium));
 
         let (seq_compressed, seq_encoding) = compressor
             .compress(miniblock_context(), data.clone())

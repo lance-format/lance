@@ -750,6 +750,13 @@ impl DomainMask {
         }
     }
 
+    pub(crate) fn row_addrs(mask: Arc<RowAddrMask>) -> Self {
+        Self {
+            mask,
+            domain: MaskDomain::RowAddress,
+        }
+    }
+
     /// The mask expressed in `target`, translated only if it has to be.
     ///
     /// Without stable row ids a row id is its address, so the mask is returned

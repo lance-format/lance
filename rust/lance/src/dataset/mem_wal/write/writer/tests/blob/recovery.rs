@@ -82,12 +82,7 @@ async fn test_complete_blob_layout_recovers_reserved_generation(#[case] has_mani
         4
     );
 
-    let shard = fixture.config.shard_id;
-    let writer = fixture
-        .dataset
-        .mem_wal_writer(shard, fixture.config.clone())
-        .await
-        .unwrap();
+    let writer = fixture.open_indexed(&fixture.dataset).await;
     fixture.config.dir_id = writer.config().dir_id.clone();
     writer
         .put(vec![complete_blob(
@@ -127,10 +122,8 @@ async fn test_complete_blob_layout_recovers_reserved_generation(#[case] has_mani
     assert_eq!(before.replay_after_wal_entry_position, 0);
 
     fixture
-        .dataset
-        .mem_wal_writer(shard, fixture.config.clone())
+        .open_indexed(&fixture.dataset)
         .await
-        .unwrap()
         .close()
         .await
         .unwrap();
@@ -197,6 +190,18 @@ impl Fixture {
             },
             controls,
         }
+    }
+
+    async fn open_indexed(&self, base: &Dataset) -> ShardWriter {
+        let mut builder = base
+            .mem_wal_writer_builder(self.config.shard_id)
+            .with_durable_write(self.config.durable_write)
+            .with_max_wal_buffer_size(self.config.max_wal_buffer_size)
+            .with_max_wal_flush_interval(self.config.max_wal_flush_interval.unwrap());
+        if let Some(warmer) = &self.config.warmer {
+            builder = builder.with_warmer(warmer.clone());
+        }
+        builder.open().await.unwrap()
     }
 
     async fn open(&self, base: &Dataset) -> ShardWriter {

@@ -172,6 +172,19 @@ impl TaskExecutor {
         self.cancellation_token.child_token()
     }
 
+    /// Register a custom background task sharing the executor's cancellation
+    /// token and shutdown join lifecycle.
+    pub(super) fn add_task<F, Fut>(&self, name: String, task: F) -> Result<()>
+    where
+        F: FnOnce(CancellationToken) -> Fut,
+        Fut: std::future::Future<Output = Result<()>> + Send + 'static,
+    {
+        let cancellation_token = self.cancellation_token.clone();
+        let handle = lance_core::utils::tokio::spawn(task(cancellation_token));
+        self.tasks.write().unwrap().push((name, handle));
+        Ok(())
+    }
+
     /// Register periodic work that is **not** driven by a message.
     ///
     /// Runs `work` on its own task every `every`. Use it for work only the tick

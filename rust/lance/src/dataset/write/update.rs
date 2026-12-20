@@ -35,8 +35,11 @@ use datafusion::logical_expr::ExprSchemable;
 use datafusion::physical_plan::PhysicalExpr;
 use datafusion::prelude::Expr;
 use futures::{StreamExt, TryStreamExt};
-use lance_arrow::FieldExt;
-use lance_arrow::json::{JsonArray, is_json_field};
+use lance_arrow::json::{
+    JsonArray, convert_json_columns, has_arrow_json_fields, has_json_fields, is_arrow_json_field,
+    is_json_field, lance_json_to_arrow_json,
+};
+use lance_arrow::{ARROW_EXT_META_KEY, ARROW_EXT_NAME_KEY, FieldExt};
 use lance_core::datatypes::{BLOB_V2_LOGICAL_FIELDS, BLOB_V2_LOGICAL_TYPE, BlobHandling};
 use lance_core::datatypes::{
     Field as LanceField, Schema as LanceSchema, format_field_path_minimal,
@@ -705,25 +708,91 @@ fn relax_nested_nullability(data_type: &DataType) -> DataType {
     }
 }
 
-/// Cast `values` assigned to `column` back to its `declared` type when they
-/// only differ because `UpdateBuilder::set` relaxed nested nullability. Arrow
-/// validates the result, so a null in a non-nullable nested field fails.
-fn restore_nested_nullability(
+/// The evaluator can relax nullability and discard item names/metadata from
+/// list literals. Restore the declared fields only when the storage types
+/// match; keep struct names and logical extension types significant.
+fn assignment_types_match(actual: &DataType, expected: &DataType) -> bool {
+    fn fields_match(actual: &Field, expected: &Field) -> bool {
+        let metadata = actual.metadata();
+        let declared = expected.metadata();
+        let extensions_match = metadata.get(ARROW_EXT_NAME_KEY) == declared.get(ARROW_EXT_NAME_KEY)
+            && metadata.get(ARROW_EXT_META_KEY) == declared.get(ARROW_EXT_META_KEY);
+        // Update planning deliberately keeps JSON text as strings. Attaching
+        // the Arrow JSON marker here only prepares those strings for validation
+        // and encoding, not for direct storage as Lance JSONB.
+        let json_text = is_arrow_json_field(expected)
+            && !metadata.contains_key(ARROW_EXT_NAME_KEY)
+            && !metadata.contains_key(ARROW_EXT_META_KEY);
+        (extensions_match || json_text)
+            && assignment_types_match(actual.data_type(), expected.data_type())
+    }
+    match (actual, expected) {
+        (DataType::List(actual), DataType::List(expected))
+        | (DataType::LargeList(actual), DataType::LargeList(expected)) => {
+            fields_match(actual, expected)
+        }
+        (DataType::FixedSizeList(actual, size), DataType::FixedSizeList(expected, len)) => {
+            size == len && fields_match(actual, expected)
+        }
+        (DataType::Struct(actual), DataType::Struct(expected)) => {
+            actual.len() == expected.len()
+                && actual.iter().zip(expected).all(|(actual, expected)| {
+                    actual.name() == expected.name() && fields_match(actual, expected)
+                })
+        }
+        _ => actual == expected,
+    }
+}
+
+/// Restore nested field names, metadata and nullability. Arrow rechecks the
+/// nullability constraints when it rebuilds the nested array.
+fn restore_assignment_type(
     values: ArrayRef,
-    declared: &DataType,
+    expected: &DataType,
     column: &str,
 ) -> DFResult<ArrayRef> {
-    if values.data_type() == declared
-        || relax_nested_nullability(declared) != relax_nested_nullability(values.data_type())
-    {
+    if values.data_type() == expected || !assignment_types_match(values.data_type(), expected) {
         return Ok(values);
     }
-    arrow_cast::cast(values.as_ref(), declared).map_err(|error| {
+    arrow_cast::cast(values.as_ref(), expected).map_err(|error| {
         DataFusionError::ArrowError(
             Box::new(error),
             Some(format!("update for column '{column}'")),
         )
     })
+}
+
+/// Validate and encode JSON text inside assigned composite values before
+/// restoring the on-disk field type. Already-typed JSON values need no work.
+fn restore_assignment_values(
+    mut values: ArrayRef,
+    declared: &Field,
+    column: &str,
+) -> DFResult<ArrayRef> {
+    if values.data_type() == declared.data_type() {
+        return Ok(values);
+    }
+    if has_json_fields(declared) {
+        let field = assignment_field(declared, Some(values.data_type()), column)
+            .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        if has_arrow_json_fields(&field) {
+            let transport = field
+                .clone()
+                .with_data_type(relax_nested_nullability(field.data_type()))
+                .with_nullable(true);
+            values = restore_assignment_type(values, transport.data_type(), column)?;
+            let schema = Arc::new(ArrowSchema::new(vec![transport]));
+            let batch = RecordBatch::try_new(schema, vec![values])?;
+            let converted = convert_json_columns(&batch).map_err(|error| {
+                DataFusionError::ArrowError(
+                    Box::new(error),
+                    Some(format!("encode update for JSON in column '{column}'")),
+                )
+            })?;
+            values = converted.column(0).clone();
+        }
+    }
+    restore_assignment_type(values, declared.data_type(), column)
 }
 
 impl UpdateJob {
@@ -1370,7 +1439,7 @@ impl UpdateJob {
                     } else if let Some(declared) = blob_columns.get(column) {
                         map_blob_values(&new_values, declared, None, column)?
                     } else if let Some(field) = output_field {
-                        restore_nested_nullability(new_values, field.data_type(), column)?
+                        restore_assignment_values(new_values, field, column)?
                     } else {
                         new_values
                     }
@@ -1495,9 +1564,9 @@ fn assign_fields(
         .map(|(field, child)| {
             let field_path = format!("{path}.{}", format_field_path_minimal(&[field.name()]));
             let new_values = match assignments.get(field.name()) {
-                Some(Assignment::Value(expr)) => restore_nested_nullability(
+                Some(Assignment::Value(expr)) => restore_assignment_values(
                     expr.evaluate(batch)?.into_array(batch.num_rows())?,
-                    field.data_type(),
+                    field,
                     &field_path,
                 )?,
                 Some(Assignment::Fields(nested)) => {
@@ -1536,13 +1605,42 @@ fn assignment_field(field: &Field, source: Option<&DataType>, column: &str) -> R
         };
         return Ok(Field::new(field.name(), data_type, field.is_nullable()));
     }
-    let child = |child: &Arc<Field>, source: Option<&DataType>| {
-        assignment_field(child, source, column).map(Arc::new)
+    let child = |child: &Arc<Field>, source: Option<&Field>| {
+        if is_json_field(child) {
+            match source {
+                Some(source) if is_json_field(source) => return Ok(child.clone()),
+                // Preserve text for the JSON encoder rather than letting
+                // DataFusion cast it to the large-binary storage type.
+                Some(source)
+                    if matches!(
+                        source.data_type(),
+                        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                    ) =>
+                {
+                    return Ok(Arc::new(
+                        lance_json_to_arrow_json(child).with_data_type(source.data_type().clone()),
+                    ));
+                }
+                None => return Ok(Arc::new(lance_json_to_arrow_json(child))),
+                Some(source) if source.data_type() == &DataType::Null => {
+                    return Ok(Arc::new(lance_json_to_arrow_json(child)));
+                }
+                Some(source) => {
+                    return Err(Error::invalid_input(format!(
+                        "Cannot assign {} to JSON field '{}' of column '{column}': \
+                         expected JSON text or a typed JSON value",
+                        source.data_type(),
+                        child.name()
+                    )));
+                }
+            }
+        }
+        assignment_field(child, source.map(Field::data_type), column).map(Arc::new)
     };
     let source_item = match source {
         Some(
             DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _),
-        ) => Some(item.data_type()),
+        ) => Some(item.as_ref()),
         _ => None,
     };
     let data_type = match field.data_type() {
@@ -1557,7 +1655,7 @@ fn assignment_field(field: &Field, source: Option<&DataType>, column: &str) -> R
                     .map(|field| {
                         let source = source_children
                             .and_then(|source_children| source_children.find(field.name()))
-                            .map(|(_, source)| source.data_type());
+                            .map(|(_, source)| source.as_ref());
                         child(field, source)
                     })
                     .collect::<Result<_>>()?,

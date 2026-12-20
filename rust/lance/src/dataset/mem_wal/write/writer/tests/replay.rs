@@ -346,6 +346,21 @@ async fn test_doomed_open_does_not_fence_incumbent() {
         "unexpected error: {err}"
     );
 
+    // A zero-capacity batch store used to panic after fencing the incumbent.
+    let err = ShardWriter::open(
+        store,
+        base_path,
+        base_uri,
+        memtable_config_with_pk(shard_id).with_max_memtable_batches(0),
+        schema.clone(),
+        vec![],
+    )
+    .await
+    .err()
+    .expect("a zero batch capacity must be rejected before claiming the shard");
+    assert!(matches!(err, Error::InvalidInput { .. }));
+    assert!(err.to_string().contains("max_memtable_batches"), "{err}");
+
     // The incumbent is untouched: not fenced, still accepting writes.
     writer_a.check_fenced().await.unwrap();
     writer_a
@@ -1520,7 +1535,7 @@ async fn prefetched_replay_cursor_rejects_claim_after_final_fence_check() {
     let cursor_path = shard_manifest_path(&base_path, "", &shard_id)
         .join(manifest_filename(manifest.next_version()));
     let (entered, release) = controls.hold_next_put(cursor_path);
-    let publish = ShardWriter::publish_replay_cursor(&writer, &manifest, epoch, 4, true);
+    let publish = ShardWriter::publish_replay_cursor(&writer, &manifest, epoch, 4);
     tokio::pin!(publish);
     tokio::select! {
         result = &mut publish => panic!("cursor CAS was not held: {result:?}"),

@@ -6087,4 +6087,102 @@ mod tests {
         };
         assert!(err.to_string().contains("carries row id 11"), "{err}");
     }
+
+    fn add_btree_segment(uuid: Uuid, name: &str, fragments: Vec<u64>) -> Action {
+        Action::AddIndexSegment(
+            AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                uuid,
+                name: name.into(),
+                fields: vec![FieldRef::Committed(0)],
+                covering_fields: Vec::new(),
+                index_details: frag_reuse::btree_details(),
+                index_version: 1,
+                covered_fragments: Some(fragments.into_iter().map(Ref::Committed).collect()),
+                files: Vec::new(),
+                base: None,
+                created_at: None,
+                dataset_version: None,
+                clustering_id: None,
+                metadata: Default::default(),
+                data_change: false,
+                minor_version: 0,
+            })
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn test_tagged_rebind_keeps_segment_added_after_tombstone() {
+        let new_uuid = Uuid::new_v4();
+        let mut actions = replace_field_data(0, 0, true);
+        actions.push(add_btree_segment(new_uuid, "idx", vec![0]));
+
+        let (_, next_indices) = apply_with_indices(
+            &backed_manifest(),
+            actions,
+            vec![history(1, Vec::new(), vec![recorded(&[7], &[0])])],
+        )
+        .unwrap();
+
+        let added = next_indices
+            .iter()
+            .find(|idx| idx.uuid == new_uuid)
+            .unwrap();
+        assert_eq!(added.fragment_bitmap, Some(RoaringBitmap::from_iter([0])));
+    }
+
+    #[rstest]
+    #[case::before(true)]
+    #[case::after(false)]
+    fn test_tagged_rebind_withdraws_retired_provenance(#[case] before_tombstone: bool) {
+        let mut manifest = backed_manifest();
+        manifest.max_fragment_id = Some(7);
+        let retired_uuid = Uuid::new_v4();
+        let add = add_btree_segment(retired_uuid, "idx", vec![7]);
+        let mut actions = replace_field_data(0, 0, true);
+        if before_tombstone {
+            actions.insert(0, add);
+        } else {
+            actions.push(add);
+        }
+
+        let (_, next_indices) = apply_with_indices(
+            &manifest,
+            actions,
+            vec![history(1, Vec::new(), vec![recorded(&[7], &[0])])],
+        )
+        .unwrap();
+
+        let retired = next_indices
+            .iter()
+            .find(|idx| idx.uuid == retired_uuid)
+            .unwrap();
+        assert_eq!(retired.fragment_bitmap, Some(RoaringBitmap::new()));
+    }
+
+    #[test]
+    fn test_tagged_rebind_retires_emptied_existing_segment_when_new_sibling_serves() {
+        let mut existing = sample_index_metadata("idx");
+        let old_uuid = existing.uuid;
+        existing.index_details = frag_reuse::btree_details();
+        existing.index_version = 1;
+        existing.fragment_bitmap = Some(RoaringBitmap::from_iter([7]));
+        let new_uuid = Uuid::new_v4();
+        let mut actions = replace_field_data(0, 0, true);
+        actions.push(add_btree_segment(new_uuid, "idx", vec![0]));
+
+        let (_, next_indices) = apply_with_indices(
+            &backed_manifest(),
+            actions,
+            vec![history(1, Vec::new(), vec![recorded(&[7], &[0])]), existing],
+        )
+        .unwrap();
+
+        assert!(next_indices.iter().all(|idx| idx.uuid != old_uuid));
+        let added = next_indices
+            .iter()
+            .find(|idx| idx.uuid == new_uuid)
+            .unwrap();
+        assert_eq!(added.fragment_bitmap, Some(RoaringBitmap::from_iter([0])));
+    }
 }

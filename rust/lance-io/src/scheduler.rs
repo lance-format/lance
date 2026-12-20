@@ -1579,6 +1579,7 @@ impl ScanScheduler {
             request_planner: None,
             disable_prefetch: false,
             allow_cloud_burst_coalescing: false,
+            payload_read_budget: None,
         })
     }
 
@@ -1612,6 +1613,24 @@ impl ScanScheduler {
         Ok(self.open_reader(reader.into()).with_block_size(0))
     }
 
+    /// Open a range reader whose physical payloads receive a fallible charge.
+    #[doc(hidden)]
+    pub async fn open_file_with_payload_read_budget(
+        self: &Arc<Self>,
+        path: &Path,
+        base_priority: u64,
+        size: &CachedFileSize,
+        budget: Arc<dyn PayloadReadBudget>,
+    ) -> Result<FileScheduler> {
+        let reader = self
+            .object_store
+            .open_admitted_range_reader(path, size.get().map(u64::from))
+            .await?;
+        self.open_reader(reader.into())
+            .with_priority(base_priority)
+            .with_payload_read_budget(budget)
+    }
+
     /// Open a [`FileScheduler`] over an already-open [`Reader`].
     ///
     /// Unlike [`Self::open_file`], this skips the path lookup and size probe and
@@ -1636,6 +1655,7 @@ impl ScanScheduler {
             request_planner: None,
             disable_prefetch: false,
             allow_cloud_burst_coalescing: false,
+            payload_read_budget: None,
         }
     }
 
@@ -1929,6 +1949,25 @@ impl Drop for ScanScheduler {
     }
 }
 
+/// Fallible admission for the payload buffers of a file read.
+#[doc(hidden)]
+pub trait PayloadReadBudget: Debug + Send + Sync {
+    /// Charge the given byte count before submitting the read. The charge
+    /// must be released when the returned owner is dropped.
+    fn reserve(&self, bytes: u64) -> Result<Box<dyn Send + Sync>>;
+}
+
+struct ReservedReadBytes {
+    bytes: Bytes,
+    _reservation: Arc<dyn Send + Sync>,
+}
+
+impl AsRef<[u8]> for ReservedReadBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes.as_ref()
+    }
+}
+
 /// A throttled file reader
 #[derive(Clone, Debug)]
 pub struct FileScheduler {
@@ -1953,6 +1992,7 @@ pub struct FileScheduler {
     /// direct `FileScheduler` callers, cached page initialization, and raw
     /// slice APIs untouched.
     allow_cloud_burst_coalescing: bool,
+    payload_read_budget: Option<Arc<dyn PayloadReadBudget>>,
 }
 
 fn is_close_together(range1: &Range<u64>, range2: &Range<u64>, block_size: u64) -> bool {
@@ -2540,8 +2580,109 @@ impl FileScheduler {
             )))));
         }
 
+        if let Some(budget) = &self.payload_read_budget {
+            return Either::Right(Either::Left(self.submit_admitted_request(
+                request,
+                priority,
+                budget.clone(),
+            )));
+        }
         let updated_requests = self.plan_and_split_requests(&request);
-        Either::Right(self.submit_request_planned(request, updated_requests, priority, None))
+        Either::Right(Either::Right(self.submit_request_planned(
+            request,
+            updated_requests,
+            priority,
+            None,
+        )))
+    }
+
+    fn submit_admitted_request(
+        &self,
+        request: Vec<Range<u64>>,
+        priority: u128,
+        budget: Arc<dyn PayloadReadBudget>,
+    ) -> impl Future<Output = Result<Vec<Bytes>>> + Send + use<> {
+        let scheduler = self.clone();
+        async move {
+            let nonempty: Vec<_> = request
+                .iter()
+                .filter(|range| !range.is_empty())
+                .cloned()
+                .collect();
+            if nonempty.is_empty() {
+                return Ok(vec![Bytes::new(); request.len()]);
+            }
+            let physical_requests = scheduler.plan_and_split_requests(&nonempty);
+            // A transport chunk may coexist with its response buffer. A split
+            // request may also copy those buffers into the logical result.
+            let bytes = physical_requests
+                .iter()
+                .chain(&physical_requests)
+                .chain(&request)
+                .try_fold(0u64, |total, range| {
+                    total.checked_add(range.end - range.start).ok_or_else(|| {
+                        Error::invalid_input("file read payload size exceeds u64::MAX")
+                    })
+                })?;
+            let reservation: Arc<dyn Send + Sync> = budget.reserve(bytes)?.into();
+            // The scheduler's queued reads can outlive their response waiter.
+            // Keep the lease inside the task that drives them to completion.
+            lance_core::utils::tokio::spawn(async move {
+                let mut buffers = scheduler
+                    .submit_request_planned(nonempty, physical_requests, priority, None)
+                    .await?
+                    .into_iter();
+                request
+                    .into_iter()
+                    .map(|range| {
+                        if range.is_empty() {
+                            Ok(Bytes::new())
+                        } else {
+                            let bytes = buffers.next().ok_or_else(|| {
+                                Error::internal("admitted read returned too few payloads")
+                            })?;
+                            Ok(Bytes::from_owner(ReservedReadBytes {
+                                bytes,
+                                _reservation: reservation.clone(),
+                            }))
+                        }
+                    })
+                    .collect()
+            })
+            .await
+            .map_err(|error| Error::wrapped(error.into()))?
+        }
+    }
+
+    /// Require admission for all non-empty scheduled payloads on this handle.
+    ///
+    /// Returned byte buffers retain the request's charge through clones and
+    /// slices. Callers separately admit metadata parsing, decoding and other
+    /// allocations. Uses the standard buffered scheduler, which completes a
+    /// batch only after all its physical requests settle.
+    fn with_payload_read_budget(mut self, budget: Arc<dyn PayloadReadBudget>) -> Result<Self> {
+        if self.is_direct_io() || matches!(self.root.io_queue, IoQueueType::Lite(_)) {
+            return Err(Error::not_supported(
+                "admitted payload reads require the standard buffered scheduler",
+            ));
+        }
+        self.payload_read_budget = Some(budget);
+        Ok(self.without_prefetch())
+    }
+
+    /// Whether submitted payload buffers are admitted and retain their charge.
+    #[doc(hidden)]
+    pub fn has_payload_read_budget(&self) -> bool {
+        self.payload_read_budget.is_some()
+    }
+
+    /// Reserve caller-sized workspace against the same budget as this file's payload reads.
+    #[doc(hidden)]
+    pub fn reserve_payload_workspace(&self, bytes: u64) -> Result<Option<Arc<dyn Send + Sync>>> {
+        self.payload_read_budget
+            .as_ref()
+            .map(|budget| budget.reserve(bytes).map(Arc::from))
+            .transpose()
     }
 
     /// The read-ahead budget in bytes of the scan scheduler this file reads
@@ -2701,7 +2842,7 @@ impl FileScheduler {
     /// ahead of a consumer, use [`Self::submit_request_or_sync`] so scan
     /// backpressure remains enforced.
     pub fn try_submit_single_range_sync(&self, range: &Range<u64>) -> Option<Result<Bytes>> {
-        if self.request_planner.is_some() {
+        if self.request_planner.is_some() || self.payload_read_budget.is_some() {
             return None;
         }
         if let Err(error) = validate_buffered_ranges(std::slice::from_ref(range)) {
@@ -2757,6 +2898,9 @@ impl FileScheduler {
         request: Vec<Range<u64>>,
         priority: u64,
     ) -> SubmittedRequest {
+        if self.payload_read_budget.is_some() {
+            return SubmittedRequest::Pending(self.submit_request(request, priority).boxed());
+        }
         let full_priority = ((self.base_priority as u128) << 64) + priority as u128;
 
         // Fast path for a single unsplit range with zero intermediate Vec allocations.
@@ -4851,6 +4995,192 @@ mod tests {
             sibling_release,
             sibling_was_cancelled,
         }
+    }
+
+    #[derive(Debug)]
+    struct TestPayloadBudget {
+        limit: u64,
+        used: Arc<AtomicU64>,
+    }
+
+    struct TestPayloadReservation {
+        used: Arc<AtomicU64>,
+        bytes: u64,
+    }
+
+    impl Drop for TestPayloadReservation {
+        fn drop(&mut self) {
+            self.used.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
+
+    impl PayloadReadBudget for TestPayloadBudget {
+        fn reserve(&self, bytes: u64) -> Result<Box<dyn Send + Sync>> {
+            self.used
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                    used.checked_add(bytes).filter(|total| *total <= self.limit)
+                })
+                .map_err(|_| Error::execution(format!("test read budget refuses {bytes} bytes")))?;
+            Ok(Box::new(TestPayloadReservation {
+                used: self.used.clone(),
+                bytes,
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn budgeted_payload_reads_reserve_coalesced_bytes_and_hold_slices() {
+        let scheduler = ScanScheduler::new(
+            scheduler_test_object_store(),
+            SchedulerConfig {
+                use_lite_scheduler: Some(false),
+                ..SchedulerConfig::default_for_testing()
+            },
+        );
+        let reads = Arc::new(AtomicU64::new(0));
+        let reader = Arc::new(BlockingReader {
+            semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+            get_range_count: reads.clone(),
+            path: Path::from("budgeted"),
+        });
+        let file = scheduler.open_reader(reader).with_block_size(4);
+        let used = Arc::new(AtomicU64::new(0));
+        let constrain = |limit| {
+            file.clone()
+                .with_payload_read_budget(Arc::new(TestPayloadBudget {
+                    limit,
+                    used: used.clone(),
+                }))
+                .unwrap()
+        };
+        let ranges = vec![0..4, 8..12];
+        // The merged range needs 12 bytes for the transport and 12 for the
+        // response. Reassembly may keep another 8 while that backing is live.
+        let rejected = constrain(31)
+            .submit_request(ranges.clone(), 0)
+            .await
+            .unwrap_err();
+        assert!(rejected.to_string().contains("refuses 32 bytes"));
+        assert_eq!(reads.load(Ordering::Acquire), 0);
+        assert_eq!(used.load(Ordering::Acquire), 0);
+
+        let result = constrain(32).submit_request(ranges, 0).await.unwrap();
+        assert_eq!(reads.load(Ordering::Acquire), 1);
+        assert_eq!(result.iter().map(Bytes::len).sum::<usize>(), 8);
+        let slice = result[1].slice(1..3);
+        drop(result);
+        assert_eq!(used.load(Ordering::Acquire), 32);
+        drop(slice);
+        assert_eq!(used.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn budgeted_payload_reads_fetch_only_the_admitted_range_in_a_small_file() {
+        let path = Path::from("small-index.lance");
+        let base_store = Arc::new(InMemory::new());
+        base_store
+            .put(&path, Bytes::from(vec![0x5a; 1024]).into())
+            .await
+            .unwrap();
+        let mut mock = MockObjectStore::default();
+        mock.expect_get_opts()
+            .once()
+            .returning(move |location, opt| {
+                assert_eq!(opt.range, Some(GetRange::Bounded(1016..1024)));
+                let base_store = base_store.clone();
+                let location = location.clone();
+                async move { base_store.get_opts(&location, opt).await }.boxed()
+            });
+        let store = Arc::new(ObjectStore::new(
+            Arc::new(mock),
+            Url::parse("mem://").unwrap(),
+            Some(4096),
+            None,
+            false,
+            false,
+            1,
+            DEFAULT_DOWNLOAD_RETRY_COUNT,
+            None,
+        ));
+        let scheduler = ScanScheduler::new(
+            store,
+            SchedulerConfig {
+                use_lite_scheduler: Some(false),
+                ..SchedulerConfig::default_for_testing()
+            },
+        );
+        let budget = Arc::new(TestPayloadBudget {
+            limit: 24,
+            used: Arc::new(AtomicU64::new(0)),
+        });
+        let file = scheduler
+            .open_file_with_payload_read_budget(
+                &path,
+                0,
+                &CachedFileSize::new(1024),
+                budget.clone(),
+            )
+            .await
+            .unwrap();
+        let bytes = file.submit_single(1016..1024, 0).await.unwrap();
+        assert_eq!(bytes.as_ref(), &[0x5a; 8]);
+        assert_eq!(budget.used.load(Ordering::Acquire), 24);
+        drop(bytes);
+        assert_eq!(budget.used.load(Ordering::Acquire), 0);
+    }
+
+    #[rstest]
+    #[case::retained_waiter(false)]
+    #[case::cancelled_waiter(true)]
+    #[tokio::test]
+    async fn budgeted_payload_reads_keep_charge_until_failed_batches_settle(
+        #[case] cancel_waiter: bool,
+    ) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let scheduler = ScanScheduler::new(
+                scheduler_test_object_store(),
+                SchedulerConfig {
+                    use_lite_scheduler: Some(false),
+                    ..SchedulerConfig::default_for_testing()
+                },
+            );
+            let state = controlled_failure_state(2);
+            let used = Arc::new(AtomicU64::new(0));
+            let file = scheduler
+                .open_reader(state.reader.clone())
+                .with_block_size(0)
+                .with_payload_read_budget(Arc::new(TestPayloadBudget {
+                    limit: 6,
+                    used: used.clone(),
+                }))
+                .unwrap();
+            // Keep a gap so these ranges remain two separate physical reads.
+            let request = tokio::spawn(file.submit_request(vec![0..1, 2..3], 0));
+            state.started.acquire_many(2).await.unwrap().forget();
+            state.sibling_polled.acquire().await.unwrap().forget();
+            if cancel_waiter {
+                request.abort();
+            }
+            state.failure_release.add_permits(1);
+            state.failure_finished.acquire().await.unwrap().forget();
+            let refused = file.submit_single(2..3, 0).await.unwrap_err();
+            assert!(refused.to_string().contains("refuses 3 bytes"));
+            assert_eq!(used.load(Ordering::Acquire), 6);
+
+            state.sibling_release.add_permits(1);
+            if cancel_waiter {
+                assert!(request.await.unwrap_err().is_cancelled());
+            } else {
+                let error = request.await.unwrap().unwrap_err();
+                assert!(error.to_string().contains("injected range failure"));
+            }
+            while used.load(Ordering::Acquire) != 0 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!state.sibling_was_cancelled.load(Ordering::Acquire));
+        })
+        .await
+        .unwrap();
     }
 
     fn scheduler_test_object_store() -> Arc<ObjectStore> {

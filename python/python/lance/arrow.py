@@ -638,9 +638,9 @@ def cast(
         :py:class:`~lance._arrow.bf16.BFloat16Type`.
 
     """
-    from ml_dtypes import bfloat16
-
     if isinstance(arr.type, BFloat16Type):
+        from ml_dtypes import bfloat16
+
         # Casting bf16 to other float types
         float_type = (
             pa.type_for_alias(target_type)
@@ -665,6 +665,8 @@ def cast(
         mask = arr.is_null().to_numpy(zero_copy_only=False) if arr.null_count else None
         return pa.array(float_arr, mask=mask)
     elif isinstance(target_type, BFloat16Type) or target_type in ["bfloat16", "bf16"]:
+        from ml_dtypes import bfloat16
+
         if not pa.types.is_floating(arr.type):
             raise ValueError(
                 "Only support casting floating array to bfloat16 array,"

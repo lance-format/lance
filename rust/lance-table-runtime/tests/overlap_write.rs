@@ -22,6 +22,8 @@ use lance_table::transaction::{Operation, Transaction};
 use lance_table_runtime::{
     CommitBuilder, InsertBuilder, TableBuilder, TableSession, WriteMode, WriteParams,
 };
+#[cfg(feature = "metrics")]
+use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStoreExt,
@@ -826,6 +828,10 @@ async fn overlap_retry_preserves_durability_barrier_when_first_attempt_conflicts
     };
 
     let v1_check = v1.clone();
+    #[cfg(feature = "metrics")]
+    let recorder = DebuggingRecorder::new();
+    #[cfg(feature = "metrics")]
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let res = InsertBuilder::new(Arc::new(v1))
         .with_params(&append_params)
         .execute_stream(row_stream(2))
@@ -837,6 +843,30 @@ async fn overlap_retry_preserves_durability_barrier_when_first_attempt_conflicts
         "expected first attempt conflict without polling followed by retry attempt"
     );
 
+    #[cfg(feature = "metrics")]
+    {
+        let samples: Vec<_> = recorder
+            .snapshotter()
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, _, _, _)| key.key().name() == "lance_manifest_commit_retries")
+            .collect();
+        let [(key, _, _, DebugValue::Histogram(values))] = samples.as_slice() else {
+            panic!("expected one manifest retry histogram, got {samples:?}");
+        };
+        let (outcome, retries) = if fail_data_put {
+            ("error", 0.0)
+        } else {
+            ("success", 1.0)
+        };
+        assert_eq!(
+            *key.key(),
+            metrics::Key::from_parts("lance_manifest_commit_retries", &[("outcome", outcome)])
+        );
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0].into_inner(), retries);
+    }
     if fail_data_put {
         assert!(
             res.is_err(),

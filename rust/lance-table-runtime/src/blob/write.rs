@@ -265,6 +265,8 @@ pub struct BlobPreprocessor {
     data_file_key: String,
     blob_id_allocator: BlobIdAllocator,
     is_part: bool,
+    /// True when the caller preassigned the data file name (allowing prepared Packed/Dedicated sidecars).
+    preassigned_data_file: bool,
     current_pack: Option<BlobPack>,
     /// Write-param override for the pack-file roll size. When set, it takes
     /// precedence over each field's `blob-pack-file-size-threshold` metadata for
@@ -272,6 +274,7 @@ pub struct BlobPreprocessor {
     pack_file_size_override: Option<usize>,
     field_processors: Arc<[(String, BlobPreprocessField)]>,
     external_base_resolver: Option<Arc<ExternalBaseResolver>>,
+    unregistered_external_blob_policy: crate::session::UnregisteredExternalBlobPolicy,
     allow_external_blob_outside_bases: bool,
     external_blob_mode: ExternalBlobMode,
     source_store_registry: Arc<ObjectStoreRegistry>,
@@ -483,9 +486,14 @@ impl BlobPreprocessor {
             data_file_key,
             blob_id_allocator: BlobIdAllocator::new(1),
             is_part: false,
+            preassigned_data_file: false,
             current_pack: None,
             pack_file_size_override,
             field_processors: field_processors.into(),
+            unregistered_external_blob_policy: external_base_resolver
+                .as_ref()
+                .map(|resolver| resolver.unregistered_external_blob_policy)
+                .unwrap_or(crate::session::UnregisteredExternalBlobPolicy::Allow),
             external_base_resolver,
             allow_external_blob_outside_bases,
             external_blob_mode,
@@ -527,6 +535,11 @@ impl BlobPreprocessor {
         self
     }
 
+    pub(crate) fn with_preassigned_data_file(mut self) -> Self {
+        self.preassigned_data_file = true;
+        self
+    }
+
     pub(crate) fn with_part_blob_ids(mut self, blob_ids: Option<Range<u32>>) -> Result<Self> {
         if let Some(blob_ids) = blob_ids {
             self.blob_id_allocator = BlobIdAllocator::from_range(blob_ids)?;
@@ -534,10 +547,21 @@ impl BlobPreprocessor {
         // Concat accepts only the schema global buffer in intermediate parts.
         self.summary = None;
         self.is_part = true;
+        self.preassigned_data_file = true;
         for (_, processor) in Arc::make_mut(&mut self.field_processors) {
             processor.force_non_empty_inline_to_sidecar();
         }
         Ok(self)
+    }
+
+    /// Override unregistered external blob policy when no base resolver is attached (e.g. MemWAL).
+    #[doc(hidden)]
+    pub fn with_unregistered_external_blob_policy(
+        mut self,
+        policy: crate::session::UnregisteredExternalBlobPolicy,
+    ) -> Self {
+        self.unregistered_external_blob_policy = policy;
+        self
     }
 
     /// Create a preprocessor using a MemWAL generation's shared blob IDs.
@@ -787,9 +811,14 @@ impl BlobPreprocessor {
                     })?;
                 }
                 BlobKind::External => {
+                    let base_id = blob_ids.value(row);
+                    let uri = uris.value(row);
+                    if base_id == 0 {
+                        self.ensure_prepared_unregistered_external_allowed(field.name(), uri)?;
+                    }
                     output.push(BlobDescriptor::External {
-                        base_id: blob_ids.value(row),
-                        uri: uris.value(row).to_string(),
+                        base_id,
+                        uri: uri.to_string(),
                         offset: positions.value(row),
                         size: sizes.value(row),
                     })?;
@@ -999,13 +1028,8 @@ impl BlobPreprocessor {
             return Ok((mapped.base_id, mapped.relative_path));
         }
 
-        if self
-            .external_base_resolver
-            .as_ref()
-            .is_some_and(|resolver| {
-                resolver.unregistered_external_blob_policy
-                    == crate::session::UnregisteredExternalBlobPolicy::Deny
-            })
+        if self.unregistered_external_blob_policy
+            == crate::session::UnregisteredExternalBlobPolicy::Deny
         {
             return Err(Error::invalid_input(
                 "Remote tables only support external blobs under registered storage bases",
@@ -1023,7 +1047,32 @@ impl BlobPreprocessor {
         )))
     }
 
-    fn batch_external_uris(batch: &RecordBatch) -> Result<Vec<(String, String)>> {
+    fn ensure_prepared_unregistered_external_allowed(
+        &self,
+        field_name: &str,
+        uri: &str,
+    ) -> Result<()> {
+        if self.unregistered_external_blob_policy
+            == crate::session::UnregisteredExternalBlobPolicy::Deny
+        {
+            return Err(Error::invalid_input(
+                "Remote tables only support external blobs under registered storage bases",
+            ));
+        }
+        if !self.allow_external_blob_outside_bases {
+            return Err(Error::invalid_input(format!(
+                "External blob URI '{uri}' in field '{field_name}' has base_id=0 (outside \
+                 registered external bases). Set allow_external_blob_outside_bases=true to store \
+                 it as an absolute external URI."
+            )));
+        }
+        Ok(())
+    }
+
+    fn batch_external_uris(
+        batch: &RecordBatch,
+        mut unregistered_prepared: Option<&mut Vec<(String, String)>>,
+    ) -> Result<Vec<(String, String)>> {
         let selected_rows = vec![true; batch.num_rows()];
         let mut external_uris = Vec::new();
         for (field, array) in batch.schema().fields().iter().zip(batch.columns()) {
@@ -1033,9 +1082,9 @@ impl BlobPreprocessor {
                 &selected_rows,
                 field.name(),
                 &mut external_uris,
+                unregistered_prepared.as_deref_mut(),
             )?;
         }
-
         Ok(external_uris)
     }
 
@@ -1043,7 +1092,7 @@ impl BlobPreprocessor {
     /// [`Self::for_mem_wal`], this accepts absolute references without a base resolver.
     #[doc(hidden)]
     pub fn validate_mem_wal_batch(batch: &RecordBatch) -> Result<()> {
-        for (_, uri) in Self::batch_external_uris(batch)? {
+        for (_, uri) in Self::batch_external_uris(batch, None)? {
             normalize_external_absolute_uri(&uri)?;
         }
         Ok(())
@@ -1051,7 +1100,11 @@ impl BlobPreprocessor {
 
     #[doc(hidden)]
     pub async fn validate_batch(&mut self, batch: &RecordBatch) -> Result<()> {
-        let external_uris = Self::batch_external_uris(batch)?;
+        let mut unregistered_prepared = Vec::new();
+        let external_uris = Self::batch_external_uris(batch, Some(&mut unregistered_prepared))?;
+        for (field_path, uri) in unregistered_prepared {
+            self.ensure_prepared_unregistered_external_allowed(&field_path, &uri)?;
+        }
         if self.external_blob_mode == ExternalBlobMode::Reference {
             let mut validated_uris = HashSet::new();
             for (_, uri) in external_uris {
@@ -1215,47 +1268,88 @@ impl BlobPreprocessor {
                     .expect("validated prepared URI")
                     .as_string::<i32>();
                 for row in 0..values.len() {
-                    if !values.is_null(row)
-                        && matches!(
-                            BlobKind::try_from(kinds.value(row))?,
-                            BlobKind::Managed | BlobKind::ManagedWithBase
-                        )
-                    {
-                        let base_id = if kinds.value(row) == BlobKind::ManagedWithBase as u8 {
-                            Some(ids.value(row))
-                        } else {
-                            self.managed_base.as_ref().and_then(|(id, _)| *id)
-                        };
-                        self.validate_managed_base(base_id)?;
-                        let is_dataset_root = base_id.is_none_or(|id| {
-                            self.external_base_resolver.as_ref()
-                                .is_none_or(|resolver| resolver.is_dataset_root(id))
-                        });
-                        lance_core::utils::blob::validate_managed_payload_path(
-                            uris.value(row), Some(is_dataset_root),
-                        )?;
-                        if self.managed_base.is_none() {
-                            return Err(Error::invalid_input(format!(
-                                "Managed blob field '{}' row {row} requires schema metadata {}=true",
-                                field.name(),
-                                MANAGED_BLOBS_META_KEY,
-                            )));
-                        }
+                    if values.is_null(row) {
+                        continue;
                     }
-                    if !values.is_null(row)
-                        && kinds.is_valid(row)
-                        && kinds.value(row) == BlobKind::ManagedWithBase as u8
-                    {
-                        let id = ids.value(row);
-                        if !self
-                            .external_base_resolver
-                            .as_ref()
-                            .is_some_and(|resolver| resolver.registered_base_ids.contains(id))
+                    match BlobKind::try_from(kinds.value(row))? {
+                        kind @ (BlobKind::Managed | BlobKind::ManagedWithBase) => {
+                            let base_id = if kind == BlobKind::ManagedWithBase {
+                                Some(ids.value(row))
+                            } else {
+                                self.managed_base.as_ref().and_then(|(id, _)| *id)
+                            };
+                            self.validate_managed_base(base_id)?;
+                            let is_dataset_root = base_id.is_none_or(|id| {
+                                self.external_base_resolver
+                                    .as_ref()
+                                    .is_none_or(|resolver| resolver.is_dataset_root(id))
+                            });
+                            lance_core::utils::blob::validate_managed_payload_path(
+                                uris.value(row),
+                                Some(is_dataset_root),
+                            )?;
+                            if self.managed_base.is_none() {
+                                return Err(Error::invalid_input(format!(
+                                    "Managed blob field '{}' row {row} requires schema metadata {}=true",
+                                    field.name(),
+                                    MANAGED_BLOBS_META_KEY,
+                                )));
+                            }
+                            if kind == BlobKind::Managed
+                                && matches!(self.managed_base, Some((Some(_), _)))
+                                && field
+                                    .metadata()
+                                    .contains_key(super::managed::ADOPTED_PRIMARY_BASE_META_KEY)
+                            {
+                                let dest_base_id = self
+                                    .managed_base
+                                    .as_ref()
+                                    .and_then(|(id, _)| *id)
+                                    .expect("matched Some((Some(_), _))");
+                                return Err(Error::invalid_input(format!(
+                                    "Blob v2 field '{}' row {row} is a prepared Managed blob with no \
+                                     explicit base_id, which cannot be written into registered target \
+                                     base {dest_base_id} because the stored descriptor would resolve \
+                                     against base {dest_base_id} instead of primary storage; register \
+                                     the primary root as a base and pass ManagedWithBase, or write to \
+                                     primary storage",
+                                    field.name(),
+                                )));
+                            }
+                            if kind == BlobKind::ManagedWithBase {
+                                let id = ids.value(row);
+                                if !self
+                                    .external_base_resolver
+                                    .as_ref()
+                                    .is_some_and(|resolver| resolver.registered_base_ids.contains(id))
+                                {
+                                    return Err(Error::invalid_input(format!(
+                                        "Managed blob references unknown base_id {id}"
+                                    )));
+                                }
+                            }
+                        }
+                        BlobKind::External if ids.value(row) == 0 => {
+                            self.ensure_prepared_unregistered_external_allowed(
+                                field.name(),
+                                uris.value(row),
+                            )?;
+                        }
+                        kind @ (BlobKind::Packed | BlobKind::Dedicated)
+                            if !self.preassigned_data_file
+                                && self.sidecar_rewrite.is_none()
+                                && write_sources.is_none() =>
                         {
                             return Err(Error::invalid_input(format!(
-                                "Managed blob references unknown base_id {id}"
+                                "Blob v2 field '{}' row {row} is a prepared {kind:?} blob, \
+                                 whose blob_id {} names a sidecar of a data file this write \
+                                 names itself; pass the bytes, or a Managed reference to the \
+                                 object, instead",
+                                field.name(),
+                                ids.value(row),
                             )));
                         }
+                        _ => {}
                     }
                 }
 
@@ -1286,7 +1380,17 @@ impl BlobPreprocessor {
                         )
                         .await;
                 }
-                return Ok((array, field.clone()));
+                let cleaned_field = if field
+                    .metadata()
+                    .contains_key(super::managed::ADOPTED_PRIMARY_BASE_META_KEY)
+                {
+                    let mut metadata = field.metadata().clone();
+                    metadata.remove(super::managed::ADOPTED_PRIMARY_BASE_META_KEY);
+                    Arc::new(field.as_ref().clone().with_metadata(metadata))
+                } else {
+                    field.clone()
+                };
+                return Ok((array, cleaned_field));
             }
 
             match &processor.kind {

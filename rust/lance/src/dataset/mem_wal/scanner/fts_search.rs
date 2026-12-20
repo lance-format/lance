@@ -65,10 +65,12 @@ use super::collector::LsmDataSourceCollector;
 use super::data_source::{LsmDataSource, LsmGeneration};
 use super::exec::{FirstByPkExec, MEMTABLE_GEN_COLUMN, MemtableGenTagExec, PkBlockFilterExec};
 use super::generation_read::{GenerationRead, memtable_matches_table};
+use super::planner::fold_not_tombstone;
 use super::projection::{
     project_to_canonical, resolve_data_fields, top_level_of, validate_projection_names,
 };
 use super::sstable_cache::{DatasetCache, SsTableWarmer, open_sstable};
+use crate::dataset::mem_wal::TOMBSTONE;
 use crate::dataset::mem_wal::index::FtsMemQuery;
 use crate::dataset::mem_wal::index::IndexStore;
 use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
@@ -338,6 +340,17 @@ struct SourceQuery {
     /// Each column the narrowed query names, as the table names it, paired with
     /// the name the source stores it under.
     stored_columns: Vec<(String, String)>,
+}
+
+/// Whether any stored column referenced by the narrowed FTS query is a stored
+/// primary-key column. Tombstone rows keep primary-key values intact and set
+/// all other columns to NULL, so only queries touching a PK column can match
+/// a tombstone row.
+fn queries_pk_column(stored_columns: &[(String, String)], stored_pk_columns: &[String]) -> bool {
+    !stored_pk_columns.is_empty()
+        && stored_columns
+            .iter()
+            .any(|(_, stored)| stored_pk_columns.iter().any(|pk| pk == stored))
 }
 
 /// Narrow `query` to a source, `None` when nothing can match there.
@@ -1227,7 +1240,7 @@ impl LsmFtsSearchPlanner {
             _ => Ok(query.clone()),
         };
         let document_granularity = query_document_granularity(query)?;
-        let (scanner, bound_query, reconciliation) = match source {
+        let (scanner, bound_query, reconciliation, active_has_filter) = match source {
             LsmDataSource::BaseTable { dataset } => {
                 let mut scanner = dataset.scan();
                 // Resolve against the *source* schema so a nested path narrows the
@@ -1250,6 +1263,7 @@ impl LsmFtsSearchPlanner {
                     SourceScanner::Dataset(Box::new(scanner)),
                     bind(query)?,
                     None,
+                    false,
                 )
             }
             LsmDataSource::SsTable { path, .. } => {
@@ -1284,13 +1298,23 @@ impl LsmFtsSearchPlanner {
                     self.filter.as_ref(),
                     computed_columns(document_granularity),
                 )?;
+                let stored_pk_columns = generation.stored_pk_columns()?;
+                let filter_tombstones = dataset.schema().field(TOMBSTONE).is_some()
+                    && queries_pk_column(&narrowed.stored_columns, &stored_pk_columns);
+                let folded;
+                let effective_filter = if filter_tombstones {
+                    folded = fold_not_tombstone(stored_filter.as_ref());
+                    Some(&folded)
+                } else {
+                    stored_filter.as_ref()
+                };
                 // Resolve against the *source* schema so a nested path narrows the
                 // struct rather than flattening it; expressions cannot express a
                 // partial nested projection, only a schema can.
                 scanner.project_with_schema(
                     &dataset.schema().project(&generation.stored_projection())?,
                 )?;
-                if let Some(ref stored) = stored_filter {
+                if let Some(stored) = effective_filter {
                     // See the base arm: `prefilter(true)` makes this a true
                     // prefilter rather than a lossy post-filter on the BM25 top-k.
                     scanner.filter_expr(stored.clone());
@@ -1300,6 +1324,7 @@ impl LsmFtsSearchPlanner {
                     SourceScanner::Dataset(Box::new(scanner)),
                     narrowed.query,
                     Some((generation, above)),
+                    false,
                 )
             }
             LsmDataSource::ActiveMemTable {
@@ -1388,31 +1413,47 @@ impl LsmFtsSearchPlanner {
                 // The append-only inverted index keeps an updated row's old
                 // postings live, so the memtable FTS exec needs PK columns to
                 // drop stale hits before it applies the query limit.
+                let filter_tombstones = schema.column_with_name(TOMBSTONE).is_some()
+                    && queries_pk_column(stored_columns, &pk_columns);
                 if !pk_columns.is_empty() {
                     scanner.with_pk_columns(pk_columns);
                 }
 
-                let (bound_query, reconciliation) = if let Some(mut generation) = generation {
-                    let (stored_filter, above) = generation.split_fts_filter(
-                        self.filter.as_ref(),
-                        computed_columns(document_granularity),
-                    )?;
-                    scanner.project(&generation.stored_projection())?;
-                    if let Some(stored) = stored_filter {
-                        scanner.filter_expr(stored);
-                    }
-                    (narrowed.query, Some((generation, above)))
-                } else {
-                    scanner.project(data_columns)?;
-                    if let Some(ref filter) = self.filter {
-                        scanner.filter_expr(filter.clone());
-                    }
-                    (bind(query)?, None)
-                };
+                let (bound_query, reconciliation, active_has_filter) =
+                    if let Some(mut generation) = generation {
+                        let (stored_filter, above) = generation.split_fts_filter(
+                            self.filter.as_ref(),
+                            computed_columns(document_granularity),
+                        )?;
+                        scanner.project(&generation.stored_projection())?;
+                        let effective = if filter_tombstones {
+                            Some(fold_not_tombstone(stored_filter.as_ref()))
+                        } else {
+                            stored_filter
+                        };
+                        let has_filter = effective.is_some();
+                        if let Some(stored) = effective {
+                            scanner.filter_expr(stored);
+                        }
+                        (narrowed.query, Some((generation, above)), has_filter)
+                    } else {
+                        scanner.project(data_columns)?;
+                        let effective = if filter_tombstones {
+                            Some(fold_not_tombstone(self.filter.as_ref()))
+                        } else {
+                            self.filter.clone()
+                        };
+                        let has_filter = effective.is_some();
+                        if let Some(filter) = effective {
+                            scanner.filter_expr(filter);
+                        }
+                        (bind(query)?, None, has_filter)
+                    };
                 (
                     SourceScanner::MemTable(Box::new(scanner)),
                     bound_query,
                     reconciliation,
+                    active_has_filter,
                 )
             }
         };
@@ -1428,7 +1469,7 @@ impl LsmFtsSearchPlanner {
                 // Keep exact cross-generation blocking on the single-pass
                 // path for filters, multi-column queries, or a suffix
                 // already known to be outside the requested prefix.
-                let can_prune = self.filter.is_none()
+                let can_prune = !active_has_filter
                     && columns.len() == 1
                     && batch_store.len() <= *visible_batch_count;
                 (self.pk_columns.is_empty()
@@ -1568,6 +1609,9 @@ impl LsmFtsSearchPlanner {
         Ok(Arc::new(EmptyExec::new(schema.clone())))
     }
 }
+
+#[cfg(test)]
+mod tombstone_tests;
 
 #[cfg(test)]
 mod tests {

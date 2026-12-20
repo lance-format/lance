@@ -14,10 +14,11 @@ use super::super::reconcile::{Plan, without_field_ids};
 use super::super::{
     MemTableDataTarget, TOMBSTONE, relax_non_pk_nullability, schema_with_tombstone,
 };
+use super::config::ShardWriterConfig;
 use crate::blob::logical_to_prepared_blob_schema;
 use crate::dataset::blob::BlobPreprocessor;
 use crate::dataset::mem_wal::index::{IndexStore, MemIndexSpec, validate_index_specs};
-use crate::dataset::mem_wal::memtable::{CacheConfig, MemTable};
+use crate::dataset::mem_wal::memtable::{CacheConfig, MemTable, pk_bloom_filter_bytes};
 use crate::dataset::mem_wal::wal::WriterCursors;
 use crate::dataset::write::dictionary_budget::DictionaryValueBudget;
 
@@ -40,7 +41,7 @@ pub(super) fn same_index_set(current: &[MemIndexSpec], next: &[MemIndexSpec]) ->
 
 /// Pair each primary-key column name with its field id (both derived from the
 /// schema's primary key, in the same order) for [`IndexStore::enable_pk_index`].
-pub(super) fn pk_index_columns(pk_columns: &[String], pk_field_ids: &[i32]) -> Vec<(String, i32)> {
+fn pk_index_columns(pk_columns: &[String], pk_field_ids: &[i32]) -> Vec<(String, i32)> {
     pk_columns
         .iter()
         .cloned()
@@ -59,6 +60,28 @@ pub(super) fn validate_against_logical_schema(
 ) -> Result<()> {
     for (i, batch) in batches.iter().enumerate() {
         validate_logical_batch(logical_schema, i, batch)?;
+    }
+    Ok(())
+}
+
+/// Reject a single WAL-only `put()` whose batches carry distinct Arrow
+/// schemas/metadata: Arrow IPC emits one Schema message per WAL entry, so
+/// mixing differing metadata inside one atomic WAL-only write cannot preserve
+/// both callers' metadata in a single entry. MemTable mode conforms every
+/// batch to one storage schema in [`Incoming::shape`] and does not need this
+/// restriction.
+pub(super) fn validate_wal_only_batch_schemas(batches: &[RecordBatch]) -> Result<()> {
+    let Some(first_schema) = batches.first().map(RecordBatch::schema_ref) else {
+        return Ok(());
+    };
+    for (i, batch) in batches.iter().enumerate().skip(1) {
+        let actual = batch.schema_ref();
+        if !Arc::ptr_eq(first_schema, actual) && first_schema.as_ref() != actual.as_ref() {
+            return Err(Error::invalid_input(format!(
+                "batch {i} has different Arrow schema/metadata from batch 0 within the same WAL-only put; \
+                 send batches with distinct metadata in separate put() calls"
+            )));
+        }
     }
     Ok(())
 }
@@ -195,7 +218,7 @@ fn build_tombstone_batch(
 /// Each memtable keeps the one it was created under, even after
 /// [`ShardWriter::evolve_schema`] or [`ShardWriter::replace_index_configs`].
 #[derive(Clone)]
-pub(super) struct WriterSchema {
+pub(in crate::dataset::mem_wal) struct WriterSchema {
     /// The base table's schema as the caller passed it, without field ids.
     /// Caller input is checked against it.
     pub(super) logical: Arc<ArrowSchema>,
@@ -215,6 +238,49 @@ pub(super) struct WriterSchema {
 }
 
 impl WriterSchema {
+    /// Check the default writer before committing a table's settings and the
+    /// actual writer before it claims a shard.
+    pub(in crate::dataset::mem_wal) fn for_open(
+        schema: &ArrowSchema,
+        index_specs: Vec<MemIndexSpec>,
+        config: &ShardWriterConfig,
+    ) -> Result<Option<Self>> {
+        if !config.enable_memtable {
+            if !index_specs.is_empty() {
+                return Err(Error::invalid_input(
+                    "indexes require enable_memtable = true; \
+                     WAL-only mode does not maintain in-memory indexes",
+                ));
+            }
+            return Ok(None);
+        }
+
+        let writer = Self::try_new(schema, index_specs)?;
+        if config.backpressure.is_none() {
+            // The freeze threshold counts row bytes, but backpressure also
+            // counts the index reservation, even before the first insert.
+            let indexes =
+                writer.new_index_store(config.max_memtable_rows, config.max_memtable_batches)?;
+            let reserved = indexes.resident_bytes() + pk_bloom_filter_bytes();
+            let needed = reserved.saturating_add(config.max_memtable_size);
+            if needed > config.max_unflushed_memtable_bytes {
+                return Err(Error::invalid_input(format!(
+                    "in-memory indexes reserve {reserved} bytes at \
+                     max_memtable_rows={}, and max_memtable_size={} must fit alongside them, \
+                     needing {needed} bytes; max_unflushed_memtable_bytes={} is below that, \
+                     so the active memtable would cross the backpressure ceiling before \
+                     accruing enough row bytes to freeze, stalling every write. Raise \
+                     max_unflushed_memtable_bytes to at least {needed}, or lower \
+                     max_memtable_rows / max_memtable_size",
+                    config.max_memtable_rows,
+                    config.max_memtable_size,
+                    config.max_unflushed_memtable_bytes,
+                )));
+            }
+        }
+        Ok(Some(writer))
+    }
+
     /// Derive the writer's schemas from the caller's, which should carry field
     /// ids under `lance:field_id`.
     pub(super) fn try_new(schema: &ArrowSchema, index_specs: Vec<MemIndexSpec>) -> Result<Self> {
@@ -326,18 +392,19 @@ impl WriterSchema {
             global_offset,
             target,
         )?;
-        let mut indexes = IndexStore::from_specs(
-            &self.index_specs,
-            &self.lance_schema,
-            max_memtable_rows,
-            batch_capacity,
-        )?;
-        if !self.pk_columns.is_empty() {
-            indexes.enable_pk_index(&pk_index_columns(&self.pk_columns, &self.pk_field_ids));
-        }
+        let mut indexes = self.new_index_store(max_memtable_rows, batch_capacity)?;
         indexes.set_durability(Arc::clone(cursors), global_offset);
         memtable.set_indexes_arc(Arc::new(indexes));
         Ok(memtable)
+    }
+
+    fn new_index_store(&self, max_rows: usize, max_batches: usize) -> Result<IndexStore> {
+        let mut indexes =
+            IndexStore::from_specs(&self.index_specs, &self.lance_schema, max_rows, max_batches)?;
+        if !self.pk_columns.is_empty() {
+            indexes.enable_pk_index(&pk_index_columns(&self.pk_columns, &self.pk_field_ids));
+        }
+        Ok(indexes)
     }
 }
 

@@ -4,11 +4,11 @@
 use arrow::compute::{CastOptions, can_cast_types};
 use arrow_array::cast::AsArray;
 use arrow_array::types::Float64Type;
-use arrow_array::{Array, ArrayRef, BooleanArray};
+use arrow_array::{Array, ArrayRef, BooleanArray, GenericListArray, OffsetSizeTrait, StructArray};
 use arrow_buffer::BooleanBufferBuilder;
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_cast::{cast, cast_with_options};
-use arrow_schema::DataType;
+use arrow_schema::{DataType, FieldRef};
 use arrow_select::nullif::nullif;
 
 use crate::{Error, Result};
@@ -27,7 +27,7 @@ const STRICT: CastOptions<'static> = CastOptions {
 /// infinity, so those are checked after the cast. Floats may still lose
 /// precision: only a finite value that becomes infinite is rejected.
 pub(super) fn cast_column(name: &str, column: &ArrayRef, to_type: &DataType) -> Result<ArrayRef> {
-    let casted = cast_with_options(column, to_type, &STRICT)?;
+    let casted = cast_projected_column(column, to_type)?;
     if let Some(value) = first_unrepresentable(column, &casted)? {
         return Err(Error::invalid_input(format!(
             "Cannot cast column \"{}\" from {:?} to {:?}: value {} cannot be represented in the new type",
@@ -38,6 +38,56 @@ pub(super) fn cast_column(name: &str, column: &ArrayRef, to_type: &DataType) -> 
         )));
     }
     Ok(casted)
+}
+
+/// In a cast rewrite, both projections follow the original schema order.
+fn cast_projected_column(column: &ArrayRef, to_type: &DataType) -> Result<ArrayRef> {
+    let fields = match (column.data_type(), to_type) {
+        (DataType::Struct(_), DataType::Struct(fields)) => fields,
+        // The list can be a projection wrapper around nested cast fields. Keep
+        // its layout unchanged and recurse so struct children stay positional.
+        (DataType::List(_), DataType::List(item)) => {
+            return cast_projected_list::<i32>(column, item);
+        }
+        (DataType::LargeList(_), DataType::LargeList(item)) => {
+            return cast_projected_list::<i64>(column, item);
+        }
+        _ => return Ok(cast_with_options(column, to_type, &STRICT)?),
+    };
+
+    // A nested field can be renamed to another cast field's old name. Arrow's
+    // struct cast can match those names and rewrite the wrong values.
+    let source = column.as_struct();
+    if source.num_columns() != fields.len() {
+        return Err(Error::internal(format!(
+            "Expected {} projected struct children while casting, got {}",
+            fields.len(),
+            source.num_columns()
+        )));
+    }
+    let columns = source
+        .columns()
+        .iter()
+        .zip(fields.iter())
+        .map(|(child, target)| cast_projected_column(child, target.data_type()))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(std::sync::Arc::new(StructArray::try_new_with_length(
+        fields.clone(),
+        columns,
+        source.nulls().cloned(),
+        source.len(),
+    )?))
+}
+
+fn cast_projected_list<O: OffsetSizeTrait>(column: &ArrayRef, item: &FieldRef) -> Result<ArrayRef> {
+    let source = column.as_list::<O>();
+    let values = cast_projected_column(source.values(), item.data_type())?;
+    Ok(std::sync::Arc::new(GenericListArray::<O>::try_new(
+        item.clone(),
+        source.offsets().clone(),
+        values,
+        source.nulls().cloned(),
+    )?))
 }
 
 /// Returns the first value of `original` that `casted` does not represent.
@@ -51,9 +101,7 @@ fn first_unrepresentable(original: &ArrayRef, casted: &ArrayRef) -> Result<Optio
             return first_unrepresentable(original, &cast(casted, value_type)?);
         }
         (Struct(_), Struct(_)) => {
-            // Arrow matches struct fields by name, but alter_columns only casts
-            // a struct as the wrapper of a rewritten nested field, so both sides
-            // are projections of one dataset schema and their fields line up.
+            // The cast rewrite preserves the order of the projected children.
             for (original, casted) in original
                 .as_struct()
                 .columns()

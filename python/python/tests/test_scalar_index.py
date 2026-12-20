@@ -3314,6 +3314,33 @@ def test_fts_on_list_elements(tmp_path, list_type):
         )
 
 
+def test_fts_on_nested_text_lists(tmp_path):
+    captions = pa.array(
+        [
+            [["red apple", None], None, ["green"]],
+            [],
+            None,
+            [[None]],
+            [["green"], ["red berry"]],
+        ],
+        type=pa.list_(pa.large_list(pa.string())),
+    )
+    ds = lance.write_dataset(
+        pa.table({"id": range(len(captions)), "captions": captions}),
+        tmp_path,
+        max_rows_per_file=2,
+    )
+    unit = DocumentGranularity.LIST_ELEMENT
+    query = MatchQuery("red", "captions", document_granularity=unit)
+    ds.create_scalar_index("captions", "INVERTED", document_granularity=unit)
+
+    hits = ds.to_table(columns=["id"], full_text_query=query, fast_search=True)
+    assert sorted(zip(hits["id"].to_pylist(), hits["_doc_index"].to_pylist())) == [
+        (0, [0, 0]),
+        (4, [1, 0]),
+    ]
+
+
 def test_fts_fuzzy_query(tmp_path):
     data = pa.table(
         {
@@ -4888,6 +4915,89 @@ def test_null_handling():
     check()
     dataset.create_scalar_index("y", index_type="BTREE")
     check()
+
+
+def test_bitmap_in_coalesces_adjacent_postings():
+    session = lance.Session(index_cache_size_bytes=0)
+    keys = np.arange(32768, dtype=np.int32) % 512
+    ds = lance.write_dataset(
+        pa.table({"key": keys, "id": np.arange(len(keys))}),
+        f"memory://bitmap-in-{uuid.uuid4()}",
+        session=session,
+    )
+    ds.create_scalar_index("key", "BITMAP")
+
+    def read(predicate):
+        scanner = ds.scanner(filter=predicate, columns=["id"], scan_in_order=True)
+        assert "ScalarIndexQuery" in scanner.explain_plan()
+        ds.io_stats_incremental()
+        data = scanner.to_table()
+        return data, ds.io_stats_incremental()
+
+    keys_in_reverse = ", ".join(str(key) for key in reversed(range(64, 320)))
+    expected, range_io = read("key >= 64 AND key < 320")
+    actual, in_io = read(f"key IN ({keys_in_reverse})")
+    assert actual.equals(expected)
+    assert in_io.read_iops <= range_io.read_iops + 2
+
+
+@pytest.mark.parametrize("read_memory_limit", [None, 8 * 1024 * 1024])
+@pytest.mark.parametrize("cache_size", [0, 16 * 1024])
+def test_bitmap_in_posting_runs_with_partial_coverage(
+    tmp_path, read_memory_limit, cache_size
+):
+    indexed = [value % 64 for value in range(512)] + [None]
+    appended = [60, None, 5, 23, 50]
+    session = lance.Session(
+        index_cache_size_bytes=cache_size, read_memory_limit=read_memory_limit
+    )
+    ds = lance.write_dataset(
+        pa.table({"key": indexed, "id": range(len(indexed))}),
+        tmp_path,
+        session=session,
+    )
+    ds.create_scalar_index("key", "BITMAP")
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "key": appended,
+                "id": range(len(indexed), len(indexed) + len(appended)),
+            }
+        ),
+        ds,
+        mode="append",
+    )
+
+    assert ds.session().read_memory_limit() == read_memory_limit
+    assert ds.describe_indices()[0].num_rows_indexed == len(indexed)
+
+    cases = [
+        (list(range(5, 17)) + list(range(22, 40)), False, False),
+        (list(range(5, 40, 2)), False, False),
+        (list(range(5, 17)) + list(range(22, 40)), True, False),
+        (list(range(5, 17)) + list(range(22, 40)), False, True),
+    ]
+    for keys, with_null, negate in cases:
+        literals = ", ".join(map(str, [*reversed(keys), keys[0], 999]))
+        if with_null:
+            literals += ", NULL"
+        predicate = f"key IN ({literals})"
+        if negate:
+            predicate = f"NOT ({predicate})"
+        scanner = ds.scanner(columns=["id"], filter=predicate, scan_in_order=True)
+        if not (with_null or negate):
+            assert "ScalarIndexQuery" in scanner.explain_plan()
+        wanted = set(keys)
+        expected = [
+            row
+            for row, key in enumerate(indexed + appended)
+            if key is not None and (key not in wanted if negate else key in wanted)
+        ]
+        assert scanner.to_table()["id"].to_pylist() == expected
+        limited = ds.scanner(
+            columns=["id"], filter=predicate, order_by=["id"], limit=11, offset=7
+        )
+        assert limited.to_table()["id"].to_pylist() == expected[7:18]
 
 
 def test_nan_handling(tmp_path: Path):
@@ -8966,6 +9076,112 @@ def test_row_address_index_maintenance(tmp_path, index_type):
     # both rows remain available through physical-address coverage as well.
     dataset.optimize.optimize_indices()
     _assert_row_address_case(index_type, dataset, 16)
+
+
+def test_require_full_scalar_index(tmp_path):
+    ds = lance.write_dataset(
+        pa.table({"id": [0, None, 2, 3]}), tmp_path, max_rows_per_file=2
+    )
+    ds.create_scalar_index("id", "BTREE")
+    defaults = {"scalar_index_policy": "require_full", "with_row_id": True}
+    saved = lance.dataset(tmp_path, default_scan_options=defaults)
+    covered = saved.scanner(filter="id IS NULL")
+    assert saved.schema.names == ["id", "_rowid"]
+    assert covered.dataset_schema == covered.to_table().schema
+    with pytest.raises(ValueError, match="require_full.*exact"):
+        saved.to_table()
+
+    ds = lance.write_dataset(pa.table({"id": [4, None]}), ds, mode="append")
+    opts = dict(filter="id IS NULL", scalar_index_policy="require_full")
+    assert ds.to_table(filter="id IS NULL").num_rows == 2
+    assert ds.to_table(filter="id IS NULL", fast_search=True).num_rows == 1
+    covered = ds.scanner(fragments=ds.get_fragments()[:2], **opts)
+    assert covered.to_table().num_rows == 1
+
+    pinned = ds.scanner(**opts)
+    for call in (pinned.explain_plan, pinned.count_rows, pinned.to_reader):
+        with pytest.raises(ValueError, match="require_full.*2 of 3 fragments"):
+            call()
+
+    ds.optimize.optimize_indices()
+    assert ds.to_table(**opts).equals(
+        ds.to_table(filter="id IS NULL", use_scalar_index=False)
+    )
+    with pytest.raises(ValueError, match="require_full.*2 of 3 fragments"):
+        pinned.to_table()
+
+
+@pytest.mark.parametrize("bitmaps", [(True, False), (False, True), (True, True)])
+def test_require_full_scalar_index_zonemap_nulls(tmp_path, bitmaps):
+    ds = lance.write_dataset(
+        pa.table({"v": [1, None, 2, None], "id": [1, 2, 3, 4]}),
+        tmp_path,
+        max_rows_per_file=2,
+    )
+    segments = [
+        ds.create_index_uncommitted(
+            column="v",
+            index_type=IndexConfig(
+                "ZONEMAP", {"rows_per_zone": 2, "store_null_bitmap": bitmap}
+            ),
+            name="v_z",
+            fragment_ids=[fragment.fragment_id],
+        )
+        for fragment, bitmap in zip(ds.get_fragments(), bitmaps)
+    ]
+    ds = ds.commit_existing_index_segments("v_z", "v", segments)
+    expected = ds.to_table(filter="v IS NULL", use_scalar_index=False)
+    assert ds.to_table(filter="v IS NULL").equals(expected)
+    assert ds.to_table(filter="v IS NOT NULL").equals(
+        ds.to_table(filter="v IS NOT NULL", use_scalar_index=False)
+    )
+    empty = ds.scanner(
+        fragments=[], filter="v IS NULL", scalar_index_policy="require_full"
+    )
+    assert empty.count_rows() == 0
+    assert empty.to_table().equals(expected.slice(0, 0))
+
+    for fragment, bitmap in zip(ds.get_fragments(), bitmaps):
+        subset = dict(fragments=[fragment], filter="v IS NULL")
+        scan = ds.scanner(**subset, scalar_index_policy="require_full")
+        if bitmap:
+            assert scan.to_table().equals(
+                ds.scanner(**subset, use_scalar_index=False).to_table()
+            )
+        else:
+            with pytest.raises(ValueError, match="require_full.*exact"):
+                scan.explain_plan()
+
+    strict = ds.scanner(filter="v IS NULL", scalar_index_policy="require_full")
+    if all(bitmaps):
+        assert strict.to_table().equals(expected)
+    else:
+        with pytest.raises(ValueError, match="require_full.*exact"):
+            strict.explain_plan()
+
+
+@pytest.mark.parametrize(
+    "predicate", ["id >= 0", pa.compute.field("id") >= 0], ids=["sql", "arrow"]
+)
+def test_require_full_scalar_index_count_rows(tmp_path, predicate):
+    ds = lance.write_dataset(pa.table({"id": [0, 1]}), tmp_path)
+    ds.create_scalar_index("id", "BTREE")
+    ds = lance.write_dataset(pa.table({"id": [2]}), ds, mode="append")
+    strict = {"scalar_index_policy": "require_full"}
+    saved = lance.dataset(tmp_path, default_scan_options=strict)
+    with pytest.raises(ValueError, match="require_full.*1 of 2 fragments"):
+        ds.count_rows(filter=predicate, **strict)
+    with pytest.raises(ValueError, match="require_full.*1 of 2 fragments"):
+        saved.count_rows(filter=predicate)
+    assert saved.count_rows(filter=predicate, scalar_index_policy="auto") == 3
+
+    empty = lance.dataset(tmp_path, default_scan_options={**strict, "fragments": []})
+    assert empty.count_rows(filter=predicate) == 0
+
+
+def test_scalar_index_policy_validation(ts_index_dataset):
+    with pytest.raises(ValueError, match="unknown scalar_index_policy 'always'"):
+        ts_index_dataset.scanner(scalar_index_policy="always")
 
 
 @pytest.mark.parametrize(

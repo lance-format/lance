@@ -83,14 +83,15 @@ pub(crate) fn try_alloc(len: usize) -> Option<PoolBuf> {
     allocator.alloc(len)
 }
 
+/// Serializes tests that install or inspect the process-global allocator.
+#[cfg(test)]
+pub(crate) static TEST_ALLOCATOR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, mpsc};
+    use std::sync::mpsc;
     use std::time::Duration;
-
-    // The allocator is process-global, so tests that install one must not overlap.
-    static SERIAL: Mutex<()> = Mutex::new(());
 
     /// Runs `f` on its own thread and reports whether it finished, so a deadlock fails the test
     /// instead of hanging it.
@@ -132,7 +133,9 @@ mod tests {
 
     #[test]
     fn allocator_can_uninstall_itself_during_alloc() {
-        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = TEST_ALLOCATOR_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         set_direct_buf_allocator(Some(Arc::new(DisablesItself)));
         assert!(finishes(|| assert!(try_alloc(2 << 20).is_none())));
         let installed = ALLOCATOR
@@ -144,7 +147,9 @@ mod tests {
 
     #[test]
     fn replacing_an_allocator_drops_it_outside_the_lock() {
-        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = TEST_ALLOCATOR_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         set_direct_buf_allocator(Some(Arc::new(UninstallsOnDrop)));
         assert!(finishes(|| set_direct_buf_allocator(None)));
     }

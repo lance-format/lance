@@ -42,11 +42,12 @@ use tokio::sync::{Notify, oneshot};
 use uuid::Uuid;
 
 use lance::dataset::cleanup::{CleanupFileKind, CleanupPolicyBuilder, parse_cleanup_policy};
+use lance::dataset::mem_wal::WriterOptions;
 use lance::dataset::refs::{BranchLocation, Ref, TagContents};
 use lance::dataset::rowids::row_ids_to_row_addrs;
 use lance::dataset::scanner::{
     AggregateExpr, ColumnOrdering, DatasetRecordBatchStream, ExecutionStatsCallback, ExprFilter,
-    MaterializationStyle, OrderedIndexMode, RowAddrMask, RowAddrTreeMap,
+    MaterializationStyle, OrderedIndexMode, RowAddrMask, RowAddrTreeMap, ScalarIndexPolicy,
 };
 use lance::dataset::statistics::{DataStatistics, DatasetStatisticsExt};
 use lance::dataset::{
@@ -223,20 +224,8 @@ fn configure_read_blob_ranges_builder(
     builder
 }
 
-fn stats_log_interval_from_millis(ms: u64) -> Option<std::time::Duration> {
-    if ms == 0 {
-        None
-    } else {
-        Some(std::time::Duration::from_millis(ms))
-    }
-}
-
-/// Build a `ShardWriterConfig` from optional MemWAL writer keyword arguments.
-///
-/// Returns `None` when no keyword argument is supplied, so callers can tell
-/// "use the defaults" apart from an explicit configuration.
 #[allow(clippy::too_many_arguments)]
-fn writer_config_from_kwargs(
+fn writer_options_from_kwargs(
     durable_write: Option<bool>,
     max_wal_buffer_size: Option<usize>,
     max_wal_flush_interval_ms: Option<u64>,
@@ -248,51 +237,23 @@ fn writer_config_from_kwargs(
     backpressure_log_interval_ms: Option<u64>,
     stats_log_interval_ms: Option<u64>,
     hnsw_params: Option<HashMap<String, HashMap<String, u32>>>,
-) -> PyResult<Option<lance::dataset::mem_wal::ShardWriterConfig>> {
+) -> PyResult<WriterOptions> {
     use std::time::Duration;
 
-    let mut config = lance::dataset::mem_wal::ShardWriterConfig::default();
-    let mut any = false;
-    if let Some(v) = durable_write {
-        config = config.with_durable_write(v);
-        any = true;
-    }
-    if let Some(v) = max_wal_buffer_size {
-        config = config.with_max_wal_buffer_size(v);
-        any = true;
-    }
-    if let Some(v) = max_wal_flush_interval_ms {
-        config = config.with_max_wal_flush_interval(Duration::from_millis(v));
-        any = true;
-    }
-    if let Some(v) = max_memtable_size {
-        config = config.with_max_memtable_size(v);
-        any = true;
-    }
-    if let Some(v) = max_memtable_rows {
-        config = config.with_max_memtable_rows(v);
-        any = true;
-    }
-    if let Some(v) = max_memtable_batches {
-        config = config.with_max_memtable_batches(v);
-        any = true;
-    }
-    if let Some(v) = max_unflushed_memtable_bytes {
-        config = config.with_max_unflushed_memtable_bytes(v);
-        any = true;
-    }
-    if let Some(v) = manifest_scan_batch_size {
-        config = config.with_manifest_scan_batch_size(v);
-        any = true;
-    }
-    if let Some(v) = backpressure_log_interval_ms {
-        config = config.with_backpressure_log_interval(Duration::from_millis(v));
-        any = true;
-    }
-    if let Some(v) = stats_log_interval_ms {
-        config = config.with_stats_log_interval(stats_log_interval_from_millis(v));
-        any = true;
-    }
+    let mut options = WriterOptions {
+        durable_write,
+        max_wal_buffer_size,
+        max_wal_flush_interval: max_wal_flush_interval_ms.map(|ms| Some(Duration::from_millis(ms))),
+        max_memtable_size,
+        max_memtable_rows,
+        max_memtable_batches,
+        max_unflushed_memtable_bytes,
+        manifest_scan_batch_size,
+        backpressure_log_interval: backpressure_log_interval_ms.map(Duration::from_millis),
+        stats_log_interval: stats_log_interval_ms
+            .map(|ms| (ms != 0).then(|| Duration::from_millis(ms))),
+        ..Default::default()
+    };
     if let Some(overrides) = hnsw_params {
         // {index_name: {param: value}} -> HnswBuildParams, rejecting unknown
         // keys so typos surface instead of being silently ignored.
@@ -312,11 +273,10 @@ fn writer_config_from_kwargs(
                     }
                 }
             }
-            config = config.with_hnsw_params(index_name, build);
-            any = true;
+            options.hnsw_params.insert(index_name, build);
         }
     }
-    Ok(any.then_some(config))
+    Ok(options)
 }
 
 fn convert_reader(reader: &Bound<PyAny>) -> PyResult<Box<dyn RecordBatchReader + Send>> {
@@ -371,6 +331,7 @@ impl Dataset {
         versions: Option<Vec<u64>>,
         keep_one_micros: Option<(i64, i64)>,
         policy_json: Option<String>,
+        unverified_min_age: Option<std::time::Duration>,
     ) -> lance_core::Result<lance::dataset::cleanup::CleanupOperation<'_>> {
         let mut builder = CleanupPolicyBuilder::default();
         if let Some(v) = older_than_micros
@@ -397,6 +358,14 @@ impl Dataset {
             builder = builder.versions(v)?;
         }
         let mut operation = self.ds.cleanup(builder.build());
+        if let Some(age) = unverified_min_age {
+            if delete_unverified == Some(true) {
+                return Err(lance::Error::invalid_input(
+                    "unverified_min_age cannot be combined with delete_unverified=True",
+                ));
+            }
+            operation = operation.with_unverified_min_age(age);
+        }
         if let Some((value, age)) = keep_one_micros {
             let period = std::time::Duration::from_micros(u64::try_from(value).map_err(|_| {
                 lance::Error::invalid_input(format!(
@@ -622,6 +591,23 @@ impl PyTagSnapshot {
             .take()
             .ok_or_else(|| PyValueError::new_err("Tag observation is closed"))?;
         tag_update_result(rt().block_on(None, snapshot.update(target))?)
+    }
+
+    /// Publish a checked-out LanceDataset and replace all metadata in one
+    /// conditional write. Keep the target unchanged after validation.
+    /// For example, ``observed.publish(target, {"qa": "passed"})``.
+    fn publish(
+        &mut self,
+        target: &Bound<'_, PyAny>,
+        metadata: HashMap<String, String>,
+    ) -> PyResult<()> {
+        let dataset = target.getattr("_ds")?.cast_into::<Dataset>()?;
+        let target = dataset.try_borrow()?.ds.clone();
+        let snapshot = self
+            .0
+            .take()
+            .ok_or_else(|| PyValueError::new_err("Tag observation is closed"))?;
+        tag_update_result(rt().block_on(None, snapshot.publish(target.as_ref(), metadata))?)
     }
 
     /// Release the observation without updating the tag.
@@ -1409,7 +1395,7 @@ impl Dataset {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature=(columns=None, columns_with_transform=None, filter=None, search_filter=None, prefilter=None, limit=None, offset=None, nearest=None, batch_size=None, batch_size_bytes=None, io_buffer_size=None, batch_readahead=None, fragment_readahead=None, scan_in_order=None, fragments=None, index_segments=None, with_row_id=None, with_row_address=None, use_stats=None, substrait_filter=None, fast_search=None, full_text_query=None, late_materialization=None, blob_handling=None, use_scalar_index=None, ignored_scalar_indices=None, include_deleted_rows=None, scan_stats_callback=None, strict_batch_size=None, order_by=None, disable_scoring_autoprojection=None, substrait_aggregate=None, row_addr_allowlist=None, row_addr_blocklist=None, minhash_query=None, ordered_results=None, ordered_index=None, fragment_slices=None))]
+    #[pyo3(signature=(columns=None, columns_with_transform=None, filter=None, search_filter=None, prefilter=None, limit=None, offset=None, nearest=None, batch_size=None, batch_size_bytes=None, io_buffer_size=None, batch_readahead=None, fragment_readahead=None, scan_in_order=None, fragments=None, index_segments=None, with_row_id=None, with_row_address=None, use_stats=None, substrait_filter=None, fast_search=None, full_text_query=None, late_materialization=None, blob_handling=None, use_scalar_index=None, ignored_scalar_indices=None, include_deleted_rows=None, scan_stats_callback=None, strict_batch_size=None, order_by=None, disable_scoring_autoprojection=None, substrait_aggregate=None, row_addr_allowlist=None, row_addr_blocklist=None, minhash_query=None, ordered_results=None, ordered_index=None, fragment_slices=None, scalar_index_policy=None))]
     fn scanner(
         self_: PyRef<'_, Self>,
         columns: Option<Vec<String>>,
@@ -1450,6 +1436,7 @@ impl Dataset {
         ordered_results: Option<bool>,
         ordered_index: Option<String>,
         fragment_slices: Option<Vec<(u32, u64, u64)>>,
+        scalar_index_policy: Option<String>,
     ) -> PyResult<Scanner> {
         let mut scanner: LanceScanner = self_.ds.scan();
         if let Some(ordered) = ordered_results {
@@ -1743,6 +1730,9 @@ impl Dataset {
             scanner.with_ignored_scalar_indices(ignored_scalar_indices);
         }
 
+        if let Some(policy) = scalar_index_policy {
+            scanner.scalar_index_policy(policy.parse::<ScalarIndexPolicy>().infer_error()?);
+        }
         if let Some(ordered_index) = ordered_index {
             scanner.ordered_index(ordered_index.parse::<OrderedIndexMode>().infer_error()?);
         }
@@ -2680,7 +2670,7 @@ impl Dataset {
     }
 
     /// Cleanup old versions from the dataset
-    #[pyo3(signature = (older_than_micros = None, retain_versions = None, delete_unverified = None, error_if_tagged_old_versions = None, delete_rate_limit = None, versions = None, delete_concurrency = None, keep_one_micros = None, policy_json = None))]
+    #[pyo3(signature = (older_than_micros = None, retain_versions = None, delete_unverified = None, error_if_tagged_old_versions = None, delete_rate_limit = None, versions = None, delete_concurrency = None, keep_one_micros = None, policy_json = None, unverified_min_age = None))]
     #[allow(clippy::too_many_arguments)]
     fn cleanup_old_versions(
         &self,
@@ -2693,6 +2683,7 @@ impl Dataset {
         delete_concurrency: Option<usize>,
         keep_one_micros: Option<(i64, i64)>,
         policy_json: Option<String>,
+        unverified_min_age: Option<std::time::Duration>,
     ) -> PyResult<CleanupStats> {
         // A negative age is rejected inside the cleanup operation.
         let before_timestamp = older_than_micros
@@ -2712,6 +2703,7 @@ impl Dataset {
                         versions,
                         keep_one_micros,
                         policy_json,
+                        unverified_min_age,
                     )
                     .await?;
                 if let Some(value) = delete_concurrency {
@@ -2781,7 +2773,7 @@ impl Dataset {
 
     /// Explain cleanup old versions from the dataset without deleting files
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (older_than_micros = None, retain_versions = None, delete_unverified = None, error_if_tagged_old_versions = None, delete_rate_limit = None, versions = None, include_files = false, max_files = 1000, keep_one_micros = None, policy_json = None))]
+    #[pyo3(signature = (older_than_micros = None, retain_versions = None, delete_unverified = None, error_if_tagged_old_versions = None, delete_rate_limit = None, versions = None, include_files = false, max_files = 1000, keep_one_micros = None, policy_json = None, unverified_min_age = None))]
     fn explain_cleanup_old_versions(
         &self,
         older_than_micros: Option<i64>,
@@ -2794,6 +2786,7 @@ impl Dataset {
         max_files: usize,
         keep_one_micros: Option<(i64, i64)>,
         policy_json: Option<String>,
+        unverified_min_age: Option<std::time::Duration>,
     ) -> PyResult<CleanupExplanation> {
         let _ = delete_rate_limit; // Retained in the signature for existing callers.
         // A negative age is rejected inside the cleanup operation.
@@ -2814,6 +2807,7 @@ impl Dataset {
                         versions,
                         keep_one_micros,
                         policy_json,
+                        unverified_min_age,
                     )
                     .await?;
                 operation
@@ -4624,7 +4618,7 @@ impl Dataset {
             ));
         }
 
-        let writer_config = writer_config_from_kwargs(
+        let options = writer_options_from_kwargs(
             durable_write,
             max_wal_buffer_size,
             max_wal_flush_interval_ms,
@@ -4655,8 +4649,8 @@ impl Dataset {
                 if let Some(maintained_indexes) = maintained_indexes {
                     builder = builder.maintained_indexes(maintained_indexes);
                 }
-                if let Some(config) = writer_config {
-                    builder = builder.writer_config_defaults(config);
+                if options != WriterOptions::default() {
+                    builder = builder.writer_defaults(options.with_builtin_defaults());
                 }
                 builder.execute().await?;
                 Ok::<Arc<LanceDataset>, lance_core::Error>(ds)
@@ -4767,12 +4761,10 @@ impl Dataset {
         stats_log_interval_ms: Option<u64>,
         hnsw_params: Option<HashMap<String, HashMap<String, u32>>>,
     ) -> PyResult<crate::mem_wal::PyShardWriter> {
-        use lance::dataset::mem_wal::DatasetMemWalExt;
-
         let uuid = uuid::Uuid::parse_str(&shard_id)
             .map_err(|e| PyValueError::new_err(format!("Invalid shard_id UUID: {}", e)))?;
 
-        let config = writer_config_from_kwargs(
+        let options = writer_options_from_kwargs(
             durable_write,
             max_wal_buffer_size,
             max_wal_flush_interval_ms,
@@ -4784,15 +4776,15 @@ impl Dataset {
             backpressure_log_interval_ms,
             stats_log_interval_ms,
             hnsw_params,
-        )?
-        .unwrap_or_default();
-
+        )?;
         let ds = self.ds.clone();
         let writer = rt()
-            .block_on(
-                Some(py),
-                async move { ds.mem_wal_writer(uuid, config).await },
-            )?
+            .block_on(Some(py), async move {
+                ds.mem_wal_writer_builder(uuid)
+                    .with_options(options)
+                    .open()
+                    .await
+            })?
             .map_err(|e| PyIOError::new_err(e.to_string()))?;
 
         Ok(crate::mem_wal::PyShardWriter::new(
@@ -5702,6 +5694,11 @@ fn prepare_vector_index_params(
 
         if let Some(value) = kwargs.get_item("skip_transpose")? {
             skip_transpose = value.extract()?;
+        }
+
+        if let Some(value) = kwargs.get_item("merge_write_pipeline_depth")? {
+            ivf_params.merge_write_pipeline_depth =
+                extract_in_range("merge_write_pipeline_depth", &value)?;
         }
     }
 

@@ -426,6 +426,11 @@ pub struct ObjectStore {
     // Preserve provenance through known store layers. A custom provider can
     // replace `inner` directly without clearing the native S3 lister.
     native_s3_lister_backend: Option<std::sync::Weak<dyn OSObjectStore>>,
+    // Set when constructed by a built-in physical provider; cleared if `inner` is replaced.
+    builtin_physical_store: Option<(
+        providers::BuiltinPhysicalStoreKind,
+        std::sync::Weak<dyn OSObjectStore>,
+    )>,
     // Provider-owned native directory operations for rooted local stores.
     local_dir_operations: Option<Arc<dyn LocalDirOperations>>,
     // A delete-only view of marker keys, bound to the selected physical store.
@@ -1453,6 +1458,7 @@ impl ObjectStore {
                 opendal_path_encoding: None,
                 commit_handler_type: None,
                 native_s3_lister_backend: None,
+                builtin_physical_store: None,
                 local_dir_operations: None,
                 directory_store: None,
                 local_fsync: false,
@@ -2120,6 +2126,23 @@ impl ObjectStore {
             native_s3_lister_backend.then(|| Arc::downgrade(&self.inner));
     }
 
+    /// Built-in physical backend kind when `inner` still comes from a built-in local or cloud provider.
+    #[doc(hidden)]
+    pub fn builtin_physical_store_kind(&self) -> Option<providers::BuiltinPhysicalStoreKind> {
+        self.builtin_physical_store
+            .as_ref()
+            .filter(|(_, inner)| inner.ptr_eq(&Arc::downgrade(&self.inner)))
+            .map(|(kind, _)| *kind)
+    }
+
+    pub(crate) fn set_builtin_physical_store(
+        &mut self,
+        builtin_physical_store: Option<providers::BuiltinPhysicalStoreKind>,
+    ) {
+        self.builtin_physical_store =
+            builtin_physical_store.map(|kind| (kind, Arc::downgrade(&self.inner)));
+    }
+
     /// Apply a [`WrappingObjectStore`] to the file, external-blob, directory-removal,
     /// and paginated listing views.
     ///
@@ -2129,6 +2152,7 @@ impl ObjectStore {
         let uses_opendal_path_encoding = self.uses_opendal_path_encoding();
         let commit_handler_type = self.commit_handler_type();
         let native_s3_lister_backend = self.has_native_s3_lister();
+        let builtin_physical_store = self.builtin_physical_store_kind();
         let external = self
             .external_blob_inner
             .as_ref()
@@ -2151,6 +2175,7 @@ impl ObjectStore {
             .take()
             .and_then(|lister| wrapper.wrap_paginated(&self.store_prefix, lister));
         self.set_native_s3_lister(native_s3_lister_backend && self.paginated_lister.is_some());
+        self.set_builtin_physical_store(builtin_physical_store);
     }
 
     /// Derive an external-blob read view without reopening the provider.
@@ -2219,6 +2244,23 @@ impl ObjectStore {
         path: &Path,
         known_size: Option<u64>,
     ) -> Result<Box<dyn Reader>> {
+        self.open_range_reader_inner(path, known_size, false).await
+    }
+
+    pub(crate) async fn open_admitted_range_reader(
+        &self,
+        path: &Path,
+        known_size: Option<u64>,
+    ) -> Result<Box<dyn Reader>> {
+        self.open_range_reader_inner(path, known_size, true).await
+    }
+
+    async fn open_range_reader_inner(
+        &self,
+        path: &Path,
+        known_size: Option<u64>,
+        limit_body: bool,
+    ) -> Result<Box<dyn Reader>> {
         let io_parallelism = self.io_parallelism();
         match self.scheme.as_str() {
             "file" if self.has_direct_local_paths() => {
@@ -2279,6 +2321,7 @@ impl ObjectStore {
                     self.download_retry_count,
                 )?
                 .with_transport_stats(self.is_cloud())
+                .with_range_body_limit(limit_body)
                 .with_io_parallelism(io_parallelism),
             )),
         }
@@ -4304,6 +4347,7 @@ impl ObjectStore {
             opendal_path_encoding: None,
             commit_handler_type: None,
             native_s3_lister_backend: None,
+            builtin_physical_store: None,
             local_dir_operations: None,
             directory_store: None,
             local_fsync: false,

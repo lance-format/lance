@@ -15,6 +15,11 @@ package org.lance.namespace;
 
 import org.lance.Dataset;
 import org.lance.Fragment;
+import org.lance.namespace.model.AddColumnsEntry;
+import org.lance.namespace.model.AlterColumnsEntry;
+import org.lance.namespace.model.AlterTableAddColumnsRequest;
+import org.lance.namespace.model.AlterTableAlterColumnsRequest;
+import org.lance.namespace.model.CreateMaterializedViewRequest;
 import org.lance.namespace.model.CreateNamespaceRequest;
 import org.lance.namespace.model.CreateNamespaceResponse;
 import org.lance.namespace.model.CreateTableRequest;
@@ -27,15 +32,19 @@ import org.lance.namespace.model.DropNamespaceRequest;
 import org.lance.namespace.model.DropNamespaceResponse;
 import org.lance.namespace.model.DropTableRequest;
 import org.lance.namespace.model.DropTableResponse;
+import org.lance.namespace.model.JsonArrowField;
 import org.lance.namespace.model.ListNamespacesRequest;
 import org.lance.namespace.model.ListNamespacesResponse;
 import org.lance.namespace.model.ListTablesRequest;
 import org.lance.namespace.model.ListTablesResponse;
+import org.lance.namespace.model.MaterializedViewUdtfEntry;
 import org.lance.namespace.model.NamespaceExistsRequest;
 import org.lance.namespace.model.RenameTableRequest;
 import org.lance.namespace.model.RenameTableResponse;
 import org.lance.namespace.model.TableExistsRequest;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
@@ -52,6 +61,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -374,6 +385,105 @@ public class RestNamespaceTest {
     TableExistsRequest existsReq =
         new TableExistsRequest().id(Arrays.asList("workspace", "test_table"));
     assertThrows(RuntimeException.class, () -> namespace.tableExists(existsReq));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"dir", "rest"})
+  void testAddAndAlterColumns(String impl) throws Exception {
+    List<String> tableId = Arrays.asList("test_table");
+    namespace.createTable(new CreateTableRequest().id(tableId), createTestTableData());
+
+    // "dir" opens the directory the adapter serves; "rest" goes through HTTP.
+    try (DirectoryNamespace directory = new DirectoryNamespace()) {
+      directory.initialize(Map.of("root", tempDir.toString()), allocator);
+      LanceNamespace client = impl.equals("dir") ? directory : namespace;
+
+      client.alterTableAddColumns(
+          new AlterTableAddColumnsRequest()
+              .id(tableId)
+              .addNewColumnsItem(new AddColumnsEntry().name("doubled").expression("id * 2")));
+      // Each entry leaves the other nullable fields unset, so both states are covered.
+      client.alterTableAlterColumns(
+          new AlterTableAlterColumnsRequest()
+              .id(tableId)
+              .addAlterationsItem(new AlterColumnsEntry().path("name").rename("full_name"))
+              .addAlterationsItem(new AlterColumnsEntry().path("doubled").nullable(false)));
+
+      Map<String, Boolean> nullableByName = new HashMap<>();
+      for (JsonArrowField field :
+          client
+              .describeTable(new DescribeTableRequest().id(tableId).loadDetailedMetadata(true))
+              .getSchema()
+              .getFields()) {
+        nullableByName.put(field.getName(), field.getNullable());
+      }
+      assertEquals(
+          Map.of("id", true, "full_name", true, "age", true, "doubled", false), nullableByName);
+    }
+  }
+
+  @Test
+  void testCreateMaterializedViewNullableFields() throws Exception {
+    // No Lance backend implements materialized views, so a stub server answers the request.
+    byte[] answer = "{\"version\":1,\"job_id\":\"job-1\"}".getBytes(StandardCharsets.UTF_8);
+    List<JsonNode> received = new CopyOnWriteArrayList<>();
+    ObjectMapper mapper = new ObjectMapper();
+    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext(
+        "/v1/materialized_view/",
+        exchange -> {
+          try {
+            received.add(mapper.readTree(exchange.getRequestBody()));
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, answer.length);
+            exchange.getResponseBody().write(answer);
+          } finally {
+            exchange.close();
+          }
+        });
+    server.start();
+
+    CreateMaterializedViewRequest request =
+        new CreateMaterializedViewRequest()
+            .id(Arrays.asList("view"))
+            .kind(CreateMaterializedViewRequest.KindEnum.QUERY)
+            .sourceQuery("query")
+            .outputSchema("schema")
+            .autoRefresh(true);
+    try (RestNamespace client = new RestNamespace();
+        DirectoryNamespace directory = new DirectoryNamespace()) {
+      client.initialize(
+          Map.of("uri", "http://127.0.0.1:" + server.getAddress().getPort()), allocator);
+      assertEquals("job-1", client.createMaterializedView(request).getJobId());
+      assertFalse(received.get(0).has("udtf_spec"));
+      assertTrue(received.get(0).get("auto_refresh").asBoolean());
+
+      // A set value, an explicit null and an unset field must stay distinct on the wire.
+      client.createMaterializedView(
+          request
+              .kind(CreateMaterializedViewRequest.KindEnum.UDTF)
+              .udtfSpec(
+                  new MaterializedViewUdtfEntry()
+                      .kind(MaterializedViewUdtfEntry.KindEnum.UDTF)
+                      .udtf("udtf")
+                      .udtfSha("sha")
+                      .udtfName("name")
+                      .udtfVersion("1")
+                      .partitionBy("region")
+                      .manifest(null)));
+      JsonNode spec = received.get(1).get("udtf_spec");
+      assertEquals("region", spec.get("partition_by").asText());
+      assertTrue(spec.get("manifest").isNull());
+      assertFalse(spec.has("num_cpus"));
+
+      // The directory backend has no materialized views, but the request must still parse.
+      directory.initialize(Map.of("root", tempDir.toString()), allocator);
+      RuntimeException e =
+          assertThrows(RuntimeException.class, () -> directory.createMaterializedView(request));
+      assertTrue(e.getMessage().contains("create_materialized_view not implemented"));
+    } finally {
+      server.stop(0);
+    }
   }
 
   @Test
