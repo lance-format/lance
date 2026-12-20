@@ -170,7 +170,7 @@ fn writes_config_key(operation: &Operation, key: &str) -> bool {
 }
 
 /// Re-encode inline row id sequences in their smallest wire form when the
-/// table has opted in.
+/// table has opted in, preserving cached encodings for untouched fragments.
 ///
 /// Fragments that the previous manifest already re-encoded are left alone
 /// (their inline bytes are the very same allocation), so a commit pays only
@@ -196,8 +196,9 @@ pub(super) fn apply_range_segments(
                 .collect()
         })
         .unwrap_or_default();
-    let fragments = Arc::make_mut(&mut manifest.fragments);
-    for fragment in fragments.iter_mut() {
+
+    let mut rewrites = Vec::new();
+    for (index, fragment) in manifest.fragments.iter().enumerate() {
         let Some(RowIdMeta::Inline(data)) = &fragment.row_id_meta else {
             continue;
         };
@@ -211,8 +212,23 @@ pub(super) fn apply_range_segments(
         // piece in between, which cost one table 278 GB of merged map; on that
         // table the fragments concerned grew by 4 MB in all.
         if encoded.len() < data.len() || sequence.range_runs_span_a_gap() {
-            fragment.row_id_meta = Some(RowIdMeta::Inline(encoded.into()));
+            rewrites.push((index, encoded));
         }
+    }
+    if rewrites.is_empty() {
+        return Ok(());
+    }
+
+    let mut carried = manifest.take_encoded_fragments();
+    let fragments = Arc::make_mut(&mut manifest.fragments);
+    for (index, encoded) in rewrites {
+        fragments[index].row_id_meta = Some(RowIdMeta::Inline(encoded.into()));
+        if let Some((cached, _)) = &mut carried {
+            cached[index] = None;
+        }
+    }
+    if let Some((cached, retained_bytes)) = carried {
+        manifest.set_encoded_fragments(cached, retained_bytes);
     }
     Ok(())
 }
@@ -2475,8 +2491,6 @@ impl Transaction {
             // So we always use new_from_previous which preserves base_paths
             let mut prev_manifest =
                 Manifest::new_from_previous(current_manifest, schema, Arc::new(fragments));
-            // A later `Arc::make_mut` of the fragment list (range segment
-            // re-encoding) moves it and so drops what is carried over here.
             if let Some(changed_fragment_ids) = changed_fragment_ids {
                 prev_manifest.reuse_encoded_fragments(current_manifest, changed_fragment_ids);
             }
@@ -8896,6 +8910,79 @@ mod tests {
         )
         .await;
         assert_eq!(next.fragments[1].files.len(), 1);
+    }
+
+    fn inline_row_id_fragment(id: u64, physical_rows: usize, ids: &RowIdSequence) -> Fragment {
+        let mut fragment = Fragment::new(id).with_physical_rows(physical_rows);
+        fragment.add_file(
+            format!("{id}.lance"),
+            vec![0],
+            vec![0],
+            ConcreteFileVersion::V2_0,
+            std::num::NonZero::new(1000 + id),
+        );
+        fragment.row_id_meta = Some(RowIdMeta::Inline(write_row_ids(ids).into()));
+        fragment
+    }
+
+    #[tokio::test]
+    async fn test_append_with_range_segments_preserves_encoded_cache() {
+        let fragments = (0..8u64)
+            .map(|id| {
+                inline_row_id_fragment(id, 100, &RowIdSequence::from(id * 100..id * 100 + 100))
+            })
+            .collect();
+        let mut base = make_stable_row_id_manifest(fragments);
+        base.writer_feature_flags = FLAG_STABLE_ROW_IDS;
+        base.next_row_id = 800;
+        base.config
+            .insert(RANGE_SEGMENTS_CONFIG_KEY.to_string(), "true".to_string());
+        base.update_max_fragment_id();
+        write_manifest_message(&mut base).await;
+        assert_eq!(cached_fragment_ids(&base), (0..8).collect::<Vec<_>>());
+
+        let added = inline_row_id_fragment(0, 100, &RowIdSequence::from(800u64..900));
+        let next = apply_and_check(
+            &base,
+            Operation::Append {
+                fragments: vec![added],
+            },
+            &(0..8).collect::<Vec<_>>(),
+        )
+        .await;
+        assert_eq!(next.fragments.len(), 9);
+    }
+
+    #[tokio::test]
+    async fn test_enabling_range_segments_reencodes_only_rewritten_fragments() {
+        let mut gapped_ids = RowIdSequence::from(0u64..100);
+        gapped_ids.extend(RowIdSequence::from(1_000_000u64..1_000_100));
+
+        let mut base = make_stable_row_id_manifest(vec![
+            inline_row_id_fragment(0, 100, &RowIdSequence::from(0u64..100)),
+            inline_row_id_fragment(1, 200, &gapped_ids),
+        ]);
+        base.writer_feature_flags = FLAG_STABLE_ROW_IDS;
+        base.next_row_id = 1_000_100;
+        base.update_max_fragment_id();
+        write_manifest_message(&mut base).await;
+        assert_eq!(cached_fragment_ids(&base), vec![0, 1]);
+
+        let next = apply_and_check(
+            &base,
+            Operation::UpdateConfig {
+                config_updates: Some(crate::transaction::UpdateMap {
+                    update_entries: vec![(RANGE_SEGMENTS_CONFIG_KEY, Some("true")).into()],
+                    replace: false,
+                }),
+                table_metadata_updates: None,
+                schema_metadata_updates: None,
+                field_metadata_updates: HashMap::new(),
+            },
+            &[0],
+        )
+        .await;
+        assert_ne!(base.fragments[1].row_id_meta, next.fragments[1].row_id_meta);
     }
 
     #[test]
