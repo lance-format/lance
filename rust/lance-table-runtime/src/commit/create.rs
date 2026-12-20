@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use futures::StreamExt;
 use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams};
@@ -14,6 +15,10 @@ use lance_table::format::{
 use lance_table::io::commit::{
     CommitError, CommitHandler, InitialManifestPublication, ManifestLocation, ManifestNamingScheme,
     commit_handler_from_url_and_store,
+};
+use lance_table::system_index::mem_wal::{
+    MEM_WAL_INDEX_NAME, generate_mem_wal_dir_id, load_mem_wal_index_details, mem_wal_dir_name,
+    new_mem_wal_index_meta,
 };
 use lance_table::transaction::{Operation, Transaction, validate_operation};
 use object_store::path::Path;
@@ -39,6 +44,32 @@ struct CloneSource {
     manifest_location: ManifestLocation,
     new_base_id: u32,
     updated_indices: Vec<IndexMetadata>,
+}
+
+/// Mint a `dir_id` that differs from `exclude_dir_id` and whose directory
+/// under `base_path` holds nothing yet.
+async fn mint_mem_wal_dir_id(
+    store: &ObjectStore,
+    base_path: &Path,
+    uri: &str,
+    exclude_dir_id: &str,
+) -> Result<String> {
+    loop {
+        let dir_id = generate_mem_wal_dir_id(uri);
+        if dir_id == exclude_dir_id {
+            continue;
+        }
+        let prefix = base_path.clone().join(mem_wal_dir_name(&dir_id));
+        let first = store
+            .list_objects(Some(&prefix))
+            .next()
+            .await
+            .transpose()
+            .map_err(|e| Error::io(format!("failed to list MemWAL directory {prefix}: {e}")))?;
+        if first.is_none() {
+            return Ok(dir_id);
+        }
+    }
 }
 
 /// Give a new table its field IDs. `inherited` IDs are an existing table's,
@@ -194,7 +225,7 @@ pub(super) async fn commit_new_dataset_with_publication(
 
         // Prepare the cloned index metadata now: an uncloneable tagged FRI
         // history must be rejected before anything is written to the target.
-        let indices = if let Some(index_section_pos) = source_manifest.index_section {
+        let mut indices = if let Some(index_section_pos) = source_manifest.index_section {
             let reader = source_store.open(&source_manifest_location.path).await?;
             let section: pb::IndexSection =
                 lance_io::utils::read_message(reader.as_ref(), index_section_pos).await?;
@@ -213,8 +244,25 @@ pub(super) async fn commit_new_dataset_with_publication(
         }
         let new_base_id =
             lance_table::format::BasePath::unused_id(source_manifest.base_paths.keys().copied())?;
+        // Resolve the new MemWAL identity before relocating any fragment
+        // reuse entries, since relocation can spill files into the target.
+        for index in &mut indices {
+            if index.name == MEM_WAL_INDEX_NAME {
+                let details = load_mem_wal_index_details(index.clone())?;
+                let dir_id =
+                    mint_mem_wal_dir_id(object_store, base_path, uri, &details.dir_id).await?;
+                *index = new_mem_wal_index_meta(
+                    source_manifest.version,
+                    details.for_new_incarnation(dir_id),
+                )?;
+            }
+        }
         let mut updated_indices = Vec::with_capacity(indices.len());
         for mut index in indices {
+            if index.name == MEM_WAL_INDEX_NAME {
+                updated_indices.push(index);
+                continue;
+            }
             if lance_table::system_index::frag_reuse::metadata::is_tagged(&index) {
                 // Restamp the entry's row-map references through the clone's
                 // base mapping and move the entry itself into the clone. A
