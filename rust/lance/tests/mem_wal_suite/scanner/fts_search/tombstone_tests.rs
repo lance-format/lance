@@ -23,10 +23,10 @@ use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
 use rstest::rstest;
 use uuid::Uuid;
 
-use crate::Dataset;
-use crate::dataset::mem_wal::scanner::LsmScanner;
-use crate::dataset::mem_wal::{DatasetMemWalExt, ShardWriter};
-use crate::index::DatasetIndexExt;
+use lance::Dataset;
+use lance::dataset::mem_wal::scanner::LsmScanner;
+use lance::dataset::mem_wal::{DatasetMemWalExt, ShardWriter};
+use lance::index::DatasetIndexExt;
 
 fn string_array(data_type: &DataType, values: &[&str]) -> ArrayRef {
     match data_type {
@@ -141,7 +141,7 @@ async fn setup_single_pk_dataset(
 async fn latest_scanner(
     dataset: &Arc<Dataset>,
     shard: Uuid,
-    memtables: Option<crate::dataset::mem_wal::scanner::InMemoryMemTables>,
+    memtables: Option<lance::dataset::mem_wal::scanner::InMemoryMemTables>,
 ) -> LsmScanner {
     let scanner = LsmScanner::latest(dataset.clone()).await.unwrap();
     match memtables {
