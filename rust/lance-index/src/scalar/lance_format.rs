@@ -1052,11 +1052,28 @@ impl CurrentIndexReader {
 
     fn resolve_projection(&self, columns: Option<&[&str]>) -> Result<ReaderProjection> {
         match columns {
-            Some(columns) => versions::reader_projection_from_column_names(
-                self.0.version(),
-                self.0.schema(),
-                columns,
-            ),
+            Some(columns) => {
+                // Build a metadata-free Lance schema *before* invoking the projection
+                // helper so neither `Schema::project` nor `projection_from_field_ids`
+                // transiently deep-clones large file-level metadata (e.g. FM-Index hex
+                // doc maps) or retains it in `FileReader`'s cached projection plans.
+                // File-level metadata remains intact on `IndexReader::schema()` and
+                // whole-schema (`None`) reads.
+                let schema = self.0.schema();
+                if schema.metadata.is_empty() {
+                    versions::reader_projection_from_column_names(self.0.version(), schema, columns)
+                } else {
+                    let metadata_free = lance_core::datatypes::Schema {
+                        fields: schema.fields.clone(),
+                        metadata: HashMap::new(),
+                    };
+                    versions::reader_projection_from_column_names(
+                        self.0.version(),
+                        &metadata_free,
+                        columns,
+                    )
+                }
+            }
             None => Ok(versions::reader_projection_from_whole_schema(
                 self.0.schema(),
                 self.0.version(),
@@ -1230,11 +1247,7 @@ impl IndexReader for CurrentIndexReader {
         if !matches!(field.data_type(), DataType::Binary | DataType::LargeBinary) {
             return Ok(None);
         }
-        let projection = versions::reader_projection_from_column_names(
-            self.0.metadata().version(),
-            schema,
-            &[column],
-        )?;
+        let projection = self.resolve_projection(Some(&[column]))?;
         let [column_index] = projection.column_indices.as_slice() else {
             return Ok(None);
         };
