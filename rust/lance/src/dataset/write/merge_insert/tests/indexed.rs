@@ -3392,7 +3392,7 @@ async fn test_indexed_merge_insert_overlaid_keys(
     let read_version = dataset.version().version;
     let dataset = Dataset::commit(
         WriteDestination::Dataset(dataset),
-        Operation::DataOverlay { groups },
+        Operation::data_overlay(groups),
         Some(read_version),
         None,
         None,
@@ -3955,9 +3955,7 @@ async fn srid_v2_indexed_merge_insert_compaction_fri_overlays_and_composite() {
     let ds = Arc::new(
         Dataset::commit(
             WriteDestination::Dataset(ds),
-            Operation::DataOverlay {
-                groups: vec![group],
-            },
+            Operation::data_overlay(vec![group]),
             Some(read_version),
             None,
             None,

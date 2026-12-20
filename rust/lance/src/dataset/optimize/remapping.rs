@@ -3489,9 +3489,7 @@ mod tests {
                 .apply_commit(
                     Transaction::new(
                         dataset.manifest.version,
-                        Operation::DataOverlay {
-                            groups: vec![group],
-                        },
+                        Operation::data_overlay(vec![group]),
                         None,
                     ),
                     &Default::default(),

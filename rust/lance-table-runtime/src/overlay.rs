@@ -1240,7 +1240,7 @@ pub async fn merge_overlay_batch(
 /// the corresponding entries of its value column, as the top-level column pruned to
 /// `projection`. Returns `offsets_in_overlay.len()` rows in the same order; empty
 /// input reads nothing and returns an empty column.
-async fn fetch_overlay_values(
+pub(crate) async fn fetch_overlay_values(
     reader: &dyn GenericFileReader,
     projection: Arc<Schema>,
     offsets_in_overlay: &[u32],

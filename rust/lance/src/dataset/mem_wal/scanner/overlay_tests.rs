@@ -153,9 +153,7 @@ async fn overlaid_base(uri: &str, far: &[f32]) -> Arc<Dataset> {
     Arc::new(
         Dataset::commit(
             WriteDestination::Dataset(dataset.clone()),
-            Operation::DataOverlay {
-                groups: vec![group],
-            },
+            Operation::data_overlay(vec![group]),
             Some(read_version),
             None,
             None,

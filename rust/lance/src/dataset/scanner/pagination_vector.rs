@@ -3604,12 +3604,10 @@ mod tests {
         };
         let ds = Dataset::commit(
             WriteDestination::Dataset(Arc::new(ds)),
-            Operation::DataOverlay {
-                groups: vec![DataOverlayGroup {
-                    fragment_id: 1,
-                    overlays: vec![overlay],
-                }],
-            },
+            Operation::data_overlay(vec![DataOverlayGroup {
+                fragment_id: 1,
+                overlays: vec![overlay],
+            }]),
             Some(read_version),
             None,
             None,

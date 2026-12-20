@@ -186,12 +186,10 @@ pub(super) async fn commit_overlay(
     };
     Dataset::commit(
         WriteDestination::Dataset(Arc::new(dataset)),
-        Operation::DataOverlay {
-            groups: vec![DataOverlayGroup {
-                fragment_id,
-                overlays: vec![overlay],
-            }],
-        },
+        Operation::data_overlay(vec![DataOverlayGroup {
+            fragment_id,
+            overlays: vec![overlay],
+        }]),
         Some(read_version),
         None,
         None,
@@ -5731,9 +5729,7 @@ async fn test_fts_overlay_append_round_trips_optimize_task() {
     overlay.write_batch(&batch).await.unwrap();
     let transaction = Transaction::new(
         dataset.version_id(),
-        Operation::DataOverlay {
-            groups: vec![overlay.finish().await.unwrap().unwrap()],
-        },
+        Operation::data_overlay(vec![overlay.finish().await.unwrap().unwrap()]),
         None,
     );
     dataset

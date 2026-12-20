@@ -24,7 +24,7 @@ use crate::transaction::action::TOMBSTONED_FIELD;
 use lance_core::Result;
 use lance_core::datatypes::Schema;
 use lance_core::deepsize::DeepSizeOf;
-use roaring::RoaringBitmap;
+use roaring::{RoaringBitmap, RoaringTreemap};
 use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -41,6 +41,60 @@ pub struct DataReplacementGroup(pub u64, pub DataFile);
 pub struct DataOverlayGroup {
     pub fragment_id: u64,
     pub overlays: Vec<DataOverlayFile>,
+}
+
+/// What a [`Operation::DataOverlay`] commit did to land over the commits made
+/// after the overlay's read version.
+///
+/// Row sets hold row addresses at [`Self::read_version`], the addresses the
+/// overlay was written against, so a job can match them to its own inputs.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DataOverlayRebase {
+    /// The version the overlay was written against.
+    pub read_version: u64,
+    /// Covered rows whose overlay values moved to a new address because a
+    /// compaction rewrote their fragment.
+    pub rows_translated: u64,
+    /// Bytes of overlay files the rebase wrote in place of the originals.
+    pub bytes_written: u64,
+    /// Covered rows deleted since the read version. Their values are dropped.
+    pub deleted_rows: RoaringTreemap,
+    /// Covered rows that a newer version of the row replaced (a row move or an
+    /// upsert), when the overlay declares no input fields. Their values are
+    /// dropped: the new row outranks them.
+    pub replaced_rows: RoaringTreemap,
+    /// Covered rows whose declared input fields changed since the read version,
+    /// including rows a row move or upsert replaced. Their values are left out
+    /// of the commit; the job recomputes only these rows.
+    pub conflicting_rows: RoaringTreemap,
+    /// The read-version address of each covered row the rebase moved, keyed by
+    /// its address after the rebase, so a later commit attempt can report rows
+    /// by their read-version address. In memory only; never persisted.
+    pub moved_rows: Arc<HashMap<u64, u64>>,
+}
+
+impl DataOverlayRebase {
+    /// Whether the rebase changed what the overlay commits.
+    pub fn is_empty(&self) -> bool {
+        self.rows_translated == 0
+            && self.deleted_rows.is_empty()
+            && self.replaced_rows.is_empty()
+            && self.conflicting_rows.is_empty()
+    }
+}
+
+impl DeepSizeOf for DataOverlayRebase {
+    fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+        [
+            &self.deleted_rows,
+            &self.replaced_rows,
+            &self.conflicting_rows,
+        ]
+        .iter()
+        .map(|rows| rows.serialized_size())
+        .sum::<usize>()
+            + self.moved_rows.capacity() * 2 * std::mem::size_of::<u64>()
+    }
 }
 
 /// An operation on a dataset.
@@ -143,7 +197,23 @@ pub enum Operation {
     /// `(physical offset, field)` cells without rewriting the fragments' base
     /// data files. See [`DataOverlayFile`] and the Data Overlay Files
     /// specification for resolution, coverage, and versioning rules.
-    DataOverlay { groups: Vec<DataOverlayGroup> },
+    ///
+    /// A commit that lands after a compaction of an overlaid fragment, a row
+    /// move, or a change to a declared input field is rebased rather than
+    /// refused; see [`DataOverlayRebase`].
+    DataOverlay {
+        groups: Vec<DataOverlayGroup>,
+        /// The field ids the overlay's values were computed from. A commit after
+        /// the read version that changed one of these fields in a covered row
+        /// makes that row conflict: its values are left out of the commit and
+        /// reported in [`DataOverlayRebase::conflicting_rows`]. Empty means a
+        /// blind write, where the later commit of a cell wins.
+        input_fields: Vec<i32>,
+        /// What the commit did to land the overlay over concurrent commits. Set
+        /// by the commit, never by the writer; `None` when the overlay landed as
+        /// written.
+        rebase: Option<Box<DataOverlayRebase>>,
+    },
     /// Merge a new column in
     /// 'fragments' is the final fragment list: the merged version of every existing
     /// fragment (aligned with the old one at rows) and, optionally, brand-new fragments
@@ -520,6 +590,16 @@ impl PartialEq for RewriteGroup {
 }
 
 impl Operation {
+    /// A [`Self::DataOverlay`] of `groups` that declares no input fields: a
+    /// blind write, where the later commit of a cell wins.
+    pub fn data_overlay(groups: Vec<DataOverlayGroup>) -> Self {
+        Self::DataOverlay {
+            groups,
+            input_fields: Vec::new(),
+            rebase: None,
+        }
+    }
+
     pub fn name(&self) -> &str {
         match self {
             Self::Append { .. } => "Append",

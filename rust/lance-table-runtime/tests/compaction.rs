@@ -64,13 +64,7 @@ async fn overlay_first_row(table: &Table) -> Table {
     let mut writer = fragment.write_overlay(&projection).await.unwrap();
     writer.write_batch(&batch).await.unwrap();
     let group = writer.finish().await.unwrap().unwrap();
-    commit(
-        table,
-        Operation::DataOverlay {
-            groups: vec![group],
-        },
-    )
-    .await
+    commit(table, Operation::data_overlay(vec![group])).await
 }
 
 fn round_trip<T: Serialize + DeserializeOwned>(value: &T) -> T {

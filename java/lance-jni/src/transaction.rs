@@ -1266,7 +1266,7 @@ fn convert_to_java_operation_inner<'local>(
                 ],
             )?)
         }
-        Operation::DataOverlay { groups } => {
+        Operation::DataOverlay { groups, .. } => {
             let groups = export_vec(env, &groups)?;
             Ok(env.new_object(
                 "org/lance/operation/DataOverlay",
@@ -2267,7 +2267,7 @@ fn convert_to_rust_operation(
             let groups = import_vec_from_method(env, java_operation, "getGroups", |env, group| {
                 group.extract_object(env)
             })?;
-            Operation::DataOverlay { groups }
+            Operation::data_overlay(groups)
         }
         "Merge" => {
             let mut fragments: Vec<Fragment> =

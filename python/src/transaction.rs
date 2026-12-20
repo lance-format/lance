@@ -956,8 +956,14 @@ impl FromPyObject<'_, '_> for PyLance<Operation> {
             }
             "DataOverlay" => {
                 let groups = extract_vec(&ob.getattr("groups")?)?;
+                let input_fields = ob.getattr("input_fields")?.extract::<Vec<i32>>()?;
 
-                let op = Operation::DataOverlay { groups };
+                // The rebase is the commit's output: a caller-supplied one is ignored.
+                let op = Operation::DataOverlay {
+                    groups,
+                    input_fields,
+                    rebase: None,
+                };
 
                 Ok(Self(op))
             }
@@ -1156,12 +1162,33 @@ impl<'py> IntoPyObject<'py> for PyLance<&Operation> {
                     .expect("Failed to get DataReplacement class");
                 cls.call1((replacements, *data_change))
             }
-            Operation::DataOverlay { groups } => {
+            Operation::DataOverlay {
+                groups,
+                input_fields,
+                rebase,
+            } => {
                 let groups = export_vec(py, groups.as_slice())?;
+                let rebase = match rebase {
+                    Some(rebase) => {
+                        let cls = namespace
+                            .getattr("DataOverlayRebase")
+                            .expect("Failed to get DataOverlayRebase class");
+                        cls.call1((
+                            rebase.read_version,
+                            rebase.rows_translated,
+                            rebase.bytes_written,
+                            rebase.deleted_rows.iter().collect::<Vec<u64>>(),
+                            rebase.replaced_rows.iter().collect::<Vec<u64>>(),
+                            rebase.conflicting_rows.iter().collect::<Vec<u64>>(),
+                        ))?
+                        .unbind()
+                    }
+                    None => py.None(),
+                };
                 let cls = namespace
                     .getattr("DataOverlay")
                     .expect("Failed to get DataOverlay class");
-                cls.call1((groups,))
+                cls.call1((groups, input_fields.clone(), rebase))
             }
             Operation::Delete {
                 updated_fragments,

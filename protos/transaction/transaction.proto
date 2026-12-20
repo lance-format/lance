@@ -343,6 +343,41 @@ message Transaction {
    */
   message DataOverlay {
     repeated DataOverlayGroup groups = 1;
+    /* The field ids the overlay's values were computed from (its declared
+     * inputs). A commit after the read version that changed one of these
+     * fields in a covered row makes that row conflict: its values are left
+     * out of the commit and listed in DataOverlayRebase.conflicting_rows.
+     * Empty means a blind write, where the later commit of a cell wins.
+     */
+    repeated int32 input_fields = 2;
+    /* What the commit did to land over commits made after the overlay's read
+     * version. Set by the committing writer, never by the overlay writer;
+     * absent when the overlay landed as written.
+     */
+    optional DataOverlayRebase rebase = 3;
+  }
+
+  /* How a DataOverlay commit was rebased over commits made after its read
+   * version. Row sets are 64-bit Roaring treemaps of row addresses at
+   * read_version, the addresses the overlay was written against.
+   */
+  message DataOverlayRebase {
+    // The version the overlay was written against.
+    uint64 read_version = 1;
+    // Covered rows whose values moved to a new address because a compaction
+    // rewrote their fragment.
+    uint64 rows_translated = 2;
+    // Bytes of overlay files written in place of the originals.
+    uint64 bytes_written = 3;
+    // Covered rows deleted since read_version; their values are dropped.
+    bytes deleted_rows = 4;
+    // Covered rows replaced by a newer version of the row (a row move or an
+    // upsert) when no input fields are declared; their values are dropped.
+    bytes replaced_rows = 5;
+    // Covered rows whose declared input fields changed since read_version,
+    // including rows a row move or upsert replaced; their values are left out
+    // of the commit.
+    bytes conflicting_rows = 6;
   }
 
   /* Update SSTable compaction progress in the MemWAL index.

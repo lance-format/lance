@@ -4984,9 +4984,7 @@ mod tests {
         CommitBuilder::new(Arc::new(dataset.clone()))
             .execute(Transaction::new_from_version(
                 dataset.version_id(),
-                Operation::DataOverlay {
-                    groups: vec![group],
-                },
+                Operation::data_overlay(vec![group]),
             ))
             .await
             .unwrap()

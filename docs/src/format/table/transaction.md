@@ -563,18 +563,18 @@ re-stamped on retry), like the created-at / last-updated-at version sequences.
 %%% proto.message.DataOverlay %%%
 
 %%% proto.message.DataOverlayGroup %%%
+
+%%% proto.message.DataOverlayRebase %%%
 ```
 
 </details>
 
 #### DataOverlay Compatibility
 
-A DataOverlay operation only changes cells within existing fragments and preserves
-physical row addresses, so — like DataReplacement — it is intentionally permissive.
-Because overlays stack and the higher `committed_version` wins each covered cell,
-independent backfills never conflict, and a concurrent Delete simply makes the
-overlay value for a deleted offset inert. Here are the operations that conflict
-with DataOverlay:
+A DataOverlay operation only changes cells within existing fragments, so — like
+DataReplacement — it is intentionally permissive. Because overlays stack and the
+higher `committed_version` wins each covered cell, independent backfills never
+conflict. Here are the operations that conflict with DataOverlay:
 
 - Overwrite
 - Restore
@@ -582,18 +582,51 @@ with DataOverlay:
 
 The following operations are retryable conflicts with DataOverlay:
 
-- Rewrite (only if overlapping fragments) — row-rewriting compaction or an
-  overlay→base fold changes physical row addresses or consumes the overlays, so
-  the overlay's offsets are no longer valid; the writer must re-read the new
-  fragment, recompute, and retry.
 - Merge (always).
-- A row-moving Update that touches an overlaid fragment — a delete-and-reinsert
-  update (any update that is not a `REWRITE_COLUMNS` column rewrite) relocates the
-  updated rows into new fragments, so the overlay's physical offsets no longer
-  address them; the writer must re-read and retry.
+- A Project that drops a field the overlay writes.
+- A Rewrite of an overlaid fragment that cannot be followed: a compaction that
+  reorders rows (`StablePartition`) on a table without stable row ids.
 
-DataOverlay is compatible with another DataOverlay (any fields), Append, Delete, a
-`REWRITE_COLUMNS` column rewrite, and DataReplacement, because all of these
+The overlay's values are never recomputed. Rows that a concurrent commit removed or
+moved are handled when the commit is rebased:
+
+- A Delete, or an Update that deletes rows, drops the overlay values of the covered
+  rows it deleted. Values on fragments that are otherwise unchanged are inert and
+  stay where they are.
+- A Rewrite (compaction) of an overlaid fragment moves the covered rows that are
+  still live to their new fragments and offsets. With stable row ids the rows are
+  matched by row id. Without them the compaction's
+  [fragment reuse](#fragment-reuse-history) record maps each old address to its new
+  one, and a compaction without that record kept the live rows in order, so the
+  `n`-th live row of the old fragments is the `n`-th row of the new ones. The
+  overlay files of the affected fragments are rewritten with the same values at the
+  new addresses.
+- A row-moving Update or merge insert (any update that is not a `REWRITE_COLUMNS`
+  column rewrite) replaces each row it moves with a newer version of that row. The
+  overlay value of a replaced row is dropped, whichever fields the update changed:
+  the newer row supersedes it, and the transaction does not record which fields a
+  row move rewrote.
+
+The rebase is recorded on the committed operation as `DataOverlayRebase`: the read
+version, how many rows were moved, the bytes of overlay files written, and the
+covered rows that were deleted, replaced, or found conflicting, each as row
+addresses at the read version. A commit with nothing to rebase records none.
+
+An overlay can declare `input_fields`, the fields its values were computed from. A
+commit after the read version that changed a declared input field in a covered row
+makes that row conflict: its values are left out of the commit and the row is
+listed as conflicting, so the writer recomputes only those rows. A field is changed
+by another DataOverlay of it (the rows it covers), a `REWRITE_COLUMNS` update of it
+(the updated rows, or the whole fragment when the update did not record them), a
+DataReplacement of it with `data_change` (the whole fragment), a row-moving Update
+or merge insert (every row it moves, whose replacement is listed as conflicting
+rather than replaced), or a Project that drops it (every covered row). A Merge, which
+is how a column type change commits, stays a retryable conflict.
+Changes to other fields or other rows do not conflict. Without declared inputs the
+overlay is a blind write and the newer committed value of a cell wins.
+
+Otherwise DataOverlay is compatible with another DataOverlay (any fields), Append,
+a `REWRITE_COLUMNS` column rewrite, and DataReplacement, because all of these
 preserve physical row addresses: overlay offsets stay valid, the overlay is newer
 and wins its covered cells, and the version gate excludes those cells from any
 rebuilt index.

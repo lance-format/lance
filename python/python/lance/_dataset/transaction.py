@@ -649,6 +649,45 @@ class LanceOperation:
         overlays: List[LanceOperation.DataOverlayFile]
 
     @dataclass
+    class DataOverlayRebase:
+        """
+        What a :class:`DataOverlay` commit did to land over the commits made
+        after its read version. Found on the committed transaction, for
+        example ``ds.read_transaction(ds.version).operation.rebase``.
+
+        Row lists hold row addresses at ``read_version``, the addresses the
+        overlay was written against.
+
+        Attributes
+        ----------
+        read_version : int
+            The version the overlay was written against.
+        rows_translated : int
+            Covered rows whose values moved to a new address because a
+            compaction rewrote their fragment.
+        bytes_written : int
+            Bytes of overlay files written in place of the originals.
+        deleted_rows : List[int]
+            Covered rows deleted since ``read_version``; their values are
+            dropped.
+        replaced_rows : List[int]
+            Covered rows replaced by a newer version of the row (a row move or
+            an upsert) when the overlay declares no input fields; their values
+            are dropped.
+        conflicting_rows : List[int]
+            Covered rows whose declared input fields changed since
+            ``read_version``, including rows a row move or upsert replaced.
+            Their values were left out of the commit; recompute only these.
+        """
+
+        read_version: int
+        rows_translated: int
+        bytes_written: int
+        deleted_rows: List[int]
+        replaced_rows: List[int]
+        conflicting_rows: List[int]
+
+    @dataclass
     class DataOverlay(BaseOperation):
         """
         Operation that appends data overlay files to fragments.
@@ -659,9 +698,32 @@ class LanceOperation:
 
         If multiple groups target the same data then the values in the
         latest group take precedence.
+
+        A commit that lands after a compaction of an overlaid fragment is
+        rebased without recomputing anything: covered rows are translated to
+        their new addresses, rows deleted or replaced since the read version
+        are dropped, and only the affected overlay files are rewritten. The
+        committed transaction's ``rebase`` says what happened.
+
+        Attributes
+        ----------
+        groups : List[LanceOperation.DataOverlayGroup]
+            The overlay files to append, by fragment.
+        input_fields : List[int]
+            Field ids of the columns the overlay's values were computed from,
+            for example ``ds.lance_schema.field("text").id()``. A commit after
+            the read version that changed one of these columns in a covered row
+            makes that row conflict: its values are left out of the commit and
+            listed in ``rebase.conflicting_rows``. Empty (the default) means a
+            blind write, where the later commit of a cell wins.
+        rebase : Optional[LanceOperation.DataOverlayRebase]
+            Set on a committed transaction when the commit was rebased; leave
+            it unset when committing.
         """
 
         groups: List[LanceOperation.DataOverlayGroup]
+        input_fields: List[int] = dataclasses.field(default_factory=list)
+        rebase: Optional[LanceOperation.DataOverlayRebase] = None
 
     @dataclass
     class Project(BaseOperation):

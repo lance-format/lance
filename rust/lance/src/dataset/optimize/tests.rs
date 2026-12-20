@@ -1926,16 +1926,14 @@ async fn commit_overlay(
 
     Dataset::commit(
         WriteDestination::Dataset(Arc::new(dataset)),
-        Operation::DataOverlay {
-            groups: vec![DataOverlayGroup {
-                fragment_id,
-                overlays: vec![DataOverlayFile {
-                    data_file,
-                    coverage,
-                    committed_version: 0,
-                }],
+        Operation::data_overlay(vec![DataOverlayGroup {
+            fragment_id,
+            overlays: vec![DataOverlayFile {
+                data_file,
+                coverage,
+                committed_version: 0,
             }],
-        },
+        }]),
         Some(read_version),
         None,
         None,

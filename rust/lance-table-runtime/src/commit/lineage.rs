@@ -94,7 +94,7 @@ pub(super) async fn load_attempt_lineage(
                 HashSet::new()
             }
         }
-        Operation::DataOverlay { groups } => groups
+        Operation::DataOverlay { groups, .. } => groups
             .iter()
             .filter(|group| overlay_group_has_rows(group))
             .map(|group| group.fragment_id)

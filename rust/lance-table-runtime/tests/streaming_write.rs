@@ -638,9 +638,7 @@ async fn publish_overlay_and_extend_deletions(#[case] max_inline_bytes: usize) {
     let table = CommitBuilder::new(&table)
         .execute(Transaction::new(
             table.version_id(),
-            Operation::DataOverlay {
-                groups: vec![group],
-            },
+            Operation::data_overlay(vec![group]),
             None,
         ))
         .await

@@ -1850,7 +1850,7 @@ impl Transaction {
                 // When the data changed, the replaced fields' coverage of the
                 // modified fragments was withdrawn by `prepare_indices`.
             }
-            Operation::DataOverlay { groups } => {
+            Operation::DataOverlay { groups, .. } => {
                 // Stamp each overlay with the version this commit is producing.
                 // build_manifest re-runs on every retry with an updated
                 // current_manifest, so this is naturally re-stamped on retry.
@@ -2665,7 +2665,7 @@ impl Transaction {
                     .map(|DataReplacementGroup(fragment_id, _)| *fragment_id)
                     .collect(),
             ),
-            Operation::DataOverlay { groups } => {
+            Operation::DataOverlay { groups, .. } => {
                 Some(groups.iter().map(|group| group.fragment_id).collect())
             }
             Operation::CreateIndex { .. }
@@ -6438,18 +6438,16 @@ mod tests {
 
         let txn = Transaction::new(
             manifest.version,
-            Operation::DataOverlay {
-                groups: vec![
-                    DataOverlayGroup {
-                        fragment_id: 0,
-                        overlays: vec![overlay_with_field(1, 0)],
-                    },
-                    DataOverlayGroup {
-                        fragment_id: 1,
-                        overlays: vec![overlay_with_field(2, 0)],
-                    },
-                ],
-            },
+            Operation::data_overlay(vec![
+                DataOverlayGroup {
+                    fragment_id: 0,
+                    overlays: vec![overlay_with_field(1, 0)],
+                },
+                DataOverlayGroup {
+                    fragment_id: 1,
+                    overlays: vec![overlay_with_field(2, 0)],
+                },
+            ]),
             None,
         );
 
@@ -6515,48 +6513,46 @@ mod tests {
         let manifest = make_stable_row_id_manifest(vec![fragment, untracked_fragment]);
         let txn = Transaction::new(
             manifest.version,
-            Operation::DataOverlay {
-                groups: vec![
-                    DataOverlayGroup {
-                        fragment_id: 1,
-                        overlays: vec![
-                            DataOverlayFile {
-                                data_file: DataFile::new_legacy_from_fields(
-                                    "dense.lance",
-                                    vec![1],
-                                    None,
-                                ),
-                                coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
-                                committed_version: 0,
-                            },
-                            DataOverlayFile {
-                                data_file: DataFile::new_legacy_from_fields(
-                                    "sparse.lance",
-                                    vec![1, 2],
-                                    None,
-                                ),
-                                coverage: OverlayCoverage::sparse(vec![
-                                    RoaringBitmap::from_iter([2u32]),
-                                    RoaringBitmap::from_iter([3u32]),
-                                ]),
-                                committed_version: 0,
-                            },
-                        ],
-                    },
-                    DataOverlayGroup {
-                        fragment_id: 2,
-                        overlays: vec![DataOverlayFile {
+            Operation::data_overlay(vec![
+                DataOverlayGroup {
+                    fragment_id: 1,
+                    overlays: vec![
+                        DataOverlayFile {
                             data_file: DataFile::new_legacy_from_fields(
-                                "migrated.lance",
+                                "dense.lance",
                                 vec![1],
                                 None,
                             ),
-                            coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([1u32])),
+                            coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
                             committed_version: 0,
-                        }],
-                    },
-                ],
-            },
+                        },
+                        DataOverlayFile {
+                            data_file: DataFile::new_legacy_from_fields(
+                                "sparse.lance",
+                                vec![1, 2],
+                                None,
+                            ),
+                            coverage: OverlayCoverage::sparse(vec![
+                                RoaringBitmap::from_iter([2u32]),
+                                RoaringBitmap::from_iter([3u32]),
+                            ]),
+                            committed_version: 0,
+                        },
+                    ],
+                },
+                DataOverlayGroup {
+                    fragment_id: 2,
+                    overlays: vec![DataOverlayFile {
+                        data_file: DataFile::new_legacy_from_fields(
+                            "migrated.lance",
+                            vec![1],
+                            None,
+                        ),
+                        coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([1u32])),
+                        committed_version: 0,
+                    }],
+                },
+            ]),
             None,
         );
 
@@ -7235,18 +7231,16 @@ mod tests {
         let manifest = sample_manifest();
         let txn = Transaction::new(
             manifest.version,
-            Operation::DataOverlay {
-                groups: vec![
-                    DataOverlayGroup {
-                        fragment_id: 0,
-                        overlays: vec![overlay_with_field(1, 0)],
-                    },
-                    DataOverlayGroup {
-                        fragment_id: 0,
-                        overlays: vec![overlay_with_field(2, 0)],
-                    },
-                ],
-            },
+            Operation::data_overlay(vec![
+                DataOverlayGroup {
+                    fragment_id: 0,
+                    overlays: vec![overlay_with_field(1, 0)],
+                },
+                DataOverlayGroup {
+                    fragment_id: 0,
+                    overlays: vec![overlay_with_field(2, 0)],
+                },
+            ]),
             None,
         );
 
@@ -7265,12 +7259,10 @@ mod tests {
         let manifest = sample_manifest();
         let txn = Transaction::new(
             manifest.version,
-            Operation::DataOverlay {
-                groups: vec![DataOverlayGroup {
-                    fragment_id: 99,
-                    overlays: vec![overlay_with_field(1, 0)],
-                }],
-            },
+            Operation::data_overlay(vec![DataOverlayGroup {
+                fragment_id: 99,
+                overlays: vec![overlay_with_field(1, 0)],
+            }]),
             None,
         );
         let err = txn
@@ -8053,12 +8045,10 @@ mod tests {
                 )],
                 data_change: true,
             },
-            "data_overlay" => Operation::DataOverlay {
-                groups: vec![DataOverlayGroup {
-                    fragment_id: 0,
-                    overlays: vec![overlay_with_field(0, 0)],
-                }],
-            },
+            "data_overlay" => Operation::data_overlay(vec![DataOverlayGroup {
+                fragment_id: 0,
+                overlays: vec![overlay_with_field(0, 0)],
+            }]),
             _ => unreachable!(),
         };
         let transaction = Transaction::new(manifest.version, operation, None);
@@ -8179,12 +8169,10 @@ mod tests {
             let current = sample_manifest_with_fragments(0..untouched);
             let transaction = Transaction::new(
                 current.version,
-                Operation::DataOverlay {
-                    groups: vec![DataOverlayGroup {
-                        fragment_id: 0,
-                        overlays: vec![overlay_with_field(1, 0)],
-                    }],
-                },
+                Operation::data_overlay(vec![DataOverlayGroup {
+                    fragment_id: 0,
+                    overlays: vec![overlay_with_field(1, 0)],
+                }]),
                 None,
             );
             transaction

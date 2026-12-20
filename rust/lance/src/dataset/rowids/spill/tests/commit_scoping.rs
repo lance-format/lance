@@ -214,7 +214,7 @@ async fn commit_lineage_reads_only_touched_fragment(#[case] mode: Option<MergeIn
         (
             Transaction::new(
                 dataset.version().version,
-                Operation::DataOverlay { groups },
+                Operation::data_overlay(groups),
                 None,
             ),
             keys,
@@ -471,9 +471,7 @@ async fn column_rewrite_rebase_preserves_overlay_lineage(
     let overlay = CommitBuilder::new(Arc::new(dataset.clone()))
         .execute(Transaction::new(
             dataset.version().version,
-            Operation::DataOverlay {
-                groups: vec![group],
-            },
+            Operation::data_overlay(vec![group]),
             None,
         ))
         .await
@@ -562,9 +560,7 @@ async fn row_rewrite_rebase_preserves_overlay_lineage(
     let overlay = CommitBuilder::new(Arc::new(latest.clone()))
         .execute(Transaction::new(
             latest.version().version,
-            Operation::DataOverlay {
-                groups: vec![group],
-            },
+            Operation::data_overlay(vec![group]),
             None,
         ))
         .await
@@ -634,9 +630,7 @@ async fn two_row_rewrites_rebase_over_an_overlay(
     let overlaid = CommitBuilder::new(Arc::new(dataset.clone()))
         .execute(Transaction::new(
             dataset.version().version,
-            Operation::DataOverlay {
-                groups: vec![overlay],
-            },
+            Operation::data_overlay(vec![overlay]),
             None,
         ))
         .await
@@ -752,9 +746,7 @@ async fn commit_overlay_for(dataset: &Dataset, key: i32) -> Dataset {
     CommitBuilder::new(Arc::new(dataset.clone()))
         .execute(Transaction::new(
             dataset.version().version,
-            Operation::DataOverlay {
-                groups: vec![group],
-            },
+            Operation::data_overlay(vec![group]),
             None,
         ))
         .await

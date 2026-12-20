@@ -117,6 +117,10 @@ pub struct TransactionRebase<'a> {
     /// settle it at commit time. A same-name CreateIndex that changed what
     /// the index is (its fields or type) still conflicts.
     staged_replay: bool,
+    /// For a DataOverlay: the commits since its read version that moved,
+    /// removed, or changed inputs of covered rows, in commit order, replayed by
+    /// `finish_data_overlay`.
+    overlay_events: Vec<OverlayEvent>,
 }
 
 /// The fragments a CreateIndex read, and the data files that replacements
@@ -299,7 +303,10 @@ mod check;
 mod finish;
 mod init;
 pub(crate) mod message;
+mod overlay_rebase;
 mod staged_update;
+
+use overlay_rebase::OverlayEvent;
 
 impl<'a> TransactionRebase<'a> {
     #[track_caller]

@@ -790,9 +790,7 @@ async fn stage_data_overlay(
 
     Ok(Staged::new(Transaction::new_from_version(
         dataset.manifest.version,
-        Operation::DataOverlay {
-            groups: vec![group],
-        },
+        Operation::data_overlay(vec![group]),
     )))
 }
 

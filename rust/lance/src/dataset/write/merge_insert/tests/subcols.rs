@@ -1379,17 +1379,15 @@ async fn test_merge_insert_subcols_in_place_rebase_over_overlay() {
     data_file.file_size_bytes = CachedFileSize::new(summary.size_bytes);
     let overlaid = Dataset::commit(
         WriteDestination::Dataset(ds.clone()),
-        Operation::DataOverlay {
-            groups: vec![DataOverlayGroup {
-                fragment_id,
-                overlays: vec![DataOverlayFile {
-                    data_file,
-                    // Physical offset 1 is key 1.
-                    coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([1u32])),
-                    committed_version: 0,
-                }],
+        Operation::data_overlay(vec![DataOverlayGroup {
+            fragment_id,
+            overlays: vec![DataOverlayFile {
+                data_file,
+                // Physical offset 1 is key 1.
+                coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([1u32])),
+                committed_version: 0,
             }],
-        },
+        }]),
         Some(1),
         None,
         None,

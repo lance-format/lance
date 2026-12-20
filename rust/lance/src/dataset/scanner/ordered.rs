@@ -1872,9 +1872,7 @@ mod tests {
         let read_version = dataset.version().version;
         Dataset::commit(
             WriteDestination::Dataset(Arc::new(dataset)),
-            Operation::DataOverlay {
-                groups: vec![group],
-            },
+            Operation::data_overlay(vec![group]),
             Some(read_version),
             None,
             None,

@@ -476,6 +476,7 @@ fn test_conflicts() {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            overlay_events: Vec::new(),
         };
 
         let result = rebase.check_txn(&unknown, 1);
@@ -534,15 +535,15 @@ fn test_data_overlay_conflicts() {
     use roaring::RoaringBitmap;
 
     // Our transaction overlays fragment 1.
-    let overlay_op = |fragment_id: u64| Operation::DataOverlay {
-        groups: vec![DataOverlayGroup {
+    let overlay_op = |fragment_id: u64| {
+        Operation::data_overlay(vec![DataOverlayGroup {
             fragment_id,
             overlays: vec![DataOverlayFile {
                 data_file: DataFile::new_legacy_from_fields("overlay.lance", vec![0], None),
                 coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
                 committed_version: 0,
             }],
-        }],
+        }])
     };
     let update_removing = |removed_fragment_ids: Vec<u64>| Operation::Update {
         removed_fragment_ids,
@@ -640,15 +641,16 @@ fn test_data_overlay_conflicts() {
         (delete(vec![fragment1.clone()], vec![]), Compatible),
         (update_rewrite_columns(vec![fragment1.clone()]), Compatible),
         (update_removing(vec![2]), Compatible),
-        // ...but removing our overlaid fragment 1 orphans the overlay -> conflict.
-        (delete(vec![], vec![1]), Retryable),
-        (update_removing(vec![1]), Retryable),
+        // Removing our overlaid fragment 1 deletes every covered row: the
+        // rebase drops their values and reports them.
+        (delete(vec![], vec![1]), Compatible),
+        (update_removing(vec![1]), Compatible),
         // A row-moving update re-creates the rows it touches from the
-        // pre-overlay base. Whether that actually drops any overlaid cell is
-        // a per-row question answered in `finish_data_overlay` (see
-        // test_data_overlay_finish_conflicts_with_row_moving_update), so the
-        // check itself defers rather than conflicting; a moving update on any
-        // fragment is compatible at this stage.
+        // pre-overlay base. Which covered rows it replaced is answered in
+        // `finish_data_overlay` (see
+        // test_data_overlay_finish_reports_rows_replaced_by_row_moving_update),
+        // so the check defers; a moving update on any fragment is compatible
+        // at this stage.
         (
             update_moving(vec![fragment1.clone()], vec![fragment0.clone()]),
             Compatible,
@@ -657,9 +659,9 @@ fn test_data_overlay_conflicts() {
             update_moving(vec![fragment0.clone()], vec![fragment0.clone()]),
             Compatible,
         ),
-        // Rewriting fragment 1 invalidates its physical offsets -> conflict;
-        // a rewrite of a different fragment does not.
-        (rewrite_of(&fragment1), Retryable),
+        // A rewrite of fragment 1 moves its rows: the rebase translates the
+        // covered rows to their new addresses.
+        (rewrite_of(&fragment1), Compatible),
         (rewrite_of(&fragment0), Compatible),
         // Merge rewrites the whole fragment list; Restore replaces the dataset.
         (
@@ -724,6 +726,7 @@ fn test_data_overlay_conflicts() {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            overlay_events: Vec::new(),
         };
         let other_txn = Transaction::new(0, other.clone(), None);
         let result = rebase.check_txn(&other_txn, 1);
@@ -755,15 +758,15 @@ fn test_rewrite_conflicts_with_data_overlay() {
     use lance_table::transaction::DataOverlayGroup;
     use roaring::RoaringBitmap;
 
-    let overlay_on = |fragment_id: u64| Operation::DataOverlay {
-        groups: vec![DataOverlayGroup {
+    let overlay_on = |fragment_id: u64| {
+        Operation::data_overlay(vec![DataOverlayGroup {
             fragment_id,
             overlays: vec![DataOverlayFile {
                 data_file: DataFile::new_legacy_from_fields("overlay.lance", vec![0], None),
                 coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
                 committed_version: 0,
             }],
-        }],
+        }])
     };
     // Our transaction rewrites fragment 1.
     let rewrite_op = Operation::Rewrite {
@@ -792,6 +795,7 @@ fn test_rewrite_conflicts_with_data_overlay() {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            overlay_events: Vec::new(),
         };
         let other_txn = Transaction::new(0, other.clone(), None);
         let result = rebase.check_txn(&other_txn, 1);
@@ -822,15 +826,15 @@ fn test_update_conflicts_with_data_overlay() {
     use lance_table::transaction::{DataOverlayGroup, UpdateMode};
     use roaring::RoaringBitmap;
 
-    let overlay_on_field = |fragment_id: u64, field: i32| Operation::DataOverlay {
-        groups: vec![DataOverlayGroup {
+    let overlay_on_field = |fragment_id: u64, field: i32| {
+        Operation::data_overlay(vec![DataOverlayGroup {
             fragment_id,
             overlays: vec![DataOverlayFile {
                 data_file: DataFile::new_legacy_from_fields("overlay.lance", vec![field], None),
                 coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
                 committed_version: 0,
             }],
-        }],
+        }])
     };
     let overlay_on = |fragment_id: u64| overlay_on_field(fragment_id, 0);
     // Our update always touches fragment 1.
@@ -943,6 +947,7 @@ fn test_update_conflicts_with_data_overlay() {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            overlay_events: Vec::new(),
         };
         let other_txn = Transaction::new(0, other.clone(), None);
         let result = rebase.check_txn(&other_txn, 1);
@@ -1137,16 +1142,14 @@ fn test_delete_conflicts_with_data_overlay(
         ),
         None => (vec![0], OverlayCoverage::dense(first_field_offsets)),
     };
-    let overlay = Operation::DataOverlay {
-        groups: vec![DataOverlayGroup {
-            fragment_id: overlay_fragment_id,
-            overlays: vec![DataOverlayFile {
-                data_file: DataFile::new_legacy_from_fields("overlay.lance", fields, None),
-                coverage,
-                committed_version: 0,
-            }],
+    let overlay = Operation::data_overlay(vec![DataOverlayGroup {
+        fragment_id: overlay_fragment_id,
+        overlays: vec![DataOverlayFile {
+            data_file: DataFile::new_legacy_from_fields("overlay.lance", fields, None),
+            coverage,
+            committed_version: 0,
         }],
-    };
+    }]);
     let affected_rows = deleted_rows.map(|(fragment_id, offsets)| {
         let mut rows = RowAddrTreeMap::new();
         match offsets {
@@ -1172,6 +1175,7 @@ fn test_delete_conflicts_with_data_overlay(
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        overlay_events: Vec::new(),
     };
     let result = rebase.check_txn(&Transaction::new(0, overlay, None), 1);
     if expect_conflict {
@@ -1250,6 +1254,7 @@ fn test_schema_change_blocks_stale_append(
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            overlay_events: Vec::new(),
         };
         let result = append_rebase.check_txn(&Transaction::new(0, schema_change.clone(), None), 1);
         assert_eq!(
@@ -1274,6 +1279,7 @@ fn test_schema_change_blocks_stale_append(
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            overlay_events: Vec::new(),
         };
         let result = schema_rebase.check_txn(&Transaction::new(0, append, None), 1);
         assert_eq!(
@@ -1323,16 +1329,14 @@ fn test_non_null_claim_barrier() {
         ),
         (
             "overlay",
-            Operation::DataOverlay {
-                groups: vec![DataOverlayGroup {
-                    fragment_id: 0,
-                    overlays: vec![DataOverlayFile {
-                        data_file: file(),
-                        coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
-                        committed_version: 0,
-                    }],
+            Operation::data_overlay(vec![DataOverlayGroup {
+                fragment_id: 0,
+                overlays: vec![DataOverlayFile {
+                    data_file: file(),
+                    coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
+                    committed_version: 0,
                 }],
-            },
+            }]),
         ),
     ];
 
@@ -1366,6 +1370,7 @@ fn test_non_null_claim_barrier() {
                     read_schema: None,
                     reuse: Default::default(),
                     staged_replay: false,
+                    overlay_events: Vec::new(),
                 };
                 let result = rebase.check_txn(&Transaction::new(0, theirs, None), 1);
                 assert_eq!(
@@ -1426,6 +1431,7 @@ fn test_column_rewrite_conflicts_with_a_projection_that_dropped_its_field(
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        overlay_events: Vec::new(),
     };
     let result = rebase.check_txn(&Transaction::new(0, project, None), 1);
     assert_eq!(
@@ -1439,14 +1445,14 @@ fn test_column_rewrite_conflicts_with_a_projection_that_dropped_its_field(
 #[rstest::rstest]
 #[case::coverage_overlaps_moved_row(vec![0u32], true)]
 #[case::coverage_disjoint_from_moved_row(vec![3u32], false)]
-async fn test_data_overlay_finish_conflicts_with_row_moving_update(
+async fn test_data_overlay_finish_reports_rows_replaced_by_row_moving_update(
     #[case] coverage_offsets: Vec<u32>,
-    #[case] expect_conflict: bool,
+    #[case] expect_replaced: bool,
 ) {
     // 5 rows in one fragment. A concurrent RewriteRows update moves row 0 out
     // to a new fragment (deleting it from fragment 0). Our overlay on fragment
-    // 0 conflicts only when its coverage includes the moved row; the decision
-    // is made in finish, which reads the deletion vectors.
+    // 0 still commits; finish reads the deletion vectors and reports the moved
+    // row as replaced when the overlay covers it.
     use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
     use lance_table::transaction::{DataOverlayGroup, UpdateMode};
     use roaring::RoaringBitmap;
@@ -1477,16 +1483,14 @@ async fn test_data_overlay_finish_conflicts_with_row_moving_update(
     };
     let update_txn = Transaction::new_from_version(dataset.manifest.version, update_op);
 
-    let overlay_op = Operation::DataOverlay {
-        groups: vec![DataOverlayGroup {
-            fragment_id: 0,
-            overlays: vec![DataOverlayFile {
-                data_file: DataFile::new_legacy_from_fields("overlay.lance", vec![0], None),
-                coverage: OverlayCoverage::dense(RoaringBitmap::from_iter(coverage_offsets)),
-                committed_version: 0,
-            }],
+    let overlay_op = Operation::data_overlay(vec![DataOverlayGroup {
+        fragment_id: 0,
+        overlays: vec![DataOverlayFile {
+            data_file: DataFile::new_legacy_from_fields("overlay.lance", vec![0], None),
+            coverage: OverlayCoverage::dense(RoaringBitmap::from_iter(coverage_offsets)),
+            committed_version: 0,
         }],
-    };
+    }]);
     let overlay_txn = Transaction::new_from_version(dataset.manifest.version, overlay_op);
 
     // Commit the update so the latest dataset reflects the moved (deleted) row.
@@ -1498,28 +1502,23 @@ async fn test_data_overlay_finish_conflicts_with_row_moving_update(
     let mut rebase = TransactionRebase::try_new(&dataset, overlay_txn.clone(), None)
         .await
         .unwrap();
-    // The check defers the row-level decision to finish, flagging fragment 0.
+    // The check defers the row-level decision to finish.
     rebase.check_txn(&update_txn, 1).unwrap();
-    assert_eq!(
-        rebase
-            .initial_fragments
-            .iter()
-            .map(|(id, (_, needs_check))| (*id, *needs_check))
-            .collect::<Vec<_>>(),
-        vec![(0, true)],
-    );
 
-    let res = rebase.finish(&latest_dataset).await;
-    if expect_conflict {
-        assert!(
-            matches!(res, Err(Error::RetryableCommitConflict { .. })),
-            "overlay covering the moved row should conflict, got {res:?}"
-        );
+    let rebased = rebase.finish(&latest_dataset).await.unwrap();
+    let Operation::DataOverlay { groups, rebase, .. } = rebased.operation else {
+        panic!("expected a DataOverlay, got {}", rebased.operation);
+    };
+    // The replaced row's value is inert on fragment 0, so the overlay is kept.
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].fragment_id, 0);
+    if expect_replaced {
+        let rebase = rebase.expect("a replaced covered row is reported");
+        assert_eq!(rebase.replaced_rows.iter().collect::<Vec<_>>(), vec![0]);
+        assert!(rebase.deleted_rows.is_empty());
+        assert_eq!(rebase.rows_translated, 0);
     } else {
-        assert!(
-            res.is_ok(),
-            "overlay disjoint from the moved row should succeed, got {res:?}"
-        );
+        assert!(rebase.is_none(), "nothing to report, got {rebase:?}");
     }
 }
 
@@ -1571,6 +1570,7 @@ fn test_create_index_rebase_prunes_updated_field_coverage(
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        overlay_events: Vec::new(),
     };
     let update = Transaction::new(
         1,
@@ -1674,6 +1674,7 @@ impl CoveringConflictSite {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            overlay_events: Vec::new(),
         };
         let create_index = Operation::CreateIndex {
             new_indices: vec![index],
@@ -1859,6 +1860,7 @@ fn test_update_config_conflicts_with_restore(
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            overlay_events: Vec::new(),
         };
         let result = rebase.check_txn(&Transaction::new(0, theirs, None), 1);
         if conflicts {
@@ -2350,6 +2352,7 @@ async fn test_conflicts_data_replacement() {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            overlay_events: Vec::new(),
         };
 
         let result = rebase.check_txn(&txn2, 1);

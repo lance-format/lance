@@ -108,9 +108,7 @@ impl Fixture {
             let version = dataset.version().version;
             dataset = Dataset::commit(
                 WriteDestination::Dataset(Arc::new(dataset)),
-                Operation::DataOverlay {
-                    groups: vec![group],
-                },
+                Operation::data_overlay(vec![group]),
                 Some(version),
                 None,
                 None,

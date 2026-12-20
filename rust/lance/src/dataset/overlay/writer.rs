@@ -117,7 +117,7 @@ mod tests {
         let read_version = dataset.version().version;
         Dataset::commit(
             WriteDestination::Dataset(dataset),
-            Operation::DataOverlay { groups },
+            Operation::data_overlay(groups),
             Some(read_version),
             None,
             None,
