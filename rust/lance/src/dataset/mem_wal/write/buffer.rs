@@ -3,63 +3,11 @@
 
 //! Bounded input buffering for a single atomic write.
 
-use arrow::array::ArrayData;
-use arrow_array::{Array, ArrayRef, RecordBatch, make_array};
-use arrow_schema::DataType;
-use lance_arrow::deepcopy::{
-    deep_copy_array_data, deep_copy_array_sliced, deep_copy_buffer, deep_copy_nulls,
-};
+use arrow_array::RecordBatch;
+use lance_arrow::deepcopy::{deep_copy_batch, deep_copy_batch_payload_size};
 use lance_core::{Error, Result};
 
 use super::ShardWriterConfig;
-
-fn is_byte_array(data_type: &DataType) -> bool {
-    matches!(
-        data_type,
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Binary | DataType::LargeBinary
-    )
-}
-
-// Match the copy below. Only byte arrays rebase their offsets. Other buffers
-// (including view data and validity bitmaps) are copied at their full length.
-fn copy_payload_bytes(data: &ArrayData) -> Result<usize> {
-    if is_byte_array(data.data_type()) {
-        return Ok(data.get_slice_memory_size()?);
-    }
-    let mut bytes = data.nulls().map_or(0, |nulls| nulls.buffer().len());
-    for buffer in data.buffers() {
-        bytes = bytes.saturating_add(buffer.len());
-    }
-    for child in data.child_data() {
-        bytes = bytes.saturating_add(copy_payload_bytes(child)?);
-    }
-    Ok(bytes)
-}
-
-fn copy_input_array(array: &dyn Array) -> Result<ArrayRef> {
-    if is_byte_array(array.data_type()) {
-        return Ok(deep_copy_array_sliced(array));
-    }
-    let data = array.to_data();
-    if data.child_data().is_empty() {
-        return Ok(make_array(deep_copy_array_data(&data)));
-    }
-    // A generic slice copy can share dictionary values with the reader.
-    // Preserve the keys and recursively detach every child, including byte slices.
-    let (data_type, len, nulls, offset, buffers, children) = data.into_parts();
-    let children = children
-        .into_iter()
-        .map(|child| Ok(copy_input_array(make_array(child).as_ref())?.to_data()))
-        .collect::<Result<Vec<_>>>()?;
-    let copy = ArrayData::builder(data_type)
-        .len(len)
-        .offset(offset)
-        .nulls(deep_copy_nulls(nulls.as_ref()))
-        .buffers(buffers.iter().map(deep_copy_buffer).collect())
-        .child_data(children)
-        .build()?;
-    Ok(make_array(copy))
-}
 
 /// Buffers an atomic put or delete while enforcing input byte, row, and batch limits.
 ///
@@ -137,18 +85,9 @@ impl WriteBatchBuffer {
         let rows = self.check_counts(batch.num_rows())?;
         // Only inspect individual buffers if the source allocation exceeds the budget.
         if batch.get_array_memory_size() > self.max_bytes - self.bytes {
-            let mut payload = 0usize;
-            for column in batch.columns() {
-                payload = payload.saturating_add(copy_payload_bytes(&column.to_data())?);
-            }
-            self.checked_bytes(payload)?;
+            self.checked_bytes(deep_copy_batch_payload_size(batch)?)?;
         }
-        let columns = batch
-            .columns()
-            .iter()
-            .map(|column| copy_input_array(column.as_ref()))
-            .collect::<Result<Vec<_>>>()?;
-        self.retain(RecordBatch::try_new(batch.schema(), columns)?, rows)
+        self.retain(deep_copy_batch(batch)?, rows)
     }
 
     fn check_counts(&self, batch_rows: usize) -> Result<usize> {

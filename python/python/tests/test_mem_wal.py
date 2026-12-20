@@ -785,7 +785,9 @@ def test_shard_writer_reader_byte_limit(tmp_path, operation, max_bytes):
 
 
 @pytest.mark.parametrize("operation", ["put", "delete"])
-@pytest.mark.parametrize("slice_kind", ["array", "buffer", "dictionary", "nested"])
+@pytest.mark.parametrize(
+    "slice_kind", ["array", "buffer", "dictionary", "nested", "list", "large_list"]
+)
 def test_shard_writer_reader_retained_parent_limit(tmp_path, operation, slice_kind):
     max_bytes = 64 * 1024
     dictionary_type = pa.dictionary(pa.int8(), pa.string())
@@ -794,9 +796,13 @@ def test_shard_writer_reader_retained_parent_limit(tmp_path, operation, slice_ki
         "buffer": pa.string(),
         "dictionary": dictionary_type,
         "nested": pa.struct([("value", dictionary_type)]),
+        "list": pa.list_(pa.string()),
+        "large_list": pa.large_list(pa.string()),
     }[slice_kind]
     schema = pa.schema([_LOOKUP_SCHEMA.field("id"), pa.field("name", name_type)])
     base_name = {"value": "base"} if slice_kind == "nested" else "base"
+    if slice_kind in ("list", "large_list"):
+        base_name = ["base"]
     base = pa.table({"id": [0], "name": [base_name]}, schema=schema)
     ds = lance.write_dataset(base, tmp_path / "base")
     ds.initialize_mem_wal()
@@ -821,6 +827,10 @@ def test_shard_writer_reader_retained_parent_limit(tmp_path, operation, slice_ki
                     ],
                 )
                 del parent
+            elif slice_kind in ("list", "large_list"):
+                names = pa.array(
+                    [["x" * parent_bytes], ["small"], ["unused"]], type=name_type
+                ).slice(1, 1)
             else:
                 # A nonzero offset must not copy or charge the discarded prefix.
                 names = pa.array(["x" * parent_bytes, "small"]).slice(1, 1)
