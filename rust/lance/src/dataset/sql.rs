@@ -24,9 +24,9 @@ use datafusion::sql::{
     parser::Statement as DFStatement,
     planner::{IdentNormalizer, object_name_to_table_reference},
     sqlparser::ast::{
-        ExcludeSelectItem, Expr, GroupByExpr, Ident, ObjectName, ObjectNamePart, Query, Select,
-        SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableAlias, TableFactor,
-        VisitMut, VisitorMut, WildcardAdditionalOptions,
+        ExcludeSelectItem, Expr, GroupByExpr, Ident, JoinOperator, ObjectName, ObjectNamePart,
+        Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableAlias,
+        TableFactor, TableWithJoins, VisitMut, VisitorMut, WildcardAdditionalOptions,
     },
 };
 use futures::TryStreamExt;
@@ -323,7 +323,7 @@ impl SqlQueryBuilder {
         // Register the extra tables, keeping the LAST provider for a name registered more than once (registering
         // the same name into the context twice would otherwise error). Iterate in reverse and skip names already
         // registered, so a later duplicate wins.
-        let mut registered = std::collections::HashSet::new();
+        let mut registered = std::collections::HashMap::new();
         for (name, provider) in self.extra_tables.into_iter().rev() {
             if name.trim().is_empty() {
                 return Err(lance_core::Error::invalid_input(format!(
@@ -340,7 +340,11 @@ impl SqlQueryBuilder {
                     self.table_name
                 )));
             }
-            if registered.insert(table_ref) {
+            if let std::collections::hash_map::Entry::Vacant(entry) = registered.entry(table_ref) {
+                let schema = provider.schema();
+                entry.insert(system_name_mask(&columns, |name| {
+                    schema.index_of(name).is_ok()
+                }));
                 ctx.register_table(name, provider)?;
             }
         }
@@ -370,10 +374,17 @@ impl SqlQueryBuilder {
                         &columns,
                         state.config_options().sql_parser.enable_ident_normalization,
                         |table| {
-                            table.clone().resolve(
+                            let resolved = table.clone().resolve(
                                 &catalog_options.default_catalog,
                                 &catalog_options.default_schema,
-                            ) == dataset_table
+                            );
+                            if resolved == dataset_table {
+                                WildcardLineage::implicit(system_name_mask(&columns, |_| true))
+                            } else {
+                                WildcardLineage::ordinary(
+                                    registered.get(&resolved).copied().unwrap_or(u8::MAX),
+                                )
+                            }
                         },
                     );
                     let mut projected = statement.clone();
@@ -546,6 +557,46 @@ fn graft_outer_system_columns(
     }
 }
 
+// Only the enabled system names are tracked. 'named' may overestimate the
+// available names; never infer that an ordinary field is synthetic.
+#[derive(Clone, Copy, Default)]
+struct WildcardLineage {
+    named: u8,
+    implicit: u8,
+}
+
+impl WildcardLineage {
+    fn implicit(names: u8) -> Self {
+        Self {
+            named: names,
+            implicit: names,
+        }
+    }
+
+    fn ordinary(names: u8) -> Self {
+        Self {
+            named: names,
+            implicit: 0,
+        }
+    }
+
+    fn combine(self, other: Self) -> Self {
+        Self {
+            named: self.named | other.named,
+            implicit: (self.implicit | other.implicit) & !(self.named & other.named),
+        }
+    }
+}
+
+fn system_name_mask(columns: &[(bool, &str)], present: impl Fn(&str) -> bool) -> u8 {
+    columns
+        .iter()
+        .enumerate()
+        .fold(0, |mask, (index, &(enabled, name))| {
+            mask | (u8::from(enabled && present(name)) << index)
+        })
+}
+
 /// Track which dataset metadata fields a wildcard implicitly projects, not
 /// merely which outputs have system-like names. Keep the fields available for
 /// explicit SQL references. Exclude them only from wildcards that feed
@@ -554,22 +605,18 @@ fn protect_implicit_wildcards(
     statement: &mut DFStatement,
     columns: &[(bool, &str)],
     normalize_idents: bool,
-    is_dataset: impl Fn(&TableReference) -> bool,
+    table_lineage: impl Fn(&TableReference) -> WildcardLineage,
 ) {
-    // The bit positions match the enabled columns in SqlQueryBuilder.
-    type ImplicitColumns = u8;
-
     struct Source {
         qualifier: Option<TableReference>,
-        implicit: ImplicitColumns,
+        lineage: WildcardLineage,
     }
 
     struct Wildcards<'a, F> {
         columns: &'a [(bool, &'a str)],
-        dataset_columns: ImplicitColumns,
         normalize_idents: bool,
-        is_dataset: F,
-        ctes: Vec<(String, ImplicitColumns)>,
+        table_lineage: F,
+        ctes: Vec<(String, WildcardLineage)>,
     }
 
     struct Expressions<'a, 'b, F> {
@@ -579,7 +626,7 @@ fn protect_implicit_wildcards(
         depth: usize,
     }
 
-    impl<F: Fn(&TableReference) -> bool> VisitorMut for Expressions<'_, '_, F> {
+    impl<F: Fn(&TableReference) -> WildcardLineage> VisitorMut for Expressions<'_, '_, F> {
         type Break = Infallible;
 
         fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
@@ -596,8 +643,8 @@ fn protect_implicit_wildcards(
         }
     }
 
-    impl<F: Fn(&TableReference) -> bool> Wildcards<'_, F> {
-        fn rewrite_query(&mut self, query: &mut Query, protect_output: bool) -> ImplicitColumns {
+    impl<F: Fn(&TableReference) -> WildcardLineage> Wildcards<'_, F> {
+        fn rewrite_query(&mut self, query: &mut Query, protect_output: bool) -> WildcardLineage {
             let previous_ctes = self.ctes.len();
             if let Some(with) = &mut query.with {
                 // Match DataFusion's declaration order for lexical CTE scope.
@@ -607,18 +654,13 @@ fn protect_implicit_wildcards(
                     let before_definition = self.ctes.len();
                     if with.recursive {
                         // Recursive work-table fields are not dataset metadata.
-                        self.ctes.push((alias.clone(), 0));
+                        self.ctes
+                            .push((alias.clone(), WildcardLineage::ordinary(u8::MAX)));
                     }
-                    let implicit = self.rewrite_query(&mut cte.query, false);
+                    let lineage = self.rewrite_query(&mut cte.query, false);
                     self.ctes.truncate(before_definition);
-                    self.ctes.push((
-                        alias,
-                        if cte.alias.columns.is_empty() {
-                            implicit
-                        } else {
-                            0
-                        },
-                    ));
+                    self.ctes
+                        .push((alias, self.alias_lineage(Some(&cte.alias), lineage)));
                 }
             }
             let implicit = self.rewrite_set(&mut query.body, protect_output);
@@ -635,71 +677,155 @@ fn protect_implicit_wildcards(
             });
         }
 
-        fn rewrite_set(&mut self, body: &mut SetExpr, protect_output: bool) -> ImplicitColumns {
+        fn rewrite_set(&mut self, body: &mut SetExpr, protect_output: bool) -> WildcardLineage {
             match body {
                 SetExpr::Query(query) => self.rewrite_query(query, protect_output),
                 SetExpr::SetOperation { left, right, .. } => {
-                    self.rewrite_set(left, true);
+                    let left = self.rewrite_set(left, true);
                     self.rewrite_set(right, true);
-                    0
+                    WildcardLineage::ordinary(left.named)
                 }
                 SetExpr::Select(select) => self.rewrite_select(select, protect_output),
+                SetExpr::Values(_) => {
+                    self.rewrite_expressions(body);
+                    WildcardLineage::default()
+                }
                 _ => {
                     self.rewrite_expressions(body);
-                    0
+                    WildcardLineage::ordinary(u8::MAX)
                 }
             }
         }
 
-        fn rewrite_select(&mut self, select: &mut Select, protect_output: bool) -> ImplicitColumns {
+        fn rewrite_select(&mut self, select: &mut Select, protect_output: bool) -> WildcardLineage {
             let protect_output = protect_output
                 || select.distinct.is_some()
                 || !matches!(&select.group_by, GroupByExpr::Expressions(exprs, _) if exprs.is_empty());
             let mut from = std::mem::take(&mut select.from);
-            let main = match from.as_mut_slice() {
-                [entry] if entry.joins.is_empty() => Some(self.source(&mut entry.relation)),
-                entries => {
-                    // Visit nested query scopes, but a multi-input wildcard
-                    // has join-dependent lineage, so do not change its output.
-                    for entry in entries {
-                        self.source(&mut entry.relation);
-                        for join in &mut entry.joins {
-                            self.source(&mut join.relation);
-                            self.rewrite_expressions(&mut join.join_operator);
-                        }
-                    }
-                    None
-                }
-            };
+            let sources: Vec<_> = from
+                .iter_mut()
+                .flat_map(|entry| self.join_sources(entry))
+                .collect();
             self.rewrite_expressions(select);
             select.from = from;
 
-            let Some(source) = main else {
-                return 0;
-            };
-            let mut implicit_output = 0;
+            let all_sources = self.combine_sources(&sources);
+            let mut output = WildcardLineage::default();
             for item in &mut select.projection {
-                let options = match item {
-                    SelectItem::Wildcard(options) => options,
+                let lineage = match item {
+                    SelectItem::Wildcard(options) => {
+                        self.wildcard(options, all_sources, protect_output)
+                    }
                     SelectItem::QualifiedWildcard(
                         SelectItemQualifiedWildcardKind::ObjectName(name),
                         options,
-                    ) if object_name_to_table_reference(name.clone(), self.normalize_idents)
-                        .ok()
-                        .zip(source.qualifier.as_ref())
-                        .is_some_and(|(name, qualifier)| name.resolved_eq(qualifier)) =>
-                    {
-                        options
+                    ) => {
+                        let name =
+                            object_name_to_table_reference(name.clone(), self.normalize_idents)
+                                .ok();
+                        let qualified: Vec<_> = sources
+                            .iter()
+                            .filter(|source| {
+                                name.as_ref()
+                                    .zip(source.qualifier.as_ref())
+                                    .is_some_and(|(name, qualifier)| name.resolved_eq(qualifier))
+                            })
+                            .collect();
+                        if let [source] = qualified.as_slice() {
+                            self.wildcard(options, source.lineage, protect_output)
+                        } else {
+                            WildcardLineage::ordinary(u8::MAX)
+                        }
                     }
-                    _ => continue,
+                    item => WildcardLineage::ordinary(self.explicit_item_names(item)),
                 };
-                implicit_output |= self.wildcard(options, source.implicit, protect_output);
+                output = output.combine(lineage);
             }
-            implicit_output
+            output
         }
 
-        fn source(&mut self, relation: &mut TableFactor) -> Source {
-            match relation {
+        fn explicit_item_names(&self, item: &SelectItem) -> u8 {
+            match item {
+                SelectItem::ExprWithAlias { alias, .. } => {
+                    system_name_mask(self.columns, |name| ident_matches(alias, name))
+                }
+                SelectItem::UnnamedExpr(expr) => self.expression_names(expr),
+                _ => u8::MAX,
+            }
+        }
+
+        fn expression_names(&self, expr: &Expr) -> u8 {
+            use datafusion::sql::sqlparser::ast::UnaryOperator;
+
+            match expr {
+                Expr::Identifier(ident) => {
+                    system_name_mask(self.columns, |name| ident_matches(ident, name))
+                }
+                Expr::CompoundIdentifier(idents) => system_name_mask(self.columns, |name| {
+                    idents
+                        .last()
+                        .is_some_and(|ident| ident_matches(ident, name))
+                }),
+                // DataFusion retains the input name for casts and unary +.
+                Expr::Nested(expr)
+                | Expr::Cast { expr, .. }
+                | Expr::UnaryOp {
+                    op: UnaryOperator::Plus,
+                    expr,
+                } => self.expression_names(expr),
+                Expr::Subquery(query) => self.scalar_output_names(&query.body),
+                // UNNEST can expose its struct's field names rather than an
+                // ordinary function-expression name.
+                Expr::Function(function)
+                    if function.name.to_string().eq_ignore_ascii_case("unnest") =>
+                {
+                    u8::MAX
+                }
+                // Other unnamed outputs use the name of the whole expression,
+                // e.g. abs(id) or Int64(42), not a bare input column name.
+                _ => 0,
+            }
+        }
+
+        fn scalar_output_names(&self, body: &SetExpr) -> u8 {
+            match body {
+                SetExpr::Select(select) => match select.projection.as_slice() {
+                    [item] => self.explicit_item_names(item),
+                    _ => u8::MAX,
+                },
+                SetExpr::Query(query) => self.scalar_output_names(&query.body),
+                SetExpr::SetOperation { left, .. } => self.scalar_output_names(left),
+                SetExpr::Values(_) => 0,
+                _ => u8::MAX,
+            }
+        }
+
+        fn combine_sources(&self, sources: &[Source]) -> WildcardLineage {
+            sources
+                .iter()
+                .fold(WildcardLineage::default(), |output, source| {
+                    output.combine(source.lineage)
+                })
+        }
+
+        fn join_sources(&mut self, entry: &mut TableWithJoins) -> Vec<Source> {
+            let mut left = self.source(&mut entry.relation);
+            for join in &mut entry.joins {
+                let right = self.source(&mut join.relation);
+                self.rewrite_expressions(&mut join.join_operator);
+                // These joins expose only one side. Do not use a system
+                // column that exists solely on a non-output input.
+                match join.join_operator {
+                    JoinOperator::LeftSemi(_) | JoinOperator::LeftAnti(_) => {}
+                    JoinOperator::RightSemi(_) | JoinOperator::RightAnti(_) => left = right,
+                    _ => left.extend(right),
+                }
+            }
+            left
+        }
+
+        fn source(&mut self, relation: &mut TableFactor) -> Vec<Source> {
+            let source = match relation {
                 TableFactor::Table {
                     name,
                     alias,
@@ -708,48 +834,65 @@ fn protect_implicit_wildcards(
                 } => {
                     let qualifier =
                         object_name_to_table_reference(name.clone(), self.normalize_idents).ok();
-                    let implicit = qualifier.as_ref().map_or(0, |table| {
-                        let name = table.to_string();
-                        if let Some((_, implicit)) =
-                            self.ctes.iter().rev().find(|(cte, _)| *cte == name)
-                        {
-                            *implicit
-                        } else if (self.is_dataset)(table) {
-                            self.dataset_columns
-                        } else {
-                            0
-                        }
-                    });
-                    self.aliased_source(qualifier, alias.as_ref(), implicit)
+                    let lineage =
+                        qualifier
+                            .as_ref()
+                            .map_or(WildcardLineage::ordinary(u8::MAX), |table| {
+                                let name = table.to_string();
+                                if let Some((_, lineage)) =
+                                    self.ctes.iter().rev().find(|(cte, _)| *cte == name)
+                                {
+                                    *lineage
+                                } else {
+                                    (self.table_lineage)(table)
+                                }
+                            });
+                    self.aliased_source(qualifier, alias.as_ref(), lineage)
                 }
                 TableFactor::Derived {
                     subquery, alias, ..
                 } => {
-                    let implicit = self.rewrite_query(subquery, false);
-                    self.aliased_source(None, alias.as_ref(), implicit)
+                    let lineage = self.rewrite_query(subquery, false);
+                    self.aliased_source(None, alias.as_ref(), lineage)
                 }
                 TableFactor::NestedJoin {
                     table_with_joins,
                     alias,
                 } => {
-                    let source = self.source(&mut table_with_joins.relation);
-                    for join in &mut table_with_joins.joins {
-                        self.source(&mut join.relation);
-                        self.rewrite_expressions(&mut join.join_operator);
-                    }
-                    if table_with_joins.joins.is_empty() {
-                        self.aliased_source(source.qualifier, alias.as_ref(), source.implicit)
+                    let sources = self.join_sources(table_with_joins);
+                    if let Some(alias) = alias {
+                        self.aliased_source(None, Some(alias), self.combine_sources(&sources))
                     } else {
-                        self.aliased_source(None, alias.as_ref(), 0)
+                        return sources;
                     }
                 }
                 _ => {
                     self.rewrite_expressions(relation);
                     Source {
                         qualifier: None,
-                        implicit: 0,
+                        lineage: WildcardLineage::ordinary(u8::MAX),
                     }
                 }
+            };
+            vec![source]
+        }
+
+        fn alias_lineage(
+            &self,
+            alias: Option<&TableAlias>,
+            lineage: WildcardLineage,
+        ) -> WildcardLineage {
+            match alias {
+                // DataFusion requires aliases for every field when a column list is present.
+                Some(alias) if !alias.columns.is_empty() => {
+                    WildcardLineage::ordinary(system_name_mask(self.columns, |name| {
+                        alias
+                            .columns
+                            .iter()
+                            .any(|column| ident_matches(&column.name, name))
+                    }))
+                }
+                _ => lineage,
             }
         }
 
@@ -757,71 +900,68 @@ fn protect_implicit_wildcards(
             &self,
             qualifier: Option<TableReference>,
             alias: Option<&TableAlias>,
-            implicit: ImplicitColumns,
+            lineage: WildcardLineage,
         ) -> Source {
-            match alias {
-                None => Source {
-                    qualifier,
-                    implicit,
-                },
-                Some(alias) => Source {
-                    qualifier: Some(TableReference::bare(
+            let qualifier = alias
+                .map(|alias| {
+                    TableReference::bare(
                         IdentNormalizer::new(self.normalize_idents).normalize(alias.name.clone()),
-                    )),
-                    // An explicit output-column list supplies its own names.
-                    implicit: if alias.columns.is_empty() {
-                        implicit
-                    } else {
-                        0
-                    },
-                },
+                    )
+                })
+                .or(qualifier);
+            Source {
+                qualifier,
+                lineage: self.alias_lineage(alias, lineage),
             }
         }
 
         fn wildcard(
             &self,
             options: &mut WildcardAdditionalOptions,
-            implicit: ImplicitColumns,
+            lineage: WildcardLineage,
             protect_output: bool,
-        ) -> ImplicitColumns {
-            if implicit == 0 {
-                return 0;
+        ) -> WildcardLineage {
+            if lineage.named == 0 {
+                return lineage;
             }
             let mut excluded = match options.opt_exclude.take() {
                 None => Vec::new(),
                 Some(ExcludeSelectItem::Single(name)) => vec![name],
                 Some(ExcludeSelectItem::Multiple(names)) => names,
             };
-            let mut output = 0;
+            let mut output = lineage;
             for (index, &(_, name)) in self.columns.iter().enumerate() {
                 let bit = 1 << index;
-                // DataFusion applies EXCLUDE/EXCEPT before REPLACE. An explicit
-                // replacement target is not an implicit metadata output.
-                if implicit & bit == 0
-                    || options.opt_replace.as_ref().is_some_and(|replace| {
-                        replace
-                            .items
-                            .iter()
-                            .any(|item| item.column_name.value == name)
-                    })
-                    || excluded.iter().any(|object| {
-                        matches!(object.0.as_slice(), [part] if part.as_ident()
-                            .is_some_and(|ident| ident_matches(ident, name)))
-                    })
-                    || options.opt_except.as_ref().is_some_and(|except| {
-                        std::iter::once(&except.first_element)
-                            .chain(&except.additional_elements)
-                            .any(|ident| ident_matches(ident, name))
-                    })
-                {
+                let explicitly_excluded = excluded.iter().any(|object| {
+                    matches!(object.0.as_slice(), [part] if part.as_ident()
+                        .is_some_and(|ident| ident_matches(ident, name)))
+                }) || options.opt_except.as_ref().is_some_and(|except| {
+                    std::iter::once(&except.first_element)
+                        .chain(&except.additional_elements)
+                        .any(|ident| ident_matches(ident, name))
+                });
+                if explicitly_excluded {
+                    output.named &= !bit;
+                    output.implicit &= !bit;
                     continue;
                 }
-                if protect_output {
+                // Replacements are explicit outputs. Bare-star pruning only
+                // removes names proven unique across the inputs by combine().
+                if options.opt_replace.as_ref().is_some_and(|replace| {
+                    replace
+                        .items
+                        .iter()
+                        .any(|item| item.column_name.value == name)
+                }) {
+                    output.implicit &= !bit;
+                    continue;
+                }
+                if protect_output && lineage.implicit & bit != 0 {
                     excluded.push(ObjectName(vec![ObjectNamePart::Identifier(Ident::new(
                         name,
                     ))]));
-                } else {
-                    output |= bit;
+                    output.named &= !bit;
+                    output.implicit &= !bit;
                 }
             }
             if !excluded.is_empty() {
@@ -834,17 +974,10 @@ fn protect_implicit_wildcards(
     if let DFStatement::Statement(statement) = statement
         && let Statement::Query(query) = statement.as_mut()
     {
-        let dataset_columns = columns
-            .iter()
-            .enumerate()
-            .fold(0, |mask, (index, &(enabled, _))| {
-                mask | (u8::from(enabled) << index)
-            });
         Wildcards {
             columns,
-            dataset_columns,
             normalize_idents,
-            is_dataset,
+            table_lineage,
             ctes: Vec::new(),
         }
         .rewrite_query(query, false);
@@ -2045,6 +2178,203 @@ mod tests {
         for name in control.schema().field_names() {
             assert_eq!(result[&name].to_data(), control[&name].to_data(), "{name}");
         }
+    }
+
+    #[rstest]
+    #[case::using("SELECT DISTINCT * FROM dataset d JOIN ordinary o USING(id) WHERE {filter} ORDER BY id", vec![1,2], vec!["id"])]
+    #[case::qualified("SELECT DISTINCT d.* FROM dataset d JOIN ordinary o USING(id) WHERE {filter} ORDER BY id", vec![1,2], vec!["id"])]
+    #[case::natural("SELECT DISTINCT * FROM dataset d NATURAL JOIN ordinary o WHERE {filter} ORDER BY id", vec![1,2], vec!["id"])]
+    #[case::group("SELECT d.*, COUNT(*) n FROM dataset d JOIN ordinary o USING(id) WHERE {filter} GROUP BY ALL ORDER BY id", vec![1,2], vec!["id", "n"])]
+    #[case::union("SELECT * FROM dataset d JOIN ordinary o USING(id) WHERE {filter} UNION SELECT id FROM dataset WHERE id=3 ORDER BY id", vec![1,2,3], vec!["id"])]
+    #[case::union_all("SELECT * FROM dataset d JOIN ordinary o USING(id) WHERE {filter} UNION ALL SELECT id FROM dataset WHERE id=3 ORDER BY id", vec![1,1,2,3], vec!["id"])]
+    #[case::intersect("SELECT * FROM dataset d JOIN ordinary o USING(id) WHERE {filter} INTERSECT SELECT id FROM dataset WHERE id=2 ORDER BY id", vec![2], vec!["id"])]
+    #[case::except("SELECT * FROM dataset d JOIN ordinary o USING(id) WHERE {filter} EXCEPT SELECT id FROM dataset WHERE id=2 ORDER BY id", vec![1], vec!["id"])]
+    #[case::derived("SELECT DISTINCT * FROM (SELECT * FROM dataset d JOIN ordinary o USING(id) WHERE {filter}) x ORDER BY id", vec![1,2], vec!["id"])]
+    #[case::cte("WITH plain(id) AS (VALUES (1),(2),(3)), x AS (SELECT d.* FROM dataset d JOIN plain o USING(id) WHERE {filter}) SELECT DISTINCT x.* FROM x ORDER BY id", vec![1,2], vec!["id"])]
+    #[case::distinct_on("SELECT DISTINCT ON (d.id) d.* FROM dataset d JOIN ordinary o USING(id) WHERE {filter} ORDER BY d.id", vec![1,2], vec!["id"])]
+    #[case::semi("SELECT DISTINCT * FROM dataset d LEFT SEMI JOIN ordinary o USING(id) WHERE {filter} ORDER BY id", vec![1,2], vec!["id"])]
+    #[tokio::test]
+    async fn test_sql_join_wildcard_lineage(
+        #[case] sql: &str,
+        #[case] expected: Vec<i32>,
+        #[case] fields: Vec<&str>,
+        #[values((false, false), (true, false), (false, true), (true, true))] flags: (bool, bool),
+    ) {
+        let ds = provenance_dataset(vec![1, 1, 2, 3]).await;
+        let filter = match flags {
+            (false, false) => "d.id < 3",
+            (true, false) => "d._rowid < 3",
+            (false, true) => "d._rowaddr < 3",
+            (true, true) => "d._rowid < 3 AND d._rowaddr < 3",
+        };
+        let results = ds
+            .sql(&sql.replace("{filter}", filter))
+            .with_row_id(flags.0)
+            .with_row_addr(flags.1)
+            .register_arrow("ordinary", vec![ids_batch(vec![1, 2, 3])])
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        assert_eq!(results[0].schema().field_names(), fields);
+        assert_eq!(collect_ids(&results), expected);
+        if fields.contains(&"n") {
+            assert_eq!(
+                results
+                    .iter()
+                    .flat_map(|batch| {
+                        batch["n"]
+                            .as_primitive::<Int64Type>()
+                            .values()
+                            .iter()
+                            .copied()
+                    })
+                    .collect::<Vec<_>>(),
+                [2, 1]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_sql_join_wildcard_preserves_ordinary_metadata_names() {
+        let ds = provenance_dataset(vec![1, 1, 2, 3]).await;
+        let ordinary = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int32Array::from(vec![1, 2, 3])) as arrow_array::ArrayRef,
+            ),
+            (
+                "_rowid",
+                Arc::new(Int32Array::from(vec![71, 82, 93])) as arrow_array::ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let results = ds
+            .sql(
+                "SELECT DISTINCT d.*, o._rowid FROM dataset d JOIN ordinary o USING(id)
+             WHERE d._rowid < 3 ORDER BY id",
+            )
+            .with_row_id(true)
+            .with_row_addr(true)
+            .register_arrow("ordinary", vec![ordinary.clone()])
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        assert_eq!(results[0].schema().field_names(), ["id", "_rowid"]);
+        assert_eq!(collect_ids(&results), [1, 2]);
+        assert_eq!(
+            results[0]["_rowid"]
+                .as_primitive::<Int32Type>()
+                .values()
+                .as_ref(),
+            &[71, 82]
+        );
+
+        let explicit = ds
+            .sql(
+                "SELECT DISTINCT d.id, d._rowid FROM dataset d JOIN ordinary o USING(id)
+             WHERE d._rowid < 3 ORDER BY d._rowid",
+            )
+            .with_row_id(true)
+            .with_row_addr(true)
+            .register_arrow("ordinary", vec![ordinary])
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        assert_eq!(explicit[0].schema().field_names(), ["id", "_rowid"]);
+        assert_eq!(collect_ids(&explicit), [1, 1, 2]);
+    }
+
+    #[tokio::test]
+    async fn test_sql_join_wildcard_nested_scalar_count() {
+        let ds = provenance_dataset(vec![1, 1, 2, 3]).await;
+        let result = ds
+            .sql(
+                "SELECT (SELECT COUNT(*) FROM (SELECT DISTINCT d.* FROM dataset d
+             JOIN ordinary o USING(id) WHERE d._rowid < 3) j) AS n",
+            )
+            .with_row_id(true)
+            .with_row_addr(true)
+            .register_arrow("ordinary", vec![ids_batch(vec![1, 2, 3])])
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        assert_eq!(result[0].schema().field_names(), ["n"]);
+        assert_eq!(result[0]["n"].as_primitive::<Int64Type>().value(0), 2);
+    }
+
+    #[rstest]
+    #[case::literal("42")]
+    #[case::arithmetic("id + 10")]
+    #[case::function("abs(id)")]
+    #[case::scalar("(SELECT 42)")]
+    #[tokio::test]
+    async fn test_sql_join_lineage_does_not_regress_unaliased_outputs(#[case] added: &str) {
+        let ds = provenance_dataset(vec![1, 1, 2, 3]).await;
+        let result = ds.sql(&format!(
+            "SELECT DISTINCT * FROM (SELECT *, {added} FROM dataset WHERE _rowid < 3) x ORDER BY id"
+        )).with_row_id(true).with_row_addr(true).build().await.unwrap()
+           .into_batch_records().await.unwrap();
+        assert_eq!(result[0].num_columns(), 2);
+        assert_eq!(collect_ids(&result), [1, 2]);
+        assert_ne!(result[0].schema().field(1).name(), ROW_ID);
+        assert_ne!(result[0].schema().field(1).name(), ROW_ADDR);
+    }
+
+    #[rstest]
+    #[case::left("LEFT OUTER JOIN")]
+    #[case::right("RIGHT OUTER JOIN")]
+    #[case::full("FULL OUTER JOIN")]
+    #[tokio::test]
+    async fn test_sql_join_wildcard_preserves_outer_using_output(#[case] join: &str) {
+        let ds = provenance_dataset(vec![1, 1, 2, 3]).await;
+        let ordinary = ids_batch(vec![1, 2, 4]);
+        let query = |field| {
+            format!(
+                "SELECT DISTINCT * FROM dataset d {join} ordinary o USING(id)
+             WHERE d.{field} < 3 OR d.{field} IS NULL ORDER BY id NULLS LAST"
+            )
+        };
+        let baseline = ds
+            .sql(&query("id"))
+            .register_arrow("ordinary", vec![ordinary.clone()])
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        let result = ds
+            .sql(&query("_rowid"))
+            .with_row_id(true)
+            .with_row_addr(true)
+            .register_arrow("ordinary", vec![ordinary])
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        let baseline = arrow::compute::concat_batches(&baseline[0].schema(), &baseline).unwrap();
+        let result = arrow::compute::concat_batches(&result[0].schema(), &result).unwrap();
+        assert_eq!(result, baseline);
     }
 
     #[tokio::test]
