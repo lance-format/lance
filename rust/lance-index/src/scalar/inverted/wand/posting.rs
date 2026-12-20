@@ -1537,7 +1537,7 @@ impl PostingIterator {
                             .map(|value| *value as u32)
                             .collect(),
                     ),
-                    self.position as i32,
+                    self.position,
                 ))
             }
             PostingList::Compressed(ref list) => match list.positions.as_ref().ok_or_else(|| {
@@ -1562,7 +1562,7 @@ impl PostingIterator {
                     } else {
                         PositionValues::Owned(decompress_positions(positions))
                     };
-                    Ok(PositionCursor::new(values, self.position as i32))
+                    Ok(PositionCursor::new(values, self.position))
                 }
                 CompressedPositionStorage::SharedStream(stream) => {
                     let block_idx = self.index >> list.block_shift();
@@ -1635,7 +1635,7 @@ impl PostingIterator {
                             })?;
                             Ok(PositionCursor::new(
                                 PositionValues::Recycled(values),
-                                self.position as i32,
+                                self.position,
                             ))
                         }
                         PositionStreamCodec::VarintDocDelta => {
@@ -1688,7 +1688,7 @@ impl PostingIterator {
                                 .extend_from_slice(&compressed.position_values[start..end]);
                             Ok(PositionCursor::new(
                                 PositionValues::Recycled(values),
-                                self.position as i32,
+                                self.position,
                             ))
                         }
                     }
@@ -1738,7 +1738,7 @@ impl PostingIterator {
         values.values.sort_unstable();
         Ok(PositionCursor::new(
             PositionValues::Recycled(values),
-            self.position as i32,
+            self.position,
         ))
     }
 
@@ -2366,12 +2366,12 @@ impl<'a> PositionValues<'a> {
 #[derive(Debug)]
 pub(super) struct PositionCursor<'a> {
     pub(super) positions: PositionValues<'a>,
-    pub position_in_query: i32,
+    pub position_in_query: u32,
     index: usize,
 }
 
 impl<'a> PositionCursor<'a> {
-    fn new(positions: PositionValues<'a>, position_in_query: i32) -> Self {
+    fn new(positions: PositionValues<'a>, position_in_query: u32) -> Self {
         Self {
             positions,
             position_in_query,
@@ -2383,11 +2383,11 @@ impl<'a> PositionCursor<'a> {
         self.positions.len()
     }
 
-    pub(super) fn relative_position(&self) -> Option<i32> {
+    pub(super) fn relative_position(&self) -> Option<i64> {
         self.positions
             .as_slice()
             .get(self.index)
-            .map(|position| *position as i32 - self.position_in_query)
+            .map(|position| i64::from(*position) - i64::from(self.position_in_query))
     }
 
     /// Advance to the first position at or above `target` and return it, or
@@ -2426,13 +2426,12 @@ impl<'a> PositionCursor<'a> {
         values.get(self.index).copied()
     }
 
-    pub(super) fn advance_to_relative(&mut self, least_relative_pos: i32) {
+    pub(super) fn advance_to_relative(&mut self, least_relative_pos: i64) {
         if self.index >= self.len() {
             return;
         }
-        let least_pos = least_relative_pos + self.position_in_query;
-        let least_pos = least_pos.max(0) as u32;
+        let least_pos = least_relative_pos + i64::from(self.position_in_query);
         let values = self.positions.as_slice();
-        self.index += values[self.index..].partition_point(|&pos| pos < least_pos);
+        self.index += values[self.index..].partition_point(|&pos| i64::from(pos) < least_pos);
     }
 }
