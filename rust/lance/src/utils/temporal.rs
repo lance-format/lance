@@ -6,10 +6,10 @@
 //! we should use the below methods and types instead of the builtin methods and types
 
 use chrono::{DateTime, TimeZone, Utc};
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 use mock_instant::thread_local::{SystemTime as NativeSystemTime, UNIX_EPOCH};
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-util")))]
 use std::time::{SystemTime as NativeSystemTime, UNIX_EPOCH};
 
 pub type SystemTime = NativeSystemTime;

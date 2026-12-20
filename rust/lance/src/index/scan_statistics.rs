@@ -180,7 +180,7 @@ pub struct IndexScanStatistics {
 /// Whole-fragment coverage and overlay replay for one index scan.
 ///
 /// See [Dataset::index_scan_statistics] for an example.
-#[cfg_attr(test, derive(PartialEq))]
+#[cfg_attr(any(test, feature = "test-util"), derive(PartialEq))]
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct IndexScanCoverage {

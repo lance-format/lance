@@ -264,7 +264,7 @@ impl CommitLifecycleHook for LanceCommitHook {
         timestamp_to_nanos(None)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     fn inline_transaction_limit(&self) -> usize {
         super::MAX_INLINE_TRANSACTION_BYTES
     }

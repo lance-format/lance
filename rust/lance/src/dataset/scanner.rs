@@ -29,7 +29,8 @@ mod plan;
 mod sort_view;
 mod source;
 mod split;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
 pub mod test_dataset;
 mod vector;
 

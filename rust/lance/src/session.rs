@@ -677,6 +677,12 @@ impl Session {
         self.table_session.metadata_cache()
     }
 
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn index_cache(&self) -> &GlobalIndexCache {
+        &self.index_cache
+    }
+
     /// Clone this session with caches and row ID preparation scoped to a snapshot identity.
     ///
     /// A known identity extends the current namespace and shares its cache

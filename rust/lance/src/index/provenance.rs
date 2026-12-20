@@ -2308,7 +2308,7 @@ fn indexed_field_ids(
 /// since it was built. `historically_missing_exempt` names fragments compaction
 /// created after the segments were built, whose absence from a segment's
 /// history is expected rather than stale.
-pub(crate) async fn prune_stale_segment_coverage(
+pub async fn prune_stale_segment_coverage(
     dataset: &Dataset,
     segments: &mut [IndexSegment],
     prune_historically_missing: bool,

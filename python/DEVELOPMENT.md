@@ -244,7 +244,7 @@ Then, when running your test, you will need to set the environment variable
 LANCE_TRACING to the your desired verbosity level (trace, debug, info, warn, error):
 
 ```bash
-LANCE_TESTING=debug cargo test dataset::tests::test_create_dataset
+LANCE_TESTING=debug cargo test -p lance --test dataset_suite dataset_io::test_create_dataset
 ```
 
 This will create a .json file (named with a timestamp) in your working directory. This

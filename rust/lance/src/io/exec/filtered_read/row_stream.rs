@@ -4,7 +4,7 @@
 //! Delivery of selected rows through the terminal projection read.
 
 use std::collections::VecDeque;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 use std::sync::atomic::AtomicU64;
 
 use arrow_schema::DataType;
@@ -605,17 +605,24 @@ struct ChunkGatherState {
     all_indices: Vec<u32>,
     chunks: VecDeque<(Range<usize>, u64)>,
     total_chunks: usize,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     gather_id: u64,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     next_chunk_index: usize,
     batch_size_bytes: Option<u64>,
     pending_splits: VecDeque<MaterializedBlobBatch>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 impl FilteredReadOptions {
-    pub(crate) fn with_gather_probe(mut self, probe: Arc<GatherProbe>) -> Self {
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn unordered_row_stream_mut(&mut self) -> &mut bool {
+        &mut self.unordered_row_stream
+    }
+
+    #[doc(hidden)]
+    pub fn with_gather_probe(mut self, probe: Arc<GatherProbe>) -> Self {
         self.gather_probe = Some(probe);
         self
     }
@@ -698,7 +705,7 @@ impl RowStreamRead {
             unit_admission,
             prepared.probe,
         );
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         let task_stream = match prepared.decode_probe {
             Some(probe) => task_stream
                 .map_ok(move |task| probe.clone().observe(task))
@@ -892,7 +899,7 @@ impl RowStreamRead {
             start = end;
         }
         let total_chunks = chunks.len();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         let gather_id = self
             .source
             .read_options
@@ -911,9 +918,9 @@ impl RowStreamRead {
             all_indices,
             chunks,
             total_chunks,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             gather_id,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             next_chunk_index: 0,
             batch_size_bytes,
             pending_splits: VecDeque::new(),
@@ -937,7 +944,7 @@ impl RowStreamRead {
                     arrow_select::take::take_record_batch(new_fields_data, &chunk_indices)?
                 };
                 let taken_bytes = taken.get_array_memory_size() as u64;
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-util"))]
                 {
                     let chunk_idx = st.next_chunk_index;
                     st.next_chunk_index += 1;
@@ -951,7 +958,7 @@ impl RowStreamRead {
                         );
                     }
                 }
-                #[cfg(not(test))]
+                #[cfg(not(any(test, feature = "test-util")))]
                 let _ = est_alloc_bytes;
                 let carried_slice = st
                     .carried_data
@@ -1036,7 +1043,7 @@ impl RowStreamRead {
             unit_admission,
             prepared.probe,
         );
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         let task_stream = match prepared.decode_probe {
             Some(probe) => task_stream
                 .map_ok(move |task| probe.clone().observe(task))
@@ -1410,7 +1417,7 @@ impl RowStreamRead {
 
 /// Counts futures actually under poll at the storage/decode boundary. The
 /// yield lets eligible sibling tasks start even on an in-memory fixture.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 #[derive(Debug, Default)]
 pub(super) struct DecodeProbe {
     active: AtomicUsize,
@@ -1418,7 +1425,7 @@ pub(super) struct DecodeProbe {
     polls: AtomicUsize,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 impl DecodeProbe {
     pub(super) fn observe(
         self: Arc<Self>,
@@ -1440,14 +1447,14 @@ impl DecodeProbe {
 /// Records each `take_record_batch` invocation in budgeted chunked gather so
 /// tests can verify per-gather row/byte bounds, same-gather chunk identity,
 /// and lazy polling directly.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 #[derive(Debug, Default)]
 pub struct GatherProbe {
     next_id: AtomicU64,
     calls: Mutex<Vec<GatherRecord>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GatherRecord {
     pub gather_id: u64,
@@ -1457,7 +1464,7 @@ pub struct GatherRecord {
     pub actual_bytes: u64,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 impl GatherProbe {
     pub(super) fn next_gather_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)

@@ -270,7 +270,7 @@ async fn score_chunk(
         })?;
         return Ok(heap);
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     if ranges.len() > 1 {
         super::PARALLEL_SCORING_CHUNKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }

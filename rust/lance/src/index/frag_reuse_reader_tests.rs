@@ -2303,8 +2303,8 @@ async fn tagged_fts_with_false_coverage(uri: &str, external: bool) -> (Dataset, 
 
 #[tokio::test]
 async fn default_fts_statistics_skip_external_reuse_ledger() {
-    use crate::dataset::optimize::tests::undeferrable_withdrawal::open_with_budgeted_failing_reads;
     use crate::index::IndexScanStatisticsOptions;
+    use crate::utils::test::open_with_budgeted_failing_reads;
     use std::sync::atomic::Ordering;
 
     let dir = lance_core::utils::tempfile::TempStrDir::default();

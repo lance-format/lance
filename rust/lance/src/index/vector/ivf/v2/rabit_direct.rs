@@ -840,7 +840,7 @@ async fn score_direct_parts(
     }
     task_groups.retain(|g| !g.is_empty());
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     if task_groups.len() > 1 {
         super::PARALLEL_SCORING_CHUNKS.fetch_add(1, Ordering::Relaxed);
     }

@@ -380,6 +380,15 @@ impl DeepSizeOf for GlobalIndexCache {
 /// for dataset-specific index data.
 pub struct DSIndexCache(pub(crate) LanceCache);
 
+/// Lets this package's integration tests swap in a cache such as
+/// [`LanceCache::no_cache`]; inside the crate the tuple constructor does that.
+#[cfg(feature = "test-util")]
+impl From<LanceCache> for DSIndexCache {
+    fn from(cache: LanceCache) -> Self {
+        Self(cache)
+    }
+}
+
 impl Deref for DSIndexCache {
     type Target = LanceCache;
 

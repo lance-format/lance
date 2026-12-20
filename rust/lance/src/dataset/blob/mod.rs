@@ -10,7 +10,8 @@ mod materialize;
 mod rewrite;
 #[cfg(test)]
 mod rewrite_tests;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
 pub mod test_util;
 #[cfg(test)]
 mod write;

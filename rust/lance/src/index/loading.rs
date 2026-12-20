@@ -563,7 +563,7 @@ pub(crate) fn warn_about_unsupported_indices(manifest: &Manifest, indices: &[Ind
 /// build, including the one that could have read it. Index bookkeeping - name
 /// reservation, replace and removal selection, explicit drop - answers that
 /// second question too: a name it cannot see is a name it will hand out twice.
-pub(crate) async fn load_all_indices(dataset: &Dataset) -> Result<Arc<Vec<IndexMetadata>>> {
+pub async fn load_all_indices(dataset: &Dataset) -> Result<Arc<Vec<IndexMetadata>>> {
     if let Some(staged) = &dataset.staged_indices {
         return Ok(staged.metadata.clone());
     }
@@ -576,10 +576,7 @@ pub(crate) async fn load_all_indices(dataset: &Dataset) -> Result<Arc<Vec<IndexM
 ///
 /// The bookkeeping counterpart to [`DatasetIndexExt::load_indices_by_name`]. See
 /// [`load_all_indices`] for which of the two a call site wants.
-pub(crate) async fn load_all_indices_by_name(
-    dataset: &Dataset,
-    name: &str,
-) -> Result<Vec<IndexMetadata>> {
+pub async fn load_all_indices_by_name(dataset: &Dataset, name: &str) -> Result<Vec<IndexMetadata>> {
     Ok(load_all_indices(dataset)
         .await?
         .iter()

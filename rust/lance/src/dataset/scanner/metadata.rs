@@ -68,7 +68,8 @@ impl HitRelation {
 /// A count of distinct matching rows in this execution's dataset snapshot.
 /// Projection, ordering, offset, and limit do not change the match domain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
+// This package's integration tests build expected values with struct literals.
+#[cfg_attr(not(feature = "test-util"), non_exhaustive)]
 pub struct TotalHits {
     /// Cardinality or threshold.
     pub value: u64,
@@ -95,7 +96,8 @@ impl TrackTotalHits {
 
 /// Metadata fields to compute for one execution.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
+// This package's integration tests build expected values with struct literals.
+#[cfg_attr(not(feature = "test-util"), non_exhaustive)]
 pub struct MetadataRequest {
     /// How to track the total.
     pub total_hits: TrackTotalHits,

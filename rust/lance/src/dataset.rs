@@ -188,7 +188,7 @@ pub use write::{
 const DEFAULT_MAX_STREAM_COPY_PARALLELISM: usize = 4;
 
 // Full samples already have their final ordering and need no randomness.
-fn sample_row_offsets(rng: &mut impl Rng, num_rows: usize, n: usize) -> Vec<u64> {
+pub(crate) fn sample_row_offsets(rng: &mut impl Rng, num_rows: usize, n: usize) -> Vec<u64> {
     let sample_size = n.min(num_rows);
     if sample_size == 0 {
         return Vec::new();
@@ -204,7 +204,7 @@ fn sample_row_offsets(rng: &mut impl Rng, num_rows: usize, n: usize) -> Vec<u64>
     offsets
 }
 
-fn parse_deep_clone_stream_concurrency(value: &str) -> Result<usize> {
+pub(crate) fn parse_deep_clone_stream_concurrency(value: &str) -> Result<usize> {
     value
         .parse::<NonZero<usize>>()
         .map(NonZero::get)
@@ -215,7 +215,7 @@ fn parse_deep_clone_stream_concurrency(value: &str) -> Result<usize> {
         })
 }
 
-fn deep_clone_copy_parallelism(
+pub(crate) fn deep_clone_copy_parallelism(
     configured_io_parallelism: usize,
     uses_streaming_copy: bool,
     stream_copy_parallelism: Option<usize>,
@@ -311,6 +311,37 @@ impl std::fmt::Debug for Dataset {
                 &self.table_state.base_store_params.is_some(),
             )
             .finish()
+    }
+}
+
+/// Crate-internal state exposed to this package's integration tests through
+/// the `test-util` feature. Not part of the public API.
+#[cfg(feature = "test-util")]
+impl Dataset {
+    #[doc(hidden)]
+    pub fn table_state(&self) -> &TableState {
+        &self.table_state
+    }
+
+    #[doc(hidden)]
+    pub fn table_state_mut(&mut self) -> &mut TableState {
+        &mut self.table_state
+    }
+
+    /// The `session` field by reference; [`Self::session`] returns a clone.
+    #[doc(hidden)]
+    pub fn session_ref(&self) -> &Arc<Session> {
+        &self.session
+    }
+
+    #[doc(hidden)]
+    pub fn index_cache(&self) -> &Arc<DSIndexCache> {
+        &self.index_cache
+    }
+
+    #[doc(hidden)]
+    pub fn index_cache_mut(&mut self) -> &mut Arc<DSIndexCache> {
+        &mut self.index_cache
     }
 }
 
@@ -839,8 +870,9 @@ impl Dataset {
         self.branches().list().await
     }
 
-    #[cfg(test)]
-    pub(crate) async fn load_manifest(
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub async fn load_manifest(
         object_store: &ObjectStore,
         manifest_location: &ManifestLocation,
         uri: &str,
@@ -2485,8 +2517,9 @@ impl Dataset {
         self.table_state.versions_dir()
     }
 
-    #[cfg(test)]
-    pub(crate) fn data_file_dir(&self, data_file: &DataFile) -> Result<Path> {
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn data_file_dir(&self, data_file: &DataFile) -> Result<Path> {
         self.data_file_dir_for_base(data_file.base_id)
     }
 
@@ -3450,7 +3483,10 @@ impl Dataset {
     /// Assign a stable row ID sequence to every fragment, contiguously from
     /// `start`, and return the resulting `next_row_id` high-water mark. Only
     /// reached when the feature is off, so no fragment has a sequence yet.
-    fn assign_stable_row_ids_for_migration(fragments: &mut [Fragment], start: u64) -> Result<u64> {
+    pub(crate) fn assign_stable_row_ids_for_migration(
+        fragments: &mut [Fragment],
+        start: u64,
+    ) -> Result<u64> {
         let mut next_row_id = start;
         for fragment in fragments.iter_mut() {
             let physical_rows = fragment.physical_rows.ok_or_else(|| {
@@ -3797,8 +3833,8 @@ impl Dataset {
 
         // Copies preserve the source's relative names. Take the same lock as
         // initial publication before touching files under those names.
-        #[cfg(all(test, target_os = "linux"))]
-        tests::pause_initial_deep_clone().await;
+        #[cfg(all(any(test, feature = "test-util"), target_os = "linux"))]
+        crate::utils::test::pause_initial_deep_clone().await;
         let initial_history_lock = InitialHistoryLock::for_deep_clone_with_resume(
             self.table_state.commit_handler.as_ref(),
             &target_store,
@@ -3819,7 +3855,7 @@ impl Dataset {
             &src_ds.table_state.object_store,
             &target_store,
         )?;
-        #[cfg(all(test, unix))]
+        #[cfg(all(any(test, feature = "test-util"), unix))]
         let io_parallelism = if std::env::var_os("LANCE_RESUMABLE_DATASET_TEST_MARKER").is_some() {
             1
         } else {
@@ -3843,7 +3879,7 @@ impl Dataset {
                         &target_path,
                     )
                     .await?;
-                    #[cfg(all(test, unix))]
+                    #[cfg(all(any(test, feature = "test-util"), unix))]
                     if let Some(marker) = std::env::var_os("LANCE_RESUMABLE_DATASET_TEST_MARKER") {
                         std::fs::write(marker, relative_path.to_string())?;
                         std::future::pending::<()>().await;
@@ -3916,7 +3952,7 @@ impl Dataset {
     }
 
     /// Collect the destination-relative key, source key and source base ID.
-    async fn collect_paths(
+    pub(crate) async fn collect_paths(
         &self,
         target_store: &ObjectStore,
     ) -> Result<Vec<(Path, Path, Option<u32>)>> {
@@ -4040,8 +4076,9 @@ impl Dataset {
     }
 }
 
-#[cfg(test)]
-pub(crate) use lance_table_runtime::commit::TransactionReadSource;
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub use lance_table_runtime::commit::TransactionReadSource;
 
 /// # Schema Evolution
 ///
@@ -4461,9 +4498,10 @@ impl DatasetTakeRows for Dataset {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn write_manifest_file(
+pub async fn write_manifest_file(
     object_store: &ObjectStore,
     commit_handler: &dyn CommitHandler,
     base_path: &Path,

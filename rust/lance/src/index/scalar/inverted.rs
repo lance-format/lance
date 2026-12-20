@@ -1607,7 +1607,7 @@ pub(in crate::index) async fn prove_fts_document_coverage(
 /// Returns `Ok(None)` for legacy unpartitioned segments (including S3 403 on
 /// missing `metadata.lance` when legacy root `tokens.lance` is readable), or
 /// `Ok(Some(ids))` for modern partitioned segments (which may be empty).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 pub(crate) async fn read_fts_partition_ids(store: &dyn IndexStore) -> Result<Option<Vec<u64>>> {
     Ok(read_fts_segment_metadata(store)
         .await?
@@ -2084,7 +2084,7 @@ pub async fn load_segments(
 /// Returns `None` when no FTS index is available or when any physical segment
 /// has unknown coverage. In either case, callers must not use the result for
 /// pruning.
-pub(crate) async fn fts_index_fragment_bitmap(
+pub async fn fts_index_fragment_bitmap(
     dataset: &Dataset,
     column: &str,
     document_granularity: DocumentGranularity,

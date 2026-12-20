@@ -46,9 +46,9 @@ pub use lance_table_runtime::paths::TRANSACTIONS_DIR;
 ///
 /// A larger transaction is not inlined; [`CommitHandler::commit`] receives
 /// `None` for it, and it is reachable only through its transaction file
-/// (see [`read_transaction_file`]). This crate's own unit tests use a smaller
-/// threshold.
-#[cfg(not(test))]
+/// (see [`read_transaction_file`]). This crate's own tests and the `test-util`
+/// feature use a smaller threshold.
+#[cfg(not(any(test, feature = "test-util")))]
 pub use runtime::MAX_INLINE_TRANSACTION_BYTES;
 pub(crate) use runtime::TransactionReadSource;
 pub use runtime::manifest_needs_migration;
@@ -163,8 +163,8 @@ pub(crate) async fn commit_new_dataset(
 }
 
 /// Smaller threshold so tests can exercise transaction spill with a small payload.
-#[cfg(test)]
-pub(crate) const MAX_INLINE_TRANSACTION_BYTES: usize = 64 * 1024;
+#[cfg(any(test, feature = "test-util"))]
+pub const MAX_INLINE_TRANSACTION_BYTES: usize = 64 * 1024;
 
 #[cfg(test)]
 mod conflict_matrix;
