@@ -500,6 +500,13 @@ def _coerce_query_vector(
         target_element_type
     )
 
+    # Keep doubles for Float64 columns: a Float32 query is accepted by the
+    # scanner but widening it again cannot recover the original coordinates.
+    is_float64_target = target_element_type is not None and pa.types.is_float64(
+        target_element_type
+    )
+    query_float_type = pa.float64() if is_float64_target else pa.float32()
+
     if isinstance(query, (pa.ListArray, pa.LargeListArray, pa.FixedSizeListArray)):
         value_type = query.type.value_type
         if not (
@@ -562,20 +569,21 @@ def _coerce_query_vector(
             # The Arrow cast advances its int32 offset once past the last row.
             and query.size + dim <= np.iinfo(np.int32).max
         ):
-            if query.dtype == np.float64:
+            if query.dtype == np.float64 and not is_float64_target:
                 # Narrow in Arrow like a single query. A NumPy cast can raise
                 # under strict error settings. Only flatten doubles without a copy.
                 values = pa.array(
-                    query.reshape(-1), type=pa.float32(), from_pandas=True
+                    query.reshape(-1), type=query_float_type, from_pandas=True
                 )
             else:
-                # PyArrow 14 cannot widen float16. Copy float32 inputs too so
-                # later writes to the matrix cannot change the query.
+                # PyArrow 14 cannot widen float16. Copy even when the dtype is
+                # unchanged so later writes cannot change the query.
+                dtype = np.float64 if is_float64_target else np.float32
                 values = pa.array(
-                    query.astype(np.float32, order="C").reshape(-1), from_pandas=True
+                    query.astype(dtype, order="C").reshape(-1), from_pandas=True
                 )
             vectors = pa.FixedSizeListArray.from_arrays(values, dim)
-            return vectors.cast(pa.list_(pa.float32())), dim
+            return vectors.cast(pa.list_(query_float_type)), dim
         multivector_query = []
         for q in query:
             if len(q) != dim:
@@ -599,11 +607,11 @@ def _coerce_query_vector(
         ):
             query = query.values
     elif isinstance(query, (list, tuple)):
-        query_type = None if is_int8_target else pa.float32()
+        query_type = None if is_int8_target else query_float_type
         query = pa.array(query, type=query_type, from_pandas=True)
     elif _check_for_numpy(query) and isinstance(query, np.ndarray):
         query = np.array(query).astype("float64")  # workaround for GH-608
-        query_type = pa.float64() if is_int8_target else pa.float32()
+        query_type = pa.float64() if is_int8_target else query_float_type
         query = pa.FloatingPointArray.from_pandas(query, type=query_type)
     elif not isinstance(query, pa.Array):
         try:
@@ -623,7 +631,7 @@ def _coerce_query_vector(
                 f"but received {query.type}"
             )
         if not is_int8_target:
-            query = query.cast(pa.float32())
+            query = query.cast(query_float_type)
 
     if is_int8_target:
         query = query.cast(target_element_type)
@@ -667,6 +675,7 @@ def _build_vector_search_query(
         vectors. Arrow arrays of one-dimensional fixed-shape tensors are also
         accepted. Arrow inputs may be chunked. Nested Arrow inputs keep their
         element type when it matches the search column and use Float32 otherwise.
+        Python lists and NumPy arrays retain double precision on Float64 columns.
         Batch queries return up to ``k`` rows per query vector and include a
         non-null Int32 ``query_index`` as the first output column.
         Flattened 1-D inputs whose length is a multiple of the vector dimension are
