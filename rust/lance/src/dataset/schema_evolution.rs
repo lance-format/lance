@@ -2128,7 +2128,7 @@ mod test {
         }
     }
 
-    use crate::dataset::optimize::compact_files;
+    use crate::dataset::optimize::{CompactionOptions, compact_files};
     use crate::dataset::{InsertBuilder, WriteMode, WriteParams};
     use arrow_array::builder::BinaryBuilder;
     use arrow_array::cast::AsArray;
@@ -7279,6 +7279,87 @@ mod test {
         assert_eq!(dataset.version().version, 2);
         assert_eq!(dataset.scan().try_into_batch().await?, expected);
         dataset.validate().await?;
+        Ok(())
+    }
+
+    /// A cast inside a list stores no items for rows that were already deleted, while the
+    /// original file still has them.
+    #[rstest]
+    #[tokio::test]
+    async fn test_cast_list_struct_child_after_delete(
+        #[values(LanceFileVersion::V2_1, LanceFileVersion::Stable)]
+        data_storage_version: LanceFileVersion,
+        #[values(false, true)] enable_stable_row_ids: bool,
+        #[values(false, true)] update: bool,
+    ) -> Result<()> {
+        // Row `i` holds `i + 1` items.
+        let table = |c: DataType| -> Result<RecordBatch> {
+            let ids = Arc::new(Int32Array::from_iter_values(0..6)) as ArrayRef;
+            let values = (0..6).flat_map(|row| vec![row; row as usize + 1]);
+            let values = Arc::new(Int32Array::from_iter_values(values)) as ArrayRef;
+            let items = Arc::new(StructArray::from(RecordBatch::try_from_iter([
+                ("c", arrow_cast::cast(&values, &c)?),
+                ("d", values),
+            ])?));
+            let item = Arc::new(ArrowField::new("item", items.data_type().clone(), true));
+            let list = ListArray::new(item, OffsetBuffer::from_lengths(1..=6), items, None);
+            let list = Arc::new(list) as ArrayRef;
+            Ok(RecordBatch::try_from_iter_with_nullable([
+                ("id", ids, true),
+                ("l", list, true),
+            ])?)
+        };
+        let batch = table(DataType::Int32)?;
+        let mut dataset = InsertBuilder::new("memory://")
+            .with_params(&WriteParams {
+                data_storage_version: Some(data_storage_version),
+                enable_stable_row_ids,
+                ..Default::default()
+            })
+            .execute(vec![batch])
+            .await?;
+        let live = if update {
+            // Moves rows 1 and 4 to a new fragment and deletes them from the first one.
+            dataset = crate::dataset::UpdateBuilder::new(Arc::new(dataset))
+                .update_where("id = 1 OR id = 4")?
+                .set("id", "id")?
+                .build()?
+                .execute()
+                .await?
+                .new_dataset
+                .as_ref()
+                .clone();
+            vec![0, 2, 3, 5, 1, 4]
+        } else {
+            dataset.delete("id = 1 OR id = 4").await?;
+            vec![0, 2, 3, 5]
+        };
+        dataset
+            .alter_columns(&[ColumnAlteration::new("l.item.c".into()).cast_to(DataType::Int64)])
+            .await?;
+
+        let table = table(DataType::Int64)?;
+        let live = arrow_array::UInt32Array::from(live);
+        let expected = arrow::compute::take_record_batch(&table, &live)?;
+        assert_eq!(dataset.scan().try_into_batch().await?, expected);
+        let filtered = dataset.scan().filter("id >= 0")?.try_into_batch().await?;
+        assert_eq!(filtered, expected);
+
+        let mut scan = dataset.scan();
+        scan.with_row_id().include_deleted_rows();
+        let all = scan.try_into_batch().await?;
+        assert_eq!(all.num_rows(), if update { 8 } else { 6 });
+        let is_live = arrow::compute::is_not_null(&all["_rowid"])?;
+        let all = arrow::compute::filter_record_batch(&all, &is_live)?;
+        assert_eq!(all.project(&[0, 1])?, expected);
+
+        let options = CompactionOptions {
+            materialize_deletions_threshold: 0.0,
+            ..Default::default()
+        };
+        compact_files(&mut dataset, options, None).await?;
+        assert_eq!(dataset.count_deleted_rows().await?, 0);
+        assert_eq!(dataset.scan().try_into_batch().await?, expected);
         Ok(())
     }
 

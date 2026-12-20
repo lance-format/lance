@@ -2,19 +2,21 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::{
+    collections::HashSet,
     fmt,
     sync::{Arc, OnceLock},
 };
 
 use arrow_array::{
-    ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions, UInt64Array, make_array,
+    Array, ArrayRef, BooleanArray, GenericListArray, OffsetSizeTrait, RecordBatch,
+    RecordBatchOptions, StructArray, UInt64Array, cast::AsArray, make_array,
 };
-use arrow_buffer::NullBuffer;
-use arrow_schema::{Field, Schema, SchemaRef};
+use arrow_buffer::{BooleanBufferBuilder, NullBuffer, OffsetBuffer};
+use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
 use futures::{
     FutureExt, Stream, StreamExt,
     future::{BoxFuture, Shared},
-    stream::{BoxStream, FuturesOrdered},
+    stream::{BoxStream, FuturesOrdered, TryStreamExt},
 };
 use lance_arrow::RecordBatchExt;
 use lance_core::{
@@ -117,9 +119,129 @@ impl PendingReadBatch {
     }
 }
 
+/// The rows being read and the ones among them that are deleted.
+struct DeletedRows {
+    params: ReadBatchParams,
+    deletion_vector: Arc<DeletionVector>,
+}
+
+impl DeletedRows {
+    /// False for the deleted rows of a batch, or `None` if it has none.
+    fn keep_mask(&self, batch_offset: usize, num_rows: usize) -> Result<Option<BooleanArray>> {
+        let selection = self.params.slice(batch_offset, num_rows)?;
+        let ranges = selection.iter_offset_ranges()?.collect::<Vec<_>>();
+        Ok(self
+            .deletion_vector
+            .build_keep_mask(&ranges, num_rows as u32))
+    }
+}
+
+/// Empty the lists of deleted rows in the columns that several batches hold a part of.
+///
+/// Rewriting one child of a `list<struct>` stores no items for rows that were already
+/// deleted, while the file with the other children still has them. The two parts of
+/// such a row cannot be merged, and its value is not needed.
+fn empty_split_lists(
+    batches: &mut [RecordBatch],
+    deleted: &DeletedRows,
+    batch_offset: usize,
+) -> Result<()> {
+    let holders = |name: &str| {
+        let holds = |batch: &&RecordBatch| batch.schema_ref().column_with_name(name).is_some();
+        batches.iter().filter(holds).count()
+    };
+    let split = batches
+        .iter()
+        .flat_map(|batch| batch.schema_ref().fields())
+        .filter(|field| holds_list(field.data_type()) && holders(field.name()) > 1)
+        .map(|field| field.name().clone())
+        .collect::<HashSet<_>>();
+    if split.is_empty() {
+        return Ok(());
+    }
+    let Some(keep) = deleted.keep_mask(batch_offset, batches[0].num_rows())? else {
+        return Ok(());
+    };
+    for batch in batches {
+        let columns = batch
+            .schema_ref()
+            .fields()
+            .iter()
+            .zip(batch.columns())
+            .map(|(field, column)| {
+                if split.contains(field.name()) {
+                    empty_lists(column, &keep)
+                } else {
+                    Ok(column.clone())
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        *batch = RecordBatch::try_new(batch.schema(), columns)?;
+    }
+    Ok(())
+}
+
+/// Whether `data_type` is a list or a struct with a list somewhere below it.
+fn holds_list(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::List(_) | DataType::LargeList(_) => true,
+        DataType::Struct(children) => children.iter().any(|child| holds_list(child.data_type())),
+        _ => false,
+    }
+}
+
+/// Empty the lists in `array`, also those below structs, in rows where `keep` is false.
+fn empty_lists(array: &ArrayRef, keep: &BooleanArray) -> Result<ArrayRef> {
+    fn empty<T: OffsetSizeTrait>(
+        list: &GenericListArray<T>,
+        item: &FieldRef,
+        keep: &BooleanArray,
+    ) -> Result<ArrayRef> {
+        let offsets = list.value_offsets();
+        let mut keep_items = BooleanBufferBuilder::new(list.values().len());
+        keep_items.append_n(offsets[0].as_usize(), false);
+        let lengths = offsets.windows(2).enumerate().map(|(row, bounds)| {
+            let length = (bounds[1] - bounds[0]).as_usize();
+            keep_items.append_n(length, keep.value(row));
+            if keep.value(row) { length } else { 0 }
+        });
+        let offsets = OffsetBuffer::<T>::from_lengths(lengths.collect::<Vec<_>>());
+        keep_items.append_n(list.values().len() - keep_items.len(), false);
+        let items =
+            arrow::compute::filter(list.values(), &BooleanArray::new(keep_items.finish(), None))?;
+        Ok(Arc::new(GenericListArray::try_new(
+            item.clone(),
+            offsets,
+            items,
+            list.nulls().cloned(),
+        )?))
+    }
+    match array.data_type() {
+        DataType::List(item) => empty::<i32>(array.as_list(), item, keep),
+        DataType::LargeList(item) => empty::<i64>(array.as_list(), item, keep),
+        DataType::Struct(fields) if holds_list(array.data_type()) => {
+            let array = array.as_struct();
+            let columns = array
+                .columns()
+                .iter()
+                .map(|column| empty_lists(column, keep))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Arc::new(StructArray::try_new(
+                fields.clone(),
+                columns,
+                array.nulls().cloned(),
+            )?))
+        }
+        _ => Ok(array.clone()),
+    }
+}
+
 struct MergeStream {
     streams: Vec<ReadBatchTaskStream>,
     pending: Vec<Option<PendingReadBatch>>,
+    deleted: Option<Arc<DeletedRows>>,
+    /// How many rows earlier batches held.
+    row_offset: usize,
 }
 
 impl MergeStream {
@@ -130,6 +252,9 @@ impl MergeStream {
             .filter_map(|pending| pending.as_ref().map(|pending| pending.num_rows))
             .min()
             .unwrap_or_default();
+        let deleted = self.deleted.clone();
+        let row_offset = self.row_offset;
+        self.row_offset += num_rows as usize;
         let mut batches = FuturesOrdered::new();
         for pending in &mut self.pending {
             let Some(pending_batch) = pending.as_mut() else {
@@ -141,14 +266,17 @@ impl MergeStream {
             }
         }
         let task = async move {
-            let Some(first) = batches.next().await else {
+            let mut batches = batches.try_collect::<Vec<_>>().await?;
+            if let Some(deleted) = deleted {
+                empty_split_lists(&mut batches, &deleted, row_offset)?;
+            }
+            let mut batches = batches.into_iter();
+            let Some(mut batch) = batches.next() else {
                 return Err(Error::internal(
                     "cannot merge an empty set of read batches".to_string(),
                 ));
             };
-            let mut batch = first?;
-            while let Some(next) = batches.next().await {
-                let next = next?;
+            for next in batches {
                 batch = batch.merge(&next)?;
             }
             Ok(batch)
@@ -220,11 +348,44 @@ impl Stream for MergeStream {
 /// This stream ends as soon as any of the input streams ends (we do not
 /// verify that the other input streams are finished as well)
 pub fn merge_streams(streams: Vec<ReadBatchTaskStream>) -> ReadBatchTaskStream {
+    merge_task_streams(streams, None)
+}
+
+/// Like [`merge_streams`], for the files of a fragment with deleted rows.
+///
+/// `params` selects the rows the streams read. A list column that several files hold
+/// a part of is empty in the deleted rows, where the files need not agree.
+pub fn merge_streams_with_deletions(
+    streams: Vec<ReadBatchTaskStream>,
+    params: ReadBatchParams,
+    deletion_vector: Option<Arc<DeletionVector>>,
+) -> ReadBatchTaskStream {
+    let deleted = deletion_vector
+        .filter(|deletion_vector| streams.len() > 1 && !deletion_vector.is_empty())
+        .map(|deletion_vector| {
+            Arc::new(DeletedRows {
+                params,
+                deletion_vector,
+            })
+        });
+    merge_task_streams(streams, deleted)
+}
+
+fn merge_task_streams(
+    streams: Vec<ReadBatchTaskStream>,
+    deleted: Option<Arc<DeletedRows>>,
+) -> ReadBatchTaskStream {
     if streams.is_empty() {
         return futures::stream::empty().boxed();
     }
     let pending = (0..streams.len()).map(|_| None).collect();
-    MergeStream { streams, pending }.boxed()
+    MergeStream {
+        streams,
+        pending,
+        deleted,
+        row_offset: 0,
+    }
+    .boxed()
 }
 
 /// Apply a mask to the batch, where rows are "deleted" by the _rowid column null.
@@ -902,12 +1063,17 @@ mod tests {
     use std::sync::Arc;
 
     use arrow::{array::AsArray, datatypes::UInt64Type};
-    use arrow_array::{RecordBatch, UInt32Array, types::Int32Type};
-    use arrow_schema::ArrowError;
+    use arrow_array::{
+        Array, ArrayRef, Int32Array, LargeListArray, ListArray, RecordBatch, StructArray,
+        UInt32Array, types::Int32Type,
+    };
+    use arrow_buffer::OffsetBuffer;
+    use arrow_schema::{ArrowError, DataType, Field};
     use futures::{
         FutureExt, StreamExt, TryStreamExt,
         stream::{self, BoxStream},
     };
+    use lance_arrow::RecordBatchExt;
     use lance_core::{
         ROW_ID,
         utils::{address::RowAddress, deletion::DeletionVector},
@@ -915,6 +1081,7 @@ mod tests {
     use lance_datagen::{BatchCount, RowCount};
     use lance_io::{ReadBatchParams, stream::arrow_stream_to_lance_stream};
     use roaring::RoaringBitmap;
+    use rstest::rstest;
 
     use crate::{rowids::RowIdSequence, utils::stream::ReadBatchTask};
 
@@ -1429,6 +1596,92 @@ mod tests {
                 .all(|pair| Arc::ptr_eq(&pair[0].schema(), &pair[1].schema()))
         );
         assert!(batches.iter().all(|batch| batch.num_columns() == 5));
+    }
+
+    /// Six rows of `l: list<struct<name>>`, below a struct if `in_struct`. Row `i` holds
+    /// `lengths[i]` items with the value `i`.
+    fn split_list(name: &str, lengths: [usize; 6], large: bool, in_struct: bool) -> RecordBatch {
+        let values = lengths
+            .iter()
+            .zip(0..)
+            .flat_map(|(len, row)| vec![row; *len]);
+        let items = StructArray::from(vec![(
+            Arc::new(Field::new(name, DataType::Int32, true)),
+            Arc::new(Int32Array::from_iter_values(values)) as ArrayRef,
+        )]);
+        let item = Arc::new(Field::new("item", items.data_type().clone(), true));
+        let items = Arc::new(items);
+        let list: ArrayRef = if large {
+            let offsets = OffsetBuffer::from_lengths(lengths);
+            Arc::new(LargeListArray::new(item, offsets, items, None))
+        } else {
+            let offsets = OffsetBuffer::from_lengths(lengths);
+            Arc::new(ListArray::new(item, offsets, items, None))
+        };
+        if !in_struct {
+            return RecordBatch::try_from_iter([("l", list)]).unwrap();
+        }
+        let parent = StructArray::from(RecordBatch::try_from_iter([("l", list)]).unwrap());
+        RecordBatch::try_from_iter([("s", Arc::new(parent) as ArrayRef)]).unwrap()
+    }
+
+    async fn merge_split_lists(
+        left: RecordBatch,
+        right: RecordBatch,
+        params: ReadBatchParams,
+        deleted: &[u32],
+    ) -> lance_core::Result<RecordBatch> {
+        let left = stream::iter([Ok(left.slice(0, 4)), Ok(left.slice(4, 2))]).boxed();
+        let right = stream::iter([Ok(right.slice(0, 1)), Ok(right.slice(1, 5))]).boxed();
+        let deletion_vector = DeletionVector::from_iter(deleted.iter().copied());
+        let batches = super::merge_streams_with_deletions(
+            vec![batch_task_stream(left), batch_task_stream(right)],
+            params,
+            Some(Arc::new(deletion_vector)),
+        )
+        .map(|batch_task| batch_task.task)
+        .buffered(2)
+        .try_collect::<Vec<_>>()
+        .await?;
+        Ok(arrow::compute::concat_batches(
+            &batches[0].schema(),
+            &batches,
+        )?)
+    }
+
+    #[rstest]
+    #[case::full(ReadBatchParams::RangeFull, &[1, 4])]
+    #[case::range(ReadBatchParams::Range(10..16), &[0, 11, 14])]
+    #[case::ranges(ReadBatchParams::Ranges(vec![3..6, 20..23].into()), &[4, 6, 21])]
+    #[tokio::test]
+    async fn test_merge_split_lists_of_deleted_rows(
+        #[case] params: ReadBatchParams,
+        #[case] deleted: &[u32],
+        #[values(false, true)] large: bool,
+        #[values(false, true)] in_struct: bool,
+    ) {
+        // The parts of the second and fifth row differ in length.
+        let left = split_list("a", [2, 3, 0, 1, 1, 2], large, in_struct);
+        let right = split_list("b", [2, 0, 0, 1, 4, 2], large, in_struct);
+        let merged = merge_split_lists(left, right, params, deleted)
+            .await
+            .unwrap();
+
+        let lengths = [2, 0, 0, 1, 0, 2];
+        let expected = split_list("a", lengths, large, in_struct)
+            .merge(&split_list("b", lengths, large, in_struct))
+            .unwrap();
+        assert_eq!(merged, expected);
+    }
+
+    #[tokio::test]
+    async fn test_merge_split_lists_of_live_rows_must_match() {
+        let left = split_list("a", [2, 3, 0, 1, 1, 2], false, false);
+        let right = split_list("b", [2, 0, 0, 1, 4, 2], false, false);
+        let error = merge_split_lists(left, right, ReadBatchParams::RangeFull, &[1])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("different offsets"), "{error}");
     }
 
     #[tokio::test]
