@@ -518,6 +518,11 @@ scans rather than being loaded into memory first.</p>
 <td>Include bounded physical operator text, which can contain expressions, SQL literals and dataset URIs.</td>
 </tr>
 <tr>
+<td><code>SQL_HISTORY_SAMPLE_INTERVAL_MS</code> / <code>SQL_HISTORY_SAMPLE_BYTES</code></td>
+<td><code>0</code> (off) / half of <code>SQL_HISTORY_RECORD_BYTES</code>, up to 128 KiB</td>
+<td>Sample the operators of queries submitted with <code>"history_samples": true</code> this often (100–60 000 ms) into their history records, within this budget: from 4 KiB to half of <code>SQL_HISTORY_RECORD_BYTES</code>, which must be at least 8 KiB (see <a href="#operator-samples">Operator samples</a>). Needs <code>SQL_HISTORY_DIR</code>; the budget needs the interval.</td>
+</tr>
+<tr>
 <td><code>SQL_MAX_TABLES_PER_QUERY</code></td>
 <td><code>256</code></td>
 <td>Tables one query may bind.</td>
@@ -2324,6 +2329,10 @@ its version 54 returns such an <code>array_agg</code> or <code>string_agg</code>
 <td><code>lz4</code>, <code>zstd</code> or <code>none</code>: how this query's streaming exchanges compress their messages, instead of the owner's <code>SQL_EXCHANGE_COMPRESSION</code>. A diagnostic override for comparing codecs on the same processes; it has no effect on <code>single</code> or <code>scales</code> execution.</td>
 </tr>
 <tr>
+<td><code>history_samples</code></td>
+<td><code>true</code> samples the operators the owner runs into the query's history record while it executes (see <a href="#operator-samples">Operator samples</a>). Needs <code>SQL_HISTORY_SAMPLE_INTERVAL_MS</code>; default <code>false</code>.</td>
+</tr>
+<tr>
 <td><code>versions</code></td>
 <td>Pin dataset versions: <code>[{"schema": "generic", "table": "events", "version": 12}]</code> (<code>schema</code> and <code>catalog</code> default to the request's defaults). A pin that matches no table the query reads is an error.</td>
 </tr>
@@ -2833,9 +2842,13 @@ History is off by default, and disabled SQL never opens a history writer.</p>
 <td><code>GET /api/v1/queries/{id}/stages</code></td>
 <td>Initial/final stage dependencies, task profiles and available stage counters.</td>
 </tr>
+<tr>
+<td><code>GET /api/v1/queries/{id}/series?deltas=true</code></td>
+<td>A sampled query's operator samples as JSON lines (see <a href="#operator-samples">Operator samples</a>).</td>
+</tr>
 </tbody>
 </table>
-<p>The detail and stage routes forward through the existing node pool. The list
+<p>The detail, stage and series routes forward through the existing node pool. The list
 is node-scoped: send all pages to the same node. A cursor fixes the newest
 sequence visible to that traversal, so concurrent new queries do not insert
 themselves into later pages. It survives a process restart on the same store;
@@ -2941,6 +2954,73 @@ queries, retain/replay result rows, or recover an owner. Old live
 status/results/cancel handles continue to return <code>owner_lost</code>. Availability
 depends on the node's retained directory; this is not replicated history or
 shared shuffle storage.</p>
+<h4 id="operator-samples">Operator samples<a class="headerlink" href="#operator-samples" title="Permanent link">&para;</a></h4>
+<p>A node with <code>SQL_HISTORY_SAMPLE_INTERVAL_MS</code> set samples the queries that ask
+for it with <code>"history_samples": true</code>. A node without samples refuses such a
+request with <code>invalid_request</code>, and other queries are not sampled. While a
+sampled query executes, a task on the query runtime reads, once per
+interval, the cumulative counters of the operators the owner executes:
+output rows, bytes and batches, compute time and spilled bytes. Each sample
+also reads the owner process's CPU time and resident memory (Linux), what the
+node's memory pool and the query's part of it hold, and the node's spill
+bytes. These node figures are shared by every query on the node, except the
+query's reservation. The samples stay in memory, within
+<code>SQL_HISTORY_SAMPLE_BYTES</code> and 4 096 samples. They join the query's history
+record in its final write, when the query settles, with no history write of
+their own. A query that settles before its execution stops, a cancelled one
+for example, keeps the samples taken until then.</p>
+<p>The owner observes only what it executes from the plan it holds. A streaming
+query's stages run inside DataFusion Distributed's coordinator, which works
+from its own copy of the plan, and on pool members. A staged query's stages
+run as staged tasks. Those subtrees are listed as <code>unobserved</code>, with the
+reason (<code>streaming_stages</code>, <code>staged_tasks</code>, <code>remote_tasks</code>, or
+<code>operator_limit</code> past 256 sampled operators), and their counters do not move.
+A raced query samples its primary attempt; if the alternative wins, the
+samples end when the primary stops, and the plan's <code>reason</code> says so.</p>
+<p>Sampling never fails a query. Past the byte budget, every other sample is
+dropped and one sample in <code>stride</code> is kept, plus the last. Each kept sample
+still lists every counter that changed since the previous kept sample. A
+tick more than two intervals late leaves a <code>late</code> gap. A sample that cannot
+be read leaves a <code>failed</code> gap and makes the status <code>truncated</code>. When sampling
+takes more than 2% of the interval, the interval doubles, up to a minute.
+When a record reaches <code>SQL_HISTORY_RECORD_BYTES</code>, the samples are shed before
+any other detail: halved first, then removed (status <code>shed</code>).</p>
+<p><code>GET /api/v1/queries/{id}/series</code> exports the samples as <code>application/x-ndjson</code>
+with <code>Cache-Control: no-store</code>. Until the query settles, its owner serves the
+samples so far; then they come from its record, which may have shed some. A
+query without samples returns <code>query_not_found</code>. The lines are, in order:</p>
+<table>
+<thead>
+<tr>
+<th>Line</th>
+<th>Fields</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>header</code></td>
+<td><code>version</code> (1), <code>query_id</code>, <code>clock</code> (<code>owner_monotonic_ms_since_submit</code>), <code>status</code> (<code>sampled</code>, <code>truncated</code> or <code>shed</code>), <code>requested_interval_ms</code>, <code>interval_ms</code>, <code>stride</code>, and the names of the <code>ops</code> columns.</td>
+</tr>
+<tr>
+<td><code>plan</code></td>
+<td><code>revision</code>, <code>reason</code>, <code>at_ms</code>, <code>nodes</code> (<code>id</code>, <code>operator</code>, <code>children</code>, <code>observed</code>) and <code>edges</code> (<code>[parent, input, child, role]</code>, where <code>role</code> is <code>input</code>, or <code>build</code> or <code>probe</code> for a join's inputs). Operator ids are those of the record's <code>initial_plan</code>.</td>
+</tr>
+<tr>
+<td><code>sample</code></td>
+<td><code>revision</code>, <code>at_ms</code> since submission, <code>wall_ms</code>, <code>event_seq</code> (the last history event then), <code>cost_us</code>, <code>node</code>, and <code>ops</code>: <code>[id, rows, bytes, batches, compute_ns, spilled_bytes]</code> for each operator whose counters changed since the previous sample, null where the operator does not count it. With <code>?deltas=true</code>, <code>deltas</code> gives each change and <code>across_gap</code> marks a change that spans a gap.</td>
+</tr>
+<tr>
+<td><code>gap</code></td>
+<td><code>from_ms</code>, <code>to_ms</code> and <code>reason</code> (<code>late</code> or <code>failed</code>).</td>
+</tr>
+<tr>
+<td><code>footer</code></td>
+<td><code>taken</code>, <code>failed</code>, <code>decimations</code>, <code>backoffs</code>, <code>sampling_ns</code>, <code>max_sample_ns</code>, <code>kept</code>, <code>unobserved</code>, and the query's <code>outcome</code>.</td>
+</tr>
+</tbody>
+</table>
+<p>Samples name operators only. They keep no SQL text, literals, column names or
+dataset locations, whatever <code>SQL_HISTORY_PLAN_DETAILS</code> says.</p>
 <h3 id="draining">Draining<a class="headerlink" href="#draining" title="Permanent link">&para;</a></h3>
 <p>On SIGTERM (or Ctrl+C) a node drains before it stops:</p>
 <ul>
