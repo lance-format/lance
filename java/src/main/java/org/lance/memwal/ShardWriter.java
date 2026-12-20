@@ -24,6 +24,7 @@ import org.apache.arrow.util.Preconditions;
 import org.apache.arrow.vector.ipc.ArrowReader;
 
 import java.io.Closeable;
+import java.io.IOException;
 import java.util.Collections;
 import java.util.List;
 
@@ -175,6 +176,37 @@ public class ShardWriter implements Closeable {
   }
 
   private native LsmScanner nativeLsmScanner(List<ShardSnapshot> shardSnapshots);
+
+  /**
+   * Publish this shard's pending MemTable writes as SSTables and keep the writer open.
+   *
+   * <p>This freezes the active MemTable if it has data and waits for the SSTables outstanding at
+   * that point to be recorded in the shard manifest. Concurrent writes can continue while this call
+   * waits. An LSM reader using a fresh shard snapshot can see the published data. Ordinary dataset
+   * scans read the base table.
+   *
+   * <pre>{@code
+   * writer.put(reader);
+   * writer.flush();
+   * }</pre>
+   *
+   * @throws IllegalArgumentException if this writer is closed or runs in WAL-only mode
+   * @throws IOException if an I/O error prevents the flush
+   * @throws RuntimeException if the writer has been fenced or publication fails permanently
+   */
+  public void flush() throws IOException {
+    long fence;
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeShardWriterHandle != 0, "ShardWriter is closed");
+      fence = nativeFreezeActive();
+    }
+    // The fence owns its wait state. In particular, close can stop publication retries.
+    awaitNativeFlush(fence);
+  }
+
+  private native long nativeFreezeActive() throws IOException;
+
+  private static native void awaitNativeFlush(long fence) throws IOException;
 
   /**
    * Flush pending data and close the writer, releasing native resources. If the writer is already
