@@ -206,6 +206,53 @@ pub(super) async fn finish_built_manifest(
     Ok(())
 }
 
+/// Prepare a freshly built manifest for publication in both regular and
+/// detached commit loops.
+///
+/// The step order is observable because it decides which error is reported
+/// first and later steps inspect mutations made by earlier ones.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn prepare_manifest_for_commit(
+    dataset: &Table,
+    manifest: &mut Manifest,
+    indices: &mut [IndexMetadata],
+    version: u64,
+    recompute_stats: bool,
+    attempt_operation: &Operation,
+    frag_reuse_operation: &Operation,
+    read_snapshot: ReadSnapshot<'_>,
+    index_hook: Option<&dyn CommitIndexHook>,
+) -> Result<()> {
+    manifest.version = version;
+
+    migrate_manifest(dataset, manifest, recompute_stats).await?;
+
+    // Validate before the fragment-id check to preserve legacy migration
+    // diagnostics. Finalization repeats this at the manifest write boundary.
+    fix_schema(manifest)?;
+    validate_non_reusable_field_id_transition(&dataset.manifest, manifest, attempt_operation)?;
+    lance_table::format::storage_contract::check_manifest_storage_version_for_commit(manifest)?;
+    check_fragment_ids(manifest)?;
+
+    // Runs after the coverage derivation and can replace a fragment bitmap
+    // while keeping its UUID, so anything it narrowed loses its position.
+    Box::pin(async {
+        let recovered =
+            finalize_index_coverage(dataset, attempt_operation, indices, index_hook).await?;
+        Transaction::withdraw_coverage_invalidated_after_build(indices, &recovered, version)?;
+        validate_frag_reuse_history(
+            frag_reuse_operation,
+            dataset,
+            read_snapshot,
+            manifest,
+            indices,
+        )
+        .await?;
+        validate_new_segments(index_hook, dataset, attempt_operation, manifest, indices).await
+    })
+    .await
+}
+
 /// Step one of a commit attempt (`Transaction::prepare_indices`): the index
 /// list as read from the manifest current at this attempt, and the prepared
 /// list an in-place column rewrite has already withdrawn or pruned. For such
@@ -1392,8 +1439,6 @@ async fn commit_transaction_inner(
             }
         };
 
-        manifest.version = target_version;
-
         let previous_writer_version = &dataset.manifest.writer_version;
         // The versions of Lance prior to when we started writing the writer version
         // sometimes wrote incorrect `Fragment.physical_rows` values, so we should
@@ -1401,55 +1446,20 @@ async fn commit_transaction_inner(
         // See: https://github.com/lance-format/lance/issues/1531
         let recompute_stats = previous_writer_version.is_none();
 
-        migrate_manifest(&dataset, &mut manifest, recompute_stats).await?;
-
-        fix_schema(&mut manifest)?;
-        validate_non_reusable_field_id_transition(
-            &dataset.manifest,
-            &manifest,
-            &attempt_transaction.operation,
-        )?;
-
-        lance_table::format::storage_contract::check_manifest_storage_version_for_commit(
+        prepare_manifest_for_commit(
+            &dataset,
             &mut manifest,
-        )?;
-        check_fragment_ids(&manifest)?;
-
-        // Runs after the coverage derivation and can replace a fragment bitmap
-        // while keeping its UUID, so anything it narrowed loses its position.
-        Box::pin(async {
-            let recovered = finalize_index_coverage(
-                &dataset,
-                &attempt_transaction.operation,
-                &mut indices,
-                hooks.index,
-            )
-            .await?;
-            Transaction::withdraw_coverage_invalidated_after_build(
-                &mut indices,
-                &recovered,
-                target_version,
-            )?;
-            validate_frag_reuse_history(
-                &transaction.operation,
-                &dataset,
-                ReadSnapshot::Loaded {
-                    dataset: &read_version_dataset,
-                    indices: read_version_indices.as_slice(),
-                },
-                &manifest,
-                &indices,
-            )
-            .await?;
-            validate_new_segments(
-                hooks.index,
-                &dataset,
-                &attempt_transaction.operation,
-                &manifest,
-                &indices,
-            )
-            .await
-        })
+            &mut indices,
+            target_version,
+            recompute_stats,
+            &attempt_transaction.operation,
+            &transaction.operation,
+            ReadSnapshot::Loaded {
+                dataset: &read_version_dataset,
+                indices: read_version_indices.as_slice(),
+            },
+            hooks.index,
+        )
         .await?;
 
         // Try to commit the manifest
