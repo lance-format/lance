@@ -1353,6 +1353,24 @@ struct BlockSlice {
     block_start: usize,
 }
 
+// Compare the last doc of each group independently, then count in a single
+// contiguous group. The caller has already checked the last doc of group eight.
+#[inline(always)]
+fn grouped_upper_bound<const GROUP_SIZE: usize>(docs: &[u32], win_end: u32) -> usize {
+    debug_assert_eq!(docs.len(), GROUP_SIZE * 8);
+    let (groups, _) = docs.as_chunks::<GROUP_SIZE>();
+    let group = groups[..7]
+        .iter()
+        .map(|docs| usize::from(docs[GROUP_SIZE - 1] <= win_end))
+        .sum::<usize>();
+
+    group * GROUP_SIZE
+        + groups[group]
+            .iter()
+            .map(|&doc| u32::from(doc <= win_end))
+            .sum::<u32>() as usize
+}
+
 /// Decode `posting`'s current block of doc IDs and cut it to
 /// `[target, win_end]`; `prev` is the block sliced last and the end of that
 /// slice.
@@ -1389,7 +1407,23 @@ fn slice_block(
     let hi = if win_end == u32::MAX || len == 0 || doc_ids[len - 1] <= win_end {
         len
     } else {
-        lo + doc_ids[lo..].partition_point(|&doc| doc <= win_end)
+        // Docs before lo are below target, which is <= win_end. The upper
+        // bound over the entire sorted block is therefore also valid here.
+        debug_assert!(target <= win_end);
+        match len {
+            // When the lower bound is near the end, the last eight docs
+            // contain the boundary. Avoid probing the rest of the block.
+            _ if len - lo <= 8 && len >= 8 => {
+                len - 8
+                    + doc_ids[len - 8..]
+                        .iter()
+                        .map(|&doc| u32::from(doc <= win_end))
+                        .sum::<u32>() as usize
+            }
+            128 => grouped_upper_bound::<16>(doc_ids, win_end),
+            256 => grouped_upper_bound::<32>(doc_ids, win_end),
+            _ => lo + doc_ids[lo..].partition_point(|&doc| doc <= win_end),
+        }
     };
     *prev = (block_idx, hi);
     BlockSlice {
@@ -1467,6 +1501,8 @@ mod tests {
     }
 
     #[rstest]
+    #[case::short_tail(LEGACY_BLOCK_SIZE, 7)]
+    #[case::eight_docs(LEGACY_BLOCK_SIZE, 8)]
     #[case::legacy(LEGACY_BLOCK_SIZE, 9)]
     #[case::modern(MAX_POSTING_BLOCK_SIZE, LEGACY_BLOCK_SIZE)]
     fn slice_block_inclusive_bounds(#[case] block_size: usize, #[case] tail: usize) {
