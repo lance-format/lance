@@ -3022,14 +3022,14 @@ class LanceDataset(pa.dataset.Dataset):
         schema=None,
         *,
         commit_message: Optional[str] = None,
+        ignore_overlapping_columns: bool = False,
     ):
         """
         Merge another dataset into this one.
 
-        Performs a left join, where the dataset is the left side and data_obj
-        is the right side. Rows existing in the dataset but not on the left will
-        be filled with null values, unless Lance doesn't support null values for
-        some types, in which case an error will be raised.
+        Performs a left join with the dataset on the left and ``data_obj`` on
+        the right. For rows without a match, new columns are filled with nulls.
+        If a new column cannot contain nulls, the merge raises an error.
         The right-side join column must contain unique keys; null counts as a
         key, so at most one null value is allowed. Duplicate right-side keys
         raise an error.
@@ -3048,6 +3048,11 @@ class LanceDataset(pa.dataset.Dataset):
         commit_message : str, optional
             Message to store on the merge transaction. It is available in the
             transaction properties returned by :meth:`read_transaction`.
+        ignore_overlapping_columns : bool, default False
+            By default, a non-key column in ``data_obj`` with the same name as
+            a dataset column raises an error. Set this to True to keep the
+            dataset's values and add only new columns from ``data_obj``.
+            At least one new column is required.
 
         Examples
         --------
@@ -3069,15 +3074,38 @@ class LanceDataset(pa.dataset.Dataset):
         1  2  b  e
         2  3  c  f
 
+        >>> extra = pa.table({"x": [2], "y": ["other"], "score": [5]})
+        >>> dataset.merge(extra, "x", ignore_overlapping_columns=True)
+        >>> dataset.to_table(columns=["y", "score"]).to_pydict()
+        {'y': ['a', 'b', 'c'], 'score': [None, 5, None]}
+
         See Also
         --------
         LanceDataset.add_columns :
             Add new columns by computing batch-by-batch.
         """
+        if not isinstance(ignore_overlapping_columns, bool):
+            raise TypeError("ignore_overlapping_columns must be a bool")
         if right_on is None:
             right_on = left_on
 
         reader = _coerce_merge_reader(data_obj, schema)
+        if ignore_overlapping_columns:
+            left_names = set(self.schema.names)
+            right_schema = reader.schema
+            keep = [
+                i
+                for i, name in enumerate(right_schema.names)
+                if name == right_on or name not in left_names
+            ]
+            if len(keep) < len(right_schema):
+                # Project each batch before the join sizes or spills its input.
+                projected = pa.schema(
+                    [right_schema[i] for i in keep], metadata=right_schema.metadata
+                )
+                reader = pa.RecordBatchReader.from_batches(
+                    projected, (batch.select(keep) for batch in reader)
+                )
 
         self._ds.merge(reader, left_on, right_on, commit_message=commit_message)
 

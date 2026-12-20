@@ -6816,6 +6816,65 @@ def test_merge_data(tmp_path: Path):
     assert dataset.to_table() == expected
 
 
+@pytest.mark.parametrize("right_on", [None, "source_id"])
+def test_merge_ignore_overlapping_columns(tmp_path: Path, right_on):
+    left = pa.table(
+        {"id": [1, 2, 3, 4], "status": ["a", "b", None, "d"], "source_id": range(4)}
+    )
+    ds = lance.write_dataset(left, tmp_path, max_rows_per_file=2)
+    score = pa.field("score", pa.int64(), metadata={b"unit": b"points"})
+    right = pa.table(
+        {"status": [10, 20], right_on or "id": [3, 1], "tag": ["c", "a"]}
+    ).add_column(1, score, pa.array([30, 10]))
+    with pytest.raises(OSError, match="Column status exists in both sides"):
+        ds.merge(right, "id", right_on=right_on)
+    assert ds.version == 1
+
+    ds.merge(
+        right.to_reader(max_chunksize=1),
+        "id",
+        right_on=right_on,
+        ignore_overlapping_columns=True,
+        commit_message="Add scores",
+    )
+    reopened = lance.dataset(tmp_path)
+    expected = left.append_column(score, pa.array([10, None, 30, None]))
+    expected = expected.append_column("tag", pa.array(["a", None, "c", None]))
+    assert reopened.to_table().equals(expected, check_metadata=True)
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Add scores"
+    }
+
+
+@pytest.mark.parametrize(
+    "columns, message",
+    [
+        ({"status": [0], "id": [1]}, "nothing to merge"),
+        (
+            {"status": [0, 1], "id": [1, 1], "score": [3, 4]},
+            "Duplicate right-side join key",
+        ),
+        ({"status": [0], "other_id": [1], "score": [3]}, "Column id does not exist"),
+    ],
+)
+def test_merge_ignore_overlapping_columns_preserves_validation(columns, message):
+    left = pa.table({"id": [1, 2], "status": ["a", "b"]})
+    ds = lance.write_dataset(left, "memory://")
+    right = pa.table(columns)
+    with pytest.raises(OSError, match=message):
+        ds.merge(right, "id", ignore_overlapping_columns=True)
+    assert ds.version == 1
+    assert ds.to_table() == left
+
+
+def test_merge_ignore_overlapping_columns_requires_bool():
+    ds = lance.write_dataset(pa.table({"id": [1], "value": [2]}), "memory://")
+    right = pa.table({"id": [1], "value": [3], "score": [4]})
+    with pytest.raises(TypeError, match="ignore_overlapping_columns must be a bool"):
+        ds.merge(right, "id", ignore_overlapping_columns="false")
+    assert ds.version == 1
+
+
 def test_merge_from_dataset(tmp_path: Path):
     tab1 = pa.table({"a": range(100), "b": range(100)})
     ds1 = lance.write_dataset(tab1, tmp_path / "dataset1", mode="append")
