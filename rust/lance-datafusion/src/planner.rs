@@ -3965,6 +3965,39 @@ mod tests {
         assert_eq!(result.as_ref(), &BooleanArray::from(expected.to_vec()));
     }
 
+    /// `IS [NOT] DISTINCT FROM` binds tighter than `NOT`, `AND` and `OR`, so its right
+    /// operand must end before them.
+    #[rstest]
+    #[case::and("a IS DISTINCT FROM b AND c", "(a IS DISTINCT FROM b) AND c")]
+    #[case::or("a IS NOT DISTINCT FROM b OR c", "(a IS NOT DISTINCT FROM b) OR c")]
+    #[case::chain(
+        "a IS DISTINCT FROM b AND c OR b IS NOT DISTINCT FROM c AND a",
+        "((a IS DISTINCT FROM b) AND c) OR ((b IS NOT DISTINCT FROM c) AND a)"
+    )]
+    #[case::not("NOT a IS DISTINCT FROM b AND c", "(NOT (a IS DISTINCT FROM b)) AND c")]
+    #[case::literal(
+        "a IS DISTINCT FROM NULL AND x < 3",
+        "(a IS DISTINCT FROM NULL) AND x < 3"
+    )]
+    #[case::arithmetic("x IS DISTINCT FROM x + 1 AND c", "(x IS DISTINCT FROM (x + 1)) AND c")]
+    #[case::lower_case("a is distinct from b and c", "(a IS DISTINCT FROM b) AND c")]
+    fn test_distinct_from_precedence(#[case] sql: &str, #[case] grouped: &str) {
+        let planner = Planner::new(Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Boolean, true),
+            Field::new("b", DataType::Boolean, true),
+            Field::new("c", DataType::Boolean, true),
+            Field::new("x", DataType::Int32, true),
+        ])));
+        assert_eq!(
+            planner.parse_filter(sql).unwrap(),
+            planner.parse_filter(grouped).unwrap()
+        );
+        assert_eq!(
+            planner.parse_expr(sql).unwrap(),
+            planner.parse_expr(grouped).unwrap()
+        );
+    }
+
     #[test]
     fn test_sql_invert() {
         let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Boolean, true)]));
