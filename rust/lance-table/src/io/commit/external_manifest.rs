@@ -27,7 +27,7 @@ use super::{
     PrefetchedManifestTail, current_manifest_path, default_resolve_version,
     make_staging_manifest_path, read_manifest_suffix, write_version_hint,
 };
-use crate::format::{IndexMetadata, Manifest, Transaction};
+use crate::format::{IndexMetadata, Manifest, Transaction, is_detached_version};
 use crate::io::commit::{
     CommitError, CommitHandler, PredecessorIdentity, VersionTagResolver,
     default_list_manifest_locations, default_list_manifest_locations_since,
@@ -183,13 +183,18 @@ pub trait ExternalManifestStore: std::fmt::Debug + Send + Sync {
     /// Get the latest version of a dataset at the base_uri, and the path to the manifest.
     /// The path is provided as an optimization. The path is deterministic based on
     /// the version and the store should not customize it.
+    ///
+    /// Implementations must return only the latest attached version
+    /// (`!is_detached_version(version)`), returning `Ok(None)` when only detached
+    /// versions exist.
     async fn get_latest_version(&self, base_uri: &str) -> Result<Option<(u64, String)>>;
 
     /// Get the latest manifest location for a given base_uri.
     ///
     /// By default, this calls get_latest_version.  Impls should
     /// override this method if they store both the location and size
-    /// of the latest manifest.
+    /// of the latest manifest. Implementations must exclude detached versions
+    /// and return `Ok(None)` when only detached versions exist.
     async fn get_latest_manifest_location(
         &self,
         base_uri: &str,
@@ -284,7 +289,8 @@ pub trait ExternalManifestStore: std::fmt::Debug + Send + Sync {
     }
 
     /// Every committed record with version `> since` (all of them for `None`),
-    /// each a final location. Stores supporting predecessor conditions must
+    /// each a final location. Commit catch-up windows (`Some(since)`) exclude
+    /// detached versions. Stores supporting predecessor conditions must
     /// return their records with identities. Stores exposing a version tag
     /// resolver must supply the commit window (`Some(since)`). For full
     /// inventories and unmanaged stores, `None` falls back to listing storage.
@@ -794,18 +800,19 @@ impl ExternalManifestCommitHandler {
             .path;
         match object_store.head(&path).await {
             Ok(ObjectMeta { size, e_tag, .. }) => {
-                let res = self
-                    .external_manifest_store
-                    .put_if_not_exists(base_path.as_ref(), version, path.as_ref(), size, None)
-                    .await;
-                if let Err(e) = res {
-                    warn!(
-                        "could not update external manifest store during load, with error: {}",
-                        e
-                    );
+                if !is_detached_version(version) {
+                    let res = self
+                        .external_manifest_store
+                        .put_if_not_exists(base_path.as_ref(), version, path.as_ref(), size, None)
+                        .await;
+                    if let Err(e) = res {
+                        warn!(
+                            "could not update external manifest store during load, with error: {}",
+                            e
+                        );
+                    }
                 }
-                let naming_scheme =
-                    ManifestNamingScheme::detect_scheme_staging(path.filename().unwrap());
+                let naming_scheme = detect_naming_scheme_from_path(&path)?;
                 Ok(ManifestLocation {
                     version,
                     path,
@@ -894,6 +901,13 @@ impl CommitHandler for ExternalManifestCommitHandler {
 
         match location {
             Some(location) => {
+                if is_detached_version(location.version) {
+                    return Err(Error::invalid_input(format!(
+                        "External manifest store returned detached version {} as latest version for {}; \
+                         detached versions cannot be the latest version",
+                        location.version, base_path
+                    )));
+                }
                 if location.identity.is_some() {
                     return recorded_as_final(location, object_store.inner.as_ref())
                         .await
@@ -998,8 +1012,7 @@ impl CommitHandler for ExternalManifestCommitHandler {
                 .await;
         }
 
-        let naming_scheme =
-            ManifestNamingScheme::detect_scheme_staging(location.path.filename().unwrap());
+        let naming_scheme = detect_naming_scheme_from_path(&location.path)?;
 
         let size = if let Some(size) = location.size {
             size
@@ -1063,8 +1076,7 @@ impl CommitHandler for ExternalManifestCommitHandler {
                 .await;
         }
 
-        let naming_scheme =
-            ManifestNamingScheme::detect_scheme_staging(location.path.filename().unwrap());
+        let naming_scheme = detect_naming_scheme_from_path(&location.path)?;
 
         let size = if let Some(size) = location.size {
             size
@@ -1141,7 +1153,8 @@ impl CommitHandler for ExternalManifestCommitHandler {
                 .await?
             {
                 Some(mut locations) => {
-                    locations.retain(|l| l.version > since_version);
+                    locations
+                        .retain(|l| l.version > since_version && !is_detached_version(l.version));
                     locations.sort_by_key(|l| std::cmp::Reverse(l.version));
                     // A catalog ETag can predate a copy or a V1/V2 migration.
                     // Keep the newest entry first even when probes finish out of order.
@@ -1256,6 +1269,12 @@ impl CommitHandler for ExternalManifestCommitHandler {
         else {
             return Ok(None);
         };
+        if is_detached_version(version) {
+            return Err(Error::invalid_input(format!(
+                "External manifest store returned detached version {version} as latest version for {base_path}; \
+                 detached versions cannot be the latest version"
+            )));
+        }
         Ok(self
             .external_manifest_store
             .get_identity(base_path.as_ref(), version)
@@ -1497,7 +1516,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|((stored_base, _), _)| stored_base == base_uri)
+                .filter(|((stored_base, version), _)| {
+                    stored_base == base_uri && !is_detached_version(*version)
+                })
                 .max_by_key(|((_, version), _)| *version)
                 .map(|((_, version), manifest)| (*version, manifest.path.clone())))
         }
@@ -2396,6 +2417,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
+                .filter(|(version, _)| !is_detached_version(**version))
                 .max_by_key(|(version, _)| **version)
                 .map(|(version, row)| (*version, row.0.clone())))
         }
@@ -2821,5 +2843,90 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::NotSupported { .. }), "{err}");
+    }
+
+    #[tokio::test]
+    async fn detached_commit_keeps_latest_attached_and_resolves_20_digit_detached() {
+        let store = Arc::new(TestExternalManifestStore::new(false));
+        let handler = ExternalManifestCommitHandler {
+            external_manifest_store: store.clone(),
+        };
+        let objects = ObjectStore::memory();
+        let base = Path::from("dataset");
+        let v_det: u64 = 10_000_000_000_000_000_007;
+        assert!(crate::format::is_detached_version(v_det) && v_det.to_string().len() == 20);
+        for version in [1_u64, v_det] {
+            let mut m = test_manifest();
+            m.version = version;
+            handler
+                .commit(
+                    &mut m,
+                    None,
+                    &base,
+                    &objects,
+                    write_manifest_file_to_path,
+                    ManifestNamingScheme::V2,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            handler
+                .resolve_latest_location(&base, &objects)
+                .await
+                .unwrap()
+                .version,
+            1
+        );
+        let resolved = handler
+            .resolve_version_location(&base, v_det, &objects.inner)
+            .await
+            .unwrap();
+        assert_eq!(
+            (resolved.version, resolved.naming_scheme),
+            (v_det, ManifestNamingScheme::V2)
+        );
+
+        // Unfinalized staged detached manifest resolves as V2 via both entry points.
+        for (offset, with_tail) in [(2_u64, false), (4_u64, true)] {
+            let v_staged = v_det + offset;
+            let final_path = ManifestNamingScheme::V2.manifest_path(&base, v_staged);
+            let staging = make_staging_manifest_path(&final_path).unwrap();
+            objects
+                .put_payload(&staging, b"det!".as_slice().into())
+                .await
+                .unwrap();
+            store
+                .put_if_not_exists(base.as_ref(), v_staged, staging.as_ref(), 4, None)
+                .await
+                .unwrap();
+            let loc = handler
+                .resolve_version_location_with_tail(&base, v_staged, &objects, with_tail)
+                .await
+                .unwrap()
+                .0;
+            assert_eq!(
+                (loc.path, loc.naming_scheme),
+                (final_path, ManifestNamingScheme::V2)
+            );
+        }
+
+        // Unboarded detached manifest resolves as V2 without writing to the store.
+        let v_unboarded = v_det + 6;
+        let path = ManifestNamingScheme::V2.manifest_path(&base, v_unboarded);
+        objects
+            .put_payload(&path, b"det!".as_slice().into())
+            .await
+            .unwrap();
+        let loc = handler
+            .resolve_version_location(&base, v_unboarded, &objects.inner)
+            .await
+            .unwrap();
+        assert_eq!(loc.naming_scheme, ManifestNamingScheme::V2);
+        assert!(matches!(
+            store.get(base.as_ref(), v_unboarded).await,
+            Err(Error::NotFound { .. })
+        ));
     }
 }
