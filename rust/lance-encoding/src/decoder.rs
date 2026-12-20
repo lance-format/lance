@@ -4971,6 +4971,7 @@ pub struct SchedulerContext {
     name: String,
     path: Vec<u32>,
     path_names: Vec<String>,
+    fsl_dimensions: Vec<u64>,
     v20_admission: Option<Arc<V20AdmissionController>>,
 }
 
@@ -5000,6 +5001,7 @@ impl SchedulerContext {
             name: "".to_string(),
             path: Vec::new(),
             path_names: Vec::new(),
+            fsl_dimensions: Vec::new(),
             v20_admission: None,
         }
     }
@@ -5063,6 +5065,26 @@ impl SchedulerContext {
 
     pub(crate) fn pop_index(&mut self) {
         self.path.pop();
+    }
+
+    pub(crate) fn push_fsl_dimension(&mut self, dimension: u64) {
+        self.fsl_dimensions.push(dimension);
+    }
+
+    pub(crate) fn pop_fsl_dimension(&mut self) {
+        self.fsl_dimensions.pop();
+    }
+
+    pub(crate) fn fsl_depth(&self) -> usize {
+        self.fsl_dimensions.len()
+    }
+
+    /// Product of enclosing structural fixed-size-list dimensions, or `None`
+    /// if a dimension is zero or the product overflows `u64`.
+    pub(crate) fn row_group_size(&self) -> Option<u64> {
+        self.fsl_dimensions.iter().try_fold(1u64, |acc, &dim| {
+            (dim > 0).then(|| acc.checked_mul(dim)).flatten()
+        })
     }
 
     pub fn path_name(&self) -> String {

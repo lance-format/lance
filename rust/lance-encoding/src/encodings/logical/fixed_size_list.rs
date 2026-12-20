@@ -316,7 +316,10 @@ impl StructuralSchedulingJob for StructuralFixedSizeListSchedulingJob<'_> {
         let mut pending_decoders = std::mem::take(&mut self.pending_decoders);
         loop {
             // Get the child's scan lines (scheduled in terms of child struct rows)
-            let child_scan_lines = self.child.schedule_next(context)?;
+            context.push_fsl_dimension(self.dimension);
+            let child_scan_lines = self.child.schedule_next(context);
+            context.pop_fsl_dimension();
+            let child_scan_lines = child_scan_lines?;
             if child_scan_lines.is_empty() {
                 if !pending_decoders.is_empty() {
                     out.push(ScheduledScanLine {
