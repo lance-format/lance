@@ -2133,7 +2133,7 @@ mod tests {
         }
         assert_eq!(result.schema().field_names(), expected_fields);
         for name in control.schema().field_names() {
-            assert_eq!(result[&name].to_data(), control[&name].to_data(), "{name}");
+            assert_eq!(result[name].to_data(), control[name].to_data(), "{name}");
         }
     }
 
@@ -2176,7 +2176,7 @@ mod tests {
         fields.extend(appended);
         assert_eq!(result.schema().field_names(), fields);
         for name in control.schema().field_names() {
-            assert_eq!(result[&name].to_data(), control[&name].to_data(), "{name}");
+            assert_eq!(result[name].to_data(), control[name].to_data(), "{name}");
         }
     }
 
