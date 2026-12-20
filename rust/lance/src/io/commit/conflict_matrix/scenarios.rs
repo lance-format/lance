@@ -764,7 +764,11 @@ async fn stage_data_overlay(
     fragment_id: usize,
     field: &str,
 ) -> Result<Staged> {
-    let fragment = dataset.get_fragment(fragment_id).unwrap();
+    // A commit that removed the fragment leaves no cell to overlay, which the
+    // oracle's serial run reports as a pair it cannot stage.
+    let fragment = dataset.get_fragment(fragment_id).ok_or_else(|| {
+        crate::Error::invalid_input(format!("the dataset has no fragment {fragment_id}"))
+    })?;
     let last_offset = fragment.physical_rows().await? as u32 - 1;
     let overlay_schema = dataset.schema().project(&[field])?;
     let mut writer = fragment.write_overlay(&overlay_schema).await?;
