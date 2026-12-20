@@ -3048,6 +3048,342 @@ async fn budgeted_fts_bm25f_windows_preserve_native_score_bits() -> Result<()> {
 }
 
 #[tokio::test]
+async fn budgeted_fts_bm25f_multiterm_chunks_stay_within_constrained_budget() -> Result<()> {
+    use std::sync::atomic::AtomicUsize;
+
+    use datafusion_execution::memory_pool::{MemoryConsumer, MemoryLimit, MemoryReservation};
+    use lance_file::version::ConcreteFileVersion;
+
+    use crate::scalar::inverted::{
+        CombinedFieldColumn, combined_fields_score_windows_admitted_with_residual,
+        prepare_combined_fields_admitted,
+    };
+
+    #[derive(Debug)]
+    struct PeakPool {
+        inner: GreedyMemoryPool,
+        peak: AtomicUsize,
+    }
+
+    impl std::fmt::Display for PeakPool {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "PeakPool({})", self.inner)
+        }
+    }
+
+    impl PeakPool {
+        fn new(limit: usize) -> Arc<Self> {
+            Arc::new(Self {
+                inner: GreedyMemoryPool::new(limit),
+                peak: AtomicUsize::new(0),
+            })
+        }
+
+        fn reset_peak(&self) -> usize {
+            let cur = self.inner.reserved();
+            self.peak.store(cur, Ordering::SeqCst);
+            cur
+        }
+
+        fn peak(&self) -> usize {
+            self.peak.load(Ordering::SeqCst)
+        }
+    }
+
+    impl MemoryPool for PeakPool {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+
+        fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+            self.inner.grow(reservation, additional);
+            self.peak.fetch_max(self.inner.reserved(), Ordering::SeqCst);
+        }
+
+        fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+            self.inner.shrink(reservation, shrink);
+        }
+
+        fn try_grow(
+            &self,
+            reservation: &MemoryReservation,
+            additional: usize,
+        ) -> datafusion_common::Result<()> {
+            self.inner.try_grow(reservation, additional)?;
+            self.peak.fetch_max(self.inner.reserved(), Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn reserved(&self) -> usize {
+            self.inner.reserved()
+        }
+
+        fn memory_limit(&self) -> MemoryLimit {
+            self.inner.memory_limit()
+        }
+    }
+
+    const TERM_COUNT: usize = 40;
+    const ROWS: usize = 64;
+
+    let vocab: Vec<String> = (0..TERM_COUNT)
+        .map(|k| {
+            let hi = (b'b' + (k / 10) as u8) as char;
+            let lo = (b'b' + (k % 10) as u8) as char;
+            format!("q{hi}x{lo}z")
+        })
+        .collect();
+    let absent_vocab: Vec<String> = (0..TERM_COUNT)
+        .map(|k| {
+            let hi = (b'b' + (k / 10) as u8) as char;
+            let lo = (b'b' + (k % 10) as u8) as char;
+            format!("z{hi}v{lo}z")
+        })
+        .collect();
+
+    let pool_limit = 16 << 20;
+    let tracker = PeakPool::new(pool_limit);
+    let pool: Arc<dyn MemoryPool> = tracker.clone();
+    let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+    let cache = Arc::new(LanceCache::no_cache());
+    let mut object_store = ObjectStore::memory();
+    let wrapper = RequestWrapper::default();
+    let io = Arc::new(AtomicU64::new(0));
+    let counted = io.clone();
+    wrapper.policy.lock().unwrap().set_before_policy(
+        "count multiterm BM25F posting source operations",
+        Arc::new(move |_, path| {
+            if path.as_ref().contains("posting") {
+                counted.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        }),
+    );
+    object_store.apply_wrapper(&wrapper);
+    let object_store = Arc::new(object_store);
+
+    let mut columns = Vec::new();
+    for (col_idx, (name, weight)) in [("title", 1.0_f32), ("body", 2.0_f32)]
+        .into_iter()
+        .enumerate()
+    {
+        let texts: Vec<String> = (0..ROWS)
+            .map(|row| {
+                let mut words = Vec::new();
+                for (k, term) in vocab.iter().enumerate() {
+                    if !(row + k * 3 + col_idx).is_multiple_of(3) {
+                        let reps = 1 + ((row + k * 5 + col_idx * 2) % (2 + (k % 5)));
+                        words.extend(std::iter::repeat_n(term.as_str(), reps));
+                    }
+                }
+                words.extend(std::iter::repeat_n("qzxzz", (row + col_idx) % 7));
+                words.join(" ")
+            })
+            .collect();
+        let row_addrs: Vec<u64> = (0..ROWS as u64).collect();
+        let store = LanceIndexStore::with_format_version(
+            object_store.clone(),
+            name.into(),
+            cache.clone(),
+            ConcreteFileVersion::V2_2,
+        );
+        let batch = arrow_array::record_batch!(
+            ("text", Utf8, texts),
+            (lance_core::ROW_ADDR, UInt64, row_addrs)
+        )?;
+        let stream = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            stream::once(async move { Ok(batch) }),
+        ));
+        InvertedIndexBuilder::new(InvertedIndexParams::default())
+            .update(stream, &store, None)
+            .await?;
+        let store = Arc::new(store.with_payload_read_budget(memory.clone()));
+        let index = InvertedIndex::load(store, None, cache.as_ref()).await?;
+        columns.push(CombinedFieldColumn {
+            column: name.into(),
+            weight,
+            indices: vec![index],
+            stale_rows: None,
+        });
+    }
+
+    let toks_8 = Tokens::new(vocab[..8].to_vec(), DocType::Text);
+    let toks_40 = Tokens::new(vocab.clone(), DocType::Text);
+    let toks_abs_8 = Tokens::new(absent_vocab[..8].to_vec(), DocType::Text);
+    let toks_abs_40 = Tokens::new(absent_vocab.clone(), DocType::Text);
+
+    let prep_8 = prepare_combined_fields_admitted(&columns, &toks_8, &memory, None).await?;
+    let prep_40 = prepare_combined_fields_admitted(&columns, &toks_40, &memory, None).await?;
+    let prep_abs_8 = prepare_combined_fields_admitted(&columns, &toks_abs_8, &memory, None).await?;
+    let prep_abs_40 =
+        prepare_combined_fields_admitted(&columns, &toks_abs_40, &memory, None).await?;
+
+    let mask = Arc::new(RowAddrMask::all_rows());
+    let win = 0..ROWS as u64;
+    let cf_8 =
+        CombinedFieldsQuery::try_new(vocab[..8].join(" "), vec!["title".into(), "body".into()])?
+            .try_with_boosts(vec![1.0, 2.0])?
+            .with_operator(Operator::Or);
+    let cf_40 = CombinedFieldsQuery::try_new(vocab.join(" "), vec!["title".into(), "body".into()])?
+        .try_with_boosts(vec![1.0, 2.0])?
+        .with_operator(Operator::Or);
+    let cf_abs_8 = CombinedFieldsQuery::try_new(
+        absent_vocab[..8].join(" "),
+        vec!["title".into(), "body".into()],
+    )?
+    .with_operator(Operator::Or);
+    let cf_abs_40 =
+        CombinedFieldsQuery::try_new(absent_vocab.join(" "), vec!["title".into(), "body".into()])?
+            .with_operator(Operator::Or);
+
+    // Warm document lengths / address projections once.
+    let _warm = combined_fields_score_windows_admitted_with_residual(
+        &columns,
+        &prep_8,
+        &cf_8,
+        std::slice::from_ref(&win),
+        &mask,
+        &NoOpMetricsCollector,
+        &memory,
+        None,
+    )
+    .await?;
+    drop(_warm);
+
+    let base = tracker.reset_peak();
+    let abs8 = combined_fields_score_windows_admitted_with_residual(
+        &columns,
+        &prep_abs_8,
+        &cf_abs_8,
+        std::slice::from_ref(&win),
+        &mask,
+        &NoOpMetricsCollector,
+        &memory,
+        None,
+    )
+    .await?;
+    let win_res_8 = tracker.peak() - base;
+    drop(abs8);
+
+    let base = tracker.reset_peak();
+    let abs40 = combined_fields_score_windows_admitted_with_residual(
+        &columns,
+        &prep_abs_40,
+        &cf_abs_40,
+        std::slice::from_ref(&win),
+        &mask,
+        &NoOpMetricsCollector,
+        &memory,
+        None,
+    )
+    .await?;
+    let win_res_40 = tracker.peak() - base;
+    drop(abs40);
+
+    let base = tracker.reset_peak();
+    let hits8 = combined_fields_score_windows_admitted_with_residual(
+        &columns,
+        &prep_8,
+        &cf_8,
+        std::slice::from_ref(&win),
+        &mask,
+        &NoOpMetricsCollector,
+        &memory,
+        None,
+    )
+    .await?;
+    let delta_8 = tracker.peak() - base;
+    drop(hits8);
+
+    let base = tracker.reset_peak();
+    let hits40 = combined_fields_score_windows_admitted_with_residual(
+        &columns,
+        &prep_40,
+        &cf_40,
+        std::slice::from_ref(&win),
+        &mask,
+        &NoOpMetricsCollector,
+        &memory,
+        None,
+    )
+    .await?;
+    let delta_40 = tracker.peak() - base;
+    let expected_40: Vec<(u64, u32)> = hits40.rows.iter().map(|&(a, s)| (a, s.to_bits())).collect();
+    assert_eq!(expected_40.len(), ROWS);
+    drop(hits40);
+    assert_eq!(pool.reserved(), base);
+
+    let chunk_8 = delta_8.saturating_sub(win_res_8);
+    let chunk_40 = delta_40.saturating_sub(win_res_40);
+    assert!(
+        chunk_40 > 0 && chunk_40 <= chunk_8 + 4096,
+        "40-term posting chunk peak ({chunk_40} B) exceeded 8-term chunk bound ({chunk_8} B)"
+    );
+    assert!(delta_40 + 4096 < win_res_40 + 3 * chunk_40);
+
+    // Constrained budget that fits one 8-term chunk + WindowScores(40), not 40 retained postings.
+    {
+        let clamp = MemoryConsumer::new("bm25f_multiterm_clamp").register(&pool);
+        clamp
+            .try_grow((pool_limit - pool.reserved()) - (delta_40 + 4096))
+            .unwrap();
+        let clamped_hits = combined_fields_score_windows_admitted_with_residual(
+            &columns,
+            &prep_40,
+            &cf_40,
+            std::slice::from_ref(&win),
+            &mask,
+            &NoOpMetricsCollector,
+            &memory,
+            None,
+        )
+        .await?;
+        assert_eq!(
+            clamped_hits
+                .rows
+                .iter()
+                .map(|&(a, s)| (a, s.to_bits()))
+                .collect::<Vec<_>>(),
+            expected_40,
+        );
+    }
+    assert_eq!(pool.reserved(), base);
+
+    // Pre-posting-I/O refusal when remaining headroom fits WindowScores(40) + ResidentAddressProjection
+    // (`win_res_40`) + 64 bytes (< `chunk_lease`): `docs.lance` succeeds and `chunk_lease` fails BEFORE
+    // any `posting.lance` read (`io` counts `posting` paths only).
+    {
+        let clamp = MemoryConsumer::new("bm25f_multiterm_pre_io").register(&pool);
+        clamp
+            .try_grow((pool_limit - pool.reserved()) - (win_res_40 + 64))
+            .unwrap();
+        let reserved_with_clamp = pool.reserved();
+        let io_before = io.load(Ordering::Relaxed);
+        let err = combined_fields_score_windows_admitted_with_residual(
+            &columns,
+            &prep_40,
+            &cf_40,
+            std::slice::from_ref(&win),
+            &mask,
+            &NoOpMetricsCollector,
+            &memory,
+            None,
+        )
+        .await
+        .expect_err("posting chunk container admission must fail before posting I/O");
+        assert!(err.is_backpressure() || err.to_string().contains("FTS search"));
+        assert_eq!(io.load(Ordering::Relaxed), io_before);
+        assert_eq!(pool.reserved(), reserved_with_clamp);
+    }
+    assert_eq!(pool.reserved(), base);
+
+    drop((prep_abs_40, prep_abs_8, prep_40, prep_8, columns, memory));
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn budgeted_fts_phrase_pages_match_stock_v22_native_scores() -> Result<()> {
     use lance_file::version::ConcreteFileVersion;
 

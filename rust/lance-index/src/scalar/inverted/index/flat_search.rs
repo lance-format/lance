@@ -179,13 +179,27 @@ pub(super) fn phrase_matches_positions(
     slop: u32,
 ) -> bool {
     debug_assert_eq!(query_tokens.len(), document_positions.len());
+    phrase_matches_positions_by(
+        query_tokens,
+        query_groups,
+        |slot| document_positions[slot].as_slice(),
+        slop,
+    )
+}
+
+pub(super) fn phrase_matches_positions_by<'a>(
+    query_tokens: &Tokens,
+    query_groups: &[Vec<usize>],
+    positions: impl Fn(usize) -> &'a [u32],
+    slop: u32,
+) -> bool {
     let Some(first_group) = query_groups.first() else {
         return false;
     };
     // Same-position tokens are alternatives, just like the indexed posting unions.
     let mut candidates = first_group
         .iter()
-        .flat_map(|index| &document_positions[*index])
+        .flat_map(|index| positions(*index))
         .copied()
         .collect::<Vec<_>>();
     if candidates.is_empty() {
@@ -200,10 +214,7 @@ pub(super) fn phrase_matches_positions(
             return false;
         };
         let mut next_candidates = Vec::new();
-        for &position in groups[1]
-            .iter()
-            .flat_map(|index| &document_positions[*index])
-        {
+        for &position in groups[1].iter().flat_map(|index| positions(*index)) {
             let position = u64::from(position);
             if candidates.iter().any(|candidate| {
                 let least = u64::from(*candidate) + u64::from(query_delta);
