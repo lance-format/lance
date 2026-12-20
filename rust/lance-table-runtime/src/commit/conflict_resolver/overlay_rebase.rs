@@ -598,22 +598,25 @@ fn overlay_top_fields<'s>(
     overlay: &DataOverlayFile,
     schema: &'s lance_core::datatypes::Schema,
 ) -> Option<Vec<(&'s Field, usize)>> {
-    let held = overlay
-        .data_file
-        .fields
+    let fields = &overlay.data_file.fields;
+    let held = fields
         .iter()
         .copied()
         .filter(|&id| id != TOMBSTONE_FIELD_ID)
         .collect::<HashSet<_>>();
+    let has_tombstones = fields.contains(&TOMBSTONE_FIELD_ID);
     let mut tops = Vec::new();
     let mut claimed = HashSet::new();
     for top in &schema.fields {
-        let Some(position) = overlay.data_file.fields.iter().position(|&id| id == top.id) else {
+        let ids = field_ids(top);
+        // A file may list a struct's leaves without the struct itself; every
+        // field under a top-level column shares its coverage, so any held id
+        // gives the column's position.
+        let Some(position) = fields.iter().position(|id| ids.contains(id)) else {
             continue;
         };
-        let ids = field_ids(top);
-        let held_ids = ids.iter().filter(|id| held.contains(id)).count();
-        if held_ids != ids.len() {
+        // A column is staged whole: only a tombstone can have taken part of it.
+        if has_tombstones && !leaf_ids(top).iter().all(|id| held.contains(id)) {
             return None;
         }
         claimed.extend(ids);
@@ -621,6 +624,14 @@ fn overlay_top_fields<'s>(
     }
     // Every live id must belong to a whole top-level field the file holds.
     held.iter().all(|id| claimed.contains(id)).then_some(tops)
+}
+
+fn leaf_ids(field: &Field) -> Vec<i32> {
+    if field.children.is_empty() {
+        vec![field.id]
+    } else {
+        field.children.iter().flat_map(leaf_ids).collect()
+    }
 }
 
 fn retryable_rebuild_err(dataset: &Table, fragment_id: u64, reason: &str) -> Error {

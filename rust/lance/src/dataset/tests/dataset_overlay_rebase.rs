@@ -15,6 +15,7 @@ use arrow_array::types::Int32Type;
 use arrow_array::{
     ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StructArray, UInt64Array,
 };
+use arrow_schema::{DataType, Field as ArrowField};
 use futures::stream;
 use lance_core::ROW_ADDR;
 use lance_core::datatypes::Schema as LanceSchema;
@@ -602,6 +603,119 @@ async fn test_rows_deleted_by_merge_insert_are_reported() {
     assert_eq!(rebase.deleted_rows, treemap(&[addr_of(2)]));
     assert!(rebase.replaced_rows.is_empty());
     assert!(rebase.conflicting_rows.is_empty());
+}
+
+fn nested_column(a: Vec<i32>) -> ArrayRef {
+    let b = a.iter().map(|v| v * 10).collect::<Vec<_>>();
+    let field = |name| Arc::new(ArrowField::new(name, DataType::Int32, true));
+    Arc::new(StructArray::new(
+        vec![field("a"), field("b")].into(),
+        vec![
+            Arc::new(Int32Array::from(a)) as ArrayRef,
+            Arc::new(Int32Array::from(b)) as ArrayRef,
+        ],
+        None,
+    ))
+}
+
+/// An overlay file holding a whole struct column lists the struct's leaves,
+/// not the struct itself. Rebased over an ordered compaction, its values still
+/// follow the rows they were staged for, next to a plain column in the same
+/// file.
+#[rstest]
+#[case::default_format(None)]
+#[case::v2_1(Some(LanceFileVersion::V2_1))]
+#[tokio::test]
+async fn test_struct_overlay_follows_rows_through_compaction(
+    #[case] data_storage_version: Option<LanceFileVersion>,
+) {
+    let ids = (0..12).collect::<Vec<i32>>();
+    let base = RecordBatch::try_from_iter([
+        ("id", Arc::new(Int32Array::from(ids.clone())) as ArrayRef),
+        (
+            "val",
+            Arc::new(Int32Array::from(
+                ids.iter().map(|id| id * 10).collect::<Vec<_>>(),
+            )) as ArrayRef,
+        ),
+        ("nested", nested_column(ids)),
+    ])
+    .unwrap();
+    let pinned = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(base.clone())], base.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 4,
+            max_rows_per_group: 4,
+            data_storage_version,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let projection = pinned.schema().project(&["val", "nested"]).unwrap();
+    let stage = |id: i32, column: &str, values: ArrayRef| {
+        let addrs: ArrayRef = Arc::new(UInt64Array::from(vec![addr_of(id)]));
+        RecordBatch::try_from_iter_with_nullable([(ROW_ADDR, addrs, true), (column, values, true)])
+            .unwrap()
+    };
+    let mut groups = Vec::new();
+    for (fragment_id, batches) in [
+        (
+            0,
+            vec![
+                stage(1, "val", Arc::new(Int32Array::from(vec![1001]))),
+                stage(2, "nested", nested_column(vec![-2])),
+            ],
+        ),
+        (1, vec![stage(5, "nested", nested_column(vec![-5]))]),
+    ] {
+        let mut writer = pinned
+            .get_fragment(fragment_id)
+            .unwrap()
+            .write_overlay(&projection)
+            .await
+            .unwrap();
+        for batch in &batches {
+            writer.write_batch(batch).await.unwrap();
+        }
+        groups.push(writer.finish().await.unwrap().unwrap());
+    }
+    // Shift every later row: delete row 0, then compact everything.
+    let mut latest = pinned.clone();
+    latest.delete("id = 0").await.unwrap();
+    compact_all(&mut latest, false).await;
+
+    let dataset = commit_overlay(&pinned, groups, vec![]).await.unwrap();
+    let rebase = committed(&dataset).await.1.unwrap();
+    assert_eq!(rebase.rows_translated, 3);
+    assert!(rebase.conflicting_rows.is_empty());
+    let batch = dataset
+        .scan()
+        .project(&["id", "val", "nested"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let ids = batch["id"].as_primitive::<Int32Type>();
+    let vals = batch["val"].as_primitive::<Int32Type>();
+    let nested = batch["nested"].as_struct();
+    let (a, b) = (
+        nested.column(0).as_primitive::<Int32Type>(),
+        nested.column(1).as_primitive::<Int32Type>(),
+    );
+    for i in 0..batch.num_rows() {
+        let id = ids.value(i);
+        let expected_val = if id == 1 { 1001 } else { id * 10 };
+        let expected_a = match id {
+            2 => -2,
+            5 => -5,
+            _ => id,
+        };
+        assert_eq!(vals.value(i), expected_val, "val of row {id}");
+        assert_eq!(a.value(i), expected_a, "nested.a of row {id}");
+        assert_eq!(b.value(i), expected_a * 10, "nested.b of row {id}");
+    }
 }
 
 /// Dropping a child of a declared struct input changes the input: the rows
