@@ -7224,6 +7224,80 @@ mod test {
         Ok(())
     }
 
+    /// Casting a struct child inside a list leaves its siblings in the original file,
+    /// where reading them still needs the list and struct headers.
+    #[rstest]
+    #[tokio::test]
+    async fn test_cast_list_struct_child_with_siblings(
+        #[values(
+            LanceFileVersion::V2_0,
+            LanceFileVersion::V2_1,
+            LanceFileVersion::Stable
+        )]
+        data_storage_version: LanceFileVersion,
+        #[values(false, true)] large: bool,
+        #[values(false, true)] in_struct: bool,
+    ) -> Result<()> {
+        // Three rows: two items, null and one item.
+        let table = |c: ArrayRef| -> Result<RecordBatch> {
+            let d = Arc::new(StringArray::from(vec![Some("x"), None, Some("z")])) as ArrayRef;
+            let items = Arc::new(StructArray::from(RecordBatch::try_from_iter([
+                ("c", c),
+                ("d", d),
+            ])?));
+            let item = Arc::new(ArrowField::new("item", items.data_type().clone(), true));
+            let nulls = Some(vec![true, false, true].into());
+            let list: ArrayRef = if large {
+                let offsets = OffsetBuffer::from_lengths([2, 0, 1]);
+                Arc::new(arrow_array::LargeListArray::new(
+                    item, offsets, items, nulls,
+                ))
+            } else {
+                let offsets = OffsetBuffer::from_lengths([2, 0, 1]);
+                Arc::new(ListArray::new(item, offsets, items, nulls))
+            };
+            let column = if in_struct {
+                Arc::new(StructArray::from(RecordBatch::try_from_iter([(
+                    "l", list,
+                )])?))
+            } else {
+                list
+            };
+            let after = Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef;
+            Ok(RecordBatch::try_from_iter_with_nullable([
+                ("b", column, true),
+                ("after", after, true),
+            ])?)
+        };
+        let batch = table(Arc::new(Int32Array::from(vec![Some(1), None, Some(3)])))?;
+        let expected = table(Arc::new(Int64Array::from(vec![Some(1), None, Some(3)])))?;
+
+        let test_dir = TempStrDir::default();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            &test_dir,
+            Some(WriteParams {
+                data_storage_version: Some(data_storage_version),
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        let path = if in_struct { "b.l.item.c" } else { "b.item.c" };
+        dataset
+            .alter_columns(&[ColumnAlteration::new(path.into()).cast_to(DataType::Int64)])
+            .await?;
+
+        let mut dataset = Dataset::open(&test_dir).await?;
+        assert_eq!(dataset.scan().try_into_batch().await?, expected);
+        dataset.validate().await?;
+
+        let metrics = compact_files(&mut dataset, Default::default(), None).await?;
+        assert_eq!(metrics.fragments_removed, 2);
+        assert_eq!(dataset.scan().try_into_batch().await?, expected);
+        Ok(())
+    }
+
     #[rstest]
     #[tokio::test]
     async fn test_cast_nested_columns_with_swapped_names(
