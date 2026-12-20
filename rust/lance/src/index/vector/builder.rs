@@ -3193,7 +3193,6 @@ mod tests {
         batches: Vec<RecordBatch>,
         windows_read: Arc<AtomicUsize>,
         first_window_gate: Option<Arc<Notify>>,
-        second_window_started: Option<Arc<Notify>>,
     }
 
     #[lance_derive::async_trait]
@@ -3243,16 +3242,9 @@ mod tests {
             max_decoded_bytes: usize,
         ) -> Result<ShufflePartitionWindow> {
             let plan = self.plan_partition_window(start_partition_id, max_decoded_bytes)?;
-            let window_index = self.windows_read.fetch_add(1, Ordering::Relaxed);
-            if window_index == 1 {
-                if let Some(gate) = &self.second_window_started {
-                    gate.notify_one();
-                }
-            }
+            self.windows_read.fetch_add(1, Ordering::Relaxed);
             if start_partition_id == 0 {
                 if let Some(gate) = &self.first_window_gate {
-                    gate.notified().await;
-                } else if let Some(gate) = &self.second_window_started {
                     gate.notified().await;
                 }
             }
@@ -3365,13 +3357,11 @@ mod tests {
     async fn fresh_partition_build_runs_multiple_windows_end_to_end() {
         let num_partitions = 6;
         let windows_read = Arc::new(AtomicUsize::new(0));
-        let second_window_started =
-            (get_num_compute_intensive_cpus() >= 2).then(|| Arc::new(Notify::new()));
+        let first_window_gate = Arc::new(Notify::new());
         let reader = Arc::new(WindowedBatchReader {
             batches: (0..num_partitions).map(flat_partition_batch).collect(),
             windows_read: windows_read.clone(),
-            first_window_gate: None,
-            second_window_started,
+            first_window_gate: Some(first_window_gate.clone()),
         });
         let mut build_stream = build_fresh_partitions_windowed(
             reader,
@@ -3393,8 +3383,35 @@ mod tests {
         )
         .unwrap();
 
+        let expected_windows = get_num_compute_intensive_cpus().clamp(1, 2);
+        let mut ready_result = None;
+        for _ in 0..expected_windows {
+            let mut next_result = Box::pin(build_stream.try_next());
+            if let std::task::Poll::Ready(result) = futures::poll!(&mut next_result) {
+                ready_result = Some(result.unwrap());
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(windows_read.load(Ordering::Relaxed), expected_windows);
+        first_window_gate.notify_one();
+
         let mut ordered_results = OrderedPartitionResults::new(num_partitions);
         let mut merged_partition_ids = Vec::with_capacity(num_partitions);
+        if let Some(result) = ready_result {
+            if let Some(result) = result {
+                ordered_results
+                    .push(result.value.partition_id, result)
+                    .unwrap();
+            }
+        }
+        while let Some((partition_id, result)) = ordered_results.pop_next() {
+            assert!(matches!(
+                result.value.payload,
+                PartitionBuildPayload::Built(Some(_))
+            ));
+            merged_partition_ids.push(partition_id);
+        }
         while let Some(result) = build_stream.try_next().await.unwrap() {
             ordered_results
                 .push(result.value.partition_id, result)
@@ -3425,7 +3442,6 @@ mod tests {
             batches: (0..num_partitions).map(flat_partition_batch).collect(),
             windows_read: windows_read.clone(),
             first_window_gate: Some(first_window_gate.clone()),
-            second_window_started: None,
         });
         let build_partition = pipeline::build_partition_fn::<FlatIndex, FlatQuantizer>(
             DistanceType::L2,
@@ -6073,7 +6089,6 @@ mod tests {
             batches: (0..num_partitions).map(flat_partition_batch).collect(),
             windows_read: windows_read.clone(),
             first_window_gate: Some(first_window_gate.clone()),
-            second_window_started: None,
         });
 
         let active_builds = Arc::new(AtomicUsize::new(0));
