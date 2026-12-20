@@ -425,7 +425,7 @@ scans rather than being loaded into memory first.</p>
 <tr>
 <td><code>SQL_SPILL_DIR</code> / <code>SQL_SPILL_LIMIT_BYTES</code></td>
 <td>OS temp dir / 10 GiB</td>
-<td>Spill location and budget across all queries; <code>0</code> disables spilling.</td>
+<td>Spill location and budget across all queries; <code>0</code> disables spilling. Each server spills into a locked directory of its own there and removes the directories stopped servers left (see <strong>Spill directories</strong> under <a href="#enabling-sql">Enabling SQL</a>).</td>
 </tr>
 <tr>
 <td><code>SQL_INDEX_CACHE_BYTES</code> / <code>SQL_METADATA_CACHE_BYTES</code></td>
@@ -674,6 +674,28 @@ is not a filesystem hard quota: an in-progress write can temporarily exceed
 the limit. Leave disk headroom for concurrent writes and other server work.
 Setting the limit to zero disables local spilling. This budget does not govern
 the committed shared-storage outputs of <code>scales</code>.</p>
+<p><strong>Spill directories.</strong> Each server spills into a directory of its own,
+<code>lance-sql-spill-&lt;pid&gt;-&lt;16 hex digits&gt;</code> in <code>SQL_SPILL_DIR</code> (or in the OS
+temporary directory when it is unset), created when the server starts with
+mode 0700. The server holds a lock on that directory (<code>flock</code>) while it may
+spill into it; when it stops, it removes the directory if nothing can spill
+there any more, and otherwise keeps the lock until the process ends. A server
+killed while spilling cannot remove its files, but the kernel releases its
+lock however the process ends, so a directory of this name that nobody holds
+belongs to a stopped server: every server sweeps its spill directory when it
+starts, and then every 5 minutes, removing such directories while it holds
+their locks. Removal runs in the background and
+never delays startup; a directory it cannot remove is counted in
+<code>sql_spill_sweep_errors_total</code>, logged, and tried again at the next sweep.
+Several servers may share one <code>SQL_SPILL_DIR</code>: each keeps its own directory
+and its own <code>SQL_SPILL_LIMIT_BYTES</code>, and none removes a directory another
+holds. A sweep touches nothing else: no other names, no symbolic links, no
+directories of other users, and not the <code>datafusion-*</code> directories that
+servers from before this layout left directly in <code>SQL_SPILL_DIR</code> (remove
+those by hand once no older server uses the directory). Locks need a local
+file system: on one that cannot lock directories (such as NFS), a server
+warns and spills directly into <code>SQL_SPILL_DIR</code> without crash cleanup. When
+spilling is disabled, nothing is created or swept.</p>
 <h3 id="join-planning">Join planning<a class="headerlink" href="#join-planning" title="Permanent link">&para;</a></h3>
 <p>DataFusion builds each hash join's table from one input and streams the other
 through it, choosing the smaller input as the build side, and collects a small
@@ -1979,20 +2001,26 @@ object. Below the upload part size (at least 5 MiB) each is one conditional
 PUT; above it, one multipart upload of <code>ceil(bytes / part size)</code> parts. A
 reader of one output partition of a producer task makes, before its first row:</p>
 <ul>
-<li>two HEAD requests, checking the sizes of the data and index objects;</li>
-<li>two passes over the producer's whole index, each in ranged GETs of at most
-  the read chunk (8 MiB by default). The first checks the index; the second
-  finds the partition's frames as it delivers them. An index holds 16 bytes
-  plus 80 per frame of every partition of the producer task;</li>
+<li>two passes over the producer's whole index. The first fetches the index in
+  ranged GETs of at most the read chunk (8 MiB by default) and checks it; the
+  second finds the partition's frames as it delivers them, over the same
+  bytes when the index came in one GET, else by fetching it again. An index
+  holds 16 bytes plus 80 per frame of every partition of the producer task,
+  so one GET holds the index of up to about 100,000 frames;</li>
 <li>one ranged GET per read chunk of each of its own frames, for exactly their
-  bytes.</li>
+  bytes; a partition without frames reads no data.</li>
 </ul>
+<p>The first request a reader makes of each object checks the object's size
+against the committed size and pins the version it returned. Every later
+request is conditional on that version, so a reader never combines two
+versions of an object, and needs no HEAD request.</p>
 <p>A consumer partition reads every producer task, so a shuffle stage of <code>P</code>
 producer tasks read by <code>N</code> consumer partitions opens <code>P·N</code> readers, with
-<code>2·P·N</code> HEADs and at least <code>2·P·N</code> index GETs, empty partitions included. It
-fetches <code>2·N</code> times the index bytes and the data bytes once: its read
-amplification, fetched bytes over delivered bytes, is
-<code>1 + 2·N·(index bytes) / (data bytes)</code>. A read that starts over after a
+<code>P·N</code> index GETs when every index fits in one GET (at least <code>2·P·N</code>
+otherwise), empty partitions included. It fetches <code>N</code> times the index bytes
+(<code>2·N</code> times a larger index) and the data bytes once: its read amplification,
+fetched bytes over delivered bytes, is <code>1 + N·(index bytes) / (data bytes)</code>.
+A read that starts over after a
 failure opens a new reader and delivers its frames again from the first. The
 owner's head stage reads like a consumer. The owner also commits each
 manifest (a staging PUT and a rename on local storage, one conditional PUT on
@@ -3136,7 +3164,7 @@ in labels.</p>
 <tr>
 <td><code>sql_scales_io_reader_events_total{phase, event}</code></td>
 <td>counter</td>
-<td>What the readers of intermediate outputs did: <code>open</code> (opened an object), <code>empty_open</code> (for a partition without rows), <code>index_read</code> (one pass over an index), <code>frame</code> (delivered a frame), <code>restart</code> (started a read over).</td>
+<td>What the readers of intermediate outputs did: <code>open</code> (opened an object), <code>empty_open</code> (for a partition without rows), <code>index_read</code> (one pass over an index that fetched it; a second pass over an index held from the first is not counted), <code>frame</code> (delivered a frame), <code>restart</code> (started a read over).</td>
 </tr>
 <tr>
 <td><code>sql_scales_io_delivered_bytes_total{phase, delivery}</code></td>
@@ -3147,6 +3175,21 @@ in labels.</p>
 <td><code>sql_scales_attempt_io_requests_total{outcome}</code></td>
 <td>counter</td>
 <td>The intermediate storage requests of task attempts by how the attempt ended: <code>succeeded</code>, <code>failed</code> or <code>cancelled</code>.</td>
+</tr>
+<tr>
+<td><code>sql_spill_swept_directories_total</code></td>
+<td>counter</td>
+<td>Spill directories of stopped servers that this server's sweeps removed (see <strong>Spill directories</strong> under <a href="#enabling-sql">Enabling SQL</a>).</td>
+</tr>
+<tr>
+<td><code>sql_spill_swept_bytes_total</code></td>
+<td>counter</td>
+<td>Bytes of the files in the spill directories this server's sweeps removed.</td>
+</tr>
+<tr>
+<td><code>sql_spill_sweep_errors_total</code></td>
+<td>counter</td>
+<td>Spill directories or roots a sweep could not list, lock or remove; each is tried again at the next sweep.</td>
 </tr>
 </tbody>
 </table>
