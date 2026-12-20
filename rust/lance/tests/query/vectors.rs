@@ -21,8 +21,13 @@ fn date_as_i32(date: &str) -> i32 {
     (parsed_date - unix_epoch).num_days() as i32
 }
 
+// The vector index consumes the prefilter mask the same way whether or not
+// `value` has a BTree, so the two cases shard the dataset states.
 #[tokio::test]
-async fn test_query_prefilter_date() {
+#[rstest::rstest]
+#[case::no_value_index(None, 0)]
+#[case::value_btree(Some(IndexType::BTree), 1)]
+async fn test_query_prefilter_date(#[case] value_index: Option<IndexType>, #[case] shard: usize) {
     let batch = gen_batch()
         .col("id", array::step::<Int32Type>())
         .col(
@@ -33,7 +38,8 @@ async fn test_query_prefilter_date() {
         .into_batch_rows(RowCount::from(256))
         .unwrap();
     DatasetTestCases::from_data(batch)
-        .with_index_types("value", [None, Some(IndexType::BTree)])
+        .with_shard(shard, 2)
+        .with_index_types("value", [value_index])
         .with_index_types(
             "vec",
             [
