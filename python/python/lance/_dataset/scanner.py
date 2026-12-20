@@ -557,6 +557,16 @@ def _coerce_query_vector(
     ):
         dim = len(first)
         if (
+            type(query) is list
+            and not is_int8_target
+            and dim > 0
+            and all(type(row) is list and len(row) == dim for row in query)
+        ):
+            # Build the list array directly instead of converting each row twice.
+            return pa.array(
+                query, type=pa.list_(query_float_type), from_pandas=True
+            ), dim
+        if (
             _check_for_numpy(query)
             and type(query) is np.ndarray
             and query.ndim == 2

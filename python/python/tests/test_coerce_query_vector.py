@@ -72,6 +72,18 @@ def test_coerce_numpy_batch_owns_values(contiguous, dtype):
     assert query.equals(pa.array([[2, 3], [1, None]], type=pa.list_(pa.float32())))
 
 
+@pytest.mark.parametrize("target", [pa.float32(), pa.float64()])
+def test_list_batch_matches_individual_queries(target):
+    rows = [[1, 2.5, None], [0.0, float("nan"), 1.0 + 2**-24]]
+    query, dim = _coerce_query_vector(rows, target_element_type=target)
+
+    assert dim == 3
+    assert query.type == pa.list_(target)
+    for vector, row in zip(query, rows):
+        expected, _ = _coerce_query_vector(row, target_element_type=target)
+        assert vector.values.equals(expected)
+
+
 def test_float64_batch_matches_individual_queries_with_strict_numpy_errors():
     matrix = np.array([[1e100, 1e-80], [-1e100, 1.0 + 2**-24]], dtype=np.float64)
     with np.errstate(all="raise"):
