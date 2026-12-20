@@ -441,7 +441,7 @@ impl DocSet {
         let idf_scale = idf(length, self.len()) * (K1 + 1.0);
         let mut max_score = f32::MIN;
         for (i, (doc_id, freq)) in doc_ids.zip(freqs).enumerate() {
-            let doc_norm = K1 * (1.0 - B + B * self.num_tokens(*doc_id) as f32 / avgdl);
+            let doc_norm = bm25_length_norm(self.num_tokens(*doc_id) as f32, avgdl);
             let freq = *freq as f32;
             let score = freq / (freq + doc_norm);
             if score > max_score {
