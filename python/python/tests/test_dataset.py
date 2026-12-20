@@ -6401,6 +6401,27 @@ def _substrait_aggregate(table, sql):
     return Plan.from_json(json.dumps(plan)).encode()
 
 
+@pytest.mark.parametrize("saved_max", [False, True])
+def test_to_batches_forwards_substrait_aggregate(tmp_path, saved_max):
+    data = pa.table({"x": [4, 5, 6]})
+    ds = lance.write_dataset(data, tmp_path, max_rows_per_file=2)
+    total = _substrait_aggregate(data, "SELECT sum(x) AS value FROM source")
+    if saved_max:
+        maximum = _substrait_aggregate(data, "SELECT max(x) AS value FROM source")
+        ds = lance.dataset(
+            ds.uri, default_scan_options={"substrait_aggregate": maximum}
+        )
+        assert pa.Table.from_batches(ds.to_batches()).to_pylist() == [{"value": 6}]
+    else:
+        assert pa.Table.from_batches(ds.to_batches()).equals(data)
+
+    expected = ds.scanner(substrait_aggregate=total).to_table()
+    assert expected.to_pylist() == [{"value": 15}]
+    assert pa.Table.from_batches(ds.to_batches(substrait_aggregate=total)).equals(
+        expected
+    )
+
+
 @pytest.fixture
 def aggregate_split_data(tmp_path):
     data = pa.table(

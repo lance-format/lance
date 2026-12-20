@@ -2252,12 +2252,15 @@ class LanceDataset(pa.dataset.Dataset):
         row_addr_allowlist: Optional[bytes] = None,
         row_addr_blocklist: Optional[bytes] = None,
         fragment_slices: Optional[Iterable[FragmentSlice]] = None,
+        substrait_aggregate: Optional[bytes] = None,
         **kwargs,
     ) -> Iterator[pa.RecordBatch]:
         """Read the dataset as materialized record batches.
 
         Parameters
         ----------
+        substrait_aggregate : bytes, optional
+            Serialized aggregate plan to pass to :py:meth:`~LanceDataset.scanner`.
         **kwargs : dict, optional
             Arguments for :py:meth:`~LanceDataset.scanner`.
 
@@ -2300,6 +2303,7 @@ class LanceDataset(pa.dataset.Dataset):
             row_addr_allowlist=row_addr_allowlist,
             row_addr_blocklist=row_addr_blocklist,
             fragment_slices=fragment_slices,
+            substrait_aggregate=substrait_aggregate,
         ).to_batches()
 
     def sample(
