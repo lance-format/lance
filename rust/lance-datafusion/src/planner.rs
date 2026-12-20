@@ -2848,6 +2848,34 @@ mod tests {
     #[case::decimal_in("coalesce(d IN (0.06, 0.055), FALSE)", vec![Some(true), Some(false), Some(false), Some(false), Some(false)])]
     #[case::decimal_nullif("nullif(d = 0.06, FALSE)", vec![Some(true), None, None, None, None])]
     #[case::int_string("coalesce(i = '2', FALSE)", vec![Some(false), Some(true), Some(false), Some(false), Some(false)])]
+    #[case::large_integer(
+        "coalesce(big = 9007199254740992.0, FALSE)",
+        vec![Some(true), Some(false), Some(false), Some(false), Some(false)]
+    )]
+    #[case::large_integer_case(
+        "coalesce(CASE WHEN big = 9007199254740992.0 THEN TRUE ELSE FALSE END, FALSE)",
+        vec![Some(true), Some(false), Some(false), Some(false), Some(false)]
+    )]
+    #[case::large_integer_cast_sum(
+        "coalesce(big = CAST(9007199254740992 AS DOUBLE) + 0.0, FALSE)",
+        vec![Some(true), Some(false), Some(false), Some(false), Some(false)]
+    )]
+    #[case::large_integer_sum_cast(
+        "coalesce(big = TRY_CAST(9007199254740991 + 1 AS DOUBLE), FALSE)",
+        vec![Some(true), Some(false), Some(false), Some(false), Some(false)]
+    )]
+    #[case::not_distinct_cast(
+        "coalesce(big IS NOT DISTINCT FROM CAST(9007199254740992 AS DOUBLE), FALSE)",
+        vec![Some(true), Some(false), Some(false), Some(false), Some(false)]
+    )]
+    #[case::distinct_sum(
+        "coalesce(9007199254740992.0 + 0.0 IS DISTINCT FROM big, FALSE)",
+        vec![Some(false), Some(true), Some(true), Some(true), Some(true)]
+    )]
+    #[case::explicit_column_cast(
+        "coalesce(CAST(big AS DOUBLE) = 9007199254740992.0, FALSE)",
+        vec![Some(true), Some(true), Some(false), Some(false), Some(false)]
+    )]
     #[case::date_string("coalesce(dt = '2024-01-02', FALSE)", vec![Some(false), Some(true), Some(false), Some(false), Some(false)])]
     #[case::date_string_compared("(dt = '2024-01-02') = TRUE", vec![Some(false), Some(true), Some(false), Some(false), Some(false)])]
     #[case::timestamp_string("coalesce(ts > '2024-01-01T12:00:00Z', FALSE)", vec![Some(false), Some(true), Some(false), Some(true), Some(false)])]
@@ -2882,6 +2910,16 @@ mod tests {
         const HOUR_US: i64 = 3_600_000_000;
         let ts0 = DAY as i64 * 24 * HOUR_US;
         let columns: Vec<(&str, ArrayRef)> = vec![
+            (
+                "big",
+                Arc::new(Int64Array::from(vec![
+                    Some(9007199254740992),
+                    Some(9007199254740993),
+                    Some(9007199254740994),
+                    None,
+                    Some(0),
+                ])),
+            ),
             (
                 "d",
                 Arc::new(
