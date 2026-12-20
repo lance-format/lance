@@ -802,10 +802,8 @@ metadata: a segment naming a removed fragment either reaches its rows through
 the fragment reuse history or loses that coverage. So neither a removal nor a
 compaction conflicts with building an index, whether or not the compaction
 records a transition, and this does not depend on what else the removing
-operation contains. A data file written into a committed fragment still
-conflicts with that fragment's removal, which destroys the written cells, and
-an `AdjustIndexCoverage` still requires each committed fragment it adds to
-exist.
+operation contains. An `AdjustIndexCoverage` still requires each committed
+fragment it adds to exist.
 
 After such a race, an index can hold two segments whose coverage overlaps once
 the history is applied: one built late over a compacted source, and one built
@@ -814,6 +812,32 @@ covers it directly rather than translating another segment's coverage through
 the history, so the overlap never returns a row twice. Apply does not prune the
 overlap; dropping the superseded segment is the index maintenance's concern,
 and it only ever loses coverage; it is never a conflict.
+
+### Column Writes and Removed Fragments
+
+A column write (`AddDataFile` targeting a committed fragment) conflicts with
+a concurrent removal of that fragment. If the write commits first, the
+removal would discard the newly written cells.
+
+If the removal commits first, the column writer may instead rebase over it
+when all of the following hold:
+
+- The fragment existed at the writer's read version and is now absent. The
+  removing operation used `RemoveFragment` with `data_unchanged` set to false
+  and inserted no rows.
+- No intervening commit moved rows out of the fragment. A compaction or a
+  row-moving update must still conflict, even if a later delete removed the
+  remaining rows.
+- No step of the pending operation needs the fragment independently of the
+  column write. For example, `AddOverlays` and `AssertCellsUnchanged` still
+  require the fragments they target, as does `AdjustIndexCoverage` for each
+  fragment it adds.
+
+To rebase, omit the `AddDataFile` and `TombstoneFieldData` actions targeting
+the deleted fragment and remove its selection from each
+`RefreshRowVersionMetadata`. Omit a refresh left with no selections. Keep
+the writes and selections for other fragments. All other conflict checks
+still apply.
 
 ### Isolation
 
