@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use arrow_array::FixedSizeListArray;
+use arrow_array::{Array, FixedSizeListArray};
 use arrow_schema::SchemaRef;
 use arrow_schema::SortOptions;
 use datafusion::physical_expr::expressions::Column;
@@ -475,6 +475,12 @@ impl LsmVectorSearchPlanner {
                 "minimum_nprobes ({minimum_nprobes}) must not exceed maximum_nprobes ({maximum_nprobes})"
             )));
         }
+        if query_vector.is_empty() {
+            return Err(Error::invalid_input(
+                "query vector must have non-zero length".to_string(),
+            ));
+        }
+        super::validate_query_non_null(query_vector)?;
 
         let sources = self.collector.collect_uncompacted().await?;
         validate_projection_names(projection, &self.base_schema, &[DISTANCE_COLUMN])?;
@@ -483,7 +489,7 @@ impl LsmVectorSearchPlanner {
         // multiple for blocked sources.
         let overfetch_factor = super::validate_overfetch_factor(overfetch_factor)?;
 
-        if sources.is_empty() {
+        if sources.is_empty() || eligible_fsl_mask(query_vector, self.distance_type)?.is_some() {
             return self.empty_plan(projection);
         }
 
@@ -753,7 +759,8 @@ impl LsmVectorSearchPlanner {
                     // the scanner happens to reconcile.
                     scanner.use_index(false);
                 }
-                scale_distance(scanner.create_plan().await?, scale)
+                let plan = wrap_knn_vector_distance_exec(scanner.create_plan().await?)?;
+                scale_distance(plan, scale)
             }
             LsmDataSource::SsTable { path, .. } => {
                 let dataset = open_sstable(
@@ -864,7 +871,9 @@ impl LsmVectorSearchPlanner {
                 // Boxed for the reason the scan planner's arm gives: a
                 // generation resolves its own schema before scanning, and
                 // the inlined future is too deep for the `Send` proof.
-                let plan = scale_distance(Box::pin(scanner.create_plan()).await?, scale)?;
+                let raw_plan =
+                    wrap_knn_vector_distance_exec(Box::pin(scanner.create_plan()).await?)?;
+                let plan = scale_distance(raw_plan, scale)?;
                 generation.reconcile_above(plan, &above)
             }
             LsmDataSource::ActiveMemTable {
@@ -989,6 +998,10 @@ fn single_query_array(query_vector: &FixedSizeListArray) -> arrow_array::ArrayRe
         std::sync::Arc::new(query_vector.clone()) as arrow_array::ArrayRef
     }
 }
+
+mod eligibility;
+pub use eligibility::eligible_fsl_mask;
+use eligibility::wrap_knn_vector_distance_exec;
 
 #[cfg(test)]
 mod tests {

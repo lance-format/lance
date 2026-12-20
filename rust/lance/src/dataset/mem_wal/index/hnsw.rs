@@ -41,7 +41,10 @@ use lance_linalg::distance::DistanceType;
 use object_store::path::Path;
 use prost::Message;
 
-use super::super::hnsw::{ArrowFixedSizeListVectorStore, BuildParams, HnswGraph, SearchParams};
+use super::super::hnsw::{
+    ArrowFixedSizeListVectorStore, BuildParams, HnswGraph, SearchParams,
+    count_f32_fsl_eligible_rows, is_f32_slice_eligible, validate_f32_fsl_batch,
+};
 use super::super::memtable::batch_store::StoredBatch;
 use super::plugin::{
     FlushContext, FlushOutcome, GenerationWrite, MemIndex, MemIndexBuildContext, MemIndexPlugin,
@@ -274,8 +277,11 @@ impl HnswMemIndex {
 
     /// Insert vectors from multiple batches.
     pub fn insert_batches(&self, batches: &[StoredBatch]) -> Result<()> {
-        let mut combined_range: Option<std::ops::Range<u32>> = None;
-        let mut state: Option<&HnswState> = None;
+        // Pre-validate every batch in the slice (schema, type, dimension, and
+        // aggregate store capacity) before mutating `storage` so a malformed
+        // later batch never leaves `storage.committed_len() > graph.indexed_len()`.
+        let mut validated: Vec<(&FixedSizeListArray, u64)> = Vec::with_capacity(batches.len());
+        let mut expected_dim: Option<usize> = self.state.get().map(|s| s.storage.dim());
 
         for stored in batches {
             let (col_idx, _) = stored
@@ -306,30 +312,77 @@ impl HnswMemIndex {
                     fsl_ref.values().data_type()
                 )));
             }
-            // Null-vector rows (e.g. tombstones) are skipped inside
-            // `append_batch`; an all-null batch yields an empty range, handled
-            // by the `id_range.is_empty()` continue below.
             let dim = fsl_ref.value_length() as usize;
-            let current_state = match state {
-                Some(state) => {
-                    if state.storage.dim() != dim {
-                        return Err(Error::invalid_input(format!(
-                            "HNSW index column '{}' dimension changed: expected {}, got {}",
-                            self.column_name(),
-                            state.storage.dim(),
-                            dim
-                        )));
-                    }
-                    state
+            match expected_dim {
+                Some(existing_dim) if existing_dim != dim => {
+                    return Err(Error::invalid_input(format!(
+                        "HNSW index column '{}' dimension changed: expected {}, got {}",
+                        self.column_name(),
+                        existing_dim,
+                        dim
+                    )));
                 }
-                None => self.ensure_state(dim)?,
-            };
-            state = Some(current_state);
+                Some(_) => {}
+                None => {
+                    if dim == 0 {
+                        return Err(Error::invalid_input(
+                            "dim must be greater than 0".to_string(),
+                        ));
+                    }
+                    expected_dim = Some(dim);
+                }
+            }
+            validated.push((fsl_ref, stored.row_offset));
+        }
 
-            let vectors = Arc::new(fsl_ref.clone());
-            let id_range = current_state
+        let Some(dim) = expected_dim else {
+            return Ok(());
+        };
+        if validated.is_empty() {
+            return Ok(());
+        }
+
+        let mut total_raw_non_null_rows = 0usize;
+        let mut raw_non_empty_batches = 0usize;
+        let mut raw_overflow = false;
+        for &(fsl_ref, _) in &validated {
+            let non_null = validate_f32_fsl_batch(fsl_ref, dim)?;
+            if non_null > 0 {
+                match total_raw_non_null_rows.checked_add(non_null) {
+                    Some(sum) => total_raw_non_null_rows = sum,
+                    None => raw_overflow = true,
+                }
+                raw_non_empty_batches += 1;
+            }
+        }
+
+        let current_state = self.ensure_state(dim)?;
+        if raw_overflow
+            || !current_state
                 .storage
-                .append_batch(vectors, stored.row_offset)?;
+                .fits_upper_bound(total_raw_non_null_rows, raw_non_empty_batches)
+        {
+            let mut total_eligible_rows = 0usize;
+            let mut total_eligible_batches = 0usize;
+            for &(fsl_ref, _) in &validated {
+                let eligible = count_f32_fsl_eligible_rows(fsl_ref, dim, self.distance_type)?;
+                if eligible > 0 {
+                    total_eligible_rows =
+                        total_eligible_rows.checked_add(eligible).ok_or_else(|| {
+                            Error::internal("HNSW batch eligible vector count overflow".to_string())
+                        })?;
+                    total_eligible_batches += 1;
+                }
+            }
+            current_state
+                .storage
+                .check_capacity(total_eligible_rows, total_eligible_batches)?;
+        }
+
+        let mut combined_range: Option<std::ops::Range<u32>> = None;
+        for (fsl_ref, row_offset) in validated {
+            let vectors = Arc::new(fsl_ref.clone());
+            let id_range = current_state.storage.append_batch(vectors, row_offset)?;
             if id_range.is_empty() {
                 continue;
             }
@@ -350,9 +403,9 @@ impl HnswMemIndex {
             }
         }
 
-        if let (Some(state), Some(id_range)) = (state, combined_range) {
-            let snapshot = state.storage.snapshot();
-            state.graph.insert_batch(id_range, &snapshot)?;
+        if let Some(id_range) = combined_range {
+            let snapshot = current_state.storage.snapshot();
+            current_state.graph.insert_batch(id_range, &snapshot)?;
         }
         Ok(())
     }
@@ -381,6 +434,18 @@ impl HnswMemIndex {
         if query.null_count() > 0 {
             return Err(Error::invalid_input("HNSW query vector must not be null"));
         }
+        let query_values = query.value(0);
+        if query_values.null_count() > 0 {
+            return Err(Error::invalid_input(
+                "HNSW query vector values must not be null",
+            ));
+        }
+        let Some(query_values) = query_values.as_primitive_opt::<Float32Type>() else {
+            return Err(Error::invalid_input(format!(
+                "HNSW query must contain Float32 values, got {:?}",
+                query_values.data_type()
+            )));
+        };
         let Some(state) = self.state.get() else {
             return Ok(Vec::new());
         };
@@ -391,13 +456,9 @@ impl HnswMemIndex {
                 query.value_length()
             )));
         }
-        let query_values = query.value(0);
-        let Some(query_values) = query_values.as_primitive_opt::<Float32Type>() else {
-            return Err(Error::invalid_input(format!(
-                "HNSW query must contain Float32 values, got {:?}",
-                query_values.data_type()
-            )));
-        };
+        if !is_f32_slice_eligible(query_values.values(), self.distance_type) {
+            return Ok(Vec::new());
+        }
 
         let ef_actual = ef.unwrap_or(k.max(DEFAULT_SEARCH_EF)).max(k);
         let snapshot = state.storage.snapshot();
@@ -1647,5 +1708,354 @@ mod tests {
                 && !ids.contains(&8),
             "null-vector rows must never appear in flushed HNSW results: {ids:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_index_nonfinite_child_null_and_cosine_zero_flush_and_coverage_gaps() {
+        use crate::Dataset;
+        use crate::dataset::mem_wal::index::IndexStore;
+        use crate::dataset::mem_wal::manifest::ShardManifestStore;
+        use crate::dataset::mem_wal::memtable::MemTable;
+        use crate::dataset::mem_wal::memtable::flush::MemTableFlusher;
+        use crate::index::{DatasetIndexExt, IndexScanStatisticsOptions};
+        use futures::TryStreamExt;
+        use lance_io::object_store::{ObjectStore, ObjectStoreParams};
+        use uuid::Uuid;
+
+        for metric in [DistanceType::L2, DistanceType::Cosine, DistanceType::Dot] {
+            let dim = 4usize;
+            let temp_dir = tempfile::tempdir().unwrap();
+            let base_uri = format!("file://{}", temp_dir.path().display());
+            let (store, base_path) = ObjectStore::from_uri_and_params(
+                Default::default(),
+                &base_uri,
+                &ObjectStoreParams::default(),
+            )
+            .await
+            .unwrap();
+
+            let shard_id = Uuid::new_v4();
+            let manifest_store = Arc::new(ShardManifestStore::new(
+                store.clone(),
+                &base_path,
+                "",
+                shard_id,
+                2,
+            ));
+            let (epoch, _manifest) = manifest_store.claim_epoch(0).await.unwrap();
+
+            let make_batch = |ids: &[i32], rows: Vec<Option<[Option<f32>; 4]>>| {
+                let vectors =
+                    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(rows, dim as i32);
+                let schema = Arc::new(ArrowSchema::new(vec![
+                    Field::new("id", DataType::Int32, false),
+                    Field::new("vector", vectors.data_type().clone(), true),
+                ]));
+                RecordBatch::try_new(
+                    schema,
+                    vec![
+                        Arc::new(arrow_array::Int32Array::from_iter_values(
+                            ids.iter().copied(),
+                        )),
+                        Arc::new(vectors),
+                    ],
+                )
+                .unwrap()
+            };
+
+            // Batch 1 starts with non-finite / zero / child-null rows at id=0..5 (entry-point region)
+            // plus 64 finite rows so parallel Rayon HNSW build + SQ8 flush both run at non-trivial degree.
+            let mut b1_ids = vec![0, 1, 2, 3, 4, 5, 6];
+            let mut b1_vecs: Vec<Option<[Option<f32>; 4]>> = vec![
+                Some([Some(f32::NEG_INFINITY); 4]), // id 0: -inf (Cosine panic repro on main)
+                Some([Some(f32::INFINITY); 4]),     // id 1: +inf (L2 SQ8 null JSON repro on main)
+                Some([Some(f32::NAN), Some(1.0), Some(1.0), Some(1.0)]), // id 2: partial NaN
+                Some([Some(0.0); 4]), // id 3: zero (eligible under L2/Dot, skipped under Cosine)
+                Some([Some(3.0), None, Some(4.0), Some(0.0)]), // id 4: child null (eligible under Cosine -> [0.6, 0, 0.8, 0], skipped under L2/Dot)
+                None,                                          // id 5: outer null
+                Some([None, None, None, None]), // id 6: all-child-null (skipped on all metrics)
+            ];
+            for i in 0..64 {
+                b1_ids.push(100 + i);
+                let base = 1.0 + i as f32 * 0.1;
+                b1_vecs.push(Some([Some(base), Some(base * 0.5), Some(1.0), Some(0.25)]));
+            }
+            let batch1 = make_batch(&b1_ids, b1_vecs);
+
+            // Batch 2 is 100% ineligible (NaN / +inf / outer null).
+            let batch2 = make_batch(
+                &[200, 201, 202],
+                vec![
+                    Some([Some(f32::NAN); 4]),
+                    Some([Some(f32::INFINITY); 4]),
+                    None,
+                ],
+            );
+
+            // Batch 3 has exact target [10.0, 0.0, 0.0, 0.0] at id=301 after a leading -inf row.
+            let batch3 = make_batch(
+                &[300, 301],
+                vec![
+                    Some([Some(f32::NEG_INFINITY), Some(1.0), Some(0.0), Some(0.0)]),
+                    Some([Some(10.0), Some(0.0), Some(0.0), Some(0.0)]),
+                ],
+            );
+
+            let schema = batch1.schema();
+            let lance_schema = lance_core::datatypes::Schema::try_from(schema.as_ref()).unwrap();
+            let specs = vec![MemIndexSpec::hnsw("vec_idx", 1, "vector", metric)];
+
+            let mut memtable = MemTable::new(schema, 1, vec![0]).unwrap();
+            memtable.set_indexes(IndexStore::from_specs(&specs, &lance_schema, 256, 8).unwrap());
+            memtable.insert(batch1).await.unwrap();
+            memtable.insert(batch2).await.unwrap();
+            let durable = memtable.insert(batch3).await.unwrap() + 1;
+
+            let result = MemTableFlusher::new(
+                store,
+                base_path,
+                base_uri.clone(),
+                "",
+                shard_id,
+                manifest_store,
+            )
+            .flush_with_indexes(&memtable, epoch, &specs, 1, durable)
+            .await
+            .unwrap();
+
+            let generation = Dataset::open(&format!(
+                "{}/_mem_wal/{}/{}",
+                base_uri.trim_end_matches('/'),
+                shard_id,
+                result.sstable.path
+            ))
+            .await
+            .unwrap();
+
+            // 1. All 76 rows remain intact in SSTable data storage.
+            assert_eq!(generation.count_rows(None).await.unwrap(), 76);
+
+            // 2. Flushed `IVF_HNSW_SQ` vector search on the untouched flushed SSTable succeeds
+            // without SQ metadata JSON errors and never returns NaN/±inf/outer-null rows,
+            // while honoring Cosine vs L2/Dot child-null parity.
+            let query_child = Float32Array::from(vec![3.0_f32, 0.0, 4.0, 0.0]);
+            let mut scanner = generation.scan();
+            scanner
+                .project(&["id"])
+                .unwrap()
+                .nearest("vector", &query_child, 76)
+                .unwrap()
+                .ef(76)
+                .use_index(true)
+                .fast_search();
+            let batches: Vec<RecordBatch> = scanner
+                .try_into_stream()
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let ids: Vec<i32> = batches
+                .iter()
+                .flat_map(|b| {
+                    b.column_by_name("id")
+                        .unwrap()
+                        .as_primitive::<arrow_array::types::Int32Type>()
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            for forbidden in [0, 1, 2, 5, 6, 200, 201, 202, 300] {
+                assert!(
+                    !ids.contains(&forbidden),
+                    "metric={metric:?}: ineligible row id={forbidden} leaked into SSTable index: {ids:?}"
+                );
+            }
+            assert!(
+                ids.contains(&301),
+                "metric={metric:?}: finite row 301 missing"
+            );
+            if metric == DistanceType::Cosine {
+                assert!(
+                    ids.contains(&4),
+                    "Cosine must retain child-null row id=4 matching normalize_fsl/coverage_gaps"
+                );
+                assert!(!ids.contains(&3), "Cosine must exclude zero-norm row id=3");
+            } else {
+                assert!(
+                    !ids.contains(&4),
+                    "metric={metric:?} must exclude child-null row id=4"
+                );
+                assert!(
+                    ids.contains(&3),
+                    "metric={metric:?} must retain all-zero finite row id=3"
+                );
+            }
+
+            // 3. Persist the inferred `VectorIndexDetails` from `load_indices()` and run
+            // `index_scan_statistics` with `with_coverage_gaps(true)` to prove `missing_live_rows == Some(0)`
+            // (100% row-eligibility parity with `coverage_gaps::eligible_live_rows` across all 3 metrics).
+            let inferred = (*generation.load_indices().await.unwrap()).clone();
+            let read_version = generation.manifest.version;
+            let with_details = Dataset::commit(
+                crate::dataset::WriteDestination::Dataset(Arc::new(generation)),
+                crate::dataset::transaction::Operation::CreateIndex {
+                    new_indices: inferred.clone(),
+                    removed_indices: inferred,
+                },
+                Some(read_version),
+                None,
+                None,
+                Arc::new(Default::default()),
+                false,
+            )
+            .await
+            .unwrap();
+            let stats = with_details
+                .index_scan_statistics(
+                    "vec_idx",
+                    IndexScanStatisticsOptions::default()
+                        .with_segment_stats(true)
+                        .with_coverage_gaps(true),
+                )
+                .await
+                .unwrap();
+            let coverage = stats.coverage.expect("coverage must be populated");
+            assert_eq!(
+                coverage.missing_live_rows,
+                Some(0),
+                "metric={metric:?}: flushed SSTable HNSW coverage disagreed with coverage_gaps: {:?}",
+                coverage
+            );
+            assert_eq!(
+                stats.segments[0]
+                    .ivf
+                    .as_ref()
+                    .map(|ivf| ivf.indexed_vector_entries),
+                Some(66),
+                "metric={metric:?}: expected exactly 66 eligible vectors stored in flushed SSTable"
+            );
+        }
+    }
+
+    #[test]
+    fn test_insert_batches_prevalidation_atomicity_and_search_query_validation() {
+        let index = HnswMemIndex::with_capacity(
+            1,
+            "vector".to_string(),
+            DistanceType::Cosine,
+            mem_wal_hnsw_default(),
+            8,
+            4,
+        );
+
+        let good_vec = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            [Some([Some(1.0), Some(0.0)]), Some([Some(0.0), Some(1.0)])],
+            2,
+        );
+        let good_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "vector",
+            good_vec.data_type().clone(),
+            true,
+        )]));
+        let good_batch = StoredBatch::new(
+            RecordBatch::try_new(good_schema, vec![Arc::new(good_vec)]).unwrap(),
+            0,
+            0,
+        );
+
+        let wrong_dim_vec = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            [Some([Some(1.0), Some(0.0), Some(0.0)])],
+            3,
+        );
+        let wrong_dim_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "vector",
+            wrong_dim_vec.data_type().clone(),
+            true,
+        )]));
+        let wrong_dim_batch = StoredBatch::new(
+            RecordBatch::try_new(wrong_dim_schema, vec![Arc::new(wrong_dim_vec)]).unwrap(),
+            2,
+            1,
+        );
+
+        // Second batch fails validation -> batch 0 must NOT have mutated storage!
+        let err = index
+            .insert_batches(&[good_batch.clone(), wrong_dim_batch])
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }));
+        assert!(
+            index.state.get().is_none(),
+            "failed prevalidation must not initialize or partially populate HnswState"
+        );
+
+        // Insert good_batch cleanly, then test capacity-overflow batch pair atomicity.
+        index
+            .insert_batches(std::slice::from_ref(&good_batch))
+            .unwrap();
+        assert_eq!(index.state.get().unwrap().storage.committed_len(), 2);
+        assert_eq!(index.state.get().unwrap().graph.indexed_len(), 2);
+
+        let big_vec = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            (0..6).map(|i| Some([Some(1.0 + i as f32), Some(1.0)])),
+            2,
+        );
+        let big_batch_1 = StoredBatch::new(
+            RecordBatch::try_new(
+                good_batch.data.schema(),
+                vec![Arc::new(big_vec.slice(0, 4))],
+            )
+            .unwrap(),
+            2,
+            1,
+        );
+        let big_batch_2 = StoredBatch::new(
+            RecordBatch::try_new(
+                good_batch.data.schema(),
+                vec![Arc::new(big_vec.slice(2, 4))],
+            )
+            .unwrap(),
+            6,
+            2,
+        );
+        // Remaining row capacity is 6, but big_batch_1 (4) + big_batch_2 (4) = 8 > 6:
+        // neither batch may commit to storage.
+        assert!(index.insert_batches(&[big_batch_1, big_batch_2]).is_err());
+        assert_eq!(index.state.get().unwrap().storage.committed_len(), 2);
+        assert_eq!(index.state.get().unwrap().graph.indexed_len(), 2);
+
+        // Query validation on HnswMemIndex::search:
+        // 1. Outer null -> InvalidInput
+        let outer_null_q = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            [None::<[Option<f32>; 2]>],
+            2,
+        );
+        assert!(matches!(
+            index.search(&outer_null_q, 2, None, 10),
+            Err(Error::InvalidInput { .. })
+        ));
+        // 2. Child null -> InvalidInput
+        let child_null_q = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            [Some([Some(1.0), None])],
+            2,
+        );
+        assert!(matches!(
+            index.search(&child_null_q, 2, None, 10),
+            Err(Error::InvalidInput { .. })
+        ));
+        // 3. Non-finite (NaN / ±inf) and Cosine zero-norm -> Ok(empty)
+        for bad_q in [
+            [f32::NAN, 1.0],
+            [f32::INFINITY, 1.0],
+            [f32::NEG_INFINITY, 1.0],
+            [0.0, 0.0],
+        ] {
+            let q = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                [Some([Some(bad_q[0]), Some(bad_q[1])])],
+                2,
+            );
+            assert!(index.search(&q, 2, None, 10).unwrap().is_empty());
+        }
     }
 }

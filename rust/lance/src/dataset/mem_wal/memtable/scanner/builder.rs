@@ -69,6 +69,7 @@ impl VectorQuery {
     pub(crate) fn mem_query(&self) -> Result<VectorMemQuery> {
         use arrow_array::cast::AsArray;
 
+        crate::dataset::mem_wal::scanner::validate_query_non_null(self.query_vector.as_ref())?;
         let vector = match self.query_vector.as_fixed_size_list_opt() {
             Some(vectors) => vectors.clone(),
             None => {

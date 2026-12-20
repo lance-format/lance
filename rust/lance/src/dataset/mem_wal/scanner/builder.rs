@@ -134,6 +134,7 @@ fn vector_dim(schema: &arrow_schema::Schema, column: &str) -> Result<i32> {
 /// `dim`, as the vector planner expects. A pre-built single-row FSL passes
 /// through unchanged. The query length must match the column dimension.
 fn key_to_fsl(key: &dyn Array, dim: i32) -> Result<FixedSizeListArray> {
+    super::validate_query_non_null(key)?;
     if let Some(fsl) = key.as_any().downcast_ref::<FixedSizeListArray>() {
         // The LSM cross-source merge assumes a single query vector; a multi-row
         // FSL would otherwise flow through and silently produce wrong results.
