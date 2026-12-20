@@ -56,6 +56,8 @@ use crate::io::exec::filtered_read::FilteredReadExec;
 use crate::io::exec::filtered_read::FilteredReadOptions;
 use crate::session::Session;
 
+pub mod mem_wal;
+
 pub use crate::dataset::write::seeds::collect_write_seeds;
 pub use crate::index::append::SeedHarvester;
 pub use crate::index::frag_reuse_with_stable_row_ids::is_hidden_by_frag_reuse;

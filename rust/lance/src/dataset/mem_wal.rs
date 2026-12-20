@@ -55,10 +55,11 @@ pub mod observer;
 pub(crate) mod reconcile;
 pub mod scanner;
 pub mod sharding;
-#[cfg(test)]
-pub(crate) mod test_util;
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub mod test_util;
 pub mod util;
-mod wal;
+pub(crate) mod wal;
 pub mod write;
 
 use std::sync::Arc;

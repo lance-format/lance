@@ -23,14 +23,14 @@ use crate::blob::{BlobArrayBuilder, BlobFieldOptions, blob_field_with_options};
 use crate::dataset::mem_wal::index::{IndexStore, MemIndexSpec};
 use crate::dataset::mem_wal::manifest::ShardManifestStore;
 
-pub(super) async fn create_local_store() -> (Arc<ObjectStore>, Path, String, TempDir) {
+pub async fn create_local_store() -> (Arc<ObjectStore>, Path, String, TempDir) {
     let temp_dir = tempfile::tempdir().unwrap();
     let uri = format!("file://{}", temp_dir.path().display());
     let (store, path) = ObjectStore::from_uri(&uri).await.unwrap();
     (store, path, uri, temp_dir)
 }
 
-pub(super) fn create_blob_v2_batch(start_id: i32, values: &[BlobTestValue]) -> RecordBatch {
+pub fn create_blob_v2_batch(start_id: i32, values: &[BlobTestValue]) -> RecordBatch {
     let field = blob_field_with_options(
         "blob",
         true,
@@ -77,14 +77,14 @@ pub(super) fn create_blob_v2_batch(start_id: i32, values: &[BlobTestValue]) -> R
     .unwrap()
 }
 
-pub(super) enum BlobTestValue {
+pub enum BlobTestValue {
     Bytes(Vec<u8>),
     Uri(String),
     Empty,
     Null,
 }
 
-pub(super) async fn blob_sidecars(store: &ObjectStore, data_dir: &Path) -> Vec<Path> {
+pub async fn blob_sidecars(store: &ObjectStore, data_dir: &Path) -> Vec<Path> {
     use futures::TryStreamExt;
 
     let mut paths = store
@@ -102,7 +102,7 @@ pub(super) async fn blob_sidecars(store: &ObjectStore, data_dir: &Path) -> Vec<P
 
 /// Base schema with `id` marked as the unenforced primary key (delete needs
 /// a PK). `name` is nullable so a tombstone can null it.
-pub(super) fn create_pk_test_schema() -> Arc<ArrowSchema> {
+pub fn create_pk_test_schema() -> Arc<ArrowSchema> {
     let mut id_metadata = std::collections::HashMap::new();
     id_metadata.insert(
         "lance-schema:unenforced-primary-key".to_string(),
@@ -117,7 +117,7 @@ pub(super) fn create_pk_test_schema() -> Arc<ArrowSchema> {
 
 /// [`create_pk_test_schema`] with a non-nullable `name` — the shape that
 /// used to make `delete` fail.
-pub(super) fn create_strict_pk_test_schema() -> Arc<ArrowSchema> {
+pub fn create_strict_pk_test_schema() -> Arc<ArrowSchema> {
     let fields: Vec<Field> = create_pk_test_schema()
         .fields()
         .iter()
@@ -126,7 +126,7 @@ pub(super) fn create_strict_pk_test_schema() -> Arc<ArrowSchema> {
     Arc::new(ArrowSchema::new(fields))
 }
 
-pub(super) fn id_only_keys(ids: &[i32]) -> RecordBatch {
+pub fn id_only_keys(ids: &[i32]) -> RecordBatch {
     RecordBatch::try_new(
         Arc::new(ArrowSchema::new(vec![Field::new(
             "id",
@@ -140,7 +140,7 @@ pub(super) fn id_only_keys(ids: &[i32]) -> RecordBatch {
 
 /// A caller-shaped batch that declares `name` nullable and carries a null —
 /// legal Arrow, illegal against a base table that declares it non-nullable.
-pub(super) fn null_name_batch() -> RecordBatch {
+pub fn null_name_batch() -> RecordBatch {
     RecordBatch::try_new(
         Arc::new(ArrowSchema::new(vec![
             Field::new("id", DataType::Int32, false),
@@ -159,7 +159,7 @@ pub(super) fn null_name_batch() -> RecordBatch {
 /// with an optional filter. Mirrors how a query reads a WAL table after a
 /// flush — the path the wallop fuzz exercised when it caught a deleted row
 /// resurfacing.
-pub(super) async fn read_sstable_ids_via_lsm(
+pub async fn read_sstable_ids_via_lsm(
     writer: &ShardWriter,
     schema: Arc<ArrowSchema>,
     base_uri: &str,
@@ -184,7 +184,7 @@ pub(super) async fn read_sstable_ids_via_lsm(
 }
 
 /// The ids a read of the writer's in-memory memtables returns.
-pub(super) async fn read_memtable_ids_via_lsm(
+pub async fn read_memtable_ids_via_lsm(
     writer: &ShardWriter,
     schema: Arc<ArrowSchema>,
     base_uri: &str,
@@ -204,7 +204,7 @@ pub(super) async fn read_memtable_ids_via_lsm(
     scan_ids(scanner, filter).await
 }
 
-pub(super) async fn scan_ids(
+pub async fn scan_ids(
     mut scanner: crate::dataset::mem_wal::scanner::LsmScanner,
     filter: Option<&str>,
 ) -> Vec<i32> {
@@ -234,7 +234,7 @@ pub(super) async fn scan_ids(
     ids
 }
 
-pub(super) fn flush_test_config(shard_id: Uuid) -> ShardWriterConfig {
+pub fn flush_test_config(shard_id: Uuid) -> ShardWriterConfig {
     ShardWriterConfig {
         shard_id,
         durable_write: false,
@@ -243,14 +243,14 @@ pub(super) fn flush_test_config(shard_id: Uuid) -> ShardWriterConfig {
     }
 }
 
-pub(super) fn create_test_schema() -> Arc<ArrowSchema> {
+pub fn create_test_schema() -> Arc<ArrowSchema> {
     Arc::new(ArrowSchema::new(vec![
         Field::new("id", DataType::Int32, false),
         Field::new("name", DataType::Utf8, true),
     ]))
 }
 
-pub(super) fn create_test_batch(
+pub fn create_test_batch(
     schema: &ArrowSchema,
     start_id: i32,
     num_rows: usize,
@@ -269,7 +269,7 @@ pub(super) fn create_test_batch(
     .unwrap()
 }
 
-pub(super) fn wal_only_config(shard_id: Uuid) -> ShardWriterConfig {
+pub fn wal_only_config(shard_id: Uuid) -> ShardWriterConfig {
     ShardWriterConfig {
         shard_id,
         shard_spec_id: 0,
@@ -282,7 +282,7 @@ pub(super) fn wal_only_config(shard_id: Uuid) -> ShardWriterConfig {
     }
 }
 
-pub(super) fn memtable_config_with_pk(shard_id: Uuid) -> ShardWriterConfig {
+pub fn memtable_config_with_pk(shard_id: Uuid) -> ShardWriterConfig {
     ShardWriterConfig {
         shard_id,
         shard_spec_id: 0,
@@ -295,7 +295,7 @@ pub(super) fn memtable_config_with_pk(shard_id: Uuid) -> ShardWriterConfig {
     }
 }
 
-pub(super) fn schema_with_pk() -> Arc<ArrowSchema> {
+pub fn schema_with_pk() -> Arc<ArrowSchema> {
     use arrow_schema::Field;
     // Mark `id` as the unenforced primary key.
     let pk_meta: std::collections::HashMap<String, String> = [(
@@ -312,7 +312,7 @@ pub(super) fn schema_with_pk() -> Arc<ArrowSchema> {
 }
 
 /// Rows in SSTables after a fresh writer replays the WAL and closes.
-pub(super) async fn rows_after_reopen(
+pub async fn rows_after_reopen(
     store: &Arc<ObjectStore>,
     base_path: &Path,
     shard_id: Uuid,
@@ -342,13 +342,13 @@ pub(super) async fn rows_after_reopen(
         .sum()
 }
 
-pub(super) const COVERED_TEST_ROW_CAP: usize = 16;
+pub const COVERED_TEST_ROW_CAP: usize = 16;
 
 /// Durable writes so `put` returns only once the row is indexed and
 /// WAL-durable. Both fence tests tear the background tasks down before
 /// freezing, and a freeze still owing an index apply or a WAL append
 /// would dispatch onto a closed channel and poison the writer.
-pub(super) fn freeze_fence_test_config(shard_id: Uuid) -> ShardWriterConfig {
+pub fn freeze_fence_test_config(shard_id: Uuid) -> ShardWriterConfig {
     ShardWriterConfig {
         shard_id,
         shard_spec_id: 0,
@@ -361,7 +361,7 @@ pub(super) fn freeze_fence_test_config(shard_id: Uuid) -> ShardWriterConfig {
 }
 
 /// Schema for the reservation tests: `vector` is field 1, the id 0 is `id`.
-pub(super) fn hnsw_schema(dim: i32) -> Arc<ArrowSchema> {
+pub fn hnsw_schema(dim: i32) -> Arc<ArrowSchema> {
     Arc::new(ArrowSchema::new(vec![
         Field::new("id", DataType::Int32, false),
         Field::new(
@@ -373,11 +373,11 @@ pub(super) fn hnsw_schema(dim: i32) -> Arc<ArrowSchema> {
 }
 
 /// The shard schema the reservation tests build memtables against.
-pub(super) fn test_lance_schema() -> Schema {
+pub fn test_lance_schema() -> Schema {
     Schema::try_from(hnsw_schema(8).as_ref()).unwrap()
 }
 
-pub(super) fn hnsw_specs() -> Vec<MemIndexSpec> {
+pub fn hnsw_specs() -> Vec<MemIndexSpec> {
     vec![MemIndexSpec::hnsw(
         "vec_idx",
         1,
@@ -388,7 +388,7 @@ pub(super) fn hnsw_specs() -> Vec<MemIndexSpec> {
 
 /// What the configured indexes owe before a single row arrives — the figure
 /// `open` validates against, computed the way the memtable will build them.
-pub(super) fn reserved_index_bytes(config: &ShardWriterConfig, specs: &[MemIndexSpec]) -> usize {
+pub fn reserved_index_bytes(config: &ShardWriterConfig, specs: &[MemIndexSpec]) -> usize {
     IndexStore::from_specs(
         specs,
         &test_lance_schema(),
@@ -403,8 +403,8 @@ pub(super) fn reserved_index_bytes(config: &ShardWriterConfig, specs: &[MemIndex
 /// A controller that admits every write but refuses every freeze — the shape
 /// a pod-wide controller takes once the tier its flushes land in is full.
 #[derive(Debug)]
-pub(super) struct FreezeBlocker {
-    pub(super) blocked: std::sync::atomic::AtomicBool,
+pub struct FreezeBlocker {
+    pub blocked: std::sync::atomic::AtomicBool,
 }
 
 #[lance_derive::async_trait]

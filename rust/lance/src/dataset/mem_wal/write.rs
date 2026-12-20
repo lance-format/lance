@@ -18,11 +18,9 @@ pub mod stats;
 pub mod tasks;
 pub(super) mod writer;
 
-#[cfg(test)]
-mod test_support;
-
-#[cfg(test)]
-mod tests;
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub mod test_support;
 
 pub use backpressure::{
     BackpressureController, BackpressureStats, BackpressureStatsSnapshot, BackpressureWaitGuard,

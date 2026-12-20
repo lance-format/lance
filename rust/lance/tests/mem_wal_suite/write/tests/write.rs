@@ -11,9 +11,10 @@ use lance_core::Error;
 use rstest::rstest;
 use uuid::Uuid;
 
-use super::super::test_support::*;
-use super::super::{ShardWriter, ShardWriterConfig, WriteBatchBuffer};
-use crate::dataset::mem_wal::index::MemIndexSpec;
+use lance::dataset::mem_wal::write::test_support::*;
+use lance::dataset::mem_wal::write::{ShardWriter, ShardWriterConfig, WriteBatchBuffer};
+use lance::dataset::mem_wal::index::MemIndexSpec;
+use lance::utils::test::internals::mem_wal::IndexStoreInternals;
 
 #[test]
 fn test_write_buffer_byte_limit() {
@@ -466,7 +467,7 @@ async fn test_replace_index_configs_reaches_the_next_memtable() {
 /// couldn't see the data at all.
 #[tokio::test]
 async fn test_sstable_is_indexed() {
-    use crate::index::DatasetIndexExt;
+    use lance::index::DatasetIndexExt;
 
     let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
     let schema = create_test_schema();
@@ -514,7 +515,7 @@ async fn test_sstable_is_indexed() {
     );
 
     // The SSTable must carry the BTree index built during flush.
-    let dataset = crate::Dataset::open(&gen_uri).await.unwrap();
+    let dataset = lance::Dataset::open(&gen_uri).await.unwrap();
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1, "SSTable should have one index");
     assert_eq!(indices[0].name, "id_idx");
@@ -524,7 +525,7 @@ async fn test_sstable_is_indexed() {
     scan.filter("id = 5").unwrap();
     scan.prefilter(true);
     let plan = scan.create_plan().await.unwrap();
-    crate::utils::test::assert_plan_node_equals(
+    lance::utils::test::assert_plan_node_equals(
         plan,
         "LanceRead: ...full_filter=id = Int32(5)...
 ScalarIndexQuery: query=[id = 5]@id_idx(BTree), indexed_rows=10/10",
