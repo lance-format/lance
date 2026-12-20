@@ -25,6 +25,7 @@ use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_table::{feature_flags::MANAGED_BLOBS_META_KEY, format::BasePath};
+use lance_table_runtime::blob::evacuation::pinned_paths;
 use lance_table_runtime::{
     blob::{
         BlobDescriptor, BlobDescriptorArrayBuilder, BlobRange, blob_field, locate::StoredBlob,
@@ -33,6 +34,7 @@ use lance_table_runtime::{
     fragment::FragReadConfig,
 };
 use rstest::rstest;
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::{fs, sync::Arc};
 
