@@ -2212,6 +2212,132 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admitted_index_reader_flat_lookup_projection_fallback_and_cancellation() {
+        let store = LanceIndexStore::with_format_version(
+            Arc::new(ObjectStore::memory()),
+            Path::from("flat-lookup-admitted"),
+            Arc::new(LanceCache::no_cache()),
+            ConcreteFileVersion::V2_2,
+        );
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("row_id", DataType::UInt64, false),
+            Field::new("tokens", DataType::UInt32, false),
+        ]));
+        let row_ids: Vec<u64> = (0..1024_u64).map(|i| 10_000 + i).collect();
+        let tokens: Vec<u32> = (0..1024_u32).map(|i| i * 3 + 1).collect();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt64Array::from(row_ids)),
+                Arc::new(arrow_array::UInt32Array::from(tokens.clone())),
+            ],
+        )
+        .unwrap();
+        let mut writer = store.new_index_file("docs.lance", schema).await.unwrap();
+        writer.write_record_batch(batch).await.unwrap();
+        writer.finish().await.unwrap();
+
+        // 1. Ordinary unbudgeted store falls back through `admit_flat_index_ranges -> Ok(None)`.
+        let ordinary = store.open_index_file("docs.lance").await.unwrap();
+        let fallback = ordinary
+            .read_range(10..15, Some(&["tokens"]))
+            .await
+            .unwrap();
+        assert_eq!(fallback.num_columns(), 1);
+        assert_eq!(
+            fallback
+                .column(0)
+                .as_primitive::<arrow_array::types::UInt32Type>()
+                .values(),
+            &tokens[10..15]
+        );
+
+        // 2. Admitted `CurrentIndexReader` creates per-lookup flat-range reservations, enforces
+        //    matching ranges & projection, retains leases on output slices, and releases on cancel.
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+        let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+        let admitted_store = store.clone().with_payload_read_budget(memory);
+        let reader = admitted_store.open_index_file("docs.lance").await.unwrap();
+        let open_reserved = pool.reserved();
+        assert!(open_reserved > 0);
+
+        let range_batch = reader.read_range(10..20, Some(&["tokens"])).await.unwrap();
+        assert_eq!(range_batch.num_columns(), 1);
+        assert_eq!(
+            range_batch
+                .column(0)
+                .as_primitive::<arrow_array::types::UInt32Type>()
+                .values(),
+            &tokens[10..20]
+        );
+        assert!(
+            pool.reserved() > open_reserved,
+            "projected lookup must retain its flat-range decode reservation"
+        );
+        let held_slice = range_batch.column(0).slice(2, 3);
+        drop(range_batch);
+        assert!(pool.reserved() > open_reserved);
+        drop(held_slice);
+        assert_eq!(pool.reserved(), open_reserved);
+
+        let reordered = reader
+            .read_ranges(&[30..33, 5..8], Some(&["tokens"]))
+            .await
+            .unwrap();
+        let expected: Vec<u32> = tokens[30..33]
+            .iter()
+            .chain(&tokens[5..8])
+            .copied()
+            .collect();
+        assert_eq!(
+            reordered
+                .column(0)
+                .as_primitive::<arrow_array::types::UInt32Type>()
+                .values(),
+            expected.as_slice()
+        );
+        drop(reordered);
+        assert_eq!(pool.reserved(), open_reserved);
+
+        // Cancel a lookup future at its first poll and verify all temporary reservations release.
+        {
+            let mut fut = Box::pin(reader.read_ranges(&[100..200, 400..500], Some(&["tokens"])));
+            let waker = futures::task::noop_waker();
+            let mut cx = std::task::Context::from_waker(&waker);
+            let _ = fut.as_mut().poll(&mut cx);
+        }
+        drop((reader, admitted_store));
+        for _ in 0..50 {
+            if pool.reserved() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(pool.reserved(), 0);
+
+        // 3. Metadata-only budget opens the file but refuses flat-range decode before reading pages.
+        let tight_pool: Arc<dyn MemoryPool> =
+            Arc::new(GreedyMemoryPool::new(open_reserved + 8 * 1024));
+        let tight_store =
+            store.with_payload_read_budget(FtsSearchMemory::for_pool(&tight_pool).unwrap());
+        let tight_reader = tight_store.open_index_file("docs.lance").await.unwrap();
+        // Reserve all remaining free bytes so decode workspace admission fails cleanly.
+        let drain =
+            datafusion_execution::memory_pool::MemoryConsumer::new("drain").register(&tight_pool);
+        drain
+            .try_grow((open_reserved + 8 * 1024) - tight_pool.reserved() - 32)
+            .unwrap();
+        assert!(
+            tight_reader
+                .read_range(0..1024, Some(&["tokens"]))
+                .await
+                .is_err()
+        );
+        drop((drain, tight_reader, tight_store));
+        assert_eq!(tight_pool.reserved(), 0);
+    }
+
+    #[tokio::test]
     async fn binary_slices_index_reader_preserves_named_column_and_fallback() -> Result<()> {
         let tempdir = TempDir::default();
         let (_, store) = concrete_test_store(&tempdir);
