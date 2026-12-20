@@ -29,7 +29,9 @@ use lance::dataset::mem_wal::scanner::{
     LsmDataSourceCollector, LsmPointLookupPlanner, LsmVectorSearchPlanner, SsTable,
     parse_filter_expr as parse_lsm_filter_expr, write_pk_sidecar,
 };
-use lance::dataset::mem_wal::write::{MemTableStats, ShardMemory, WriteStatsSnapshot};
+use lance::dataset::mem_wal::write::{
+    MemTableStats, ShardMemory, WriteBatchBuffer, WriteResult, WriteStatsSnapshot,
+};
 use lance::dataset::mem_wal::{
     DatasetMemWalExt, FreezeFence, LsmScanner, ShardSnapshot, ShardWriter, WriterOptions,
     arrow_schema_with_field_ids, evaluate_sharding_spec_with_source_paths,
@@ -166,23 +168,12 @@ pub extern "system" fn Java_org_lance_memwal_ShardWriter_nativePut(
     mut env: JNIEnv,
     this: JObject,
     stream_addr: jlong,
+    max_bytes: jlong,
 ) {
-    ok_or_throw_without_return!(env, inner_put(&mut env, this, stream_addr));
-}
-
-fn inner_put(env: &mut JNIEnv, this: JObject, stream_addr: jlong) -> Result<()> {
-    let stream_ptr = stream_addr as *mut FFI_ArrowArrayStream;
-    let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
-    reject_java_narrow_decimals(&arrow::record_batch::RecordBatchReader::schema(&reader))?;
-    let batches: Vec<RecordBatch> = reader.collect::<std::result::Result<_, _>>()?;
-    if batches.is_empty() {
-        return Ok(());
-    }
-
-    let guard =
-        unsafe { env.get_rust_field::<_, _, BlockingShardWriter>(&this, NATIVE_SHARD_WRITER) }?;
-    block_on(guard.writer.put(batches))?;
-    Ok(())
+    ok_or_throw_without_return!(
+        env,
+        inner_write(&mut env, this, stream_addr, max_bytes, ShardWriter::put)
+    );
 }
 
 #[unsafe(no_mangle)]
@@ -190,22 +181,41 @@ pub extern "system" fn Java_org_lance_memwal_ShardWriter_nativeDelete(
     mut env: JNIEnv,
     this: JObject,
     stream_addr: jlong,
+    max_bytes: jlong,
 ) {
-    ok_or_throw_without_return!(env, inner_delete(&mut env, this, stream_addr));
+    ok_or_throw_without_return!(
+        env,
+        inner_write(&mut env, this, stream_addr, max_bytes, ShardWriter::delete)
+    );
 }
 
-fn inner_delete(env: &mut JNIEnv, this: JObject, stream_addr: jlong) -> Result<()> {
+fn inner_write(
+    env: &mut JNIEnv,
+    this: JObject,
+    stream_addr: jlong,
+    max_bytes: jlong,
+    write: impl AsyncFnOnce(&ShardWriter, Vec<RecordBatch>) -> lance::Result<WriteResult>,
+) -> Result<()> {
     let stream_ptr = stream_addr as *mut FFI_ArrowArrayStream;
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
-    reject_java_narrow_decimals(&arrow::record_batch::RecordBatchReader::schema(&reader))?;
-    let batches: Vec<RecordBatch> = reader.collect::<std::result::Result<_, _>>()?;
-    if batches.is_empty() {
-        return Ok(());
+    reject_java_narrow_decimals(&reader.schema())?;
+    let max_bytes = usize::try_from(max_bytes)
+        .map_err(|_| Error::input_error(format!("maxBytes must be positive, got {max_bytes}")))?;
+    // Do not hold the writer lock across callbacks into the Java reader.
+    let mut buffer = {
+        let guard =
+            unsafe { env.get_rust_field::<_, _, BlockingShardWriter>(&this, NATIVE_SHARD_WRITER) }?;
+        WriteBatchBuffer::new(guard.writer.config(), max_bytes)?
+    };
+    for batch in reader {
+        buffer.push_copy(&batch?)?;
     }
-
-    let guard =
-        unsafe { env.get_rust_field::<_, _, BlockingShardWriter>(&this, NATIVE_SHARD_WRITER) }?;
-    block_on(guard.writer.delete(batches))?;
+    let batches = buffer.into_batches();
+    if !batches.is_empty() {
+        let guard =
+            unsafe { env.get_rust_field::<_, _, BlockingShardWriter>(&this, NATIVE_SHARD_WRITER) }?;
+        block_on(write(&guard.writer, batches))?;
+    }
     Ok(())
 }
 

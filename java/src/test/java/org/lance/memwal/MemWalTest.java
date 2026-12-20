@@ -48,6 +48,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.nio.channels.Channels;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -463,6 +464,49 @@ public class MemWalTest {
     }
   }
 
+  private static final class CountingReader extends ArrowReader {
+    private final String[] names;
+    private int batchesRead;
+    private boolean closed;
+
+    CountingReader(BufferAllocator allocator, String... names) {
+      super(allocator);
+      this.names = names;
+    }
+
+    @Override
+    public boolean loadNextBatch() throws IOException {
+      if (batchesRead == names.length) {
+        return false;
+      }
+      String name = names[batchesRead];
+      if (name == null) {
+        throw new IOException("injected reader failure");
+      }
+      // Reuse the same vectors so retaining a borrowed batch would overwrite earlier rows.
+      VectorSchemaRoot root = getVectorSchemaRoot();
+      ((BigIntVector) root.getVector("id")).setSafe(0, ++batchesRead);
+      ((VarCharVector) root.getVector("name")).setSafe(0, name.getBytes(StandardCharsets.UTF_8));
+      root.setRowCount(1);
+      return true;
+    }
+
+    @Override
+    protected Schema readSchema() {
+      return LOOKUP_SCHEMA;
+    }
+
+    @Override
+    public long bytesRead() {
+      return 0;
+    }
+
+    @Override
+    protected void closeReadSource() {
+      closed = true;
+    }
+  }
+
   @Test
   void testShardWriterPutAndLsmScanner(@TempDir Path tempDir) throws Exception {
     String path = tempDir.resolve("base").toString();
@@ -474,11 +518,13 @@ public class MemWalTest {
               .withWriterConfigDefaults(new ShardWriterConfig().withMaxMemtableRows(1)));
 
       try (ShardWriter writer = dataset.memWalWriter(shardId);
-          VectorSchemaRoot root = lookupRoot(allocator, new long[] {1, 2}, "writer");
-          ArrowReader reader = toReader(allocator, root)) {
+          CountingReader reader = new CountingReader(allocator, "one", "two", "three")) {
         IllegalArgumentException error =
             assertThrows(IllegalArgumentException.class, () -> writer.put(reader));
         assertTrue(error.getMessage().contains("max_memtable_rows=1"));
+        assertEquals(2, reader.batchesRead);
+        assertTrue(reader.closed);
+        assertEquals(0, writer.stats().putCount());
       }
 
       ShardWriterConfig config =
@@ -487,14 +533,14 @@ public class MemWalTest {
               .withMaxWalBufferSize(1)
               .withMaxWalFlushIntervalMs(10)
               .withMaxMemtableRows(100_000)
-              .withMaxMemtableBatches(1);
+              .withMaxMemtableBatches(2);
 
       try (ShardWriter writer = dataset.memWalWriter(shardId, config)) {
         assertEquals(shardId, writer.shardId());
 
-        try (VectorSchemaRoot root = lookupRoot(allocator, new long[] {1, 2}, "writer");
-            ArrowReader reader = toReader(allocator, root)) {
+        try (CountingReader reader = new CountingReader(allocator, "writer_1", "writer_2")) {
           writer.put(reader);
+          assertTrue(reader.closed);
         }
 
         Map<Long, String> byId = Collections.emptyMap();
@@ -518,6 +564,47 @@ public class MemWalTest {
 
         MemTableStats memtableStats = writer.memtableStats();
         assertTrue(memtableStats.generation() >= 0);
+      }
+    }
+  }
+
+  @Test
+  void testShardWriterRejectsInputBeforeSubmitting(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("base").toString();
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = writeLookupDataset(allocator, path, new long[] {1, 2}, "base")) {
+      dataset.initializeMemWal(new InitializeMemWalParams());
+      try (ShardWriter writer = dataset.memWalWriter(UUID.randomUUID().toString())) {
+        String payload = "x".repeat(4096);
+        try (CountingReader reader = new CountingReader(allocator, payload, "unread")) {
+          assertThrows(IllegalArgumentException.class, () -> writer.put(reader, 0));
+          assertThrows(IllegalArgumentException.class, () -> writer.delete(reader, -1));
+          assertFalse(reader.closed);
+          assertEquals(0, reader.batchesRead);
+
+          IllegalArgumentException error =
+              assertThrows(IllegalArgumentException.class, () -> writer.put(reader, 1024));
+          assertTrue(error.getMessage().contains("max_bytes=1024"));
+          assertEquals(1, reader.batchesRead);
+          assertTrue(reader.closed);
+        }
+
+        // Each batch fits alone. Even non-key columns count toward the delete budget.
+        try (CountingReader reader = new CountingReader(allocator, payload, payload, "unread")) {
+          IllegalArgumentException error =
+              assertThrows(IllegalArgumentException.class, () -> writer.delete(reader, 6144));
+          assertTrue(error.getMessage().contains("max_bytes=6144"));
+          assertEquals(2, reader.batchesRead);
+          assertTrue(reader.closed);
+        }
+
+        try (CountingReader reader = new CountingReader(allocator, "first", null)) {
+          RuntimeException error = assertThrows(RuntimeException.class, () -> writer.put(reader));
+          assertTrue(error.getMessage().contains("injected reader failure"));
+          assertTrue(reader.closed);
+        }
+        assertEquals(0, writer.stats().putCount());
+        assertEquals(0, writer.memtableStats().rowCount());
       }
     }
   }
