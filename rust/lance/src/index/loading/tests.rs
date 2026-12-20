@@ -2496,6 +2496,95 @@ async fn test_opt_b_named_branch_recreation_checks_branch_existence() {
     );
 }
 
+#[rstest]
+#[case::retained_cache_hit(true)]
+#[case::listing_cache_hit(false)]
+#[tokio::test]
+async fn test_named_branch_recreation_rejects_warm_index_metadata_cache(
+    #[case] keep_retained: bool,
+) {
+    let test_dir = TempStrDir::default();
+    let mut main_ds = gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .into_dataset(
+            test_dir.as_str(),
+            FragmentCount::from(1),
+            FragmentRowCount::from(16),
+        )
+        .await
+        .unwrap();
+    main_ds
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            Some("id_idx".into()),
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let version = main_ds.version().version;
+    let branch_ds = main_ds
+        .create_branch("feature", version, None)
+        .await
+        .unwrap();
+    let branch_uri = branch_ds.uri().to_string();
+
+    let session = Arc::new(Session::default());
+    let mut opened = DatasetBuilder::from_uri(&branch_uri)
+        .with_session(session)
+        .load()
+        .await
+        .unwrap();
+
+    // Warm both the snapshot-retained listing and the shared index metadata cache.
+    let warmed = opened
+        .table_view()
+        .to_table()
+        .load_index_metadata()
+        .await
+        .unwrap();
+    assert!(warmed.iter().any(|idx| idx.name == "id_idx"));
+
+    if !keep_retained {
+        opened.table_state.clear_loaded_index_metadata();
+    }
+
+    // Delete and recreate branch "feature" -> incarnation changes.
+    main_ds.delete_branch("feature").await.unwrap();
+    let _recreated = main_ds
+        .create_branch("feature", version, None)
+        .await
+        .unwrap();
+
+    let err = opened
+        .table_view()
+        .to_table()
+        .load_index_metadata()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::Error::RefNotFound { .. }),
+        "deleted+recreated branch must fail ensure_branch_exists on warm cache, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("branch feature"),
+        "unexpected error message: {err}"
+    );
+
+    let err = opened
+        .index_scan_statistics_many(
+            &["id_idx".to_string()],
+            IndexScanStatisticsOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::Error::RefNotFound { .. }),
+        "index_scan_statistics_many must fail ensure_branch_exists on warm cache, got {err:?}"
+    );
+}
+
 #[tokio::test]
 async fn test_opt_c2_merge_existing_index_segments_persists_both_metadata_size_hints() {
     use arrow_array::FixedSizeListArray;
