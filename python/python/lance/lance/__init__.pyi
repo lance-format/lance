@@ -784,6 +784,9 @@ class _Dataset:
         self, version: int | str | Tuple[Optional[str], Optional[int]]
     ) -> _Dataset: ...
     def checkout_latest(self) -> _Dataset: ...
+    def merge_appends(
+        self, source: _Dataset, after: int, request_id: str
+    ) -> _Dataset: ...
     def shallow_clone(
         self,
         target_path: str,

@@ -3395,6 +3395,23 @@ public class DatasetTest {
   }
 
   @Test
+  void testMergeBranchAppends(@TempDir Path tempDir) {
+    String uri = tempDir.resolve("main").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        Dataset main = new TestUtils.SimpleTestDataset(allocator, uri).createEmptyDataset();
+        Dataset child = main.createBranch("checked", Ref.ofMain(1));
+        Dataset reviewed = new TestUtils.SimpleTestDataset(allocator, child.uri()).write(1, 3);
+        Dataset published = main.mergeAppends(reviewed, 1, "release");
+        Dataset retry = main.mergeAppends(reviewed, 1, "release")) {
+      assertEquals(2, published.version());
+      assertEquals(2, retry.version());
+      assertEquals(3, published.countRows());
+      assertEquals(0, main.countRows());
+      assertThrows(RuntimeException.class, () -> main.mergeAppends(reviewed, 1, "overlap"));
+    }
+  }
+
+  @Test
   void testBranches(@TempDir Path tempDir) {
     String datasetPath = tempDir.resolve("testBranches").toString();
     try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {

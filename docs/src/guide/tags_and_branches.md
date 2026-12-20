@@ -224,6 +224,51 @@ The `reference` parameter works the same as for Tags (see above).
     }
     ```
 
+### Publish reviewed appends to main
+
+Use a fixed checkout of a direct child branch. The example selects versions 3
+and 4, including every ordinary append after version 2 through version 4.
+Later branch commits stay on the branch. Main keeps its own concurrent
+appends and publishes the selected rows in one new version with fresh
+fragment and row identities.
+
+=== "Python"
+
+    ```python
+    reviewed = main.checkout_version(("checked", 4))
+    published = main.merge_appends(reviewed, after=2, request_id="release-17")
+    ```
+
+=== "Rust"
+
+    ```rust
+    let reviewed = main.checkout_version(("checked", 4)).await?;
+    let published = main.merge_appends(&reviewed, 2, "release-17").await?;
+    ```
+
+=== "Java"
+
+    ```java
+    try (Dataset reviewed = main.checkout(Ref.ofBranch("checked", 4));
+         Dataset published = main.mergeAppends(reviewed, 2, "release-17")) {
+      long version = published.version();
+    }
+    ```
+
+Keep both histories from the fork, the branch and its files until retries
+finish. Coordinate cleanup separately. If the response is lost, retry with
+the same checkout, range and request ID. A replay returns the current main
+snapshot. Request IDs are shared by branches forked at the same main
+version. Within that scope, reusing an ID for different input fails.
+Overlapping an earlier publication from the same branch also fails.
+
+Both histories since the fork must contain only ordinary appends. Deletes,
+updates and rewrites require different conflict handling. Publication requires
+native write-once manifests, matching schemas and row ID policies, and
+self-contained V2 data files without blob, clustering or external lineage
+dependencies. Lance can reuse files already owned by main. It copies
+branch-owned files into main so a later branch deletion cannot remove them.
+
 ### List branches
 
 === "Python"

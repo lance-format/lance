@@ -20,6 +20,53 @@ use crate::{Dataset, Result};
 
 use super::WriteDestination;
 
+impl Dataset {
+    /// Publish reviewed appends from a direct child branch in one main version.
+    ///
+    /// The selected commits are `(after, source.version_id()]`. Both histories
+    /// since the fork must be retained and contain only ordinary appends. Main
+    /// is refreshed before publication. Use the same source checkout, range and
+    /// nonempty request ID to retry. An exact replay returns the current main
+    /// snapshot. Request IDs are shared by branches forked at the same main
+    /// version. Conflicting requests or overlapping ranges fail.
+    ///
+    /// Files already owned by main may be reused. Other supported branch
+    /// files are copied to main. Native, write-once V2 tables with self-contained
+    /// files are supported. Coordinate cleanup separately, keeping the branch,
+    /// its data and both histories until retries have finished.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # async fn publish(main: &Dataset) -> Result<Dataset> {
+    /// let reviewed = main.checkout_version(("checked", 4)).await?;
+    /// main.merge_appends(&reviewed, 2, "release-17").await
+    /// # }
+    /// ```
+    pub async fn merge_appends(&self, source: &Self, after: u64, request_id: &str) -> Result<Self> {
+        self.ensure_published()?;
+        source.ensure_published()?;
+        let mut main = self.clone();
+        let mut attempt = 1;
+        loop {
+            main.checkout_latest().await?;
+            let builder = CommitBuilder::new(Arc::new(main.clone()));
+            let budget = builder.inner.attempt_budget();
+            let (inner, hook, session) = builder.into_runtime(Some(main.version_id()), None);
+            let outcome = Box::pin(inner.execute_branch_appends(
+                source.table_view(),
+                after,
+                request_id,
+                hook.as_ref(),
+            ))
+            .await;
+            if !lance_table_runtime::commit::can_retry_on_conflict(&outcome, attempt, budget) {
+                return outcome.map(|table| Self::from_committed_table(table, session));
+            }
+            attempt += 1;
+        }
+    }
+}
+
 /// Create a new commit from a [`Transaction`].
 ///
 /// Transactions can be created using a write method like [`super::InsertBuilder::execute_uncommitted`].

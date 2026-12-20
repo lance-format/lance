@@ -2557,6 +2557,16 @@ impl Dataset {
             .map(PyStorageOptionsAccessor::new)
     }
 
+    fn merge_appends(&self, source: &Self, after: u64, request_id: &str) -> PyResult<Self> {
+        let ds = rt()
+            .block_on(None, self.ds.merge_appends(&source.ds, after, request_id))?
+            .infer_error()?;
+        Ok(Self {
+            uri: ds.uri().to_string(),
+            ds: Arc::new(ds),
+        })
+    }
+
     fn checkout_version(&self, version: Bound<PyAny>) -> PyResult<Self> {
         let reference = self.transform_ref(Some(version))?;
         self._checkout_version(reference)

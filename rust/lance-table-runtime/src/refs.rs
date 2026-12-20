@@ -31,6 +31,7 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 use uuid::Uuid;
 
+mod appends;
 mod intent;
 mod tag_listing;
 mod target;

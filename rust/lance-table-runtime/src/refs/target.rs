@@ -39,7 +39,7 @@ impl TagSnapshot {
         metadata: HashMap<String, String>,
     ) -> Result<()> {
         let target = target.into();
-        let manifest_size = self.refs.verify_tag_target(target).await?;
+        let manifest_size = self.refs.verify_publication_snapshot(target).await?;
         let contents = TagContents {
             branch: target.manifest.branch.clone(),
             version: target.manifest.version,
@@ -61,14 +61,14 @@ impl TagSnapshot {
 }
 
 impl Refs {
-    async fn verify_tag_target(&self, target: TableView<'_>) -> Result<usize> {
+    pub(super) async fn verify_publication_snapshot(&self, target: TableView<'_>) -> Result<usize> {
         let manifest = target.manifest();
         let store = &self.object_store;
         if !self.base_location.same_root(&target.refs.base_location)?
             || store.store_prefix != target.state.object_store.store_prefix
         {
             return Err(Error::invalid_input(
-                "tag target belongs to a different table",
+                "publication target belongs to a different table",
             ));
         }
         if target.state.is_manifest_view()
@@ -76,7 +76,7 @@ impl Refs {
             || is_detached_version(manifest.version)
         {
             return Err(Error::invalid_input(
-                "tag target must be a committed table version",
+                "publication target must be a committed table version",
             ));
         }
         if !self.commit_handler.is_manifest_write_once()
@@ -87,7 +87,7 @@ impl Refs {
             || manifest.transaction_file.is_none()
         {
             return Err(Error::not_supported(
-                "tag publication needs a native write-once manifest with a transaction and timestamp",
+                "publication needs a native write-once manifest with a transaction and timestamp",
             ));
         }
 
@@ -100,7 +100,7 @@ impl Refs {
         let location = self.base_location.find_branch(branch)?;
         let changed = || Error::RefConflict {
             message: format!(
-                "tag target {} changed",
+                "publication target {} changed",
                 Ref::Version(manifest.branch.clone(), Some(manifest.version))
             ),
         };

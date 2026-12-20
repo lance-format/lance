@@ -3713,6 +3713,44 @@ class LanceDataset(pa.dataset.Dataset):
             ds._uri = ds._ds.uri
         return ds
 
+    def merge_appends(
+        self, source: "LanceDataset", *, after: int, request_id: str
+    ) -> "LanceDataset":
+        """
+        Publish reviewed branch appends to main in one new version.
+
+        Select ordinary appends after `after` through the checked-out `source`
+        version, inclusive. Both histories since the fork must be append-only.
+        The source must be a direct child of this table. The returned handle
+        includes concurrent main appends. The original handles do not change.
+
+        Retry with the same nonempty `request_id`, range and checkout to get
+        the current main snapshot without repeating the append. Keep both
+        histories and the source files until retries finish. Coordinate cleanup
+        separately. Request IDs are shared by branches forked at the same main
+        version. An overlapping range or conflicting request raises an error.
+
+        Requires native write-once manifests and self-contained V2 data files.
+        Files already owned by main may be reused. Other supported files are
+        copied so the branch can be deleted after successful publication.
+
+        Examples
+        --------
+        >>> import tempfile
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> root = tempfile.TemporaryDirectory()
+        >>> main = lance.write_dataset(pa.table({"id": [0]}), root.name)
+        >>> branch = main.create_branch("checked")
+        >>> source = lance.write_dataset(pa.table({"id": [1]}), branch, mode="append")
+        >>> result = main.merge_appends(source, after=1, request_id="release-17")
+        >>> result.count_rows()
+        2
+        """
+        result = copy.copy(self)
+        result._ds = self._ds.merge_appends(source._ds, after, request_id)
+        return result
+
     def restore(self, *, commit_message: Optional[str] = None) -> None:
         """
         Restore the currently checked out version as the latest version of the dataset.

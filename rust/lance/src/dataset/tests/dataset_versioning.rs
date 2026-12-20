@@ -8145,6 +8145,139 @@ fn id_rows(start: i32, rows: u64) -> impl RecordBatchReader + Send + 'static {
         .into_reader_rows(RowCount::from(rows), BatchCount::from(1))
 }
 
+#[tokio::test]
+async fn merge_branch_appends_reads_cold_tips() {
+    MockClock::set_system_time(Duration::from_secs(1));
+    let dir = TempDir::default();
+    let uri = dir.path_str();
+    let mut main = Dataset::write(id_rows(0, 1), &uri, None).await.unwrap();
+    let mut child = main.create_branch("checked", 1, None).await.unwrap();
+    let props = HashMap::from([(
+        "payload".to_owned(),
+        "x".repeat(2 * crate::io::commit::MAX_INLINE_TRANSACTION_BYTES),
+    )]);
+    child
+        .append(
+            id_rows(1, 1),
+            Some(WriteParams {
+                transaction_properties: Some(Arc::new(props)),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    main.append(id_rows(2, 1), None).await.unwrap();
+    assert!(child.manifest.transaction_section.is_none());
+    assert!(main.manifest.transaction_section.is_some());
+
+    // Neither the external branch transaction nor the inline main
+    // transaction fits in a single tail read. Retry with a fresh session.
+    for _ in 0..2 {
+        let cold = DatasetBuilder::from_uri(&uri)
+            .with_session(Arc::new(Session::default()))
+            .with_block_size(64)
+            .load()
+            .await
+            .unwrap();
+        let source = cold.checkout_version(("checked", 2)).await.unwrap();
+        let result = cold.merge_appends(&source, 1, "review").await.unwrap();
+        assert_eq!(result.version_id(), 3);
+        assert_eq!(result.count_rows(None).await.unwrap(), 3);
+    }
+}
+
+#[tokio::test]
+async fn merge_branch_appends_pins_range_and_retries_once() {
+    MockClock::set_system_time(Duration::from_secs(1));
+    let dir = TempDir::default();
+    let uri = dir.path_str();
+    let mut main = Dataset::write(
+        id_rows(0, 1),
+        &uri,
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    main.append(id_rows(1, 1), None).await.unwrap();
+    let mut child = main.create_branch("checked", 2, None).await.unwrap();
+    child
+        .append(
+            id_rows(10, 2),
+            Some(WriteParams {
+                max_rows_per_file: 1,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    child.append(id_rows(12, 1), None).await.unwrap();
+    let reviewed = child.clone();
+    child.append(id_rows(13, 1), None).await.unwrap();
+    let stale = main.clone();
+    main.append(id_rows(5, 1), None).await.unwrap();
+
+    let (first, retry) = tokio::join!(
+        stale.merge_appends(&reviewed, 2, "release"),
+        main.merge_appends(&reviewed, 2, "release")
+    );
+    let published = first.unwrap();
+    assert_eq!(published.version_id(), 4);
+    assert_eq!(retry.unwrap().version_id(), 4);
+    let batch = published
+        .scan()
+        .with_row_id()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        batch["id"].as_primitive::<Int32Type>().values().as_ref(),
+        &[0, 1, 5, 10, 11, 12]
+    );
+    assert_eq!(
+        batch["_rowid"]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .as_ref(),
+        &[0, 1, 2, 3, 4, 5]
+    );
+    assert_eq!(main.count_rows(None).await.unwrap(), 3);
+    assert!(main.merge_appends(&child, 4, "release").await.is_err());
+    assert!(main.merge_appends(&child, 3, "overlap").await.is_err());
+    let mut next = main.merge_appends(&child, 4, "next").await.unwrap();
+    assert_eq!(next.version_id(), 5);
+    next.delete_branch("checked").await.unwrap();
+    let cold = Dataset::open(&uri).await.unwrap();
+    let batch = cold.scan().try_into_batch().await.unwrap();
+    assert_eq!(
+        batch["id"].as_primitive::<Int32Type>().values().as_ref(),
+        &[0, 1, 5, 10, 11, 12, 13]
+    );
+    next.create_branch("checked", 2, None).await.unwrap();
+    assert!(next.merge_appends(&reviewed, 2, "release").await.is_err());
+}
+
+#[rstest]
+#[tokio::test]
+async fn merge_branch_appends_rejects_mixed_history(#[values(false, true)] on_source: bool) {
+    MockClock::set_system_time(Duration::from_secs(1));
+    let dir = TempDir::default();
+    let mut main = Dataset::write(id_rows(0, 2), &dir.path_str(), None)
+        .await
+        .unwrap();
+    let mut child = main.create_branch("checked", 1, None).await.unwrap();
+    let stale = main.clone();
+    let changed = if on_source { &mut child } else { &mut main };
+    changed.append(id_rows(10, 2), None).await.unwrap();
+    changed.delete("id = 10").await.unwrap();
+    child.append(id_rows(12, 1), None).await.unwrap();
+    let err = stale.merge_appends(&child, 1, "release").await.unwrap_err();
+    assert!(err.to_string().contains("not an append"), "{err}");
+    assert_eq!(main.latest_version_id().await.unwrap(), main.version_id());
+}
+
 // Simulate a branch created before the new name validation.
 async fn create_branch_before_name_check(source: &Dataset, branch: &str) {
     source

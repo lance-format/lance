@@ -97,6 +97,17 @@ impl<'a> BranchIntent<'a> {
         result
     }
 
+    pub(super) async fn finish_publication<T>(
+        mut self,
+        publication: ManifestPublication,
+        result: Result<T>,
+    ) -> Result<T> {
+        // An ordinary I/O error or timeout can leave a manifest PUT in flight
+        // even when immediate readback found no manifest.
+        self.uncertain = publication == ManifestPublication::Unknown;
+        self.finish(result).await
+    }
+
     pub(super) async fn finish<T>(self, result: Result<T>) -> Result<T> {
         for path in self.paths {
             if self.uncertain {
@@ -140,7 +151,7 @@ impl Branches<'_> {
             branch_name: Some(branch.to_owned()),
         };
         let transaction = Transaction::new(reservation.source_version(), clone, None);
-        let mut intent = BranchIntent::acquire(self.refs, branch, Operation::Publish).await?;
+        let intent = BranchIntent::acquire(self.refs, branch, Operation::Publish).await?;
         let mut publication = ManifestPublication::NotPublished;
         let result = async {
             if &self.get(branch).await?.identifier != reservation.identifier() {
@@ -155,9 +166,6 @@ impl Branches<'_> {
                 .await
         }
         .await;
-        // An ordinary I/O error or timeout can leave a manifest PUT in flight
-        // even when immediate readback found no manifest.
-        intent.uncertain = publication == ManifestPublication::Unknown;
-        intent.finish(result).await
+        intent.finish_publication(publication, result).await
     }
 }
