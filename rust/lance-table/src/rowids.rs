@@ -329,21 +329,23 @@ impl RowIdSequence {
 
     /// Combines this row id sequence with another row id sequence.
     pub fn extend(&mut self, other: Self) {
-        // If the last element of this sequence and the first element of next
-        // sequence are ranges, we might be able to combine them into a single
-        // range.
-        if let (Some(U64Segment::Range(range1)), Some(U64Segment::Range(range2))) =
-            (self.0.last(), other.0.first())
-            && range1.end == range2.start
-        {
-            let new_range = U64Segment::Range(range1.start..range2.end);
-            self.0.pop();
-            self.0.push(new_range);
-            self.0.extend(other.0.into_iter().skip(1));
-            return;
+        let mut segments = other.0.into_iter();
+        if let Some(first) = segments.next() {
+            self.push_segment(first);
+            self.0.extend(segments);
         }
-        // TODO: add other optimizations, such as combining two RangeWithHoles.
-        self.0.extend(other.0);
+    }
+
+    // Merge only at the join, preserving segment boundaries within the input.
+    fn push_segment(&mut self, segment: U64Segment) {
+        if let (Some(U64Segment::Range(last)), U64Segment::Range(next)) =
+            (self.0.last_mut(), &segment)
+            && last.end == next.start
+        {
+            last.end = next.end;
+        } else {
+            self.0.push(segment);
+        }
     }
 
     /// The same ids, in sequence order, in the smallest wire encoding every
@@ -1037,64 +1039,42 @@ pub fn rechunk_sequences(
         ))
     };
 
-    let mut segment_offset = 0_u64;
+    let mut active: Option<segment::split::SegmentSplit> = None;
 
-    for (chunk_index, chunk_size) in chunk_sizes_vec.iter().enumerate() {
-        let chunk_size = *chunk_size;
+    for (chunk_index, &chunk_size) in chunk_sizes_vec.iter().enumerate() {
         let mut sequence = RowIdSequence(Vec::new());
-        let mut remaining = chunk_size;
+        let mut needed = chunk_size;
 
-        while remaining > 0 {
-            let remaining_in_segment = segment_iter
-                .peek()
-                .map_or(0, |segment| segment.len() as u64 - segment_offset);
-
-            // Step 1: Handle segment remaining to be empty(also empty seg) - skip and continue
-            if remaining_in_segment == 0 {
-                if segment_iter.next().is_some() {
-                    segment_offset = 0;
-                    continue;
-                } else {
-                    // No more segments available
+        while needed > 0 {
+            if active.is_none() {
+                let Some(segment) = segment_iter.next() else {
                     if allow_incomplete {
                         break;
-                    } else {
-                        return Err(too_few_segments_error(chunk_index, chunk_size, remaining));
                     }
+                    return Err(too_few_segments_error(chunk_index, chunk_size, needed));
+                };
+                let split = segment::split::SegmentSplit::open(segment);
+                if split.remaining() == 0 {
+                    continue;
                 }
+                active = Some(split);
             }
 
-            // Step 2: Handle still remaining segment based on size comparison
-            match remaining_in_segment.cmp(&remaining) {
-                std::cmp::Ordering::Greater => {
-                    // Segment is larger than remaining space - slice it
-                    let segment = segment_iter
-                        .peek()
-                        .ok_or_else(|| too_few_segments_error(chunk_index, chunk_size, remaining))?
-                        .slice(segment_offset as usize, remaining as usize);
-                    sequence.extend(RowIdSequence(vec![segment]));
-                    segment_offset += remaining;
-                    remaining = 0;
-                }
-                std::cmp::Ordering::Equal | std::cmp::Ordering::Less => {
-                    // UNIFIED HANDLING: Both equal and less cases subtract from remaining
-                    // Equal case: remaining -= remaining_in_segment (remaining becomes 0)
-                    // Less case: remaining -= remaining_in_segment (remaining becomes positive)
-                    let segment = segment_iter
-                        .next()
-                        .ok_or_else(|| too_few_segments_error(chunk_index, chunk_size, remaining))?
-                        .slice(segment_offset as usize, remaining_in_segment as usize);
-                    sequence.extend(RowIdSequence(vec![segment]));
-                    segment_offset = 0;
-                    remaining -= remaining_in_segment;
-                }
+            let split = active.as_mut().expect("active segment initialized above");
+            let take = needed.min(split.remaining() as u64);
+            let piece = split.take_next(take as usize);
+            let exhausted = split.remaining() == 0;
+            sequence.push_segment(piece);
+            needed -= take;
+            if exhausted {
+                active = None;
             }
         }
 
         chunked_sequences.push(sequence);
     }
 
-    if segment_iter.peek().is_some() {
+    if active.is_some() || segment_iter.peek().is_some() {
         return Err(too_many_segments_error(
             chunked_sequences.len(),
             total_chunks,

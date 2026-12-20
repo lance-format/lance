@@ -37,6 +37,9 @@ use rand::rngs::SmallRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 
+#[path = "row_id_index/split.rs"]
+mod split;
+
 fn make_sequence(row_id_range: Range<u64>, deletions: usize) -> RowIdSequence {
     let mut sequence = RowIdSequence::from(row_id_range);
 
@@ -709,6 +712,7 @@ fn bench_rechunk_sequences(c: &mut Criterion) {
         });
     });
     group.finish();
+    split::bench_rechunk_split(c);
 }
 
 /// A fragment count large enough for the probe gate, small enough to build in
