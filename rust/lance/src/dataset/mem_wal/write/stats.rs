@@ -326,6 +326,3 @@ pub type SharedWriteStats = Arc<WriteStats>;
 pub fn new_shared_stats() -> SharedWriteStats {
     Arc::new(WriteStats::new())
 }
-
-#[cfg(test)]
-mod tests;

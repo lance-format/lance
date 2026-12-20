@@ -10,9 +10,9 @@ use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use lance_core::Error;
 use uuid::Uuid;
 
-use super::super::test_support::*;
-use super::super::{ShardWriter, ShardWriterConfig};
-use crate::dataset::mem_wal::index::MemIndexSpec;
+use lance::dataset::mem_wal::index::MemIndexSpec;
+use lance::dataset::mem_wal::write::test_support::*;
+use lance::dataset::mem_wal::write::{ShardWriter, ShardWriterConfig};
 
 /// Two same-typed columns handed over swapped pass every positional check
 /// downstream, so the logical-schema gate has to catch them by name.
@@ -67,8 +67,8 @@ async fn test_put_rejects_swapped_same_typed_columns() {
 /// survivors come back through the narrowing egress relabel intact.
 #[tokio::test]
 async fn test_delete_against_non_nullable_base_column_round_trip() {
-    use crate::dataset::mem_wal::scanner::LsmScanner;
     use futures::TryStreamExt;
+    use lance::dataset::mem_wal::scanner::LsmScanner;
 
     let (store, base_path, base_uri, _temp) = create_local_store().await;
     let schema = create_strict_pk_test_schema();
@@ -205,8 +205,8 @@ async fn test_wal_only_put_rejects_null_in_non_nullable_base_column() {
 /// `test_put_no_wait_durable_visible_then_durable`.
 #[tokio::test]
 async fn test_shard_writer_delete_no_wait_durable_visible_after_watcher() {
-    use crate::dataset::mem_wal::scanner::LsmScanner;
     use futures::TryStreamExt;
+    use lance::dataset::mem_wal::scanner::LsmScanner;
 
     let (store, base_path, base_uri, _temp) = create_local_store().await;
     let schema = create_pk_test_schema();
@@ -560,10 +560,10 @@ async fn test_delete_validation_errors() {
 /// tombstone while the base row survives → the wallop resurface phantom.
 #[tokio::test]
 async fn test_indexed_composite_key_delete_removes_row() {
-    use crate::Dataset;
-    use crate::dataset::{WhenMatched, WhenNotMatched, WhenNotMatchedBySource};
-    use crate::index::DatasetIndexExt;
     use arrow_array::{Int64Array, RecordBatchIterator};
+    use lance::Dataset;
+    use lance::dataset::{WhenMatched, WhenNotMatched, WhenNotMatchedBySource};
+    use lance::index::DatasetIndexExt;
     use lance_index::IndexType;
     use lance_index::scalar::ScalarIndexParams;
 
@@ -616,7 +616,7 @@ async fn test_indexed_composite_key_delete_removes_row() {
         ],
     )
     .unwrap();
-    let mut builder = crate::dataset::MergeInsertBuilder::try_new(
+    let mut builder = lance::dataset::MergeInsertBuilder::try_new(
         Arc::new(dataset),
         vec!["id".to_string(), "shard_key".to_string()],
     )

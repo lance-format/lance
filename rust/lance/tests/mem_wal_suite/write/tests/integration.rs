@@ -19,11 +19,12 @@ use lance_index::vector::pq::builder::PQBuildParams;
 use lance_linalg::distance::MetricType;
 use uuid::Uuid;
 
-use super::super::{ShardWriterConfig, WriterOptions};
-use crate::dataset::mem_wal::DatasetMemWalExt;
-use crate::dataset::{Dataset, WriteParams};
-use crate::index::DatasetIndexExt;
-use crate::index::vector::VectorIndexParams;
+use lance::dataset::mem_wal::DatasetMemWalExt;
+use lance::dataset::mem_wal::write::{ShardWriterConfig, WriterOptions};
+use lance::dataset::{Dataset, WriteParams};
+use lance::index::DatasetIndexExt;
+use lance::index::vector::VectorIndexParams;
+use lance::utils::test::internals::mem_wal::IndexStoreInternals;
 
 pub(super) fn create_test_schema(vector_dim: i32) -> Arc<ArrowSchema> {
     use std::collections::HashMap;
@@ -412,9 +413,8 @@ async fn test_mem_wal_maintained_fts_v1_flush_preserves_format() {
         .unwrap()
         .unwrap()
         .dir_id;
-    let manifest_store = crate::dataset::mem_wal::manifest::ShardManifestStore::new(
-        store, &base_path, &dir_id, shard_id, 2,
-    );
+    let manifest_store =
+        lance::dataset::mem_wal::ShardManifestStore::new(store, &base_path, &dir_id, shard_id, 2);
     let manifest = manifest_store
         .latest()
         .await
@@ -424,7 +424,7 @@ async fn test_mem_wal_maintained_fts_v1_flush_preserves_format() {
 
     let sstable = &manifest.sstables[0];
     let gen_uri =
-        crate::dataset::mem_wal::util::sstable_uri(&uri, &dir_id, &shard_id, &sstable.path);
+        lance::dataset::mem_wal::util::sstable_uri(&uri, &dir_id, &shard_id, &sstable.path);
     let sstable = Dataset::open(&gen_uri)
         .await
         .expect("Failed to open SSTable");
@@ -1061,7 +1061,7 @@ async fn test_shard_writer_e2e_correctness() {
     // === VERIFY FILE SYSTEM LAYOUT ===
     let mem_wal_dir = temp_dir
         .path()
-        .join(crate::dataset::mem_wal::util::mem_wal_dir_name(&dir_id))
+        .join(lance::dataset::mem_wal::util::mem_wal_dir_name(&dir_id))
         .join(shard_id.to_string());
     assert!(mem_wal_dir.exists(), "MemWAL directory should exist");
 
@@ -1099,9 +1099,8 @@ async fn test_shard_writer_e2e_correctness() {
         .unwrap()
         .unwrap()
         .dir_id;
-    let manifest_store = crate::dataset::mem_wal::manifest::ShardManifestStore::new(
-        store, &base_path, &dir_id, shard_id, 2,
-    );
+    let manifest_store =
+        lance::dataset::mem_wal::ShardManifestStore::new(store, &base_path, &dir_id, shard_id, 2);
     let manifest = manifest_store
         .latest()
         .await
@@ -1118,7 +1117,7 @@ async fn test_shard_writer_e2e_correctness() {
         // Construct full path: temp_dir/{mem_wal_dir}/shard_id/generation_folder
         let gen_path = temp_dir
             .path()
-            .join(crate::dataset::mem_wal::util::mem_wal_dir_name(&dir_id))
+            .join(lance::dataset::mem_wal::util::mem_wal_dir_name(&dir_id))
             .join(shard_id.to_string())
             .join(&sstable.path);
 
@@ -1197,8 +1196,8 @@ async fn test_shard_writer_e2e_correctness() {
 /// derived open returned base rows as generation rows.
 #[tokio::test]
 async fn test_flush_and_read_with_path_bound_object_store() {
-    use crate::dataset::mem_wal::scanner::{LsmScanner, ShardSnapshot};
     use futures::TryStreamExt;
+    use lance::dataset::mem_wal::scanner::{LsmScanner, ShardSnapshot};
     use lance_io::object_store::ObjectStoreParams;
     use tempfile::TempDir;
 
@@ -1228,8 +1227,10 @@ async fn test_flush_and_read_with_path_bound_object_store() {
         )),
         ..Default::default()
     };
-    let dataset =
-        dataset.with_object_store(dataset.table_state.object_store.clone(), Some(store_params));
+    let dataset = dataset.with_object_store(
+        dataset.table_state().object_store.clone(),
+        Some(store_params),
+    );
 
     let shard_id = Uuid::new_v4();
     let writer = dataset
@@ -1252,7 +1253,7 @@ async fn test_flush_and_read_with_path_bound_object_store() {
     let sstable = manifest.sstables[0].clone();
 
     // The generation landed under the MemWAL directory, and the base table is untouched.
-    let gen_uri = crate::dataset::mem_wal::util::sstable_uri(
+    let gen_uri = lance::dataset::mem_wal::util::sstable_uri(
         &uri,
         &writer.config().dir_id,
         &shard_id,
@@ -1303,10 +1304,10 @@ async fn test_flush_and_read_with_path_bound_object_store() {
 /// base dataset's own store, so they would show up here either way.
 #[tokio::test]
 async fn test_store_params_reach_generation_write_and_read() {
-    use crate::dataset::builder::DatasetBuilder;
-    use crate::dataset::mem_wal::scanner::{LsmScanner, ShardSnapshot};
-    use crate::dataset::mem_wal::test_util::observable_store_params;
     use futures::TryStreamExt;
+    use lance::dataset::builder::DatasetBuilder;
+    use lance::dataset::mem_wal::scanner::{LsmScanner, ShardSnapshot};
+    use lance::dataset::mem_wal::test_util::observable_store_params;
     use tempfile::TempDir;
 
     let vector_dim = 8;
@@ -1405,8 +1406,8 @@ async fn test_store_params_reach_generation_write_and_read() {
 /// table and the scan silently returns base rows as WAL rows.
 #[tokio::test]
 async fn test_fresh_tier_scan_with_path_bound_object_store() {
-    use crate::dataset::mem_wal::scanner::{LsmScanner, ShardSnapshot};
     use futures::TryStreamExt;
+    use lance::dataset::mem_wal::scanner::{LsmScanner, ShardSnapshot};
     use lance_io::object_store::ObjectStoreParams;
     use tempfile::TempDir;
 

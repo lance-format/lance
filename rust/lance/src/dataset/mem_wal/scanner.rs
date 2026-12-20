@@ -45,14 +45,11 @@ mod data_source;
 pub mod exec;
 mod fts_search;
 mod generation_read;
-mod planner;
+pub(crate) mod planner;
 mod point_lookup;
 mod projection;
 pub(crate) mod sstable_cache;
 mod vector_search;
-
-#[cfg(test)]
-mod overlay_tests;
 
 pub use block_list::write_pk_sidecar;
 pub use builder::LsmScanner;

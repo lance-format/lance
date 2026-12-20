@@ -543,3 +543,23 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
         .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("no message")
 }
+
+#[cfg(any(test, feature = "test-util"))]
+impl IndexStore {
+    /// The index named `name`, if it is a `T`.
+    pub(crate) fn typed<T: 'static>(&self, name: &str) -> Option<&T> {
+        (self.indexes.get(name)?.as_ref() as &dyn std::any::Any).downcast_ref::<T>()
+    }
+
+    pub(crate) fn get_btree(&self, name: &str) -> Option<&BTreeMemIndex> {
+        self.typed(name)
+    }
+
+    pub(crate) fn get_hnsw(&self, name: &str) -> Option<&HnswMemIndex> {
+        self.typed(name)
+    }
+
+    pub(crate) fn get_fts(&self, name: &str) -> Option<&FtsMemIndex> {
+        self.typed(name)
+    }
+}

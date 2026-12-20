@@ -42,7 +42,7 @@ pub(crate) use builder::local_fts_query;
 
 /// The matches a plan checked for being their key's newest version: zero when
 /// every visible row was read instead.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 pub(crate) fn newest_checks(
     plan: &std::sync::Arc<dyn datafusion::physical_plan::ExecutionPlan>,
 ) -> usize {
@@ -58,7 +58,7 @@ pub(crate) fn fallback_reads(
     metric_sum(plan, exec::FALLBACK_READS_METRIC)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 fn metric_sum(
     plan: &std::sync::Arc<dyn datafusion::physical_plan::ExecutionPlan>,
     name: &str,

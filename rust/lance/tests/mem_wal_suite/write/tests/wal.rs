@@ -7,13 +7,13 @@ use std::time::Duration;
 
 use uuid::Uuid;
 
-use super::super::test_support::*;
-use super::super::{ShardWriter, ShardWriterConfig};
-use crate::dataset::mem_wal::index::MemIndexSpec;
+use lance::dataset::mem_wal::index::MemIndexSpec;
+use lance::dataset::mem_wal::write::test_support::*;
+use lance::dataset::mem_wal::write::{ShardWriter, ShardWriterConfig};
 
 #[tokio::test]
 async fn test_wal_only_durable_round_trip() {
-    use crate::dataset::mem_wal::wal::WalTailer;
+    use lance::utils::test::internals::mem_wal::WalTailer;
 
     let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
     let schema = create_test_schema();
@@ -71,7 +71,7 @@ async fn test_wal_only_durable_round_trip() {
 /// returns (before any `close()`), the watermark-wait is doing its job.
 #[tokio::test]
 async fn test_wal_only_durable_put_waits_for_ticker_append() {
-    use crate::dataset::mem_wal::wal::WalTailer;
+    use lance::utils::test::internals::mem_wal::WalTailer;
 
     let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
     let schema = create_test_schema();
@@ -187,7 +187,7 @@ async fn test_wal_only_memtable_accessors_error() {
 
 #[tokio::test]
 async fn test_wal_only_async_batches_multiple_puts() {
-    use crate::dataset::mem_wal::wal::WalTailer;
+    use lance::utils::test::internals::mem_wal::WalTailer;
 
     let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
     let schema = create_test_schema();
@@ -198,7 +198,7 @@ async fn test_wal_only_async_batches_multiple_puts() {
     // close() drains them with a single WAL entry. The longest allowed
     // interval keeps the ticker from firing during the test.
     config.durable_write = false;
-    config.max_wal_flush_interval = Some(crate::dataset::mem_wal::MAX_WAL_FLUSH_INTERVAL);
+    config.max_wal_flush_interval = Some(lance::dataset::mem_wal::MAX_WAL_FLUSH_INTERVAL);
     config.max_wal_buffer_size = 100 * 1024 * 1024; // never crossed
 
     let writer = ShardWriter::open(
@@ -396,7 +396,7 @@ async fn test_non_durable_put_is_visible_through_the_index() {
 /// and a post-rotation put can only be acked by its own append.
 #[tokio::test]
 async fn test_durable_ack_after_rotation_requires_its_own_wal_append() {
-    use crate::dataset::mem_wal::wal::WalTailer;
+    use lance::utils::test::internals::mem_wal::WalTailer;
 
     let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
     let schema = schema_with_pk();
@@ -473,7 +473,7 @@ async fn test_durable_ack_after_rotation_requires_its_own_wal_append() {
 /// every crossing produces a WAL entry.
 #[tokio::test]
 async fn test_wal_only_size_trigger_fires_repeatedly() {
-    use crate::dataset::mem_wal::wal::WalTailer;
+    use lance::utils::test::internals::mem_wal::WalTailer;
 
     let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
     let schema = create_test_schema();
@@ -483,7 +483,7 @@ async fn test_wal_only_size_trigger_fires_repeatedly() {
     // Non-durable so puts don't auto-flush. The longest allowed interval
     // keeps the time trigger quiet so only the size trigger drives flushes.
     config.durable_write = false;
-    config.max_wal_flush_interval = Some(crate::dataset::mem_wal::MAX_WAL_FLUSH_INTERVAL);
+    config.max_wal_flush_interval = Some(lance::dataset::mem_wal::MAX_WAL_FLUSH_INTERVAL);
     // Pick a tiny threshold so a single batch crosses it.
     config.max_wal_buffer_size = 1;
 

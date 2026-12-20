@@ -9,11 +9,11 @@ use std::time::Duration;
 
 use uuid::Uuid;
 
-use super::*;
-use crate::dataset::mem_wal::index::MemIndexSpec;
-use crate::dataset::mem_wal::observer::WalObserver;
-use crate::dataset::mem_wal::write::test_support::*;
-use crate::dataset::mem_wal::write::{ShardWriter, ShardWriterConfig};
+use lance::dataset::mem_wal::index::MemIndexSpec;
+use lance::dataset::mem_wal::observer::WalObserver;
+use lance::dataset::mem_wal::write::stats::*;
+use lance::dataset::mem_wal::write::test_support::*;
+use lance::dataset::mem_wal::write::{ShardWriter, ShardWriterConfig};
 
 #[tokio::test]
 async fn test_memtable_stats_frozen_count_outlives_frozen_bytes() {

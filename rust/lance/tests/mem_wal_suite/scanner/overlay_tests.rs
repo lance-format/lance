@@ -19,12 +19,12 @@ use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 use lance_linalg::distance::DistanceType;
 
-use super::LsmScanner;
-use crate::Dataset;
-use crate::dataset::transaction::Operation;
-use crate::dataset::{WriteDestination, WriteParams};
-use crate::index::DatasetIndexExt;
-use crate::index::vector::VectorIndexParams;
+use lance::Dataset;
+use lance::dataset::mem_wal::scanner::LsmScanner;
+use lance::dataset::transaction::Operation;
+use lance::dataset::{WriteDestination, WriteParams};
+use lance::index::DatasetIndexExt;
+use lance::index::vector::VectorIndexParams;
 
 const DIM: i32 = 8;
 const ROWS: i64 = 2_000;

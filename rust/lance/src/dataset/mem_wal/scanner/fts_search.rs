@@ -1611,9 +1611,6 @@ impl LsmFtsSearchPlanner {
 }
 
 #[cfg(test)]
-mod tombstone_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::dataset::mem_wal::index::IndexStore;

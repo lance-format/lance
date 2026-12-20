@@ -217,7 +217,7 @@ impl FailControls {
         self.read_count_under(needle) != 0
     }
 
-    pub(crate) fn read_count_under(&self, needle: &str) -> usize {
+    pub fn read_count_under(&self, needle: &str) -> usize {
         self.get_paths
             .lock()
             .unwrap()
@@ -226,24 +226,18 @@ impl FailControls {
             .count()
     }
 
-    pub(crate) fn hold_next_head(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    pub fn hold_next_head(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (started, entered) = oneshot::channel();
         let (release, resume) = oneshot::channel();
         *self.next_head.lock().unwrap() = Some(HeadBarrier { started, resume });
         (entered, release)
     }
 
-    pub(crate) fn hold_range_at(
-        &self,
-        start: u64,
-    ) -> (oneshot::Receiver<()>, oneshot::Sender<bool>) {
+    pub fn hold_range_at(&self, start: u64) -> (oneshot::Receiver<()>, oneshot::Sender<bool>) {
         self.hold_get(HeldGet::RangeStart(start))
     }
 
-    pub(crate) fn hold_next_full_get(
-        &self,
-        path: Path,
-    ) -> (oneshot::Receiver<()>, oneshot::Sender<bool>) {
+    pub fn hold_next_full_get(&self, path: Path) -> (oneshot::Receiver<()>, oneshot::Sender<bool>) {
         self.hold_get(HeldGet::FullObject(path))
     }
 
