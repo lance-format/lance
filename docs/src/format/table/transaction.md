@@ -110,6 +110,71 @@ that conflict with append:
 - Restore
 - UpdateMemWalState
 
+#### Branch append publication
+
+A publication adds the source appends in the interval `(after, through]` of a
+direct child of main, in source order, in one main Append. The writer MUST
+store the reserved key `lance.branch_appends` in `Transaction.transaction_properties`
+(field 4) of that same Append. Every representation of that transaction MUST
+preserve the record. Ordinary appends MUST omit the key. A missing key denotes
+an ordinary append. A reader cannot distinguish a stripped or renamed key
+from an ordinary append, so a writer that drops it can cause duplicate rows.
+
+The value is a JSON object with the following schema.
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["request_id", "fork", "generation", "after", "through", "source_transaction"],
+  "properties": {
+    "request_id": {"type": "string", "minLength": 1},
+    "fork": {"$ref": "#/$defs/version"},
+    "generation": {"type": "string", "minLength": 1},
+    "after": {"$ref": "#/$defs/version"},
+    "through": {"$ref": "#/$defs/version"},
+    "source_transaction": {"type": "string", "minLength": 1}
+  },
+  "$defs": {
+    "version": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615}
+  }
+}
+```
+
+Each required member MUST occur exactly once. Ignore other members when
+comparing records. Compare decoded strings exactly, without normalization.
+Encode versions as unsigned decimal integers without fractions or exponents
+and compare them without rounding.
+
+- `request_id` identifies a request across all branches forked at the same
+  main version. It MUST contain a character outside Unicode `White_Space`.
+- `fork` is the main version from which the child was created. `generation`
+  identifies that incarnation of the child, even if its name is reused.
+  Copy both from the sole pair `[fork, generation]` in the persisted
+  [branch metadata](branch_tag.md#branch-metadata-file-format) field
+  `identifier.version_mapping`. Require `fork` to equal `parentVersion`.
+- `fork <= after < through` and `fork` MUST precede the main version storing
+  the record. The source and main advance independently. `source_transaction`
+  is the exact `Transaction.uuid` at source version `through`.
+
+The publisher MUST verify the fork, the child identity and both histories
+after the fork through the selected source version and the observed main
+head. Abort publication, including retries, if required history is missing,
+a successor is not an Append, or a present main record violates the schema
+or value constraints. Reading an ordinary table snapshot does not require
+interpreting these records.
+
+Compare the proposed record with every publication in that main interval.
+Matching all six fields identifies a replay. Any other record with the same
+`(fork, request_id)` conflicts. Two different records for the same generation
+also conflict if `a.after < b.through` and `b.after < a.through`. Adjacent
+ranges do not overlap. A conflict aborts even if a replay was found.
+
+After checking the entire interval, return the observed main snapshot for
+a replay without appending. Otherwise commit only if main still has the
+observed head. If main advanced, repeat the checks against its new head
+before committing.
+
 ### Delete
 
 Marks rows as deleted using deletion vectors.
