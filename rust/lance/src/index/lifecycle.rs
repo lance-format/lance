@@ -2478,6 +2478,21 @@ impl DatasetIndexExt for Dataset {
             plan_stage.complete();
 
             let build_stage = stages.start("build_segments");
+            if let [task] = plan.tasks.as_slice()
+                && let Some(combined) = Box::pin(
+                    crate::dataset::optimize::remapping::stage_zonemap_repair_and_append(
+                        self, &indices, task, &options,
+                    ),
+                )
+                .await?
+            {
+                build_stage.complete();
+                let commit_stage = stages.start("commit");
+                combined.commit(self, &options).await?;
+                commit_stage.complete();
+                scope.finish();
+                return Ok(());
+            }
             let mut built = Vec::with_capacity(plan.tasks.len());
             for task in &plan.tasks {
                 built.extend(

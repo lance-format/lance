@@ -9,6 +9,8 @@ use arrow_schema::DataType;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use lance_core::cache::LanceCache;
 use lance_core::datatypes::Schema;
+use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
+use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::bloomfilter::{
     BloomFilterIndex, BloomFilterScanSummary, merge_bloomfilter_indices,
     merge_bloomfilter_indices_with_new_data, read_bloomfilter_file_info,
@@ -31,10 +33,11 @@ use uuid::Uuid;
 
 use crate::dataset::CommitBuilder;
 use crate::dataset::index::LanceIndexStoreExt;
-use crate::dataset::transaction::{Operation, Transaction};
+use crate::dataset::transaction::{Operation, TransactionBuilder};
 use crate::index::DatasetIndexExt;
 use crate::index::frag_reuse::{TaggedHistory, decode_frag_reuse_ledger};
 use crate::index::loading::load_all_indices_by_name;
+use crate::index::optimize::OptimizeIndexTask;
 use crate::index::scalar::{
     SCALAR_INDEX_PLUGIN_REGISTRY, TrainingRows, TrainingScanOptions, scan_training_data,
 };
@@ -318,16 +321,20 @@ async fn train(
     index_type: IndexType,
     params: &ScalarIndexParams,
     fragments: &RoaringBitmap,
+    progress: Option<Arc<dyn lance_index::progress::IndexBuildProgress>>,
 ) -> Result<IndexMetadata> {
     let column = dataset.schema().field_path(reference.fields[0])?;
     let mut dataset = dataset.clone();
-    let mut segment = dataset
-        .create_index_builder(&[&column], index_type, params)
+    let columns = [column.as_str()];
+    let mut builder = dataset
+        .create_index_builder(&columns, index_type, params)
         .name(reference.name.clone())
         .replace(true)
-        .fragments(fragments.iter().collect())
-        .execute_uncommitted()
-        .await?;
+        .fragments(fragments.iter().collect());
+    if let Some(progress) = progress {
+        builder = builder.progress(progress);
+    }
+    let mut segment = builder.execute_uncommitted().await?;
     segment.created_at = reference.created_at;
     Ok(segment)
 }
@@ -495,21 +502,282 @@ async fn publish(
     dataset: &mut Dataset,
     new_indices: Vec<IndexMetadata>,
     removed_indices: Vec<IndexMetadata>,
+    transaction_properties: Option<Arc<HashMap<String, String>>>,
 ) -> Result<()> {
     let version = dataset.version_id();
     let builder = CommitBuilder::new(Arc::new(dataset.clone()))
         .with_expected_latest_version(version)
         .with_local_built_indices(new_indices.clone());
-    let transaction = Transaction::new(
+    let transaction = TransactionBuilder::new(
         version,
         Operation::CreateIndex {
             new_indices,
             removed_indices,
         },
-        None,
-    );
+    )
+    .transaction_properties(transaction_properties)
+    .build();
     *dataset = builder.execute(transaction).await?;
     Ok(())
+}
+
+/// Outputs staged from the snapshot whose ordinary append task admitted them.
+pub(crate) struct StagedZonemapRepairAndAppend {
+    read_version: u64,
+    incoming: Vec<IndexMetadata>,
+    removed: Vec<IndexMetadata>,
+}
+
+impl StagedZonemapRepairAndAppend {
+    pub(crate) async fn commit(
+        self,
+        dataset: &mut Dataset,
+        options: &OptimizeOptions,
+    ) -> Result<()> {
+        if dataset.version_id() != self.read_version {
+            return Err(Error::internal(
+                "ZoneMap append snapshot changed during staging",
+            ));
+        }
+        publish(
+            dataset,
+            self.incoming,
+            self.removed,
+            options.transaction_properties.clone(),
+        )
+        .await
+    }
+}
+
+struct ZonemapRepairScope<'a> {
+    source: &'a IndexMetadata,
+    kept: RoaringBitmap,
+    refreshed: RoaringBitmap,
+}
+
+/// Project either physical or stored coverage through complete legacy groups.
+/// Stored coverage may already name an output while the raw file names its input.
+fn project_zonemap_coverage(
+    ledger: &FragReuseLedger,
+    mut coverage: RoaringBitmap,
+    build_version: u64,
+) -> Option<(RoaringBitmap, bool)> {
+    let mut moved = false;
+    for transition in ledger.transitions() {
+        let stamp = transition.legacy_dataset_version()?;
+        let sources: RoaringBitmap = transition.sources().iter().map(|f| f.id as u32).collect();
+        if coverage.is_disjoint(&sources) {
+            continue;
+        }
+        if stamp < build_version || !sources.is_subset(&coverage) {
+            return None;
+        }
+        coverage -= &sources;
+        let destinations: RoaringBitmap = transition
+            .destinations()
+            .iter()
+            .map(|f| f.id as u32)
+            .collect();
+        if !coverage.is_disjoint(&destinations) {
+            return None;
+        }
+        coverage |= destinations;
+        moved = true;
+    }
+    Some((coverage, moved))
+}
+
+/// Try the combined publication only after the ordinary planner has produced
+/// a single, unbounded append task with a definite scope.
+pub(crate) async fn stage_zonemap_repair_and_append(
+    dataset: &Dataset,
+    indices: &[IndexMetadata],
+    task: &OptimizeIndexTask,
+    options: &OptimizeOptions,
+) -> Result<Option<StagedZonemapRepairAndAppend>> {
+    let Some([name]) = options.index_names.as_deref() else {
+        return Ok(None);
+    };
+    if options.num_indices_to_merge != Some(0)
+        || options.retrain
+        || options.enable_partition_rebalancing
+        || options.max_rows_per_task.is_some()
+        || options.max_rows_per_segment.is_some()
+        || options.max_rows_to_consolidate.is_some()
+        || options.segments_to_consolidate.is_some()
+        || options.max_rows_to_upgrade.is_some()
+        || task.rebuild
+        || &task.reference.name != name
+        || task.fragments.is_empty()
+    {
+        return Ok(None);
+    }
+    let Some(fri) = indices
+        .iter()
+        .find(|index| index.name == FRAG_REUSE_INDEX_NAME)
+    else {
+        return Ok(None);
+    };
+    if fri.index_version != 0
+        || indices
+            .iter()
+            .any(|index| index.name == lance_index::mem_wal::MEM_WAL_INDEX_NAME)
+        || dataset
+            .fragments()
+            .iter()
+            .any(|fragment| !fragment.overlays.is_empty())
+        || !task
+            .reference
+            .index_details
+            .as_ref()
+            .is_some_and(|details| {
+                IndexDetailsType::from_url(&details.type_url) == Some(IndexDetailsType::ZoneMap)
+            })
+    {
+        return Ok(None);
+    }
+    let members: Vec<_> = indices.iter().filter(|index| &index.name == name).collect();
+    if members.len() != task.old_segments.len()
+        || members.iter().any(|member| {
+            !supports_repair(member)
+                || member.fields != task.reference.fields
+                || member.index_version != task.reference.index_version
+                || member.index_details != task.reference.index_details
+                || member.clustering_id.is_some()
+                || !member.metadata.is_empty()
+                || !task
+                    .old_segments
+                    .iter()
+                    .any(|planned| planned.uuid == member.uuid)
+        })
+    {
+        return Ok(None);
+    }
+    let ledger = decode_frag_reuse_ledger(dataset, fri).await?;
+    if ledger.has_unsupported_transitions() || ledger.transitions().is_empty() {
+        return Ok(None);
+    }
+
+    let live = dataset.fragment_bitmap();
+    let append: RoaringBitmap = task.fragments.iter().copied().collect();
+    let mut covered = RoaringBitmap::new();
+    let mut repairs = Vec::new();
+    let mut geometry = None;
+    let mut budget = None::<TrainingBudget>;
+    let mut append_params = None;
+    for source in members {
+        let Some(raw) = open_raw(dataset, source).await? else {
+            return Ok(None);
+        };
+        let Some(zones) = raw.as_any().downcast_ref::<ZoneMapIndex>() else {
+            return Ok(None);
+        };
+        if zones.version() != ZoneMapIndexVersion::CURRENT
+            || zones.store_null_bitmap() != zones.has_null_bitmap()
+        {
+            return Ok(None);
+        }
+        let settings = (zones.rows_per_zone(), zones.store_null_bitmap());
+        if *geometry.get_or_insert(settings) != settings {
+            return Ok(None);
+        }
+        let physical = raw.calculate_included_frags().await?;
+        let Some((projected, moved)) =
+            project_zonemap_coverage(&ledger, physical.clone(), source.dataset_version)
+        else {
+            return Ok(None);
+        };
+        let Some((stored, _)) = project_zonemap_coverage(
+            &ledger,
+            source.fragment_bitmap.clone().expect("validated bitmap"),
+            source.dataset_version,
+        ) else {
+            return Ok(None);
+        };
+        let projected = projected & live.as_ref();
+        if projected != stored & live.as_ref() || !covered.is_disjoint(&projected) {
+            return Ok(None);
+        }
+        covered |= &projected;
+        let refreshed = &projected - &physical;
+        if moved {
+            if refreshed.is_empty() {
+                return Ok(None);
+            }
+            repairs.push(ZonemapRepairScope {
+                source,
+                kept: &projected & &physical,
+                refreshed,
+            });
+        }
+        let Some(source_budget) =
+            TrainingBudget::new(dataset, source, raw.as_ref(), MAX_TRAINING_ROWS).await?
+        else {
+            return Ok(None);
+        };
+        let bytes_per_zone = source_budget.bytes_per_zone;
+        let budget = budget.get_or_insert(source_budget);
+        budget.bytes_per_zone = budget.bytes_per_zone.max(bytes_per_zone);
+        if source.uuid == task.reference.uuid {
+            append_params = Some(raw.derive_index_params()?);
+        }
+    }
+    let (Some(mut budget), Some(params)) = (budget, append_params) else {
+        return Ok(None);
+    };
+    if repairs.is_empty()
+        || append != live.as_ref() - &covered
+        || !repairs
+            .iter()
+            .flat_map(|scope| scope.refreshed.iter())
+            .chain(append.iter())
+            .all(|id| budget.admit(dataset, id))
+    {
+        return Ok(None);
+    }
+
+    let mut incoming = Vec::with_capacity(repairs.len() + 1);
+    let mut removed = Vec::with_capacity(repairs.len());
+    let stage = "repair_zonemap";
+    options
+        .progress
+        .stage_start(stage, Some(repairs.len() as u64), "segments")
+        .await?;
+    for scope in repairs {
+        let raw = open_raw(dataset, scope.source)
+            .await?
+            .ok_or_else(|| Error::internal("ZoneMap source no longer fits the staged repair"))?;
+        let zones = raw
+            .as_any()
+            .downcast_ref::<ZoneMapIndex>()
+            .ok_or_else(|| Error::internal("ZoneMap source changed type during staging"))?;
+        incoming.push(
+            repair_current_zonemap(dataset, scope.source, zones, &scope.kept, &scope.refreshed)
+                .await?,
+        );
+        removed.push(scope.source.clone());
+        options
+            .progress
+            .stage_progress(stage, removed.len() as u64)
+            .await?;
+    }
+    options.progress.stage_complete(stage).await?;
+    incoming.push(
+        train(
+            dataset,
+            &task.reference,
+            IndexType::ZoneMap,
+            &params,
+            &append,
+            Some(options.progress.clone()),
+        )
+        .await?,
+    );
+    Ok(Some(StagedZonemapRepairAndAppend {
+        read_version: dataset.version_id(),
+        incoming,
+        removed,
+    }))
 }
 
 /// Each rewrite's destinations are fresh table fragments. Preserving valid
@@ -626,7 +894,7 @@ async fn replace_segment(
         drop(raw);
         let mut incoming = Vec::new();
         if let Some(params) = params {
-            incoming.push(train(dataset, source, index_type, &params, &refreshed).await?);
+            incoming.push(train(dataset, source, index_type, &params, &refreshed, None).await?);
         }
         incoming.extend(retained);
         incoming
@@ -636,7 +904,7 @@ async fn replace_segment(
         crate::index::validate_tagged_repair_coverage(dataset, existing, &incoming, &removed)
             .await?;
     }
-    publish(dataset, incoming, removed).await
+    publish(dataset, incoming, removed, None).await
 }
 
 fn lifted_descendants(
@@ -835,9 +1103,9 @@ pub(super) async fn repair_tagged_destinations(
             return Ok(());
         }
     }
-    let incoming = vec![train(dataset, reference, index_type, &params, &scope).await?];
+    let incoming = vec![train(dataset, reference, index_type, &params, &scope, None).await?];
     crate::index::validate_tagged_repair_coverage(dataset, &existing, &incoming, &[]).await?;
-    publish(dataset, incoming, Vec::new()).await
+    publish(dataset, incoming, Vec::new(), None).await
 }
 
 #[cfg(test)]
