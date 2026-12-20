@@ -11,6 +11,7 @@ tests/
 ├── dataset_suite/        # formerly src/dataset/tests
 │   ├── main.rs           # declares the area's modules
 │   └── <module>.rs
+├── index_suite/          # black-box test modules from src/index
 └── <area>_suite/         # one target per area, same layout
 ```
 
@@ -27,7 +28,7 @@ tests/
   whose home module is private (for example `lance::utils::test::blob`).
   Fixtures next to the code they exercise stay there when their module is
   public (`lance::dataset::scanner::test_dataset`,
-  `lance::index::frag_reuse_reader::test_util`).
+  `lance::index::frag_reuse_reader::test_util`, `lance::index::test_util`).
 - `test-util` builds the library as its unit tests see it: production test
   hooks (mock clock, small inline-transaction threshold, probes) use
   `#[cfg(any(test, feature = "test-util"))]`. Never enable it outside tests.
@@ -39,7 +40,9 @@ tests/
      forwarding functions for `pub(crate)` functions, and `*Internals` traits
      that forward `pub(crate)` methods under the same name. Rust skips
      inaccessible inherent methods, so importing the trait keeps the call
-     syntax unchanged.
+     syntax unchanged. Items of private `index` submodules, which
+     `lance::utils::test` cannot name, use the same patterns in
+     `lance::index::test_util`.
   3. For a private field, add a `#[doc(hidden)]` accessor behind
      `#[cfg(feature = "test-util")]` named after the field (`table_state()`,
      `table_state_mut()`).

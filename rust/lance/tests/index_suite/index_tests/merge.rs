@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use super::support::*;
 use super::*;
+use lance::index::test_util::support::*;
 
 #[tokio::test]
 async fn test_merge_list_element_segments() {
@@ -263,7 +263,7 @@ async fn test_merge_existing_index_segments_rejects_mismatched_covering_fields()
     );
 }
 
-/// Vector shape: `crate::index::vector::ivf::merge_segments` already
+/// Vector shape: `lance::index::vector::ivf::merge_segments` already
 /// preserves both `fields` and `covering_fields` via struct update, but
 /// `merge_existing_index_segments`'s own tail used to unconditionally
 /// overwrite `fields` to `vec![field_id]` afterwards, reproducing the
@@ -330,7 +330,7 @@ async fn test_merge_existing_index_segments_preserves_covering_rtree() {
     const ROWS_PER_FRAGMENT: i32 = 20;
     const FRAGMENTS: i32 = 2;
 
-    let (schema, batches) = crate::utils::test::geo::batches(ROWS_PER_FRAGMENT, FRAGMENTS);
+    let (schema, batches) = lance::utils::test::geo::batches(ROWS_PER_FRAGMENT, FRAGMENTS);
     let test_dir = TempStrDir::default();
     let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema.clone());
     let mut dataset = Dataset::write(
@@ -372,7 +372,7 @@ async fn test_rtree_merge_coverage_across_a_deferred_compaction(#[case] whole_gr
     const FRAGMENTS: i32 = 3;
 
     let test_dir = TempStrDir::default();
-    let (mut dataset, params) = crate::utils::test::geo::dataset_with_committed_rtree_index(
+    let (mut dataset, params) = lance::utils::test::geo::dataset_with_committed_rtree_index(
         test_dir.as_str(),
         ROWS_PER_FRAGMENT,
         FRAGMENTS,
@@ -383,7 +383,7 @@ async fn test_rtree_merge_coverage_across_a_deferred_compaction(#[case] whole_gr
         covered.pop();
     }
     let staged =
-        crate::utils::test::geo::stage_rtree_segments(&mut dataset, &params, covered).await;
+        lance::utils::test::geo::stage_rtree_segments(&mut dataset, &params, covered).await;
     compact_into_one_fragment(&mut dataset, ROWS_PER_FRAGMENT, FRAGMENTS).await;
     let surviving = all_fragment_ids(&dataset);
 

@@ -1,9 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use super::*;
 use arrow_array::Int32Array;
+use arrow_array::RecordBatch;
+use arrow_array::UInt64Array;
+use arrow_array::cast::AsArray;
+use arrow_array::types::UInt64Type;
 use arrow_schema::{DataType, Field, Schema};
+use lance::index::test_util::{
+    LocalFragmentRemapper, LocalFragmentRemapperInternals, alias_cache_namespace,
+};
+use lance_core::utils::address::RowAddress;
+use lance_table::format::IndexMetadata;
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use uuid::Uuid;
 
 fn segment(aliases: BTreeMap<u32, u32>) -> IndexMetadata {
@@ -65,26 +75,37 @@ fn test_alias_translation_rewrites_an_address_column() {
 }
 
 mod integration {
-    use super::*;
+    use arrow_array::cast::AsArray;
+    use arrow_array::{Int32Array, RecordBatch};
     use arrow_array::{RecordBatchIterator, StringArray};
+    use arrow_schema::DataType;
+    use arrow_schema::Field;
+    use arrow_schema::Schema;
     use futures::TryStreamExt;
+    use lance::Dataset;
+    use lance::utils::test::internals::DatasetInternals;
     use lance_core::Error;
+    use lance_core::utils::address::RowAddress;
     use lance_index::IndexType;
     use lance_index::metrics::NoOpMetricsCollector;
     use lance_index::optimize::OptimizeOptions;
     use lance_index::scalar::ScalarIndexParams;
     use lance_table::feature_flags::FLAG_LOCAL_FRAGMENT_ALIASES;
     use lance_table::format::Fragment;
+    use lance_table::format::IndexMetadata;
     use roaring::RoaringBitmap;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use uuid::Uuid;
 
-    use crate::dataset::optimize::remapping::remap_column_index;
-    use crate::dataset::optimize::{CompactionOptions, compact_files};
-    use crate::dataset::scanner::ColumnOrdering;
-    use crate::dataset::transaction::{Operation, RewriteGroup, Transaction};
-    use crate::dataset::write::{CommitBuilder, WriteMode, WriteParams};
-    use crate::index::DatasetIndexExt;
-    use crate::index::frag_reuse_reader::tests as reader_tests;
-    use crate::index::loading::DatasetIndexInternalExt;
+    use lance::dataset::optimize::remapping::remap_column_index;
+    use lance::dataset::optimize::{CompactionOptions, compact_files};
+    use lance::dataset::scanner::ColumnOrdering;
+    use lance::dataset::transaction::{Operation, RewriteGroup, Transaction};
+    use lance::dataset::write::{CommitBuilder, WriteMode, WriteParams};
+    use lance::index::DatasetIndexExt;
+    use lance::index::DatasetIndexInternalExt;
+    use lance::index::frag_reuse_reader::test_util as reader_tests;
 
     fn test_schema() -> Arc<Schema> {
         Arc::new(Schema::new(vec![
@@ -362,7 +383,7 @@ mod integration {
             reader_tests::prepare_partition(&dataset, source_ids, dest_base_id).await;
         let read_version = dataset.manifest.version;
         let frag_reuse_index = Some(
-            crate::index::frag_reuse::frag_reuse_entry_appending(&dataset, vec![transition])
+            lance::index::frag_reuse::frag_reuse_entry_appending(&dataset, vec![transition])
                 .await
                 .unwrap(),
         );
@@ -1734,11 +1755,11 @@ mod integration {
 
     #[tokio::test]
     async fn test_aliased_inverted_fts_partition_scoped_query_matches_full_scan() {
-        use crate::io::exec::PreFilterSource;
-        use crate::io::exec::fts::MatchQueryExec;
         use datafusion::execution::TaskContext;
         use datafusion::physical_plan::ExecutionPlan;
         use futures::TryStreamExt;
+        use lance::io::exec::PreFilterSource;
+        use lance::io::exec::fts::MatchQueryExec;
         use lance_index::metrics::NoOpMetricsCollector;
         use lance_index::scalar::inverted::DocumentGranularity;
         use lance_index::scalar::inverted::query::{FtsSearchParams, MatchQuery};
@@ -1747,7 +1768,7 @@ mod integration {
         let uri = dir.path().to_str().unwrap();
         let ds = Arc::new(dataset_with_aliased_inverted_index(uri, "s_fts").await);
         let meta = idx_meta(&ds, "s_fts").await;
-        let whole = crate::index::scalar::open_inverted_index_partitions(
+        let whole = lance::index::scalar::open_inverted_index_partitions(
             &ds,
             "s",
             &meta.uuid,
@@ -1759,7 +1780,7 @@ mod integration {
         let partition_ids = whole.partition_ids().to_vec();
         assert!(!partition_ids.is_empty());
 
-        let scoped = crate::index::scalar::open_inverted_index_partitions(
+        let scoped = lance::index::scalar::open_inverted_index_partitions(
             &ds,
             "s",
             &meta.uuid,
@@ -1971,7 +1992,7 @@ mod integration {
         seg2.fragment_bitmap = Some(RoaringBitmap::from_iter([42u32]));
         seg2.local_fragment_aliases = BTreeMap::from([(17, 42)]);
 
-        let err = crate::index::vector::ivf::merge_segments(&ds, vec![seg1, seg2])
+        let err = lance::index::test_util::merge_segments(&ds, vec![seg1, seg2])
             .await
             .unwrap_err();
         assert!(matches!(err, Error::NotSupported { .. }), "{err:?}");

@@ -15,10 +15,10 @@ use lance_index::scalar::{
 };
 use rstest::rstest;
 
-use crate::Dataset;
-use crate::dataset::{UpdateBuilder, WriteParams};
-use crate::index::append::select_segments_to_merge;
-use crate::index::{DatasetIndexExt, DatasetIndexInternalExt};
+use lance::Dataset;
+use lance::dataset::{UpdateBuilder, WriteParams};
+use lance::index::test_util::select_segments_to_merge;
+use lance::index::{DatasetIndexExt, DatasetIndexInternalExt};
 
 const INDEX: &str = "test_idx";
 

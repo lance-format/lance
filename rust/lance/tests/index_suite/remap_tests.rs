@@ -1,9 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use super::*;
-use crate::index::tests::support::*;
+use lance::Dataset;
+use lance::dataset::optimize::remapping::RemapResult;
+use lance::index::scalar::IndexDetails;
+use lance::index::test_util::support::*;
+use lance::index::test_util::{DatasetIndexInternals, remap_deletes_all_indexed_rows, remap_index};
+use lance::utils::test::internals::DatasetInternals;
+use lance_index::IndexType;
+use lance_index::scalar::RowAddrTranslator;
+use roaring::RoaringBitmap;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use arrow::datatypes::{Float32Type, Int32Type};
 use lance_core::utils::row_addr_remap::RowAddrRemap;
@@ -13,11 +21,11 @@ use lance_linalg::distance::DistanceType;
 use lance_table::feature_flags::FLAG_INDEPENDENT_COVERING_FIELDS;
 use rstest::rstest;
 
-use crate::dataset::transaction::{Operation, Transaction};
-use crate::index::DatasetIndexExt;
-use crate::index::segment::index_type_is_known;
-use crate::index::vector::VectorIndexParams;
-use crate::utils::test::copy_test_data_to_tmp;
+use lance::dataset::transaction::{Operation, Transaction};
+use lance::index::DatasetIndexExt;
+use lance::index::test_util::index_type_is_known;
+use lance::index::vector::VectorIndexParams;
+use lance::utils::test::copy_test_data_to_tmp;
 
 #[rstest]
 #[case::missing_details("v0.18.2/index_no_details.lance", None)]
@@ -265,14 +273,14 @@ async fn test_remap_index_rejects_malformed_covering_fields() {
             .any(|idx| idx.uuid == index_uuid && idx.covering_fields == [999, 999]),
         "test setup should have produced a malformed entry"
     );
-    dataset.index_cache.clear().await;
-    let metadata_key = crate::session::index_caches::IndexMetadataKey {
+    dataset.index_cache().clear().await;
+    let metadata_key = lance::session::index_caches::IndexMetadataKey {
         version: dataset.version().version,
-        store_identity: &dataset.table_state.object_store.store_prefix,
-        e_tag: dataset.table_state.manifest_location.e_tag.as_deref(),
+        store_identity: &dataset.table_state().object_store.store_prefix,
+        e_tag: dataset.table_state().manifest_location.e_tag.as_deref(),
     };
     dataset
-        .index_cache
+        .index_cache()
         .insert_with_key(&metadata_key, Arc::new(indices))
         .await;
 
@@ -334,7 +342,7 @@ async fn test_remap_index_drops_a_covered_index(#[case] keys_only: bool) {
 /// rather than failing.
 #[tokio::test]
 async fn test_legacy_fts_index_survives_eager_compaction() {
-    use crate::dataset::optimize::{CompactionOptions, compact_files};
+    use lance::dataset::optimize::{CompactionOptions, compact_files};
     use lance_index::scalar::FullTextSearchQuery;
     let dir = copy_test_data_to_tmp("0.27.0/legacy_fts_index").unwrap();
     let mut dataset = Dataset::open(&dir.path_str()).await.unwrap();

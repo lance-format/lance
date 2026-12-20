@@ -87,7 +87,7 @@ fn remap_training_stream(
 /// every indexed row; the check stops at the first surviving row.
 const REMAP_DELETE_CHECK_BATCH: u32 = 64 * 1024;
 
-async fn remap_deletes_all_indexed_rows(
+pub(super) async fn remap_deletes_all_indexed_rows(
     dataset: &Dataset,
     indexed_fragments: &RoaringBitmap,
     row_id_map: &RowAddrTranslator,
@@ -387,6 +387,3 @@ pub(crate) async fn remap_index(
         minor_version: super::segment::merged_minor_version([matched]),
     }))
 }
-
-#[cfg(test)]
-mod tests;

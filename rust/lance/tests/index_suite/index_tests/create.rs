@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use super::support::*;
 use super::*;
 use arrow_array::types::UInt64Type;
+use lance::index::test_util::support::*;
 
 #[tokio::test]
 async fn test_recreate_index() {
@@ -1033,7 +1033,7 @@ async fn test_vector_index_survives_updating_all_rows() {
         .await
         .unwrap();
 
-    let update = crate::dataset::UpdateBuilder::new(Arc::new(dataset.clone()))
+    let update = lance::dataset::UpdateBuilder::new(Arc::new(dataset.clone()))
         .set("vector", "vector")
         .unwrap()
         .build()
@@ -1314,7 +1314,7 @@ async fn test_scalar_index_retained_after_delete_all(
     // Critical test: Verify the fragment bitmap is empty after delete
     let index_after_delete = &indices_after_delete[0];
     let effective_bitmap = index_after_delete
-        .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+        .effective_fragment_bitmap(&dataset.table_state().fragment_bitmap)
         .unwrap();
     assert!(
         effective_bitmap.is_empty(),
@@ -1440,7 +1440,7 @@ async fn test_scalar_index_retained_after_update(
     #[case] index_type: IndexType,
     #[case] params: Box<dyn IndexParams>,
 ) {
-    use crate::dataset::UpdateBuilder;
+    use lance::dataset::UpdateBuilder;
     use lance_datagen::{BatchCount, ByteCount, RowCount, array};
 
     // Create dataset with initial data
@@ -1521,7 +1521,7 @@ async fn test_scalar_index_retained_after_update(
     let indices = dataset.load_indices().await.unwrap();
     let index = &indices[0];
     let effective_bitmap = index
-        .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+        .effective_fragment_bitmap(&dataset.table_state().fragment_bitmap)
         .unwrap();
     assert!(
         effective_bitmap.is_empty(),

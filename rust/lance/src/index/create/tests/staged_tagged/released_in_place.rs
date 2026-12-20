@@ -29,7 +29,7 @@ use uuid::Uuid;
 use crate::dataset::optimize::{
     CompactionPlan, CompactionPlanner, TaskData, compact_files_with_planner,
 };
-use crate::index::tests::support::raw_manifest_indices;
+use crate::index::test_util::support::raw_manifest_indices;
 
 const BTREE: &str = "i_idx";
 const TEXT: &str = "text_idx";

@@ -1,7 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use super::*;
+//! Index test fixtures shared by unit tests and the `index_suite`
+//! integration target.
+
+use crate::dataset::optimize::compact_files;
+use crate::dataset::transaction::{Operation, Transaction};
+use crate::dataset::{WriteMode, WriteParams};
+use crate::index::vector::VectorIndexParams;
+use crate::index::vector::details::vector_index_details_default;
+use crate::index::*;
+use arrow::array::AsArray;
+use arrow::datatypes::{Float32Type, Int32Type};
+use arrow_array::Int32Array;
+use arrow_array::{FixedSizeListArray, Float32Array, RecordBatch, RecordBatchIterator};
+use arrow_schema::{DataType, Field, Schema};
+use lance_arrow::*;
+use lance_datagen::gen_batch;
+use lance_datagen::{BatchCount, RowCount, array};
+use lance_index::metrics::NoOpMetricsCollector;
+use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
+use lance_index::vector::{
+    ivf::IvfBuildParams,
+    kmeans::{KMeansParams, train_kmeans},
+};
+use lance_index::{INDEX_FILE_NAME, IndexParams, IndexType};
+use lance_io::{object_store::WrappingObjectStore, utils::tracking_store::IoStats};
+use lance_linalg::distance::DistanceType;
+use lance_table::feature_flags::{FLAG_COVERED_INDEX_METADATA, FLAG_INDEPENDENT_COVERING_FIELDS};
+use lance_testing::datagen::generate_random_array;
+use std::collections::HashSet;
+use uuid::Uuid;
+
+use crate::Dataset;
+use lance_table::format::IndexMetadata;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
