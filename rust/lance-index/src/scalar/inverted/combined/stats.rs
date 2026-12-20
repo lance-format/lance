@@ -237,6 +237,17 @@ pub async fn build_combined_bm25_scorer(
     corpus: CombinedCorpusStats<'_>,
     metrics: Option<&dyn MetricsCollector>,
 ) -> Result<CombinedFieldsBM25Scorer> {
+    if columns
+        .iter()
+        .flat_map(|column| &column.indices)
+        .any(|index| {
+            crate::scalar::lance_format::index_payload_budget(index.store.as_ref()).is_some()
+        })
+    {
+        return Err(Error::backpressure(
+            "use the admitted BM25F statistics producer for budgeted indexes",
+        ));
+    }
     let terms = unique_terms(tokens);
     if let Some(flat) = corpus.flat() {
         debug_assert_eq!(flat.doc_counts.len(), columns.len());

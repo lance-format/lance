@@ -425,6 +425,10 @@ impl Writer for SpillWriter {
         self.backing.finished.store(true, Ordering::Relaxed);
         Ok(result)
     }
+
+    fn needs_batch_flush(&self) -> bool {
+        self.inner.needs_batch_flush()
+    }
 }
 
 /// A [`SpillStore`] that writes temporary files to a local temp directory.
@@ -673,6 +677,8 @@ impl LocalSpillStore {
                     file,
                     _backing: backing.clone(),
                 }),
+                buffer: Vec::new(),
+                spare_buffer: Vec::new(),
                 pending: None,
                 position: 0,
             };
@@ -700,28 +706,46 @@ struct SpillWriteFile {
     _backing: Arc<SpillBacking>,
 }
 
+/// Buffer capacity for [`LocalSpillWriter`] to coalesce small writes into
+/// fewer `spawn_blocking` `write(2)` syscalls, matching
+/// `object_writer::LOCAL_WRITER_BUFFER_CAPACITY`.
+const LOCAL_SPILL_BUFFER_CAPACITY: usize = 256 * 1024;
+
 /// One outstanding local write, with backing ownership inside the blocking
 /// task. Tokio's file writer cannot attach our quota to its detached I/O task.
+///
+/// Small writes accumulate in `buffer` while at most one `pending` blocking
+/// write runs, so the next buffer can be filled concurrently with local I/O.
+/// Dropping the writer without shutting down discards any undispatched
+/// `buffer` without starting I/O for a file the spilled handle will unlink;
+/// an in-flight `pending` task keeps the backing charged until it finishes.
 struct LocalSpillWriter {
     file: Arc<SpillWriteFile>,
-    pending: Option<tokio::task::JoinHandle<io::Result<()>>>,
+    /// Foreground buffer, grown lazily up to [`LOCAL_SPILL_BUFFER_CAPACITY`]
+    /// so empty or tiny spills do not allocate the full capacity. Bytes here
+    /// are accepted but not yet written.
+    buffer: Vec<u8>,
+    /// Empty allocation from a completed background write, reused by the next
+    /// foreground buffer. Only capacities up to [`LOCAL_SPILL_BUFFER_CAPACITY`]
+    /// are retained so a large pass-through write cannot pin memory.
+    spare_buffer: Vec<u8>,
+    /// At most one in-flight local write. `None` means local I/O is idle.
+    /// The task returns its `Vec` so its allocation can be recycled.
+    pending: Option<tokio::task::JoinHandle<io::Result<Vec<u8>>>>,
+    /// Bytes accepted into `buffer` or dispatched to `pending`.
     position: usize,
 }
 
-impl AsyncWrite for LocalSpillWriter {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        match self.as_mut().poll_flush(cx) {
-            Poll::Ready(Ok(())) => {}
-            other => return other.map_ok(|_| 0),
-        }
-        let Some(position) = self.position.checked_add(buf.len()) else {
-            return Poll::Ready(Err(io::Error::other("spill writer position overflow")));
-        };
-        let bytes = buf.to_vec();
+impl LocalSpillWriter {
+    fn spawn_write(&mut self, bytes: Vec<u8>) {
+        debug_assert!(
+            self.pending.is_none(),
+            "spill writer already has an in-flight local write"
+        );
+        debug_assert!(
+            !bytes.is_empty(),
+            "spill writer must not dispatch an empty write"
+        );
         let file = self.file.clone();
         self.pending = Some(tokio::task::spawn_blocking(move || {
             let mut handle = &file.file;
@@ -742,13 +766,12 @@ impl AsyncWrite for LocalSpillWriter {
                 .fetch_add(bytes.len() as u64, Ordering::Relaxed);
             #[cfg(feature = "metrics")]
             metrics::counter!("lance_spill_write_bytes_total").increment(bytes.len() as u64);
-            Ok(())
+            Ok(bytes)
         }));
-        self.position = position;
-        Poll::Ready(Ok(buf.len()))
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    /// Poll the in-flight write and recycle its buffer when it finishes.
+    fn poll_reap_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let Some(task) = self.pending.as_mut() else {
             return Poll::Ready(Ok(()));
         };
@@ -756,8 +779,114 @@ impl AsyncWrite for LocalSpillWriter {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(result) => result,
         };
+        // Clear before unwrapping so an error does not leave a completed
+        // handle behind for a later call to poll again.
         self.pending = None;
-        Poll::Ready(result.map_err(io::Error::other).and_then(|result| result))
+        let mut bytes = result.map_err(io::Error::other)??;
+        if bytes.capacity() <= LOCAL_SPILL_BUFFER_CAPACITY
+            && bytes.capacity() > self.spare_buffer.capacity()
+        {
+            bytes.clear();
+            self.spare_buffer = bytes;
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    /// Hand the non-empty foreground buffer to a background write, keeping the
+    /// spare allocation for the foreground.
+    fn dispatch_buffer(&mut self) {
+        debug_assert!(
+            !self.buffer.is_empty(),
+            "spill writer must not dispatch an empty buffer"
+        );
+        debug_assert!(
+            self.pending.is_none(),
+            "spill writer must wait for the previous write before dispatching"
+        );
+        std::mem::swap(&mut self.buffer, &mut self.spare_buffer);
+        let bytes = std::mem::take(&mut self.spare_buffer);
+        self.spawn_write(bytes);
+    }
+}
+
+impl AsyncWrite for LocalSpillWriter {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        // Surface a completed background write's error and reclaim its buffer
+        // without waiting on an unfinished one, preserving overlap.
+        if this.pending.as_ref().is_some_and(|task| task.is_finished()) {
+            match this.poll_reap_pending(cx) {
+                Poll::Ready(result) => result?,
+                Poll::Pending => {}
+            }
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if this.buffer.len() >= LOCAL_SPILL_BUFFER_CAPACITY {
+            std::task::ready!(this.poll_reap_pending(cx))?;
+            this.dispatch_buffer();
+        }
+        if this.buffer.is_empty() && buf.len() >= LOCAL_SPILL_BUFFER_CAPACITY {
+            std::task::ready!(this.poll_reap_pending(cx))?;
+            let Some(position) = this.position.checked_add(buf.len()) else {
+                return Poll::Ready(Err(io::Error::other("spill writer position overflow")));
+            };
+            let bytes = if buf.len() <= this.spare_buffer.capacity() {
+                debug_assert!(
+                    this.spare_buffer.is_empty(),
+                    "spill writer spare buffer must be empty"
+                );
+                let mut bytes = std::mem::take(&mut this.spare_buffer);
+                bytes.extend_from_slice(buf);
+                bytes
+            } else {
+                buf.to_vec()
+            };
+            this.spawn_write(bytes);
+            this.position = position;
+            return Poll::Ready(Ok(buf.len()));
+        }
+
+        if this.buffer.is_empty() && this.spare_buffer.capacity() > this.buffer.capacity() {
+            std::mem::swap(&mut this.buffer, &mut this.spare_buffer);
+        }
+        let available = LOCAL_SPILL_BUFFER_CAPACITY - this.buffer.len();
+        debug_assert!(available > 0, "spill writer buffer must not be full");
+        let n = available.min(buf.len());
+        let Some(position) = this.position.checked_add(n) else {
+            return Poll::Ready(Err(io::Error::other("spill writer position overflow")));
+        };
+        let required = this.buffer.len() + n;
+        if required > this.buffer.capacity() {
+            let target = required
+                .next_power_of_two()
+                .min(LOCAL_SPILL_BUFFER_CAPACITY);
+            let current_len = this.buffer.len();
+            this.buffer.reserve_exact(target - current_len);
+        }
+        this.buffer.extend_from_slice(&buf[..n]);
+        this.position = position;
+        if this.buffer.len() == LOCAL_SPILL_BUFFER_CAPACITY && this.pending.is_none() {
+            this.dispatch_buffer();
+        }
+        Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        std::task::ready!(self.poll_reap_pending(cx))?;
+        if !self.buffer.is_empty() {
+            self.dispatch_buffer();
+            // Register the waker on the new task before returning, and keep
+            // the handle if this future is cancelled so a retry only awaits
+            // the same write without duplicating it.
+            std::task::ready!(self.poll_reap_pending(cx))?;
+        }
+        Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -777,6 +906,10 @@ impl Writer for LocalSpillWriter {
             size: self.position,
             e_tag: None,
         })
+    }
+
+    fn needs_batch_flush(&self) -> bool {
+        false
     }
 }
 
@@ -1931,6 +2064,11 @@ mod tests {
             });
             ready.await.unwrap();
             writer.write_all(&[0; 100]).await.unwrap();
+            // Push the buffered write into the blocked worker before aborting
+            // so the test exercises an in-flight local I/O task.
+            let mut flush = Box::pin(writer.flush());
+            assert!(matches!(futures::poll!(flush.as_mut()), Poll::Pending));
+            drop(flush);
             drop(writer);
             drop(spill);
             let quota = store.quota.as_ref().unwrap();
@@ -2378,5 +2516,324 @@ mod tests {
                 .as_ref(),
             b"data"
         );
+    }
+
+    fn manual_local_spill(store: &LocalSpillStore, name: &str) -> (LocalSpillWriter, LocalSpill) {
+        let directory = store.ensure_temp_dir().unwrap();
+        let fs_path = directory.path().join(name);
+        let os_path = Path::from_absolute_path(&fs_path).unwrap();
+        let backing = Arc::new(SpillBacking {
+            fs_path,
+            quota: store.quota.clone(),
+            accepted: AtomicU64::new(0),
+            finished: AtomicBool::new(false),
+            directory,
+            metrics: store.metrics.clone(),
+        });
+        store.metrics.allocated();
+        let file = std::fs::File::create(&backing.fs_path).unwrap();
+        let writer = LocalSpillWriter {
+            file: Arc::new(SpillWriteFile {
+                file,
+                _backing: backing.clone(),
+            }),
+            buffer: Vec::new(),
+            spare_buffer: Vec::new(),
+            pending: None,
+            position: 0,
+        };
+        (writer, LocalSpill { os_path, backing })
+    }
+
+    #[tokio::test]
+    async fn test_spill_writer_lazy_buffer_growth() {
+        let store = LocalSpillStore::new().unwrap();
+        let (mut writer, spill) = manual_local_spill(&store, "lazy.bin");
+        let path = spill.backing.fs_path.clone();
+
+        writer.write_all(b"hello").await.unwrap();
+        assert_eq!(writer.position, 5);
+        assert_eq!(writer.buffer.len(), 5);
+        assert!(writer.buffer.capacity() < LOCAL_SPILL_BUFFER_CAPACITY);
+        assert_eq!(writer.spare_buffer.capacity(), 0);
+        assert!(writer.pending.is_none());
+
+        Writer::shutdown(&mut writer).await.unwrap();
+        assert!(writer.buffer.is_empty());
+        assert!(writer.pending.is_none());
+        assert!(writer.spare_buffer.capacity() < LOCAL_SPILL_BUFFER_CAPACITY);
+        assert_eq!(std::fs::read(&path).unwrap(), b"hello");
+
+        drop(writer);
+        drop(spill);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn test_spill_writer_full_buffer_dispatches_automatically() {
+        let store = LocalSpillStore::new().unwrap();
+        let (mut writer, spill) = manual_local_spill(&store, "full.bin");
+        let path = spill.backing.fs_path.clone();
+        let data = vec![0x33u8; LOCAL_SPILL_BUFFER_CAPACITY];
+
+        for chunk in data.chunks(64 * 1024) {
+            writer.write_all(chunk).await.unwrap();
+        }
+        assert_eq!(writer.position, LOCAL_SPILL_BUFFER_CAPACITY);
+        assert!(
+            writer.buffer.is_empty(),
+            "a full foreground buffer should hand off to pending"
+        );
+        assert!(
+            writer.pending.is_some(),
+            "a full foreground buffer should dispatch immediately"
+        );
+
+        Writer::shutdown(&mut writer).await.unwrap();
+        assert!(writer.pending.is_none());
+        assert!(writer.spare_buffer.capacity() <= LOCAL_SPILL_BUFFER_CAPACITY);
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+
+        drop(writer);
+        drop(spill);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn test_spill_writer_partial_write_across_buffer_boundary() {
+        let store = LocalSpillStore::new().unwrap();
+        let (mut writer, spill) = manual_local_spill(&store, "partial.bin");
+        let path = spill.backing.fs_path.clone();
+        let prefix = vec![0x11u8; 200 * 1024];
+        let suffix: Vec<u8> = (0..100 * 1024).map(|i| (i % 251) as u8).collect();
+
+        writer.write_all(&prefix).await.unwrap();
+        assert_eq!(writer.buffer.len(), prefix.len());
+        assert!(writer.pending.is_none());
+
+        let space = LOCAL_SPILL_BUFFER_CAPACITY - prefix.len();
+        let first = writer.write(&suffix).await.unwrap();
+        assert_eq!(first, space);
+        assert_eq!(writer.position, LOCAL_SPILL_BUFFER_CAPACITY);
+        assert!(writer.buffer.is_empty());
+        assert!(writer.pending.is_some());
+
+        writer.write_all(&suffix[first..]).await.unwrap();
+        assert_eq!(writer.position, prefix.len() + suffix.len());
+        Writer::shutdown(&mut writer).await.unwrap();
+
+        let mut expected = prefix;
+        expected.extend_from_slice(&suffix);
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+
+        drop(writer);
+        drop(spill);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn test_spill_writer_large_passthrough_drops_oversized_spare() {
+        let store = LocalSpillStore::new().unwrap();
+        let (mut writer, spill) = manual_local_spill(&store, "large.bin");
+        let path = spill.backing.fs_path.clone();
+        let data = vec![0x44u8; 1024 * 1024];
+
+        writer.write_all(&data).await.unwrap();
+        assert_eq!(writer.position, data.len());
+        assert!(writer.buffer.is_empty());
+        assert!(writer.pending.is_some());
+
+        Writer::shutdown(&mut writer).await.unwrap();
+        assert!(writer.pending.is_none());
+        assert_eq!(writer.spare_buffer.capacity(), 0);
+        assert!(writer.spare_buffer.capacity() <= LOCAL_SPILL_BUFFER_CAPACITY);
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+
+        drop(writer);
+        drop(spill);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn test_spill_writer_direct_passthrough_reuses_spare() {
+        let store = LocalSpillStore::new().unwrap();
+        let (mut writer, spill) = manual_local_spill(&store, "reuse.bin");
+        let path = spill.backing.fs_path.clone();
+        let first = vec![0x55u8; LOCAL_SPILL_BUFFER_CAPACITY];
+        let second = vec![0x66u8; LOCAL_SPILL_BUFFER_CAPACITY];
+
+        writer.write_all(&first).await.unwrap();
+        Writer::shutdown(&mut writer).await.unwrap();
+        assert_eq!(writer.spare_buffer.capacity(), LOCAL_SPILL_BUFFER_CAPACITY);
+        assert!(writer.spare_buffer.is_empty());
+        let spare_ptr = writer.spare_buffer.as_ptr();
+
+        writer.write_all(&second).await.unwrap();
+        assert_eq!(writer.position, 2 * LOCAL_SPILL_BUFFER_CAPACITY);
+        assert!(writer.buffer.is_empty());
+        assert!(writer.pending.is_some());
+        Writer::shutdown(&mut writer).await.unwrap();
+        assert_eq!(writer.spare_buffer.as_ptr(), spare_ptr);
+        assert_eq!(writer.spare_buffer.capacity(), LOCAL_SPILL_BUFFER_CAPACITY);
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes.len(), 2 * LOCAL_SPILL_BUFFER_CAPACITY);
+        assert!(
+            bytes[..LOCAL_SPILL_BUFFER_CAPACITY]
+                .iter()
+                .all(|&b| b == 0x55)
+        );
+        assert!(
+            bytes[LOCAL_SPILL_BUFFER_CAPACITY..]
+                .iter()
+                .all(|&b| b == 0x66)
+        );
+
+        drop(writer);
+        drop(spill);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn test_aborted_buffered_write_discards_buffer_and_releases_quota() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let store = LocalSpillStore::with_cap(100 * 1024).unwrap();
+            let quota = store.quota.as_ref().unwrap();
+            let (mut writer, spill) = store.new_spill_inner().await.unwrap();
+            let spill_path = spill.backing.fs_path.clone();
+            let (release, wait) = std::sync::mpsc::channel();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                wait.recv().unwrap();
+            });
+            ready.await.unwrap();
+
+            for _ in 0..100 {
+                writer.write_all(&[0u8; 1024]).await.unwrap();
+            }
+            assert_eq!(writer.tell().await.unwrap(), 100 * 1024);
+            let usage = store.metrics().snapshot();
+            assert_eq!(usage.accepted_bytes, 100 * 1024);
+            assert_eq!(usage.bytes_written, 0);
+            assert_eq!(usage.charged_bytes, 100 * 1024);
+            assert_eq!(usage.live_files, 1);
+            assert_eq!(quota.used.load(Ordering::Relaxed), 100 * 1024);
+            assert!(spill_path.exists());
+
+            drop(writer);
+            drop(spill);
+            assert!(
+                !spill_path.exists(),
+                "aborted buffered bytes must be discarded without starting I/O"
+            );
+            assert_eq!(quota.used.load(Ordering::Relaxed), 0);
+            let usage = store.metrics().snapshot();
+            assert_eq!(usage.accepted_bytes, 100 * 1024);
+            assert_eq!(usage.bytes_written, 0);
+            assert_eq!(usage.charged_bytes, 0);
+            assert_eq!(usage.live_files, 0);
+
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn test_spill_writer_ping_pong_overlap_and_backpressure() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let total = 512 * 1024 + 1;
+            let store = LocalSpillStore::with_cap(total as u64).unwrap();
+            let (mut writer, spill) = store.new_spill().await.unwrap();
+            assert!(!writer.needs_batch_flush());
+            let (release, wait) = std::sync::mpsc::channel();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                wait.recv().unwrap();
+            });
+            ready.await.unwrap();
+
+            let first = vec![0x11u8; 64 * 1024];
+            for _ in 0..4 {
+                writer.write_all(&first).await.unwrap();
+            }
+            let second = vec![0x22u8; 64 * 1024];
+            for _ in 0..4 {
+                writer.write_all(&second).await.unwrap();
+            }
+            let usage = store.metrics().snapshot();
+            assert_eq!(usage.accepted_bytes, 512 * 1024);
+            assert_eq!(usage.bytes_written, 0);
+
+            let tail_byte = [0xABu8];
+            let mut tail = std::pin::pin!(writer.write_all(&tail_byte));
+            assert!(matches!(futures::poll!(tail.as_mut()), Poll::Pending));
+            assert_eq!(store.metrics().snapshot().accepted_bytes, 512 * 1024);
+
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            tail.await.unwrap();
+            Writer::shutdown(writer.as_mut()).await.unwrap();
+
+            let reader = spill.reader().await.unwrap();
+            let data = reader.get_all().await.unwrap();
+            assert_eq!(data.len(), total);
+            assert!(data[..256 * 1024].iter().all(|&b| b == 0x11));
+            assert!(data[256 * 1024..512 * 1024].iter().all(|&b| b == 0x22));
+            assert_eq!(data[512 * 1024], 0xAB);
+            let usage = store.metrics().snapshot();
+            assert_eq!(usage.accepted_bytes, total as u64);
+            assert_eq!(usage.bytes_written, total as u64);
+            assert_eq!(usage.charged_bytes, total as u64);
+        });
+    }
+
+    #[test]
+    fn test_cancelled_flush_resumes_without_losing_bytes() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let data = b"cancelled flush";
+            let store = LocalSpillStore::with_cap(data.len() as u64).unwrap();
+            let (mut writer, spill) = store.new_spill().await.unwrap();
+            let (release, wait) = std::sync::mpsc::channel();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                wait.recv().unwrap();
+            });
+            ready.await.unwrap();
+
+            writer.write_all(data).await.unwrap();
+            let mut flush = Box::pin(writer.flush());
+            assert!(matches!(futures::poll!(flush.as_mut()), Poll::Pending));
+            drop(flush);
+            assert!(spill.reader().await.is_err());
+
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            Writer::shutdown(writer.as_mut()).await.unwrap();
+
+            let reader = spill.reader().await.unwrap();
+            assert_eq!(reader.get_all().await.unwrap().as_ref(), data);
+            let usage = store.metrics().snapshot();
+            assert_eq!(usage.accepted_bytes, data.len() as u64);
+            assert_eq!(usage.bytes_written, data.len() as u64);
+            assert_eq!(usage.charged_bytes, data.len() as u64);
+        });
     }
 }

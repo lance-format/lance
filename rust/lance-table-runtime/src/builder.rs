@@ -14,6 +14,7 @@ use lance_io::object_store::{
     DEFAULT_CLOUD_IO_PARALLELISM, LanceNamespaceStorageOptionsProvider, ObjectStore,
     ObjectStoreParams, StorageOptions, StorageOptionsAccessor,
 };
+use lance_io::scheduler::PayloadReadBudget;
 use lance_namespace::LanceNamespace;
 use lance_namespace::models::DescribeTableRequest;
 use lance_table::{
@@ -27,7 +28,7 @@ use lance_table::{
 };
 #[cfg(feature = "aws")]
 use object_store::aws::AwsCredentialProvider;
-use object_store::{DynObjectStore, path::Path};
+use object_store::{DynObjectStore, ObjectStoreExt, path::Path};
 use prost::Message;
 use tracing::{info, instrument};
 use url::Url;
@@ -558,6 +559,91 @@ impl TableBuilder {
                 Err(e)
             }
         }
+    }
+
+    /// Cold-open an explicit main-branch generation for admitted cursor work.
+    /// The table binding retains its construction lease.
+    #[doc(hidden)]
+    pub async fn load_admitted_fts_snapshot(
+        mut self,
+        session: Arc<TableSession>,
+        expected_etag: &str,
+        budget: &dyn PayloadReadBudget,
+    ) -> Result<Table> {
+        let Some(Ref::VersionNumber(version)) = self.version.take() else {
+            return Err(Error::invalid_input(
+                "admitted FTS requires an explicit snapshot version",
+            ));
+        };
+        if self.manifest.is_some()
+            || self.namespace_managed.is_some()
+            || self.commit_handler.is_some()
+            || self.table_uri.starts_with("s3+ddb:")
+            || !self.base_store_params.is_empty()
+            || !lance_io::object_store::strong_etag(expected_etag)
+        {
+            return Err(Error::backpressure(
+                "admitted FTS requires a committed snapshot and a strong manifest generation",
+            ));
+        }
+        let storage_bytes = self
+            .options
+            .storage_options()
+            .into_iter()
+            .flatten()
+            .chain(self.storage_options_override.as_ref().into_iter().flatten())
+            .try_fold(0_u64, |bytes, (key, value)| {
+                bytes
+                    .checked_add(key.len() as u64)?
+                    .checked_add(value.len() as u64)?
+                    .checked_add(256)
+            });
+        let workspace = storage_bytes
+            .and_then(|bytes| bytes.checked_add(self.table_uri.len() as u64))
+            .and_then(|bytes| bytes.checked_add(expected_etag.len() as u64))
+            .and_then(|bytes| bytes.checked_mul(16))
+            .and_then(|bytes| bytes.checked_add(64 * 1024))
+            .ok_or_else(|| {
+                Error::backpressure("admitted FTS store binding exceeds its size bound")
+            })?;
+        let store_memory = budget.reserve(workspace)?;
+        self.session = Some(session.clone());
+        let namespace_options = self.apply_storage_options_override();
+        let (object_store, base_path, commit_handler) =
+            self.resolve_object_store(&namespace_options).await?;
+        let mut location = commit_handler
+            .resolve_version_location(&base_path, version, &object_store.inner)
+            .await?;
+        if location.size.is_none() || location.e_tag.is_none() {
+            let meta = object_store.inner.head(&location.path).await?;
+            location.size = Some(meta.size);
+            location.e_tag = meta.e_tag;
+        }
+        if location.version != version || location.e_tag.as_deref() != Some(expected_etag) {
+            return Err(Error::RefConflict {
+                message: "FTS snapshot manifest generation changed".into(),
+            });
+        }
+        let (mut manifest, manifest_memory) =
+            crate::manifest::read_admitted_manifest(&object_store, &location, budget).await?;
+        ensure_can_read_manifest(&manifest)?;
+        check_manifest_storage_version(&mut manifest)?;
+        let mut table = Table::checkout_manifest(
+            object_store,
+            base_path,
+            self.table_uri,
+            Arc::new(manifest),
+            location,
+            session,
+            commit_handler,
+            self.file_reader_options,
+            Some(self.options),
+            None,
+            self.allow_external_blob_outside_bases,
+        )
+        .await?;
+        table.state._admitted_snapshot = Some(Arc::new((store_memory, manifest_memory)));
+        Ok(table)
     }
 
     // Runtime per-base overrides are supplied as storage options, but the dataset

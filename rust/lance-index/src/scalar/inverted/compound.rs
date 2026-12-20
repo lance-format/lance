@@ -5135,6 +5135,7 @@ async fn compound_search_impl(
     prepared_leaves: Option<&[Arc<PreparedBm25Query>]>,
     stable_order: Option<StableCompoundSearch>,
 ) -> Result<(Vec<u64>, Vec<f32>)> {
+    super::reject_admitted_compound_inputs(indices, prepared_leaves)?;
     let limit = params.limit.unwrap_or(usize::MAX);
     if limit == 0 {
         return Ok((Vec::new(), Vec::new()));
@@ -5200,6 +5201,7 @@ pub(super) async fn compound_search_with_scorer_plan(
     prepared_leaves: Option<&[Arc<PreparedBm25Query>]>,
     stable_order: Option<StableCompoundSearch>,
 ) -> Result<(Vec<u64>, Vec<f32>)> {
+    super::reject_admitted_compound_inputs(indices, prepared_leaves)?;
     let limit = params.limit.unwrap_or(usize::MAX);
     if limit == 0 {
         return Ok((Vec::new(), Vec::new()));
