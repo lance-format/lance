@@ -65,7 +65,13 @@ impl OpendalStore {
         });
         let operator = self.operator.clone();
         let offset = offset.cloned();
-        let listed_offset = offset.clone();
+        // The backend orders raw keys, but Path::from escapes some bytes. For
+        // example, "#x" sorts before "$" while "%23x" sorts after it. If an
+        // escape could move an earlier key past the offset, filter locally.
+        let listed_offset = offset
+            .as_ref()
+            .filter(|key| key.as_ref().bytes().all(|byte| byte > b'%'))
+            .cloned();
         let listed = futures::stream::once(async move {
             let needs_stat =
                 listed_offset.is_some() && operator.info().capability().list_with_start_after;
