@@ -11,6 +11,7 @@ tests/
 ├── dataset_suite/        # formerly src/dataset/tests
 │   ├── main.rs           # declares the area's modules
 │   └── <module>.rs
+├── mem_wal_suite/        # formerly unit tests under src/dataset/mem_wal
 └── <area>_suite/         # one target per area, same layout
 ```
 

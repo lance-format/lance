@@ -37,19 +37,19 @@ pub trait IndexStoreInternals {
 
 impl IndexStoreInternals for IndexStore {
     fn set_durability(&mut self, cursors: Arc<WriterCursors>, global_offset: usize) {
-        IndexStore::set_durability(self, cursors, global_offset)
+        Self::set_durability(self, cursors, global_offset)
     }
 
     fn get_btree(&self, name: &str) -> Option<&BTreeMemIndex> {
-        IndexStore::get_btree(self, name)
+        Self::get_btree(self, name)
     }
 
     fn get_hnsw(&self, name: &str) -> Option<&HnswMemIndex> {
-        IndexStore::get_hnsw(self, name)
+        Self::get_hnsw(self, name)
     }
 
     fn get_fts(&self, name: &str) -> Option<&FtsMemIndex> {
-        IndexStore::get_fts(self, name)
+        Self::get_fts(self, name)
     }
 }
 
@@ -59,7 +59,7 @@ pub trait StoredBatchInternals {
 
 impl StoredBatchInternals for StoredBatch {
     fn estimate_batch_size(batch: &RecordBatch) -> usize {
-        StoredBatch::estimate_batch_size(batch)
+        Self::estimate_batch_size(batch)
     }
 }
 
@@ -69,7 +69,7 @@ pub trait WriterCursorsInternals {
 
 impl WriterCursorsInternals for WriterCursors {
     fn advance_durable(&self, global_count: usize) {
-        WriterCursors::advance_durable(self, global_count)
+        Self::advance_durable(self, global_count)
     }
 }
 
@@ -87,6 +87,6 @@ impl FtsMemIndexPluginInternals for FtsMemIndexPlugin {
         schema: &Schema,
         index_meta: &IndexMetadata,
     ) -> Result<ResolvedIndex> {
-        FtsMemIndexPlugin::resolve_from_metadata(name, schema, index_meta)
+        Self::resolve_from_metadata(name, schema, index_meta)
     }
 }

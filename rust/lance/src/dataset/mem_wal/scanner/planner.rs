@@ -130,7 +130,7 @@ pub struct LsmScanPlanner {
 /// at once when planning an LSM read. Each flushed generation costs a
 /// manifest and a schema read against object storage; 16 in flight keeps a
 /// 100-source read in the low hundreds of milliseconds instead of seconds.
-pub(crate) const SOURCE_SCAN_BUILD_CONCURRENCY: usize = 16;
+pub const SOURCE_SCAN_BUILD_CONCURRENCY: usize = 16;
 
 impl LsmScanPlanner {
     /// Create a new planner.
