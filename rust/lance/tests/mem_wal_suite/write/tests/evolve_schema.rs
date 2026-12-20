@@ -16,10 +16,10 @@ use lance_io::object_store::ObjectStore;
 use object_store::path::Path;
 use uuid::Uuid;
 
-use lance::dataset::mem_wal::write::test_support::*;
-use lance::dataset::mem_wal::write::{ShardWriter, ShardWriterConfig};
 use lance::dataset::Dataset;
 use lance::dataset::mem_wal::ShardManifestStore;
+use lance::dataset::mem_wal::write::test_support::*;
+use lance::dataset::mem_wal::write::{ShardWriter, ShardWriterConfig};
 
 /// Replay starts each memtable where the WAL entry it reads says to.
 mod replay {
@@ -241,13 +241,11 @@ mod replay {
 /// A live writer moved onto a new schema keeps writing and reading.
 mod evolve {
     use super::*;
+    use crate::write::tests::integration::{create_test_batch, create_test_schema};
+    use arrow_array::{Int64Array, RecordBatchIterator};
     use lance::dataset::WriteParams;
     use lance::dataset::mem_wal::DatasetMemWalExt;
-    use crate::write::tests::integration::{
-        create_test_batch, create_test_schema,
-    };
     use lance::index::DatasetIndexExt;
-    use arrow_array::{Int64Array, RecordBatchIterator};
     use lance_index::IndexType;
     use lance_index::scalar::FullTextSearchQuery;
     use lance_index::scalar::inverted::InvertedIndexParams;
@@ -517,10 +515,10 @@ mod evolve {
 
         // Read the row back from the flushed generation alone: by scan, by key,
         // and through the generation's FTS index.
-        use lance::dataset::mem_wal::scanner::{LsmScanner, ShardSnapshot};
         use arrow_array::cast::AsArray;
         use arrow_array::types::Int64Type;
         use datafusion::prelude::{col, lit};
+        use lance::dataset::mem_wal::scanner::{LsmScanner, ShardSnapshot};
         let mut snapshot =
             ShardSnapshot::new(shard_id).with_current_generation(manifest.current_generation);
         for sstable in &manifest.sstables {
@@ -683,11 +681,11 @@ mod evolve {
     /// its indexes on the old one, keeping each key's newest version.
     #[tokio::test]
     async fn test_memtable_filter_indexes_answer_across_a_rename() {
-        use lance::dataset::ColumnAlteration;
-        use lance::dataset::mem_wal::scanner::LsmScanner;
         use arrow_array::cast::AsArray;
         use arrow_array::types::Int64Type;
         use datafusion::prelude::{col, lit};
+        use lance::dataset::ColumnAlteration;
+        use lance::dataset::mem_wal::scanner::LsmScanner;
         use lance_index::scalar::ScalarIndexParams;
 
         use lance::utils::test::internals::mem_wal::newest_checks;
@@ -818,12 +816,12 @@ mod evolve {
     /// under the new names, with the new column null, on every read path.
     #[tokio::test]
     async fn test_reads_resolve_a_memtable_written_before_a_schema_change() {
-        use lance::dataset::mem_wal::scanner::LsmScanner;
-        use lance::dataset::{ColumnAlteration, NewColumnTransform};
         use arrow_array::Array;
         use arrow_array::cast::AsArray;
         use arrow_array::types::Int64Type;
         use datafusion::prelude::{col, lit};
+        use lance::dataset::mem_wal::scanner::LsmScanner;
+        use lance::dataset::{ColumnAlteration, NewColumnTransform};
 
         let (mut dataset, writer, shard_id, schema) =
             evolving_writer("evolve-read", Some(&["text_fts"])).await;

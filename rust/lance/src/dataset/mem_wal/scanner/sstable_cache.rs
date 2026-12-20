@@ -238,7 +238,7 @@ pub async fn open_sstable(
 /// SSTable PK indexes for its block lists after reading the in-memory memtables
 /// and before building their scan arms, so a test can land a write between the
 /// two by picking the open that loads the PK index.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 pub struct RunOnOpen {
     inner: SsTableCache,
     run_on: usize,
@@ -246,7 +246,7 @@ pub struct RunOnOpen {
     callback: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 impl RunOnOpen {
     pub fn new(run_on: usize, callback: impl FnOnce() + Send + 'static) -> Self {
         Self {
@@ -263,7 +263,7 @@ impl RunOnOpen {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 impl std::fmt::Debug for RunOnOpen {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RunOnOpen")
@@ -272,7 +272,7 @@ impl std::fmt::Debug for RunOnOpen {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 #[async_trait]
 impl DatasetCache for RunOnOpen {
     async fn get_or_open(

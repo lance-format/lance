@@ -19,8 +19,8 @@ use lance_index::vector::pq::builder::PQBuildParams;
 use lance_linalg::distance::MetricType;
 use uuid::Uuid;
 
-use lance::dataset::mem_wal::write::{ShardWriterConfig, WriterOptions};
 use lance::dataset::mem_wal::DatasetMemWalExt;
+use lance::dataset::mem_wal::write::{ShardWriterConfig, WriterOptions};
 use lance::dataset::{Dataset, WriteParams};
 use lance::index::DatasetIndexExt;
 use lance::index::vector::VectorIndexParams;
@@ -413,9 +413,8 @@ async fn test_mem_wal_maintained_fts_v1_flush_preserves_format() {
         .unwrap()
         .unwrap()
         .dir_id;
-    let manifest_store = lance::dataset::mem_wal::ShardManifestStore::new(
-        store, &base_path, &dir_id, shard_id, 2,
-    );
+    let manifest_store =
+        lance::dataset::mem_wal::ShardManifestStore::new(store, &base_path, &dir_id, shard_id, 2);
     let manifest = manifest_store
         .latest()
         .await
@@ -1100,9 +1099,8 @@ async fn test_shard_writer_e2e_correctness() {
         .unwrap()
         .unwrap()
         .dir_id;
-    let manifest_store = lance::dataset::mem_wal::ShardManifestStore::new(
-        store, &base_path, &dir_id, shard_id, 2,
-    );
+    let manifest_store =
+        lance::dataset::mem_wal::ShardManifestStore::new(store, &base_path, &dir_id, shard_id, 2);
     let manifest = manifest_store
         .latest()
         .await
@@ -1198,8 +1196,8 @@ async fn test_shard_writer_e2e_correctness() {
 /// derived open returned base rows as generation rows.
 #[tokio::test]
 async fn test_flush_and_read_with_path_bound_object_store() {
-    use lance::dataset::mem_wal::scanner::{LsmScanner, ShardSnapshot};
     use futures::TryStreamExt;
+    use lance::dataset::mem_wal::scanner::{LsmScanner, ShardSnapshot};
     use lance_io::object_store::ObjectStoreParams;
     use tempfile::TempDir;
 
@@ -1229,8 +1227,10 @@ async fn test_flush_and_read_with_path_bound_object_store() {
         )),
         ..Default::default()
     };
-    let dataset =
-        dataset.with_object_store(dataset.table_state().object_store.clone(), Some(store_params));
+    let dataset = dataset.with_object_store(
+        dataset.table_state().object_store.clone(),
+        Some(store_params),
+    );
 
     let shard_id = Uuid::new_v4();
     let writer = dataset
@@ -1304,10 +1304,10 @@ async fn test_flush_and_read_with_path_bound_object_store() {
 /// base dataset's own store, so they would show up here either way.
 #[tokio::test]
 async fn test_store_params_reach_generation_write_and_read() {
+    use futures::TryStreamExt;
     use lance::dataset::builder::DatasetBuilder;
     use lance::dataset::mem_wal::scanner::{LsmScanner, ShardSnapshot};
     use lance::dataset::mem_wal::test_util::observable_store_params;
-    use futures::TryStreamExt;
     use tempfile::TempDir;
 
     let vector_dim = 8;
@@ -1406,8 +1406,8 @@ async fn test_store_params_reach_generation_write_and_read() {
 /// table and the scan silently returns base rows as WAL rows.
 #[tokio::test]
 async fn test_fresh_tier_scan_with_path_bound_object_store() {
-    use lance::dataset::mem_wal::scanner::{LsmScanner, ShardSnapshot};
     use futures::TryStreamExt;
+    use lance::dataset::mem_wal::scanner::{LsmScanner, ShardSnapshot};
     use lance_io::object_store::ObjectStoreParams;
     use tempfile::TempDir;
 

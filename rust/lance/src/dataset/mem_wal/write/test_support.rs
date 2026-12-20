@@ -250,11 +250,7 @@ pub fn create_test_schema() -> Arc<ArrowSchema> {
     ]))
 }
 
-pub fn create_test_batch(
-    schema: &ArrowSchema,
-    start_id: i32,
-    num_rows: usize,
-) -> RecordBatch {
+pub fn create_test_batch(schema: &ArrowSchema, start_id: i32, num_rows: usize) -> RecordBatch {
     RecordBatch::try_new(
         Arc::new(schema.clone()),
         vec![

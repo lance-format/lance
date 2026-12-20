@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use uuid::Uuid;
 
-use lance::dataset::mem_wal::write::stats::*;
 use lance::dataset::mem_wal::index::MemIndexSpec;
 use lance::dataset::mem_wal::observer::WalObserver;
+use lance::dataset::mem_wal::write::stats::*;
 use lance::dataset::mem_wal::write::test_support::*;
 use lance::dataset::mem_wal::write::{ShardWriter, ShardWriterConfig};
 

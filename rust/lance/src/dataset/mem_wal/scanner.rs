@@ -45,7 +45,7 @@ mod data_source;
 pub mod exec;
 mod fts_search;
 mod generation_read;
-mod planner;
+pub(crate) mod planner;
 mod point_lookup;
 mod projection;
 pub(crate) mod sstable_cache;

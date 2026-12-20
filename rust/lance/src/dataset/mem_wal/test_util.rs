@@ -233,17 +233,11 @@ impl FailControls {
         (entered, release)
     }
 
-    pub fn hold_range_at(
-        &self,
-        start: u64,
-    ) -> (oneshot::Receiver<()>, oneshot::Sender<bool>) {
+    pub fn hold_range_at(&self, start: u64) -> (oneshot::Receiver<()>, oneshot::Sender<bool>) {
         self.hold_get(HeldGet::RangeStart(start))
     }
 
-    pub fn hold_next_full_get(
-        &self,
-        path: Path,
-    ) -> (oneshot::Receiver<()>, oneshot::Sender<bool>) {
+    pub fn hold_next_full_get(&self, path: Path) -> (oneshot::Receiver<()>, oneshot::Sender<bool>) {
         self.hold_get(HeldGet::FullObject(path))
     }
 

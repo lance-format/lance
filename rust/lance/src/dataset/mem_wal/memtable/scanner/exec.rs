@@ -33,11 +33,11 @@ use crate::dataset::mem_wal::scanner::exec::resolve_pk_indices;
 pub use brute_force_vector::MemTableBruteForceVectorExec;
 pub use dedup_scan::MemTableDedupScanExec;
 pub use fts::{FtsIndexExec, SCORE_COLUMN};
-pub use scalar_index::ScalarMemIndexExec;
-#[cfg(any(test, feature = "test-util"))]
-pub use scalar_index::NEWEST_CHECKS_METRIC;
 #[cfg(test)]
 pub use scalar_index::FALLBACK_READS_METRIC;
+#[cfg(any(test, feature = "test-util"))]
+pub use scalar_index::NEWEST_CHECKS_METRIC;
+pub use scalar_index::ScalarMemIndexExec;
 pub use scan::{MemTableScanExec, ROW_ADDRESS_COLUMN};
 pub use vector::VectorIndexExec;
 

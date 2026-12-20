@@ -19,8 +19,8 @@ use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 use lance_linalg::distance::DistanceType;
 
-use lance::dataset::mem_wal::scanner::LsmScanner;
 use lance::Dataset;
+use lance::dataset::mem_wal::scanner::LsmScanner;
 use lance::dataset::transaction::Operation;
 use lance::dataset::{WriteDestination, WriteParams};
 use lance::index::DatasetIndexExt;

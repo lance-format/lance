@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use uuid::Uuid;
 
+use lance::dataset::mem_wal::index::MemIndexSpec;
 use lance::dataset::mem_wal::write::test_support::*;
 use lance::dataset::mem_wal::write::{ShardWriter, ShardWriterConfig};
-use lance::dataset::mem_wal::index::MemIndexSpec;
 
 #[tokio::test]
 async fn test_wal_only_durable_round_trip() {

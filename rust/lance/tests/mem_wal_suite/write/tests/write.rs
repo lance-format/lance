@@ -11,9 +11,9 @@ use lance_core::Error;
 use rstest::rstest;
 use uuid::Uuid;
 
+use lance::dataset::mem_wal::index::MemIndexSpec;
 use lance::dataset::mem_wal::write::test_support::*;
 use lance::dataset::mem_wal::write::{ShardWriter, ShardWriterConfig, WriteBatchBuffer};
-use lance::dataset::mem_wal::index::MemIndexSpec;
 use lance::utils::test::internals::mem_wal::IndexStoreInternals;
 
 #[test]
