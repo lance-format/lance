@@ -35,10 +35,16 @@ import java.util.List;
  *
  * <pre>{@code
  * try (ShardWriter writer = dataset.memWalWriter(shardId)) {
- *   writer.put(reader);
+ *   writer.put(reader, 64L * 1024 * 1024);
  *   writer.delete(keys);
  * }
  * }</pre>
+ *
+ * <p>Each put or delete buffers one call before submitting it as a single write. The default budget
+ * is 256 MiB. It counts native copies of all input arrays (including non-key columns for deletes)
+ * and batch structures. Producing the next batch and copying it can temporarily exceed the budget.
+ * Reading stops without writing if the reader fails or the input exceeds the byte budget or either
+ * MemTable limit (rows or batches).
  *
  * <p>{@link #close()} flushes pending data and releases native resources. Statistics must be read
  * before the writer is closed.
@@ -47,6 +53,8 @@ public class ShardWriter implements Closeable {
   static {
     JniLoader.ensureLoaded();
   }
+
+  private static final long DEFAULT_MAX_WRITE_BYTES = 256L * 1024 * 1024;
 
   private long nativeShardWriterHandle;
   private BufferAllocator allocator;
@@ -85,22 +93,33 @@ public class ShardWriter implements Closeable {
   private native String nativeShardId();
 
   /**
-   * Write data to the MemWAL.
+   * Write data to the MemWAL with the default 256 MiB input budget.
    *
-   * @param reader the source data; consumed fully by this call
+   * @see #put(ArrowReader, long)
    */
   public void put(ArrowReader reader) {
+    put(reader, DEFAULT_MAX_WRITE_BYTES);
+  }
+
+  /**
+   * Write data to the MemWAL in one call without splitting batches.
+   *
+   * @param reader the source data, closed after reading
+   * @param maxBytes positive input buffer budget in bytes for this call
+   */
+  public void put(ArrowReader reader, long maxBytes) {
     Preconditions.checkNotNull(reader, "reader must not be null");
+    Preconditions.checkArgument(maxBytes > 0, "maxBytes must be positive, got %s", maxBytes);
     try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
       Preconditions.checkArgument(nativeShardWriterHandle != 0, "ShardWriter is closed");
       try (ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator)) {
         Data.exportArrayStream(allocator, reader, stream);
-        nativePut(stream.memoryAddress());
+        nativePut(stream.memoryAddress(), maxBytes);
       }
     }
   }
 
-  private native void nativePut(long streamAddress);
+  private native void nativePut(long streamAddress, long maxBytes);
 
   /**
    * Delete rows from the MemWAL by primary key.
@@ -115,20 +134,33 @@ public class ShardWriter implements Closeable {
    * columns must be nullable in the base schema; deleting against a schema with a non-nullable
    * non-PK column errors. Deleting on a shard with no primary key columns also errors.
    *
-   * @param reader the keys to delete; consumed fully by this call
+   * <p>This overload uses the default 256 MiB input budget.
+   *
+   * @see #delete(ArrowReader, long)
    */
   public void delete(ArrowReader reader) {
+    delete(reader, DEFAULT_MAX_WRITE_BYTES);
+  }
+
+  /**
+   * Delete rows as in {@link #delete(ArrowReader)} with a custom input budget.
+   *
+   * @param reader the keys to delete, closed after reading
+   * @param maxBytes positive input buffer budget in bytes for this call, including non-key columns
+   */
+  public void delete(ArrowReader reader, long maxBytes) {
     Preconditions.checkNotNull(reader, "reader must not be null");
+    Preconditions.checkArgument(maxBytes > 0, "maxBytes must be positive, got %s", maxBytes);
     try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
       Preconditions.checkArgument(nativeShardWriterHandle != 0, "ShardWriter is closed");
       try (ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator)) {
         Data.exportArrayStream(allocator, reader, stream);
-        nativeDelete(stream.memoryAddress());
+        nativeDelete(stream.memoryAddress(), maxBytes);
       }
     }
   }
 
-  private native void nativeDelete(long streamAddress);
+  private native void nativeDelete(long streamAddress, long maxBytes);
 
   /** Return a snapshot of cumulative write statistics. */
   public WriteStats stats() {

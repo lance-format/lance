@@ -822,7 +822,8 @@ def test_shard_writer_reader_retained_parent_limit(tmp_path, operation, slice_ki
                 )
                 del parent
             else:
-                names = pa.array(["small", "x" * parent_bytes]).slice(0, 1)
+                # A nonzero offset must not copy or charge the discarded prefix.
+                names = pa.array(["x" * parent_bytes, "small"]).slice(1, 1)
                 if slice_kind in ("dictionary", "nested"):
                     names = pa.DictionaryArray.from_arrays(
                         pa.array([0], pa.int8()), names
@@ -929,7 +930,8 @@ def test_shard_writer_reader_foreign_owners(tmp_path, operation, layout, reader_
 
 
 @pytest.mark.parametrize("operation", ["put", "delete"])
-def test_shard_writer_reader_row_limit(tmp_path, operation):
+@pytest.mark.parametrize("limit", ["max_memtable_rows", "max_memtable_batches"])
+def test_shard_writer_reader_memtable_limit(tmp_path, operation, limit):
     ds = lance.write_dataset(_lookup_table([0], "base"), tmp_path / "base")
     ds.initialize_mem_wal()
     generated = 0
@@ -941,8 +943,8 @@ def test_shard_writer_reader_row_limit(tmp_path, operation):
             yield _lookup_table([i], "input").to_batches()[0]
 
     reader = pa.RecordBatchReader.from_batches(_LOOKUP_SCHEMA, batches())
-    with ds.mem_wal_writer(str(uuid.uuid4()), max_memtable_rows=2) as writer:
-        with pytest.raises(OSError, match="exceeds max_memtable_rows=2"):
+    with ds.mem_wal_writer(str(uuid.uuid4()), **{limit: 2}) as writer:
+        with pytest.raises(OSError, match=f"exceeds {limit}=2"):
             getattr(writer, operation)(reader)
         assert generated == 3
         assert writer.stats()["put_count"] == 0
