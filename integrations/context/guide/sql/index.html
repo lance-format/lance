@@ -1044,6 +1044,11 @@ references immediately. Existing partition streams retain their own references.<
 <td>Which end of an estimate's plausible range <code>auto</code> compares with the thresholds, the memory pool and the deadline: <code>expected</code>, <code>low</code> or <code>high</code>.</td>
 </tr>
 <tr>
+<td><code>SQL_ROUTING_TOPOLOGY_CANDIDATES</code></td>
+<td><code>3</code></td>
+<td>Stage task caps a streaming query's topology is chosen among, one task per ready member included (see <a href="#routing">Routing</a>); <code>1</code> plans every streaming query with up to one task per ready member in each stage.</td>
+</tr>
+<tr>
 <td><code>SQL_RACE</code></td>
 <td><code>off</code></td>
 <td>Which <code>auto</code> queries also run in the other of <code>single</code> and <code>streaming</code> when their first mode has not finished after <code>SQL_RACE_DELAY_MS</code>: <code>off</code>, <code>uncertain</code> (queries whose plausible estimated range spans the single threshold) or <code>always</code>. See <a href="#racing">Racing</a>.</td>
@@ -1373,7 +1378,9 @@ otherwise a <code>scales</code> candidate, which runs in <code>scales</code> mod
 <code>SQL_AUTO_SCALES</code> on. <code>SQL_ROUTING_UNCERTAINTY</code> picks the end of the range
 compared with the thresholds; when the range spans a threshold the reason
 says so. Each mode the node can run is then weighed for the query, with the
-work divided among the ready members for distributed modes and their state
+work of distributed modes divided among the tasks of the stage it runs in (at
+most one per ready member, and as few as one: a stage whose inputs ask for
+fewer tasks than there are members gains nothing from more) and their state
 held as the plan's stages would hold it (see below; other members are
 assumed to have this node's memory pool, spill space and settings),
 exchanges over the network (streaming) or through intermediate storage
@@ -1471,6 +1478,38 @@ ready members. The response's <code>execution</code> reports the decision: its r
 the estimate with its range, breakdown and memory, every candidate with its
 estimate and feasibility, warnings and, for distributed modes, the stages and
 their task counts.</p>
+<p><strong>Streaming topology.</strong> Routing prices streaming as DataFusion Distributed
+plans it by default, with up to one task per ready member in each stage. When
+a query is to stream (selected by <code>auto</code> or requested) on at least three ready
+members, its topology is then chosen for the members' task slots and memory:
+fewer tasks per stage take fewer task slots, and each member holds fewer
+exchange buffers. Up to <code>SQL_ROUTING_TOPOLOGY_CANDIDATES</code> stage task caps are
+priced with the same model, the routed one included: the most tasks per stage
+whose pipeline the members' free slots hold (when the routed pipeline needs
+more), the most whose pipeline all of their slots hold (when the routed
+pipeline needs more), half the members, and two. Each member's slots, in all
+and free, are a snapshot from its last probe, so slots freed since then count
+as busy until its next answer; only a member's reply to the pipeline's
+reservation grants slots. The query plans with a cap that can run (its state
+and spill fit as above, and its tasks fit the members' slots), preferring one
+whose tasks fit the free slots, then one estimated to finish before the
+deadline; among these, the fastest at the end of the range
+<code>SQL_ROUTING_UNCERTAINTY</code> picks, the routed one on a tie. More tasks per stage
+are never estimated slower, so a query whose routed topology fits keeps it,
+and one on busy or small members runs with fewer tasks per stage instead of
+waiting for slots or failing. The routed plan, its estimates, the
+single-node estimate and the mode never change: only how many tasks run each
+stage, which leaves the plan's operators, ordering, partitioning and results
+as they are. When the plan DataFusion Distributed makes with the chosen cap
+does not have the stages predicted for it, the query is planned again as
+routed. The decision's <code>topology</code> reports the members' slots, the routed
+(<code>initial</code>) and <code>chosen</code> topologies (stages, slots, estimates and
+feasibility), the other caps priced, the reason, the microseconds pricing
+took and whether the plan had the predicted stages (<code>revalidated</code>);
+<code>distribution.max_tasks_per_stage</code> is the cap the query planned with, and
+<code>EXPLAIN</code> prints the choice. With <code>SQL_STAGE_MAX_TASKS</code> set, fewer than three
+ready members, or <code>SQL_ROUTING_TOPOLOGY_CANDIDATES=1</code>, every streaming query
+plans as routed. Staged (<code>scales</code>) queries always plan as routed.</p>
 <p>Window aggregates with <code>FILTER</code>, such as
 <code>count(*) FILTER (WHERE v &gt; 5) OVER (PARTITION BY k)</code>, never run in
 distributed tasks: tasks run encoded plans, and DataFusion 54's plan encoding
@@ -2438,7 +2477,17 @@ report what their tasks write, for example <code>"output": {"partitions": 4,
 what the query writes in all, <code>"committed": {"bytes": 79352.0, "task_bytes":
 18612.0, "task_stage": 1, "partitions": 4, "partitions_stage": 1}</code>, beside
 the limits it was compared with, <code>"output_limits": {"task_bytes":
-68719476736, "query_bytes": 68719476736, "task_attempts": 3}</code>.</p>
+68719476736, "query_bytes": 68719476736, "task_attempts": 3}</code>. A streaming
+query on three or more ready members also reports how its topology was chosen (see
+<a href="#routing">Routing</a>), for example <code>"topology": {"members": 4, "task_slots":
+6, "free_slots": 6, "initial": {"tasks_per_stage": 4, "task_slots": 8,
+"seconds": 2.41, ..., "fits_free_slots": false, "infeasible": "needs 8 task
+slots, more than the 6 of the ready members", "stages": [{"stage": 1,
+"tasks": 4}, {"stage": 2, "tasks": 4}]}, "chosen": {"tasks_per_stage": 3,
+"task_slots": 6, ...}, "alternatives": [...], "reason": "up to 3 tasks per
+stage instead of 4: ...", "pricing_micros": 412, "revalidated": true}</code>; its
+<code>distribution</code> then reports the cap it was planned with
+(<code>"max_tasks_per_stage": 3</code>).</p>
 <p><code>state</code> is <code>queued</code>, <code>running</code>, <code>succeeded</code>, <code>failed</code>, <code>cancelled</code> or
 <code>expired</code>; <code>results</code> is <code>pending</code>, <code>reading</code>, <code>streaming</code>, <code>delivered</code>,
 <code>spooled</code> (a committed replayable result) or <code>discarded</code>. A replayable query
