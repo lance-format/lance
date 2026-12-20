@@ -1071,10 +1071,21 @@ pub(super) fn flat_bm25_score(
         .values()
         .as_primitive::<UInt64Type>()
         .values();
-    let query_weights = query_tokens
+    let mut query_weights = query_tokens
         .into_iter()
         .map(|token| idf(scorer.num_docs_containing_token(token), scorer.num_docs()))
         .collect::<Vec<_>>();
+    if query_tokens.has_repeated_terms() {
+        // The inverted scan loads each term once per logical position. Keep
+        // the flat count slots aligned while suppressing duplicate weights.
+        let mut seen = HashSet::with_capacity(query_tokens.len());
+        for (idx, (token, weight)) in query_tokens.into_iter().zip(&mut query_weights).enumerate() {
+            let position = query_tokens.position_for_query(idx, phrase_slop.is_some());
+            if !seen.insert((position, token)) {
+                *weight = 0.0;
+            }
+        }
+    }
     let phrase_matches = phrase_slop
         .map(|_| {
             counted_input
