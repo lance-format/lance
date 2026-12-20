@@ -520,7 +520,7 @@ scans rather than being loaded into memory first.</p>
 <tr>
 <td><code>SQL_HISTORY_SAMPLE_INTERVAL_MS</code> / <code>SQL_HISTORY_SAMPLE_BYTES</code></td>
 <td><code>0</code> (off) / half of <code>SQL_HISTORY_RECORD_BYTES</code>, up to 128 KiB</td>
-<td>Sample the operators of queries submitted with <code>"history_samples": true</code> this often (100–60 000 ms) into their history records, within this budget: from 4 KiB to half of <code>SQL_HISTORY_RECORD_BYTES</code>, which must be at least 8 KiB (see <a href="#operator-samples">Operator samples</a>). Needs <code>SQL_HISTORY_DIR</code>; the budget needs the interval.</td>
+<td>Sample the operators of queries submitted with <code>"history_samples": true</code> this often (100–60 000 ms) into their history records, within this budget: from 4 KiB to half of <code>SQL_HISTORY_RECORD_BYTES</code>, which must be at least 8 KiB. A staged query's task attempts sample where they run, within as much again (see <a href="#operator-samples">Operator samples</a>). Needs <code>SQL_HISTORY_DIR</code>; the budget needs the interval.</td>
 </tr>
 <tr>
 <td><code>SQL_MAX_TABLES_PER_QUERY</code></td>
@@ -2381,7 +2381,7 @@ its version 54 returns such an <code>array_agg</code> or <code>string_agg</code>
 </tr>
 <tr>
 <td><code>history_samples</code></td>
-<td><code>true</code> samples the operators the owner runs into the query's history record while it executes (see <a href="#operator-samples">Operator samples</a>). Needs <code>SQL_HISTORY_SAMPLE_INTERVAL_MS</code>; default <code>false</code>.</td>
+<td><code>true</code> samples the operators the owner runs, and those of its staged task attempts where they run, into the query's history record while it executes (see <a href="#operator-samples">Operator samples</a>). Needs <code>SQL_HISTORY_SAMPLE_INTERVAL_MS</code>; default <code>false</code>.</td>
 </tr>
 <tr>
 <td><code>versions</code></td>
@@ -3034,6 +3034,22 @@ reason (<code>streaming_stages</code>, <code>staged_tasks</code>, <code>remote_t
 <code>operator_limit</code> past 256 sampled operators), and their counters do not move.
 A raced query samples its primary attempt; if the alternative wins, the
 samples end when the primary stops, and the plan's <code>reason</code> says so.</p>
+<p>Each staged task attempt samples its own plan where it runs, the same way,
+timed from when it starts there: one interval in, then each interval, and
+once more when it ends, so an attempt shorter than the interval has one
+sample. Its node figures are those of the member that ran it. An attempt's
+samples take at most an eighth of <code>SQL_HISTORY_SAMPLE_BYTES</code> (2 to 32 KiB),
+and its member returns them with the attempt's output. The owner keeps each
+attempt, by stage, task and attempt, with when it dispatched the attempt and
+when the report or the failure came, within a budget of their own as large as
+its own samples': an attempt that does not fit is kept with fewer samples, or
+with none, and one that does not fit even so, or past 512 attempts, is only
+counted. An attempt without samples says why (<code>missing</code>): it failed
+(<code>attempt_failed</code>), its report carried none (<code>unreported</code>) or none that could
+be read (<code>malformed</code>), it did not fit the budget (<code>owner_budget</code>), or the
+record's bound removed them (<code>shed</code>). Owner and members must run the same
+version: the samples travel with the attempt's output (worker protocol
+<code>worker/14</code>).</p>
 <p>Sampling never fails a query. Past the byte budget, every other sample is
 dropped and one sample in <code>stride</code> is kept, plus the last. Each kept sample
 still lists every counter that changed since the previous kept sample. A
@@ -3041,7 +3057,8 @@ tick more than two intervals late leaves a <code>late</code> gap. A sample that 
 be read leaves a <code>failed</code> gap and makes the status <code>truncated</code>. When sampling
 takes more than 2% of the interval, the interval doubles, up to a minute.
 When a record reaches <code>SQL_HISTORY_RECORD_BYTES</code>, the samples are shed before
-any other detail: halved first, then removed (status <code>shed</code>).</p>
+any other detail: the task attempts' first (halved, then removed, then the
+attempts themselves), then the owner's: halved, then removed (status <code>shed</code>).</p>
 <p><code>GET /api/v1/queries/{id}/series</code> exports the samples as <code>application/x-ndjson</code>
 with <code>Cache-Control: no-store</code>. Until the query settles, its owner serves the
 samples so far; then they come from its record, which may have shed some. A
@@ -3056,7 +3073,7 @@ query without samples returns <code>query_not_found</code>. The lines are, in or
 <tbody>
 <tr>
 <td><code>header</code></td>
-<td><code>version</code> (1), <code>query_id</code>, <code>clock</code> (<code>owner_monotonic_ms_since_submit</code>), <code>status</code> (<code>sampled</code>, <code>truncated</code> or <code>shed</code>), <code>requested_interval_ms</code>, <code>interval_ms</code>, <code>stride</code>, and the names of the <code>ops</code> columns.</td>
+<td><code>version</code> (2), <code>query_id</code>, <code>clock</code> (<code>owner_monotonic_ms_since_submit</code>), <code>task_clock</code> (<code>member_monotonic_ms_since_task_start</code>), <code>status</code> (<code>sampled</code>, <code>truncated</code> or <code>shed</code>), <code>requested_interval_ms</code>, <code>interval_ms</code>, <code>stride</code>, and the names of the <code>ops</code> columns.</td>
 </tr>
 <tr>
 <td><code>plan</code></td>
@@ -3071,8 +3088,16 @@ query without samples returns <code>query_not_found</code>. The lines are, in or
 <td><code>from_ms</code>, <code>to_ms</code> and <code>reason</code> (<code>late</code> or <code>failed</code>).</td>
 </tr>
 <tr>
+<td><code>task</code></td>
+<td>A staged task attempt, in the order the owner learned how it ended: <code>stage</code>, <code>task</code>, <code>attempt</code>, <code>remote</code> (whether a member other than the owner ran it), <code>status</code> (<code>succeeded</code> or <code>failed</code>), <code>dispatched_ms</code> and <code>settled_ms</code> on the owner's clock, and <code>missing</code> when it has no samples. With samples: <code>series_status</code>, <code>requested_interval_ms</code>, <code>interval_ms</code>, <code>stride</code>, <code>kept</code>, <code>unobserved</code> and the attempt's own <code>footer</code>.</td>
+</tr>
+<tr>
+<td><code>task_plan</code>, <code>task_sample</code>, <code>task_gap</code></td>
+<td>The attempt's plan, samples and gaps, after its <code>task</code> line, as <code>plan</code>, <code>sample</code> and <code>gap</code> lines with the attempt's <code>stage</code>, <code>task</code> and <code>attempt</code>. They are timed on the <code>task_clock</code>, their operator ids number the attempt's own plan in the same order, and a task sample has no <code>event_seq</code>.</td>
+</tr>
+<tr>
 <td><code>footer</code></td>
-<td><code>taken</code>, <code>failed</code>, <code>decimations</code>, <code>backoffs</code>, <code>sampling_ns</code>, <code>max_sample_ns</code>, <code>kept</code>, <code>unobserved</code>, and the query's <code>outcome</code>.</td>
+<td><code>taken</code>, <code>failed</code>, <code>decimations</code>, <code>backoffs</code>, <code>sampling_ns</code>, <code>max_sample_ns</code>, <code>kept</code>, <code>unobserved</code>, <code>tasks</code> (the attempts listed), <code>tasks_dropped</code> (those only counted), and the query's <code>outcome</code>.</td>
 </tr>
 </tbody>
 </table>
