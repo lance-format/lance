@@ -10,8 +10,8 @@
 //! query semantics. Tests live below and in
 //! `dataset/tests/dataset_scanner_plans.rs`.
 
+use crate::dataset::rowids::DomainMask;
 use crate::io::exec::AddRowAddrExec;
-use crate::io::exec::utils::row_id_mask_to_row_addr_domain;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -40,7 +40,7 @@ use lance_index::pbold::InvertedIndexDetails;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::query::{
     CombinedFieldsQuery, FtsQuery, FtsSearchParams, MatchQuery, Operator, PhraseQuery,
-    fill_fts_query_column, uses_fuzzy_expansion,
+    fill_fts_query_column,
 };
 use lance_index::scalar::inverted::{
     CombinedFieldsBM25Scorer, DocumentGranularity, FtsIdentityDomain, INVERTED_INDEX_VERSION_V2,
@@ -48,7 +48,7 @@ use lance_index::scalar::inverted::{
     prepare_fts_global_statistics,
 };
 use lance_index::scalar::registry::VALUE_COLUMN_NAME;
-use lance_select::RowAddrTreeMap;
+use lance_select::{MaskDomain, RowAddrTreeMap};
 use lance_table::format::{Fragment, IndexMetadata};
 use prost::Message;
 use roaring::RoaringBitmap;
@@ -215,7 +215,9 @@ fn supports_compound_scorer(query: &FtsQuery) -> bool {
 
 fn supports_indexed_stats_residual_compound(query: &FtsQuery) -> bool {
     match query {
-        FtsQuery::Match(query) => query.fuzziness == Some(0),
+        // The residual path matches exact analyzed terms. A leaf that expands
+        // its vocabulary needs the indexed plus flat fallback.
+        FtsQuery::Match(query) => !query.expands_vocabulary(),
         // MemWAL phrase matching currently collapses tokenizer position gaps.
         // Keep phrase queries on the established fallback until it can retain
         // those gaps exactly (notably when stop words are configured).
@@ -227,7 +229,7 @@ fn supports_indexed_stats_residual_compound(query: &FtsQuery) -> bool {
         FtsQuery::MultiMatch(query) => query
             .match_queries
             .iter()
-            .all(|query| query.fuzziness == Some(0)),
+            .all(|query| !query.expands_vocabulary()),
         FtsQuery::Boolean(query) => query
             .should
             .iter()
@@ -237,6 +239,30 @@ fn supports_indexed_stats_residual_compound(query: &FtsQuery) -> bool {
         // The compound scorer scores each leaf from one column's index, which a
         // cross-field blend cannot be expressed as.
         FtsQuery::CombinedFields(_) => false,
+    }
+}
+
+/// Whether any leaf picks its terms from the vocabulary, as fuzzy and
+/// `last_as_prefix` leaves do. Those terms come from every fragment, not only
+/// the scanned ones, so the leaf result depends on what is unindexed anywhere.
+fn has_vocabulary_expansion(query: &FtsQuery) -> bool {
+    match query {
+        FtsQuery::Match(query) => query.expands_vocabulary(),
+        FtsQuery::Phrase(_) => false,
+        FtsQuery::MultiMatch(query) => query
+            .match_queries
+            .iter()
+            .any(|query| query.expands_vocabulary()),
+        FtsQuery::CombinedFields(_) => false,
+        FtsQuery::Boost(query) => {
+            has_vocabulary_expansion(&query.positive) || has_vocabulary_expansion(&query.negative)
+        }
+        FtsQuery::Boolean(query) => query
+            .should
+            .iter()
+            .chain(&query.must)
+            .chain(&query.must_not)
+            .any(has_vocabulary_expansion),
     }
 }
 
@@ -515,6 +541,21 @@ pub(super) enum FlatMatchFilter<'a> {
     AtEmission(PreFilterSource),
 }
 
+fn page_search_limit(limit: Option<i64>, offset: Option<i64>) -> Result<Option<usize>> {
+    let Some(limit) = limit else {
+        return Ok(None);
+    };
+    let search_limit = limit
+        .checked_add(offset.unwrap_or(0))
+        .and_then(|search_limit| usize::try_from(search_limit).ok())
+        .ok_or_else(|| {
+            Error::invalid_input(format!(
+                "FTS search limit {limit} plus offset {offset:?} is out of range",
+            ))
+        })?;
+    Ok(Some(search_limit))
+}
+
 impl Scanner {
     /// Return opaque protobuf-encoded global BM25 statistics for this scanner's
     /// full-text query.
@@ -749,7 +790,7 @@ impl Scanner {
                     self.fts(
                         &filter_plan.expr_filter_plan,
                         query,
-                        self.fts_page_params(query),
+                        self.fts_page_params(query)?,
                     )
                     .await?
                 }
@@ -763,7 +804,7 @@ impl Scanner {
             let params = if filter_plan.vector_filter().is_some() {
                 query.params()
             } else {
-                self.fts_page_params(query)
+                self.fts_page_params(query)?
             };
             filter_plan.make_refine_only();
             self.fts(&ExprFilterPlan::default(), query, params).await
@@ -1243,19 +1284,14 @@ impl Scanner {
     /// An FTS query combined with a vector search (as its filter, re-ranking its
     /// candidates, or re-ranked by it) must use [`FullTextSearchQuery::params`]
     /// instead: the vector search bounds the candidates the page is taken from.
-    fn fts_page_params(&self, query: &FullTextSearchQuery) -> FtsSearchParams {
+    fn fts_page_params(&self, query: &FullTextSearchQuery) -> Result<FtsSearchParams> {
         let params = query.params();
         // A column sort must select the page before relevance can truncate its candidates.
         if params.limit.is_some() || self.ordering.is_some() {
-            return params;
+            return Ok(params);
         }
-        let search_limit = match (self.limit, self.offset) {
-            (Some(limit), Some(offset)) => Some((limit + offset) as usize),
-            (Some(limit), None) => Some(limit as usize),
-            (None, Some(_)) => None, // No limit but has offset - fetch all and let limit_node handle
-            (None, None) => None,
-        };
-        params.with_limit(search_limit)
+        let search_limit = page_search_limit(self.limit, self.offset)?;
+        Ok(params.with_limit(search_limit))
     }
 
     async fn can_unwrap_root_boolean_to_single_leaf(&self, leaf: &FtsQuery) -> Result<bool> {
@@ -1280,7 +1316,7 @@ impl Scanner {
         let all_unindexed = self.dataset.unindexed_fragments(&index.name).await?;
         let is_fuzzy = matches!(
             leaf,
-            FtsQuery::Match(query) if uses_fuzzy_expansion(query.fuzziness)
+            FtsQuery::Match(query) if query.expands_vocabulary()
         );
         let relevant_unindexed = if is_fuzzy {
             all_unindexed
@@ -1387,6 +1423,8 @@ impl Scanner {
                 .all(|fragment| fragment.deletion_file.is_none())
             && supports_indexed_stats_residual_compound(query);
 
+        let expands_vocabulary = has_vocabulary_expansion(query);
+
         let segment_groups = futures::future::try_join_all(columns.into_iter().map(|column| {
             let phrase_columns = &phrase_columns;
             async move {
@@ -1396,12 +1434,26 @@ impl Scanner {
                     return Ok(None);
                 };
 
+                // A standalone expanding leaf builds its vocabulary from every
+                // fragment, so unindexed fragments and overlays outside the
+                // scan targets can change its terms. The compound scorer only
+                // sees indexed terms, so either one sends such a tree to the
+                // fallback.
+                let overlay_scope = if expands_vocabulary {
+                    self.dataset.fragments()
+                } else {
+                    target_fragments
+                };
                 let (unindexed_fragments, overlay_plan) = futures::future::try_join(
                     self.dataset.unindexed_fragments(&index.name),
-                    self.fts_overlay_plan(&column, document_granularity, target_fragments),
+                    self.fts_overlay_plan(&column, document_granularity, overlay_scope),
                 )
                 .await?;
-                let unindexed_fragments = self.retain_target_fragments(unindexed_fragments);
+                let unindexed_fragments = if expands_vocabulary && !self.fast_search {
+                    unindexed_fragments
+                } else {
+                    self.retain_target_fragments(unindexed_fragments)
+                };
                 let has_bounded_residual = allow_indexed_stats_residual
                     && has_bounded_query_local_residual_rows(&unindexed_fragments);
                 if !unindexed_fragments.is_empty()
@@ -2032,7 +2084,7 @@ impl Scanner {
         // The flat arm runs a phrase as an AND match of its terms that must also match
         // their positions, as `plan_phrase_query` does.
         let (phrase, match_query, match_params) = match query {
-            FtsQuery::Match(query) if query.fuzziness == Some(0) => {
+            FtsQuery::Match(query) if !query.expands_vocabulary() => {
                 (None, query.clone(), params.clone())
             }
             FtsQuery::Phrase(query)
@@ -2235,7 +2287,7 @@ impl Scanner {
             return Ok(Arc::new(EmptyExec::new(output_schema)));
         }
 
-        let is_fuzzy = uses_fuzzy_expansion(query.fuzziness);
+        let is_fuzzy = query.expands_vocabulary();
         let (match_plan, flat_match_plan, shared_scorer) = match &index {
             Some(index) => {
                 let all_unindexed = self.dataset.unindexed_fragments(&index.name).await?;
@@ -2530,6 +2582,13 @@ impl Scanner {
         {
             tail_scan.batch_size_bytes(16 * 1024 * 1024);
         }
+        if candidate_filter.is_some() {
+            // The scorer sees the whole residual corpus and the candidate filter
+            // picks output rows at emission. Stale rows outside the scan targets
+            // must still be read, or an expanding leaf would choose its terms
+            // without them and change its answer with the fragment selection.
+            tail_scan.fragments = None;
+        }
         let mut plan = tail_scan
             .plan_uncovered_rows_scan(
                 fragments,
@@ -2570,11 +2629,13 @@ impl Scanner {
         // `with_row_id_prefilter` takes the mask in the dataset's logical row-id
         // space, while this branch emits the row addresses the FTS path ranks
         // on, so it is translated first -- the same translation
-        // `build_prefilter_in_domain` does for the indexed sibling's copy of it.
+        // `build_prefilter` does for the indexed sibling's copy of it.
         // Without it a stable-row-id search would filter addresses against row
         // ids and drop allowed rows.
         if let Some(mask) = self.external_row_mask.clone() {
-            let mask = row_id_mask_to_row_addr_domain(&self.dataset, mask).await?;
+            let mask = DomainMask::row_ids(mask)
+                .into_domain(&self.dataset, MaskDomain::RowAddress)
+                .await?;
             return Ok(Arc::new(RowAddrMaskFilterExec::new_by_row_addr(
                 flat_match_plan,
                 mask,
@@ -3049,7 +3110,9 @@ impl Scanner {
         // what is emitted, not the corpus the scores are computed against, so
         // both children of a mixed plan keep scoring against the same statistics.
         if let Some(mask) = self.external_row_mask.clone() {
-            let mask = row_id_mask_to_row_addr_domain(&self.dataset, mask).await?;
+            let mask = DomainMask::row_ids(mask)
+                .into_domain(&self.dataset, MaskDomain::RowAddress)
+                .await?;
             return Ok(Arc::new(RowAddrMaskFilterExec::new_by_row_addr(
                 flat_plan, mask,
             )));
@@ -3320,6 +3383,22 @@ mod tests {
     use crate::io::exec::fts::search_after::{
         last_indexed_search_after_stats_for_column, reset_indexed_search_after_stats_for_column,
     };
+
+    #[test]
+    fn test_page_search_limit_rejects_overflow() {
+        let error = page_search_limit(Some(i64::MAX), Some(1)).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        let message = error.to_string();
+        assert!(message.contains("limit"));
+        assert!(message.contains(&i64::MAX.to_string()));
+        assert!(message.contains("offset"));
+        assert!(message.contains("out of range"));
+
+        assert_eq!(page_search_limit(Some(2), Some(1)).unwrap(), Some(3));
+        assert_eq!(page_search_limit(Some(2), None).unwrap(), Some(2));
+        assert_eq!(page_search_limit(None, Some(1)).unwrap(), None);
+        assert_eq!(page_search_limit(None, None).unwrap(), None);
+    }
 
     #[test]
     fn test_fts_query_contract_rejects_invalid_values() {

@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
+import subprocess
+import sys
+
 import lance
 import numpy as np
 import pyarrow as pa
@@ -555,6 +558,19 @@ def test_duplicate_pairs_partition_scope(tmp_path):
         .read_all()
         .num_rows
         == 0
+    )
+
+
+def test_vec_to_table_without_tqdm():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.modules['tqdm'] = None; "
+            "from lance.vector import vec_to_table; "
+            "assert vec_to_table([[1, 2]])['vector'].to_pylist() == [[1., 2.]]",
+        ],
+        check=True,
     )
 
 

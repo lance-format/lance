@@ -265,6 +265,25 @@ in dataset mode. Both counters use the primary dataset store's labels even when
 fragments are read through additional bases, so they cannot be joined
 one-for-one with secondary-base I/O metrics.
 
+## Manifest commit metrics
+
+`lance_manifest_commit_retries` is a histogram with one observation per
+completed attached transaction that submitted a manifest. It counts
+submissions after the first, so a first-attempt success records zero.
+A retry that times out in backoff or stops before manifest submission does
+not add to the count.
+
+The `outcome` label has four values: `success`, `timeout` for an exhausted
+internal retry time budget, `attempt_limit` for an exhausted attempt count,
+and `error` for other returned errors, including unknown publication status.
+The histogram excludes initial table creation, detached commits, conditional
+commits, and strict overwrites. It measures the attached manifest commit
+loop, excluding retries of the enclosing write operation. Commits cancelled
+before completion emit no observation.
+
+In PyLance, `lance.otel.instrument_lance_metrics()` exports the histogram as
+cumulative `_bucket`, `_count`, and `_sum` instruments.
+
 ## Cleanup metrics
 
 Cleanup publishes one timing sample per phase and counters for the work each

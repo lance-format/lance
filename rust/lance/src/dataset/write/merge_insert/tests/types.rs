@@ -1702,9 +1702,13 @@ async fn test_merge_insert_conversion_keeps_first_seen_order(#[case] source_type
 /// (JSONB), so the source text is converted before the join; handed over as
 /// text it never compared equal and every source row was inserted again, even
 /// a document that exists in the target. Documents are compared by content: a
-/// differently formatted spelling of a stored document matches too.
+/// differently formatted spelling of a stored document matches too. The source
+/// text may be stored as `Utf8View` as well as `Utf8`.
+#[rstest::rstest]
+#[case::utf8(DataType::Utf8)]
+#[case::utf8_view(DataType::Utf8View)]
 #[tokio::test]
-async fn test_merge_insert_on_json_key_matches_text_source() {
+async fn test_merge_insert_on_json_key_matches_text_source(#[case] source_type: DataType) {
     use lance_arrow::ARROW_EXT_NAME_KEY;
     use lance_arrow::json::ARROW_JSON_EXT_NAME;
 
@@ -1757,6 +1761,18 @@ async fn test_merge_insert_on_json_key_matches_text_source() {
         (r#"{"p": "c"}"#, 30),
         (r#"{"p":"d"}"#, 40),
     ]);
+    let source_schema = Arc::new(Schema::new(vec![
+        schema.field(0).clone().with_data_type(source_type.clone()),
+        schema.field(1).clone(),
+    ]));
+    let source = RecordBatch::try_new(
+        source_schema.clone(),
+        vec![
+            arrow_cast::cast(source.column(0), &source_type).unwrap(),
+            source.column(1).clone(),
+        ],
+    )
+    .unwrap();
     let (dataset, stats) = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["json".to_string()])
         .unwrap()
         .when_matched(WhenMatched::UpdateAll)
@@ -1765,7 +1781,7 @@ async fn test_merge_insert_on_json_key_matches_text_source() {
         .unwrap()
         .execute_reader(Box::new(RecordBatchIterator::new(
             vec![Ok(source)],
-            schema.clone(),
+            source_schema,
         )))
         .await
         .unwrap();

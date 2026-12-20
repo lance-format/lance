@@ -214,6 +214,418 @@ async fn posting_admission_preserves_multisegment_order_and_pages() {
 }
 
 #[rstest::rstest]
+#[case::positional_phrase(true)]
+#[case::quantized_match(false)]
+#[tokio::test]
+async fn admitted_pages_match_the_default_dataset_writer(
+    #[case] positional: bool,
+    #[values(false, true)] enable_stable_row_ids: bool,
+) {
+    use lance_file::version::ConcreteFileVersion;
+    use lance_index::scalar::inverted::FtsSearchMemory;
+
+    use crate::dataset::index::dataset_format_version;
+    use crate::index::scalar::AdmittedFtsSnapshot;
+
+    let (text, documents, second_offset, index_params) = if positional {
+        (
+            "alpha beta",
+            ["alpha beta", "beta alpha", "alpha near beta", "alpha beta"]
+                .map(str::to_owned)
+                .to_vec(),
+            3,
+            InvertedIndexParams::default().with_position(true),
+        )
+    } else {
+        (
+            "alpha",
+            vec![
+                format!("alpha{}", " filler".repeat(40)),
+                format!("alpha{}", " filler".repeat(39)),
+            ],
+            1,
+            InvertedIndexParams::default().block_size(256).unwrap(),
+        )
+    };
+    let batch = record_batch!(("text", Utf8, documents)).unwrap();
+    let uri = format!("shared-memory://{}/table", Uuid::new_v4());
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        uri.as_str(),
+        Some(WriteParams {
+            enable_stable_row_ids,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset_format_version(&dataset), ConcreteFileVersion::V2_2);
+    dataset
+        .create_index(&["text"], IndexType::Inverted, None, &index_params, false)
+        .await
+        .unwrap();
+    let segments = load_segments(&dataset, "text", DocumentGranularity::Row)
+        .await
+        .unwrap()
+        .unwrap();
+    let [segment] = segments.as_slice() else {
+        panic!("the index must have one committed segment");
+    };
+    assert_eq!(segment.results_are_row_addrs(), enable_stable_row_ids);
+    let dataset = Arc::new(dataset);
+    let phrase = PhraseQuery::new(text.to_owned()).with_column(Some("text".to_owned()));
+    let matching = MatchQuery::new(text.to_owned())
+        .with_column(Some("text".to_owned()))
+        .with_fuzziness(Some(0));
+    let leaf = if positional {
+        IndexedFtsLeaf::Phrase(&phrase)
+    } else {
+        IndexedFtsLeaf::Match(&matching)
+    };
+    let expected = execute_indexed_fts_search_after(
+        dataset.clone(),
+        "text",
+        leaf,
+        &segments,
+        &PreFilterSource::None,
+        4,
+        None,
+        None,
+        None,
+        Arc::new(TaskContext::default()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let first_address = dataset.fragments()[0].id << 32;
+    assert_eq!(expected.len(), 2);
+    assert_eq!(expected[0].0, first_address);
+    assert_eq!(expected[1].0, first_address + second_offset);
+    assert_eq!(expected[0].1.to_bits(), expected[1].1.to_bits());
+    if !positional {
+        // The longer document has the lower address. Both indexed lengths
+        // quantize to 40. Ranking by the raw lengths would reverse the rows.
+        assert_eq!(expected[0].1.to_bits(), 0x3e3b_a51e);
+    }
+
+    let params = FtsSearchParams::new().with_limit(Some(1));
+    let (params, operator) = if positional {
+        (params.with_phrase_slop(Some(0)), Operator::And)
+    } else {
+        (
+            MatchQueryExec::effective_params(&matching, params),
+            matching.operator,
+        )
+    };
+    let params = Arc::new(params);
+    let mut after = None;
+    for (page_number, expected) in expected.iter().copied().map(Some).chain([None]).enumerate() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+        let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+        let builder = crate::dataset::builder::DatasetBuilder::from_uri(dataset.uri())
+            .with_session(dataset.session())
+            .with_version(dataset.version().version);
+        let etag = dataset.manifest_location().e_tag.as_deref().unwrap();
+        if page_number == 0 {
+            let stale = builder
+                .clone()
+                .load_admitted_fts_snapshot("wrong-generation", memory.clone())
+                .await
+                .err()
+                .expect("the loader must reject the stale manifest generation");
+            assert!(
+                matches!(stale, lance_core::Error::RefConflict { .. }),
+                "{stale:?}"
+            );
+            assert_eq!(pool.reserved(), 0);
+        }
+        let cold = builder
+            .load_admitted_fts_snapshot(etag, memory.clone())
+            .await
+            .unwrap();
+        let snapshot = AdmittedFtsSnapshot::open(cold.dataset(), cold.memory().clone())
+            .await
+            .unwrap();
+        let binding = snapshot.select_column("text").unwrap();
+        let [selected] = binding.segments() else {
+            panic!("the admitted listing must select one segment");
+        };
+        assert_eq!(selected.uuid, segment.uuid);
+        if page_number == 0 {
+            assert!(
+                snapshot
+                    .validate_complete_coverage(&[segment.clone(), segment.clone()])
+                    .unwrap_err()
+                    .is_backpressure()
+            );
+        }
+        let index = snapshot.open_segment("text", selected).await.unwrap();
+        drop(binding);
+        drop(snapshot);
+        let (tokens, query_memory) = index.tokenize_exact_admitted(text, &memory).unwrap();
+        let prepared = Arc::new(
+            prepare_bm25_query_with_operator(
+                std::slice::from_ref(&index),
+                tokens,
+                &params,
+                operator,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .with_input_reservation(query_memory),
+        );
+        if page_number == 0 {
+            let (_, score) = expected.unwrap();
+            let window = index
+                .bm25_score_window_admitted(
+                    &prepared,
+                    &params.as_ref().clone().with_limit(None),
+                    operator,
+                    1.0,
+                    first_address + 1..first_address + second_offset + 1,
+                    &lance_select::RowAddrMask::all_rows(),
+                    Arc::new(NoOpMetricsCollector),
+                    pool.clone(),
+                    memory.clone(),
+                )
+                .await
+                .unwrap();
+            let [(address, actual_score)] = window.rows.as_slice() else {
+                panic!("the window must emit exactly one hit");
+            };
+            assert_eq!(*address, first_address + second_offset);
+            assert_eq!(actual_score.to_bits(), score.to_bits());
+        }
+        let page = index
+            .bm25_search_prepared_after_with_memory(
+                prepared,
+                params.clone(),
+                operator,
+                Arc::new(lance_index::prefilter::NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                after,
+                1.0,
+                None,
+                Some(pool.clone()),
+                Some(memory),
+            )
+            .await
+            .unwrap();
+        match expected {
+            Some((address, score)) => {
+                let [(actual_address, actual_score)] = page.rows.as_slice() else {
+                    panic!("each tied result occupies one page");
+                };
+                assert_eq!(
+                    (*actual_address, actual_score.to_bits()),
+                    (address, score.to_bits())
+                );
+                after = Some(FtsSearchAfter::new(*actual_score, *actual_address));
+            }
+            None => assert!(page.is_empty()),
+        }
+        let retained_snapshot = cold.dataset().clone();
+        drop((page, index, cold));
+        assert!(pool.reserved() > 0);
+        drop(retained_snapshot);
+        assert_eq!(pool.reserved(), 0);
+
+        if page_number == 0 {
+            let mut latest = dataset.as_ref().clone();
+            latest
+                .append(
+                    RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+                    None,
+                )
+                .await
+                .unwrap();
+            latest
+                .create_index(&["text"], IndexType::Inverted, None, &index_params, true)
+                .await
+                .unwrap();
+            assert!(latest.version().version > dataset.version().version);
+            assert!(
+                latest
+                    .load_indices()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|entry| entry.uuid != segment.uuid)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn admitted_pages_support_compressed_v22_layouts_and_reject_srid_legacy_segments() {
+    use lance_index::scalar::inverted::FtsSearchMemory;
+
+    use crate::index::scalar::AdmittedFtsSnapshot;
+
+    // 4096 rows with low-cardinality token lengths and positions on a default
+    // non-SRID dataset exercises V2.2 MiniBlock dictionary `_num_tokens`,
+    // FullZip Zstd `_compressed_position`, and `_rowid` physical addresses.
+    let documents: Vec<String> = (0..4096_usize)
+        .map(|i| {
+            let pad = " filler".repeat(8 + (i % 6));
+            if i % 128 == 7 {
+                format!("needle phrase{pad}")
+            } else {
+                format!("common background{pad}")
+            }
+        })
+        .collect();
+    let batch = record_batch!(("text", Utf8, documents)).unwrap();
+    let uri = format!("shared-memory://{}/compressed-v22", Uuid::new_v4());
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        uri.as_str(),
+        Some(WriteParams::default()),
+    )
+    .await
+    .unwrap();
+    assert!(!dataset.manifest().uses_stable_row_ids());
+    let index_params = InvertedIndexParams::default().with_position(true);
+    dataset
+        .create_index(&["text"], IndexType::Inverted, None, &index_params, false)
+        .await
+        .unwrap();
+    let segments = load_segments(&dataset, "text", DocumentGranularity::Row)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!segments[0].results_are_row_addrs());
+    let ds = Arc::new(dataset);
+    let phrase = PhraseQuery::new("needle phrase".to_owned()).with_column(Some("text".to_owned()));
+    let expected = execute_indexed_fts_search_after(
+        ds.clone(),
+        "text",
+        IndexedFtsLeaf::Phrase(&phrase),
+        &segments,
+        &PreFilterSource::None,
+        64,
+        None,
+        None,
+        None,
+        Arc::new(TaskContext::default()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(expected.len(), 32);
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+    let etag = ds.manifest_location().e_tag.as_deref().unwrap();
+    let cold = crate::dataset::builder::DatasetBuilder::from_uri(ds.uri())
+        .with_session(ds.session())
+        .with_version(ds.version().version)
+        .load_admitted_fts_snapshot(etag, memory.clone())
+        .await
+        .unwrap();
+    let snapshot = AdmittedFtsSnapshot::open(cold.dataset(), cold.memory().clone())
+        .await
+        .unwrap();
+    let binding = snapshot.select_column("text").unwrap();
+    let index = snapshot
+        .open_segment("text", &binding.segments()[0])
+        .await
+        .unwrap();
+    drop((binding, snapshot));
+    let params = Arc::new(
+        FtsSearchParams::new()
+            .with_limit(Some(64))
+            .with_phrase_slop(Some(0)),
+    );
+    let (tokens, query_memory) = index
+        .tokenize_exact_admitted("needle phrase", &memory)
+        .unwrap();
+    let prepared = Arc::new(
+        prepare_bm25_query_with_operator(
+            std::slice::from_ref(&index),
+            tokens,
+            &params,
+            Operator::And,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .with_input_reservation(query_memory),
+    );
+    let page = index
+        .bm25_search_prepared_after_with_memory(
+            prepared,
+            params,
+            Operator::And,
+            Arc::new(lance_index::prefilter::NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            1.0,
+            None,
+            Some(pool.clone()),
+            Some(memory),
+        )
+        .await
+        .unwrap();
+    let expected_bits: Vec<(u64, u32)> = expected.iter().map(|&(r, s)| (r, s.to_bits())).collect();
+    let actual_bits: Vec<(u64, u32)> = page.rows.iter().map(|&(r, s)| (r, s.to_bits())).collect();
+    assert_eq!(actual_bits, expected_bits);
+    drop((page, index, cold));
+    assert_eq!(pool.reserved(), 0);
+
+    // A pre-v4 `_rowid` segment on a stable-row-id dataset must still be refused.
+    let srid_uri = format!("shared-memory://{}/srid-legacy", Uuid::new_v4());
+    let mut srid_ds = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        srid_uri.as_str(),
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    srid_ds
+        .create_index(&["text"], IndexType::Inverted, None, &index_params, false)
+        .await
+        .unwrap();
+    let seg = load_segments(&srid_ds, "text", DocumentGranularity::Row)
+        .await
+        .unwrap()
+        .unwrap()
+        .pop()
+        .unwrap();
+    let legacy = crate::utils::test::as_legacy_row_id_fts_segment(&srid_ds, seg)
+        .await
+        .unwrap();
+    srid_ds.drop_index("text_idx").await.unwrap();
+    srid_ds
+        .commit_existing_index_segments("text_idx", "text", vec![legacy])
+        .await
+        .unwrap();
+    let srid_ds = Dataset::open(srid_uri.as_str()).await.unwrap();
+    let srid_etag = srid_ds.manifest_location().e_tag.as_deref().unwrap();
+    let srid_memory = FtsSearchMemory::for_pool(&pool).unwrap();
+    let srid_cold = crate::dataset::builder::DatasetBuilder::from_uri(srid_ds.uri())
+        .with_session(srid_ds.session())
+        .with_version(srid_ds.version().version)
+        .load_admitted_fts_snapshot(srid_etag, srid_memory)
+        .await
+        .unwrap();
+    let srid_snapshot = AdmittedFtsSnapshot::open(srid_cold.dataset(), srid_cold.memory().clone())
+        .await
+        .unwrap();
+    let err = srid_snapshot
+        .select_column("text")
+        .err()
+        .expect("pre-v4 segment on stable-row-id dataset must be refused");
+    assert!(err.is_backpressure(), "{err:?}");
+}
+
+#[rstest::rstest]
 #[case::two_rows(2, false)]
 #[case::tie_exceeding_widened_cutoff(FTS_TIE_RERANK_BUDGET as i32 + 4, true)]
 #[tokio::test]
@@ -2514,10 +2926,9 @@ async fn test_partition_scope_physical_v1_translate_fri() {
     assert_eq!(got_rids, live_rids);
 }
 
-/// Stable-row-ID table with debug-gated FRI (`frag_reuse_with_stable_row_ids_enabled()`):
-/// verifies partition-scoped v4 Match and Phrase search after deferred-remap compaction relocates
-/// physical row addresses match both the whole-segment oracle and live table scan.
-#[cfg(debug_assertions)]
+/// Stable-row-ID table with FRI: verifies partition-scoped v4 Match and Phrase search after
+/// deferred-remap compaction relocates physical row addresses match both the whole-segment oracle
+/// and live table scan.
 #[tokio::test]
 async fn test_partition_scope_stable_row_id_fri_remap() {
     use crate::index::frag_reuse::{ResolvedRemapping, open_row_id_remapping};

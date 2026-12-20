@@ -73,7 +73,10 @@ class Tags:
     def observe(self, tag: str) -> TagSnapshot:
         """Read a tag and retain its generation while deciding whether to promote it.
 
-        Inspect ``contents``, then call ``update(reference)`` on the same observation.
+        Inspect ``contents``, then call ``update(reference)`` to retain metadata or
+        ``publish(target, metadata)`` to replace it together with the reference.
+        Pass a checked-out LanceDataset from the same table and keep it unchanged
+        during validation and publication. An empty dict clears the metadata.
         An intervening write or deletion raises ValueError at update. Call ``close()``
         to abandon an observation and release its local file descriptor.
         Observations are process-local. Native memory, supported Unix filesystems,
@@ -91,7 +94,9 @@ class Tags:
             release = ds.tags.observe("release")
             try:
                 if release.contents["version"] == 1:
-                    release.update(2)
+                    target = ds.checkout_version(2)
+                    if validate(target):
+                        release.publish(target, {"qa": "passed"})
             finally:
                 release.close()
         """

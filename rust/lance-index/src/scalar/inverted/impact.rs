@@ -271,7 +271,8 @@ impl ImpactSkipData {
                 let bytes = self.0.entries.value(entry_idx);
                 let mut max_doc_weight = 0.0_f32;
                 match for_each_entry_pair(bytes, |freq, doc_len| {
-                    max_doc_weight = max_doc_weight.max(scorer.doc_weight(freq, doc_len));
+                    max_doc_weight =
+                        max_doc_weight.max(scorer.impact_doc_weight_upper_bound(freq, doc_len));
                 }) {
                     Ok(()) => max_doc_weight,
                     Err(_) => f32::INFINITY,
@@ -292,9 +293,8 @@ impl ImpactSkipData {
         ImpactBounds { per_entry, global }
     }
 
-    /// List-wide max doc weight, from the scorer-specific cached bounds. The
-    /// tightest valid global score bound is `query_weight * this`, matching what
-    /// the non-impact format stores as `max_score` at build time.
+    /// List-wide upper bound from the scorer-specific cached bounds. Scaling
+    /// by the non-negative query weight gives a global score upper bound.
     pub fn global_max_doc_weight_cached<S: Scorer + ?Sized>(
         &self,
         scorer: &S,
@@ -712,7 +712,7 @@ fn quantized_impact_frontier(docs: &[(u32, u32, u32)]) -> Vec<(u32, u8)> {
         let norm = super::index::quantize_doc_length(doc_len);
         match frontier.last_mut() {
             Some((last_freq, last_norm)) if *last_norm == norm => {
-                // At the same quantized norm, the larger frequency dominates.
+                // The larger frequency and shared norm bound either pair.
                 *last_freq = freq;
             }
             Some((_, last_norm)) => {
@@ -797,6 +797,10 @@ mod tests {
     use arrow::buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 
     use super::*;
+    use crate::scalar::inverted::LEGACY_BLOCK_SIZE;
+    use crate::scalar::inverted::compound::residual_competitive_score_floor;
+    use crate::scalar::inverted::encoding::MAX_POSTING_BLOCK_SIZE;
+    use crate::scalar::inverted::index::{dequantize_doc_length, quantize_doc_length};
     use crate::scalar::inverted::scorer::{MemBM25Scorer, Scorer};
 
     struct KeyedCountingScorer {
@@ -850,6 +854,71 @@ mod tests {
                 (3, super::super::index::quantize_doc_length(24)),
             ]
         );
+    }
+
+    #[rstest::rstest]
+    #[case::exact_128(LEGACY_BLOCK_SIZE)]
+    #[case::quantized_256(MAX_POSTING_BLOCK_SIZE)]
+    fn impact_upper_bound_covers_near_saturation(#[case] block_size: usize) {
+        let doc_length = 3734;
+        let docs = [(0, 3733, doc_length), (1, 3734, doc_length)];
+        let norm = quantize_doc_length(doc_length);
+        let decoded_length = dequantize_doc_length(norm);
+        assert_eq!(decoded_length, 3584);
+        assert_eq!(quantized_impact_frontier(&docs), vec![(3734, norm)]);
+
+        let scorer = Arc::new(MemBM25Scorer::new(
+            2 * u64::from(doc_length),
+            docs.len(),
+            HashMap::from([("token".into(), docs.len())]),
+        ));
+        let scoring_length = if block_size == MAX_POSTING_BLOCK_SIZE {
+            decoded_length
+        } else {
+            doc_length
+        };
+        let [lower_freq_weight, higher_freq_weight] =
+            docs.map(|(_, freq, _)| scorer.doc_weight(freq, scoring_length));
+
+        let mut builder = ImpactSkipDataBuilder::with_capacity(1, block_size);
+        builder.append_block(&docs).unwrap();
+        let impacts = builder.finish().unwrap();
+        let mut cache = ImpactScoreCache::default();
+        for query_weight in [
+            0.0,
+            f32::from_bits(1),
+            scorer.query_weight("token"),
+            1.0,
+            8.5,
+        ] {
+            let lower_freq_score = query_weight * lower_freq_weight;
+            let higher_freq_score = query_weight * higher_freq_weight;
+            let block_bound = impacts.level0_score_cached(0, query_weight, &scorer, &mut cache);
+            let group_bound = impacts.level1_score_cached(0, query_weight, &scorer, &mut cache);
+            let global_bound =
+                query_weight * impacts.global_max_doc_weight_cached(&scorer, &mut cache);
+            assert_eq!(block_bound, group_bound);
+            assert_eq!(block_bound, global_bound);
+            assert!(block_bound >= lower_freq_score.max(higher_freq_score));
+        }
+
+        if block_size == MAX_POSTING_BLOCK_SIZE {
+            let query_weight = scorer.query_weight("token");
+            let lower_freq_score = query_weight * lower_freq_weight;
+            let higher_freq_score = query_weight * higher_freq_weight;
+            assert!(lower_freq_score > higher_freq_score);
+            let child_score = 0.0625;
+            let floor = child_score + lower_freq_score;
+            assert!(
+                residual_competitive_score_floor(floor, f64::from(higher_freq_score), 2).unwrap()
+                    > child_score
+            );
+            let bound = impacts.level0_score_cached(0, query_weight, &scorer, &mut cache);
+            assert!(
+                residual_competitive_score_floor(floor, f64::from(bound), 2)
+                    .is_none_or(|child_floor| child_floor <= child_score)
+            );
+        }
     }
 
     #[test]
@@ -1001,6 +1070,7 @@ mod tests {
 
         let first = impacts.global_max_doc_weight_cached(&scorer, &mut first_query);
         let baked_calls = calls.load(Ordering::Relaxed);
+        assert_eq!(first, 2.0 / 10.0);
         assert!(baked_calls > 0);
         let second = cloned.global_max_doc_weight_cached(&scorer, &mut second_query);
 
@@ -1151,7 +1221,7 @@ mod tests {
                 .map(|(_, freq, doc_len)| query_weight * scorer.doc_weight(*freq, *doc_len))
                 .fold(0.0_f32, f32::max);
             assert!(
-                upper_bound.score + 1e-6 >= exact_max,
+                upper_bound.score >= exact_max,
                 "upper bound {} should cover exact max {} from block {} up to doc {}",
                 upper_bound.score,
                 exact_max,

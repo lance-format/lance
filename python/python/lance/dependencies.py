@@ -179,7 +179,12 @@ def _might_be(cls: type, type_: str) -> bool:
     # infer whether the given class "might" be associated with the given
     # module (in which case it's reasonable to do a real isinstance check)
     try:
-        return any(f"{type_}." in str(o) for o in cls.mro())
+        # Compare the top-level package: a substring match would also claim
+        # classes from modules such as ``myproject.datasets``.
+        return any(
+            (getattr(o, "__module__", None) or "").partition(".")[0] == type_
+            for o in cls.mro()
+        )
     except TypeError:
         return False
 

@@ -22,7 +22,10 @@ use arrow::array::{
     StringBuilder, StringViewBuilder,
 };
 use arrow_array::cast::AsArray;
-use arrow_array::types::UInt64Type;
+use arrow_array::types::{
+    ArrowPrimitiveType, Date32Type, Date64Type, Int8Type, Int16Type, Int32Type, Int64Type,
+    UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+};
 use arrow_array::{Array, ArrayRef, BinaryArray, RecordBatch, UInt64Array, new_null_array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use bytes::Bytes;
@@ -45,7 +48,9 @@ use lance_derive::async_trait;
 use lance_index_utils::filter_keeps_nothing;
 use lance_io::object_store::ObjectStore;
 use lance_io::stream::RecordBatchStream;
-use lance_select::{NullableRowAddrSet, RowAddrSelection, RowAddrTreeMap, RowSetOps};
+use lance_select::{
+    NullableRowAddrSet, RowAddrSelection, RowAddrTreeMap, RowAddrTreeMapBuilder, RowSetOps,
+};
 use object_store::path::Path;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
@@ -109,9 +114,36 @@ const MAX_ROWS_PER_CHUNK: usize = 2 * 1024;
 
 /// Bound the rows submitted together, independently of the size of their payload.
 const RANGE_READ_ROWS: usize = 512;
+/// Only take the batched path when a run can amortize planning and decoding.
+const MIN_IN_LIST_POSTING_RUN: usize = 8;
 /// Limit transient posting I/O and decode memory even with no user read budget.
 const POSTING_READ_BYTES: u64 = 128 * 1024 * 1024;
 const BITMAP_PROJECTION: &[&str] = &["bitmaps"];
+
+/// Partition sorted, unique misses into the exact ranges the reader can batch.
+fn posting_run_chunks(misses: &[usize]) -> impl Iterator<Item = &[usize]> {
+    misses
+        .chunk_by(|left, right| left.checked_add(1) == Some(*right))
+        .flat_map(|run| run.chunks(RANGE_READ_ROWS))
+}
+
+/// Return the largest batched run only if the entire mixed plan clearly wins.
+/// Charge two serial read waves per batch (offsets and payload) and one wave
+/// per available lane for point reads. This is a conservative comparison,
+/// not a latency prediction; ties keep the concurrent point path.
+fn in_list_batch_rows(misses: &[usize], parallelism: usize) -> Option<usize> {
+    let (mut batches, mut points, mut max_rows) = (0usize, 0usize, 0usize);
+    for run in posting_run_chunks(misses) {
+        if run.len() < MIN_IN_LIST_POSTING_RUN {
+            points += run.len();
+        } else {
+            batches += 1;
+            max_rows = max_rows.max(run.len());
+        }
+    }
+    let mixed_waves = batches.saturating_mul(2) + points.div_ceil(parallelism);
+    (max_rows != 0 && mixed_waves < misses.len().div_ceil(parallelism)).then_some(max_rows)
+}
 
 mod posting_union;
 use posting_union::{MAX_UNION_SCRATCH_BYTES, PostingUnion};
@@ -1051,6 +1083,52 @@ impl BitmapIndex {
         Ok(bitmap.into_owned())
     }
 
+    async fn load_in_list(
+        &self,
+        values: &dyn Array,
+        has_null: bool,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<RowAddrTreeMap> {
+        let mut offsets = (0..values.len())
+            .filter_map(|row| in_list_offset(&self.index_map, values, row).transpose())
+            .collect::<Result<Vec<_>>>()?;
+        // Reuse range decoding only for exact runs of physical posting offsets.
+        // Do not reuse the range result cache: equal endpoints can describe
+        // different IN sets. Explicitly budgeted reads retain their existing
+        // per-posting admission.
+        if offsets.len() >= MIN_IN_LIST_POSTING_RUN && metrics.read_budget().is_none() {
+            offsets.sort_unstable();
+            offsets.dedup();
+            if offsets
+                .chunk_by(|left, right| *left + 1 == *right)
+                .any(|run| run.len() >= MIN_IN_LIST_POSTING_RUN)
+            {
+                let parallelism =
+                    get_num_compute_intensive_cpus().min(self.store.io_parallelism().max(1));
+                let mut result = self
+                    .union_in_postings(&offsets, metrics, parallelism)
+                    .await?;
+                if has_null {
+                    result |= self.null_map.as_ref();
+                }
+                return Ok(result);
+            }
+        }
+
+        let mut bitmaps: Vec<_> =
+            stream::iter(offsets.into_iter().map(|offset| async move {
+                self.load_bitmap_at(offset, Some(metrics), true).await
+            }))
+            .buffer_unordered(get_num_compute_intensive_cpus())
+            .try_collect()
+            .await?;
+        if has_null && !self.null_map.is_empty() {
+            bitmaps.push(Held::unheld(self.null_map.clone()));
+        }
+        let bitmap_refs: Vec<_> = bitmaps.iter().map(|bitmap| bitmap.as_ref()).collect();
+        Ok(RowAddrTreeMap::union_all(&bitmap_refs))
+    }
+
     fn posting_range_plan(
         &self,
         file: &OpenedIndexFile,
@@ -1075,6 +1153,78 @@ impl BitmapIndex {
             },
             read_bytes.checked_add(union_scratch_bytes)?,
         ))
+    }
+
+    async fn union_in_postings(
+        &self,
+        offsets: &[usize],
+        metrics: &dyn MetricsCollector,
+        parallelism: usize,
+    ) -> Result<RowAddrTreeMap> {
+        let mut result = RowAddrTreeMap::default();
+        let mut misses = Vec::new();
+        let mut hits = Vec::new();
+        // Merge hits in bounded chunks, but keep one miss layout for the
+        // entire selection. Planning per chunk could waste point-read waves
+        // at chunk boundaries or choose many serial reads across the query.
+        for chunk in offsets.chunks(RANGE_READ_ROWS) {
+            for &row in chunk {
+                if let Some(value) = self
+                    .index_cache
+                    .get_with_key(&BitmapKey::try_new(row)?)
+                    .await
+                {
+                    metrics.record_index_cache_hit();
+                    hits.push(value);
+                } else {
+                    misses.push(row);
+                }
+            }
+            if !hits.is_empty() {
+                let refs: Vec<_> = hits.iter().map(Arc::as_ref).collect();
+                let merged = RowAddrTreeMap::union_all(&refs);
+                if result.is_empty() {
+                    result = merged;
+                } else {
+                    result |= merged;
+                }
+                hits.clear();
+            }
+        }
+
+        let plan = if let Some(rows) = in_list_batch_rows(&misses, parallelism) {
+            let reader = self.lazy_reader.opened().await?;
+            self.posting_range_plan(&reader, rows, metrics)
+                .map(|(plan, _)| plan)
+        } else {
+            None
+        };
+        let points = if let Some(plan) = plan {
+            let cache_enabled = self.index_cache.is_enabled();
+            let mut points = Vec::new();
+            for run in posting_run_chunks(&misses) {
+                if run.len() >= MIN_IN_LIST_POSTING_RUN
+                    && let [first, .., last] = run
+                {
+                    self.union_posting_run(
+                        *first..*last + 1,
+                        &plan,
+                        cache_enabled,
+                        metrics,
+                        &mut result,
+                    )
+                    .await?;
+                } else {
+                    points.extend_from_slice(run);
+                }
+            }
+            points
+        } else {
+            misses
+        };
+        self.union_point_postings(points, parallelism, metrics, &mut result)
+            .await?;
+        Ok(result)
     }
 
     async fn union_postings(
@@ -1126,51 +1276,83 @@ impl BitmapIndex {
                         );
                     }
                     if let Some(Some(plan)) = &batch_plan {
-                        let mut batches = plan
-                            .reader
-                            .read_posting_stream(*first..*last + 1, BITMAP_PROJECTION)
-                            .await?;
-                        let mut group = PostingUnion::new(plan.union_scratch_bytes);
-                        metrics.record_batch_read();
-                        for &row in run {
-                            let batch = batches.try_next().await?.ok_or_else(|| {
-                                Error::corrupt_file_named(
-                                    BITMAP_LOOKUP_NAME,
-                                    format!("bitmap range ended before row {row}"),
-                                )
-                            })?;
-                            let bitmap =
-                                Arc::new(self.remap_stored_bitmap(decode_posting(&batch)?).await?);
-                            if cache_enabled {
-                                self.index_cache
-                                    .insert_with_key(&BitmapKey::try_new(row)?, bitmap.clone())
-                                    .await;
-                            }
-                            group.push(bitmap, &mut result);
-                            metrics.record_part_load();
-                            metrics.record_index_cache_miss();
-                        }
-                        if batches.try_next().await?.is_some() {
-                            return Err(Error::corrupt_file_named(
-                                BITMAP_LOOKUP_NAME,
-                                "bitmap range returned excess rows",
-                            ));
-                        }
-                        group.flush(&mut result);
+                        self.union_posting_run(
+                            *first..*last + 1,
+                            plan,
+                            cache_enabled,
+                            metrics,
+                            &mut result,
+                        )
+                        .await?;
                         continue;
                     }
                 }
                 points.extend_from_slice(run);
             }
-            let mut loaded = stream::iter(points.drain(..))
-                .map(|row| self.load_bitmap_at(row, Some(metrics), false))
-                .buffer_unordered(point_parallelism);
-            while let Some(bitmap) = loaded.try_next().await? {
-                result |= bitmap.as_ref();
-            }
+            self.union_point_postings(points.drain(..), point_parallelism, metrics, &mut result)
+                .await?;
             misses.clear();
         }
         Ok(result)
+    }
+
+    async fn union_posting_run(
+        &self,
+        range: std::ops::Range<usize>,
+        plan: &PostingRangePlan,
+        cache_enabled: bool,
+        metrics: &dyn MetricsCollector,
+        result: &mut RowAddrTreeMap,
+    ) -> Result<()> {
+        let mut batches = plan
+            .reader
+            .read_posting_stream(range.clone(), BITMAP_PROJECTION)
+            .await?;
+        let mut group = PostingUnion::new(plan.union_scratch_bytes);
+        metrics.record_batch_read();
+        for row in range {
+            let batch = batches.try_next().await?.ok_or_else(|| {
+                Error::corrupt_file_named(
+                    BITMAP_LOOKUP_NAME,
+                    format!("bitmap range ended before row {row}"),
+                )
+            })?;
+            let bitmap = Arc::new(self.remap_stored_bitmap(decode_posting(&batch)?).await?);
+            if cache_enabled {
+                self.index_cache
+                    .insert_with_key(&BitmapKey::try_new(row)?, bitmap.clone())
+                    .await;
+            }
+            group.push(bitmap, result);
+            metrics.record_part_load();
+            metrics.record_index_cache_miss();
+        }
+        if batches.try_next().await?.is_some() {
+            return Err(Error::corrupt_file_named(
+                BITMAP_LOOKUP_NAME,
+                "bitmap range returned excess rows",
+            ));
+        }
+        group.flush(result);
+        Ok(())
+    }
+
+    async fn union_point_postings(
+        &self,
+        points: impl IntoIterator<Item = usize>,
+        parallelism: usize,
+        metrics: &dyn MetricsCollector,
+        result: &mut RowAddrTreeMap,
+    ) -> Result<()> {
+        let mut loaded = std::pin::pin!(
+            stream::iter(points)
+                .map(|row| self.load_bitmap_at(row, Some(metrics), false))
+                .buffer_unordered(parallelism)
+        );
+        while let Some(bitmap) = loaded.try_next().await? {
+            *result |= bitmap.as_ref();
+        }
+        Ok(())
     }
 
     /// Read one row set straight from the lookup file, remapped through the
@@ -1546,28 +1728,9 @@ impl ScalarIndex for BitmapIndex {
                 metrics.record_comparisons(values.len());
 
                 let has_null = values.logical_null_count() > 0;
-                let row_offsets = (0..values.len()).filter_map(|row| {
-                    in_list_offset(&self.index_map, values.as_ref(), row).transpose()
-                });
-                let mut bitmaps: Vec<_> = stream::iter(row_offsets.map(|offset| async move {
-                    self.load_bitmap_at(offset?, Some(metrics), true).await
-                }))
-                .buffer_unordered(get_num_compute_intensive_cpus())
-                .try_collect()
-                .await?;
-
-                // Add null bitmap if needed
-                if has_null && !self.null_map.is_empty() {
-                    bitmaps.push(Held::unheld(self.null_map.clone()));
-                }
-
-                let result = if bitmaps.is_empty() {
-                    RowAddrTreeMap::default()
-                } else {
-                    // Convert Arc<RowAddrTreeMap> to &RowAddrTreeMap for union_all
-                    let bitmap_refs: Vec<_> = bitmaps.iter().map(|b| b.as_ref()).collect();
-                    RowAddrTreeMap::union_all(&bitmap_refs)
-                };
+                let result = self
+                    .load_in_list(values.as_ref(), has_null, metrics)
+                    .await?;
 
                 // If the query explicitly includes null, then nulls are TRUE (not NULL)
                 // Otherwise, nulls remain NULL (unknown)
@@ -1987,8 +2150,34 @@ impl BitmapBatchWriter {
         if bitmap.is_empty() {
             return Ok(());
         }
+        self.emit_serialized(key, bitmap.serialized_size(), |w| bitmap.serialize_into(w))
+            .await
+    }
 
-        let serialized_len = bitmap.serialized_size();
+    /// Serialize and buffer a `(key, posting)` directly from a reusable
+    /// [`RowAddrTreeMapBuilder`] without constructing intermediate `RoaringBitmap`
+    /// containers.
+    pub(crate) async fn emit_builder(
+        &mut self,
+        key: ScalarValue,
+        builder: &mut RowAddrTreeMapBuilder,
+    ) -> Result<()> {
+        if builder.is_empty() {
+            return Ok(());
+        }
+        let prepared = builder.prepare();
+        self.emit_serialized(key, prepared.serialized_size(), |w| {
+            prepared.serialize_into(w)
+        })
+        .await
+    }
+
+    async fn emit_serialized(
+        &mut self,
+        key: ScalarValue,
+        serialized_len: usize,
+        write_fn: impl FnOnce(&mut BinaryBuilder) -> Result<()>,
+    ) -> Result<()> {
         if serialized_len > i32::MAX as usize {
             return Err(Error::internal(format!(
                 "bitmap posting serialized size ({serialized_len} bytes) exceeds Arrow Binary i32 offset limit"
@@ -2015,7 +2204,7 @@ impl BitmapBatchWriter {
 
         // Write posting bytes straight into the contiguous BinaryBuilder buffer
         // via `std::io::Write` (zero per-key Vec<u8> allocation and zero flush copy).
-        bitmap.serialize_into(&mut self.bitmaps_builder)?;
+        write_fn(&mut self.bitmaps_builder)?;
         self.bitmaps_builder.append_value(b"");
         self.keys.push(key)?;
         self.bytes = self.bytes.saturating_add(entry_bytes);
@@ -2380,20 +2569,20 @@ impl BitmapIndexPlugin {
 
     /// Flush a completed value-run from the new data stream, emitting any
     /// old-only entries that sort before it and merging the old postings if the
-    /// key exists on both sides.
+    /// key exists on both sides. Clears `posting` on completion so its scratch
+    /// buffers can be reused for the next key.
     async fn finish_run(
         key: ScalarValue,
-        bitmap: &mut RowAddrTreeMap,
+        posting: &mut RowAddrTreeMapBuilder,
         old: &mut OldSegments<'_>,
         emitted_null: &mut bool,
         writer: &mut BitmapBatchWriter,
     ) -> Result<()> {
-        if key.is_null() {
+        let old_bitmap = if key.is_null() {
             // Null values are stored separately in each old segment's null_map.
-            if let Some(null_bitmap) = old.take_null_bitmap() {
-                *bitmap |= &null_bitmap;
-            }
+            let old_nulls = old.take_null_bitmap();
             *emitted_null = true;
+            old_nulls
         } else if old.has_pending_keys() {
             let orderable = OrderableScalarValue(key.clone());
 
@@ -2405,14 +2594,22 @@ impl BitmapIndexPlugin {
             }
 
             // If the old side also has this key, merge its postings.
-            if let Some((_, old_bitmap)) = old
-                .take_smallest_if(|old_key| *old_key == orderable)
+            old.take_smallest_if(|old_key| *old_key == orderable)
                 .await?
-            {
-                *bitmap |= &old_bitmap;
-            }
+                .map(|(_, bitmap)| bitmap)
+        } else {
+            None
+        };
+
+        if let Some(old_bitmap) = old_bitmap {
+            let mut bitmap = old_bitmap;
+            bitmap |= posting.prepare().into_tree_map()?;
+            writer.emit(key, &bitmap).await
+        } else {
+            let res = writer.emit_builder(key, posting).await;
+            posting.clear();
+            res
         }
-        writer.emit(key, bitmap).await
     }
 }
 
@@ -2503,8 +2700,8 @@ pub(crate) async fn build_index_map(
     let mut emitted_null = false;
 
     if value_type == DataType::Boolean {
-        for (key, mut bitmap) in group_boolean_runs(&mut data_source, id_column).await? {
-            BitmapIndexPlugin::finish_run(key, &mut bitmap, &mut old, &mut emitted_null, writer)
+        for (key, mut posting) in group_boolean_runs(&mut data_source, id_column).await? {
+            BitmapIndexPlugin::finish_run(key, &mut posting, &mut old, &mut emitted_null, writer)
                 .await?;
         }
     } else {
@@ -2553,6 +2750,82 @@ fn array_value_matches_scalar(
     Some(array_bytes == scalar_bytes)
 }
 
+/// Scan forward from `start` while primitive values match `target` (including
+/// null equality).
+fn primitive_run_end<T>(values: &dyn Array, start: usize, target: Option<T::Native>) -> usize
+where
+    T: ArrowPrimitiveType,
+    T::Native: PartialEq,
+{
+    let Some(arr) = values.as_primitive_opt::<T>() else {
+        return start;
+    };
+    let len = arr.len();
+    match target {
+        None => {
+            if arr.null_count() == 0 {
+                return start;
+            }
+            if arr.null_count() == len {
+                return len;
+            }
+            let mut end = start;
+            while end < len && arr.is_null(end) {
+                end += 1;
+            }
+            end
+        }
+        Some(target_val) => {
+            let slice = arr.values();
+            if arr.null_count() == 0 {
+                let mut end = start;
+                while end < len && slice[end] == target_val {
+                    end += 1;
+                }
+                end
+            } else {
+                let mut end = start;
+                while end < len && arr.is_valid(end) && slice[end] == target_val {
+                    end += 1;
+                }
+                end
+            }
+        }
+    }
+}
+
+/// Find the exclusive end index (`>= start`) of a contiguous run equal to
+/// `current` for common integer, date, and byte/dictionary-byte arrays.
+/// Returns `None` for other types so the caller falls back to per-row
+/// `ScalarValue::try_from_array`.
+fn same_value_run_end(values: &dyn Array, start: usize, current: &ScalarValue) -> Option<usize> {
+    match current {
+        ScalarValue::Int8(v) => Some(primitive_run_end::<Int8Type>(values, start, *v)),
+        ScalarValue::Int16(v) => Some(primitive_run_end::<Int16Type>(values, start, *v)),
+        ScalarValue::Int32(v) => Some(primitive_run_end::<Int32Type>(values, start, *v)),
+        ScalarValue::Int64(v) => Some(primitive_run_end::<Int64Type>(values, start, *v)),
+        ScalarValue::UInt8(v) => Some(primitive_run_end::<UInt8Type>(values, start, *v)),
+        ScalarValue::UInt16(v) => Some(primitive_run_end::<UInt16Type>(values, start, *v)),
+        ScalarValue::UInt32(v) => Some(primitive_run_end::<UInt32Type>(values, start, *v)),
+        ScalarValue::UInt64(v) => Some(primitive_run_end::<UInt64Type>(values, start, *v)),
+        ScalarValue::Date32(v) => Some(primitive_run_end::<Date32Type>(values, start, *v)),
+        ScalarValue::Date64(v) => Some(primitive_run_end::<Date64Type>(values, start, *v)),
+        _ => {
+            let matched = array_value_matches_scalar(values, start, current)?;
+            if !matched {
+                return Some(start);
+            }
+            let mut end = start + 1;
+            while end < values.len()
+                && array_value_matches_scalar(values, end, current) == Some(true)
+            {
+                end += 1;
+            }
+            Some(end)
+        }
+    }
+}
+
 /// Emit the runs of value-sorted new data, merging each with `old`.
 async fn emit_sorted_runs(
     data_source: &mut SendableRecordBatchStream,
@@ -2563,7 +2836,7 @@ async fn emit_sorted_runs(
 ) -> Result<()> {
     // Current value being accumulated from the new data stream.
     let mut current_key: Option<ScalarValue> = None;
-    let mut current_bitmap = RowAddrTreeMap::default();
+    let mut current_posting = RowAddrTreeMapBuilder::new();
     // The most recent non-null key, kept across a null run so the ordering check
     // still sees the whole non-null sequence.
     let mut last_non_null_key: Option<ScalarValue> = None;
@@ -2573,20 +2846,26 @@ async fn emit_sorted_runs(
         let row_ids = batch.column_by_name(id_column).expect_ok()?;
         debug_assert_eq!(row_ids.data_type(), &DataType::UInt64);
         let row_id_column = row_ids.as_any().downcast_ref::<UInt64Array>().unwrap();
+        let row_id_values = row_id_column.values();
 
-        for i in 0..values.len() {
-            let row_id = row_id_column.value(i);
+        let mut i = 0;
+        while i < values.len() {
             if let Some(cur) = current_key.as_ref()
-                && array_value_matches_scalar(values.as_ref(), i, cur) == Some(true)
+                && let Some(run_end) = same_value_run_end(values.as_ref(), i, cur)
+                && run_end > i
             {
-                current_bitmap.insert(row_id);
+                current_posting.extend_from_slice(&row_id_values[i..run_end]);
+                i = run_end;
                 continue;
             }
+
+            let row_id = row_id_values[i];
             let key = ScalarValue::try_from_array(values.as_ref(), i)?;
+            i += 1;
 
             match &current_key {
                 Some(cur) if *cur == key => {
-                    current_bitmap.insert(row_id);
+                    current_posting.push(row_id);
                 }
                 _ => {
                     // Value changed — flush the previous run.
@@ -2604,10 +2883,9 @@ async fn emit_sorted_runs(
                         } else if !key.is_null() {
                             last_non_null_key = None;
                         }
-                        let mut prev_bitmap = std::mem::take(&mut current_bitmap);
                         BitmapIndexPlugin::finish_run(
                             prev_key,
-                            &mut prev_bitmap,
+                            &mut current_posting,
                             old,
                             emitted_null,
                             writer,
@@ -2615,8 +2893,7 @@ async fn emit_sorted_runs(
                         .await?;
                     }
                     current_key = Some(key);
-                    current_bitmap = RowAddrTreeMap::default();
-                    current_bitmap.insert(row_id);
+                    current_posting.push(row_id);
                 }
             }
         }
@@ -2624,8 +2901,7 @@ async fn emit_sorted_runs(
 
     // Flush the last accumulated run from new data.
     if let Some(last_key) = current_key.take() {
-        let mut last_bitmap = std::mem::take(&mut current_bitmap);
-        BitmapIndexPlugin::finish_run(last_key, &mut last_bitmap, old, emitted_null, writer)
+        BitmapIndexPlugin::finish_run(last_key, &mut current_posting, old, emitted_null, writer)
             .await?;
     }
     Ok(())
@@ -2636,8 +2912,14 @@ async fn emit_sorted_runs(
 async fn group_boolean_runs(
     data_source: &mut SendableRecordBatchStream,
     id_column: &str,
-) -> Result<Vec<(ScalarValue, RowAddrTreeMap)>> {
-    let mut groups: [RowAddrTreeMap; 3] = Default::default();
+) -> Result<Vec<(ScalarValue, RowAddrTreeMapBuilder)>> {
+    // 16,384 × 8 B = 128 KiB per slot (384 KiB total across all three slots).
+    const BOOLEAN_CHUNK_CAPACITY: usize = 16_384;
+    let mut groups = [
+        RowAddrTreeMapBuilder::with_chunk_capacity(BOOLEAN_CHUNK_CAPACITY),
+        RowAddrTreeMapBuilder::with_chunk_capacity(BOOLEAN_CHUNK_CAPACITY),
+        RowAddrTreeMapBuilder::with_chunk_capacity(BOOLEAN_CHUNK_CAPACITY),
+    ];
     while let Some(batch) = data_source.try_next().await? {
         let values = batch.column_by_name(VALUE_COLUMN_NAME).expect_ok()?;
         let values = values.as_boolean_opt().ok_or_else(|| {
@@ -2653,13 +2935,20 @@ async fn group_boolean_runs(
                 row_ids.data_type()
             ))
         })?;
-        for (value, row_id) in values.iter().zip(row_ids.values()) {
-            let slot = match value {
-                None => 0,
-                Some(false) => 1,
-                Some(true) => 2,
-            };
-            groups[slot].insert(*row_id);
+        let row_id_values = row_ids.values();
+        if values.null_count() == 0 {
+            for (is_true, &row_id) in values.values().iter().zip(row_id_values.iter()) {
+                groups[1 + usize::from(is_true)].push(row_id);
+            }
+        } else {
+            for (value, &row_id) in values.iter().zip(row_id_values.iter()) {
+                let slot = match value {
+                    None => 0,
+                    Some(false) => 1,
+                    Some(true) => 2,
+                };
+                groups[slot].push(row_id);
+            }
         }
     }
     let keys = [
@@ -2670,7 +2959,7 @@ async fn group_boolean_runs(
     Ok(keys
         .into_iter()
         .zip(groups)
-        .filter(|(_, bitmap)| !bitmap.is_empty())
+        .filter(|(_, posting)| !posting.is_empty())
         .collect())
 }
 
@@ -3973,6 +4262,181 @@ mod tests {
             actual.sort();
             assert_eq!(actual, expected_in_rows);
         }
+    }
+
+    #[test]
+    fn test_bitmap_in_plans_the_full_miss_layout() {
+        assert_eq!(in_list_batch_rows(&(0..7).collect::<Vec<_>>(), 1), None);
+        let exact_threshold = (0..8).collect::<Vec<_>>();
+        assert_eq!(in_list_batch_rows(&exact_threshold, 2), Some(8));
+        assert_eq!(in_list_batch_rows(&exact_threshold, 4), None); // tie
+        assert_eq!(in_list_batch_rows(&[], 8), None);
+        let scattered = (0..1024).step_by(2).collect::<Vec<_>>();
+        assert_eq!(in_list_batch_rows(&scattered, 1), None);
+
+        let every_ninth_hit = (0..72).filter(|row| row % 9 != 0).collect::<Vec<_>>();
+        assert_eq!(in_list_batch_rows(&every_ninth_hit, 2), Some(8));
+        assert_eq!(in_list_batch_rows(&every_ninth_hit, 8), None);
+        assert_eq!(in_list_batch_rows(&every_ninth_hit, 16), None);
+
+        // There are both short and eligible runs, and the last run crosses
+        // the reader's chunk limit. Only actual physical neighbors can batch.
+        let mixed = (0..7)
+            .chain(20..28)
+            .chain(40..40 + RANGE_READ_ROWS + 8)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            posting_run_chunks(&mixed)
+                .map(<[usize]>::len)
+                .collect::<Vec<_>>(),
+            [7, 8, RANGE_READ_ROWS, 8]
+        );
+        assert_eq!(in_list_batch_rows(&mixed, 16), Some(RANGE_READ_ROWS));
+
+        // A nine-posting run alone wins at width four, but the scattered
+        // points can make the complete mixed plan tie the all-point plan.
+        assert_eq!(in_list_batch_rows(&(0..9).collect::<Vec<_>>(), 4), Some(9));
+        let mostly_scattered = (0..9).chain([20, 22, 24]).collect::<Vec<_>>();
+        assert_eq!(in_list_batch_rows(&mostly_scattered, 4), None);
+    }
+
+    #[tokio::test]
+    async fn test_bitmap_in_batches_only_selected_posting_runs() {
+        let (_dir, store) = test_util::index_store();
+        let mut writer =
+            new_bitmap_batch_writer(store.as_ref(), BITMAP_LOOKUP_NAME, &DataType::Int32)
+                .await
+                .unwrap();
+        // A null inside the posting file and a reversed physical key order
+        // ensure the scan groups by posting position, not by key order.
+        for key in (16..40)
+            .rev()
+            .map(Some)
+            .chain([None])
+            .chain((0..16).rev().map(Some))
+        {
+            let mut rows = RowAddrTreeMap::default();
+            rows.insert(key.map_or(100, |value| value as u64));
+            writer.emit(ScalarValue::Int32(key), &rows).await.unwrap();
+        }
+        writer.finish().await.unwrap();
+        let cache = LanceCache::with_capacity(1024 * 1024);
+        let index = BitmapIndex::load(store, None, &cache, true).await.unwrap();
+
+        let selected = (1..10).chain(20..29).collect::<Vec<_>>();
+        let mut keys = selected.iter().copied().rev().map(Some).collect::<Vec<_>>();
+        keys.extend([Some(1), Some(99), None]);
+        let query = SargableQuery::IsIn(Arc::new(Int32Array::from(keys)));
+        for batches in [2, 0] {
+            let metrics = LocalMetricsCollector::default();
+            let result = lance_core::utils::tokio::with_compute_concurrency(
+                std::num::NonZeroUsize::new(2).unwrap(),
+                index.search(&query, &metrics),
+            )
+            .await
+            .unwrap();
+            let SearchResult::Exact(rows) = result else {
+                panic!("expected exact IN result");
+            };
+            assert_eq!(
+                test_util::row_addrs(&rows.true_rows()),
+                selected
+                    .iter()
+                    .map(|&key| key as u64)
+                    .chain([100])
+                    .collect::<Vec<_>>()
+            );
+            assert!(rows.null_rows().is_empty());
+            assert_eq!(metrics.batch_reads(), batches);
+        }
+
+        // Same endpoints, different interior. Reuse point postings if cached,
+        // but never reuse the previous union.
+        let scattered = (1..29).step_by(3).collect::<Vec<_>>();
+        let query = SargableQuery::IsIn(Arc::new(Int32Array::from_iter_values(
+            scattered.iter().copied(),
+        )));
+        let metrics = LocalMetricsCollector::default();
+        let SearchResult::Exact(rows) = index.search(&query, &metrics).await.unwrap() else {
+            panic!("expected exact IN result");
+        };
+        assert_eq!(
+            test_util::row_addrs(&rows.true_rows()),
+            scattered
+                .into_iter()
+                .map(|key| key as u64)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(test_util::row_addrs(rows.null_rows()), vec![100]);
+        assert_eq!(metrics.batch_reads(), 0);
+    }
+
+    #[rstest::rstest]
+    #[case::two_misses(300, 3)]
+    #[case::eight_misses(72, 9)]
+    #[tokio::test]
+    async fn test_bitmap_in_keeps_short_cache_miss_runs_concurrent(
+        #[case] rows: usize,
+        #[case] cache_every: usize,
+    ) {
+        use std::time::Duration;
+
+        use crate::scalar::budget_test_util::PausedBitmapLoads;
+
+        let (_dir, store) = test_util::index_store();
+        let mut writer =
+            new_bitmap_batch_writer(store.as_ref(), BITMAP_LOOKUP_NAME, &DataType::Int32)
+                .await
+                .unwrap();
+        for row in 0..rows {
+            let mut posting = RowAddrTreeMap::default();
+            posting.insert(row as u64);
+            writer
+                .emit(ScalarValue::Int32(Some(row as i32)), &posting)
+                .await
+                .unwrap();
+        }
+        writer.finish().await.unwrap();
+        let paused = Arc::new(PausedBitmapLoads::with_capacity(1024 * 1024));
+        let cache = LanceCache::with_backend(paused.clone());
+        let index = BitmapIndex::load(store, None, &cache, true).await.unwrap();
+        // Both cases start as one large run, but cache hits break it into
+        // short runs. Eight misses meet the minimum batch size on their own.
+        for row in (0..rows).step_by(cache_every) {
+            let mut posting = RowAddrTreeMap::default();
+            posting.insert(row as u64);
+            index
+                .index_cache
+                .insert_with_key(&BitmapKey::try_new(row).unwrap(), Arc::new(posting))
+                .await;
+        }
+        let offsets = (0..rows).collect::<Vec<_>>();
+        let metrics = LocalMetricsCollector::default();
+        // An explicit width keeps the concurrency proof independent of CI
+        // CPU count. The public search passes its compute/store limit here.
+        let mut search = Box::pin(index.union_in_postings(&offsets, &metrics, 8));
+        let width = 2;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut search => panic!("query finished without concurrent point misses: {result:?}"),
+                started = paused.started.acquire_many(width) => started.unwrap().forget(),
+            }
+        })
+        .await
+        .expect("all available point-load slots should start before any is released");
+        let expected_misses = rows - rows.div_ceil(cache_every);
+        paused.resume.add_permits(expected_misses);
+        let found = tokio::time::timeout(Duration::from_secs(5), search)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            test_util::row_addrs(&found),
+            (0..rows as u64).collect::<Vec<_>>()
+        );
+        assert_eq!(metrics.batch_reads(), 0);
+        assert_eq!(metrics.index_cache_hits(), rows.div_ceil(cache_every));
+        assert_eq!(metrics.index_cache_misses(), expected_misses);
     }
 
     #[tokio::test]
@@ -7387,5 +7851,527 @@ mod tests {
             let actual = loaded2.load_bitmap(&scalar, None).await.unwrap();
             assert_eq!(*actual, RowAddrTreeMap::from_iter(expected_addrs));
         }
+    }
+
+    #[tokio::test]
+    async fn test_train_bitmap_index_spilled_unsorted_and_duplicate_runs() {
+        use arrow_array::Int64Array;
+        use rand::SeedableRng;
+        use rand::rngs::SmallRng;
+        use rand::seq::SliceRandom;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(VALUE_COLUMN_NAME, DataType::Int64, true),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
+        ]));
+
+        // Key None: 2,000 shuffled rows with duplicates across 2 fragments (unspilled).
+        // Key 1: 70,000 rows (> DEFAULT_CHUNK_CAPACITY = 65,536 -> exercises spill path!)
+        //        shuffled with duplicates across 3 fragments and hitting >4096 bitmap containers.
+        // Key 2: 70,000 strictly ascending rows (> DEFAULT_CHUNK_CAPACITY -> sorted spill path).
+        // Key 3: 1 single row (tiny unspilled reuse after spilled keys).
+        let mut rng = SmallRng::seed_from_u64(12345);
+        let mut null_addrs: Vec<u64> = (0..1_000u64)
+            .map(|i| i * 7)
+            .chain((0..1_000u64).map(|i| (1u64 << 32) | (i * 11)))
+            .collect();
+        null_addrs.extend_from_within(..200); // duplicates
+        null_addrs.shuffle(&mut rng);
+
+        let mut key1_addrs: Vec<u64> = (0..25_000u64)
+            .map(|i| i * 3) // dense -> hits >4096 bitmap containers
+            .chain((0..25_000u64).map(|i| (2u64 << 32) | (i * 5)))
+            .chain((0..20_000u64).map(|i| (5u64 << 32) | (i * 13)))
+            .collect();
+        key1_addrs.extend_from_within(..1_000); // duplicates across spill boundary
+        key1_addrs.shuffle(&mut rng);
+
+        let key2_addrs: Vec<u64> = (0..70_000u64).map(|i| (1u64 << 32) | i).collect();
+        let key3_addrs: Vec<u64> = vec![(9u64 << 32) | 42];
+
+        let mut all_vals: Vec<Option<i64>> = Vec::new();
+        let mut all_addrs: Vec<u64> = Vec::new();
+        for (val, addrs) in [
+            (None, &null_addrs),
+            (Some(1), &key1_addrs),
+            (Some(2), &key2_addrs),
+            (Some(3), &key3_addrs),
+        ] {
+            all_vals.extend(std::iter::repeat_n(val, addrs.len()));
+            all_addrs.extend_from_slice(addrs);
+        }
+
+        // Split into 8192-row batches so runs cross batch boundaries.
+        let batches: Vec<_> = all_vals
+            .chunks(8192)
+            .zip(all_addrs.chunks(8192))
+            .map(|(v, a)| {
+                Ok(RecordBatch::try_new(
+                    schema.clone(),
+                    vec![
+                        Arc::new(Int64Array::from(v.to_vec())),
+                        Arc::new(UInt64Array::from(a.to_vec())),
+                    ],
+                )
+                .unwrap())
+            })
+            .collect();
+        let stream: SendableRecordBatchStream =
+            Box::pin(RecordBatchStreamAdapter::new(schema, stream::iter(batches)));
+        let (_tmpdir, store) = test_util::index_store();
+        BitmapIndexPlugin::train_bitmap_index(stream, store.as_ref())
+            .await
+            .unwrap();
+
+        let loaded = BitmapIndex::load(store, None, &LanceCache::no_cache(), true)
+            .await
+            .unwrap();
+        assert_eq!(*loaded.null_map, RowAddrTreeMap::from_iter(null_addrs));
+        for (k, expected) in [(1i64, key1_addrs), (2, key2_addrs), (3, key3_addrs)] {
+            let key = OrderableScalarValue(ScalarValue::Int64(Some(k)));
+            let actual = loaded.load_bitmap(&key, None).await.unwrap();
+            assert_eq!(*actual, RowAddrTreeMap::from_iter(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_update_bitmap_index_merges_spilled_and_unspilled_postings() {
+        use arrow_array::Int64Array;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(VALUE_COLUMN_NAME, DataType::Int64, true),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
+        ]));
+        let make_stream = |pairs: Vec<(Option<i64>, u64)>| -> SendableRecordBatchStream {
+            let vals: Vec<Option<i64>> = pairs.iter().map(|(v, _)| *v).collect();
+            let addrs: Vec<u64> = pairs.iter().map(|(_, a)| *a).collect();
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(vals)),
+                    Arc::new(UInt64Array::from(addrs)),
+                ],
+            )
+            .unwrap();
+            Box::pin(RecordBatchStreamAdapter::new(
+                schema.clone(),
+                stream::iter(vec![Ok(batch)]),
+            ))
+        };
+
+        // Old index: null -> {1, 2}, key 10 -> {100, 101}, key 20 -> {200}, key 30 -> {300}.
+        let old_pairs = vec![
+            (None, 1),
+            (None, 2),
+            (Some(10), 100),
+            (Some(10), 101),
+            (Some(20), 200),
+            (Some(30), 300),
+        ];
+        let (_tmp1, old_store) = test_util::index_store();
+        BitmapIndexPlugin::train_bitmap_index(make_stream(old_pairs), old_store.as_ref())
+            .await
+            .unwrap();
+        let old_index = BitmapIndex::load(old_store, None, &LanceCache::no_cache(), true)
+            .await
+            .unwrap();
+
+        // Update with:
+        // - null: 3 new rows (merges with old null_map via into_tree_map)
+        // - key 10: 70,000 rows (spilled! merges with old key 10 via into_tree_map)
+        // - key 25: 100 rows (new-only key emitted directly via emit_builder)
+        // - key 30: 2 rows (unspilled! merges with old key 30 via into_tree_map)
+        // - key 20 stays old-only
+        let mut new_pairs = Vec::with_capacity(70_105);
+        new_pairs.extend([(None, 3), (None, 2), (None, (1u64 << 32) | 9)]);
+        for i in (0..70_000u64).rev() {
+            new_pairs.push((Some(10), (1u64 << 32) | i));
+        }
+        for i in 0..100u64 {
+            new_pairs.push((Some(25), (2u64 << 32) | i));
+        }
+        new_pairs.extend([(Some(30), (3u64 << 32) | 7), (Some(30), 301)]);
+
+        let (_tmp2, new_store) = test_util::index_store();
+        old_index
+            .update(make_stream(new_pairs), new_store.as_ref(), None)
+            .await
+            .unwrap();
+        let merged = BitmapIndex::load(new_store, None, &LanceCache::no_cache(), true)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *merged.null_map,
+            RowAddrTreeMap::from_iter([1u64, 2, 3, (1u64 << 32) | 9])
+        );
+        let mut expected_10 = RowAddrTreeMap::from_iter([100u64, 101]);
+        expected_10.extend((0..70_000u64).map(|i| (1u64 << 32) | i));
+        assert_eq!(
+            *merged
+                .load_bitmap(&OrderableScalarValue(ScalarValue::Int64(Some(10))), None)
+                .await
+                .unwrap(),
+            expected_10
+        );
+        assert_eq!(
+            *merged
+                .load_bitmap(&OrderableScalarValue(ScalarValue::Int64(Some(20))), None)
+                .await
+                .unwrap(),
+            RowAddrTreeMap::from_iter([200u64])
+        );
+        assert_eq!(
+            *merged
+                .load_bitmap(&OrderableScalarValue(ScalarValue::Int64(Some(25))), None)
+                .await
+                .unwrap(),
+            RowAddrTreeMap::from_iter((0..100u64).map(|i| (2u64 << 32) | i))
+        );
+        assert_eq!(
+            *merged
+                .load_bitmap(&OrderableScalarValue(ScalarValue::Int64(Some(30))), None)
+                .await
+                .unwrap(),
+            RowAddrTreeMap::from_iter([300u64, 301, (3u64 << 32) | 7])
+        );
+    }
+
+    #[tokio::test]
+    async fn test_train_boolean_bitmap_spilled_with_and_without_nulls() {
+        use arrow_array::BooleanArray;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(VALUE_COLUMN_NAME, DataType::Boolean, true),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
+        ]));
+
+        // 1. Nullable boolean stream exceeding BOOLEAN_CHUNK_CAPACITY (16,384) per slot,
+        //    with unsorted addresses across 2 fragments plus post-spill duplicates per slot.
+        let total = 60_000usize;
+        let mut expected_null = Vec::new();
+        let mut expected_false = Vec::new();
+        let mut expected_true = Vec::new();
+        let mut vals = Vec::with_capacity(total + 3);
+        let mut addrs = Vec::with_capacity(total + 3);
+        for i in 0..total {
+            let frag = (i % 2) as u64;
+            let off = ((total - 1 - i) / 2) as u64;
+            let addr = (frag << 32) | off;
+            let v = match i % 3 {
+                0 => {
+                    expected_null.push(addr);
+                    None
+                }
+                1 => {
+                    expected_false.push(addr);
+                    Some(false)
+                }
+                _ => {
+                    expected_true.push(addr);
+                    Some(true)
+                }
+            };
+            vals.push(v);
+            addrs.push(addr);
+        }
+        // Replay an early address in each slot after all three slots have spilled.
+        for (v, dup_addr) in [
+            (None, expected_null[0]),
+            (Some(false), expected_false[0]),
+            (Some(true), expected_true[0]),
+        ] {
+            vals.push(v);
+            addrs.push(dup_addr);
+        }
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(BooleanArray::from(vals)),
+                Arc::new(UInt64Array::from(addrs)),
+            ],
+        )
+        .unwrap();
+        let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            schema.clone(),
+            stream::iter(vec![Ok(batch)]),
+        ));
+        let (_tmp1, store1) = test_util::index_store();
+        BitmapIndexPlugin::train_bitmap_index(stream, store1.as_ref())
+            .await
+            .unwrap();
+        let loaded1 = BitmapIndex::load(store1, None, &LanceCache::no_cache(), true)
+            .await
+            .unwrap();
+        assert_eq!(*loaded1.null_map, RowAddrTreeMap::from_iter(expected_null));
+        assert_eq!(
+            *loaded1
+                .load_bitmap(
+                    &OrderableScalarValue(ScalarValue::Boolean(Some(false))),
+                    None
+                )
+                .await
+                .unwrap(),
+            RowAddrTreeMap::from_iter(expected_false)
+        );
+        assert_eq!(
+            *loaded1
+                .load_bitmap(
+                    &OrderableScalarValue(ScalarValue::Boolean(Some(true))),
+                    None
+                )
+                .await
+                .unwrap(),
+            RowAddrTreeMap::from_iter(expected_true)
+        );
+
+        // 2. Non-null boolean stream (null_count == 0 fast path) exceeding spill threshold.
+        let non_null_vals: Vec<bool> = (0..40_000).map(|i| i % 2 == 0).collect();
+        let non_null_addrs: Vec<u64> = (0..40_000u64).collect();
+        let batch2 = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(BooleanArray::from(non_null_vals)),
+                Arc::new(UInt64Array::from(non_null_addrs)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(batch2.column(0).null_count(), 0);
+        let stream2: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream::iter(vec![Ok(batch2)]),
+        ));
+        let (_tmp2, store2) = test_util::index_store();
+        BitmapIndexPlugin::train_bitmap_index(stream2, store2.as_ref())
+            .await
+            .unwrap();
+        let loaded2 = BitmapIndex::load(store2, None, &LanceCache::no_cache(), true)
+            .await
+            .unwrap();
+        assert!(loaded2.null_map.is_empty());
+        assert_eq!(
+            *loaded2
+                .load_bitmap(
+                    &OrderableScalarValue(ScalarValue::Boolean(Some(true))),
+                    None
+                )
+                .await
+                .unwrap(),
+            RowAddrTreeMap::from_iter((0..40_000u64).step_by(2))
+        );
+        assert_eq!(
+            *loaded2
+                .load_bitmap(
+                    &OrderableScalarValue(ScalarValue::Boolean(Some(false))),
+                    None
+                )
+                .await
+                .unwrap(),
+            RowAddrTreeMap::from_iter((1..40_000u64).step_by(2))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_emit_sorted_runs_primitive_and_fallback_types_nulls_and_order_check() {
+        use arrow_array::{Date32Array, Float64Array, Int8Array};
+
+        // 1. Primitive integer with leading nulls and multi-row runs (Int8 fast path).
+        let int8_schema = Arc::new(Schema::new(vec![
+            Field::new(VALUE_COLUMN_NAME, DataType::Int8, true),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
+        ]));
+        let int8_batches = vec![
+            Ok(RecordBatch::try_new(
+                int8_schema.clone(),
+                vec![
+                    Arc::new(Int8Array::from(vec![None, None, Some(-5), Some(-5)])),
+                    Arc::new(UInt64Array::from(vec![10, 11, 20, 21])),
+                ],
+            )
+            .unwrap()),
+            Ok(RecordBatch::try_new(
+                int8_schema.clone(),
+                vec![
+                    Arc::new(Int8Array::from(vec![Some(-5), Some(7), Some(7)])),
+                    Arc::new(UInt64Array::from(vec![22, 30, 31])),
+                ],
+            )
+            .unwrap()),
+        ];
+        let (_tmp1, store1) = test_util::index_store();
+        BitmapIndexPlugin::train_bitmap_index(
+            Box::pin(RecordBatchStreamAdapter::new(
+                int8_schema.clone(),
+                stream::iter(int8_batches),
+            )),
+            store1.as_ref(),
+        )
+        .await
+        .unwrap();
+        let loaded1 = BitmapIndex::load(store1, None, &LanceCache::no_cache(), true)
+            .await
+            .unwrap();
+        assert_eq!(*loaded1.null_map, RowAddrTreeMap::from_iter([10u64, 11]));
+        assert_eq!(
+            *loaded1
+                .load_bitmap(&OrderableScalarValue(ScalarValue::Int8(Some(-5))), None)
+                .await
+                .unwrap(),
+            RowAddrTreeMap::from_iter([20u64, 21, 22])
+        );
+        assert_eq!(
+            *loaded1
+                .load_bitmap(&OrderableScalarValue(ScalarValue::Int8(Some(7))), None)
+                .await
+                .unwrap(),
+            RowAddrTreeMap::from_iter([30u64, 31])
+        );
+
+        // 2. Date32 fast path with all-null batch + non-null batch.
+        let date_schema = Arc::new(Schema::new(vec![
+            Field::new(VALUE_COLUMN_NAME, DataType::Date32, true),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
+        ]));
+        let date_batches = vec![
+            Ok(RecordBatch::try_new(
+                date_schema.clone(),
+                vec![
+                    Arc::new(Date32Array::from(vec![None, None, None])),
+                    Arc::new(UInt64Array::from(vec![0, 1, 2])),
+                ],
+            )
+            .unwrap()),
+            Ok(RecordBatch::try_new(
+                date_schema.clone(),
+                vec![
+                    Arc::new(Date32Array::from(vec![Some(100), Some(100), Some(200)])),
+                    Arc::new(UInt64Array::from(vec![3, 4, 5])),
+                ],
+            )
+            .unwrap()),
+        ];
+        let (_tmp2, store2) = test_util::index_store();
+        BitmapIndexPlugin::train_bitmap_index(
+            Box::pin(RecordBatchStreamAdapter::new(
+                date_schema,
+                stream::iter(date_batches),
+            )),
+            store2.as_ref(),
+        )
+        .await
+        .unwrap();
+        let loaded2 = BitmapIndex::load(store2, None, &LanceCache::no_cache(), true)
+            .await
+            .unwrap();
+        assert_eq!(*loaded2.null_map, RowAddrTreeMap::from_iter([0u64, 1, 2]));
+        assert_eq!(
+            *loaded2
+                .load_bitmap(&OrderableScalarValue(ScalarValue::Date32(Some(100))), None)
+                .await
+                .unwrap(),
+            RowAddrTreeMap::from_iter([3u64, 4])
+        );
+
+        // 3. Float64 fallback path preserves ordering and grouping.
+        let f64_schema = Arc::new(Schema::new(vec![
+            Field::new(VALUE_COLUMN_NAME, DataType::Float64, true),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
+        ]));
+        let f64_batch = RecordBatch::try_new(
+            f64_schema.clone(),
+            vec![
+                Arc::new(Float64Array::from(vec![
+                    None,
+                    Some(-1.5),
+                    Some(-1.5),
+                    Some(2.25),
+                ])),
+                Arc::new(UInt64Array::from(vec![0, 1, 2, 3])),
+            ],
+        )
+        .unwrap();
+        let (_tmp3, store3) = test_util::index_store();
+        BitmapIndexPlugin::train_bitmap_index(
+            Box::pin(RecordBatchStreamAdapter::new(
+                f64_schema,
+                stream::iter(vec![Ok(f64_batch)]),
+            )),
+            store3.as_ref(),
+        )
+        .await
+        .unwrap();
+        let loaded3 = BitmapIndex::load(store3, None, &LanceCache::no_cache(), true)
+            .await
+            .unwrap();
+        assert_eq!(*loaded3.null_map, RowAddrTreeMap::from_iter([0u64]));
+        assert_eq!(
+            *loaded3
+                .load_bitmap(
+                    &OrderableScalarValue(ScalarValue::Float64(Some(-1.5))),
+                    None
+                )
+                .await
+                .unwrap(),
+            RowAddrTreeMap::from_iter([1u64, 2])
+        );
+
+        // 4. Trailing null run immediately after `Some(0)` (underlying null slot is 0, so
+        //    `primitive_run_end` must check `arr.is_valid(end)` rather than comparing values alone).
+        let trailing_null_batch = RecordBatch::try_new(
+            int8_schema.clone(),
+            vec![
+                Arc::new(Int8Array::from(vec![Some(0), Some(0), None, None])),
+                Arc::new(UInt64Array::from(vec![100, 101, 102, 103])),
+            ],
+        )
+        .unwrap();
+        let (_tmp_tn, store_tn) = test_util::index_store();
+        BitmapIndexPlugin::train_bitmap_index(
+            Box::pin(RecordBatchStreamAdapter::new(
+                int8_schema.clone(),
+                stream::iter(vec![Ok(trailing_null_batch)]),
+            )),
+            store_tn.as_ref(),
+        )
+        .await
+        .unwrap();
+        let loaded_tn = BitmapIndex::load(store_tn, None, &LanceCache::no_cache(), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            *loaded_tn
+                .load_bitmap(&OrderableScalarValue(ScalarValue::Int8(Some(0))), None)
+                .await
+                .unwrap(),
+            RowAddrTreeMap::from_iter([100u64, 101])
+        );
+        assert_eq!(
+            *loaded_tn.null_map,
+            RowAddrTreeMap::from_iter([102u64, 103])
+        );
+
+        // 5. Out-of-order primitive input is still rejected by check_run_order.
+        let unsorted_batch = RecordBatch::try_new(
+            int8_schema.clone(),
+            vec![
+                Arc::new(Int8Array::from(vec![Some(5), Some(5), Some(2)])),
+                Arc::new(UInt64Array::from(vec![0, 1, 2])),
+            ],
+        )
+        .unwrap();
+        let (_tmp4, store4) = test_util::index_store();
+        let err = BitmapIndexPlugin::train_bitmap_index(
+            Box::pin(RecordBatchStreamAdapter::new(
+                int8_schema,
+                stream::iter(vec![Ok(unsorted_batch)]),
+            )),
+            store4.as_ref(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("must be sorted by value"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -338,6 +338,9 @@ pub struct WorkingManifest {
     /// coverage is compared against. Only a table with a MemWAL index
     /// maintains coverage, so every other state holds nothing.
     mem_wal_segments_before: Option<Arc<LogicalIndexSegments>>,
+    /// Keep the original segment only on removal, in case a replacement
+    /// carries the same sharding spec through a metadata edit.
+    removed_mem_wal: Option<Arc<IndexMetadata>>,
     schema: Schema,
     /// Copy-on-write fragment working set over the manifest's base fragments,
     /// with lazy masking of fields dropped by [`DropField`](super::DropField).
@@ -566,6 +569,7 @@ impl WorkingManifest {
                 .iter()
                 .any(|index| index.name == MEM_WAL_INDEX_NAME)
                 .then(|| Arc::new(Transaction::logical_index_segments(&indices))),
+            removed_mem_wal: None,
             schema: manifest.schema.clone(),
             fragments,
             added_fragment_order: Default::default(),
@@ -777,13 +781,11 @@ impl WorkingManifest {
         newly_promoted_blobs: Option<&BTreeSet<i32>>,
     ) -> bool {
         let may_promote_a_blob = newly_promoted_blobs.is_none_or(|blobs| !blobs.is_empty());
-        let rewrote_the_mem_wal_entry = self.mem_wal_segments_before.is_some()
-            && self.touched_index_names.contains(MEM_WAL_INDEX_NAME);
         self.unvalidated.changed_schema
             || self.unvalidated.changed_config
             || self.unvalidated.changed_clustering
             || self.has_frag_reuse_history_work()
-            || rewrote_the_mem_wal_entry
+            || self.touched_index_names.contains(MEM_WAL_INDEX_NAME)
             || may_promote_a_blob
             || self.added_row_ids_without_counter
             // Every snapshot repeats activation while the base has reusable
@@ -854,6 +856,8 @@ impl WorkingManifest {
             updates_field_metadata,
             added_index_segments,
             mem_wal_segments_before,
+            removed_mem_wal,
+            unvalidated,
             build_config,
             ..
         } = self;
@@ -891,13 +895,29 @@ impl WorkingManifest {
         // indices this commit publishes rather than what any one action
         // intended. Same position as on the legacy path: after the index list
         // has been pruned, before the manifest is assembled.
-        if let Some(segments_before) = mem_wal_segments_before.as_deref()
+        let publishes_mem_wal = touched_index_names.contains(MEM_WAL_INDEX_NAME);
+        if (mem_wal_segments_before.is_some() || publishes_mem_wal)
             && let Some(pos) = indices
                 .iter()
                 .position(|index| index.name == MEM_WAL_INDEX_NAME)
         {
             let details = load_mem_wal_details(&indices[pos], &added_index_segments)?;
-            if details.tracks_coverage() {
+            if publishes_mem_wal || unvalidated.changed_schema {
+                let preserves_sharding = if let Some(removed) = removed_mem_wal {
+                    let previous = load_mem_wal_index_details(Arc::unwrap_or_clone(removed))
+                        .map_err(ApplyError::Internal)?;
+                    details.preserves_sharding(&previous)
+                } else {
+                    !publishes_mem_wal
+                };
+                let before = preserves_sharding.then_some(&current_manifest.schema);
+                details
+                    .check_sharding_sources(before, &schema)
+                    .map_err(ApplyError::rejection)?;
+            }
+            if let Some(segments_before) = mem_wal_segments_before.as_deref()
+                && details.tracks_coverage()
+            {
                 let read_details = read_version_state
                     .and_then(|read| {
                         read.indices
@@ -1115,7 +1135,13 @@ impl WorkingManifest {
                 "index segment {uuid} is not part of the dataset, so it cannot be removed"
             )));
         };
-        Arc::make_mut(&mut self.indices).remove(position);
+        let removed = Arc::make_mut(&mut self.indices).remove(position);
+        if name == MEM_WAL_INDEX_NAME
+            && !self.added_index_segments.contains(&uuid)
+            && self.removed_mem_wal.is_none()
+        {
+            self.removed_mem_wal = Some(Arc::new(removed));
+        }
         Ok(())
     }
 
@@ -6060,5 +6086,103 @@ mod tests {
             panic!("duplicate supplied row id with inline deletion must fail");
         };
         assert!(err.to_string().contains("carries row id 11"), "{err}");
+    }
+
+    fn add_btree_segment(uuid: Uuid, name: &str, fragments: Vec<u64>) -> Action {
+        Action::AddIndexSegment(
+            AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                uuid,
+                name: name.into(),
+                fields: vec![FieldRef::Committed(0)],
+                covering_fields: Vec::new(),
+                index_details: frag_reuse::btree_details(),
+                index_version: 1,
+                covered_fragments: Some(fragments.into_iter().map(Ref::Committed).collect()),
+                files: Vec::new(),
+                base: None,
+                created_at: None,
+                dataset_version: None,
+                clustering_id: None,
+                metadata: Default::default(),
+                data_change: false,
+                minor_version: 0,
+            })
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn test_tagged_rebind_keeps_segment_added_after_tombstone() {
+        let new_uuid = Uuid::new_v4();
+        let mut actions = replace_field_data(0, 0, true);
+        actions.push(add_btree_segment(new_uuid, "idx", vec![0]));
+
+        let (_, next_indices) = apply_with_indices(
+            &backed_manifest(),
+            actions,
+            vec![history(1, Vec::new(), vec![recorded(&[7], &[0])])],
+        )
+        .unwrap();
+
+        let added = next_indices
+            .iter()
+            .find(|idx| idx.uuid == new_uuid)
+            .unwrap();
+        assert_eq!(added.fragment_bitmap, Some(RoaringBitmap::from_iter([0])));
+    }
+
+    #[rstest]
+    #[case::before(true)]
+    #[case::after(false)]
+    fn test_tagged_rebind_withdraws_retired_provenance(#[case] before_tombstone: bool) {
+        let mut manifest = backed_manifest();
+        manifest.max_fragment_id = Some(7);
+        let retired_uuid = Uuid::new_v4();
+        let add = add_btree_segment(retired_uuid, "idx", vec![7]);
+        let mut actions = replace_field_data(0, 0, true);
+        if before_tombstone {
+            actions.insert(0, add);
+        } else {
+            actions.push(add);
+        }
+
+        let (_, next_indices) = apply_with_indices(
+            &manifest,
+            actions,
+            vec![history(1, Vec::new(), vec![recorded(&[7], &[0])])],
+        )
+        .unwrap();
+
+        let retired = next_indices
+            .iter()
+            .find(|idx| idx.uuid == retired_uuid)
+            .unwrap();
+        assert_eq!(retired.fragment_bitmap, Some(RoaringBitmap::new()));
+    }
+
+    #[test]
+    fn test_tagged_rebind_retires_emptied_existing_segment_when_new_sibling_serves() {
+        let mut existing = sample_index_metadata("idx");
+        let old_uuid = existing.uuid;
+        existing.index_details = frag_reuse::btree_details();
+        existing.index_version = 1;
+        existing.fragment_bitmap = Some(RoaringBitmap::from_iter([7]));
+        let new_uuid = Uuid::new_v4();
+        let mut actions = replace_field_data(0, 0, true);
+        actions.push(add_btree_segment(new_uuid, "idx", vec![0]));
+
+        let (_, next_indices) = apply_with_indices(
+            &backed_manifest(),
+            actions,
+            vec![history(1, Vec::new(), vec![recorded(&[7], &[0])]), existing],
+        )
+        .unwrap();
+
+        assert!(next_indices.iter().all(|idx| idx.uuid != old_uuid));
+        let added = next_indices
+            .iter()
+            .find(|idx| idx.uuid == new_uuid)
+            .unwrap();
+        assert_eq!(added.fragment_bitmap, Some(RoaringBitmap::from_iter([0])));
     }
 }

@@ -22,6 +22,18 @@ pub fn uses_fuzzy_expansion(fuzziness: Option<u32>) -> bool {
     fuzziness != Some(0)
 }
 
+/// The query group whose terms `last_as_prefix` matches as prefixes: the last
+/// position of the analyzed query. `None` when the flag is off, for phrase
+/// searches, or when the query has no tokens.
+pub fn prefix_query_group(tokens: &Tokens, params: &FtsSearchParams) -> Option<u32> {
+    if !params.last_as_prefix || params.phrase_slop.is_some() {
+        return None;
+    }
+    (0..tokens.len())
+        .map(|index| tokens.position_for_query(index, false))
+        .max()
+}
+
 /// Fully resolved fuzzy options for one token.
 pub struct FuzzyTermOptions<'a> {
     /// Maximum number of edits in the value.
@@ -85,6 +97,10 @@ pub struct FtsSearchParams {
     pub phrase_slop: Option<u32>,
     /// The number of beginning characters being unchanged for fuzzy matching.
     pub prefix_length: u32,
+    /// Match the last query position as a prefix of dictionary terms. See
+    /// [`MatchQuery::last_as_prefix`].
+    #[serde(default)]
+    pub last_as_prefix: bool,
 }
 
 impl FtsSearchParams {
@@ -96,7 +112,19 @@ impl FtsSearchParams {
             max_expansions: 50,
             phrase_slop: None,
             prefix_length: 0,
+            last_as_prefix: false,
         }
+    }
+
+    /// Whether this search expands query terms against the dictionary, either
+    /// by edit distance or by prefix.
+    pub fn expands_vocabulary(&self) -> bool {
+        uses_fuzzy_expansion(self.fuzziness) || self.last_as_prefix
+    }
+
+    pub fn with_last_as_prefix(mut self, last_as_prefix: bool) -> Self {
+        self.last_as_prefix = last_as_prefix;
+        self
     }
 
     pub fn with_limit(mut self, limit: Option<usize>) -> Self {
@@ -550,6 +578,17 @@ pub struct MatchQuery {
     #[serde(default)]
     pub prefix_length: u32,
 
+    /// Match the last query term as a prefix, for search-as-you-type.
+    ///
+    /// The last analyzed term matches every dictionary term that starts with
+    /// it, and each matching term is scored with BM25 like a fuzzy expansion.
+    /// Every other term matches as `fuzziness` says. The terms share the
+    /// `max_expansions` budget, which keeps the lexicographically smallest
+    /// matches. The prefix applies to the analyzed form of the term, so with
+    /// stemming `running` becomes `run` and matches `runner`. Defaults to false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub last_as_prefix: bool,
+
     /// The requested logical document unit.
     ///
     /// When absent, query planning uses the granularity stored by the unique
@@ -570,6 +609,7 @@ impl MatchQuery {
             max_expansions: 50,
             operator: Operator::Or,
             prefix_length: 0,
+            last_as_prefix: false,
             document_granularity: None,
         }
     }
@@ -613,6 +653,18 @@ impl MatchQuery {
 
     pub fn with_prefix_length(mut self, prefix_length: u32) -> Self {
         self.prefix_length = prefix_length;
+        self
+    }
+
+    /// Whether this query expands its terms against the dictionary, either by
+    /// edit distance or because the last term is a prefix.
+    pub fn expands_vocabulary(&self) -> bool {
+        uses_fuzzy_expansion(self.fuzziness) || self.last_as_prefix
+    }
+
+    /// See [`Self::last_as_prefix`].
+    pub fn with_last_as_prefix(mut self, last_as_prefix: bool) -> Self {
+        self.last_as_prefix = last_as_prefix;
         self
     }
 
@@ -1387,6 +1439,10 @@ impl Tokens {
         self.tokens.is_empty()
     }
 
+    pub(crate) fn has_repeated_terms(&self) -> bool {
+        self.tokens_map.len() < self.tokens.len()
+    }
+
     pub fn token_type(&self) -> &DocType {
         &self.token_type
     }
@@ -1893,6 +1949,15 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(auto.fuzziness, None);
+
+        assert!(!query.last_as_prefix);
+        let prefix = query.clone().with_last_as_prefix(true);
+        let serialized = serde_json::to_value(&prefix).unwrap();
+        assert_eq!(serialized["last_as_prefix"], true);
+        assert_eq!(
+            serde_json::from_value::<MatchQuery>(serialized).unwrap(),
+            prefix
+        );
 
         let query = query.with_document_granularity(DocumentGranularity::ListElement);
         assert_eq!(

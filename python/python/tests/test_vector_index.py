@@ -1226,6 +1226,69 @@ def test_index_with_nans(tmp_path, index_file_version):
     validate_vector_index(dataset, "vector", sample_size=16)
 
 
+@pytest.mark.parametrize("sample_size", [None, 4])
+def test_validate_vector_index_does_not_read_payload(tmp_path, sample_size):
+    rng = np.random.default_rng(42)
+    count, width = 16, 128 * 1024
+    vectors = rng.standard_normal((count, 8)).astype(np.float32)
+    table = vec_to_table(vectors).append_column(
+        "payload", pa.array([rng.bytes(width) for _ in range(count)])
+    )
+    dataset = lance.write_dataset(table, tmp_path)
+    dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
+
+    dataset.io_stats_incremental()
+    validate_vector_index(dataset, "vector", sample_size=sample_size)
+    # The vector and index reads together are smaller than even one payload row.
+    assert dataset.io_stats_incremental().read_bytes < width
+
+
+def test_validate_vector_index_dot_metric(tmp_path):
+    # The dot distance of a vector to itself is 1 - |v|^2, so an exact index
+    # must still pass the in-sample check.
+    tbl = create_table(nvec=256, ndim=16)
+    dataset = lance.write_dataset(tbl, tmp_path)
+    dataset = dataset.create_index(
+        "vector", index_type="IVF_FLAT", num_partitions=1, metric="dot"
+    )
+    validate_vector_index(dataset, "vector")
+
+
+def test_validate_vector_index_float16_dot_metric(tmp_path):
+    # The engine computes a float16 dot distance in float32, so the reference
+    # must not round |v|^2 to float16.
+    vectors = np.random.default_rng(12914).normal(size=(32, 16)).astype(np.float16)
+    array = pa.FixedSizeListArray.from_arrays(pa.array(vectors.ravel()), 16)
+    dataset = lance.write_dataset(pa.table({"vector": array}), tmp_path)
+    dataset = dataset.create_index(
+        "vector", index_type="IVF_FLAT", num_partitions=1, metric="dot"
+    )
+    validate_vector_index(dataset, "vector")
+
+
+def test_validate_vector_index_multiple_metrics(tmp_path):
+    # With an L2 and a dot index on the column, the query must use the index
+    # whose metric the check expects.
+    vectors = np.random.default_rng(12913).normal(size=(32, 16)).astype(np.float32)
+    array = pa.FixedSizeListArray.from_arrays(pa.array(vectors.ravel()), 16)
+    dataset = lance.write_dataset(pa.table({"vector": array}), tmp_path)
+    dataset.create_index(
+        "vector", "IVF_FLAT", name="z_l2", metric="l2", num_partitions=1
+    )
+    dataset = dataset.create_index(
+        "vector", "IVF_FLAT", name="a_dot", metric="dot", num_partitions=1
+    )
+    validate_vector_index(dataset, "vector")
+
+
+def test_validate_vector_index_null_vectors(tmp_path):
+    # Null vectors are not indexed, so they are skipped like NaN vectors.
+    tbl = create_table(nvec=256, ndim=16, nullify=True)
+    dataset = lance.write_dataset(tbl, tmp_path)
+    dataset = dataset.create_index("vector", index_type="IVF_FLAT", num_partitions=1)
+    validate_vector_index(dataset, "vector")
+
+
 @pytest.mark.parametrize(
     "index_file_version", [IndexFileVersion.V3, IndexFileVersion.LEGACY]
 )
@@ -3066,6 +3129,53 @@ def test_create_ivf_pq_skip_transpose(dataset, tmp_path: Path):
     assert stats["indices"][0]["sub_index"]["transposed"] is False
 
 
+def test_create_ivf_pq_merge_write_pipeline_depth(dataset, tmp_path: Path):
+    table = dataset.to_table()
+    dim = table["vector"].type.list_size
+    rng = np.random.default_rng(0)
+    query = rng.random(dim).astype("float32")
+    # Supply the model so the two builds cannot differ through random training.
+    ivf_centroids = rng.standard_normal((4, dim), dtype=np.float32)
+    pq_codebook = rng.standard_normal((16, 256, dim // 16), dtype=np.float32)
+
+    def build(name, **kwargs):
+        ds = lance.write_dataset(table, tmp_path / name)
+        ds = ds.create_index(
+            "vector",
+            index_type="IVF_PQ",
+            num_partitions=4,
+            num_sub_vectors=16,
+            ivf_centroids=ivf_centroids,
+            pq_codebook=pq_codebook,
+            **kwargs,
+        )
+        return ds.to_table(
+            nearest={"column": "vector", "q": query, "k": 20, "nprobes": 4}
+        )
+
+    baseline = build("depth0.lance")
+    pipelined = build("depth4.lance", merge_write_pipeline_depth=4)
+    assert pipelined.equals(baseline)
+
+
+@pytest.mark.parametrize(
+    "value,error",
+    [(-1, ValueError), (True, TypeError), ("4", TypeError), (1.5, TypeError)],
+)
+def test_create_index_rejects_bad_merge_write_pipeline_depth(
+    dataset, tmp_path: Path, value, error
+):
+    ds = lance.write_dataset(dataset.to_table(), tmp_path / "bad_depth.lance")
+    with pytest.raises(error):
+        ds.create_index(
+            "vector",
+            index_type="IVF_PQ",
+            num_partitions=4,
+            num_sub_vectors=16,
+            merge_write_pipeline_depth=value,
+        )
+
+
 def test_optimize_index(dataset, tmp_path):
     dataset_uri = tmp_path / "dataset.lance"
     assert not dataset.has_index
@@ -4019,6 +4129,36 @@ def test_drop_indices(indexed_dataset):
     assert len(results) == 15
 
 
+def test_partition_reader_keeps_index_snapshot(tmp_path):
+    points = np.array([[i, 0] for i in range(8)], dtype=np.float32)
+    ds = lance.write_dataset(
+        vec_to_table(points).append_column("id", pa.array(range(8))),
+        tmp_path,
+        max_rows_per_file=4,
+    )
+    ds.create_index("vector", "IVF_FLAT", num_partitions=1, ivf_centroids=points[[0]])
+    reader = VectorIndexReader(ds, "vector_idx")
+    before = reader.read_partition(0)
+    ds.create_index(
+        "vector",
+        "IVF_FLAT",
+        num_partitions=2,
+        ivf_centroids=points[[0, 7]],
+        replace=True,
+    )
+
+    assert reader.num_partitions() == 1
+    assert reader.read_partition(0).equals(before)
+    fresh = VectorIndexReader(ds, "vector_idx")
+    assert fresh.num_partitions() == 2
+    assert [fresh.read_partition(i).num_rows for i in range(2)] == [4, 4]
+    hits = ds.to_table(
+        columns=["id"],
+        nearest={"column": "vector", "q": points[0], "k": 2, "nprobes": 2},
+    )
+    assert set(hits["id"].to_pylist()) == {0, 1}
+
+
 def test_read_partition(indexed_dataset):
     idx_name = indexed_dataset.describe_indices()[0].name
     reader = VectorIndexReader(indexed_dataset, idx_name)
@@ -4048,6 +4188,88 @@ def test_read_partition(indexed_dataset):
     with pytest.raises(ValueError, match="not vector index"):
         indexed_dataset.create_scalar_index("id", index_type="BTREE")
         VectorIndexReader(indexed_dataset, "id_idx")
+
+
+@pytest.mark.parametrize(
+    "stable_row_ids,row_addr_domain",
+    [(False, False), (True, False), (True, True)],
+    ids=["address_ids", "stable_ids_default", "stable_ids_row_addr_domain"],
+)
+def test_read_partition_identifiers_translate_to_row_ids(
+    tmp_path, stable_row_ids, row_addr_domain
+):
+    # A partition reports what it physically stores, under a column named for
+    # it: `_rowaddr` for an index in the row-address domain, `_rowid`
+    # otherwise. `to_row_ids` is the documented adaptation, and is the identity
+    # for an index that stores row ids already.
+    vectors = np.random.default_rng(7).random((256, 8), dtype=np.float32)
+    table = vec_to_table(vectors)
+    dataset = lance.write_dataset(
+        table,
+        tmp_path / "domain.lance",
+        max_rows_per_file=64,
+        enable_stable_row_ids=stable_row_ids,
+    )
+    if row_addr_domain:
+        dataset.update_config({"lance.vector_index.row_addr_domain": "true"})
+    dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
+    reader = VectorIndexReader(dataset, "vector_idx")
+    # Stable row ids alone keep the index in the row-id domain; only the
+    # dataset's opt-in moves it.
+    assert reader.results_are_row_addrs == (stable_row_ids and row_addr_domain)
+
+    partition = reader.read_partition(0)
+    identity = "_rowaddr" if reader.results_are_row_addrs else "_rowid"
+    assert partition.column_names[0] == identity
+    stored = partition[identity]
+    row_ids = reader.to_row_ids(stored)
+    assert row_ids.null_count == 0
+    if stable_row_ids:
+        assert sorted(row_ids.to_pylist()) == list(range(256))
+        if row_addr_domain:
+            # Four fragments, so addresses run well past the row count.
+            assert max(stored.to_pylist()) >= 1 << 32
+        else:
+            assert row_ids.to_pylist() == stored.to_pylist()
+    else:
+        # Without stable row ids a row id is its address: nothing to translate.
+        assert max(stored.to_pylist()) >= 1 << 32
+        assert row_ids.to_pylist() == stored.to_pylist()
+
+    # The documented follow-on works on the translated ids.
+    taken = dataset.take_row_ids(row_ids.to_pylist()[:5], columns=["vector"])
+    assert taken.num_rows == 5
+
+
+def test_read_partition_drops_identifiers_of_deleted_rows(tmp_path):
+    # An identifier whose row has been deleted names no live row, and no search
+    # would report it either, so `to_row_ids` yields null for it. One deleted
+    # row among live neighbours is the case that matters: deleting a whole
+    # fragment would pass on missing-fragment handling alone, and the
+    # positional conversion underneath resolves a deleted slot to the id it
+    # held.
+    vectors = np.random.default_rng(11).random((64, 8), dtype=np.float32)
+    table = vec_to_table(vectors).append_column("id", pa.array(np.arange(64)))
+    dataset = lance.write_dataset(
+        table,
+        tmp_path / "deleted.lance",
+        max_rows_per_file=16,
+        enable_stable_row_ids=True,
+    )
+    dataset.update_config({"lance.vector_index.row_addr_domain": "true"})
+    dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
+    # Row 20 sits in the middle of the second fragment, which keeps its other
+    # 15 rows.
+    dataset.delete("id = 20")
+
+    reader = VectorIndexReader(lance.dataset(tmp_path / "deleted.lance"), "vector_idx")
+    stored = reader.read_partition(0)["_rowaddr"]
+    row_ids = reader.to_row_ids(stored)
+    assert len(row_ids) == len(stored)
+    assert row_ids.null_count == 1
+    live = sorted(row_ids.drop_null().to_pylist())
+    assert 20 not in live
+    assert live == [row_id for row_id in range(64) if row_id != 20]
 
 
 def test_read_partition_nested_vector_quoted_field(tmp_path):

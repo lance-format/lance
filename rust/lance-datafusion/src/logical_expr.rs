@@ -8,7 +8,7 @@ use std::sync::Arc;
 use arrow_schema::DataType;
 
 use crate::expr::safe_coerce_scalar;
-use crate::numeric_coercion::rewrite as rewrite_numeric;
+use crate::numeric_coercion::{extract_literal, rewrite as rewrite_numeric};
 use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::logical_expr::expr::Case;
@@ -137,7 +137,7 @@ pub fn resolve_column_type(expr: &Expr, schema: &dyn ColumnTypes) -> Option<Data
     schema.column_type(&field_path)
 }
 
-fn is_literal_only_same_type_expr(expr: &Expr) -> bool {
+fn is_literal_expression(expr: &Expr, allow_casts: bool) -> bool {
     match expr {
         Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
             (op.is_numerical_operators()
@@ -147,17 +147,33 @@ fn is_literal_only_same_type_expr(expr: &Expr) -> bool {
                         | Operator::BitwiseShiftRight
                         | Operator::StringConcat
                 ))
-                && is_literal_only_same_type_expr(left)
-                && is_literal_only_same_type_expr(right)
+                && is_literal_expression(left, allow_casts)
+                && is_literal_expression(right, allow_casts)
+        }
+        Expr::Cast(cast) if allow_casts && cast.field.data_type().is_numeric() => {
+            is_literal_expression(&cast.expr, allow_casts)
+        }
+        Expr::TryCast(cast) if allow_casts && cast.field.data_type().is_numeric() => {
+            is_literal_expression(&cast.expr, allow_casts)
         }
         Expr::Literal(..) => true,
         _ => false,
     }
 }
 
-/// Whether `expr` is arithmetic on literals only, such as `100 + 100`.
-fn is_constant_expr(expr: &Expr) -> bool {
-    matches!(expr, Expr::BinaryExpr(_)) && is_literal_only_same_type_expr(expr)
+/// Look through numeric casts for arithmetic, leaving casts of bare literals
+/// to the existing comparison rules. Folding evaluates the casts as written.
+fn is_constant_expr(expr: &Expr, allow_casts: bool) -> bool {
+    match expr {
+        Expr::BinaryExpr(_) => is_literal_expression(expr, allow_casts),
+        Expr::Cast(cast) if allow_casts && cast.field.data_type().is_numeric() => {
+            is_constant_expr(&cast.expr, allow_casts)
+        }
+        Expr::TryCast(cast) if allow_casts && cast.field.data_type().is_numeric() => {
+            is_constant_expr(&cast.expr, allow_casts)
+        }
+        _ => false,
+    }
 }
 
 /// Folds a constant expression to a literal, or returns `None` when it does not fold.
@@ -235,7 +251,9 @@ fn integer_scalar(value: i128, data_type: &DataType) -> Option<ScalarValue> {
 /// column's integer type holds folds to that result, so `u = (1 << 63)` matches
 /// 2^63 on a `UInt64` column although `Int64` wraps it.
 fn fold_constant(expr: &Expr, data_type: Option<&DataType>) -> Option<Expr> {
-    if !is_constant_expr(expr) {
+    // A Float32 column must still widen for an explicit DOUBLE.
+    let allow_casts = data_type.is_some_and(|ty| ty.is_integer() || ty.is_decimal());
+    if !is_constant_expr(expr, allow_casts) {
         return None;
     }
     if let Some(value) =
@@ -252,7 +270,7 @@ fn fold_constant(expr: &Expr, data_type: Option<&DataType>) -> Option<Expr> {
     Some(lit(value))
 }
 
-/// Whether `op` is one of the comparisons `numeric_coercion::rewrite` resolves.
+/// Whether `op` compares values, including NULL-safe equality.
 /// Only these narrow a constant operand to the other side's column type;
 /// arithmetic keeps DataFusion's promotion, so a projection such as
 /// `(25 * 2) + i` is not narrowed.
@@ -265,19 +283,22 @@ fn is_comparison(op: &Operator) -> bool {
             | Operator::LtEq
             | Operator::Gt
             | Operator::GtEq
+            | Operator::IsDistinctFrom
+            | Operator::IsNotDistinctFrom
     )
 }
 
 /// Folds the constant operands of a comparison, `BETWEEN` or `IN` list, which
 /// are then resolved like any other literal. Returns `None` when no operand folds.
 fn fold_constant_operands(expr: &Expr, schema: &dyn ColumnTypes) -> Option<Expr> {
+    let candidate = |expr: &Expr| is_constant_expr(expr, true);
     let fold = |operand: &Expr, column: &Expr| {
         fold_constant(operand, resolve_column_type(column, schema).as_ref())
             .unwrap_or_else(|| operand.clone())
     };
     let folded = match expr {
         Expr::BinaryExpr(BinaryExpr { left, op, right })
-            if is_comparison(op) && (is_constant_expr(left) || is_constant_expr(right)) =>
+            if is_comparison(op) && (candidate(left) || candidate(right)) =>
         {
             Expr::BinaryExpr(BinaryExpr::new(
                 Box::new(fold(left, right)),
@@ -285,16 +306,14 @@ fn fold_constant_operands(expr: &Expr, schema: &dyn ColumnTypes) -> Option<Expr>
                 Box::new(fold(right, left)),
             ))
         }
-        Expr::Between(between)
-            if is_constant_expr(&between.low) || is_constant_expr(&between.high) =>
-        {
+        Expr::Between(between) if candidate(&between.low) || candidate(&between.high) => {
             Expr::Between(Between {
                 low: Box::new(fold(&between.low, &between.expr)),
                 high: Box::new(fold(&between.high, &between.expr)),
                 ..between.clone()
             })
         }
-        Expr::InList(in_list) if in_list.list.iter().any(is_constant_expr) => Expr::in_list(
+        Expr::InList(in_list) if in_list.list.iter().any(candidate) => Expr::in_list(
             in_list.expr.as_ref().clone(),
             in_list
                 .list
@@ -370,11 +389,15 @@ pub fn resolve_expr(expr: &Expr, schema: &dyn ColumnTypes) -> Result<Expr> {
                 }))
             } else if let Some(left_type) = resolve_column_type(left.as_ref(), schema) {
                 match right.as_ref() {
-                    Expr::Literal(..) | Expr::Cast(_) => Ok(Expr::BinaryExpr(BinaryExpr {
-                        left: left.clone(),
-                        op: *op,
-                        right: Box::new(coerce(right, &left_type, schema)?),
-                    })),
+                    Expr::Literal(..) | Expr::Cast(_) => match coerce(right, &left_type, schema) {
+                        Ok(right) => Ok(Expr::BinaryExpr(BinaryExpr {
+                            left: left.clone(),
+                            op: *op,
+                            right: Box::new(right),
+                        })),
+                        Err(_) if is_arithmetic(op) => resolve_nested(expr, schema),
+                        Err(error) => Err(error),
+                    },
                     // Let DataFusion coerce other expressions. Recursively resolving them
                     // can narrow literals to an inner column's type before arithmetic promotes
                     // its operands, for example the 0.5 in `float_col = int_col + 0.5`.
@@ -382,11 +405,15 @@ pub fn resolve_expr(expr: &Expr, schema: &dyn ColumnTypes) -> Result<Expr> {
                 }
             } else if let Some(right_type) = resolve_column_type(right.as_ref(), schema) {
                 match left.as_ref() {
-                    Expr::Literal(..) | Expr::Cast(_) => Ok(Expr::BinaryExpr(BinaryExpr {
-                        left: Box::new(coerce(left, &right_type, schema)?),
-                        op: *op,
-                        right: right.clone(),
-                    })),
+                    Expr::Literal(..) | Expr::Cast(_) => match coerce(left, &right_type, schema) {
+                        Ok(left) => Ok(Expr::BinaryExpr(BinaryExpr {
+                            left: Box::new(left),
+                            op: *op,
+                            right: right.clone(),
+                        })),
+                        Err(_) if is_arithmetic(op) => resolve_nested(expr, schema),
+                        Err(error) => Err(error),
+                    },
                     _ => resolve_nested(expr, schema),
                 }
             } else {
@@ -440,7 +467,7 @@ fn distinct_from_equality(expr: &Expr, schema: &dyn ColumnTypes) -> Option<(Expr
         Operator::IsNotDistinctFrom => false,
         _ => return None,
     };
-    let is_value = |expr: &Expr| matches!(expr, Expr::Literal(value, _) if !value.is_null());
+    let is_value = |expr: &Expr| extract_literal(expr).is_some_and(|value| !value.is_null());
     if !is_value(left) && !is_value(right) {
         return None;
     }
@@ -482,9 +509,10 @@ fn coerce_operand(expr: &Expr, dtype: &DataType, schema: &dyn ColumnTypes) -> Re
     resolve_operand(&coerce_expr(expr, dtype)?, schema)
 }
 
-/// Like `coerce_operand`, but leaves a string compared with a date or
-/// timestamp column for DataFusion to parse as a date or a nanosecond
-/// timestamp, as it does in a comparison nested in another expression.
+/// Like `coerce_operand`, but leaves a string compared with a date, time or
+/// timestamp column for DataFusion to parse as a date, a time in the column's
+/// unit or a nanosecond timestamp, as it does in a comparison nested in
+/// another expression.
 fn coerce_compared_operand(
     expr: &Expr,
     dtype: &DataType,
@@ -499,7 +527,11 @@ fn coerce_compared_operand(
     );
     let is_temporal = matches!(
         dtype,
-        DataType::Timestamp(..) | DataType::Date32 | DataType::Date64
+        DataType::Timestamp(..)
+            | DataType::Date32
+            | DataType::Date64
+            | DataType::Time32(_)
+            | DataType::Time64(_)
     );
     if is_string && is_temporal {
         Ok(expr.clone())
@@ -540,15 +572,29 @@ fn resolve_operand(expr: &Expr, schema: &dyn ColumnTypes) -> Result<Expr> {
     }
 }
 
+/// Whether `op` is arithmetic on its operands. A literal operand of
+/// arithmetic on a column is narrowed to the column's type when it converts,
+/// so `int32_col * 2` stays `Int32`. One that does not, such as the `1.5` in
+/// `int32_col * 1.5` or the `300` in `uint8_col + 300`, is left for DataFusion
+/// to promote, as it is in arithmetic nested in another expression.
+fn is_arithmetic(op: &Operator) -> bool {
+    op.is_numerical_operators()
+        || matches!(
+            op,
+            Operator::BitwiseAnd
+                | Operator::BitwiseOr
+                | Operator::BitwiseXor
+                | Operator::BitwiseShiftLeft
+                | Operator::BitwiseShiftRight
+        )
+}
+
 /// Whether `expr` is a comparison `resolve_expr` narrows a literal operand of.
 /// Arithmetic is not, so `uint8_col + 300` still promotes; a comparison on it,
 /// such as `uint8_col + 300 > 400`, leaves the arithmetic to DataFusion.
 fn is_comparison_expr(expr: &Expr) -> bool {
     match expr {
-        Expr::BinaryExpr(BinaryExpr { op, .. }) => {
-            is_comparison(op)
-                || matches!(op, Operator::IsDistinctFrom | Operator::IsNotDistinctFrom)
-        }
+        Expr::BinaryExpr(BinaryExpr { op, .. }) => is_comparison(op),
         Expr::Between(_) | Expr::InList(_) => true,
         _ => false,
     }
@@ -993,6 +1039,10 @@ mod tests {
         "x = CAST(0.1 AS DOUBLE)",
         col("x").eq(cast(lit(0.1), DataType::Float64))
     )]
+    #[case::inexact_sum(
+        "x = CAST(1.0 + 0.2 AS DOUBLE)",
+        col("x").eq(cast(lit(1.0) + lit(0.2), DataType::Float64))
+    )]
     #[case::overflow(
         "x > CAST(1e300 AS DOUBLE)",
         col("x").gt(cast(lit(1e300), DataType::Float64))
@@ -1403,6 +1453,8 @@ mod tests {
     #[case::decimal_finer_scale_not("d IS NOT DISTINCT FROM 1.255", [false, false, false, false])]
     #[case::in_range("i IS NOT DISTINCT FROM 1", [true, false, false, false])]
     #[case::null("i IS DISTINCT FROM NULL", [true, true, true, false])]
+    #[case::null_cast("i IS NOT DISTINCT FROM TRY_CAST('bad' AS DOUBLE)", [false, false, false, true])]
+    #[case::null_sum("i IS DISTINCT FROM 1 + NULL", [true, true, true, false])]
     fn test_distinct_from_value_outside_column_type(
         #[case] sql: &str,
         #[case] expected: [bool; 4],

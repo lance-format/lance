@@ -204,6 +204,19 @@ impl CleanupOperation<'_> {
             .delete_concurrency
             .unwrap_or_else(|| self.dataset.table_state.object_store.io_parallelism());
         validate_delete_concurrency(concurrency)?;
+        // Inspect MemWAL before capturing the manifest snapshot so any
+        // subsequent compaction is reflected in `manifests` or rejected by the
+        // finalizer's protection check.
+        let root_mem_wal = if root.fast_path {
+            mem_wal::MemWalBlobsGuard::default()
+        } else {
+            mem_wal::MemWalBlobsGuard::inspect(
+                self.dataset,
+                root.discovery_start,
+                root.unverified_min_age,
+            )
+            .await
+        };
         // Build all work from the exact enumeration covered by the digest.
         let mut manifests = HashMap::new();
         let branches = self.dataset.branches().list().await?;
@@ -272,6 +285,7 @@ impl CleanupOperation<'_> {
                     root.ignored_manifests.clone(),
                     None,
                     None,
+                    Some(root.manifest_budget.clone()),
                 )?;
                 child.tags = root.tags.clone();
                 child.fast_path = root.fast_path && !child.policy.delete_unverified;
@@ -282,12 +296,12 @@ impl CleanupOperation<'_> {
                     .discover_at(root.discovery_start, Some(child_snapshot))
                     .await?;
                 let expired = plan
-                    .add_owner(&child, child_discovery, &manifests, inventory)
+                    .add_owner(&child, child_discovery, &manifests, inventory, None)
                     .await?;
                 root.ignored_manifests.append(&expired);
             }
         }
-        plan.add_owner(&root, discovery, &manifests, inventory)
+        plan.add_owner(&root, discovery, &manifests, inventory, Some(root_mem_wal))
             .await?;
         // The root is planned last so it can exclude expiring child manifests.
         // Its broadcast binding is always the first owner.
@@ -305,6 +319,7 @@ impl DistributedCleanupPlan {
         discovery: Discovery,
         manifests: &HashMap<Path, Vec<ManifestLocation>>,
         inventory: Option<InventoryLayout>,
+        mem_wal_guard: Option<mem_wal::MemWalBlobsGuard>,
     ) -> Result<HashSet<Path>> {
         let Discovery {
             expiry,
@@ -333,6 +348,18 @@ impl DistributedCleanupPlan {
             None if task.fast_path => Mode::FastPath,
             None => Mode::Listing,
         };
+        let guard = match mem_wal_guard {
+            Some(guard) => guard,
+            None if task.fast_path => mem_wal::MemWalBlobsGuard::default(),
+            None => {
+                mem_wal::MemWalBlobsGuard::inspect(
+                    dataset,
+                    task.discovery_start,
+                    task.unverified_min_age,
+                )
+                .await
+            }
+        };
         self.header.owners.push(Owner {
             id,
             branch: dataset.manifest.branch.clone(),
@@ -341,6 +368,9 @@ impl DistributedCleanupPlan {
             mode,
             delete_unverified: task.policy.delete_unverified,
             verification_threshold: threshold,
+            mem_wal_dir_id: guard.dir_id,
+            mem_wal_blobs_watermark: guard.watermark,
+            mem_wal_skip_blobs_orphan_gc: guard.skip_orphan_gc,
         });
         let branch = dataset.manifest.branch.as_deref();
         let lineage = CleanupInspection::default();
@@ -412,10 +442,11 @@ impl DistributedCleanupPlan {
                     location.clone(),
                     &dataset.table_state.base,
                     false,
+                    None,
                 )
                 .await;
                 match result {
-                    Ok((manifest, _)) => {
+                    Ok((manifest, _, _)) => {
                         let verdict = expiry.classify(manifest.version, manifest.timestamp());
                         if let Verdict::Thinned(candidate) = verdict {
                             survivors.offer(candidate, location.version);

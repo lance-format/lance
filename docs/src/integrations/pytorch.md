@@ -74,7 +74,9 @@ for batch in loader:
 
 `lance.torch.data.LanceDataset` can composite with the `lance.sampler.Sampler` classes
 to control the sampling strategy. For example, you can use `lance.sampler.ShardedFragmentSampler`
-to use it in a distributed training environment. If not specified, it is a full scan.
+to use it in a distributed training environment. If not specified, it is a full scan, unless
+`torch.distributed` is initialized: then each rank reads a subset of the fragments with
+`ShardedFragmentSampler`.
 
 ```python
 from lance.sampler import ShardedFragmentSampler
@@ -98,6 +100,24 @@ Available samplers:
 
 - `lance.sampler.ShardedFragmentSampler`
 - `lance.sampler.ShardedBatchSampler`
+
+Use `samples=N` to limit a single-shard scan to a sample of the dataset.
+It cannot be combined with an explicit sampler. When automatic sharding is
+enabled for multiple ranks or DataLoader workers, a budget that covers the
+entire dataset uses the existing shard assignment. Smaller budgets raise an error rather than sampling the full dataset
+independently on every worker. Omit `samples` for a sharded full scan, or use a
+single rank without multiple DataLoader workers for a partial sample.
+The sharded full-scan fallback expects a plain Lance dataset without saved
+default scan options; pass the desired columns and filter to `LanceDataset`.
+
+!!! note
+    Ranks must run the same number of batches, because a rank that runs out first stops
+    joining collective calls such as all-reduce and the others wait until the process group
+    times out. `ShardedFragmentSampler` gives each rank whole fragments, so tables built by
+    appends can have very uneven fragments and rank batch counts. `ShardedBatchSampler` is
+    closer, but one rank can still get an extra batch. Pass `even_batches=False` to
+    `ShardedBatchSampler` to drop at most `world_size - 1` trailing batches per epoch so every
+    rank yields the same count. This option does not support filtered reads.
 
 !!! warning
 

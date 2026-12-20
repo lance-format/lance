@@ -2610,14 +2610,14 @@ impl PrimitiveStructuralEncoder {
         // estimating the size for other types.
         match data_block {
             DataBlock::FixedWidth(fixed) => {
-                if fixed.bits_per_value == 64
+                if matches!(fixed.bits_per_value, 32 | 64)
                     && dictionary_policy == DictionaryEncodingPolicy::LegacyU16
                 {
                     return None;
                 }
                 let vector = dictionary_policy == DictionaryEncodingPolicy::Planar
                     && matches!(field.data_type(), DataType::FixedSizeList(_, _));
-                if !vector && fixed.bits_per_value != 64 && fixed.bits_per_value != 128 {
+                if !vector && !matches!(fixed.bits_per_value, 32 | 64 | 128) {
                     return None;
                 }
                 if fixed.bits_per_value % 8 != 0 {

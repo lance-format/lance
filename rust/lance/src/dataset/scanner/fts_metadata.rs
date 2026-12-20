@@ -40,7 +40,9 @@ fn positive_leaves(
     query: &FtsQuery,
 ) -> std::result::Result<Vec<&MatchQuery>, MetadataExecutionError> {
     match query {
-        FtsQuery::Match(m) if m.operator == Operator::Or && m.fuzziness == Some(0) => Ok(vec![m]),
+        // The counter looks up the analyzed terms as they are, so a leaf that
+        // expands its vocabulary would be undercounted.
+        FtsQuery::Match(m) if m.operator == Operator::Or && !m.expands_vocabulary() => Ok(vec![m]),
         FtsQuery::Boolean(b)
             if b.must.is_empty() && b.must_not.is_empty() && !b.should.is_empty() =>
         {
@@ -229,6 +231,10 @@ impl Scanner {
                     match DatasetPreFilter::create_restricted_deletion_mask(
                         self.dataset.clone(),
                         owned.clone(),
+                        // This arm only runs without stable row ids, where a
+                        // row id and a row address are the same number.
+                        /*address_domain=*/
+                        false,
                     ) {
                         Some(mask) => mask.await?,
                         None => Arc::new(RowAddrMask::default()),

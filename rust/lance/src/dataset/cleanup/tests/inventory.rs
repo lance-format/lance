@@ -381,3 +381,21 @@ async fn cascade_inventory_failure_precedes_deletion() -> Result<()> {
     assert_eq!(deletes.load(Ordering::Relaxed), 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn bytes_removed_estimate_tracks_fast_path() -> Result<()> {
+    let fixture = MockDatasetFixture::try_new()?;
+    fixture.create_some_data().await?;
+    fixture.overwrite_some_data().await?;
+    let dataset = fixture.load().await?;
+    let policy = expire_below(dataset.version_id(), false);
+
+    let listed = dataset.cleanup(policy.clone()).explain().await?;
+    assert!(!listed.stats.bytes_removed_is_estimate);
+    assert_gt!(listed.stats.bytes_removed, 0);
+
+    let fast = dataset.cleanup(policy).fast_path(true).explain().await?;
+    assert!(fast.stats.bytes_removed_is_estimate);
+    assert_gt!(fast.stats.bytes_removed, 0);
+    Ok(())
+}

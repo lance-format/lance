@@ -354,6 +354,11 @@ impl AwsStoreProvider {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for AwsStoreProvider {
+    fn builtin_physical_provider_token(&self) -> Option<super::BuiltinPhysicalProviderToken> {
+        Some(super::BuiltinPhysicalProviderToken::new(
+            super::BuiltinPhysicalStoreKind::Aws,
+        ))
+    }
     async fn new_store(
         &self,
         mut base_path: Url,
@@ -447,6 +452,10 @@ impl ObjectStoreProvider for AwsStoreProvider {
                 (kind, Arc::downgrade(&inner))
             }),
             opendal_path_encoding: use_opendal.then(|| Arc::downgrade(&inner)),
+            builtin_physical_store: Some((
+                super::BuiltinPhysicalStoreKind::Aws,
+                Arc::downgrade(&inner),
+            )),
             inner,
             external_blob_inner: None,
             _external_blob_origin: None,

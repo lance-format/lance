@@ -14,6 +14,7 @@ use arrow_array::{
     StructArray,
 };
 use arrow_schema::{DataType, Schema as ArrowSchema};
+use futures::future::BoxFuture;
 use lance_arrow::deepcopy::deep_copy_array_sliced;
 use lance_core::datatypes::Schema;
 use lance_core::memory::{Component, MemoryObserver, register_component};
@@ -32,12 +33,11 @@ use super::backpressure::{
     resolve_backpressure,
 };
 use super::config::ShardWriterConfig;
-use super::handlers::{
-    IndexApplyHandler, MemTableFlushHandler, WalFlushHandler, sweep_expired_frozen,
-};
+use super::handlers::{IndexApplyHandler, MemTableFlushHandler, sweep_expired_frozen};
 use super::replay::{ReplayResult, replay_memtable_from_wal};
 use super::schema::{
-    Incoming, WriterSchema, pk_index_columns, same_index_set, validate_against_logical_schema,
+    Incoming, WriterSchema, same_index_set, validate_against_logical_schema,
+    validate_wal_only_batch_schemas,
 };
 use super::stats::{
     MemTableStats, SharedWriteStats, WalStats, WriteStatsSnapshot, new_shared_stats,
@@ -57,9 +57,13 @@ use crate::dataset::mem_wal::memtable::flush::{MemTableFlusher, TriggerMemTableF
 use crate::dataset::mem_wal::reconcile::without_field_ids;
 use crate::dataset::mem_wal::scanner::InMemoryMemTableRef;
 use crate::dataset::mem_wal::util::WatchableOnceCell;
+use crate::dataset::mem_wal::wal::pipeline::{
+    DEFAULT_MAX_IN_FLIGHT_WAL_PUTS, WalFlushLoop, WalPipelineConfig, WalPipelineMemoryBudget,
+};
 use crate::dataset::mem_wal::wal::{
-    BatchDurableWatcher, TriggerIndexApply, TriggerWalFlush, WalAppender, WalFlushFailure,
-    WalFlushResult, WalFlushSource, WalFlusher, WalOnlyState, WalRetryConfig, WriterCursors,
+    BatchDurableWatcher, FIRST_WAL_ENTRY_POSITION, FenceSentinelResult, TriggerIndexApply,
+    TriggerWalFlush, WalAppender, WalFlushFailure, WalFlushResult, WalFlushSource, WalFlusher,
+    WalOnlyState, WalRetryConfig, WriterCursors,
 };
 
 /// Result of a write operation.
@@ -74,8 +78,8 @@ pub struct WriteResult {
 /// the generation is still awaiting (or retrying) its flush, and `Some(t)` once
 /// the flush commits — after which it lingers for `frozen_memtable_grace` so
 /// in-flight as-of reads keep batch-resolved membership, then is swept.
-pub(super) struct FrozenMemTable {
-    pub(super) memtable: Arc<MemTable>,
+pub(in crate::dataset::mem_wal) struct FrozenMemTable {
+    pub(in crate::dataset::mem_wal) memtable: Arc<MemTable>,
     pub(super) flushed_at_ms: Option<u64>,
 }
 
@@ -319,8 +323,8 @@ fn wal_queue_bytes(state: &WalOnlyState) -> u64 {
 }
 
 /// ShardWriter state shared across tasks.
-pub(super) struct WriterState {
-    pub(super) memtable: MemTable,
+pub(in crate::dataset::mem_wal) struct WriterState {
+    pub(in crate::dataset::mem_wal) memtable: MemTable,
     /// The schema `memtable` was created under. Kept under the same lock so a
     /// write is checked against the schema of the memtable it lands in.
     pub(super) schema: Arc<WriterSchema>,
@@ -336,7 +340,7 @@ pub(super) struct WriterState {
     /// on commit success only (retained un-stamped on failure until a later
     /// flush or WAL replay on reopen); swept after the grace by
     /// [`sweep_expired_frozen`].
-    pub(super) frozen_memtables: VecDeque<FrozenMemTable>,
+    pub(in crate::dataset::mem_wal) frozen_memtables: VecDeque<FrozenMemTable>,
     retired_memtables: Vec<RetiredMemTable>,
     /// Flag to prevent duplicate memtable flush requests.
     flush_requested: bool,
@@ -592,9 +596,15 @@ impl SharedWriterState {
             .as_ref()
             .map(|session| session.store_registry())
             .unwrap_or_default();
+        let unregistered_external_blob_policy = self
+            .config
+            .session
+            .as_ref()
+            .map(|session| session.unregistered_external_blob_policy())
+            .unwrap_or(lance_table_runtime::session::UnregisteredExternalBlobPolicy::Allow);
         let source_store_params = self.config.store_params.clone().unwrap_or_default();
         let new_preprocessor = || {
-            BlobPreprocessor::for_mem_wal(
+            Ok(BlobPreprocessor::for_mem_wal(
                 self.object_store.as_ref().clone(),
                 data_dir.clone(),
                 target.data_file_key().to_string(),
@@ -602,7 +612,8 @@ impl SharedWriterState {
                 source_store_registry,
                 source_store_params,
                 memtable.blob_id_allocator(),
-            )
+            )?
+            .with_unregistered_external_blob_policy(unregistered_external_blob_policy))
         };
 
         // A non-durable put becomes visible when its in-memory index apply
@@ -702,14 +713,13 @@ impl SharedWriterState {
         state: &mut WriterState,
         next_schema: Arc<WriterSchema>,
     ) -> Result<u64> {
-        let durable = self.wal_flusher.durable();
-        let pending_wal_range = state
-            .memtable
-            .batch_store()
-            .pending_wal_flush_range(durable);
-        let last_wal_entry_position = state.last_flushed_wal_entry_position;
-
         let old_batch_store = state.memtable.batch_store();
+        let durable = self.wal_flusher.durable();
+        let pending_wal_range = old_batch_store.pending_wal_flush_range(durable);
+        let last_wal_entry_position = old_batch_store
+            .last_wal_entry_position()
+            .max(self.wal_flusher.last_flushed_wal_entry_position())
+            .max(state.last_flushed_wal_entry_position);
 
         let next_generation = state.memtable.generation() + 1;
         // The incoming memtable's batch 0 continues the writer's batch sequence
@@ -845,6 +855,7 @@ impl SharedWriterState {
         state: &mut WriterState,
         incoming_batches: usize,
         incoming_rows: usize,
+        before_freeze: impl FnOnce(&WriterSchema) -> Result<()>,
     ) -> Result<FreezeOutcome> {
         if state.flush_requested {
             return Ok(FreezeOutcome::Settled);
@@ -877,6 +888,8 @@ impl SharedWriterState {
             return Ok(FreezeOutcome::Blocked);
         }
 
+        // Only a write that would actually rotate needs a fresh-generation check.
+        before_freeze(&state.schema)?;
         state.flush_requested = true;
         let frozen = self.freeze_memtable(state);
         state.flush_requested = false;
@@ -1011,44 +1024,17 @@ fn claim_wal_size_trigger(
     true
 }
 
-/// Claim WAL-size thresholds for a queue whose byte count shrinks on drain.
-fn claim_pending_wal_size_trigger(
-    claimed_bytes: &mut usize,
-    pending_bytes: usize,
-    threshold: usize,
-) -> bool {
-    if threshold == 0 {
-        return false;
-    }
-    if pending_bytes < *claimed_bytes {
-        *claimed_bytes = 0;
-    }
-    let crossed = (pending_bytes - *claimed_bytes) / threshold;
-    if crossed == 0 {
-        return false;
-    }
-    *claimed_bytes += crossed * threshold;
-    true
-}
-
 /// Trigger-tracking state for WAL-only mode (no MemTable).
 ///
-/// MemTable mode keeps these counters inside `WriterState`. WAL-only mode
-/// has no `WriterState`, so the same counters live here, with one
-/// adjustment: instead of a monotonic threshold-crossing count (which
-/// can't decrement when the pending queue drains), we record the
-/// `pending_bytes` value at the time of the last size-trigger. A trigger
-/// fires whenever `pending_bytes` has grown by at least one
-/// `max_wal_buffer_size` since `last_trigger_pending_bytes`. When the
-/// pending queue is drained, `pending_bytes` drops below the recorded
-/// baseline, and the next push detects this via `pending_bytes < baseline`
-/// and resets the baseline.
+/// Uses a monotonic pushed-byte threshold counter against
+/// [`WalOnlyState::total_pushed_bytes`] so concurrent double-buffered drains
+/// never alias or suppress size triggers when incoming writes match the drain
+/// rate.
 #[derive(Debug, Default)]
 struct WalOnlyTriggerState {
-    /// `pending_bytes` value recorded the last time a size-based trigger
-    /// fired. Resets to 0 when `pending_bytes` drops below it (drain
-    /// happened since the last trigger).
-    last_trigger_pending_bytes: usize,
+    /// Cumulative count of `max_wal_buffer_size` boundaries claimed against
+    /// `WalOnlyState::total_pushed_bytes`.
+    wal_flush_trigger_count: usize,
     /// Last write-path interval trigger. See [`claim_wal_time_trigger`].
     last_wal_flush_trigger_time: u64,
 }
@@ -1135,7 +1121,9 @@ impl ShardWriter {
         config.store_params = dataset.store_params().cloned();
         config.session = Some(dataset.session());
         let store = dataset.object_store(None).await?;
-        Box::pin(Self::open_inner(
+        // Erase the replay future so downstream callers can prove Send at the
+        // default recursion limit, even with DynamoDB-backed commits enabled.
+        let open: BoxFuture<'_, Result<Self>> = Box::pin(Self::open_inner(
             store,
             dataset.branch_location().path,
             dataset.uri().to_string(),
@@ -1143,8 +1131,8 @@ impl ShardWriter {
             Arc::new(arrow_schema_with_field_ids(dataset.schema())),
             index_specs,
             Some(dataset.clone()),
-        ))
-        .await
+        ));
+        open.await
     }
 
     #[instrument(name = "sw_open", level = "info", skip_all, fields(shard_id = %config.shard_id, index_count = index_specs.len()))]
@@ -1164,27 +1152,10 @@ impl ShardWriter {
         if config.enable_memtable {
             MemoryObserver::global()?;
         }
-        if !config.enable_memtable && !index_specs.is_empty() {
-            return Err(Error::invalid_input(
-                "indexes require enable_memtable = true; \
-                 WAL-only mode does not maintain in-memory indexes",
-            ));
-        }
+        config.validate()?;
 
-        // A durable writer needs a flush ticker to make progress, in either
-        // mode. With `durable_write` on, a put becomes durable only once its WAL
-        // append lands, and neither mode self-triggers that append per put — the
-        // background ticker drives it. Without an interval (or with a zero one,
-        // which tokio cannot schedule), a small put that never fills the
-        // size-triggered buffer would block until close. Reject the config here
-        // rather than let a put hang.
-        if config.durable_write && config.max_wal_flush_interval.is_none_or(|d| d.is_zero()) {
-            return Err(Error::invalid_input(
-                "durable_write requires a positive max_wal_flush_interval: with no \
-                 flush ticker a durable put has nothing to drive its WAL append and \
-                 would block until close",
-            ));
-        }
+        // Claiming the epoch fences the incumbent, even if the new writer fails to open.
+        let writer_schema = WriterSchema::for_open(&schema, index_specs, &config)?;
 
         let shard_id = config.shard_id;
         let manifest_store = Arc::new(ShardManifestStore::new(
@@ -1194,78 +1165,6 @@ impl ShardWriter {
             shard_id,
             config.manifest_scan_batch_size,
         ));
-
-        // Derive PK metadata and run every side-effect-free validation *before*
-        // claiming the epoch. `claim_epoch` durably bumps the stored epoch and,
-        // for a successor, `write_fence_sentinel` fences the predecessor — so an
-        // open doomed by purely local input (an index spec that disagrees with
-        // the schema) must fail here, before it can knock the healthy incumbent off
-        // the shard. Memtable-only: WAL-only mode has no indexes to validate.
-        let writer_schema = if config.enable_memtable {
-            let writer_schema = WriterSchema::try_new(&schema, index_specs)?;
-
-            // An HNSW graph reserves its fixed part before the first insert,
-            // but the freeze trigger only measures row bytes. A reservation with no
-            // room left under the ceiling puts the shard over budget at zero rows
-            // — nothing to freeze, so nothing to flush, so every put stalls and then
-            // fails as `Error::Backpressure`, which is supposed to mean "retry
-            // later". Reject the config instead; only the built-in valve reads
-            // this ceiling.
-            if config.backpressure.is_none() {
-                // The headroom the check below reserves for rows. At zero it
-                // reserves nothing, so a fresh memtable's index reservation may
-                // *equal* the ceiling — over budget before its first row, with an
-                // empty memtable there is nothing to freeze, and the writer refuses
-                // its first write forever. A zero threshold is degenerate anyway:
-                // it freezes every memtable at every insert.
-                if config.max_memtable_size == 0 {
-                    return Err(Error::invalid_input(
-                        "max_memtable_size must be greater than zero: it is both the \
-                         freeze threshold for row data and the headroom reserved for rows \
-                         under max_unflushed_memtable_bytes, and at zero a writer with \
-                         in-memory indexes can be at its ceiling before its first row",
-                    ));
-                }
-
-                // Built the way `make_bound_memtable` builds it below, so this is
-                // the figure the controller will actually read.
-                let mut indexes = IndexStore::from_specs(
-                    &writer_schema.index_specs,
-                    &writer_schema.lance_schema,
-                    config.max_memtable_rows,
-                    config.max_memtable_batches,
-                )?;
-                if !writer_schema.pk_columns.is_empty() {
-                    indexes.enable_pk_index(&pk_index_columns(
-                        &writer_schema.pk_columns,
-                        &writer_schema.pk_field_ids,
-                    ));
-                }
-                let reserved =
-                    indexes.resident_bytes() + super::super::memtable::pk_bloom_filter_bytes();
-                // Room for a full memtable of rows on top, or the ceiling is
-                // crossed before `max_memtable_size` can freeze.
-                let needed = reserved.saturating_add(config.max_memtable_size);
-                if needed > config.max_unflushed_memtable_bytes {
-                    return Err(Error::invalid_input(format!(
-                        "in-memory indexes reserve {reserved} bytes at \
-                         max_memtable_rows={}, and max_memtable_size={} must fit alongside them, \
-                         needing {needed} bytes; max_unflushed_memtable_bytes={} is below that, \
-                         so the active memtable would cross the backpressure ceiling before \
-                         accruing enough row bytes to freeze, stalling every write. Raise \
-                         max_unflushed_memtable_bytes to at least {needed}, or lower \
-                         max_memtable_rows / max_memtable_size",
-                        config.max_memtable_rows,
-                        config.max_memtable_size,
-                        config.max_unflushed_memtable_bytes,
-                    )));
-                }
-            }
-
-            Some(writer_schema)
-        } else {
-            None
-        };
 
         // Claim the shard (epoch-based fencing) — done once, then shared
         // with the WalAppender via `with_claimed_epoch`.
@@ -1302,10 +1201,10 @@ impl ShardWriter {
             },
         ));
 
-        // Fence the predecessor before replay (see `write_fence_sentinel`).
+        // Fence the predecessor before replay (see `write_fence_sentinel_with_tail`).
         // Epoch 1 is a fresh shard with no predecessor to fence.
-        let fence_position = if epoch >= 2 {
-            Some(wal_appender.write_fence_sentinel().await?)
+        let fence_result = if epoch >= 2 {
+            Some(wal_appender.write_fence_sentinel_with_tail().await?)
         } else {
             None
         };
@@ -1339,7 +1238,7 @@ impl ShardWriter {
                 base_dataset,
                 shard_id,
                 epoch,
-                fence_position,
+                fence_result,
                 manifest_store.clone(),
                 stats.clone(),
                 &task_executor,
@@ -1352,9 +1251,13 @@ impl ShardWriter {
                 wal_flusher.clone(),
                 wal_flush_tx,
                 wal_flush_rx,
+                epoch,
+                fence_result,
+                manifest_store.clone(),
                 stats.clone(),
                 &task_executor,
-            )?
+            )
+            .await?
         };
 
         Ok(Self {
@@ -1384,7 +1287,7 @@ impl ShardWriter {
         base_dataset: Option<Dataset>,
         shard_id: Uuid,
         epoch: u64,
-        fence_position: Option<u64>,
+        fence_result: Option<FenceSentinelResult>,
         manifest_store: Arc<ShardManifestStore>,
         stats: SharedWriteStats,
         task_executor: &Arc<TaskExecutor>,
@@ -1434,10 +1337,10 @@ impl ShardWriter {
         // Replay walks the tailer to the WAL tip and returns the discovered
         // next-write position, so the appender's first append skips the
         // discover_next_position probe.
+        let fence_position = fence_result.map(|f| f.fence_position);
         let ReplayResult {
             active: memtable,
             next_wal_position,
-            used_prefetch,
         } = replay_memtable_from_wal(
             object_store.clone(),
             base_path.clone(),
@@ -1445,6 +1348,7 @@ impl ShardWriter {
             shard_id,
             epoch,
             manifest,
+            &manifest_store,
             fence_position,
             manifest.current_generation,
             make_bound_memtable,
@@ -1458,22 +1362,29 @@ impl ShardWriter {
         )
         .await?;
 
-        // A ready read can predate a successor's claim and WAL cleanup.
-        if used_prefetch {
-            manifest_store.check_fenced(epoch).await?;
-        }
+        // Unconditionally verify we were not fenced during replay (replay stops
+        // at `fence_position` and does not read beyond it, even without prefetch).
+        manifest_store.check_fenced(epoch).await?;
+
+        // When post-gap orphans existed beyond `fence_position` and startup
+        // fencing bridged/sealed them with a closing sentinel at `tail_position`,
+        // advance both `seeded_next_position` and `covered` past `tail_position`.
+        let seeded_next_position = fence_result
+            .map(|f| next_wal_position.max(f.tail_position.saturating_add(1)))
+            .unwrap_or(next_wal_position);
 
         // Publish the read cursor once, now that replay knows the tip. The
         // tailer used to write this per entry, but a tailer holds no claim;
         // here it rides the epoch holder's normal commit path. Best-effort:
         // it is a hint for other readers, and `position_hint_seed` already
         // tolerates it lagging behind `replay_after_wal_entry_position`.
+        // `replay_after_wal_entry_position` is strictly SSTable coverage and
+        // is never advanced here without a published SSTable.
         Self::publish_replay_cursor(
             &manifest_store,
             manifest,
             epoch,
-            next_wal_position.saturating_sub(1),
-            used_prefetch,
+            seeded_next_position.saturating_sub(1),
         )
         .await?;
 
@@ -1495,20 +1406,15 @@ impl ShardWriter {
 
         wal_flusher
             .wal_appender()
-            .seed_next_position(next_wal_position)
+            .seed_next_position(seeded_next_position)
             .await;
 
         // Seed the writer's covered-WAL cursor from the post-replay tip:
-        // `next_wal_position` is one past the highest WAL entry we just
-        // replayed into the active memtable, so everything strictly below
-        // it is durably reflected in this writer's memtable. We can't
-        // seed from `manifest.wal_entry_position_last_seen` — that field
-        // is bumped on every successful tailer read by other readers, so
-        // it may sit above what's actually covered by any
-        // SSTable. Subtracting 1 from a fresh shard's `next_wal_position`
-        // of `FIRST_WAL_ENTRY_POSITION` (= 1) yields 0, which correctly
-        // means "no entry covered yet."
-        let initial_covered_wal_entry_position = next_wal_position.saturating_sub(1);
+        // `seeded_next_position` is one past the highest WAL entry we just
+        // replayed (or sealed with a closing sentinel), so everything strictly
+        // below it is durably reflected in this writer's memtable.
+        let initial_covered_wal_entry_position = seeded_next_position.saturating_sub(1);
+        wal_flusher.seed_last_flushed_wal_entry_position(initial_covered_wal_entry_position);
 
         let memory = Arc::new(ArcSwap::<ResidentMemTables>::default());
         register_component(Component::MemWal, &memory, memtable_retained_bytes);
@@ -1531,20 +1437,32 @@ impl ShardWriter {
 
         let (memtable_flush_tx, memtable_flush_rx) = mpsc::unbounded_channel();
 
-        // Background WAL flush handler — parallel WAL I/O + index updates.
-        let wal_handler = WalFlushHandler::new(
+        // Background pipelined WAL flush coordinator — overlaps IPC encode with
+        // bounded concurrent conditional PUTs under per-shard & global budgets.
+        let max_in_flight_puts = DEFAULT_MAX_IN_FLIGHT_WAL_PUTS;
+        let wal_loop = WalFlushLoop::new(
             wal_flusher.clone(),
             Some(state.clone()),
             None,
-            config.max_wal_flush_interval,
+            WalPipelineConfig {
+                flush_interval: config.max_wal_flush_interval,
+                max_wal_buffer_size: config.max_wal_buffer_size,
+                max_in_flight_puts,
+                fence_position,
+                initial_next_wal_position: seeded_next_position,
+                memory_budget: WalPipelineMemoryBudget::for_pipeline(
+                    max_in_flight_puts,
+                    config.max_wal_buffer_size,
+                    config.max_unflushed_memtable_bytes,
+                ),
+            },
             stats.clone(),
             config.observer.clone(),
-        );
-        task_executor.add_handler(
-            "wal_flusher".to_string(),
-            Box::new(wal_handler),
             wal_flush_rx,
-        )?;
+        );
+        task_executor.add_task("wal_flusher".to_string(), move |cancel| {
+            wal_loop.run(cancel)
+        })?;
 
         // Background MemTable flush handler — frozen memtable to Lance file.
         // It rebuilds the same secondary indexes on each SSTable.
@@ -1629,7 +1547,6 @@ impl ShardWriter {
         manifest: &ShardManifest,
         epoch: u64,
         replayed_through: u64,
-        used_prefetch: bool,
     ) -> Result<()> {
         if replayed_through > manifest.wal_entry_position_last_seen
             && let Err(error) = manifest_store
@@ -1642,8 +1559,9 @@ impl ShardWriter {
                 })
                 .await
         {
-            // A successor can claim the shard after the final replay check.
-            if used_prefetch && error.fence_reason() == Some(FenceReason::PeerClaimedEpoch) {
+            // A successor can claim the shard after the final replay check;
+            // propagate peer-epoch fencing unconditionally.
+            if error.fence_reason() == Some(FenceReason::PeerClaimedEpoch) {
                 return Err(error);
             }
             warn!(
@@ -1656,41 +1574,56 @@ impl ShardWriter {
         Ok(())
     }
 
-    fn open_wal_only_mode(
+    #[allow(clippy::too_many_arguments)]
+    async fn open_wal_only_mode(
         config: &ShardWriterConfig,
         logical_schema: Arc<ArrowSchema>,
         wal_flusher: Arc<WalFlusher>,
         wal_flush_tx: mpsc::UnboundedSender<TriggerWalFlush>,
         wal_flush_rx: mpsc::UnboundedReceiver<TriggerWalFlush>,
+        epoch: u64,
+        fence_result: Option<FenceSentinelResult>,
+        manifest_store: Arc<ShardManifestStore>,
         stats: SharedWriteStats,
         task_executor: &Arc<TaskExecutor>,
     ) -> Result<WriterMode> {
-        // The pending queue is shared with the flush handler so a background
-        // tick can resolve to the batches still owed an append — the WAL-only
-        // analog of resolving a tick against the durability cursor in MemTable
-        // mode. A durable put waits on the durability cursor the handler's
-        // append advances, so the ticker must run (`open` rejects durable +
-        // no-interval); a non-durable writer may pass no interval and rely on
-        // the size/close triggers alone.
+        let seeded_next_position = fence_result
+            .map(|f| f.tail_position.saturating_add(1))
+            .unwrap_or(FIRST_WAL_ENTRY_POSITION);
+        wal_flusher
+            .wal_appender()
+            .seed_next_position(seeded_next_position)
+            .await;
+        // Verify we were not fenced before starting background WAL PUTs.
+        manifest_store.check_fenced(epoch).await?;
+
         let state = Arc::new(WalOnlyState::default());
         register_component(Component::MemWal, &state, wal_queue_bytes);
 
-        // Background WAL flush handler — no MemTable state to consult, so
-        // pass `None` for the frozen-vs-active detection; the pending queue and
-        // the flush interval drive the background append instead.
-        let wal_handler = WalFlushHandler::new(
+        let max_in_flight_puts = DEFAULT_MAX_IN_FLIGHT_WAL_PUTS;
+        let wal_loop = WalFlushLoop::new(
             wal_flusher,
             None,
             Some(state.clone()),
-            config.max_wal_flush_interval,
+            WalPipelineConfig {
+                flush_interval: config.max_wal_flush_interval,
+                max_wal_buffer_size: config.max_wal_buffer_size,
+                max_in_flight_puts,
+                fence_position: fence_result.map(|f| f.fence_position),
+                initial_next_wal_position: seeded_next_position,
+                memory_budget: WalPipelineMemoryBudget::for_pipeline(
+                    max_in_flight_puts,
+                    config.max_wal_buffer_size,
+                    config.max_unflushed_memtable_bytes,
+                ),
+            },
             stats,
             config.observer.clone(),
-        );
-        task_executor.add_handler(
-            "wal_flusher".to_string(),
-            Box::new(wal_handler),
             wal_flush_rx,
-        )?;
+        );
+        task_executor.add_task("wal_flusher".to_string(), move |cancel| {
+            wal_loop.run(cancel)
+        })?;
 
         // Reuse the memtable valve (keyed off `max_unflushed_memtable_bytes`)
         // as the WAL-only budget, fed `WalOnlyState::queue_bytes()`. Keeps
@@ -1716,6 +1649,11 @@ impl ShardWriter {
     /// All batches are inserted atomically with a single lock acquisition.
     /// This is more efficient than calling put() multiple times for Arrow IPC
     /// streams that contain multiple batches.
+    ///
+    /// In memtable mode a single put or delete must fit in an empty memtable.
+    /// If it exceeds [`ShardWriterConfig::max_memtable_batches`], combine batches
+    /// or submit smaller writes. [`ShardWriterConfig::max_memtable_rows`] also
+    /// applies to the entire write.
     ///
     /// In memtable mode, each narrow-key dictionary must fit its declared key
     /// capacity across the active generation's encoded values (including values
@@ -1757,6 +1695,7 @@ impl ShardWriter {
                 logical_schema,
             } => {
                 validate_against_logical_schema(logical_schema, &batches)?;
+                validate_wal_only_batch_schemas(&batches)?;
                 self.put_wal_only(batches, state, wal_flush_tx, trigger, backpressure)
                     .await
             }
@@ -1922,6 +1861,14 @@ impl ShardWriter {
         // nowhere — a fresh memtable overflows the same way. Deletes arrive here
         // as tombstone rows and are bounded the same way.
         let incoming_batches = incoming.batch_count();
+        if incoming_batches > self.config.max_memtable_batches {
+            return Err(Error::invalid_input(format!(
+                "write of {incoming_batches} batches exceeds max_memtable_batches={}: \
+                 a write is never split across memtables. Combine batches or raise \
+                 max_memtable_batches",
+                self.config.max_memtable_batches,
+            )));
+        }
         let incoming_rows = incoming.row_count();
         if incoming_rows > self.config.max_memtable_rows {
             return Err(Error::invalid_input(format!(
@@ -1947,8 +1894,9 @@ impl ShardWriter {
         {
             let mut state = state_lock.write().await;
             self.wal_flusher.check_poisoned()?;
-            if writer_state.maybe_trigger_memtable_flush(&mut state, 1, 1)?
-                == FreezeOutcome::Blocked
+            if writer_state.maybe_trigger_memtable_flush(&mut state, 1, 1, |schema| {
+                incoming.validate_before_freeze(schema)
+            })? == FreezeOutcome::Blocked
             {
                 return Err(freeze_blocked_error());
             }
@@ -1977,23 +1925,22 @@ impl ShardWriter {
             // and lock waits before preparing or inserting any more rows.
             self.wal_flusher.check_poisoned()?;
 
-            // 0. Freeze first if this put would not fit: the row cap is a hard
-            //    index capacity, so an overshoot cannot be undone afterwards.
-            //    A held-back freeze refuses the put; admission above catches
-            //    that first except when it read before the memtable filled.
+            // Validate against the schema current after admission. A capacity
+            // freeze keeps that schema, and a rejected write must not publish
+            // the rows already in the active memtable.
+            let batches = incoming.shape(&state.schema)?;
             if writer_state.maybe_trigger_memtable_flush(
                 &mut state,
                 incoming_batches,
                 incoming_rows,
+                |schema| schema.validate_before_freeze(&batches),
             )? == FreezeOutcome::Blocked
             {
                 return Err(freeze_blocked_error());
             }
 
-            // 1. Shape the batches to the memtable's schema, spill Blob v2
-            //    payloads into the active target, then keep only prepared
-            //    descriptors in the memtable and WAL.
-            let batches = incoming.shape(&state.schema)?;
+            // 1. Spill Blob v2 payloads only once the destination is known.
+            let write_started_millis = crate::utils::temporal::utc_now().timestamp_millis();
             let batch_store = state.memtable.batch_store();
             let (batches, mut blob_preprocessor, shared_blob_preprocessor) = writer_state
                 .prepare_batches(&state.memtable, &state.schema, batches)
@@ -2001,7 +1948,12 @@ impl ShardWriter {
 
             // 2. Insert all batches into memtable atomically
             let results = match state.memtable.insert_batches_only(batches).await {
-                Ok(results) => results,
+                Ok(results) => {
+                    state
+                        .memtable
+                        .record_oldest_write_millis(write_started_millis);
+                    results
+                }
                 Err(error) => {
                     if let Some(preprocessor) = blob_preprocessor.as_mut() {
                         preprocessor.abort();
@@ -2050,7 +2002,8 @@ impl ShardWriter {
             // 6. Check if memtable flush is needed (may freeze and rotate).
             //    `Blocked` is fine here: the rows already landed, and the next
             //    put is the one refused.
-            if let Err(e) = writer_state.maybe_trigger_memtable_flush(&mut state, 1, 1) {
+            if let Err(e) = writer_state.maybe_trigger_memtable_flush(&mut state, 1, 1, |_| Ok(()))
+            {
                 warn!("Failed to trigger memtable flush: {}", e);
             }
 
@@ -2129,7 +2082,7 @@ impl ShardWriter {
         // Best-effort size and interval triggers run on the write path for
         // durable and non-durable puts alike. The background ticker remains the
         // idle-write backstop.
-        self.maybe_trigger_wal_flush_wal_only(wal_flush_tx, trigger, state.queue_bytes());
+        self.maybe_trigger_wal_flush_wal_only(wal_flush_tx, trigger, state.total_pushed_bytes());
 
         self.stats.record_put(start.elapsed());
 
@@ -2152,7 +2105,7 @@ impl ShardWriter {
         &self,
         wal_flush_tx: &mpsc::UnboundedSender<TriggerWalFlush>,
         trigger: &StdRwLock<WalOnlyTriggerState>,
-        pending_bytes: usize,
+        total_pushed_bytes: usize,
     ) {
         let mut t = trigger.write().unwrap();
         let now = now_millis();
@@ -2162,13 +2115,9 @@ impl ShardWriter {
             self.config.max_wal_flush_interval,
         );
 
-        // Claim every newly crossed `max_wal_buffer_size` boundary with one
-        // dynamically resolved trigger. If the pending queue shrank below the
-        // recorded baseline (a drain happened), reset the baseline first so the
-        // next crossing fires correctly.
-        let size_trigger = claim_pending_wal_size_trigger(
-            &mut t.last_trigger_pending_bytes,
-            pending_bytes,
+        let size_trigger = claim_wal_size_trigger(
+            &mut t.wal_flush_trigger_count,
+            total_pushed_bytes,
             self.config.max_wal_buffer_size,
         );
         if time_trigger || size_trigger {

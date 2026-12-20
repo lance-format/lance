@@ -2933,6 +2933,38 @@ pub async fn test_row_meta_columns(
 }
 
 #[rstest]
+#[case::prefilter(true)]
+#[case::postfilter(false)]
+#[tokio::test]
+async fn test_fts_limit_offset_overflow(#[case] prefilter: bool) {
+    let dataset = gen_batch()
+        .col("text", array::cycle_utf8_literals(&["needle"]))
+        .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(1))
+        .await
+        .unwrap();
+    let query = FullTextSearchQuery::new("needle".into())
+        .with_column("text".into())
+        .unwrap();
+    let error = dataset
+        .scan()
+        .full_text_search(query)
+        .unwrap()
+        .prefilter(prefilter)
+        .limit(Some(i64::MAX), Some(1))
+        .unwrap()
+        .create_plan()
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    let message = error.to_string();
+    assert!(
+        message.contains("FTS") && message.contains("limit") && message.contains("offset"),
+        "{message}"
+    );
+}
+
+#[rstest]
 #[case::flat(false, false)]
 #[case::indexed(true, false)]
 #[case::mixed(true, true)]

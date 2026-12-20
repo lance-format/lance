@@ -7,7 +7,7 @@
 //!
 //! 1. **Write + query through `ShardWriter`** — the production write path.
 //!    Builds a base table with a vector index, initializes MemWAL with that
-//!    index maintained, opens `mem_wal_writer` with a `ShardWriterConfig`
+//!    index maintained, opens a writer
 //!    sized to hold the largest checkpoint without flushing, and times
 //!    `writer.put(batch)` calls. Index updates therefore go through the
 //!    `IndexStore::insert_batches` path, which indexes inline at or below
@@ -41,7 +41,6 @@ use lance::dataset::mem_wal::MemTableScanner;
 use lance::dataset::mem_wal::index::{IndexStore, MemIndexSpec};
 use lance::dataset::mem_wal::memtable::MemTable;
 use lance::dataset::mem_wal::memtable::flush::MemTableFlusher;
-use lance::dataset::mem_wal::write::ShardWriterConfig;
 use lance::dataset::mem_wal::{DatasetMemWalExt, ShardManifestStore};
 use lance::dataset::{Dataset, WriteParams};
 use lance::index::DatasetIndexExt;
@@ -209,25 +208,18 @@ async fn main() -> lance_core::Result<()> {
     // writer never flushes during the write phase.
     let row_size_estimate = dim * 4 + 8;
     let total_batches_max = max_rows.div_ceil(batch_size);
-    let writer_config = ShardWriterConfig {
-        shard_id,
-        max_wal_persist_retries: 3,
-        wal_persist_retry_base_delay: std::time::Duration::from_millis(50),
-        shard_spec_id: 0,
-        durable_write,
-        max_memtable_size: max_rows.saturating_mul(row_size_estimate).saturating_mul(4),
-        max_memtable_rows: max_rows.saturating_mul(2),
-        max_memtable_batches: total_batches_max.saturating_mul(2).max(8_000),
+    let writer = dataset
+        .mem_wal_writer_builder(shard_id)
+        .with_durable_write(durable_write)
+        .with_max_memtable_size(max_rows.saturating_mul(row_size_estimate).saturating_mul(4))
+        .with_max_memtable_rows(max_rows.saturating_mul(2))
+        .with_max_memtable_batches(total_batches_max.saturating_mul(2).max(8_000))
         // Keep the time-based WAL flush trigger short so the last batch
         // before each checkpoint isn't stranded in the buffer below the
         // size threshold (which would block the index-catchup poll).
-        max_wal_flush_interval: Some(Duration::from_millis(200)),
-        max_unflushed_memtable_bytes: usize::MAX / 2,
-        ..ShardWriterConfig::default()
-    };
-    let writer = dataset
-        .as_ref()
-        .mem_wal_writer(shard_id, writer_config)
+        .with_max_wal_flush_interval(Duration::from_millis(200))
+        .with_max_unflushed_memtable_bytes(usize::MAX / 2)
+        .open()
         .await?;
 
     // `writer.put()` enqueues the batch into the WAL pipeline and returns;

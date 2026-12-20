@@ -147,3 +147,41 @@ async fn test_json_index_builds_and_searches_json_text_stored_in_lance_json_colu
         assert_eq!(ids, vec![0], "indexed={indexed}");
     }
 }
+
+/// Arrow JSON may store its text as a string view. Such a column is written as
+/// Lance JSON like the other string storage types, and reads back as the same
+/// documents.
+#[tokio::test]
+async fn test_write_arrow_json_stored_as_string_view() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use arrow_array::{RecordBatch, RecordBatchIterator, StringViewArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use lance_arrow::ARROW_EXT_NAME_KEY;
+    use lance_arrow::json::ARROW_JSON_EXT_NAME;
+
+    let field = Field::new("meta", DataType::Utf8View, true).with_metadata(HashMap::from([(
+        ARROW_EXT_NAME_KEY.to_string(),
+        ARROW_JSON_EXT_NAME.to_string(),
+    )]));
+    let schema = Arc::new(Schema::new(vec![field]));
+    let values = StringViewArray::from(vec![Some(r#"{"x":1}"#), None, Some("[1,2]")]);
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(values)]).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://json_view",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let batch = dataset.scan().try_into_batch().await.unwrap();
+    assert!(is_arrow_json_field(
+        batch.schema().field_with_name("meta").unwrap()
+    ));
+    let meta = batch.column_by_name("meta").unwrap().as_string::<i32>();
+    assert_eq!(meta.value(0), r#"{"x":1}"#);
+    assert!(meta.is_null(1));
+    assert_eq!(meta.value(2), "[1,2]");
+}

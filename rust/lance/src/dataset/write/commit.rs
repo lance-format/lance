@@ -13,6 +13,7 @@ use lance_table::io::commit::{CommitHandler, InitialHistoryLock};
 use lance_table::transaction::Transaction;
 use lance_table_runtime::{CommitBuilder as RuntimeCommitBuilder, Table};
 
+use crate::dataset::refs::{BranchReservation, Branches};
 use crate::io::commit::LanceCommitHook;
 use crate::session::Session;
 use crate::{Dataset, Result};
@@ -62,6 +63,18 @@ impl<'a> CommitBuilder<'a> {
     /// **Default is false.**
     pub fn use_stable_row_ids(mut self, use_stable_row_ids: bool) -> Self {
         self.inner = self.inner.use_stable_row_ids(use_stable_row_ids);
+        self
+    }
+
+    /// Assign a persistent UUID when committing a staged create. Defaults to false.
+    /// Existing tables and clones keep their current or source setting.
+    ///
+    /// ```
+    /// use lance::dataset::CommitBuilder;
+    /// let _builder = CommitBuilder::new("memory://dataset").enable_table_uuid(true);
+    /// ```
+    pub fn enable_table_uuid(mut self, enabled: bool) -> Self {
+        self.inner = self.inner.enable_table_uuid(enabled);
         self
     }
 
@@ -503,7 +516,7 @@ impl<'a> CommitBuilder<'a> {
             move |table, prepared, max_retries, expected_latest_version| {
                 let mut builder = self.for_dataset(Arc::new(table));
                 if let Some(max_retries) = max_retries {
-                    builder = builder.with_max_retries(max_retries);
+                    builder = builder.with_remaining_retries(max_retries);
                 }
                 if !prepared.artifacts.is_empty() {
                     builder = builder.with_artifacts(prepared.artifacts);
@@ -531,9 +544,26 @@ impl<'a> CommitBuilder<'a> {
         }
     }
 
+    fn with_remaining_retries(mut self, remaining_retries: u32) -> Self {
+        self.inner = self.inner.with_remaining_retries(remaining_retries);
+        self
+    }
+
     pub async fn execute(self, transaction: Transaction) -> Result<Dataset> {
         self.execute_with_initial_history_lock(transaction, None, None)
             .await
+    }
+
+    pub(crate) async fn execute_branch_clone(
+        self,
+        branches: Branches<'_>,
+        reservation: &BranchReservation,
+    ) -> Result<Dataset> {
+        let (inner, hook, session) = self.into_runtime(Some(reservation.source_version()), None);
+        let table =
+            Box::pin(branches.complete_reservation(reservation, inner, Some(hook.as_ref())))
+                .await?;
+        Ok(Dataset::from_committed_table(table, session))
     }
 
     pub(crate) async fn execute_with_initial_history_lock(
@@ -1445,6 +1475,82 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(committed.manifest.version, 5);
+    }
+
+    #[rstest::rstest]
+    #[case::before(0)]
+    #[case::between(1)]
+    #[case::after(2)]
+    #[tokio::test]
+    async fn mixed_batch_rejects_all_members_before_a_corrected_submission(
+        #[case] position: usize,
+    ) {
+        let dir = TempStrDir::default();
+        let base = Arc::new(
+            InsertBuilder::new(dir.as_str())
+                .execute(vec![record_batch!(("id", Int32, [0])).unwrap()])
+                .await
+                .unwrap(),
+        );
+        let original_id = base.read_transaction().await.unwrap().unwrap().uuid;
+        let params = WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        };
+        let mut valid = Vec::new();
+        for id in [1, 2] {
+            valid.push(
+                InsertBuilder::new(base.clone())
+                    .with_params(&params)
+                    .execute_uncommitted(vec![record_batch!(("id", Int32, [id])).unwrap()])
+                    .await
+                    .unwrap(),
+            );
+        }
+        let mut mixed = valid.clone();
+        mixed.insert(
+            position,
+            Transaction::new(
+                base.version_id(),
+                Operation::Restore {
+                    version: base.version_id(),
+                },
+                None,
+            ),
+        );
+        let Err(error) = CommitBuilder::new(base).execute_batch(mixed).await else {
+            panic!("a batch containing a restore must be rejected");
+        };
+        assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+        assert!(
+            error.to_string().contains("Only append transactions"),
+            "{error}"
+        );
+        let public = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(public.version_id(), 1);
+        assert_eq!(
+            public.read_transaction().await.unwrap().unwrap().uuid,
+            original_id
+        );
+        assert_eq!(
+            public.scan().try_into_batch().await.unwrap(),
+            record_batch!(("id", Int32, [0])).unwrap()
+        );
+
+        let result = CommitBuilder::new(Arc::new(public))
+            .execute_batch(valid)
+            .await
+            .unwrap();
+        let head = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(head.version_id(), 2);
+        assert_eq!(
+            head.read_transaction().await.unwrap().unwrap().uuid,
+            result.merged.uuid
+        );
+        assert_eq!(
+            head.scan().try_into_batch().await.unwrap(),
+            record_batch!(("id", Int32, [0, 1, 2])).unwrap()
+        );
     }
 
     #[tokio::test]

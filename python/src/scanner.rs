@@ -21,14 +21,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::compute::take;
+use arrow::ffi_stream::ArrowArrayStreamReader;
 use arrow::pyarrow::*;
 use arrow_array::cast::AsArray;
 use arrow_array::{RecordBatch, RecordBatchReader, StructArray, UInt64Array, make_array};
 use arrow_data::ArrayData;
 use arrow_schema::ArrowError;
-use futures::{Stream, TryStreamExt};
+use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use lance::dataset::scanner::{
-    ColumnOrdering, ExecutionSummaryCounts, QueryFilter, RowAddrTreeMap, SplitOptions,
+    AggregateSplitPlan, ColumnOrdering, ExecutionSummaryCounts, FragmentSlice, QueryFilter,
+    RowAddrTreeMap, SplitOptions,
 };
 use lance_arrow::RecordBatchExt;
 use lance_index::scalar::FullTextSearchQuery;
@@ -41,6 +43,7 @@ use lance_index::scalar::inverted::query::{
 use lance_index::vector::{
     ApproxMode, DEFAULT_QUERY_PARALLELISM, ProbeParams, Query as VectorQuery, RqGraphScoring,
 };
+use lance_io::stream::reader_to_stream;
 use lance_linalg::distance::MetricType;
 use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
@@ -48,6 +51,7 @@ use pyo3::pyclass;
 use pyo3::types::{PyBytes, PyDict};
 use pyo3::{import_exception, intern};
 use tokio::runtime::{Handle, RuntimeFlavor};
+use tokio::sync::oneshot;
 
 use ::lance::dataset::scanner::Scanner as LanceScanner;
 
@@ -58,6 +62,68 @@ use crate::schema::logical_arrow_schema;
 use crate::utils::PyLance;
 
 import_exception!(pyarrow, ArrowInvalid);
+
+pub(crate) fn fragment_slices(slices: Vec<(u32, u64, u64)>) -> Vec<FragmentSlice> {
+    slices
+        .into_iter()
+        .map(|(fragment_id, row_offset, row_count)| FragmentSlice {
+            fragment_id,
+            row_offset,
+            row_count,
+        })
+        .collect()
+}
+
+fn split_tuples(splits: &[Vec<FragmentSlice>]) -> Vec<Vec<(u32, u64, u64)>> {
+    splits
+        .iter()
+        .map(|split| {
+            split
+                .iter()
+                .map(|slice| (slice.fragment_id, slice.row_offset, slice.row_count))
+                .collect()
+        })
+        .collect()
+}
+
+#[pyclass(name = "_AggregateSplitPlan", module = "_lib", skip_from_py_object)]
+pub(crate) struct PyAggregateSplitPlan {
+    plan: Arc<AggregateSplitPlan>,
+}
+
+#[pymethods]
+impl PyAggregateSplitPlan {
+    #[getter]
+    fn splits(&self) -> Vec<Vec<(u32, u64, u64)>> {
+        split_tuples(self.plan.splits())
+    }
+
+    #[getter]
+    fn partial_schema<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.plan.partial_schema().as_ref().to_pyarrow(py)
+    }
+
+    fn merge(
+        &self,
+        py: Python<'_>,
+        partials: PyArrowType<ArrowArrayStreamReader>,
+    ) -> PyResult<PyArrowType<Box<dyn RecordBatchReader + Send>>> {
+        let plan = self.plan.clone();
+        let reader = rt()
+            .spawn(Some(py), async move {
+                // A final aggregate can keep polling its input while the output
+                // reader is closing. Stop at the input boundary too, before
+                // scheduling another blocking call into Python.
+                let (cancel, cancelled) = oneshot::channel();
+                let cancelled = cancelled.shared();
+                let input = reader_to_stream(partials.0).take_until(cancelled.clone());
+                plan.merge(input)
+                    .map(|stream| LanceReader::from_stream_with_cancel(stream, (cancel, cancelled)))
+            })?
+            .infer_error()?;
+        Ok(PyArrowType(Box::new(reader)))
+    }
+}
 
 /// This will be wrapped by a python class to provide
 /// additional functionality
@@ -254,15 +320,46 @@ impl Scanner {
                 scanner.plan_splits(&options).await
             })?
             .infer_error()?;
-        Ok(splits
-            .into_iter()
-            .map(|split| {
-                split
-                    .into_iter()
-                    .map(|slice| (slice.fragment_id, slice.row_offset, slice.row_count))
-                    .collect()
-            })
-            .collect())
+        Ok(split_tuples(&splits))
+    }
+
+    #[pyo3(signature = (max_rows=None, max_bytes=None))]
+    fn plan_aggregate_splits(
+        &self,
+        py: Python<'_>,
+        max_rows: Option<u64>,
+        max_bytes: Option<u64>,
+    ) -> PyResult<PyAggregateSplitPlan> {
+        let scanner = self.scanner.clone();
+        let options = SplitOptions {
+            max_rows,
+            max_bytes,
+        };
+        let plan = rt()
+            .spawn(Some(py), async move {
+                scanner.plan_aggregate_splits(&options).await
+            })?
+            .infer_error()?;
+        Ok(PyAggregateSplitPlan {
+            plan: Arc::new(plan),
+        })
+    }
+
+    fn execute_aggregate_split(
+        &self,
+        py: Python<'_>,
+        split: Vec<(u32, u64, u64)>,
+    ) -> PyResult<PyArrowType<Box<dyn RecordBatchReader + Send>>> {
+        let scanner = self.scanner.clone();
+        let reader = rt()
+            .spawn(Some(py), async move {
+                scanner
+                    .execute_aggregate_split(&fragment_slices(split))
+                    .await
+                    .map(LanceReader::from_stream)
+            })?
+            .infer_error()?;
+        Ok(PyArrowType(Box::new(reader)))
     }
 
     #[pyo3(signature = (output_limit=None))]
@@ -365,7 +462,7 @@ pub struct PyFullTextQuery {
 #[pymethods]
 impl PyFullTextQuery {
     #[staticmethod]
-    #[pyo3(signature = (query, column, boost=1.0, fuzziness=Some(0), max_expansions=50, operator="OR", prefix_length=0, document_granularity=None, json_path=None))]
+    #[pyo3(signature = (query, column, boost=1.0, fuzziness=Some(0), max_expansions=50, operator="OR", prefix_length=0, document_granularity=None, json_path=None, last_as_prefix=false))]
     #[allow(clippy::too_many_arguments)]
     fn match_query(
         query: String,
@@ -377,6 +474,7 @@ impl PyFullTextQuery {
         prefix_length: u32,
         document_granularity: Option<&str>,
         json_path: Option<&str>,
+        last_as_prefix: bool,
     ) -> PyResult<Self> {
         let mut query = MatchQuery::new(query)
             .with_column(Some(column))
@@ -387,7 +485,8 @@ impl PyFullTextQuery {
                 Operator::try_from(operator)
                     .map_err(|e| PyValueError::new_err(format!("Invalid operator: {}", e)))?,
             )
-            .with_prefix_length(prefix_length);
+            .with_prefix_length(prefix_length)
+            .with_last_as_prefix(last_as_prefix);
         if let Some(document_granularity) = document_granularity {
             query = query.with_document_granularity(
                 DocumentGranularity::try_from(document_granularity)

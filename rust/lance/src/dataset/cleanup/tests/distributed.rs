@@ -7,7 +7,7 @@ use super::*;
 use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
 use std::num::NonZeroU32;
 
-struct Fence;
+pub(super) struct Fence;
 #[async_trait::async_trait]
 impl CleanupDeleteFence for Fence {
     async fn check(&self) -> Result<()> {
@@ -22,7 +22,7 @@ struct Deletes {
     aux: Vec<CleanupDeleteRecord>,
     manifests: Vec<CleanupDeleteRecord>,
 }
-struct Ready {
+pub(super) struct Ready {
     header: CleanupPlanHeader,
     summary: CleanupScanSummary,
     deletes: Deletes,
@@ -31,7 +31,7 @@ fn input<T: Send + 'static>(items: Vec<T>) -> BoxStream<'static, Result<T>> {
     stream::iter(items.into_iter().rev().map(Ok)).boxed()
 }
 impl Ready {
-    async fn execute(
+    pub(super) async fn execute(
         self,
         ds: &Dataset,
         fence: Arc<dyn CleanupDeleteFence>,
@@ -57,10 +57,10 @@ fn partitions() -> NonZeroU32 {
 }
 
 #[derive(Clone)]
-struct Inventory {
-    watermark: DateTime<Utc>,
-    entries: Vec<InventoryEntry>,
-    fail: bool,
+pub(super) struct Inventory {
+    pub(super) watermark: DateTime<Utc>,
+    pub(super) entries: Vec<InventoryEntry>,
+    pub(super) fail: bool,
 }
 impl InventoryStream for Inventory {
     fn completion_watermark(&self) -> DateTime<Utc> {
@@ -76,7 +76,10 @@ impl InventoryStream for Inventory {
         .boxed()
     }
 }
-async fn prepare(op: &CleanupOperation<'_>, inventory: Option<Inventory>) -> Result<Ready> {
+pub(super) async fn prepare(
+    op: &CleanupOperation<'_>,
+    inventory: Option<Inventory>,
+) -> Result<Ready> {
     let layout = inventory.as_ref().map(|i| InventoryLayout {
         shards: NonZeroU32::new(3).unwrap(),
         completion_watermark: i.watermark,

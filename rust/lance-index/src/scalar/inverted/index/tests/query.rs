@@ -1947,6 +1947,140 @@ async fn test_fuzzy_expansion_cap_is_global_across_partitions() {
 }
 
 #[tokio::test]
+async fn test_last_as_prefix_expands_only_the_last_query_term() {
+    let dir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        dir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    write_variant_partition(&store, 0, &["lazy", "lazz", "wal", "walk"], &[0, 1, 2, 3]).await;
+    write_variant_partition(
+        &store,
+        1,
+        &["walnut", "wax", "éclair", "éclat"],
+        &[4, 5, 6, 7],
+    )
+    .await;
+    let index = load_test_index(store, vec![0, 1]).await;
+    let expand = |query: &[&str], params: FtsSearchParams| {
+        let tokens = Tokens::new(
+            query.iter().map(|term| term.to_string()).collect(),
+            DocType::Text,
+        );
+        token_positions(&index.expand_fuzzy_tokens(&tokens, &params).unwrap())
+    };
+    let prefix = FtsSearchParams::new().with_last_as_prefix(true);
+
+    // `lazy` stays exact and `wal` matches every term that starts with it,
+    // including itself, across both partitions.
+    assert_eq!(
+        expand(&["lazy", "wal"], prefix.clone()),
+        vec![
+            ("lazy".into(), 0),
+            ("wal".into(), 1),
+            ("walk".into(), 1),
+            ("walnut".into(), 1),
+        ]
+    );
+    // Only the last position is a prefix. `la` matches nothing exactly.
+    assert_eq!(
+        expand(&["la", "wax"], prefix.clone()),
+        vec![("wax".into(), 1)]
+    );
+    // The prefix is a byte prefix of a whole character, so `é` finds both.
+    assert_eq!(
+        expand(&["écl"], prefix.clone()),
+        vec![("éclair".into(), 0), ("éclat".into(), 0)]
+    );
+    // Expansions share `max_expansions` and keep the smallest terms.
+    assert_eq!(
+        expand(&["wa"], prefix.clone().with_max_expansions(2)),
+        vec![("wal".into(), 0), ("walk".into(), 0)]
+    );
+    // Fuzzy options still apply to the other terms.
+    assert_eq!(
+        expand(&["lazx", "walk"], prefix.with_fuzziness(Some(1))),
+        vec![("lazy".into(), 0), ("lazz".into(), 0), ("walk".into(), 1)]
+    );
+    // Without the flag `wal` is an exact term.
+    assert_eq!(
+        expand(&["wal"], FtsSearchParams::new().with_fuzziness(Some(1))),
+        vec![("wal".into(), 0), ("walk".into(), 0), ("wax".into(), 0)]
+    );
+}
+
+#[tokio::test]
+async fn test_last_as_prefix_flat_search_expands_unindexed_terms() {
+    let dir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        dir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    write_variant_partition(&store, 0, &["walk"], &[0]).await;
+    let index = load_test_index(store, vec![0]).await;
+    let flat = arrow_array::record_batch!(
+        ("text", Utf8, ["lazy walrus", "lazy cat", "wall"]),
+        ("_rowid", UInt64, [1_u64, 2, 3])
+    )
+    .unwrap();
+    let input = Box::pin(RecordBatchStreamAdapter::new(
+        flat.schema(),
+        stream::iter([Ok(flat.clone())]),
+    ));
+    let tokenizer = index.tokenizer();
+    let (output, _, prepared) = flat_bm25_search_stream_with_fuzzy_and_scorer(
+        input,
+        "text".into(),
+        "lazy wal".into(),
+        tokenizer.clone(),
+        tokenizer,
+        std::slice::from_ref(&index),
+        None,
+        FlatBm25SearchOptions {
+            target_batch_size: 10,
+            elapsed_compute: None,
+            document_granularity: DocumentGranularity::Row,
+            operator: Operator::And,
+            boost: 1.0,
+            phrase_slop: None,
+        },
+        FlatBm25FuzzyOptions {
+            last_as_prefix: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut rows = output
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .iter()
+        .flat_map(|batch| {
+            batch[ROW_ID]
+                .as_primitive::<arrow_array::types::UInt64Type>()
+                .values()
+                .to_vec()
+        })
+        .collect::<Vec<_>>();
+    rows.sort_unstable();
+    assert_eq!(rows, vec![1]);
+    assert_eq!(
+        token_positions(prepared.unwrap().tokens()),
+        // The default analyzer stems `lazy` to `lazi`, and the prefix is the
+        // analyzed `wal`.
+        vec![
+            ("lazi".into(), 0),
+            ("walk".into(), 1),
+            ("wall".into(), 1),
+            ("walrus".into(), 1),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn test_fuzzy_and_mixed_vocabulary_with_indexed_statistics() {
     let dir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
@@ -2099,7 +2233,7 @@ async fn test_fuzzy_candidate_merge_stays_bounded_across_partitions() {
     let params = FtsSearchParams::new().with_fuzziness(Some(1));
     let limit = 2;
     let mut candidates = BTreeSet::new();
-    let automaton = FuzzyAutomaton::new("alphx", &DocType::Text, &params).unwrap();
+    let automaton = FuzzyAutomaton::new("alphx", &DocType::Text, &params, false).unwrap();
 
     index
         .collect_fuzzy_candidates_with_automaton(&automaton, limit, &mut candidates)
@@ -2678,6 +2812,403 @@ async fn test_phrase_query_reads_legacy_per_doc_positions() {
         .unwrap();
 
     assert_eq!(row_ids, vec![100]);
+}
+
+#[tokio::test]
+async fn budgeted_fts_open_reads_stock_v22_metadata() -> Result<()> {
+    use lance_file::version::ConcreteFileVersion;
+
+    let store = LanceIndexStore::with_format_version(
+        Arc::new(ObjectStore::memory()),
+        "admitted-fts-v22".into(),
+        Arc::new(LanceCache::no_cache()),
+        ConcreteFileVersion::V2_2,
+    );
+    let batch = arrow_array::record_batch!(
+        (
+            "text",
+            Utf8,
+            ["alpha beta", "alpha near beta", "beta alpha"]
+        ),
+        (lance_core::ROW_ADDR, UInt64, [0, 1, 2])
+    )?;
+    let stream = Box::pin(RecordBatchStreamAdapter::new(
+        batch.schema(),
+        stream::once(async move { Ok(batch) }),
+    ));
+    let mut builder = InvertedIndexBuilder::new(InvertedIndexParams::default().with_position(true));
+    let files = builder.update(stream, &store, None).await?;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    let budget = FtsSearchMemory::for_pool(&pool).unwrap();
+    let store = store.with_payload_read_budget(budget);
+    let mut postings = 0;
+    let mut addresses = Vec::new();
+    let mut dictionaries = 0;
+    for file in files {
+        let reader = store.open_index_file(&file.path).await?;
+        assert!(pool.reserved() > 0);
+        if file.path.ends_with(INVERT_LIST_FILE) {
+            postings += 1;
+            assert!(reader.schema().field(POSTING_COL).is_some());
+            assert!(reader.schema().field(COMPRESSED_POSITION_COL).is_some());
+            assert!(reader.schema().field(POSITION_BLOCK_OFFSET_COL).is_some());
+        } else if file.path.ends_with(DOCS_FILE) {
+            let docs = reader
+                .read_range(0..reader.num_rows(), Some(&[lance_core::ROW_ADDR]))
+                .await?;
+            addresses.extend_from_slice(docs.column(0).as_primitive::<UInt64Type>().values());
+        } else if file.path.ends_with(TOKENS_FILE) {
+            let reader_bytes = pool.reserved();
+            let dictionary = TokenSet::load_partition_dictionary(
+                &LanceCache::no_cache(),
+                &store,
+                &file.path,
+                TokenSetFormat::Fst,
+            )
+            .await?;
+            let alpha = dictionary.get("alpha").expect("the index contains alpha");
+            let cloned = (*dictionary).clone();
+            drop(dictionary);
+            assert!(pool.reserved() > reader_bytes);
+            assert_eq!(cloned.get("alpha"), Some(alpha));
+            drop(cloned);
+            assert_eq!(pool.reserved(), reader_bytes);
+            dictionaries += 1;
+        }
+        drop(reader);
+        assert_eq!(pool.reserved(), 0);
+    }
+    addresses.sort_unstable();
+    assert_eq!(addresses, [0, 1, 2]);
+    assert_eq!(dictionaries, postings);
+    assert!(postings > 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn budgeted_fts_bm25f_windows_preserve_native_score_bits() -> Result<()> {
+    use crate::scalar::inverted::{
+        CombinedFieldColumn, combined_fields_score_window_admitted,
+        prepare_combined_fields_admitted,
+    };
+    use datafusion_execution::memory_pool::MemoryConsumer;
+    use lance_file::version::ConcreteFileVersion;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+    let cache = Arc::new(LanceCache::no_cache());
+    let mut object_store = ObjectStore::memory();
+    let wrapper = RequestWrapper::default();
+    let io = Arc::new(AtomicU64::new(0));
+    let counted = io.clone();
+    wrapper.policy.lock().unwrap().set_before_policy(
+        "count admitted BM25F source operations",
+        Arc::new(move |_, _| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }),
+    );
+    object_store.apply_wrapper(&wrapper);
+    let object_store = Arc::new(object_store);
+    let mut columns = Vec::new();
+    for (name, weight, text) in [
+        (
+            "title",
+            1.0,
+            ["alpha alpha beta", "beta", "alpha beta", "alpha"],
+        ),
+        (
+            "body",
+            2.5,
+            ["gamma", "gamma gamma", "gamma", "gamma gamma gamma"],
+        ),
+        ("topic", 1.25, ["alpha", "alpha", "beta", "delta"]),
+    ] {
+        let store = LanceIndexStore::with_format_version(
+            object_store.clone(),
+            name.into(),
+            cache.clone(),
+            ConcreteFileVersion::V2_2,
+        );
+        let batch = arrow_array::record_batch!(
+            ("text", Utf8, text.to_vec()),
+            (lance_core::ROW_ADDR, UInt64, [0, 1, 2, 3])
+        )?;
+        let stream = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            stream::once(async move { Ok(batch) }),
+        ));
+        InvertedIndexBuilder::new(InvertedIndexParams::default())
+            .update(stream, &store, None)
+            .await?;
+        let store = Arc::new(store.with_payload_read_budget(memory.clone()));
+        let index = InvertedIndex::load(store, None, cache.as_ref()).await?;
+        columns.push(CombinedFieldColumn {
+            column: name.into(),
+            weight,
+            indices: vec![index],
+            stale_rows: None,
+        });
+    }
+
+    let terms = ["alpha".to_owned(), "beta".to_owned()];
+    let mut frequencies = vec![vec![0; terms.len()]; columns.len()];
+    let mut totals = Vec::new();
+    let mut counts = Vec::new();
+    for (column, frequencies) in columns.iter().zip(&mut frequencies) {
+        let (total, count) = column.indices[0]
+            .accumulate_bm25_stats_admitted(&terms, frequencies, &memory, None)
+            .await?;
+        totals.push(total);
+        counts.push(count);
+    }
+    assert_eq!(counts, [4, 4, 4]);
+    assert_eq!(totals, [7, 7, 4]);
+    assert_eq!(frequencies, [vec![3, 3], vec![0, 0], vec![2, 1]]);
+    let tokens = Tokens::new(
+        vec!["alpha".into(), "beta".into(), "alpha".into()],
+        DocType::Text,
+    );
+    let prepared = prepare_combined_fields_admitted(&columns, &tokens, &memory, None).await?;
+    assert_eq!(prepared.terms(), terms);
+    assert_eq!(prepared.scorer().avg_doc_length(), 7.375);
+    let mask = Arc::new(RowAddrMask::all_rows().also_block(RowAddrTreeMap::from_iter([1])));
+
+    let guard = MemoryConsumer::new("BM25F constrained fixture").register(&pool);
+    guard.try_grow((4 << 20) - pool.reserved() - 16).unwrap();
+    let io_before = io.load(Ordering::Relaxed);
+    let error = combined_fields_score_window_admitted(
+        &columns,
+        prepared.terms(),
+        prepared.scorer(),
+        Operator::Or,
+        0..1,
+        &mask,
+        &NoOpMetricsCollector,
+        &memory,
+    )
+    .await
+    .expect_err("one row still needs an admitted posting decoder");
+    assert!(error.to_string().contains("FTS search"));
+    assert_eq!(io.load(Ordering::Relaxed), io_before);
+    drop(guard);
+
+    let expected = |alpha: f32, beta: f32, length: f32| {
+        let idf = (1.5_f32 / 3.5 + 1.0).ln();
+        let norm = 1.2_f32 * (1.0 - 0.75 + 0.75 * length / 7.375);
+        let contribution = |frequency| idf * ((1.2_f32 + 1.0) * frequency / (frequency + norm));
+        (1.75_f32 * (contribution(alpha) + contribution(beta))).to_bits()
+    };
+    for (operator, boost, expected_rows) in [
+        (
+            Operator::Or,
+            1.75,
+            vec![
+                (0, expected(3.25, 1.0, 6.75)),
+                (2, expected(1.0, 2.25, 5.75)),
+                (3, expected(1.0, 0.0, 9.75)),
+            ],
+        ),
+        (Operator::And, 0.0, vec![(0, 0), (2, 0)]),
+    ] {
+        let query = CombinedFieldsQuery::try_new(
+            "alpha beta alpha".into(),
+            vec!["title".into(), "body".into(), "topic".into()],
+        )?
+        .with_operator(operator)
+        .try_with_boost(boost)?;
+        let mut actual = Vec::new();
+        for row in 0..4 {
+            let results = combined_fields_score_window_admitted(
+                &columns,
+                prepared.terms(),
+                prepared.scorer(),
+                &query,
+                row..row + 1,
+                &mask,
+                &NoOpMetricsCollector,
+                &memory,
+            )
+            .await?;
+            actual.extend(
+                results
+                    .rows
+                    .iter()
+                    .map(|&(address, score)| (address, score.to_bits())),
+            );
+        }
+        assert_eq!(actual, expected_rows);
+    }
+    drop(prepared);
+    drop(columns);
+    drop(memory);
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn budgeted_fts_phrase_pages_match_stock_v22_native_scores() -> Result<()> {
+    use lance_file::version::ConcreteFileVersion;
+
+    let store = LanceIndexStore::with_format_version(
+        Arc::new(ObjectStore::memory()),
+        object_store::path::Path::from("admitted-fts-phrase-v22"),
+        Arc::new(LanceCache::no_cache()),
+        ConcreteFileVersion::V2_2,
+    );
+    let batch = arrow_array::record_batch!(
+        (
+            "text",
+            Utf8,
+            ["alpha beta", "alpha near beta", "beta alpha", "alpha beta"]
+        ),
+        (lance_core::ROW_ADDR, UInt64, [0, 1, 2, 3])
+    )?;
+    let stream = Box::pin(RecordBatchStreamAdapter::new(
+        batch.schema(),
+        stream::once(async move { Ok(batch) }),
+    ));
+    let mut builder = InvertedIndexBuilder::new(InvertedIndexParams::default().with_position(true));
+    builder.update(stream, &store, None).await?;
+
+    let cache = LanceCache::no_cache();
+    let ordinary = InvertedIndex::load(Arc::new(store.clone()), None, &cache).await?;
+    let params = FtsSearchParams::new()
+        .with_limit(Some(1))
+        .with_phrase_slop(Some(0));
+    let tokens = Tokens::new(vec!["alpha".to_owned(), "beta".to_owned()], DocType::Text);
+    let prepared = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query_with_operator(
+            std::slice::from_ref(&ordinary),
+            tokens.clone(),
+            &params,
+            Operator::And,
+            None,
+            None,
+        )
+        .await?,
+    );
+    let expected = ordinary
+        .bm25_search_prepared_after(
+            prepared,
+            Arc::new(params.clone().with_limit(Some(4))),
+            Operator::And,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            1.0,
+            None,
+            None,
+        )
+        .await?;
+    // Rows with both words in reversed or separated order must be excluded.
+    assert_eq!(
+        expected.iter().map(|(row, _)| *row).collect::<Vec<_>>(),
+        [0, 3]
+    );
+    assert_eq!(expected[0].1.to_bits(), expected[1].1.to_bits());
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+    let scoped_store = Arc::new(store.with_payload_read_budget(memory.clone()));
+    let admitted = InvertedIndex::load(scoped_store, None, &cache).await?;
+    assert!(admitted.cache_snapshot()?.is_none());
+    let error = crate::scalar::inverted::prepare_bm25_query_with_operator(
+        &[ordinary, admitted.clone()],
+        tokens.clone(),
+        &params,
+        Operator::And,
+        None,
+        None,
+    )
+    .await
+    .expect_err("admitted statistics must use one budget for every segment");
+    assert!(error.to_string().contains("share one budget"));
+    let fuzzy = params.clone().with_fuzziness(Some(1));
+    let error = crate::scalar::inverted::prepare_bm25_query_with_operator(
+        std::slice::from_ref(&admitted),
+        tokens.clone(),
+        &fuzzy,
+        Operator::And,
+        None,
+        None,
+    )
+    .await
+    .expect_err("the initial admitted path must decline unbounded vocabulary expansion");
+    assert!(error.is_backpressure());
+    let prepared = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query_with_operator(
+            std::slice::from_ref(&admitted),
+            tokens,
+            &params,
+            Operator::And,
+            None,
+            None,
+        )
+        .await?,
+    );
+    let params = Arc::new(params);
+    let wrong_memory = FtsSearchMemory::for_pool(&pool).unwrap();
+    let error = admitted
+        .bm25_search_prepared_after_with_memory(
+            prepared.clone(),
+            params.clone(),
+            Operator::And,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            1.0,
+            None,
+            Some(pool.clone()),
+            Some(wrong_memory),
+        )
+        .await
+        .expect_err("opening and scoring must share one budget context");
+    assert!(error.to_string().contains("same budget"));
+    let mut after = None;
+    for (row, score) in expected {
+        let page = admitted
+            .bm25_search_prepared_after_with_memory(
+                prepared.clone(),
+                params.clone(),
+                Operator::And,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                after,
+                1.0,
+                None,
+                Some(pool.clone()),
+                Some(memory.clone()),
+            )
+            .await?;
+        let [(actual_row, actual_score)] = page.rows.as_slice() else {
+            panic!("each tied result occupies one page");
+        };
+        assert_eq!(
+            (*actual_row, actual_score.to_bits()),
+            (row, score.to_bits())
+        );
+        after = Some(FtsSearchAfter::new(*actual_score, *actual_row));
+    }
+    let end = admitted
+        .bm25_search_prepared_after_with_memory(
+            prepared,
+            params,
+            Operator::And,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            after,
+            1.0,
+            None,
+            Some(pool.clone()),
+            Some(memory),
+        )
+        .await?;
+    assert!(end.rows.is_empty());
+    drop((end, admitted));
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
 }
 
 #[rstest::rstest]
@@ -4779,4 +5310,1053 @@ async fn test_address_projection_reuses_cold_reservation_after_another_pool_warm
     assert_eq!(pool_b.reserved(), addr_bytes);
     drop(warming_projection);
     assert_eq!(pool_b.reserved(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn budgeted_fts_compressed_phrase_retains_position_charge_across_blocked_sibling_read()
+-> Result<()> {
+    use datafusion_execution::memory_pool::MemoryConsumer;
+    use lance_file::version::ConcreteFileVersion;
+
+    let base_os = ObjectStore::memory();
+    let write_store = Arc::new(LanceIndexStore::with_format_version(
+        Arc::new(base_os.clone()),
+        object_store::path::Path::from("admitted-zstd-phrase-v22"),
+        Arc::new(LanceCache::no_cache()),
+        ConcreteFileVersion::V2_2,
+    ));
+
+    // Give "alpha" an aperiodic multi-kilobyte position stream and "beta" a tiny
+    // stream in a distinct row so FullZip Zstd writes separate compressed position frames.
+    let mut lcg = 0x9e37_79b9_7f4a_7c15u64;
+    let mut build_doc = |seed_xor: u64| {
+        lcg ^= seed_xor;
+        let mut words = Vec::with_capacity(64_000);
+        for _ in 0..8000 {
+            words.push("alpha");
+            lcg = lcg.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let gap = ((lcg >> 60) as usize) + 1;
+            words.extend(std::iter::repeat_n("noise", gap));
+        }
+        words.push("alpha");
+        words.push("beta");
+        words.join(" ")
+    };
+    let mut texts = vec![
+        build_doc(0x1111),
+        "noise only".to_owned(),
+        build_doc(0x2222),
+    ];
+    for i in 0..32 {
+        texts.push(format!("filler_{i} extra words"));
+    }
+    let addrs: Vec<u64> = (0..texts.len() as u64).collect();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("text", DataType::Utf8, false),
+        Field::new(lance_core::ROW_ADDR, DataType::UInt64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from(texts)) as ArrayRef,
+            Arc::new(UInt64Array::from(addrs)) as ArrayRef,
+        ],
+    )?;
+    let stream = Box::pin(RecordBatchStreamAdapter::new(
+        schema,
+        stream::once(async move { Ok(batch) }),
+    ));
+    InvertedIndexBuilder::new(
+        InvertedIndexParams::default()
+            .with_position(true)
+            .num_workers(1),
+    )
+    .update(stream, write_store.as_ref(), None)
+    .await?;
+
+    // Rewrite the single partition's `*_invert.lance` so `_compressed_position` uses
+    // FullZip + Zstd, forcing `whole_positions::try_read` to return `None` and
+    // exercising the Arrow fallback (`SharedPositionStream` owned copy).
+    let built_idx = InvertedIndex::load(write_store.clone(), None, &LanceCache::no_cache()).await?;
+    assert_eq!(built_idx.partitions.len(), 1);
+    let invert_path = posting_file_path(built_idx.partitions[0].id());
+    drop(built_idx);
+    let orig_reader = write_store.open_index_file(&invert_path).await?;
+    let file_meta = orig_reader.schema().metadata.clone();
+    let full_batch = orig_reader
+        .read_range(0..orig_reader.num_rows(), None)
+        .await?;
+    let fields = full_batch
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| {
+            if field.name() == COMPRESSED_POSITION_COL {
+                let mut meta = field.metadata().clone();
+                meta.insert(
+                    lance_encoding::constants::STRUCTURAL_ENCODING_META_KEY.into(),
+                    lance_encoding::constants::STRUCTURAL_ENCODING_FULLZIP.into(),
+                );
+                meta.insert(
+                    lance_encoding::constants::COMPRESSION_META_KEY.into(),
+                    "zstd".into(),
+                );
+                Arc::new(field.as_ref().clone().with_metadata(meta))
+            } else {
+                field.clone()
+            }
+        })
+        .collect::<Vec<_>>();
+    let rewritten_schema = Arc::new(Schema::new_with_metadata(
+        fields,
+        full_batch.schema().metadata().clone(),
+    ));
+    let rewritten_batch =
+        RecordBatch::try_new(rewritten_schema.clone(), full_batch.columns().to_vec())?;
+    drop(orig_reader);
+    let mut writer = write_store
+        .new_index_file(&invert_path, rewritten_schema)
+        .await?;
+    writer.write_record_batch(rewritten_batch).await?;
+    writer.finish_with_metadata(file_meta).await?;
+
+    // Inspect the rewritten partition to locate "alpha" and "beta" token IDs and
+    // verify `whole_positions::try_read` returns `None` on Zstd FullZip.
+    let cache = LanceCache::no_cache();
+    let inspect_idx = InvertedIndex::load(write_store.clone(), None, &cache).await?;
+    let part = &inspect_idx.partitions[0];
+    let alpha_id = part.tokens.get("alpha").unwrap();
+    let beta_id = part.tokens.get("beta").unwrap();
+    assert_ne!(alpha_id, beta_id);
+    let PositionsLayout::SharedStream(pos_codec) = part.inverted_list.positions_layout else {
+        panic!("expected SharedStream positions layout");
+    };
+    let raw_reader = part.inverted_list.reader.get().await?;
+    assert!(
+        whole_positions::try_read(raw_reader.as_ref(), alpha_id, pos_codec)
+            .await?
+            .is_none(),
+        "Zstd FullZip positions must take the Arrow fallback path"
+    );
+    let alpha_row = raw_reader
+        .read_range(
+            alpha_id as usize..alpha_id as usize + 1,
+            Some(&[COMPRESSED_POSITION_COL, POSITION_BLOCK_OFFSET_COL]),
+        )
+        .await?;
+    let alpha_offsets = alpha_row[POSITION_BLOCK_OFFSET_COL]
+        .as_list::<i32>()
+        .value(0);
+    let alpha_offsets_slice = alpha_offsets.as_primitive::<UInt32Type>().values();
+    let alpha_payload_len = alpha_row[COMPRESSED_POSITION_COL]
+        .as_binary::<i64>()
+        .value_length(0) as usize;
+    let alpha_owned_bytes = 2 * std::mem::size_of::<usize>()
+        + std::mem::size_of::<(bytes::Bytes, Arc<dyn IndexReader>)>()
+        + std::mem::size_of_val(alpha_offsets_slice.as_ref())
+        + alpha_payload_len;
+    assert!(
+        alpha_owned_bytes > 8192,
+        "expected >8 KiB compressed position stream for alpha, got {alpha_owned_bytes}"
+    );
+    drop((alpha_offsets, alpha_row, raw_reader));
+    drop(inspect_idx);
+
+    let mut admitted_allocs = crate::scalar::inverted::search_memory::PostingAllocations::default();
+    SharedPositionStream::new_admitted(
+        pos_codec,
+        Arc::from([0_u32].as_slice()),
+        bytes::Bytes::from_static(b"x"),
+    )
+    .add_allocations(&mut admitted_allocs, None);
+    assert_eq!(
+        admitted_allocs.bytes(),
+        0,
+        "admitted SharedPositionStream must retain its own charge instead of double-charging pin_postings"
+    );
+
+    let (alpha_at_pos_tx, alpha_at_pos_rx) = tokio::sync::oneshot::channel::<()>();
+    let alpha_at_pos_tx = Arc::new(std::sync::Mutex::new(Some(alpha_at_pos_tx)));
+    let (beta_at_pos_tx, beta_at_pos_rx) = tokio::sync::oneshot::channel::<()>();
+    let beta_at_pos_tx = Arc::new(std::sync::Mutex::new(Some(beta_at_pos_tx)));
+    let (alpha_proceed_tx, alpha_proceed_rx) = tokio::sync::oneshot::channel::<()>();
+    let alpha_proceed_rx = Arc::new(tokio::sync::Mutex::new(Some(alpha_proceed_rx)));
+    let (beta_proceed_tx, beta_proceed_rx) = tokio::sync::oneshot::channel::<()>();
+    let beta_proceed_rx = Arc::new(tokio::sync::Mutex::new(Some(beta_proceed_rx)));
+    let (alpha_done_tx, alpha_done_rx) = tokio::sync::oneshot::channel::<()>();
+    let alpha_done_tx = Arc::new(std::sync::Mutex::new(Some(alpha_done_tx)));
+
+    let pool_limit: usize = 8 << 20;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(pool_limit));
+    let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+    let store = Arc::new(
+        LanceIndexStore::with_format_version(
+            Arc::new(base_os),
+            object_store::path::Path::from("admitted-zstd-phrase-v22"),
+            Arc::new(LanceCache::no_cache()),
+            ConcreteFileVersion::V2_2,
+        )
+        .with_payload_read_budget(memory.clone()),
+    );
+    let admitted = InvertedIndex::load(store, None, &cache).await?;
+    let params = Arc::new(
+        FtsSearchParams::new()
+            .with_limit(Some(10))
+            .with_phrase_slop(Some(0)),
+    );
+    let tokens = Tokens::new(vec!["alpha".to_owned(), "beta".to_owned()], DocType::Text);
+    let prepared = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query_with_operator(
+            std::slice::from_ref(&admitted),
+            tokens,
+            params.as_ref(),
+            Operator::And,
+            None,
+            None,
+        )
+        .await?,
+    );
+    // Settle one-time `OnceLock` / `OnceCell` partition metadata on `admitted`;
+    // postings and positions are uncached (`LanceCache::no_cache()`) and drop cleanly.
+    let warmup_page = admitted
+        .bm25_search_prepared_after_with_memory(
+            prepared.clone(),
+            params.clone(),
+            Operator::And,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            1.0,
+            None,
+            Some(pool.clone()),
+            Some(memory.clone()),
+        )
+        .await?;
+    let mut warmup_rows: Vec<u64> = warmup_page.rows.iter().map(|(r, _)| *r).collect();
+    warmup_rows.sort_unstable();
+    assert_eq!(warmup_rows, [0, 2]);
+    drop(warmup_page);
+
+    let a_at_tx = alpha_at_pos_tx.clone();
+    let b_at_tx = beta_at_pos_tx.clone();
+    let a_go_rx = alpha_proceed_rx.clone();
+    let b_go_rx = beta_proceed_rx.clone();
+    let before_hook: crate::scalar::inverted::index::posting_reader::PositionReadTestHook =
+        Arc::new(move |tok| {
+            let a_at_tx = a_at_tx.clone();
+            let b_at_tx = b_at_tx.clone();
+            let a_go_rx = a_go_rx.clone();
+            let b_go_rx = b_go_rx.clone();
+            Box::pin(async move {
+                if tok == alpha_id {
+                    if let Some(tx) = a_at_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = a_go_rx.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                } else if tok == beta_id {
+                    if let Some(tx) = b_at_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = b_go_rx.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                }
+            })
+        });
+    let ad_tx = alpha_done_tx.clone();
+    let after_hook: crate::scalar::inverted::index::posting_reader::PositionReadTestHook =
+        Arc::new(move |tok| {
+            let ad_tx = ad_tx.clone();
+            Box::pin(async move {
+                if tok == alpha_id
+                    && let Some(tx) = ad_tx.lock().unwrap().take()
+                {
+                    let _ = tx.send(());
+                }
+            })
+        });
+    admitted.partitions[0]
+        .inverted_list
+        .set_position_read_hooks(Some(before_hook), Some(after_hook));
+
+    let idx_task = admitted.clone();
+    let prep_task = prepared.clone();
+    let params_arc = params.clone();
+    let pool_task = pool.clone();
+    let mem_task = memory.clone();
+    let search_handle = tokio::spawn(async move {
+        idx_task
+            .bm25_search_prepared_after_with_memory(
+                prep_task,
+                params_arc,
+                Operator::And,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                None,
+                1.0,
+                None,
+                Some(pool_task),
+                Some(mem_task),
+            )
+            .await
+    });
+
+    // Park both sibling tokens after their posting lists are loaded, before either
+    // enters `read_positions`.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        alpha_at_pos_rx.await.unwrap();
+        beta_at_pos_rx.await.unwrap();
+    })
+    .await
+    .expect("both tokens must reach read_positions entry");
+    let pre_positions_reserved = pool.reserved();
+
+    // Let `alpha` complete `read_positions` (copying positions + dropping `batch`)
+    // while `beta` stays parked before `read_positions` and before `pin_postings`.
+    alpha_proceed_tx.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), alpha_done_rx)
+        .await
+        .expect("alpha did not finish read_positions")
+        .expect("alpha_done_tx dropped");
+
+    let during_block = pool.reserved();
+    assert_eq!(
+        during_block,
+        pre_positions_reserved + alpha_owned_bytes,
+        "alpha's copied position stream ({alpha_owned_bytes} B) must stay reserved and temporary Arrow batch must already be dropped while sibling is parked before pin_postings"
+    );
+    let thief = MemoryConsumer::new("competing_sibling").register(&pool);
+    assert!(
+        thief.try_grow(pool_limit - during_block + 1).is_err(),
+        "another consumer must not be able to steal alpha's position stream capacity"
+    );
+    thief
+        .try_grow(pool_limit - during_block)
+        .expect("exact remaining pool capacity should still be available");
+    drop(thief);
+
+    beta_proceed_tx.send(()).unwrap();
+    let page = search_handle.await.unwrap()?;
+    let mut page_rows: Vec<u64> = page.rows.iter().map(|(r, _)| *r).collect();
+    page_rows.sort_unstable();
+    assert_eq!(page_rows, [0, 2]);
+    admitted.partitions[0]
+        .inverted_list
+        .set_position_read_hooks(None, None);
+    drop((page, prepared, admitted, memory));
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn budgeted_fts_prepared_query_enforces_identity_across_ordinary_and_cross_query_replay()
+-> Result<()> {
+    use lance_file::version::ConcreteFileVersion;
+
+    let os = Arc::new(ObjectStore::memory());
+    let base_store = LanceIndexStore::with_format_version(
+        os,
+        object_store::path::Path::from("admitted-prepared-identity-v22"),
+        Arc::new(LanceCache::no_cache()),
+        ConcreteFileVersion::V2_2,
+    );
+    let batch = arrow_array::record_batch!(
+        ("text", Utf8, ["alpha beta", "alpha", "beta alpha"]),
+        (lance_core::ROW_ADDR, UInt64, [0, 1, 2])
+    )?;
+    let stream = Box::pin(RecordBatchStreamAdapter::new(
+        batch.schema(),
+        stream::once({
+            let b = batch.clone();
+            async move { Ok(b) }
+        }),
+    ));
+    InvertedIndexBuilder::new(InvertedIndexParams::default().with_position(true))
+        .update(stream, &base_store, None)
+        .await?;
+
+    let cache = LanceCache::no_cache();
+    let ordinary = InvertedIndex::load(Arc::new(base_store.clone()), None, &cache).await?;
+
+    let pool_a: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    let memory_a = FtsSearchMemory::for_pool(&pool_a).unwrap();
+    let admitted_a = InvertedIndex::load(
+        Arc::new(
+            base_store
+                .clone()
+                .with_payload_read_budget(memory_a.clone()),
+        ),
+        None,
+        &cache,
+    )
+    .await?;
+
+    // Query B on the SAME pool_a (different FtsSearchMemory instance!) and Query C on pool_c.
+    let memory_b = FtsSearchMemory::for_pool(&pool_a).unwrap();
+    let admitted_b = InvertedIndex::load(
+        Arc::new(
+            base_store
+                .clone()
+                .with_payload_read_budget(memory_b.clone()),
+        ),
+        None,
+        &cache,
+    )
+    .await?;
+    let pool_c: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    let memory_c = FtsSearchMemory::for_pool(&pool_c).unwrap();
+    let admitted_c = InvertedIndex::load(
+        Arc::new(base_store.with_payload_read_budget(memory_c.clone())),
+        None,
+        &cache,
+    )
+    .await?;
+
+    let params = Arc::new(FtsSearchParams::new().with_limit(Some(4)));
+    let tokens = Tokens::new(vec!["alpha".to_owned()], DocType::Text);
+
+    let ordinary_prepared = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query_with_operator(
+            std::slice::from_ref(&ordinary),
+            tokens.clone(),
+            &params,
+            Operator::Or,
+            None,
+            None,
+        )
+        .await?,
+    );
+    let prepared_a = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query_with_operator(
+            std::slice::from_ref(&admitted_a),
+            tokens.clone(),
+            &params,
+            Operator::Or,
+            None,
+            None,
+        )
+        .await?,
+    );
+    let before_injected = pool_a.reserved();
+    let prepared_a_injected = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query_with_operator(
+            std::slice::from_ref(&admitted_a),
+            tokens.clone(),
+            &params,
+            Operator::Or,
+            None,
+            Some(ordinary_prepared.scorer().clone()),
+        )
+        .await?,
+    );
+    assert!(
+        pool_a.reserved() > before_injected,
+        "injected scorer preparation must reserve vocabulary/scorer bytes under Query A's budget"
+    );
+
+    // 1. Both normal and injected admitted PreparedBm25Query must be rejected on an ordinary reader
+    //    across document, ranked, window, and flat entry points.
+    for cand in [&prepared_a, &prepared_a_injected] {
+        assert!(matches!(
+            ordinary
+                .bm25_search_prepared(
+                    cand.clone(),
+                    params.clone(),
+                    Operator::Or,
+                    Arc::new(NoFilter),
+                    Arc::new(NoOpMetricsCollector),
+                )
+                .await
+                .unwrap_err(),
+            lance_core::Error::InvalidInput { .. }
+        ));
+        assert!(matches!(
+            ordinary
+                .bm25_search_prepared_with_locations(
+                    cand.clone(),
+                    params.clone(),
+                    Operator::Or,
+                    Arc::new(NoFilter),
+                    Arc::new(NoOpMetricsCollector),
+                    Some(memory_a.clone()),
+                )
+                .await
+                .unwrap_err(),
+            lance_core::Error::InvalidInput { .. }
+        ));
+        assert!(matches!(
+            ordinary
+                .bm25_search_prepared_after_with_memory(
+                    cand.clone(),
+                    params.clone(),
+                    Operator::Or,
+                    Arc::new(NoFilter),
+                    Arc::new(NoOpMetricsCollector),
+                    None,
+                    1.0,
+                    None,
+                    Some(pool_a.clone()),
+                    Some(memory_a.clone()),
+                )
+                .await
+                .unwrap_err(),
+            lance_core::Error::InvalidInput { .. }
+        ));
+        assert!(matches!(
+            ordinary
+                .bm25_score_window_admitted(
+                    cand,
+                    &FtsSearchParams::new(),
+                    Operator::Or,
+                    1.0,
+                    0..3,
+                    &RowAddrMask::all_rows(),
+                    Arc::new(NoOpMetricsCollector),
+                    pool_a.clone(),
+                    memory_a.clone(),
+                )
+                .await
+                .unwrap_err(),
+            lance_core::Error::InvalidInput { .. }
+        ));
+        let flat_input = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            stream::once({
+                let b = batch.clone();
+                async move { Ok(b) }
+            }),
+        ));
+        assert!(
+            flat_bm25_search_stream_with_fuzzy_and_scorer(
+                flat_input,
+                "text".to_owned(),
+                "alpha".to_owned(),
+                ordinary.tokenizer(),
+                ordinary.tokenizer(),
+                &[],
+                None,
+                FlatBm25SearchOptions {
+                    target_batch_size: 16,
+                    elapsed_compute: None,
+                    document_granularity: DocumentGranularity::Row,
+                    operator: Operator::Or,
+                    boost: 1.0,
+                    phrase_slop: None,
+                },
+                FlatBm25FuzzyOptions {
+                    prepared_query: Some(cand.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .is_err()
+        );
+        let root_match: crate::scalar::inverted::query::FtsQuery =
+            crate::scalar::inverted::query::MatchQuery::new("alpha".to_owned()).into();
+        // Unfolded `compound_search_with_scorer_plan` / `compound_search_prepared_match` replay.
+        assert!(matches!(
+            crate::scalar::inverted::compound::compound_search_with_scorer_plan(
+                std::slice::from_ref(&ordinary),
+                &root_match,
+                params.as_ref(),
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                None,
+                None,
+                Some(std::slice::from_ref(cand)),
+                None,
+            )
+            .await
+            .unwrap_err(),
+            lance_core::Error::InvalidInput { .. }
+        ));
+        assert!(matches!(
+            crate::scalar::inverted::compound_search_prepared_match(
+                std::slice::from_ref(&ordinary),
+                &root_match,
+                &params.as_ref().clone().with_phrase_slop(Some(0)),
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                cand.clone(),
+            )
+            .await
+            .unwrap_err(),
+            lance_core::Error::InvalidInput { .. }
+        ));
+        assert!(matches!(
+            crate::scalar::inverted::compound_search_prepared_match(
+                std::slice::from_ref(&admitted_b),
+                &root_match,
+                params.as_ref(),
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                cand.clone(),
+            )
+            .await
+            .unwrap_err(),
+            lance_core::Error::Backpressure { .. }
+        ));
+        // Folded Boolean (`BooleanQuery` of foldable Match leaves) replay.
+        let folded_bool = crate::scalar::inverted::query::FtsQuery::Boolean(
+            crate::scalar::inverted::query::BooleanQuery::new(vec![
+                (
+                    crate::scalar::inverted::query::Occur::Should,
+                    crate::scalar::inverted::query::MatchQuery::new("alpha".to_owned()).into(),
+                ),
+                (
+                    crate::scalar::inverted::query::Occur::Should,
+                    crate::scalar::inverted::query::MatchQuery::new("beta".to_owned()).into(),
+                ),
+            ]),
+        );
+        assert!(matches!(
+            crate::scalar::inverted::compound_search_prepared_leaves(
+                std::slice::from_ref(&ordinary),
+                &folded_bool,
+                params.as_ref(),
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                &[cand.clone(), ordinary_prepared.clone()],
+            )
+            .await
+            .unwrap_err(),
+            lance_core::Error::InvalidInput { .. }
+        ));
+        assert!(matches!(
+            crate::scalar::inverted::cross_column_compound_search_prepared_leaves(
+                &[
+                    ("title".to_owned(), vec![ordinary.clone()]),
+                    ("body".to_owned(), vec![ordinary.clone()]),
+                ],
+                &folded_bool,
+                params.as_ref(),
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                &[cand.clone(), ordinary_prepared.clone()],
+            )
+            .await
+            .unwrap_err(),
+            lance_core::Error::InvalidInput { .. }
+        ));
+    }
+
+    // 2. Cross-query reuse (Query B on the same pool_a, or Query C on pool_c) must be rejected
+    //    across document, ranked, and window entry points.
+    for cand in [&prepared_a, &prepared_a_injected] {
+        for (other_idx, other_pool, other_mem) in [
+            (&admitted_b, &pool_a, &memory_b),
+            (&admitted_c, &pool_c, &memory_c),
+        ] {
+            assert!(matches!(
+                other_idx
+                    .bm25_search_prepared_documents_with_memory(
+                        cand.clone(),
+                        params.clone(),
+                        Operator::Or,
+                        Arc::new(NoFilter),
+                        Arc::new(NoOpMetricsCollector),
+                        None,
+                        Some(other_mem.clone()),
+                    )
+                    .await
+                    .unwrap_err(),
+                lance_core::Error::InvalidInput { .. }
+            ));
+            assert!(matches!(
+                other_idx
+                    .bm25_search_prepared_after_with_memory(
+                        cand.clone(),
+                        params.clone(),
+                        Operator::Or,
+                        Arc::new(NoFilter),
+                        Arc::new(NoOpMetricsCollector),
+                        None,
+                        1.0,
+                        None,
+                        Some(other_pool.clone()),
+                        Some(other_mem.clone()),
+                    )
+                    .await
+                    .unwrap_err(),
+                lance_core::Error::InvalidInput { .. }
+            ));
+            assert!(matches!(
+                other_idx
+                    .bm25_score_window_admitted(
+                        cand,
+                        &FtsSearchParams::new(),
+                        Operator::Or,
+                        1.0,
+                        0..3,
+                        &RowAddrMask::all_rows(),
+                        Arc::new(NoOpMetricsCollector),
+                        other_pool.clone(),
+                        other_mem.clone(),
+                    )
+                    .await
+                    .unwrap_err(),
+                lance_core::Error::InvalidInput { .. }
+            ));
+        }
+    }
+
+    // 3. Replaying an ordinary/unadmitted PreparedBm25Query on an admitted reader must be rejected.
+    assert!(matches!(
+        admitted_a
+            .bm25_search_prepared_documents_with_memory(
+                ordinary_prepared.clone(),
+                params.clone(),
+                Operator::Or,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                None,
+                Some(memory_a.clone()),
+            )
+            .await
+            .unwrap_err(),
+        lance_core::Error::InvalidInput { .. }
+    ));
+    assert!(matches!(
+        admitted_a
+            .bm25_search_prepared_after_with_memory(
+                ordinary_prepared.clone(),
+                params.clone(),
+                Operator::Or,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                None,
+                1.0,
+                None,
+                Some(pool_a.clone()),
+                Some(memory_a.clone()),
+            )
+            .await
+            .unwrap_err(),
+        lance_core::Error::InvalidInput { .. }
+    ));
+    assert!(matches!(
+        admitted_a
+            .bm25_score_window_admitted(
+                &ordinary_prepared,
+                &FtsSearchParams::new(),
+                Operator::Or,
+                1.0,
+                0..3,
+                &RowAddrMask::all_rows(),
+                Arc::new(NoOpMetricsCollector),
+                pool_a.clone(),
+                memory_a.clone(),
+            )
+            .await
+            .unwrap_err(),
+        lance_core::Error::InvalidInput { .. }
+    ));
+
+    // 4. Matching Query A reader + memory + pool succeeds on document, window, and ranked paths.
+    for cand in [&prepared_a, &prepared_a_injected] {
+        let docs = admitted_a
+            .bm25_search_prepared_documents_with_memory(
+                cand.clone(),
+                params.clone(),
+                Operator::Or,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                None,
+                Some(memory_a.clone()),
+            )
+            .await?;
+        assert_eq!(docs.rows.len(), 3);
+        let win = admitted_a
+            .bm25_score_window_admitted(
+                cand,
+                &FtsSearchParams::new(),
+                Operator::Or,
+                1.0,
+                0..3,
+                &RowAddrMask::all_rows(),
+                Arc::new(NoOpMetricsCollector),
+                pool_a.clone(),
+                memory_a.clone(),
+            )
+            .await?;
+        assert_eq!(win.rows.len(), 3);
+        let ranked = admitted_a
+            .bm25_search_prepared_after_with_memory(
+                cand.clone(),
+                params.clone(),
+                Operator::Or,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                None,
+                1.0,
+                None,
+                Some(pool_a.clone()),
+                Some(memory_a.clone()),
+            )
+            .await?;
+        assert_eq!(ranked.rows.len(), 3);
+    }
+
+    drop((
+        prepared_a,
+        prepared_a_injected,
+        admitted_a,
+        admitted_b,
+        admitted_c,
+        memory_a,
+        memory_b,
+        memory_c,
+    ));
+    assert_eq!(pool_a.reserved(), 0);
+    assert_eq!(pool_c.reserved(), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn budgeted_fts_document_search_skips_selective_or_lookup_and_retains_prepared_lease_on_cancel()
+-> Result<()> {
+    use lance_file::version::ConcreteFileVersion;
+    use lance_index_core::metrics::MetricsCollector;
+
+    struct PauseInCpuScoringMetrics {
+        entered_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        proceed_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        dropped_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    }
+
+    impl MetricsCollector for PauseInCpuScoringMetrics {
+        fn record_parts_loaded(&self, _num_parts: usize) {}
+        fn record_index_loads(&self, _num_indexes: usize) {}
+        fn record_comparisons(&self, _num_comparisons: usize) {
+            if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.proceed_rx.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+        }
+    }
+
+    impl Drop for PauseInCpuScoringMetrics {
+        fn drop(&mut self) {
+            if let Some(tx) = self.dropped_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    const N: usize = 128;
+    let os = Arc::new(ObjectStore::memory());
+    let base_store = LanceIndexStore::with_format_version(
+        os,
+        object_store::path::Path::from("admitted-doc-search-selective-cancel-v22"),
+        Arc::new(LanceCache::no_cache()),
+        ConcreteFileVersion::V2_2,
+    );
+    let addrs: Vec<u64> = (0..N as u64).rev().collect();
+    let texts: Vec<String> = addrs
+        .iter()
+        .map(|&addr| {
+            if addr == 17 {
+                "alpha beta".to_owned()
+            } else {
+                "alpha other".to_owned()
+            }
+        })
+        .collect();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("text", DataType::Utf8, false),
+        Field::new(lance_core::ROW_ADDR, DataType::UInt64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from(texts)) as ArrayRef,
+            Arc::new(UInt64Array::from(addrs)) as ArrayRef,
+        ],
+    )?;
+    let stream = Box::pin(RecordBatchStreamAdapter::new(
+        schema,
+        stream::once(async move { Ok(batch) }),
+    ));
+    InvertedIndexBuilder::new(
+        InvertedIndexParams::default()
+            .with_position(true)
+            .num_workers(1),
+    )
+    .update(stream, &base_store, None)
+    .await?;
+
+    let cache = LanceCache::no_cache();
+    let ordinary = InvertedIndex::load(Arc::new(base_store.clone()), None, &cache).await?;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+    let admitted = InvertedIndex::load(
+        Arc::new(base_store.with_payload_read_budget(memory.clone())),
+        None,
+        &cache,
+    )
+    .await?;
+    let open_reserved = pool.reserved();
+
+    let params = Arc::new(FtsSearchParams::new().with_limit(Some(10)));
+    let tokens = Tokens::new(vec!["alpha".to_owned(), "beta".to_owned()], DocType::Text);
+    let filter: Arc<dyn PreFilter> = Arc::new(MaskFilter(RowAddrMask::from_allowed(
+        RowAddrTreeMap::from_iter([5_u64, 17, 64, 100]),
+    )));
+
+    // Unprepared document search on an admitted reader must be rejected.
+    assert!(matches!(
+        admitted
+            .bm25_search_documents_with_memory(
+                Arc::new(tokens.clone()),
+                params.clone(),
+                Operator::Or,
+                filter.clone(),
+                Arc::new(NoOpMetricsCollector),
+                None,
+                None,
+                Some(memory.clone()),
+            )
+            .await
+            .unwrap_err(),
+        lance_core::Error::Backpressure { .. }
+    ));
+
+    // 1. Selective OR on unordered addresses builds the reverse lookup on ordinary readers,
+    //    but skips unaccounted reverse-lookup materialization on admitted readers while
+    //    returning identical scored rows.
+    let ordinary_prepared = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query_with_operator(
+            std::slice::from_ref(&ordinary),
+            tokens.clone(),
+            &params,
+            Operator::Or,
+            None,
+            None,
+        )
+        .await?,
+    );
+    let ordinary_docs = ordinary
+        .bm25_search_prepared_documents(
+            ordinary_prepared,
+            params.clone(),
+            Operator::Or,
+            filter.clone(),
+            Arc::new(NoOpMetricsCollector),
+        )
+        .await?;
+    assert!(
+        ordinary.partitions[0]
+            .docs
+            .prewarm_status()
+            .reverse_lookup_ready
+    );
+
+    let admitted_prepared = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query_with_operator(
+            std::slice::from_ref(&admitted),
+            tokens.clone(),
+            &params,
+            Operator::Or,
+            None,
+            None,
+        )
+        .await?,
+    );
+    let admitted_docs = admitted
+        .bm25_search_prepared_documents_with_memory(
+            admitted_prepared,
+            params.clone(),
+            Operator::Or,
+            filter,
+            Arc::new(NoOpMetricsCollector),
+            None,
+            Some(memory.clone()),
+        )
+        .await?;
+    assert!(
+        !admitted.partitions[0]
+            .docs
+            .prewarm_status()
+            .reverse_lookup_ready,
+        "admitted selective OR document search must not build an unaccounted reverse lookup"
+    );
+    assert_eq!(admitted_docs.rows, ordinary_docs);
+    drop(admitted_docs);
+    let settled_reserved = pool.reserved();
+    assert!(settled_reserved >= open_reserved);
+
+    // 2. Cancelling `bm25_search_prepared_documents_with_memory` while CPU scoring is active
+    //    must retain `PreparedBm25Query` admission leases until the CPU closure finishes.
+    let cancel_prepared = crate::scalar::inverted::prepare_bm25_query_with_operator(
+        std::slice::from_ref(&admitted),
+        tokens,
+        &params,
+        Operator::Or,
+        None,
+        None,
+    )
+    .await?;
+    let extra_lease = memory.reservation();
+    extra_lease.try_grow(64 * 1024).unwrap();
+    let cancel_prepared = Arc::new(cancel_prepared.with_input_reservation(extra_lease));
+    let reserved_with_prepared = pool.reserved();
+    assert!(reserved_with_prepared >= settled_reserved + 64 * 1024);
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+    let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+    let pause_metrics: Arc<dyn MetricsCollector> = Arc::new(PauseInCpuScoringMetrics {
+        entered_tx: std::sync::Mutex::new(Some(entered_tx)),
+        proceed_rx: std::sync::Mutex::new(Some(proceed_rx)),
+        dropped_tx: std::sync::Mutex::new(Some(dropped_tx)),
+    });
+    let idx_task = admitted.clone();
+    let prep_task = cancel_prepared;
+    let mem_task = memory.clone();
+    let handle = tokio::spawn(async move {
+        idx_task
+            .bm25_search_prepared_documents_with_memory(
+                prep_task,
+                params,
+                Operator::Or,
+                Arc::new(NoFilter),
+                pause_metrics,
+                None,
+                Some(mem_task),
+            )
+            .await
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered_rx)
+        .await
+        .expect("CPU scoring did not enter record_comparisons")
+        .unwrap();
+    handle.abort();
+    let _ = handle.await;
+    assert!(
+        pool.reserved() >= reserved_with_prepared,
+        "cancelling document search must keep prepared query reservations ({reserved_with_prepared} B) live while CPU scoring is still running; got {} B",
+        pool.reserved()
+    );
+
+    proceed_tx.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), dropped_rx)
+        .await
+        .expect("CPU scoring closure did not finish after unblock")
+        .unwrap();
+    for _ in 0..50 {
+        if pool.reserved() == settled_reserved {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(pool.reserved(), settled_reserved);
+
+    drop((admitted, memory));
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
 }

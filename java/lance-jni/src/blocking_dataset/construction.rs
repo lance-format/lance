@@ -237,6 +237,7 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiSchema<'local>(
     max_bytes_per_file: JObject,       // Optional<Long>
     mode: JObject,                     // Optional<String>
     enable_stable_row_ids: JObject,    // Optional<Boolean>
+    enable_table_uuid: jboolean,       // Assign a UUID on creation only
     data_storage_version: JObject,     // Optional<String>
     enable_v2_manifest_paths: JObject, // Optional<Boolean>
     storage_options_obj: JObject,      // Map<String, String>
@@ -258,6 +259,7 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiSchema<'local>(
             max_bytes_per_file,
             mode,
             enable_stable_row_ids,
+            enable_table_uuid,
             data_storage_version,
             enable_v2_manifest_paths,
             storage_options_obj,
@@ -281,6 +283,7 @@ fn inner_create_with_ffi_schema<'local>(
     max_bytes_per_file: JObject,       // Optional<Long>
     mode: JObject,                     // Optional<String>
     enable_stable_row_ids: JObject,    // Optional<Boolean>
+    enable_table_uuid: jboolean,       // Assign a UUID on creation only
     data_storage_version: JObject,     // Optional<String>
     enable_v2_manifest_paths: JObject, // Optional<Boolean>
     storage_options_obj: JObject,      // Map<String, String>
@@ -304,6 +307,7 @@ fn inner_create_with_ffi_schema<'local>(
         max_bytes_per_file,
         mode,
         enable_stable_row_ids,
+        enable_table_uuid,
         data_storage_version,
         enable_v2_manifest_paths,
         storage_options_obj,
@@ -436,6 +440,7 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiStream<'local>(
     max_bytes_per_file: JObject,                   // Optional<Long>
     mode: JObject,                                 // Optional<String>
     enable_stable_row_ids: JObject,                // Optional<Boolean>
+    enable_table_uuid: jboolean,                   // Assign a UUID on creation only
     data_storage_version: JObject,                 // Optional<String>
     enable_v2_manifest_paths: JObject,             // Optional<Boolean>
     storage_options_obj: JObject,                  // Map<String, String>
@@ -460,6 +465,7 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiStream<'local>(
             max_bytes_per_file,
             mode,
             enable_stable_row_ids,
+            enable_table_uuid,
             data_storage_version,
             enable_v2_manifest_paths,
             storage_options_obj,
@@ -487,6 +493,7 @@ fn inner_create_with_ffi_stream<'local>(
     max_bytes_per_file: JObject,                // Optional<Long>
     mode: JObject,                              // Optional<String>
     enable_stable_row_ids: JObject,             // Optional<Boolean>
+    enable_table_uuid: jboolean,                // Assign a UUID on creation only
     data_storage_version: JObject,              // Optional<String>
     enable_v2_manifest_paths: JObject,          // Optional<Boolean>
     storage_options_obj: JObject,               // Map<String, String>
@@ -514,6 +521,7 @@ fn inner_create_with_ffi_stream<'local>(
         max_bytes_per_file,
         mode,
         enable_stable_row_ids,
+        enable_table_uuid,
         data_storage_version,
         enable_v2_manifest_paths,
         storage_options_obj,
@@ -590,6 +598,7 @@ fn create_dataset<'local>(
     max_bytes_per_file: JObject,
     mode: JObject,
     enable_stable_row_ids: JObject,
+    enable_table_uuid: jboolean, // Assign a UUID on creation only
     data_storage_version: JObject,
     enable_v2_manifest_paths: JObject,
     storage_options_obj: JObject,
@@ -623,6 +632,8 @@ fn create_dataset<'local>(
         &blob_pack_file_size_threshold,
         &file_write_options,
     )?;
+
+    write_params.enable_table_uuid = enable_table_uuid != 0;
 
     // Set up namespace commit handler and storage options provider if namespace is provided
     if let Some((namespace, table_id)) = namespace_info {

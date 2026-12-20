@@ -4,6 +4,7 @@
 import os
 import pickle
 import re
+import sys
 from pathlib import Path
 
 import lance
@@ -30,6 +31,7 @@ def test_bf16_value():
     val = BFloat16(1.124565)
     assert val == BFloat16(1.124565)
     assert str(val) == "1.125"
+    assert float(val) == val.as_float() == 1.125
 
     should_be_true = [
         BFloat16(1.1) > BFloat16(1.0),
@@ -132,6 +134,12 @@ def test_bf16_pandas_dataframe_ops(provide_pandas):
     table = pa.table({"x": bfloat16_array([1.0, 2.5, None, 4.0]), "i": [1, 2, 3, 4]})
     df = table.to_pandas()
 
+    pos = df["i"].to_numpy().argmax()
+    assert df["x"].iloc[pos] == BFloat16(4.0)
+    assert df["x"].iloc[np.int64(-2)] is None
+    converted = df["x"].astype("float32")
+    assert converted.dtype == np.float32
+    np.testing.assert_array_equal(converted.to_numpy(), [1.0, 2.5, np.nan, 4.0])
     assert df.head(2)["x"].tolist() == [BFloat16(1.0), BFloat16(2.5)]
     assert df.copy()["x"].tolist() == [
         BFloat16(1.0),
@@ -146,6 +154,55 @@ def test_bf16_pandas_dataframe_ops(provide_pandas):
 
     roundtrip = pa.Table.from_pandas(df[df["i"] > 1], preserve_index=False)
     assert roundtrip.column("x").combine_chunks() == bfloat16_array([2.5, None, 4.0])
+
+
+@pytest.mark.parametrize(
+    ("indexer", "expected"),
+    [
+        pytest.param([3, 1, -4, 3], [4.0, None, 1.0, 4.0], id="integer-list"),
+        pytest.param(np.array([2, 0]), [2.5, 1.0], id="integer-array"),
+        pytest.param([], [], id="empty-indexer"),
+        pytest.param([True, False, True, False], [1.0, 2.5], id="boolean-list"),
+        pytest.param(
+            pd.array([True, pd.NA, True, False], dtype="boolean"),
+            [1.0, 2.5],
+            id="nullable-boolean",
+        ),
+    ],
+)
+def test_bf16_pandas_array_indexers(indexer, expected):
+    values = pa.chunked_array([bfloat16_array([1.0, None]), bfloat16_array([2.5, 4.0])])
+    array = pa.table({"x": values}).to_pandas()["x"].array
+
+    actual = array[indexer]
+
+    assert isinstance(actual, PandasBFloat16Array)
+    assert actual.tolist() == bfloat16_array(expected).to_pylist()
+
+
+def test_bf16_pandas_to_numpy_from_table(provide_pandas):
+    from ml_dtypes import bfloat16
+
+    table = pa.table({"x": bfloat16_array([1.0, 2.5, 4.0])})
+    series = table.to_pandas()["x"]
+
+    np.testing.assert_array_equal(
+        series.to_numpy(), np.array([1.0, 2.5, 4.0], dtype=bfloat16)
+    )
+
+    with_nulls = pa.table({"x": bfloat16_array([1.0, None, 4.0])}).to_pandas()["x"]
+    assert with_nulls.to_numpy().tolist() == [bfloat16(1.0), None, bfloat16(4.0)]
+    filled = with_nulls.to_numpy(na_value=np.nan)
+    assert filled.dtype == bfloat16
+    # Compare as float32, which holds every bfloat16 value exactly: NumPy's NaN check
+    # does not treat bfloat16 NaNs as equal.
+    np.testing.assert_array_equal(
+        filled.astype(np.float32), np.array([1.0, np.nan, 4.0], dtype=np.float32)
+    )
+    np.testing.assert_array_equal(
+        with_nulls.to_numpy(dtype="float32", na_value=np.nan),
+        np.array([1.0, np.nan, 4.0], dtype=np.float32),
+    )
 
 
 def test_bf16_numpy():
@@ -170,6 +227,12 @@ def test_bf16_numpy():
     np.testing.assert_array_equal(arr_arrow.to_numpy(), expected)
 
 
+def test_float_cast_without_ml_dtypes(monkeypatch):
+    monkeypatch.setitem(sys.modules, "ml_dtypes", None)
+    values = pa.array([1.5, None, -2.0], type=pa.float64())
+    assert lance.arrow.cast(values, pa.float32()) == values.cast(pa.float32())
+
+
 def test_bf16_array_cast():
     for dt in [np.float16, np.float32, np.float64]:
         floats = pa.array(np.array([1.0, 2.0, 3.0, 4.0], dtype=dt))
@@ -180,6 +243,12 @@ def test_bf16_array_cast():
 
         casted = lance.arrow.cast(bf16_arr, floats.type)
         assert casted == floats
+        assert lance.arrow.cast(bf16_arr, str(floats.type)) == floats
+        assert lance.arrow.cast(bf16_arr, dt.__name__) == floats
+
+    bf16_arr = lance.arrow.cast(pa.array([1.0], pa.float32()), "bfloat16")
+    with pytest.raises(ValueError, match="floating"):
+        lance.arrow.cast(bf16_arr, "int32")
 
 
 def test_bf16_array_cast_with_nulls():
@@ -472,6 +541,20 @@ def test_image_to_tensor_keeps_decoded_pixels(png_uris, as_tensor_array, transpo
     assert np.array_equal(tensor_image_array.to_numpy(), pixels)
 
 
+def test_image_array_from_permuted_tensor_array():
+    pixels = np.arange(2 * 2 * 3 * 4, dtype=np.uint8).reshape((2, 2, 3, 4))
+    # A transposed array is not contiguous, so Arrow stores it with a permutation.
+    pixels = pixels.transpose(0, 2, 1, 3)
+    tensors = pa.FixedShapeTensorArray.from_numpy_ndarray(pixels)
+    assert list(tensors.type.permutation) == [1, 0, 2]
+
+    images = ImageArray.from_array(tensors)
+
+    assert isinstance(images, FixedShapeImageTensorArray)
+    assert list(images.type.shape) == [3, 2, 4]
+    assert np.array_equal(images.to_numpy(), pixels)
+
+
 def test_image_to_tensor_keeps_singleton_axis(png_uris):
     encoded_image_array = ImageURIArray.from_uris(png_uris[:2]).read_uris()
     # The stride of a singleton axis is never used, so these strides are
@@ -509,6 +592,17 @@ def test_image_to_tensor_keeps_null_images(png_uris):
             np.asarray(tensor_image_array.storage[i].values).reshape(3, 2, 4),
             expected[i],
         )
+
+
+def test_image_to_tensor_default_decoder_keeps_null_images(png_uris):
+    # read_uris keeps a null URI null, so the default decoder must accept it.
+    uris = [png_uris[0], None, png_uris[1]]
+    tensor_image_array = ImageURIArray.from_uris(uris).read_uris().to_tensor()
+
+    assert list(tensor_image_array.type.shape) == [1, 1, 4]
+    assert tensor_image_array.is_null().to_pylist() == [False, True, False]
+    pixel = [42, 42, 42, 255]
+    assert tensor_image_array.to_pylist() == [pixel, None, pixel]
 
 
 def test_roundtrip_image_tensor(tmp_path: Path):

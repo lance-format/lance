@@ -5,7 +5,7 @@
 
 use super::expiry::VersionExpiry;
 use super::inspection::{
-    is_removed_detached_version, needs_full_index_metadata, read_listed_manifest,
+    ManifestBudget, is_removed_detached_version, is_tagged_frag_reuse_index, read_listed_manifest,
 };
 use super::locations::remove_prefix;
 use super::{CleanupAction, CleanupInspection, CleanupOperation, CleanupTask, DeleteExecution};
@@ -41,6 +41,7 @@ pub(super) fn cascade_branch_task<'a>(
     ignored_manifests: super::ManifestPlan,
     delete_execution: Option<Arc<DeleteExecution>>,
     managed_scan_permits: Option<Arc<Semaphore>>,
+    manifest_budget: Option<Arc<ManifestBudget>>,
 ) -> Result<CleanupTask<'a>> {
     operation.policy.clean_referenced_branches = false;
     operation.policy.error_if_tagged_old_versions = false;
@@ -55,6 +56,7 @@ pub(super) fn cascade_branch_task<'a>(
         false,
         delete_execution,
         managed_scan_permits,
+        manifest_budget,
     )
 }
 
@@ -268,9 +270,10 @@ impl<'a> CleanupTask<'a> {
             location,
             branch_root,
             inspect_lineage,
+            None,
         )
         .await;
-        let (manifest, indexes) = match manifest_and_indexes {
+        let (manifest, indexes, _) = match manifest_and_indexes {
             Ok(manifest_and_indexes) => manifest_and_indexes,
             Err(error)
                 if !matches!(self.action, CleanupAction::DistributedScan)
@@ -315,7 +318,7 @@ impl<'a> CleanupTask<'a> {
         let mut branch_parent_map_ids: Vec<String> = Vec::new();
         let mut fri_unresolvable = false;
         for entry in indexes.iter() {
-            if needs_full_index_metadata(&entry.summary) {
+            if is_tagged_frag_reuse_index(&entry.summary) {
                 let index = entry.metadata.as_ref().ok_or_else(|| {
                     Error::internal(format!(
                         "selective index read did not decode fragment reuse entry {}",

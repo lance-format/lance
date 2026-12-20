@@ -4,7 +4,7 @@
 use std::{collections::HashSet, sync::Arc};
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::UInt64Type;
+use arrow_array::types::{UInt8Type, UInt32Type, UInt64Type};
 use arrow_array::{Array, ArrayRef, GenericListArray, OffsetSizeTrait, RecordBatch};
 use arrow_buffer::{BooleanBufferBuilder, NullBuffer};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField};
@@ -16,7 +16,7 @@ use url::Url;
 
 use crate::blob::{blob_v2_shape_error, validate_prepared_blob_array};
 use crate::session::UnregisteredExternalBlobPolicy;
-use lance_core::datatypes::BlobV2Layout;
+use lance_core::datatypes::{BlobKind, BlobV2Layout};
 use lance_core::{Error, Result};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -167,6 +167,7 @@ pub(super) fn collect_external_blob_uris(
     selected_rows: &[bool],
     field_path: &str,
     external_uris: &mut Vec<(String, String)>,
+    mut unregistered_prepared: Option<&mut Vec<(String, String)>>,
 ) -> Result<()> {
     if !arrow_field_contains_blob_v2(field) {
         return Ok(());
@@ -185,6 +186,31 @@ pub(super) fn collect_external_blob_uris(
         match BlobV2Layout::classify(struct_array.fields()) {
             Some(BlobV2Layout::Prepared) => {
                 validate_prepared_blob_array(field, array)?;
+                if let Some(unregistered) = unregistered_prepared.as_deref_mut() {
+                    let kinds = struct_array
+                        .column_by_name("kind")
+                        .expect("validated prepared Blob has kind")
+                        .as_primitive::<UInt8Type>();
+                    let blob_ids = struct_array
+                        .column_by_name("blob_id")
+                        .expect("validated prepared Blob has blob_id")
+                        .as_primitive::<UInt32Type>();
+                    let uris = struct_array
+                        .column_by_name("uri")
+                        .expect("validated prepared Blob has uri")
+                        .as_string::<i32>();
+                    for (row_idx, is_selected) in selected_rows.iter().copied().enumerate() {
+                        if !is_selected || struct_array.is_null(row_idx) {
+                            continue;
+                        }
+                        if kinds.value(row_idx) == BlobKind::External as u8
+                            && blob_ids.value(row_idx) == 0
+                        {
+                            unregistered
+                                .push((field_path.to_string(), uris.value(row_idx).to_string()));
+                        }
+                    }
+                }
                 return Ok(());
             }
             Some(BlobV2Layout::Logical) => {}
@@ -215,19 +241,19 @@ pub(super) fn collect_external_blob_uris(
             }
             let has_data = data_column.is_valid(row_idx);
             let has_uri = uri_column.is_valid(row_idx);
-            let has_position = position_column
-                .as_ref()
-                .is_some_and(|column| column.is_valid(row_idx));
-            let has_size = size_column
-                .as_ref()
-                .is_some_and(|column| column.is_valid(row_idx));
-            if has_position != has_size {
+            let position = position_column
+                .filter(|column| column.is_valid(row_idx))
+                .map(|column| column.value(row_idx));
+            let size = size_column
+                .filter(|column| column.is_valid(row_idx))
+                .map(|column| column.value(row_idx));
+            if position.is_some() != size.is_some() {
                 return Err(Error::invalid_input(format!(
                     "Blob v2 field '{}' row {row_idx} must set both `position` and `size`, or neither",
                     field_path
                 )));
             }
-            if has_position && !has_uri {
+            if position.is_some() && !has_uri {
                 return Err(Error::invalid_input(format!(
                     "Blob v2 field '{}' row {row_idx} sets `position` and `size` but `uri` is null",
                     field_path
@@ -239,15 +265,17 @@ pub(super) fn collect_external_blob_uris(
                     field_path
                 )));
             }
-            if has_size
-                && size_column
-                    .as_ref()
-                    .is_some_and(|column| column.value(row_idx) == 0)
-            {
-                return Err(Error::invalid_input(format!(
-                    "Blob v2 field '{}' row {row_idx} external range `size` must be greater than zero",
-                    field_path
-                )));
+            if let (Some(position), Some(size)) = (position, size) {
+                if size == 0 {
+                    return Err(Error::invalid_input(format!(
+                        "Blob v2 field '{field_path}' row {row_idx} external range `size` must be greater than zero"
+                    )));
+                }
+                if position.checked_add(size).is_none() {
+                    return Err(Error::invalid_input(format!(
+                        "Blob v2 field '{field_path}' row {row_idx} external range overflows u64: position={position}, size={size}"
+                    )));
+                }
             }
             if has_uri {
                 external_uris.push((
@@ -276,6 +304,7 @@ pub(super) fn collect_external_blob_uris(
                     &child_selection,
                     &child_path,
                     external_uris,
+                    unregistered_prepared.as_deref_mut(),
                 )?;
             }
         }
@@ -292,6 +321,7 @@ pub(super) fn collect_external_blob_uris(
                 &child_selection,
                 &child_path,
                 external_uris,
+                unregistered_prepared,
             )?;
         }
         ArrowDataType::LargeList(child) => {
@@ -307,6 +337,7 @@ pub(super) fn collect_external_blob_uris(
                 &child_selection,
                 &child_path,
                 external_uris,
+                unregistered_prepared,
             )?;
         }
         _ => {}
@@ -348,6 +379,7 @@ pub async fn validate_updated_external_blob_references(
         )));
     }
     let mut external_uris = Vec::new();
+    let mut unregistered_prepared = Vec::new();
     for ((field, array), selected_rows) in batch
         .schema()
         .fields()
@@ -361,7 +393,15 @@ pub async fn validate_updated_external_blob_references(
             selected_rows,
             field.name(),
             &mut external_uris,
+            Some(&mut unregistered_prepared),
         )?;
+    }
+
+    if let Some((field_path, uri)) = unregistered_prepared.into_iter().next() {
+        return Err(Error::invalid_input(format!(
+            "External blob URI '{}' in field '{}' has base_id=0 (outside registered external bases)",
+            uri, field_path
+        )));
     }
 
     let mut validated_uris = HashSet::new();

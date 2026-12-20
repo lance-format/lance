@@ -19,13 +19,15 @@ use lance_core::utils::address::RowAddress;
 use lance_core::{Error, datatypes::Schema};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::ObjectStore;
+use lance_namespace::models::{ListTableVersionsRequest, ListTableVersionsResponse, TableVersion};
 use lance_table::format::{
     DETACHED_VERSION_MASK, DeletionFile, DeletionFileType, Fragment, IndexFile, IndexMetadata,
     Manifest, ManifestBuildConfig,
 };
+use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
 use lance_table::io::commit::{
     CommitConfig, CommitError, CommitHandler, ConditionalPutCommitHandler, ManifestLocation,
-    ManifestNamingScheme, ManifestWriter, migrate_scheme_to_v2,
+    ManifestNamingScheme, ManifestWriter, migrate_scheme_to_v2, write_manifest_file_to_path,
 };
 use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
 use lance_table::system_index::frag_reuse::{
@@ -36,6 +38,8 @@ use lance_table::transaction::action::{
     FieldRef, Ref, ReserveFragmentIds, SetDeletionFile, TombstoneFieldData, UserStep,
 };
 use lance_table::transaction::{Operation, Transaction, UpdateMap, translate_config_updates};
+#[cfg(feature = "metrics")]
+use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStoreExt,
@@ -45,8 +49,10 @@ use roaring::{RoaringBitmap, RoaringTreemap};
 use uuid::Uuid;
 
 use super::{CommitHooks, CommitTransactionOptions, commit_transaction, read_transaction_file};
+use crate::namespace_manifest::LanceNamespaceExternalManifestStore;
 use crate::test_util::{test_commit_table, write_file};
-use crate::{CommitBuilder, CommitIndexHook, Table};
+use crate::{CommitBuilder, CommitIndexHook, InsertBuilder, Table, WriteMode, WriteParams};
+use publication::initial_batch;
 
 async fn append_transaction(table: &Table, name: &str, values: &[i32]) -> Transaction {
     let a = Int32Array::from_iter_values(values.iter().copied());
@@ -212,6 +218,7 @@ async fn test_catch_up_isolates_stores_with_matching_manifest_etags(
 enum InjectedConflict {
     BeforeWrite,
     AfterWrite,
+    MissingTableUuid,
     AfterWriteWithoutVerification,
     /// Report a write error and hide the manifest from verification to model
     /// a storage write that has yet to become visible.
@@ -297,6 +304,9 @@ impl CommitHandler for ConflictHandler {
         let inject_conflict = self.attempts.fetch_add(1, Ordering::Relaxed) < self.conflicts;
         if inject_conflict && matches!(self.conflict, InjectedConflict::BeforeWrite) {
             return Err(CommitError::CommitConflict);
+        }
+        if inject_conflict && matches!(self.conflict, InjectedConflict::MissingTableUuid) {
+            manifest.table_uuid = None;
         }
         let location = ConditionalPutCommitHandler
             .commit(
@@ -388,6 +398,28 @@ fn assert_conflict_log(log: &(log::Level, String), level: log::Level, prefix: &s
         elapsed.parse::<u128>().is_ok(),
         "invalid elapsed time: {log:?}"
     );
+}
+
+#[cfg(feature = "metrics")]
+fn assert_manifest_retries(recorder: &DebuggingRecorder, expected: Option<(&str, f64)>) {
+    let samples: Vec<_> = recorder
+        .snapshotter()
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, _, _, _)| key.key().name() == "lance_manifest_commit_retries")
+        .collect();
+    let Some((outcome, retries)) = expected else {
+        assert!(samples.is_empty(), "{samples:?}");
+        return;
+    };
+    let [(key, _, _, DebugValue::Histogram(values))] = samples.as_slice() else {
+        panic!("expected one manifest retry histogram, got {samples:?}");
+    };
+    let labels: Vec<_> = key.key().labels().map(|l| (l.key(), l.value())).collect();
+    assert_eq!(labels, [("outcome", outcome)]);
+    assert_eq!(values.len(), 1);
+    assert_eq!(values[0].into_inner(), retries);
 }
 
 /// Model a lazy backend with two keys per listing request.
@@ -514,6 +546,8 @@ async fn standalone_v1_commit_lists_history_once(
     });
     let table = table.checkout_version(read_version).await.unwrap();
     let transaction = append_transaction(&table, "staged.lance", &[9]).await;
+    let store = &table.state.object_store;
+    store.io_stats_incremental();
     let build_config = ManifestBuildConfig::default();
     let commit_config = CommitConfig::default();
     let mut options =
@@ -535,6 +569,9 @@ async fn standalone_v1_commit_lists_history_once(
     assert_eq!(manifest.version, 6);
     assert_eq!(manifest.fragments.len(), 7);
     assert_eq!(location.naming_scheme, ManifestNamingScheme::V1);
+    // Numbered V1 checkout lacks an ETag. Only catch-up needs a manifest read.
+    let stats = store.io_stats_incremental();
+    lance_io::assert_io_eq!(stats, read_iops, 1 + u64::from(read_version < 5));
     assert_eq!(
         pages.load(Ordering::Relaxed),
         3,
@@ -543,29 +580,57 @@ async fn standalone_v1_commit_lists_history_once(
 }
 
 #[rstest::rstest]
+#[case::missing_reader(false, false)]
+#[case::conditional_missing_reader(true, false)]
+#[case::conditional_write_override(true, true)]
 #[tokio::test]
-async fn standalone_managed_writer_requires_its_catalog_reader(
-    #[values(false, true)] pinned: bool,
+async fn standalone_managed_commit_checks_catalog_bindings(
+    #[case] pinned: bool,
+    #[case] managed_reader: bool,
 ) {
-    use crate::namespace_manifest::LanceNamespaceExternalManifestStore;
-    use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
-
     #[derive(Debug)]
-    struct Catalog;
+    struct Catalog(Option<TableVersion>);
     #[lance_derive::async_trait]
     impl lance_namespace::LanceNamespace for Catalog {
         fn namespace_id(&self) -> String {
             "test".into()
         }
+
+        async fn list_table_versions(
+            &self,
+            _: ListTableVersionsRequest,
+        ) -> lance_core::Result<ListTableVersionsResponse> {
+            let version = self
+                .0
+                .clone()
+                .ok_or_else(|| Error::io("write-side lookup failed"))?;
+            Ok(ListTableVersionsResponse::new(vec![version]))
+        }
     }
 
-    let table = test_commit_table(2, 1).await;
-    let handler = ExternalManifestCommitHandler {
+    let mut table = if managed_reader {
+        v1_manifest_history().await
+    } else {
+        test_commit_table(2, 1).await
+    };
+    let handler = |version| ExternalManifestCommitHandler {
         external_manifest_store: Arc::new(LanceNamespaceExternalManifestStore::new(
-            Arc::new(Catalog),
+            Arc::new(Catalog(version)),
             vec!["t".to_string()],
             table.state.base.clone(),
         )),
+    };
+    let writer = handler(None);
+    let expected = if managed_reader {
+        let head = table.manifest_location();
+        table.state.commit_handler = Arc::new(handler(Some(TableVersion::new(
+            head.version as i64,
+            head.path.to_string(),
+        ))));
+        // A different writer must resolve its own V1 publication scheme.
+        "write-side lookup failed"
+    } else {
+        "managed commit requires a catalog reader"
     };
     let transaction = append_transaction(&table, "extra.lance", &[3]).await;
     let build = ManifestBuildConfig::default();
@@ -576,18 +641,14 @@ async fn standalone_managed_writer_requires_its_catalog_reader(
     let err = commit_transaction(
         &table,
         &table.state.object_store,
-        &handler,
+        &writer,
         &transaction,
         options,
         CommitHooks::default(),
     )
     .await
     .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("managed commit requires a catalog reader"),
-        "{err}"
-    );
+    assert!(err.to_string().contains(expected), "{err}");
 }
 
 #[rstest::rstest]
@@ -683,6 +744,104 @@ async fn standalone_strict_overwrite_after_migration_with_pruned_history() {
     );
 }
 
+enum CommitCase {
+    Append,
+    Conditional,
+    ConditionalUuidRemoved,
+    ConditionalUuidAdded,
+}
+
+#[rstest::rstest]
+#[case::same_version(1, 1, true, CommitCase::Append)]
+#[case::rollback(2, 1, true, CommitCase::Append)]
+#[case::rebase(1, 2, true, CommitCase::Append)]
+#[case::v2_to_v1(1, 1, false, CommitCase::Append)]
+#[case::conditional(1, 1, true, CommitCase::Conditional)]
+#[case::uuid_removed(1, 1, true, CommitCase::ConditionalUuidRemoved)]
+#[case::uuid_added(1, 1, true, CommitCase::ConditionalUuidAdded)]
+#[tokio::test]
+async fn stale_writer_cannot_commit_to_recreated_table(
+    #[case] read_version: u64,
+    #[case] replacement_version: u64,
+    #[case] replacement_v2: bool,
+    #[case] case: CommitCase,
+) -> lance_core::Result<()> {
+    let mut params = WriteParams {
+        mode: WriteMode::Append,
+        enable_table_uuid: !matches!(case, CommitCase::ConditionalUuidAdded),
+        session: Some(Arc::default()),
+        ..Default::default()
+    };
+    let create = async |version, params: &WriteParams| -> lance_core::Result<Table> {
+        let insert = InsertBuilder::new("memory://").with_params(params);
+        let mut table = insert.execute(vec![initial_batch(1)]).await?;
+        if version == 2 {
+            table = insert.execute(vec![initial_batch(2)]).await?;
+        }
+        Ok(table)
+    };
+    let stale = create(read_version, &params).await?;
+    assert_eq!(stale.version_id(), read_version);
+    let transaction = InsertBuilder::new("memory://")
+        .with_params(&params)
+        .execute_uncommitted(vec![initial_batch(3)])
+        .await?;
+    let store = &stale.state.object_store;
+    store.remove_dir_all(stale.state.base.clone()).await?;
+    params.enable_table_uuid = !matches!(case, CommitCase::ConditionalUuidRemoved);
+    params.enable_v2_manifest_paths = replacement_v2;
+    let replacement = create(replacement_version, &params).await?;
+    assert_ne!(stale.manifest.table_uuid, replacement.manifest.table_uuid);
+    let mut commit = CommitBuilder::new(Arc::new(stale));
+    if !matches!(case, CommitCase::Append) {
+        commit = commit.with_expected_latest_version(read_version);
+    }
+    let error = commit.execute(transaction).await.unwrap_err();
+    let both_enabled = matches!(case, CommitCase::Append | CommitCase::Conditional);
+    if replacement_version < read_version || !replacement_v2 || !both_enabled {
+        assert!(matches!(error, Error::RefConflict { .. }), "{error}");
+    } else {
+        assert!(
+            matches!(&error, Error::DatasetNotFound { path, .. } if path == replacement.uri()),
+            "{error}"
+        );
+    }
+    assert!(error.to_string().contains("table identity"), "{error}");
+    assert_eq!(replacement.latest_version_id().await?, replacement_version);
+    Ok(())
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn append_rereads_manifest_only_on_etag_change(
+    #[values(false, true)] rewrite: bool,
+) -> lance_core::Result<()> {
+    let params = WriteParams {
+        mode: WriteMode::Append,
+        enable_table_uuid: true,
+        session: Some(Arc::default()),
+        ..Default::default()
+    };
+    let insert = InsertBuilder::new("memory://").with_params(&params);
+    let table = insert.execute(vec![initial_batch(1)]).await?;
+    let transaction = insert.execute_uncommitted(vec![initial_batch(2)]).await?;
+    let store = table.state.object_store.clone();
+    if rewrite {
+        let mut head = table.manifest.as_ref().clone();
+        let path = &table.manifest_location().path;
+        write_manifest_file_to_path(&store, &mut head, None, path, None).await?;
+    }
+
+    store.io_stats_incremental();
+    let commit = CommitBuilder::new(Arc::new(table));
+    commit.execute(transaction).await?;
+    let stats = store.io_stats_incremental();
+    let lists = stats.requests.iter().filter(|r| r.method == "list").count();
+    assert_eq!(lists, 1);
+    lance_io::assert_io_eq!(stats, read_iops, 1 + u64::from(rewrite));
+    Ok(())
+}
+
 #[tokio::test]
 async fn standalone_manifest_conflict_rebase_and_retry() {
     let initial = test_commit_table(2, 1).await;
@@ -694,7 +853,14 @@ async fn standalone_manifest_conflict_rebase_and_retry() {
         .unwrap();
     assert_eq!(competing.version_id(), 2);
 
-    let handler = Arc::new(ConflictHandler::default());
+    let handler = Arc::new(ConflictHandler {
+        conflicts: 2,
+        ..Default::default()
+    });
+    #[cfg(feature = "metrics")]
+    let recorder = DebuggingRecorder::new();
+    #[cfg(feature = "metrics")]
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let (result, logs) = capture_conflict_logs(
         CommitBuilder::new(Arc::new(initial.clone()))
             .with_commit_handler(handler.clone())
@@ -703,7 +869,9 @@ async fn standalone_manifest_conflict_rebase_and_retry() {
     )
     .await;
     let committed = result.unwrap();
-    assert_eq!(handler.attempts.load(Ordering::Relaxed), 2);
+    assert_eq!(handler.attempts.load(Ordering::Relaxed), 3);
+    #[cfg(feature = "metrics")]
+    assert_manifest_retries(&recorder, Some(("success", 2.0)));
     assert_eq!(committed.version_id(), 3);
     assert_eq!(initial.version_id(), 1);
     let reopened = crate::TableBuilder::from_uri(initial.uri())
@@ -731,11 +899,16 @@ async fn standalone_manifest_conflict_rebase_and_retry() {
     let actual = actual["a"].as_any().downcast_ref::<Int32Array>().unwrap();
     assert_eq!(actual, &Int32Array::from(vec![0, 1, 2, 3, 4]));
     if let Some(logs) = logs {
-        assert_eq!(logs.len(), 1, "{logs:?}");
+        assert_eq!(logs.len(), 2, "{logs:?}");
         assert_conflict_log(
             &logs[0],
             log::Level::Debug,
             "Manifest commit conflict retry attempts=1 versions_advanced=1 elapsed_ms=",
+        );
+        assert_conflict_log(
+            &logs[1],
+            log::Level::Debug,
+            "Manifest commit conflict retry attempts=2 versions_advanced=1 elapsed_ms=",
         );
     }
 }
@@ -748,7 +921,9 @@ async fn standalone_manifest_conflict_retry_exhaustion(#[case] timeout: bool) {
     let initial = Arc::new(test_commit_table(2, 1).await);
     let staged = append_transaction(&initial, "staged.lance", &[2]).await;
     let handler = Arc::new(ConflictHandler {
-        conflicts: 2,
+        // Exhaust the full budget of `with_max_retries(2) + 1` attempts so the
+        // resubmission still runs out of retries rather than succeeding.
+        conflicts: 3,
         ..Default::default()
     });
     let builder = CommitBuilder::new(initial.clone())
@@ -759,9 +934,22 @@ async fn standalone_manifest_conflict_retry_exhaustion(#[case] timeout: bool) {
         } else {
             Duration::from_secs(30)
         });
+    #[cfg(feature = "metrics")]
+    let recorder = DebuggingRecorder::new();
+    #[cfg(feature = "metrics")]
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let (result, logs) = capture_conflict_logs(builder.execute(staged)).await;
     let error = result.unwrap_err();
 
+    #[cfg(feature = "metrics")]
+    assert_manifest_retries(
+        &recorder,
+        Some(if timeout {
+            ("timeout", 0.0)
+        } else {
+            ("attempt_limit", 2.0)
+        }),
+    );
     assert_eq!(initial.latest_version_id().await.unwrap(), 1);
     assert_eq!(initial.count_rows().await.unwrap(), 2);
     if timeout {
@@ -790,9 +978,9 @@ async fn standalone_manifest_conflict_retry_exhaustion(#[case] timeout: bool) {
             "{error}"
         );
         assert!(error.to_string().contains("after 2 retries"), "{error}");
-        assert_eq!(handler.attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(handler.attempts.load(Ordering::Relaxed), 3);
         if let Some(logs) = logs {
-            assert_eq!(logs.len(), 2, "{logs:?}");
+            assert_eq!(logs.len(), 3, "{logs:?}");
             assert_conflict_log(
                 &logs[0],
                 log::Level::Debug,
@@ -800,11 +988,122 @@ async fn standalone_manifest_conflict_retry_exhaustion(#[case] timeout: bool) {
             );
             assert_conflict_log(
                 &logs[1],
+                log::Level::Debug,
+                "Manifest commit conflict retry attempts=2 versions_advanced=0 elapsed_ms=",
+            );
+            assert_conflict_log(
+                &logs[2],
                 log::Level::Info,
-                "Manifest commit conflict retries exhausted reason=attempt_limit attempts=2 versions_advanced=0 elapsed_ms=",
+                "Manifest commit conflict retries exhausted reason=attempt_limit attempts=3 versions_advanced=0 elapsed_ms=",
             );
         }
     }
+}
+
+// `num_retries` promises retries after the first attempt (the builder doc and
+// the sibling `execute_with_retry_and_stages` loop both read it that way), so
+// `with_max_retries(n)` buys n+1 total attempts. These tests pin that budget on
+// both commit loops. They are named so they stay outside the
+// `standalone_manifest_` child-process subset of
+// `manifest_commit_logs_in_isolated_process`.
+
+/// One injected conflict then `with_max_retries(1)` must leave exactly one
+/// retry: the commit succeeds on the second attempt.
+#[tokio::test]
+async fn max_retries_buys_retries_after_the_first_attempt() {
+    let initial = test_commit_table(2, 1).await;
+    let staged = append_transaction(&initial, "staged.lance", &[2]).await;
+    let handler = Arc::new(ConflictHandler::default());
+    #[cfg(feature = "metrics")]
+    let recorder = DebuggingRecorder::new();
+    #[cfg(feature = "metrics")]
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let committed = CommitBuilder::new(Arc::new(initial.clone()))
+        .with_commit_handler(handler.clone())
+        .with_max_retries(1)
+        .execute(staged)
+        .await
+        .unwrap();
+    assert_eq!(handler.attempts.load(Ordering::Relaxed), 2);
+    #[cfg(feature = "metrics")]
+    assert_manifest_retries(&recorder, Some(("success", 1.0)));
+    assert_eq!(committed.version_id(), 2);
+    assert_eq!(committed.count_fragments(), 2);
+}
+
+/// `num_retries == 0` keeps its strict one-attempt behavior: a single attempt,
+/// zero retries, and the exhaustion message reports zero retries performed.
+#[rstest::rstest]
+#[case::attached(false, 2)]
+#[case::detached(true, 0)]
+#[tokio::test]
+async fn zero_retries_makes_a_single_attempt(#[case] detached: bool, #[case] version: u64) {
+    let initial = test_commit_table(2, 1).await;
+    let staged = append_transaction(&initial, "staged.lance", &[2]).await;
+    let handler = Arc::new(ConflictHandler {
+        conflicts: u32::MAX,
+        ..Default::default()
+    });
+    #[cfg(feature = "metrics")]
+    let recorder = DebuggingRecorder::new();
+    #[cfg(feature = "metrics")]
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let error = CommitBuilder::new(Arc::new(initial.clone()))
+        .with_detached(detached)
+        .with_commit_handler(handler.clone())
+        .with_max_retries(0)
+        .with_retry_timeout(Duration::ZERO)
+        .execute(staged)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::CommitConflict { version: actual, .. } if actual == version),
+        "{error}"
+    );
+    assert!(error.to_string().contains("after 0 retries"), "{error}");
+    assert_eq!(handler.attempts.load(Ordering::Relaxed), 1);
+    #[cfg(feature = "metrics")]
+    assert_manifest_retries(&recorder, (!detached).then_some(("attempt_limit", 0.0)));
+}
+
+/// The detached loop's random-version collision retry shares the
+/// `num_retries` knob and must buy the same n+1 attempts: one injected
+/// conflict then one retry commits.
+#[tokio::test]
+async fn detached_num_retries_buys_retries_after_the_first_attempt() {
+    let initial = test_commit_table(2, 1).await;
+    let staged = append_transaction(&initial, "staged.lance", &[2]).await;
+    let handler = Arc::new(ConflictHandler::default());
+    let committed = CommitBuilder::new(Arc::new(initial.clone()))
+        .with_detached(true)
+        .with_commit_handler(handler.clone())
+        .with_max_retries(1)
+        .execute(staged)
+        .await
+        .unwrap();
+    assert_eq!(handler.attempts.load(Ordering::Relaxed), 2);
+    assert_eq!(committed.count_fragments(), 2);
+}
+
+/// Even with zero retries a detached commit still makes its single first
+/// attempt instead of failing before trying.
+#[tokio::test]
+async fn detached_zero_retries_makes_a_single_attempt() {
+    let initial = test_commit_table(2, 1).await;
+    let staged = append_transaction(&initial, "staged.lance", &[2]).await;
+    let handler = Arc::new(ConflictHandler {
+        conflicts: 0,
+        ..Default::default()
+    });
+    let committed = CommitBuilder::new(Arc::new(initial.clone()))
+        .with_detached(true)
+        .with_commit_handler(handler.clone())
+        .with_max_retries(0)
+        .execute(staged)
+        .await
+        .unwrap();
+    assert_eq!(handler.attempts.load(Ordering::Relaxed), 1);
+    assert_eq!(committed.count_fragments(), 2);
 }
 
 #[rstest::rstest]
@@ -824,6 +1123,10 @@ async fn standalone_manifest_commit_emits_no_conflict_retry_without_retry_decisi
         conflicts,
         ..Default::default()
     });
+    #[cfg(feature = "metrics")]
+    let recorder = DebuggingRecorder::new();
+    #[cfg(feature = "metrics")]
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let (result, logs) = capture_conflict_logs(
         CommitBuilder::new(Arc::new(initial.clone()))
             .with_commit_handler(handler.clone())
@@ -832,6 +1135,11 @@ async fn standalone_manifest_commit_emits_no_conflict_retry_without_retry_decisi
     )
     .await;
 
+    #[cfg(feature = "metrics")]
+    assert_manifest_retries(
+        &recorder,
+        Some((if result.is_ok() { "success" } else { "error" }, 0.0)),
+    );
     if matches!(conflict, InjectedConflict::AfterWriteWithoutVerification) {
         let error = result.unwrap_err();
         assert!(error.is_commit_status_unknown(), "{error}");
@@ -938,7 +1246,12 @@ async fn failed_resubmission_keeps_committed_transaction_file() {
     assert!(object_store.exists(&transaction_file).await.unwrap());
 
     let error = CommitBuilder::new(Arc::new(committed.clone()))
-        .with_commit_handler(Arc::new(ConflictHandler::default()))
+        .with_commit_handler(Arc::new(ConflictHandler {
+            // Conflict on every attempt of the `with_max_retries(1) + 1`
+            // budget so the resubmission still loses after its one retry.
+            conflicts: 2,
+            ..Default::default()
+        }))
         .with_max_retries(1)
         .execute(staged)
         .await
@@ -949,6 +1262,48 @@ async fn failed_resubmission_keeps_committed_transaction_file() {
         committed.version_id()
     );
     assert!(object_store.exists(&transaction_file).await.unwrap());
+}
+
+/// A transaction file is only written once every check on the attempt has
+/// passed, so a refused commit leaves nothing in `_transactions`.
+#[tokio::test]
+async fn refused_commit_writes_no_transaction_file() {
+    let table = test_commit_table(2, 1).await;
+    let object_store = &table.state.object_store;
+    let transactions_before = object_store
+        .read_dir(table.transactions_dir())
+        .await
+        .unwrap();
+    let transaction = append_transaction(&table, "refused.lance", &[3]).await;
+
+    // The table was not created with stable row ids, so the manifest build
+    // refuses the commit.
+    let build_config = ManifestBuildConfig::default().with_use_stable_row_ids(true);
+    let commit_config = CommitConfig::default();
+    let error = commit_transaction(
+        &table,
+        object_store,
+        table.state.commit_handler.as_ref(),
+        &transaction,
+        CommitTransactionOptions::new(
+            &build_config,
+            &commit_config,
+            table.manifest_location().naming_scheme,
+        ),
+        CommitHooks::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+
+    assert_eq!(
+        object_store
+            .read_dir(table.transactions_dir())
+            .await
+            .unwrap(),
+        transactions_before
+    );
+    assert_eq!(table.latest_version_id().await.unwrap(), table.version_id());
 }
 
 /// The same check against a transaction too large to inline, where the
@@ -981,9 +1336,12 @@ async fn failed_resubmission_keeps_spilled_transaction(#[case] is_detached: bool
         .unwrap();
     assert_eq!(recorded.uuid, staged.uuid);
 
-    // The resubmission writes its transaction file, then conclusively loses
-    // publication at a different version and cleans up its own file.
-    let handler = Arc::new(ConflictHandler::default());
+    // Inject a conflict on both attempts. The earlier committed version must
+    // still be readable through its spilled transaction file.
+    let handler = Arc::new(ConflictHandler {
+        conflicts: 2,
+        ..Default::default()
+    });
     let destination = if is_detached { &initial } else { &committed };
     let error = CommitBuilder::new(Arc::new(destination.clone()))
         .with_detached(is_detached)
@@ -994,7 +1352,7 @@ async fn failed_resubmission_keeps_spilled_transaction(#[case] is_detached: bool
         .unwrap_err();
     assert!(matches!(error, Error::CommitConflict { .. }), "{error}");
     assert!(error.to_string().contains("after 1 retries"), "{error}");
-    assert_eq!(handler.attempts.load(Ordering::Relaxed), 1);
+    assert_eq!(handler.attempts.load(Ordering::Relaxed), 2);
     assert_eq!(
         initial.latest_version_id().await.unwrap(),
         if is_detached {

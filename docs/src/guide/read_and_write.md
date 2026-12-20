@@ -290,7 +290,7 @@ dataset = lance.dataset("./alice_and_bob.lance")
 for idx in range(new_table.num_rows):
   name = new_table[0][idx].as_py()
   new_age = new_table[1][idx].as_py()
-  dataset.update({"age": new_age}, where=f"name='{name}'")
+  dataset.update({"age": str(new_age)}, where=f"name='{name}'")
 ```
 
 ## Merge Insert
@@ -750,6 +750,31 @@ Split plans for these two functions do not support `DISTINCT` or sort keys
 containing Arrow unions. Ordering the whole scan remains unsupported, and
 result groups can arrive in any order.
 
+`ARRAY_AGG` and `STRING_AGG` also require an `ORDER BY` inside the aggregate.
+For example, `STRING_AGG(tag, ',' ORDER BY ts, id)` can produce `a,b,c`
+when one worker reads `a` and `c` and another reads `b` at a timestamp
+between them. Workers send values and sort keys so the coordinator can
+merge individual rows before joining the strings. Include a unique final
+key such as `id` for a repeatable order. Memory and network usage can grow
+with every row in a group, even with small splits.
+
+`ARRAY_AGG(tag ORDER BY ts, id)` keeps null elements by default.
+Use `IGNORE NULLS` in the DataFusion expression to skip them.
+`STRING_AGG` skips nulls, keeps empty strings and requires a literal
+delimiter. A null delimiter means an empty separator. Both functions
+return null if no values remain. For these ordered functions, Substrait
+plans reject function options. Use a measure's `FILTER` to exclude rows.
+
+With `DISTINCT`, order by the value expression alone. For example,
+`STRING_AGG(DISTINCT tag, ',' ORDER BY tag DESC)` includes each non-null
+tag once across all workers. The delimiter is part of the query and
+cannot be checked against the worker batch schema.
+
+Both functions use Arrow lists with 32-bit element offsets internally.
+Split plans reject values containing Arrow unions, run-end encoded arrays,
+zero-width fixed-size binary or zero-length fixed-size lists. Sort keys
+cannot contain Arrow unions.
+
 Each worker opens the same dataset version and configures the same
 scanner. It sends every batch from `execute_aggregate_split` to the
 coordinator, which calls `merge` once for the whole plan. For example,
@@ -773,9 +798,8 @@ its fields is null. These rules also apply to single-stage scans.
 
 Use `AggregateExpr::builder().count_distinct_columns("shop", "customer", [])`
 for two columns. Pass additional columns in the last argument, for example
-`["day"]` to count distinct triples. Other distinct aggregates take one
-argument. Tuple keys cannot contain Arrow unions, `FixedSizeBinary(0)`
-or fixed-size lists of length zero.
+`["day"]` to count distinct triples. Tuple keys cannot contain Arrow
+unions, `FixedSizeBinary(0)` or fixed-size lists of length zero.
 
 As in a single scan, `DISTINCT` compares values after type conversion.
 For example, `AVG` converts integers to `Float64`, so two large integers
@@ -822,10 +846,47 @@ If pruning leaves no splits, merge an empty stream. A global `COUNT`
 returns zero, other global aggregates return NULL, and a grouped query
 returns no rows.
 
+### Aggregate scan splits in Python
+
+Pass the same serialized Substrait aggregate plan to each scanner. For
+example, given `aggregate_bytes` for a grouped average, run the workers
+locally as follows:
+
+```python
+import lance
+
+def run_query(uri, version, aggregate_bytes):
+    def open_scan():
+        ds = lance.dataset(uri, version=version)
+        return ds.scanner(substrait_aggregate=aggregate_bytes)
+
+    plan = open_scan().plan_aggregate_splits(max_rows=100_000)
+
+    def partial_batches():
+        for split in plan.splits:
+            with open_scan().execute_aggregate_split(split) as reader:
+                yield from reader
+
+    with plan.merge(partial_batches()) as result:
+        return result.read_all()
+```
+
+Keep the plan on the coordinator. To run workers remotely, send each one
+a split, the dataset URI and version, and the same scan options. Leave
+`fragment_slices` unset. Calling `to_reader()` on a sliced scan would
+finalize its local average and lose the counts needed for the global mean.
+
+Return every worker batch exactly once, for example via Arrow IPC with
+`plan.partial_schema`. Use the same Lance build on all processes. Pass a
+`pyarrow.RecordBatchReader` or an iterable of batches to `plan.merge`.
+The merge consumes and closes a supplied reader in the background. Avoid
+concurrent reads or closes. Propagate worker errors to the coordinator.
+If there are no splits, call `plan.merge([])` to get the empty-input result.
+
 ### Aggregate results across languages
 
 Single-stage scans in Python, Java and Rust share the following rules
-with distributed scans in Rust. These rules apply with or without
+with distributed scans in Python and Rust. These rules apply with or without
 an aggregate `ORDER BY`. Result schemas are unchanged.
 The `MIN` and `MAX` rules apply with or without `DISTINCT`.
 
@@ -840,6 +901,11 @@ The `MIN` and `MAX` rules apply with or without `DISTINCT`.
   without `GROUP BY`. Averaging two copies of the largest signed 64-bit
   duration returns that same duration without overflowing. The result
   keeps the input unit and truncates fractional units toward zero.
+- For decimals with a negative scale, both `AVG(x)` and `AVG(DISTINCT x)`
+  fail during planning. In Python, catch `ValueError` when calling
+  `to_reader()` or `to_table()` on a single scan. For a distributed scan,
+  catch `NotImplementedError` when calling `plan_aggregate_splits()` or
+  `execute_aggregate_split()`, before reading any batches.
 
 In Substrait plans, omit function options for `FIRST_VALUE` and `LAST_VALUE`
 to use the default `RESPECT NULLS` behavior. This also applies to single
@@ -852,6 +918,80 @@ the same result as `IGNORE NULLS` and also works for `LAST_VALUE`. Combine
 the predicate with any existing measure filter using `AND`. Filtering only
 the measure preserves other aggregates and keeps groups where every price
 is null.
+
+For ordered `ARRAY_AGG` and `STRING_AGG`, omit function options in
+Substrait plans. This also applies to single scans using Python's
+`ScannerBuilder.substrait_aggregate` or Java's
+`ScanOptions.Builder.substraitAggregate`.
+
+If your planner emits `IGNORE_NULLS` for `ARRAY_AGG(tag ORDER BY ts, id)`,
+remove the option and set `Measure.filter` to `is_not_null(tag)`.
+Combine this predicate with any existing measure filter using `AND`.
+Filtering only the measure preserves other aggregates and keeps groups
+where every tag is null.
+
+For `STRING_AGG`, simply remove `IGNORE_NULLS`. The function already
+skips null values.
+
+### Aggregate scan splits in Java
+
+Use `planAggregateSplits` on a scanner configured with a serialized
+Substrait aggregate. Omit the aggregate input or read the scanned table
+without filtering or remapping fields. For `SELECT COUNT(*) FROM source WHERE id < 1`,
+pass the plan for `SELECT COUNT(*) FROM source` and set
+`ScanOptions.Builder.filter("id < 1")`. A filter on a single measure stays
+in the Substrait plan. An embedded input filter causes
+`UnsupportedOperationException` when you call `dataset.newScan(scan)`.
+
+Pin the dataset version and send each worker its assignment, the dataset
+URI and version, and the same scan options.
+Keep the plan on the coordinator and use the same Lance build throughout.
+
+```java
+ByteBuffer aggregate = ByteBuffer.allocateDirect(planBytes.length);
+aggregate.put(planBytes).flip();
+ScanOptions scan = new ScanOptions.Builder().substraitAggregate(aggregate).build();
+SplitOptions caps = SplitOptions.builder().maxRows(100_000).build();
+
+try (LanceScanner planner = dataset.newScan(scan);
+     AggregateSplitPlan plan = planner.planAggregateSplits(caps)) {
+  ArrowReader partials = engine.openPartialReader(plan.getSplits(), plan.getPartialSchema());
+  try (ArrowReader result = plan.merge(partials)) {
+    while (result.loadNextBatch()) {
+      consume(result.getVectorSchemaRoot());
+    }
+  }
+}
+```
+
+Here `engine.openPartialReader` and `consume` are application code.
+Each worker opens the pinned version and runs the following loop.
+The application supplies `sendBatch`, for example using Arrow IPC.
+
+```java
+try (LanceScanner worker = snapshot.newScan(scan);
+     ArrowReader partials = worker.executeAggregateSplit(split)) {
+  while (partials.loadNextBatch()) {
+    sendBatch(partials.getVectorSchemaRoot());
+  }
+}
+```
+
+Leave `fragmentSlices` unset. Calling `scanBatches()` on a sliced scanner
+would finalize each worker's average and lose the counts needed for the
+global mean. Deliver every partial batch exactly once. Propagate worker
+errors and use the plan's partial schema even for a reader with no batches.
+The engine handles scheduling and retries.
+
+Once export begins, `merge` owns the input reader, even on failure. It
+can read it on a background thread. Close the result before closing the
+allocator. The result can outlive the plan.
+
+The [aggregate result rules](#aggregate-results-across-languages) also
+apply to distributed Java scans. For a decimal with a negative scale,
+both `AVG(x)` and `AVG(DISTINCT x)` fail before the first batch. Catch
+`UnsupportedOperationException` when calling `scanBatches()`,
+`planAggregateSplits()` or `executeAggregateSplit()`.
 
 ### Count matches while reading a page in Rust
 
@@ -958,7 +1098,9 @@ A plain number in a comparison, `BETWEEN` or `IN` with a decimal column, such as
 `decimal_col < 0.055`, is compared exactly with the digits as written; it is not
 rounded to the column's scale or converted to a float. A number whose digits as
 written do not fit a 256-bit decimal, such as `1e-80` or `1e200`, is not
-supported.
+supported. Arithmetic on plain numbers, such as `decimal_col > 0.1 + 0.2`, is
+evaluated in floating point first and then compared as the shortest decimal
+that rounds to the result.
 
 For timestamp columns, the precision can be specified as a number in the type
 parameter. Microsecond precision (6) is the default.
@@ -1206,7 +1348,9 @@ Data files can be rewritten so there are fewer files. When passing a
 `target_rows_per_fragment` to `dataset.optimize.compact_files(...)`,
 Lance will skip any fragments that are already above that row count, and rewrite
 others. Fragments will be merged according to their fragment ids, so the inherent
-ordering of the data will be preserved.
+ordering of the data will be preserved. See [Compaction Algorithm](compaction.md)
+for details on candidate selection, boundary splitting, source budgets, and
+re-encode vs. binary copy execution.
 
 !!! note
 
@@ -1590,10 +1734,10 @@ ds.update_config({
 
 !!! warning
 
-    Auto cleanup runs as part of the commit path. If your writer does not have
-    delete permissions, or you are doing high-frequency writes where the extra
-    latency matters, pass `skip_auto_cleanup=True` to `write_dataset` to skip it
-    on a per-write basis.
+    The Python `lance.write_dataset` API has no per-write option to skip
+    automatic cleanup. If cleanup should run outside your write path, use
+    `ds.optimize.disable_auto_cleanup()` to turn it off for the dataset and
+    [run cleanup separately](#other-cleanup-strategies).
 
 ### Other cleanup strategies
 

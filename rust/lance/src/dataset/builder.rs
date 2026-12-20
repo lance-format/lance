@@ -21,6 +21,24 @@ use url::Url;
 
 use super::{DEFAULT_INDEX_CACHE_SIZE, DEFAULT_METADATA_CACHE_SIZE, ReadParams, WriteParams};
 use crate::{Dataset, Result, session::Session};
+use lance_index::scalar::inverted::FtsSearchMemory;
+
+/// Own a cold-open pinned dataset and the memory reserved for its manifest.
+#[doc(hidden)]
+pub struct AdmittedFtsDataset {
+    dataset: Dataset,
+    memory: Arc<FtsSearchMemory>,
+}
+
+impl AdmittedFtsDataset {
+    pub fn dataset(&self) -> &Dataset {
+        &self.dataset
+    }
+
+    pub fn memory(&self) -> &Arc<FtsSearchMemory> {
+        &self.memory
+    }
+}
 
 /// Configure and open a dataset snapshot.
 #[derive(Clone)]
@@ -451,6 +469,31 @@ impl DatasetBuilder {
             .load_with_session(session.table_session.clone())
             .await?;
         Ok(Dataset::from_table(table, session))
+    }
+
+    /// Open an explicit pinned generation without reading unadmitted index or
+    /// schema sections. Keep the returned binding through cursor scoring.
+    #[doc(hidden)]
+    pub async fn load_admitted_fts_snapshot(
+        self,
+        expected_etag: &str,
+        memory: Arc<FtsSearchMemory>,
+    ) -> Result<AdmittedFtsDataset> {
+        let session = self
+            .session
+            .unwrap_or_else(|| Arc::new(Session::new(0, 0, Default::default())));
+        let table = self
+            .table
+            .load_admitted_fts_snapshot(
+                session.table_session.clone(),
+                expected_etag,
+                memory.as_ref(),
+            )
+            .await?;
+        Ok(AdmittedFtsDataset {
+            dataset: Dataset::from_table(table, session),
+            memory,
+        })
     }
 
     /// Open a snapshot using an already resolved store and commit handler.

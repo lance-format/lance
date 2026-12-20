@@ -607,6 +607,42 @@ def test_lsm_scanner_json_column(tmp_path):
     assert scanner().count_rows() == 2
 
 
+def test_shard_writer_flush_publishes_pending_writes(tmp_path):
+    ds = _mem_wal_dataset(tmp_path)
+    ds.initialize_mem_wal()
+
+    def read_latest():
+        return LsmScanner.latest(lance.dataset(ds.uri)).to_table().sort_by("id")
+
+    with ds.mem_wal_writer(
+        str(uuid.uuid4()), durable_write=True, max_wal_buffer_size=1
+    ) as writer:
+        base = _lookup_table([1, 2, 3], "base")
+        batch = _lookup_table([4, 5], "first")
+        writer.put(batch)
+        expected = pa.concat_tables([base, batch])
+        assert writer.lsm_scanner().to_table().sort_by("id") == expected
+        assert read_latest() == base
+
+        writer.flush()
+        assert read_latest() == expected
+        assert len(ds.mem_wal_shard_snapshots()[0].sstables) == 1
+        writer.flush()
+        assert len(ds.mem_wal_shard_snapshots()[0].sstables) == 1
+
+        writer.delete(pa.table({"id": [4]}))
+        writer.put(_lookup_table([5, 6], "second"))
+        assert read_latest() == expected
+        writer.flush()
+        assert read_latest() == pa.concat_tables(
+            [base, _lookup_table([5, 6], "second")]
+        )
+        assert ds.count_rows() == len(base)
+
+    with pytest.raises(OSError, match="already closed"):
+        writer.flush()
+
+
 def test_shard_writer_lsm_scanner_includes_own_sstables(tmp_path):
     ds_path = str(tmp_path / "base")
     shard_id = str(uuid.uuid4())
@@ -1350,6 +1386,7 @@ def test_initialize_mem_wal_writer_config_defaults(tmp_path):
     ds = _mem_wal_dataset(tmp_path)
     ds.initialize_mem_wal(
         durable_write=False,
+        max_memtable_rows=1,
         max_memtable_size=8 * 1024 * 1024,
         max_wal_flush_interval_ms=250,
     )
@@ -1361,6 +1398,21 @@ def test_initialize_mem_wal_writer_config_defaults(tmp_path):
     assert defaults["max_wal_flush_interval_ms"] == "250"
     # Every ShardWriterConfig tunable is recorded once any default is set.
     assert "enable_memtable" in defaults
+
+    reopened = lance.dataset(tmp_path / "ds")
+    shard_id = str(uuid.uuid4())
+    batch = _lookup_table([4, 5], "new").to_batches()[0]
+    with reopened.mem_wal_writer(shard_id, durable_write=True) as writer:
+        with pytest.raises(OSError, match="exceeds max_memtable_rows=1"):
+            writer.put(batch)
+        with pytest.raises(
+            OSError, match="max_memtable_batches must be greater than zero"
+        ):
+            reopened.mem_wal_writer(shard_id, max_memtable_batches=0)
+        writer.put(_lookup_table([6], "incumbent").to_batches()[0])
+        writer.flush()
+    with reopened.mem_wal_writer(shard_id, max_memtable_rows=100_000) as writer:
+        writer.put(batch)
 
 
 def test_initialize_mem_wal_no_writer_config_defaults_when_unset(tmp_path):
@@ -1444,6 +1496,15 @@ def _fenced_writer(tmp_path):
     fenced.put(_lookup_table([1], "input"))
     # A second writer on the same shard fences the first one.
     return fenced, ds.mem_wal_writer(shard_id)
+
+
+def test_shard_writer_flush_reports_fencing(tmp_path):
+    fenced, successor = _fenced_writer(tmp_path)
+    with successor:
+        with pytest.raises(OSError, match="Writer fenced"):
+            fenced.flush()
+        with pytest.raises(OSError, match="Writer fenced"):
+            fenced.close()
 
 
 @pytest.mark.parametrize(
