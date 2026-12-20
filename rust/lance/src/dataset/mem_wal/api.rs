@@ -41,6 +41,7 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use arrow_schema::{DataType, Schema as ArrowSchema};
 use futures::{StreamExt, TryStreamExt, stream};
@@ -73,7 +74,10 @@ use super::scanner::sstable_cache::open_sstable;
 use super::scanner::{DatasetCache, ShardSnapshot, SsTableWarmer};
 use super::schema_with_tombstone;
 use super::util::{derived_store_params, generate_mem_wal_dir_id, mem_wal_path, sstable_uri};
-use super::write::{BackpressureController, ShardWriter, WriterSchema};
+use super::write::{
+    BLOB_UPLOAD_DEADLINE_KEY, BackpressureController, MAX_IN_FLIGHT_WAL_PUTS_KEY, ShardWriter,
+    WriterSchema, blob_table_settings, encode_millis,
+};
 use super::{FreezeFence, ShardWriterConfig, WriterOptions};
 
 /// Spec id of the sole sharding spec installed by [`InitializeMemWalBuilder`].
@@ -264,6 +268,28 @@ impl<'a> InitializeMemWalBuilder<'a> {
     )]
     pub fn writer_config_defaults(self, config: ShardWriterConfig) -> Self {
         self.writer_defaults(config.into())
+    }
+
+    /// How long a Blob v2 payload may stay outside the WAL; see
+    /// [`ShardWriterConfig::blob_upload_deadline`]. Base-table cleanup reads it
+    /// too, so it is a table setting no writer can override.
+    pub fn blob_upload_deadline(mut self, deadline: Duration) -> Self {
+        self.writer_config_defaults.insert(
+            BLOB_UPLOAD_DEADLINE_KEY.into(),
+            encode_millis(BLOB_UPLOAD_DEADLINE_KEY, deadline),
+        );
+        self
+    }
+
+    /// WAL PUTs each writer keeps in flight; see
+    /// [`ShardWriterConfig::max_in_flight_wal_puts`]. Base-table cleanup reads
+    /// it too, so it is a table setting no writer can override.
+    pub fn max_in_flight_wal_puts(mut self, max_in_flight: usize) -> Self {
+        self.writer_config_defaults.insert(
+            MAX_IN_FLIGHT_WAL_PUTS_KEY.into(),
+            Ok(max_in_flight.to_string()),
+        );
+        self
     }
 
     /// Record a single arbitrary writer-configuration default.
@@ -667,6 +693,10 @@ async fn prepare_shard_writer(
     mut config: ShardWriterConfig,
 ) -> Result<(ShardWriterConfig, Vec<MemIndexSpec>)> {
     config.shard_spec_id = resolve_writer_shard_spec_id(&details, config.shard_spec_id)?;
+    // Cleanup takes its margin and WAL look-ahead from the table, so a writer
+    // uses the table's values whatever its caller configured.
+    (config.blob_upload_deadline, config.max_in_flight_wal_puts) =
+        blob_table_settings(&details.writer_config_defaults)?;
     let index_specs =
         maintained_index_specs(dataset, &details, &config, IndexResolution::Open).await?;
     config.dir_id = details.dir_id;
@@ -1581,6 +1611,9 @@ mod tests {
     #[case::zero_rows("max_memtable_rows", "0", "max_memtable_rows")]
     #[case::zero_size("max_memtable_size", "0", "max_memtable_size")]
     #[case::invalid_hnsw("hnsw.vec.idx.num_edges", "0", "vec.idx")]
+    #[case::short_blob_deadline("blob_upload_deadline_ms", "200", "blob_upload_deadline")]
+    #[case::no_puts_in_flight("max_in_flight_wal_puts", "0", "max_in_flight_wal_puts")]
+    #[case::too_many_puts_in_flight("max_in_flight_wal_puts", "5", "max_in_flight_wal_puts")]
     #[tokio::test]
     async fn invalid_writer_defaults_fail_before_commit(
         #[case] key: &str,
@@ -1598,6 +1631,34 @@ mod tests {
         assert!(matches!(err, Error::InvalidInput { .. }));
         assert!(err.to_string().contains(expected), "{err}");
         assert_eq!(dataset.latest_version_id().await.unwrap(), version);
+    }
+
+    /// Cleanup reads these from the table, so a writer opened with its own
+    /// config still uses the table's. Sophon opens writers this way.
+    #[allow(deprecated)]
+    #[tokio::test]
+    async fn writer_takes_blob_settings_from_the_table() {
+        let tmp = tempfile::tempdir().unwrap();
+        let uri = format!("{}/base", tmp.path().to_str().unwrap());
+        let mut dataset = id_v_dataset(&uri, &[1]).await;
+        dataset
+            .initialize_mem_wal()
+            .unsharded()
+            .blob_upload_deadline(Duration::from_secs(60))
+            .max_in_flight_wal_puts(2)
+            .execute()
+            .await
+            .unwrap();
+        let shard_id = Uuid::new_v4();
+        let mut config = ShardWriterConfig::new(shard_id);
+        config.blob_upload_deadline = Duration::from_secs(600);
+        let writer = dataset.mem_wal_writer(shard_id, config).await.unwrap();
+        assert_eq!(
+            writer.config().blob_upload_deadline,
+            Duration::from_secs(60)
+        );
+        assert_eq!(writer.config().max_in_flight_wal_puts, 2);
+        writer.close().await.unwrap();
     }
 
     #[tokio::test]

@@ -61,9 +61,9 @@ pub mod util;
 mod wal;
 pub mod write;
 
+pub(crate) use wal::{EntryStamp, read_entry_stamp};
 #[cfg(test)]
-pub(crate) use wal::OLDEST_WRITE_MILLIS_KEY;
-pub(crate) use wal::read_entry_oldest_write_millis;
+pub(crate) use wal::{FENCE_SENTINEL_KEY, OLDEST_WRITE_MILLIS_KEY};
 
 use std::sync::Arc;
 
@@ -236,9 +236,9 @@ pub use wal::{
     WalFlushResult, WalFlusher, WalReadEntry, WalTailer, fence_shard,
 };
 pub use write::FreezeFence;
-pub use write::MAX_WAL_FLUSH_INTERVAL;
 pub use write::ShardWriter;
 pub use write::WriteResult;
+pub use write::{DEFAULT_BLOB_UPLOAD_DEADLINE, MAX_WAL_FLUSH_INTERVAL};
 pub use write::{ShardWriterConfig, WriterOptions};
 
 #[cfg(test)]

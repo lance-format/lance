@@ -1498,6 +1498,11 @@ impl WalAppender {
     ///   so no out-of-order slot can silently skip or collide.
     /// - Lost-ack recovery (`AlreadyExists` after a retryable `Other` error)
     ///   verifies exact byte equality + `verify_writer_epoch` before succeeding.
+    /// - The entry must be durable by `deadline_millis` (wall clock): each
+    ///   attempt times out then, and none starts after it. The writer poisons
+    ///   instead, since base-table cleanup may delete the entry's Blob v2
+    ///   payloads after it. A PUT the store commits after its timeout is not
+    ///   covered.
     pub(crate) async fn put_encoded_at_position(
         &self,
         mut pos: u64,
@@ -1505,6 +1510,7 @@ impl WalAppender {
         num_batches: usize,
         num_rows: usize,
         allow_conflict_advance: bool,
+        deadline_millis: Option<i64>,
     ) -> Result<WalAppendResult> {
         let wal_bytes = wal_data.len();
         let position_overflow =
@@ -1512,9 +1518,34 @@ impl WalAppender {
 
         let mut conflicts = 0;
         let mut io_attempts = 0;
+        let missed_deadline = |pos: u64, io_attempts: usize| {
+            Error::writer_poisoned(format!(
+                "WAL entry for shard {} at position {pos} missed its Blob v2 upload deadline \
+                 after {io_attempts} retries; its payloads may be collected, reopen to replay",
+                self.shard_id
+            ))
+        };
         loop {
+            let time_left = match deadline_millis {
+                Some(deadline) => {
+                    let left = deadline
+                        .saturating_sub(crate::utils::temporal::utc_now().timestamp_millis());
+                    if left <= 0 {
+                        return Err(missed_deadline(pos, io_attempts));
+                    }
+                    Some(Duration::from_millis(left.unsigned_abs()))
+                }
+                None => None,
+            };
             let path = self.wal_entry_path(pos);
-            match atomic_put(self.object_store.as_ref(), &path, wal_data.clone()).await {
+            let put = atomic_put(self.object_store.as_ref(), &path, wal_data.clone());
+            let outcome = match time_left {
+                Some(left) => tokio::time::timeout(left, put)
+                    .await
+                    .map_err(|_| missed_deadline(pos, io_attempts))?,
+                None => put.await,
+            };
+            match outcome {
                 Ok(()) => break,
                 Err(AtomicPutError::AlreadyExists) if io_attempts > 0 => {
                     let matches = self.wal_entry_matches(&path, &wal_data).await;
@@ -2540,12 +2571,24 @@ fn entry_oldest_write_millis(
         .transpose()
 }
 
-/// Read only the schema header of a serialized WAL entry and return its
-/// [`OLDEST_WRITE_MILLIS_KEY`].
-pub fn read_entry_oldest_write_millis(bytes: Bytes) -> Result<Option<i64>> {
+/// What a WAL entry's schema header says about the payloads it references.
+#[derive(Debug, PartialEq, Eq)]
+pub enum EntryStamp {
+    /// A fence sentinel: no batches, so no payloads and no stamp.
+    Sentinel,
+    /// A data entry and its [`OLDEST_WRITE_MILLIS_KEY`], if it has one.
+    Data(Option<i64>),
+}
+
+/// Read only the schema header of a serialized WAL entry.
+pub fn read_entry_stamp(bytes: Bytes) -> Result<EntryStamp> {
     let reader = StreamReader::try_new(Cursor::new(bytes), None)
         .map_err(|e| Error::io(format!("failed to open WAL IPC stream reader: {}", e)))?;
-    entry_oldest_write_millis(reader.schema().metadata())
+    let schema = reader.schema();
+    if schema.metadata().contains_key(FENCE_SENTINEL_KEY) {
+        return Ok(EntryStamp::Sentinel);
+    }
+    entry_oldest_write_millis(schema.metadata()).map(EntryStamp::Data)
 }
 
 enum AtomicPutError {
@@ -3825,8 +3868,13 @@ mod tests {
         assert_eq!(decoded.generation, Some(4));
         assert_eq!(decoded.oldest_write_millis, Some(1_234));
         assert_eq!(
-            read_entry_oldest_write_millis(bytes.into()).unwrap(),
-            Some(1_234)
+            read_entry_stamp(bytes.into()).unwrap(),
+            EntryStamp::Data(Some(1_234))
+        );
+        let sentinel = serialize_fence_sentinel(7).unwrap();
+        assert_eq!(
+            read_entry_stamp(sentinel.into()).unwrap(),
+            EntryStamp::Sentinel
         );
     }
 }

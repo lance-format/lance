@@ -18,11 +18,21 @@ use crate::dataset::mem_wal::hnsw::BuildParams;
 use crate::dataset::mem_wal::index::{MemIndexPlugin, MemIndexRegistry, mem_wal_hnsw_default};
 use crate::dataset::mem_wal::observer::WalObserver;
 use crate::dataset::mem_wal::scanner::SsTableWarmer;
+use crate::dataset::mem_wal::wal::MAX_IN_FLIGHT_WAL_PUTS;
+use crate::dataset::mem_wal::wal::pipeline::DEFAULT_MAX_IN_FLIGHT_WAL_PUTS;
 use crate::session::Session;
 
 /// Upper bound on [`ShardWriterConfig::max_wal_flush_interval`], so buffered
 /// writes always reach the WAL in bounded time.
 pub const MAX_WAL_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Default for [`ShardWriterConfig::blob_upload_deadline`].
+pub const DEFAULT_BLOB_UPLOAD_DEADLINE: Duration = Duration::from_secs(5 * 60);
+
+/// Table-default keys read by writers and by base-table cleanup alike, so a
+/// writer cannot override them.
+pub const BLOB_UPLOAD_DEADLINE_KEY: &str = "blob_upload_deadline_ms";
+pub const MAX_IN_FLIGHT_WAL_PUTS_KEY: &str = "max_in_flight_wal_puts";
 
 /// Configuration for a shard writer.
 #[derive(Debug, Clone)]
@@ -75,6 +85,24 @@ pub struct ShardWriterConfig {
     /// (`Error::writer_poisoned`) and must be reopened to replay. Absorbs
     /// transient errors beyond `object_store`'s own retries. Default: 3.
     pub max_wal_persist_retries: usize,
+
+    /// How long a Blob v2 payload may stay outside the WAL. A WAL entry must
+    /// be durable this long after the oldest Blob v2 write it holds began:
+    /// writers time out its PUT and poison instead. Base-table cleanup keeps
+    /// every `_blobs/` object modified less than this long before its run.
+    ///
+    /// A table setting: see `InitializeMemWalBuilder::blob_upload_deadline`.
+    /// Opening a writer replaces any value set here with the table's.
+    /// Default: [`DEFAULT_BLOB_UPLOAD_DEADLINE`] (5 minutes).
+    pub blob_upload_deadline: Duration,
+
+    /// WAL PUTs a writer keeps in flight, at most `MAX_IN_FLIGHT_WAL_PUTS`.
+    /// Cleanup reads this many positions past a missing WAL entry.
+    ///
+    /// A table setting: see `InitializeMemWalBuilder::max_in_flight_wal_puts`.
+    /// Opening a writer replaces any value set here with the table's.
+    /// Default: 1.
+    pub max_in_flight_wal_puts: usize,
 
     /// Base backoff before the first WAL persistence retry; subsequent retries
     /// back off exponentially (capped). Default: 50ms.
@@ -264,6 +292,8 @@ impl ShardWriterConfig {
             max_wal_flush_interval: Some(Duration::from_millis(100)), // 100ms
             max_wal_persist_retries: 3,
             wal_persist_retry_base_delay: Duration::from_millis(50),
+            blob_upload_deadline: DEFAULT_BLOB_UPLOAD_DEADLINE,
+            max_in_flight_wal_puts: DEFAULT_MAX_IN_FLIGHT_WAL_PUTS,
             max_memtable_size: 256 * 1024 * 1024, // 256MB
             max_memtable_rows: 100_000,           // 100k rows
             max_memtable_batches: 8_000,          // 8k batches
@@ -305,6 +335,19 @@ impl ShardWriterConfig {
             return Err(Error::invalid_input(
                 "manifest_scan_batch_size must be greater than zero, got 0",
             ));
+        }
+        if !(1..=MAX_IN_FLIGHT_WAL_PUTS).contains(&self.max_in_flight_wal_puts) {
+            return Err(Error::invalid_input(format!(
+                "max_in_flight_wal_puts ({}) must be between 1 and {MAX_IN_FLIGHT_WAL_PUTS}",
+                self.max_in_flight_wal_puts,
+            )));
+        }
+        // A put waits up to one flush interval before its entry is encoded.
+        if self.blob_upload_deadline / 2 <= interval {
+            return Err(Error::invalid_input(format!(
+                "blob_upload_deadline ({:?}) must be more than twice max_wal_flush_interval ({interval:?})",
+                self.blob_upload_deadline,
+            )));
         }
         // The WAL-only queue also waits for usage to fall strictly below this budget.
         if self.backpressure.is_none() && self.max_unflushed_memtable_bytes == 0 {
@@ -646,7 +689,7 @@ impl WriterOptions {
     }
 }
 
-fn encode_millis(key: &str, duration: Duration) -> Result<String> {
+pub fn encode_millis(key: &str, duration: Duration) -> Result<String> {
     let millis = duration.as_millis();
     if millis > u64::MAX as u128 || !duration.subsec_nanos().is_multiple_of(1_000_000) {
         return Err(Error::invalid_input(format!(
@@ -654,6 +697,22 @@ fn encode_millis(key: &str, duration: Duration) -> Result<String> {
         )));
     }
     Ok(millis.to_string())
+}
+
+/// The table's [`ShardWriterConfig::blob_upload_deadline`] and
+/// [`ShardWriterConfig::max_in_flight_wal_puts`], as cleanup reads them.
+pub fn blob_table_settings(defaults: &HashMap<String, String>) -> Result<(Duration, usize)> {
+    let deadline = defaults
+        .get(BLOB_UPLOAD_DEADLINE_KEY)
+        .map(|value| parse_millis(BLOB_UPLOAD_DEADLINE_KEY, value))
+        .transpose()?
+        .unwrap_or(DEFAULT_BLOB_UPLOAD_DEADLINE);
+    let max_in_flight = defaults
+        .get(MAX_IN_FLIGHT_WAL_PUTS_KEY)
+        .map(|value| parse_default(MAX_IN_FLIGHT_WAL_PUTS_KEY, value))
+        .transpose()?
+        .unwrap_or(DEFAULT_MAX_IN_FLIGHT_WAL_PUTS);
+    Ok((deadline, max_in_flight))
 }
 
 fn parse_default<T: std::str::FromStr>(key: &str, value: &str) -> Result<T> {
@@ -724,6 +783,10 @@ impl ShardWriterConfig {
                     self.frozen_memtable_grace = parse_millis(key, value)?
                 }
                 "enable_memtable" => self.enable_memtable = parse_default(key, value)?,
+                BLOB_UPLOAD_DEADLINE_KEY => self.blob_upload_deadline = parse_millis(key, value)?,
+                MAX_IN_FLIGHT_WAL_PUTS_KEY => {
+                    self.max_in_flight_wal_puts = parse_default(key, value)?
+                }
                 _ => {
                     // Index names may contain dots. Leave unrelated custom keys alone.
                     let Some((index, field)) =

@@ -517,9 +517,10 @@ struct CleanupInspection {
     skip_frag_reuse_gc: bool,
     /// MemWAL `dir_id` inspected on the initiating snapshot before scanning manifests.
     inspected_mem_wal_dir_id: Option<String>,
-    /// Unverified `_blobs/` objects at or after this watermark are kept, overriding `delete_unverified`.
+    /// `_blobs/` objects at or after this watermark are kept, overriding
+    /// `delete_unverified`, and with a MemWAL index even when verified.
     mem_wal_blobs_watermark: Option<DateTime<Utc>>,
-    /// Fail-closed veto: skip unverified `_blobs/` orphan collection for this run.
+    /// Fail-closed veto: keep every `_blobs/` object for this run.
     mem_wal_skip_blobs_orphan_gc: bool,
     /// MemWAL index entry UUIDs already verified to match `inspected_mem_wal_dir_id`,
     /// avoiding repeated protobuf decodes across retained manifests.
@@ -1205,17 +1206,17 @@ impl<'a> CleanupTask<'a> {
             inspection.cached_reference_bytes = self.payload_merge.memory_budget_bytes / 4;
         }
         inspection.payloads.lock().await.config = self.payload_merge;
-        if !self.fast_path {
-            let guard = mem_wal::MemWalBlobsGuard::inspect(
-                self.dataset,
-                self.discovery_start,
-                self.unverified_min_age,
-            )
-            .await;
-            inspection.inspected_mem_wal_dir_id = guard.dir_id;
-            inspection.mem_wal_blobs_watermark = guard.watermark;
-            inspection.mem_wal_skip_blobs_orphan_gc = guard.skip_orphan_gc;
-        }
+        // The fast path needs the guard too: an expired manifest can verify a
+        // payload that a MemWAL SSTable still names.
+        let guard = mem_wal::MemWalBlobsGuard::inspect(
+            self.dataset,
+            self.discovery_start,
+            self.unverified_min_age,
+        )
+        .await;
+        inspection.inspected_mem_wal_dir_id = guard.dir_id;
+        inspection.mem_wal_blobs_watermark = guard.watermark;
+        inspection.mem_wal_skip_blobs_orphan_gc = guard.skip_orphan_gc;
         if !referenced_branches.is_empty() {
             let _phase = telemetry::PhaseTimer::start("branch_lineage");
             inspection = self

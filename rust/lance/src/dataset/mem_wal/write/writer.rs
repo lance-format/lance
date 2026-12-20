@@ -56,7 +56,7 @@ use crate::dataset::mem_wal::reconcile::without_field_ids;
 use crate::dataset::mem_wal::scanner::InMemoryMemTableRef;
 use crate::dataset::mem_wal::util::{MEM_WAL_BLOB_BASE_ID, WatchableOnceCell};
 use crate::dataset::mem_wal::wal::pipeline::{
-    DEFAULT_MAX_IN_FLIGHT_WAL_PUTS, WalFlushLoop, WalPipelineConfig, WalPipelineMemoryBudget,
+    WalFlushLoop, WalPipelineConfig, WalPipelineMemoryBudget,
 };
 use crate::dataset::mem_wal::wal::{
     BatchDurableWatcher, FIRST_WAL_ENTRY_POSITION, FenceSentinelResult, TriggerIndexApply,
@@ -1413,7 +1413,7 @@ impl ShardWriter {
 
         // Background pipelined WAL flush coordinator — overlaps IPC encode with
         // bounded concurrent conditional PUTs under per-shard & global budgets.
-        let max_in_flight_puts = DEFAULT_MAX_IN_FLIGHT_WAL_PUTS;
+        let max_in_flight_puts = config.max_in_flight_wal_puts;
         let wal_loop = WalFlushLoop::new(
             wal_flusher.clone(),
             Some(state.clone()),
@@ -1422,6 +1422,7 @@ impl ShardWriter {
                 flush_interval: config.max_wal_flush_interval,
                 max_wal_buffer_size: config.max_wal_buffer_size,
                 max_in_flight_puts,
+                blob_upload_deadline: config.blob_upload_deadline,
                 fence_position,
                 initial_next_wal_position: seeded_next_position,
                 memory_budget: WalPipelineMemoryBudget::for_pipeline(
@@ -1572,7 +1573,7 @@ impl ShardWriter {
         let state = Arc::new(WalOnlyState::default());
         register_component(Component::MemWal, &state, wal_queue_bytes);
 
-        let max_in_flight_puts = DEFAULT_MAX_IN_FLIGHT_WAL_PUTS;
+        let max_in_flight_puts = config.max_in_flight_wal_puts;
         let wal_loop = WalFlushLoop::new(
             wal_flusher,
             None,
@@ -1581,6 +1582,7 @@ impl ShardWriter {
                 flush_interval: config.max_wal_flush_interval,
                 max_wal_buffer_size: config.max_wal_buffer_size,
                 max_in_flight_puts,
+                blob_upload_deadline: config.blob_upload_deadline,
                 fence_position: fence_result.map(|f| f.fence_position),
                 initial_next_wal_position: seeded_next_position,
                 memory_budget: WalPipelineMemoryBudget::for_pipeline(
@@ -1922,6 +1924,9 @@ impl ShardWriter {
             state
                 .memtable
                 .record_oldest_write_millis(write_started_millis);
+            if blob_preprocessor.is_some() || shared_blob_preprocessor {
+                batch_store.record_blob_write_millis(batch_store.len(), write_started_millis);
+            }
 
             // 2. Insert all batches into memtable atomically
             let results = match state.memtable.insert_batches_only(batches).await {

@@ -43,6 +43,7 @@
 use std::cell::UnsafeCell;
 use std::collections::HashSet;
 use std::mem::MaybeUninit;
+use std::ops::Range;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 
@@ -301,6 +302,11 @@ pub struct BatchStore {
     /// commits, so a WAL flush of any committed range can stamp its entry.
     oldest_write_millis: AtomicI64,
 
+    /// `(first batch position, write start millis)` of each put that uploaded
+    /// Blob v2 payloads, in position order. The WAL flush bounds how late it
+    /// may persist an entry by the oldest of these it holds.
+    blob_write_millis: Mutex<Vec<(usize, i64)>>,
+
     /// Generation-scoped Blob v2 writer. Durable puts reuse its current pack;
     /// the WAL path finishes it before persisting any descriptors that reference it.
     blob_preprocessor: AsyncMutex<BlobPreprocessorState>,
@@ -375,6 +381,7 @@ impl BatchStore {
             global_offset,
             generation,
             oldest_write_millis: AtomicI64::new(i64::MAX),
+            blob_write_millis: Mutex::new(Vec::new()),
             blob_preprocessor: AsyncMutex::new(BlobPreprocessorState::default()),
             last_wal_entry_position: AtomicU64::new(0),
         }
@@ -394,6 +401,29 @@ impl BatchStore {
     pub(crate) fn record_oldest_write_millis(&self, ts_millis: i64) {
         self.oldest_write_millis
             .fetch_min(ts_millis, Ordering::SeqCst);
+    }
+
+    /// Record that the put whose batches will start at `position` began
+    /// uploading Blob v2 payloads at `ts_millis`. Called before the insert; a
+    /// failed insert leaves the position to the next put, which replaces it.
+    pub(crate) fn record_blob_write_millis(&self, position: usize, ts_millis: i64) {
+        let mut writes = self.blob_write_millis.lock().unwrap();
+        match writes.last_mut() {
+            Some(last) if last.0 >= position => *last = (position, ts_millis),
+            _ => writes.push((position, ts_millis)),
+        }
+    }
+
+    /// Earliest start of a put with batches in `positions` that uploaded Blob
+    /// v2 payloads.
+    pub(crate) fn oldest_blob_write_millis(&self, positions: Range<usize>) -> Option<i64> {
+        let writes = self.blob_write_millis.lock().unwrap();
+        let start = writes.partition_point(|(pos, _)| *pos < positions.start);
+        writes[start..]
+            .iter()
+            .take_while(|(pos, _)| *pos < positions.end)
+            .map(|(_, ts)| *ts)
+            .min()
     }
 
     fn record_write_now(&self) {
@@ -1119,6 +1149,20 @@ mod tests {
             ],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn oldest_blob_write_covers_only_puts_in_range() {
+        let store = BatchStore::with_capacity(10);
+        store.record_blob_write_millis(0, 300);
+        // A failed insert leaves position 2 to the next put.
+        store.record_blob_write_millis(2, 100);
+        store.record_blob_write_millis(2, 200);
+        store.record_blob_write_millis(5, 50);
+        assert_eq!(store.oldest_blob_write_millis(0..2), Some(300));
+        assert_eq!(store.oldest_blob_write_millis(1..5), Some(200));
+        assert_eq!(store.oldest_blob_write_millis(0..6), Some(50));
+        assert_eq!(store.oldest_blob_write_millis(3..5), None);
     }
 
     #[test]

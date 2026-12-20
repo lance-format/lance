@@ -167,7 +167,7 @@ SSTable holds, as the writer's MemTable accounted for it at flush:
   before the MemTable's first write uploads any payload. After a crash they
   recover it from the oldest replayed WAL entry's `oldest_write_millis`, or
   record 0 if a replayed entry lacks the key. Base-table cleanup uses it to
-  protect uncompacted managed blobs under `_blobs/` (see
+  protect MemWAL managed blobs under `_blobs/` (see
   [Blob v2 Garbage Collection](blob.md#garbage-collection)).
 - `blob_bytes`: total payload size of out-of-line blob values (managed blobs or
   legacy sidecars) referenced by the SSTable, summed over every row in
@@ -183,9 +183,9 @@ All five fields are optional. An entry written before they existed records none
 of them, and a reader must not treat an absent value as zero;
 `primary_key_bytes` is also absent on a table with no primary key, and
 `blob_bytes` is absent when the SSTable has no out-of-line blobs. When
-`oldest_write_millis` is absent on a live (uncompacted) SSTable, base-table
-cleanup must treat the SSTable's write age as unbounded and skip unverified
-`_blobs/` orphan collection for that run.
+`oldest_write_millis` is absent on an SSTable in the shard manifest, base-table
+cleanup must treat the SSTable's write age as unbounded and keep every
+`_blobs/` object for that run.
 
 The SSTable directory is a standard Lance dataset written with the base table's data storage version.
 Each SSTable is written as one fragment.
