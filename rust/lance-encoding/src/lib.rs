@@ -53,6 +53,30 @@ pub enum SubmittedIoRequest {
 /// In general, it is assumed that this trait will be implemented by some kind of "file reader"
 /// or "file scheduler".  The encodings here are all limited to accessing a single file.
 pub trait EncodingsIo: std::fmt::Debug + Send + Sync {
+    /// Whether each submission reserves its raw buffers before I/O. A wrapper
+    /// must preserve the reservation if it copies those buffers.
+    #[doc(hidden)]
+    fn has_payload_read_budget(&self) -> bool {
+        false
+    }
+
+    /// An optional reservation that the caller already acquired for the
+    /// decoded output and decoder workspace of this read.
+    ///
+    /// Readers must retain the owner in started decode tasks and their output.
+    /// Providing an owner does not establish the allocation bound. The caller
+    /// must size and admit all relevant operations before starting the read.
+    #[doc(hidden)]
+    fn decode_reservation(&self) -> Option<Arc<dyn Send + Sync>> {
+        None
+    }
+
+    /// Reserve a caller-sized decode budget from the same pool as this file's reads.
+    #[doc(hidden)]
+    fn with_decode_budget(&self, _bytes: u64) -> lance_core::Result<Option<Arc<dyn EncodingsIo>>> {
+        Ok(None)
+    }
+
     /// The optional recorder attached by [`Self::with_io_stats`]. A decoder can
     /// charge intermediate buffers without retaining the I/O scheduler.
     fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {

@@ -491,6 +491,7 @@ impl SharedColumnPages {
         )
         .await?;
         if self.page_source.cache_repetition_index
+            && !context.io().has_payload_read_budget()
             && !*did_prefetch
             && !misses.is_empty()
             && page_indices.len() < self.pages.len()

@@ -1165,6 +1165,14 @@ where
             "concat_files requires at least one complete input file",
         ));
     }
+    if ordered_inputs
+        .iter()
+        .any(|input| input.scheduler.has_payload_read_budget())
+    {
+        return Err(Error::invalid_input(
+            "encoded file concatenation does not support a query-owned read budget",
+        ));
+    }
     let raw_metadata = futures::future::try_join_all(ordered_inputs.iter().map(|input| async {
         FileReader::read_raw_metadata_for_dispatch(&input.scheduler)
             .await
@@ -1184,7 +1192,9 @@ where
         .into_iter()
         .zip(ordered_inputs.iter())
         .map(|(metadata, input)| match metadata {
-            RawFileMetadataOpen::Current { version, metadata } => {
+            RawFileMetadataOpen::Current {
+                version, metadata, ..
+            } => {
                 versions::finish_metadata(version, metadata).map_err(file_context(&input.scheduler))
             }
             RawFileMetadataOpen::Legacy { .. } => Err(Error::internal(

@@ -91,6 +91,7 @@ pub struct CloudObjectReader {
     download_retry_count: usize,
     observe_transport: bool,
     expected_generation: Option<(Arc<str>, u64)>,
+    limit_range_body: bool,
 }
 
 impl DeepSizeOf for CloudObjectReader {
@@ -134,6 +135,7 @@ impl CloudObjectReader {
             download_retry_count,
             observe_transport: true,
             expected_generation: None,
+            limit_range_body: false,
         })
     }
 
@@ -155,6 +157,11 @@ impl CloudObjectReader {
 
     pub(crate) fn with_expected_generation(mut self, etag: &str, size: u64) -> Self {
         self.expected_generation = Some((etag.into(), size));
+        self
+    }
+
+    pub(crate) fn with_range_body_limit(mut self, limit: bool) -> Self {
+        self.limit_range_body = limit;
         self
     }
 
@@ -184,11 +191,14 @@ impl CloudObjectReader {
             .expected_generation
             .as_ref()
             .map(|(_, size)| (*size, range.clone()));
+        let expected_body = self
+            .limit_range_body
+            .then(|| ExpectedBody::Range(range.clone()));
         Box::pin(async move {
             do_get_with_outer_retry::<object_store::Error>(
                 download_retry_count,
                 get_request,
-                None,
+                expected_body,
                 expected_range,
                 move || format!("range {}..{}", range.start, range.end),
                 stats,
@@ -256,6 +266,32 @@ async fn do_with_retry_observed<'a, O>(
     }
 }
 
+enum ExpectedBody {
+    WholeObject(usize),
+    Range(Range<u64>),
+}
+
+impl ExpectedBody {
+    fn size(&self, result: &GetResult, path: &Path) -> Result<usize> {
+        match self {
+            Self::WholeObject(size)
+                if result.meta.size == *size as u64 && result.range == (0..*size as u64) =>
+            {
+                Ok(*size)
+            }
+            Self::Range(range) if &result.range == range => Ok(buffer_length(range)?),
+            Self::WholeObject(size) => Err(Error::invalid_input(format!(
+                "object at '{path}' has {} bytes and response range {:?}, expected complete file of {size} bytes",
+                result.meta.size, result.range
+            ))),
+            Self::Range(range) => Err(Error::io(format!(
+                "object at '{path}' returned range {:?}, expected {range:?}",
+                result.range
+            ))),
+        }
+    }
+}
+
 // We have a separate retry loop here.  This is because object_store does not
 // attempt retries on downloads that fail during streaming of the response body.
 //
@@ -265,7 +301,7 @@ async fn do_with_retry_observed<'a, O>(
 async fn do_get_with_outer_retry<E: From<object_store::Error> + From<Error>>(
     download_retry_count: usize,
     get_request: Arc<GetRequest>,
-    expected_size: Option<usize>,
+    expected_body: Option<ExpectedBody>,
     expected_range: Option<(u64, Range<u64>)>,
     desc: impl Fn() -> String,
     stats: Option<Arc<dyn IoStatsRecorder>>,
@@ -295,19 +331,10 @@ async fn do_get_with_outer_retry<E: From<object_store::Error> + From<Error>>(
             }
             .into());
         }
-        if let Some(size) = expected_size {
-            // Reject stale lengths before consuming or allocating for the body.
-            // A partial response cannot establish the complete object's length.
-            if get_result.meta.size != size as u64 || get_result.range != (0..size as u64) {
-                return Err(Error::invalid_input(format!(
-                    "object at '{}' has {} bytes and response range {:?}, expected complete file of {size} bytes",
-                    get_request.path(), get_result.meta.size, get_result.range
-                )).into());
-            }
-        }
-        buffer_length(&get_result.range).map_err(E::from)?;
-        let (mut body, body_bytes) = match expected_size {
-            Some(size) => {
+        let (mut body, body_bytes) = match &expected_body {
+            Some(expected_body) => {
+                // Check before allocating or consuming the response body.
+                let size = expected_body.size(&get_result, get_request.path())?;
                 let body = read_sized_body(get_result, size).await;
                 let body_bytes = if stats.is_some() {
                     body.as_ref().map_or(0, |bytes| bytes.len() as u64)
@@ -316,8 +343,14 @@ async fn do_get_with_outer_retry<E: From<object_store::Error> + From<Error>>(
                 };
                 (body, body_bytes)
             }
-            None if stats.is_some() => read_body_observed(get_result).await,
-            None => (get_result.bytes().await, 0),
+            None => {
+                buffer_length(&get_result.range).map_err(E::from)?;
+                if stats.is_some() {
+                    read_body_observed(get_result).await
+                } else {
+                    (get_result.bytes().await, 0)
+                }
+            }
         };
         if let Some((_, range)) = &expected_range
             && body
@@ -645,7 +678,7 @@ impl SmallReader {
             do_get_with_outer_retry::<Error>(
                 download_retry_count,
                 request,
-                Some(expected_size),
+                Some(ExpectedBody::WholeObject(expected_size)),
                 None,
                 || "read_all".to_string(),
                 None,

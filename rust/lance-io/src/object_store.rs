@@ -2244,6 +2244,23 @@ impl ObjectStore {
         path: &Path,
         known_size: Option<u64>,
     ) -> Result<Box<dyn Reader>> {
+        self.open_range_reader_inner(path, known_size, false).await
+    }
+
+    pub(crate) async fn open_admitted_range_reader(
+        &self,
+        path: &Path,
+        known_size: Option<u64>,
+    ) -> Result<Box<dyn Reader>> {
+        self.open_range_reader_inner(path, known_size, true).await
+    }
+
+    async fn open_range_reader_inner(
+        &self,
+        path: &Path,
+        known_size: Option<u64>,
+        limit_body: bool,
+    ) -> Result<Box<dyn Reader>> {
         let io_parallelism = self.io_parallelism();
         match self.scheme.as_str() {
             "file" if self.has_direct_local_paths() => {
@@ -2304,6 +2321,7 @@ impl ObjectStore {
                     self.download_retry_count,
                 )?
                 .with_transport_stats(self.is_cloud())
+                .with_range_body_limit(limit_body)
                 .with_io_parallelism(io_parallelism),
             )),
         }

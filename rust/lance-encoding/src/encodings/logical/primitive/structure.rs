@@ -137,6 +137,23 @@ impl StructuralMetadataIo {
 }
 
 impl EncodingsIo for StructuralMetadataIo {
+    fn has_payload_read_budget(&self) -> bool {
+        self.inner.has_payload_read_budget()
+    }
+
+    fn decode_reservation(&self) -> Option<Arc<dyn Send + Sync>> {
+        self.inner.decode_reservation()
+    }
+
+    fn with_decode_budget(&self, bytes: u64) -> Result<Option<Arc<dyn EncodingsIo>>> {
+        Ok(self.inner.with_decode_budget(bytes)?.map(|inner| {
+            Arc::new(Self {
+                inner,
+                cache: self.cache.clone(),
+            }) as Arc<dyn EncodingsIo>
+        }))
+    }
+
     fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {
         self.inner.scoped_io_stats()
     }
@@ -146,6 +163,9 @@ impl EncodingsIo for StructuralMetadataIo {
         ranges: Vec<Range<u64>>,
         priority: u64,
     ) -> BoxFuture<'static, Result<Vec<Bytes>>> {
+        if self.inner.has_payload_read_budget() {
+            return self.inner.submit_request(ranges, priority);
+        }
         let io = self.inner.clone();
         let cache = self.cache.clone();
         async move {
