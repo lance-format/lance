@@ -706,8 +706,9 @@ class LanceOperation:
         rebased without recomputing anything: covered rows are translated to
         their new addresses (also when an update that assigned only some
         fields moved them, on a table with stable row ids), rows deleted or
-        replaced since the read version are dropped, and only the affected overlay files are rewritten. The
-        committed transaction's ``rebase`` says what happened.
+        replaced since the read version are dropped, and only the affected
+        overlay files are rewritten. The committed transaction's ``rebase``
+        says what happened.
 
         Attributes
         ----------
