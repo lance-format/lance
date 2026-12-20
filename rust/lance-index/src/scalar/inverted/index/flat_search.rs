@@ -1120,11 +1120,10 @@ pub(super) fn flat_bm25_score(
         if phrase_matches.is_some_and(|matches| !matches.value(input_index)) {
             continue;
         }
-        let doc_norm = K1 * (1.0 - B + B * num_tokens_in_doc as f32 / scorer.avg_doc_length());
+        let doc_norm = bm25_length_norm(num_tokens_in_doc as f32, scorer.avg_doc_length());
         let mut score = 0.0;
         for (weight, freq) in query_weights.iter().zip(query_token_counts) {
-            let freq = *freq as f32;
-            score += weight * (freq * (K1 + 1.0) / (freq + doc_norm));
+            score += weight * bm25_tf_factor(*freq as f32, doc_norm);
         }
         if score > 0.0 {
             row_ids_builder.append_value(row_id);
@@ -1891,15 +1890,14 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
         if doc.all_tokens == 0 {
             continue;
         }
-        let doc_norm = K1 * (1.0 - B + B * doc.all_tokens as f32 / avg_dl);
+        let doc_norm = bm25_length_norm(doc.all_tokens as f32, avg_dl);
         let mut score = 0.0f32;
         let mut any_match = false;
         matched_groups_set.clear();
         for (term, freq) in &doc.term_freqs {
             if let Some(indices) = term_to_expanded_indices.get(term.as_str()) {
                 any_match = true;
-                let freq_f = *freq as f32;
-                let tf_factor = freq_f * (K1 + 1.0) / (freq_f + doc_norm);
+                let tf_factor = bm25_tf_factor(*freq as f32, doc_norm);
                 for &idx in indices {
                     score += query_weights[idx] * tf_factor;
                     if operator == Operator::And {
