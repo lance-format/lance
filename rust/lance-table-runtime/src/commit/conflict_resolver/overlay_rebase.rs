@@ -28,6 +28,7 @@
 //! called again. What happened is recorded in the committed transaction's
 //! [`DataOverlayRebase`].
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use arrow_array::{ArrayRef, RecordBatch, UInt32Array, UInt64Array};
@@ -138,8 +139,11 @@ struct Replay<'d> {
     initial: HashMap<u64, Fragment>,
     /// The declared input fields and their descendants.
     inputs: HashSet<i32>,
-    /// The latest fragment reuse index, decoded on first use.
-    ledger: Option<Option<FragReuseLedger>>,
+    /// The fragment reuse index each rewrite committed with, by the rewrite's
+    /// version, decoded on first use. Not the latest one: history cleanup
+    /// trims transitions once indexes catch up, and a trimmed transition would
+    /// read as a rewrite that kept row order.
+    ledgers: HashMap<u64, Option<FragReuseLedger>>,
 }
 
 impl Replay<'_> {
@@ -297,14 +301,18 @@ impl Replay<'_> {
         if live.is_empty() {
             return Ok(());
         }
-        let group = &self.with_committed_fragments(group, version).await?;
+        let committed = self.dataset.checkout_version(version).await?;
+        let group = &self.with_committed_fragments(group, &committed)?;
         let addrs = live
             .iter()
             .map(|&(source, i)| self.rows[&source].current[i])
             .collect::<Vec<_>>();
         let translated = if self.dataset.manifest.uses_stable_row_ids() {
             translate_by_row_id(self.dataset, group, &addrs).await?
-        } else if let Some(translated) = self.translate_by_reuse_index(group, &addrs).await? {
+        } else if let Some(translated) = self
+            .translate_by_reuse_index(group, &addrs, &committed)
+            .await?
+        {
             translated
         } else {
             translate_in_order(self.dataset, group, &addrs).await?
@@ -355,7 +363,8 @@ impl Replay<'_> {
                 .collect(),
             new_fragments: new_fragments.to_vec(),
         };
-        let group = self.with_committed_fragments(&group, version).await?;
+        let committed = self.dataset.checkout_version(version).await?;
+        let group = self.with_committed_fragments(&group, &committed)?;
         let addrs = moved
             .iter()
             .map(|&(source, i)| self.rows[&source].current[i])
@@ -381,16 +390,16 @@ impl Replay<'_> {
         Ok(())
     }
 
-    /// `group` with its new fragments as the rewrite committed them at `version`.
+    /// `group` with its new fragments as the rewrite committed them in `committed`.
     /// A rewrite's transaction may carry new fragments without ids (0), which the
     /// commit assigns; a data file belongs to one fragment, so its path finds the
     /// committed fragment.
-    async fn with_committed_fragments(
+    fn with_committed_fragments(
         &self,
         group: &RewriteGroup,
-        version: u64,
+        committed: &Table,
     ) -> Result<RewriteGroup> {
-        let committed = self.dataset.checkout_version(version).await?;
+        let version = committed.manifest.version;
         let by_path = committed
             .manifest
             .fragments
@@ -421,21 +430,24 @@ impl Replay<'_> {
     }
 
     /// Translate through the mapping the fragment reuse index recorded for the
-    /// compaction that consumed the group's fragments. `None` when it recorded
-    /// none, or not every address.
+    /// compaction that consumed the group's fragments, as `committed` (the
+    /// compaction's own version) holds it. `None` when it recorded none, or
+    /// not every address.
     async fn translate_by_reuse_index(
         &mut self,
         group: &RewriteGroup,
         addrs: &[u64],
+        committed: &Table,
     ) -> Result<Option<Vec<Option<u64>>>> {
-        if self.ledger.is_none() {
-            let ledger = match stored_frag_reuse_entry(self.dataset).await? {
-                Some(entry) => Some(decode_frag_reuse_ledger(self.dataset, &entry).await?),
+        let version = committed.manifest.version;
+        if let Entry::Vacant(slot) = self.ledgers.entry(version) {
+            let ledger = match stored_frag_reuse_entry(committed).await? {
+                Some(entry) => Some(decode_frag_reuse_ledger(committed, &entry).await?),
                 None => None,
             };
-            self.ledger = Some(ledger);
+            slot.insert(ledger);
         }
-        let Some(Some(ledger)) = &self.ledger else {
+        let Some(Some(ledger)) = self.ledgers.get(&version) else {
             return Ok(None);
         };
         let mut translated = Vec::with_capacity(addrs.len());
@@ -555,6 +567,24 @@ fn add_descendant_ids(field: &Field, out: &mut HashSet<i32>) {
     }
 }
 
+/// The declared input fields and every field nested under one in any of
+/// `schemas`: the read version's, so a child dropped since still counts, and
+/// the latest.
+pub(super) fn input_field_ids(
+    input_fields: &[i32],
+    schemas: &[&lance_core::datatypes::Schema],
+) -> HashSet<i32> {
+    let mut ids = input_fields.iter().copied().collect::<HashSet<_>>();
+    for schema in schemas {
+        for &id in input_fields {
+            if let Some(field) = schema.field_by_id(id) {
+                add_descendant_ids(field, &mut ids);
+            }
+        }
+    }
+    ids
+}
+
 fn field_ids(field: &Field) -> HashSet<i32> {
     let mut ids = HashSet::new();
     add_descendant_ids(field, &mut ids);
@@ -613,6 +643,7 @@ impl TransactionRebase<'_> {
             transaction,
             initial_fragments,
             overlay_events,
+            read_schema,
             ..
         } = self;
         let (groups, input_fields, prior) = match transaction.operation {
@@ -636,16 +667,11 @@ impl TransactionRebase<'_> {
             });
         }
 
-        let schema = dataset.schema();
-        let mut inputs = HashSet::new();
-        for &id in &input_fields {
-            match schema.field_by_id(id) {
-                Some(field) => add_descendant_ids(field, &mut inputs),
-                None => {
-                    inputs.insert(id);
-                }
-            }
-        }
+        let schemas = read_schema
+            .iter()
+            .chain(std::iter::once(dataset.schema()))
+            .collect::<Vec<_>>();
+        let inputs = input_field_ids(&input_fields, &schemas);
         let mut coverage_by_fragment: BTreeMap<u64, RoaringBitmap> = BTreeMap::new();
         for group in &groups {
             *coverage_by_fragment.entry(group.fragment_id).or_default() |=
@@ -666,7 +692,7 @@ impl TransactionRebase<'_> {
             deletions: HashMap::new(),
             initial,
             inputs,
-            ledger: None,
+            ledgers: HashMap::new(),
         };
         for event in &overlay_events {
             replay.apply(event).await?;

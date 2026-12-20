@@ -306,7 +306,7 @@ pub(crate) mod message;
 mod overlay_rebase;
 mod staged_update;
 
-use overlay_rebase::{OverlayEvent, RowRemoval};
+use overlay_rebase::{OverlayEvent, RowRemoval, input_field_ids};
 
 impl<'a> TransactionRebase<'a> {
     #[track_caller]

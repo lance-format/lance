@@ -12,11 +12,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int32Type;
-use arrow_array::{ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, UInt64Array};
+use arrow_array::{
+    ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StructArray, UInt64Array,
+};
 use futures::stream;
 use lance_core::ROW_ADDR;
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_core::utils::address::RowAddress;
+use lance_file::version::LanceFileVersion;
 use lance_table::transaction::{DataOverlayGroup, DataOverlayRebase};
 use lance_table_runtime::write::AppliedDeletions;
 use roaring::RoaringTreemap;
@@ -599,6 +602,60 @@ async fn test_rows_deleted_by_merge_insert_are_reported() {
     assert_eq!(rebase.deleted_rows, treemap(&[addr_of(2)]));
     assert!(rebase.replaced_rows.is_empty());
     assert!(rebase.conflicting_rows.is_empty());
+}
+
+/// Dropping a child of a declared struct input changes the input: the rows
+/// the overlay covers conflict, judged by the struct's fields at the read
+/// version.
+#[tokio::test]
+async fn test_dropping_a_child_of_a_struct_input_conflicts() {
+    let nested = StructArray::from(
+        arrow_array::record_batch!(("x", Int32, [1, 2]), ("y", Int32, [10, 20])).unwrap(),
+    );
+    let batch = RecordBatch::try_from_iter([
+        ("s", Arc::new(nested) as ArrayRef),
+        ("val", Arc::new(Int32Array::from(vec![0, 0])) as ArrayRef),
+    ])
+    .unwrap();
+    let pinned = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_1),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let input = field_id(&pinned, "s");
+    let projection = pinned.schema().project(&["val"]).unwrap();
+    let mut writer = pinned
+        .get_fragment(0)
+        .unwrap()
+        .write_overlay(&projection)
+        .await
+        .unwrap();
+    writer
+        .write_batch(&overlay_batch("val", &[0], |_| 999))
+        .await
+        .unwrap();
+    let group = writer.finish().await.unwrap().unwrap();
+    let mut latest = pinned.clone();
+    latest.drop_columns(&["s.x"]).await.unwrap();
+
+    let dataset = commit_overlay(&pinned, vec![group], vec![input])
+        .await
+        .unwrap();
+    let rebase = committed(&dataset).await.1.unwrap();
+    assert_eq!(rebase.conflicting_rows, treemap(&[addr(0, 0)]));
+    let vals = dataset
+        .scan()
+        .project(&["val"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(vals["val"].as_primitive::<Int32Type>().value(0), 0);
 }
 
 /// A change to `src`, the column the job's values were computed from.

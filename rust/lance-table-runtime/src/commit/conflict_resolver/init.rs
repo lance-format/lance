@@ -249,12 +249,30 @@ impl<'a> TransactionRebase<'a> {
                     overlay_events: Vec::new(),
                 })
             }
-            Operation::DataOverlay { groups, .. } => {
+            Operation::DataOverlay {
+                groups,
+                input_fields,
+                ..
+            } => {
                 let modified_fragment_ids =
                     groups.iter().map(|g| g.fragment_id).collect::<HashSet<_>>();
                 let initial_fragments =
                     initial_fragments_for_rebase(dataset, &transaction, &modified_fragment_ids)
                         .await?;
+                // The declared inputs' subtrees as the overlay read them.
+                let read_schema = if input_fields.is_empty() {
+                    None
+                } else if dataset.manifest.version == transaction.read_version {
+                    Some(dataset.schema().clone())
+                } else {
+                    Some(
+                        dataset
+                            .checkout_version(transaction.read_version)
+                            .await?
+                            .schema()
+                            .clone(),
+                    )
+                };
                 Ok(Self {
                     transaction,
                     row_history: None,
@@ -268,7 +286,7 @@ impl<'a> TransactionRebase<'a> {
                     current_live: None,
                     current_schema: None,
                     read_fragments: None,
-                    read_schema: None,
+                    read_schema,
                     reuse: Default::default(),
                     staged_replay: false,
                     overlay_events: Vec::new(),

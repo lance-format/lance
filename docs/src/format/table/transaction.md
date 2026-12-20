@@ -595,9 +595,10 @@ moved are handled when the commit is rebased:
   stay where they are.
 - A Rewrite (compaction) of an overlaid fragment moves the covered rows that are
   still live to their new fragments and offsets. With stable row ids the rows are
-  matched by row id. Without them the compaction's
-  [fragment reuse](#fragment-reuse-history) record maps each old address to its new
-  one, and a compaction without that record kept the live rows in order, so the
+  matched by row id. Without them the [fragment reuse](#fragment-reuse-history)
+  record the compaction committed with maps each old address to its new one (read
+  from the compaction's own version, since history cleanup later trims it), and a
+  compaction without that record kept the live rows in order, so the
   `n`-th live row of the old fragments is the `n`-th row of the new ones. The
   overlay files of the affected fragments are rewritten with the same values at the
   new addresses.
@@ -626,7 +627,8 @@ by another DataOverlay of it (the rows it covers), a `REWRITE_COLUMNS` update of
 (the updated rows, or the whole fragment when the update did not record them), a
 DataReplacement of it with `data_change` (the whole fragment), a row move that
 assigned it or replaced the row (that row, listed as conflicting rather than
-replaced), or a Project that drops it (every covered row). A Merge, which
+replaced), or a Project that drops it or a field nested under it at the read
+version (every covered row). A Merge, which
 is how a column type change commits, stays a retryable conflict.
 Changes to other fields or other rows do not conflict. Without declared inputs the
 overlay is a blind write and the newer committed value of a cell wins.

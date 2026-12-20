@@ -1046,11 +1046,13 @@ impl<'a> TransactionRebase<'a> {
                 if drops_our_field {
                     return Err(self.retryable_conflict_err(other_transaction, other_version));
                 }
-                let dropped_inputs = input_fields
-                    .iter()
-                    .filter(|id| !remaining_field_ids.contains(id))
-                    .copied()
-                    .collect::<Vec<_>>();
+                // A dropped child of a declared struct input changes the input.
+                let mut dropped_inputs =
+                    input_field_ids(input_fields, &self.read_schema.iter().collect::<Vec<_>>())
+                        .into_iter()
+                        .filter(|id| !remaining_field_ids.contains(id))
+                        .collect::<Vec<_>>();
+                dropped_inputs.sort_unstable();
                 if !dropped_inputs.is_empty() {
                     self.overlay_events.push(OverlayEvent::FieldsChanged {
                         fields: dropped_inputs,

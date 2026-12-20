@@ -2350,6 +2350,62 @@ mod tests {
                 .unwrap()
         }
 
+        /// A data overlay staged before a stable partition, committed after
+        /// index maintenance trimmed the partition's transition from the
+        /// fragment reuse history: the latest history no longer says the rows
+        /// were reordered, so the rebase must read the mapping the partition
+        /// committed with, never fall back to the ordered-compaction rule.
+        #[tokio::test]
+        async fn test_overlay_after_trimmed_stable_partition() {
+            let mut pinned = reader_tests::fixture().await;
+            reserve_fragments(&mut pinned, 40).await;
+            let projection = pinned.schema().project(&["i"]).unwrap();
+            let fragment = pinned.get_fragment(0).unwrap();
+            let mut writer = fragment.write_overlay(&projection).await.unwrap();
+            let batch = arrow_array::RecordBatch::try_from_iter([
+                (
+                    lance_core::ROW_ADDR,
+                    Arc::new(UInt64Array::from(vec![1u64])) as ArrayRef,
+                ),
+                ("i", Arc::new(Int32Array::from(vec![999])) as ArrayRef),
+            ])
+            .unwrap();
+            writer.write_batch(&batch).await.unwrap();
+            let group = writer.finish().await.unwrap().unwrap();
+
+            let mut latest = commit_stable_partition(pinned.clone(), &[0, 1], 10).await;
+            remap_column_index(&mut latest, &["i"], Some("i_idx".into()))
+                .await
+                .unwrap();
+            cleanup_frag_reuse_index(&mut latest).await.unwrap();
+            assert!(
+                !latest
+                    .load_indices()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|index| index.name == FRAG_REUSE_INDEX_NAME)
+            );
+            let outcome = CommitBuilder::new(Arc::new(pinned.clone()))
+                .execute(Transaction::new(
+                    pinned.manifest.version,
+                    Operation::data_overlay(vec![group]),
+                    None,
+                ))
+                .await;
+            match outcome {
+                Ok(committed) => assert_eq!(
+                    sorted_values(&committed, None).await,
+                    vec![0, 2, 3, 4, 5, 6, 7, 999],
+                    "the overlay must update original row 1, or refuse the commit"
+                ),
+                Err(error) => assert!(
+                    matches!(error, crate::Error::RetryableCommitConflict { .. }),
+                    "{error}"
+                ),
+            }
+        }
+
         async fn sorted_values(dataset: &Dataset, predicate: Option<&str>) -> Vec<i32> {
             let mut scan = dataset.scan();
             if let Some(predicate) = predicate {
