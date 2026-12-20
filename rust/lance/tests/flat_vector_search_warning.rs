@@ -1,21 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Warnings for large unindexed searches, both without a vector index (#804)
-//! and with a partially covered scalar index (#4884).
+//! Warnings for large unindexed searches (#804, #4884) and for lost vector
+//! index coverage after deferred compaction (#9527).
 //!
 //! This lives in its own integration binary because it installs a process-global logger.
 
-use std::sync::{Mutex, Once};
+use std::sync::{Arc, Mutex, Once};
 
-use arrow_array::Float32Array;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Int32Type};
-use lance::dataset::Dataset;
+use arrow_array::{FixedSizeListArray, Float32Array};
+use lance::dataset::optimize::{CompactionOptions, compact_files};
 use lance::dataset::scanner::Scanner;
-use lance::index::DatasetIndexExt;
+use lance::dataset::{Dataset, WriteParams};
+use lance::index::{DatasetIndexExt, vector::VectorIndexParams};
+use lance_arrow::FixedSizeListArrayExt;
 use lance_datagen::{BatchCount, Dimension, RowCount, array};
-use lance_index::{IndexType, scalar::ScalarIndexParams};
+use lance_index::{IndexType, scalar::ScalarIndexParams, vector::ivf::IvfBuildParams};
+use lance_linalg::distance::DistanceType;
+use rstest::rstest;
 
 const WARNING: &str = "falling back to brute-force search";
 
@@ -181,5 +185,102 @@ async fn scalar_search_warns_only_for_a_large_unindexed_tail() -> lance::Result<
     let _ = warnings();
     scan(&dataset).create_plan().await?;
     assert!(warnings().is_empty());
+    Ok(())
+}
+
+#[rstest]
+#[case::restored("merged_on_build_snapshot", true)]
+#[case::dropped("merged_after_compaction", false)]
+#[tokio::test]
+async fn warn_only_when_vector_publication_loses_compacted_sources(
+    #[case] name: &str,
+    #[case] merge_on_build_snapshot: bool,
+) -> lance::Result<()> {
+    capture_warnings();
+    let rows = lance_datagen::gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .col(
+            "vec",
+            array::cycle_vec(array::step_custom::<Float32Type>(-128., 1.), 4.into()),
+        )
+        .into_reader_rows(RowCount::from(96), BatchCount::from(1));
+    let mut dataset = Dataset::write(
+        rows,
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 32,
+            ..Default::default()
+        }),
+    )
+    .await?;
+    // All staged segments must use the same IVF model to merge.
+    let centroids = FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.; 4]), 4)?;
+    let params = VectorIndexParams::with_ivf_flat_params(
+        DistanceType::L2,
+        IvfBuildParams::try_with_centroids(1, Arc::new(centroids))?,
+    );
+    let mut staged = Vec::new();
+    for fragment in dataset.get_fragments() {
+        staged.push(
+            dataset
+                .create_index_builder(&["vec"], IndexType::Vector, &params)
+                .fragments(vec![fragment.id() as u32])
+                .execute_uncommitted()
+                .await?,
+        );
+    }
+    let build_snapshot = dataset.clone();
+    // A deleted fragment also retires, but the index has no rows to recover there.
+    dataset.delete("id >= 64").await?;
+    let metrics = compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 64,
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await?;
+    assert_eq!(metrics.fragments_removed, 2);
+
+    // The same physical fragment IDs survive both merges. Only the build
+    // snapshot supplies proof to restore the two compacted sources at commit.
+    let snapshot = if merge_on_build_snapshot {
+        &build_snapshot
+    } else {
+        &dataset
+    };
+    let merged = snapshot.merge_existing_index_segments(staged).await?;
+    assert_eq!(merged.fragment_bitmap.as_ref().unwrap().len(), 3);
+    dataset
+        .commit_existing_index_segments(name, "vec", vec![merged])
+        .await?;
+    let warnings = take_warnings(&format!("vector index '{name}'"));
+    let stats: serde_json::Value =
+        serde_json::from_str(&dataset.index_statistics(name).await?).unwrap();
+    if merge_on_build_snapshot {
+        assert_eq!(stats["num_indexed_rows"], 64);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    } else {
+        assert_eq!(stats["num_unindexed_rows"], 64);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("2 source fragments"), "{warnings:?}");
+        assert!(warnings[0].contains("Rebuild"), "{warnings:?}");
+    }
+
+    // The closest rows span both source fragments. The ordinary query must
+    // still match an exact scan when it has to fall back.
+    let query = Float32Array::from(vec![0.5f32; 4]);
+    let mut flat = dataset.scan();
+    flat.nearest("vec", &query, 8)?.use_index(false);
+    let expected = flat.try_into_batch().await?;
+    let actual = dataset
+        .scan()
+        .nearest("vec", &query, 8)?
+        .try_into_batch()
+        .await?;
+    assert_eq!(actual.num_rows(), 8);
+    assert_eq!(&actual["id"], &expected["id"]);
     Ok(())
 }
