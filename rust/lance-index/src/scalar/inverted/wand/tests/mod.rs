@@ -267,7 +267,7 @@ fn generate_impact_posting_list_with_freqs(
     )
 }
 
-fn generate_impact_posting_list_with_freqs_and_block_size(
+pub(super) fn generate_impact_posting_list_with_freqs_and_block_size(
     doc_ids: Vec<u32>,
     freqs: Vec<u32>,
     doc_lengths: Vec<u32>,

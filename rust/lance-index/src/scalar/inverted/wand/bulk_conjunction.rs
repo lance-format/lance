@@ -1403,3 +1403,46 @@ fn first_doc_from(posting: &PostingIterator, slice: &BlockSlice, at: usize) -> O
     (posting.block_idx + 1 < list.blocks.len())
         .then(|| list.block_least_doc_id(posting.block_idx + 1))
 }
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::super::tests::generate_impact_posting_list_with_freqs_and_block_size;
+    use super::*;
+    use crate::scalar::inverted::LEGACY_BLOCK_SIZE;
+
+    #[rstest]
+    #[case::legacy(LEGACY_BLOCK_SIZE, 9)]
+    #[case::modern(MAX_POSTING_BLOCK_SIZE, LEGACY_BLOCK_SIZE)]
+    fn slice_block_inclusive_bounds(#[case] block_size: usize, #[case] tail: usize) {
+        // Cross the signed boundary and leave a gap before each document.
+        let len = block_size + tail;
+        let ids: Vec<_> = (0..len as u32)
+            .map(|i| (1_u32 << 31) - block_size as u32 + 3 * i)
+            .collect();
+        let list = generate_impact_posting_list_with_freqs_and_block_size(
+            ids.clone(),
+            vec![1; len],
+            vec![1; len],
+            block_size,
+        );
+        let mut posting = PostingIterator::new("term".into(), 0, 0, list, len);
+        let mut prev = (usize::MAX, 0);
+        for (block, docs) in ids.chunks(block_size).enumerate() {
+            posting.block_idx = block;
+            for (i, &doc) in docs.iter().enumerate() {
+                // Check both a fresh search and a cursor resumed from the previous cut.
+                let wide = slice_block(&posting, &mut (usize::MAX, 0), docs[0], doc);
+                assert_eq!((wide.lo, wide.hi), (0, i + 1));
+                let gap = slice_block(&posting, &mut prev, doc - 1, doc - 1);
+                assert_eq!((gap.lo, gap.hi), (i, i));
+                let hit = slice_block(&posting, &mut prev, doc, doc);
+                assert_eq!((hit.lo, hit.hi), (i, i + 1));
+                assert_eq!(prev, (block, i + 1));
+            }
+        }
+        let empty = slice_block(&posting, &mut prev, ids[len - 1] + 1, u32::MAX);
+        assert_eq!((empty.lo, empty.hi), (tail, tail));
+    }
+}
