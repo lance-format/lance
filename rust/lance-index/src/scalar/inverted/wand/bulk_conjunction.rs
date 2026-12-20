@@ -16,7 +16,9 @@ use crate::scalar::inverted::scorer::{Scorer, bm25_doc_weight_with_norm};
 use crate::scalar::inverted::search_memory::{reserve_bytes, reserve_vec};
 use crate::scalar::inverted::{DocInfo, FtsSearchMemory, PostingList, RawDocInfo};
 
-use super::bounds::{exclusive_partial_score_limit, score_sum_upper_bound_factor};
+use super::bounds::{
+    exclusive_partial_score_limit, score_sum_upper_bound_factor, widened_score_sum,
+};
 use super::collector::TopKCollector;
 use super::doc_source::{DocCandidate, WandDocuments};
 #[cfg(target_arch = "x86_64")]
@@ -55,6 +57,37 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         {
             Some(clause) => self.and_bulk_search_with::<true>(params, metrics, Some(clause)),
             None => self.and_bulk_search_with::<false>(params, metrics, None),
+        }
+    }
+
+    /// Prepare a fresh, ungrouped narrow window. On a low bound, leave the
+    /// narrow or wide skip window for the caller's `and_advance_target`.
+    #[inline]
+    pub(super) fn prepare_bulk_narrow_window(&mut self, target: u32) -> Option<(u64, f64)> {
+        let (first, followers) = self.lead.split_first_mut()?;
+        let mut end = position_block(first, target);
+        // Accumulate in clause order, starting at +0.0 as in conservative_score_sum.
+        let mut full = 0.0 + f64::from(first.block_max_score(&self.scorer));
+        // The followers' f64::sum starts at -0.0.
+        let mut others = -0.0;
+        for posting in followers {
+            end = end.min(position_block(posting, target));
+            let bound = f64::from(posting.block_max_score(&self.scorer));
+            full += bound;
+            others += bound;
+        }
+        let max_score = widened_score_sum(self.lead.len(), full);
+        if max_score >= self.threshold {
+            self.up_to = Some(end);
+            self.and_max_score = max_score;
+            #[cfg(test)]
+            {
+                self.and_window_stats.windows_narrow += 1;
+            }
+            Some((end, others))
+        } else {
+            self.prepare_and_skip_window(u64::from(target), end, max_score);
+            None
         }
     }
 
@@ -681,6 +714,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             }
             self.raise_to_shared_floor(params.wand_factor);
             let window_started_with_floor = self.threshold > 0.0;
+            let mut prepared = None;
             if window_started_with_floor {
                 if num_lists >= 2 && has_lead_frequencies && freq_bound_lut.is_none() {
                     let mut lut = [f32::INFINITY; FREQ_LUT_BUCKETS];
@@ -691,28 +725,39 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         self.lead[0].frequency_clamp_upper_bound(&self.scorer);
                     freq_bound_lut = Some(lut);
                 }
-                let advanced = self.and_advance_target(target);
-                if advanced == TERMINATED_DOC_ID {
-                    break;
+                if !HAS_GROUP && self.up_to.is_none_or(|up_to| target > up_to) {
+                    debug_assert!(target <= u32::MAX as u64);
+                    prepared = self.prepare_bulk_narrow_window(target as u32);
                 }
-                target = advanced;
+                if prepared.is_none() {
+                    let advanced = self.and_advance_target(target);
+                    if advanced == TERMINATED_DOC_ID {
+                        break;
+                    }
+                    target = advanced;
+                }
             }
             debug_assert!(target <= u32::MAX as u64);
             let target32 = target as u32;
 
             // Position every clause's block cursor at the block that can hold
             // `target`, and end the window at the nearest next-block boundary.
-            let mut win_end = TERMINATED_DOC_ID;
-            for j in 0..num_lists {
-                if HAS_GROUP && group_clause == Some(j) {
-                    // No window spans two blocks of either member.
-                    for member in self.lead[j].group_members_mut() {
-                        win_end = win_end.min(position_block(member, target32));
+            let mut win_end = if let Some((end, _)) = prepared {
+                end
+            } else {
+                let mut end = TERMINATED_DOC_ID;
+                for j in 0..num_lists {
+                    if HAS_GROUP && group_clause == Some(j) {
+                        // No window spans two blocks of either member.
+                        for member in self.lead[j].group_members_mut() {
+                            end = end.min(position_block(member, target32));
+                        }
+                        continue;
                     }
-                    continue;
+                    end = end.min(position_block(&mut self.lead[j], target32));
                 }
-                win_end = win_end.min(position_block(&mut self.lead[j], target32));
-            }
+                end
+            };
 
             // Decompress each clause's block and slice it to [target, win_end].
             wins.clear();
@@ -793,7 +838,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 // Constant within the window (block-anchored); mirrors
                 // `and_candidate_cannot_beat_threshold`'s remaining-clause
                 // bound of first-clause-exact + rest-block-max.
-                let mut others_block_max = if window_started_with_floor {
+                let mut others_block_max = if let Some((_, others)) = prepared {
+                    Some(others)
+                } else if window_started_with_floor {
                     Some(if HAS_GROUP && let Some(group) = group.as_ref() {
                         group.others_block_max()
                     } else {
