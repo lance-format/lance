@@ -173,7 +173,6 @@ impl LanceNamespaceExternalManifestStore {
                 Err(e) if is_first_page && is_chain_not_found(&e) => return Ok(None),
                 Err(e) => return Err(e),
             };
-            let had_records = !response.versions.is_empty();
             for record in response.versions {
                 if is_detached_table_version(record.version) {
                     continue;
@@ -189,7 +188,7 @@ impl LanceNamespaceExternalManifestStore {
             let Some(next) = response.page_token.filter(|token| !token.is_empty()) else {
                 return Ok(None);
             };
-            if !had_records || !seen.insert(next.clone()) {
+            if !seen.insert(next.clone()) {
                 return Err(Error::invalid_input(format!(
                     "Version page did not advance while looking up latest version for {base_uri}"
                 )));
@@ -747,7 +746,6 @@ impl ExternalManifestStore for LanceNamespaceExternalManifestStore {
                 .namespace_client
                 .list_table_versions(request.clone())
                 .await?;
-            let had_records = !page.versions.is_empty();
             for record in page.versions {
                 if is_detached_table_version(record.version) {
                     continue;
@@ -788,11 +786,6 @@ impl ExternalManifestStore for LanceNamespaceExternalManifestStore {
             let Some(next) = page.page_token.filter(|token| !token.is_empty()) else {
                 break;
             };
-            if !had_records {
-                return Err(Error::invalid_input(format!(
-                    "Version page did not advance for {base_uri}"
-                )));
-            }
             if !seen.insert(next.clone()) {
                 return Err(Error::invalid_input(format!(
                     "Repeated version page token for {base_uri}"
@@ -1229,9 +1222,9 @@ mod tests {
         vec![Some(1), Some(16)],
     )]
     #[case::empty_with_token(
-        vec![(vec![], Some("p1"))],
-        Err("did not advance"),
-        vec![Some(1)],
+        vec![(vec![], Some("p1")), (vec![7], None)],
+        Ok(Some(7)),
+        vec![Some(1), Some(16)],
     )]
     #[case::staged_sentinel(
         vec![(vec![-1], None)],
@@ -1283,6 +1276,14 @@ mod tests {
     #[case::leading_detached(
         vec![(vec![-2], Some("p2")), (vec![-9, 7, 5], None)],
         Ok(vec![7, 5]),
+    )]
+    #[case::filtered_page(
+        vec![(vec![7], Some("p2")), (vec![], Some("p3")), (vec![6, 5], None)],
+        Ok(vec![7, 6, 5]),
+    )]
+    #[case::empty_cycle(
+        vec![(vec![7], Some("p2")), (vec![], Some("p3")), (vec![], Some("p2"))],
+        Err("Repeated version page token"),
     )]
     #[case::interleaved_detached(
         vec![(vec![7], Some("p2")), (vec![6, -42, 5], None)],
