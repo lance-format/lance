@@ -393,7 +393,10 @@ then <code>--iterations</code> times; <code>--streams N</code> runs N query stre
 starting at a different query) instead of one query at a time. Queries go to
 the endpoints in turn, so each node owns some of them. A run fails when any
 measured run fails or returns wrong results; failures (errors, deadlines,
-wrong results) are recorded like every other run and never dropped.</p>
+wrong results) are recorded like every other run and never dropped.
+<code>--exchange-compression lz4|zstd|none</code> asks every query's streaming exchanges
+for that codec instead of the nodes' <code>SQL_EXCHANGE_COMPRESSION</code> (see
+<a href="#comparing-exchange-codecs">Comparing exchange codecs</a>).</p>
 <p><code>samples.jsonl</code> has one line per run, warm-ups included:</p>
 <table>
 <thead>
@@ -446,6 +449,10 @@ wrong results) are recorded like every other run and never dropped.</p>
 <tr>
 <td><code>race</code></td>
 <td>For a query submitted to race (<code>SQL_RACE</code>), its race from the final record: the primary and alternative modes, when the alternative started (<code>alternative_started_ms</code>, absent when it did not start, as for a query in <code>single</code> first whose streaming plan is not distributed), the <code>winner</code>, whose rows were returned and whose run <code>stats</code> describe (but for <code>peak_memory_bytes</code> and <code>planning_ms</code>, which describe the whole query), and what happened, how long the alternative's planning took included (see <a href="../sql/#racing">Racing</a>). Count the queries that raced by <code>alternative_started_ms</code>, not by <code>race</code>. Omitted when the query was not submitted to race, and in older samples.</td>
+</tr>
+<tr>
+<td><code>exchange_compression</code></td>
+<td>The codec the run asked for with <code>--exchange-compression</code>; omitted when it left the choice to the nodes. The codec a streaming query used is in <code>execution.distribution.exchange_compression</code>.</td>
 </tr>
 <tr>
 <td><code>error</code>, <code>verified</code>, <code>mismatch</code></td>
@@ -613,6 +620,15 @@ fixture and options; only the engine revision should differ.</p>
    be compared the same label, and runs that should not (cold and warm)
    different ones.</li>
 </ol>
+<h3 id="comparing-exchange-codecs">Comparing exchange codecs<a class="headerlink" href="#comparing-exchange-codecs" title="Permanent link">&para;</a></h3>
+<p>Run each codec against the same server processes, one <code>run</code> per codec with
+its own <code>--out</code> and <code>--summary</code>, the same <code>--label</code>, modes and <code>--verify
+answers:&lt;dir&gt;</code>, and <code>--exchange-compression</code> set to <code>none</code>, <code>lz4</code> or <code>zstd</code>.
+Alternate the order between repetitions (<code>none, lz4, zstd</code>, then <code>zstd, lz4,
+none</code>) so that drift on the host does not favour one codec, then <code>compare</code>
+the samples files pairwise. Each sample's <code>stats.shuffle_bytes</code> is what the
+exchanges sent, so the <code>none</code> run's bytes are the uncompressed size of the
+same exchanges.</p>
 <p>Investigate every <code>SLOWER</code> and <code>BROKEN</code> query, even when the sum of medians
 improved. A wide spread hides changes: when the bound is far above 5%,
 rerun with more iterations, check the host for other load
@@ -679,6 +695,7 @@ it was not fitted to.</p>
       <a class="ld-toc__h2" href="#measuring">Measuring</a>
       <a class="ld-toc__h2" href="#comparing-runs">Comparing runs</a>
       <a class="ld-toc__h3" href="#regression-workflow">Regression workflow</a>
+      <a class="ld-toc__h3" href="#comparing-exchange-codecs">Comparing exchange codecs</a>
       <a class="ld-toc__h2" href="#calibrating-routing">Calibrating routing</a>
     </aside>
   </main>

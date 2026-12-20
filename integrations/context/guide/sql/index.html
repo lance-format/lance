@@ -806,7 +806,14 @@ coordinates its tasks across the ready members, and holds its results.</p>
 DataFusion memory pool. A message that exceeds the remaining query or node
 budget fails explicitly with <code>resources_exhausted</code>; dropping a partition
 releases its queued bytes even when that partition was never polled. A live
-unpolled partition still applies backpressure to its shared connection.</p>
+partition that is not being read holds its shared connection at the
+<code>SQL_EXCHANGE_BUFFER_BYTES</code> threshold. When a reader that takes partitions in
+a data-dependent order, such as a sort-preserving merge, waits for a sibling
+whose next message is behind those queued bytes, and no message queued within
+the threshold has been consumed for 50 ms, the connection reads past the
+threshold until the waiting partition receives data. Those messages are still
+charged to the query's memory pool, so a reader that never catches up fails with
+<code>resources_exhausted</code> instead of waiting forever.</p>
 <p>Sending also admits encoded Flight messages against the producing query's
 DataFusion memory pool. Queued and yielded byte buffers keep their charge
 through clones and slices. The sender waits for earlier messages to release
@@ -853,7 +860,7 @@ incremental chunk encoding, staged attempt measurements and staged query output
 budget calls. Earlier revisions are refused
 before task dispatch. Standalone SQL and disabled SQL do not start a worker
 listener.
-The workspace pins a narrow <a href="https://github.com/jja725/datafusion-distributed/blob/0885279beabebce3cecc6bcc0d93fbf17362a3ae/BACKPORT.md">DFD 3.0.0 compatibility backport</a>
+The workspace pins a narrow <a href="https://github.com/jja725/datafusion-distributed/blob/356d29f48c067f09e361e0fe372402897d95c4de/BACKPORT.md">DFD 3.0.0 compatibility backport</a>
 without changing the resolved DataFusion 54 / Arrow 58 versions or features.
 It also includes <a href="https://github.com/datafusion-contrib/datafusion-distributed/pull/780">upstream task-cache cleanup</a>:
 closing a coordinator channel releases the worker cache's plan and session
@@ -930,12 +937,12 @@ references immediately. Existing partition streams retain their own references.<
 <tr>
 <td><code>SQL_EXCHANGE_COMPRESSION</code></td>
 <td><code>lz4</code></td>
-<td>Compression of exchanged data: <code>lz4</code>, <code>zstd</code> or <code>none</code>.</td>
+<td>Compression of exchanged data: <code>lz4</code>, <code>zstd</code> (Zstandard level 3, which Arrow IPC fixes) or <code>none</code>. The query's owner applies its own setting to all of the query's exchanges, unless the request's <code>exchange_compression</code> overrides it; readers decode any of them. Staged outputs use <code>SQL_SCALES_COMPRESSION</code>.</td>
 </tr>
 <tr>
 <td><code>SQL_EXCHANGE_BUFFER_BYTES</code></td>
 <td>64 MiB</td>
-<td>Bytes the reader of a stage's tasks buffers per worker connection before it stops pulling from that worker; a soft limit, since one larger message is still admitted. A query's connections buffer at most a sixteenth of the memory the query may hold on the node (its <code>SQL_QUERY_MEMORY_LIMIT_BYTES</code>, or the pool), half the eighth that spilling operators leave (see <strong>Memory</strong>), and at least one byte.</td>
+<td>Bytes the reader of a stage's tasks buffers per worker connection before it stops pulling from that worker; a soft limit, since one larger message is still admitted and a partition waiting behind messages that nobody consumes reads past it (see <strong>Query pools</strong>). A query's connections buffer at most a sixteenth of the memory the query may hold on the node (its <code>SQL_QUERY_MEMORY_LIMIT_BYTES</code>, or the pool), half the eighth that spilling operators leave (see <strong>Memory</strong>), and at least one byte.</td>
 </tr>
 <tr>
 <td><code>SQL_BROADCAST_JOINS</code></td>
@@ -2205,6 +2212,10 @@ its version 54 returns such an <code>array_agg</code> or <code>string_agg</code>
 <td>Override the defaults for unqualified names.</td>
 </tr>
 <tr>
+<td><code>exchange_compression</code></td>
+<td><code>lz4</code>, <code>zstd</code> or <code>none</code>: how this query's streaming exchanges compress their messages, instead of the owner's <code>SQL_EXCHANGE_COMPRESSION</code>. A diagnostic override for comparing codecs on the same processes; it has no effect on <code>single</code> or <code>scales</code> execution.</td>
+</tr>
+<tr>
 <td><code>versions</code></td>
 <td>Pin dataset versions: <code>[{"schema": "generic", "table": "events", "version": 12}]</code> (<code>schema</code> and <code>catalog</code> default to the request's defaults). A pin that matches no table the query reads is an error.</td>
 </tr>
@@ -2242,7 +2253,10 @@ its version 54 returns such an <code>array_agg</code> or <code>string_agg</code>
 <p>A query distributed across a pool (streaming or staged) also reports its
 plan's stages, for example <code>"distribution": {"distributed": true,
 "ready_workers": 2, "stages": [{"stage": 1, "tasks": 2}, {"stage": 2,
-"tasks": 2}]}</code>.</p>
+"tasks": 2}], "exchange_compression": "lz4"}</code>. <code>exchange_compression</code>, the
+codec its streaming exchanges use, is absent for staged execution and for a
+plan that exchanges nothing; <code>EXPLAIN</code> shows it on its <code>distribution:</code> line
+(for example <code>lz4 exchanges</code>).</p>
 <p><code>state</code> is <code>queued</code>, <code>running</code>, <code>succeeded</code>, <code>failed</code>, <code>cancelled</code> or
 <code>expired</code>; <code>results</code> is <code>pending</code>, <code>reading</code>, <code>streaming</code>, <code>delivered</code>,
 <code>spooled</code> (a committed replayable result) or <code>discarded</code>. A replayable query
