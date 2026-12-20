@@ -7,7 +7,8 @@ use lance_encoding::decoder::{DecodeResources, FilterExpression, ReadBatchTask};
 use lance_io::ReadBatchParams;
 
 use super::{
-    CachedProjectionPlan, DecodeEngine, StreamMode, error_context, params_to_requested_rows, with_file_context,
+    CachedProjectionPlan, DecodeEngine, StreamMode, error_context, params_to_requested_rows,
+    with_file_context,
 };
 
 impl DecodeEngine {

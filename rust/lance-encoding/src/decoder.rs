@@ -2832,9 +2832,11 @@ impl DecodeResources {
         lance_core::utils::tokio::spawn(async move {
             let (work, completed, completion) = job;
             let (task, warning, view_schema, backing, reservation) = work;
-            let result = task.into_batch(warning, view_schema).and_then(|(batch, size)| {
-                Ok((retain_batch_reservation(batch, reservation)?, size))
-            });
+            let result = task
+                .into_batch(warning, view_schema)
+                .and_then(|(batch, size)| {
+                    Ok((retain_batch_reservation(batch, reservation)?, size))
+                });
             drop(completed.send((result, backing)));
             drop(completion);
         })
@@ -3245,7 +3247,12 @@ impl StructuralBatchDecodeStream {
                 let (batch, data_size) =
                     if let (true, Some(resources)) = (spawn_batch_decode_tasks, &resources) {
                         resources
-                            .spawn_decode(next_task, emitted_batch_size_warning, view_schema, reservation)
+                            .spawn_decode(
+                                next_task,
+                                emitted_batch_size_warning,
+                                view_schema,
+                                reservation,
+                            )
                             .await?
                     } else {
                         run_batch_decode(
@@ -3618,39 +3625,6 @@ pub(crate) fn create_decode_stream_with_options(
     probe_width: bool,
     v20_admission: Option<Arc<V20AdmissionController>>,
 ) -> Result<BoxStream<'static, ReadBatchTask>> {
-    create_decode_stream_impl(
-        schema,
-        num_rows,
-        batch_size,
-        is_structural,
-        should_validate,
-        spawn_structural_batch_decode_tasks,
-        rx,
-        batch_size_bytes,
-        BatchSizeBytesMode::Strict,
-        limit_i32_offset_batch_size,
-        probe_width,
-        v20_admission,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn create_decode_stream_impl(
-    schema: &Schema,
-    num_rows: u64,
-    batch_size: u32,
-    is_structural: bool,
-    should_validate: bool,
-    spawn_structural_batch_decode_tasks: bool,
-    rx: mpsc::UnboundedReceiver<Result<DecoderMessage>>,
-    batch_size_bytes: Option<u64>,
-    batch_size_bytes_mode: BatchSizeBytesMode,
-    limit_i32_offset_batch_size: bool,
-    probe_width: bool,
-    v20_admission: Option<Arc<V20AdmissionController>>,
-    resources: Option<DecodeResources>,
-) -> Result<BoxStream<'static, ReadBatchTask>> {
     if is_structural {
         let arrow_schema = ArrowSchema::from(schema);
         let structural_decoder = StructuralStructDecoder::new(
@@ -3660,24 +3634,18 @@ fn create_decode_stream_impl(
             /*nullable=*/ false,
         )?
         .with_column_contexts(root_column_contexts(schema));
-        let mut stream = StructuralBatchDecodeStream::with_context(
+        Ok(StructuralBatchDecodeStream::with_context(
             DecoderContext::new(rx),
             batch_size,
             num_rows,
             structural_decoder,
             spawn_structural_batch_decode_tasks,
             batch_size_bytes,
-            batch_size_bytes_mode,
+            BatchSizeBytesMode::Strict,
             None,
-        );
-        stream.resources = resources;
-        Ok(stream.into_stream_with_probe(probe_width))
+        )
+        .into_stream_with_probe(probe_width))
     } else {
-        if resources.is_some() {
-            return Err(Error::not_supported(
-                "accounted decoding requires a structural file",
-            ));
-        }
         let arrow_schema = ArrowSchema::from(schema);
         let root_fields = arrow_schema.fields;
 
@@ -4206,6 +4174,11 @@ async fn create_scheduler_decoder(
 
     let is_structural = column_infos[0].is_structural();
     let admitted_io = config.io.decode_reservation().map(|_| config.io.clone());
+    if resources.is_some() && !is_structural {
+        return Err(Error::not_supported(
+            "accounted decoding requires a structural file",
+        ));
+    }
     if admitted_io.is_some() && !is_structural {
         return Err(Error::not_supported(
             "pre-admitted decoding requires structural encoding",
@@ -6978,6 +6951,7 @@ mod tests {
     #[derive(Debug, Clone)]
     struct ObservedDecodePage {
         backing: Weak<DecodeBackingProbe>,
+        admitted: Weak<()>,
         decoded: Arc<AtomicBool>,
         should_fail: bool,
     }
@@ -6999,6 +6973,10 @@ mod tests {
                 self.backing.upgrade().is_some(),
                 "native decode lost its backing lease"
             );
+            assert!(
+                self.admitted.upgrade().is_some(),
+                "native decode lost its I/O admission"
+            );
             self.decoded.store(true, Ordering::Release);
             if self.should_fail {
                 Err(Error::io("test structural decode failure"))
@@ -7015,6 +6993,23 @@ mod tests {
     async fn test_cancelled_structural_decode_owns_backing_until_completion(
         #[case] should_fail: bool,
     ) {
+        #[derive(Debug)]
+        struct AdmittedIo(Arc<()>);
+
+        impl EncodingsIo for AdmittedIo {
+            fn submit_request(
+                &self,
+                _ranges: Vec<Range<u64>>,
+                _priority: u64,
+            ) -> BoxFuture<'static, Result<Vec<Bytes>>> {
+                panic!("the test page has no I/O")
+            }
+
+            fn decode_reservation(&self) -> Option<Arc<dyn Send + Sync>> {
+                Some(self.0.clone())
+            }
+        }
+
         let tasks = Arc::new(ResourceTaskGroup::default());
         let reserved = Arc::new(AtomicUsize::new(0));
         let pool = Arc::new(DecodeTestPool {
@@ -7027,9 +7022,12 @@ mod tests {
             _charge: pool.reserve("test decoded backing", backing_bytes).unwrap(),
         });
         let backing_ref = Arc::downgrade(&backing);
+        let admitted = Arc::new(());
+        let admitted_ref = Arc::downgrade(&admitted);
         let decoded = Arc::new(AtomicBool::new(false));
         let page = ObservedDecodePage {
             backing: backing_ref.clone(),
+            admitted: admitted_ref.clone(),
             decoded: decoded.clone(),
             should_fail,
         };
@@ -7052,6 +7050,7 @@ mod tests {
         drop(tx);
         let mut stream = StructuralBatchDecodeStream::new(rx, 1, 1, root, true, None);
         stream.resources = Some(DecodeResources::new(pool, backing));
+        stream._io_keepalive = Some(Arc::new(AdmittedIo(admitted)));
         let mut stream = stream.into_stream();
         let mut task = stream.next().await.unwrap().task;
         drop(stream);
@@ -7066,6 +7065,7 @@ mod tests {
         assert!(!decoded.load(Ordering::Acquire));
         assert_eq!(tasks.active(), 1);
         assert!(backing_ref.upgrade().is_some());
+        assert!(admitted_ref.upgrade().is_some());
         let mut completion = std::pin::pin!(tasks.wait());
         assert!(futures::poll!(&mut completion).is_pending());
         tokio::time::timeout(Duration::from_secs(1), completion)
@@ -7073,6 +7073,7 @@ mod tests {
             .unwrap();
         assert!(decoded.load(Ordering::Acquire));
         assert!(backing_ref.upgrade().is_none());
+        assert!(admitted_ref.upgrade().is_none());
         assert_eq!(tasks.active(), 0);
         assert_eq!(reserved.load(Ordering::Acquire), 0);
     }

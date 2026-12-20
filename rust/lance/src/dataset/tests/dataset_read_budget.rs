@@ -4953,7 +4953,7 @@ async fn compressed_narrow_page_charges_only_aligned_buffers_between_units() {
     let (_, io) = with_io_stats(&ds, async {
         let mut offset = 0;
         for mut unit in units {
-            let reservation = scan.admission().reserve_unit(&mut unit).await;
+            let reservation = scan.admission().reserve_unit(&mut unit).await.unwrap();
             let mut batches = reader
                 .with_io_stats(reservation.clone())
                 .read_ranges(unit.ranges.into(), 1024)
