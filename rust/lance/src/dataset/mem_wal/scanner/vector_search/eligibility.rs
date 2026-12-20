@@ -6,11 +6,37 @@
 
 use std::sync::Arc;
 
-use arrow_array::FixedSizeListArray;
+use arrow_array::{BooleanArray, FixedSizeListArray, cast::AsArray};
+use lance_linalg::distance::DistanceType;
+
+use crate::dataset::mem_wal::hnsw::{HnswElement, all_fsl_rows_eligible, is_fsl_row_eligible};
 use arrow_schema::SchemaRef;
 use datafusion::physical_plan::ExecutionPlan;
 use lance_arrow::{RecordBatchExt, SchemaExt};
 use lance_core::{Error, Result};
+
+fn floating_eligible_mask<T: HnswElement>(
+    fsl: &FixedSizeListArray,
+    dim: usize,
+    distance_type: DistanceType,
+) -> Option<BooleanArray> {
+    use arrow_array::Array;
+
+    let values = fsl.values().as_primitive::<T>();
+    if all_fsl_rows_eligible::<T>(fsl, values, dim, distance_type) {
+        return None;
+    }
+    let mask = BooleanArray::from_iter((0..fsl.len()).map(|row| {
+        Some(is_fsl_row_eligible::<T>(
+            fsl,
+            values,
+            dim,
+            row,
+            distance_type,
+        ))
+    }));
+    (mask.true_count() != fsl.len()).then_some(mask)
+}
 
 /// Compute a row-eligibility mask for a `FixedSizeListArray` under `distance_type`,
 /// returning `Ok(None)` when every row in `fsl` is eligible (zero-copy fast path)
@@ -23,17 +49,11 @@ use lance_core::{Error, Result};
 ///   and all floating-point components must be finite.
 pub fn eligible_fsl_mask(
     fsl: &FixedSizeListArray,
-    distance_type: lance_linalg::distance::DistanceType,
-) -> Result<Option<arrow_array::BooleanArray>> {
-    use arrow_array::cast::AsArray;
-    use arrow_array::types::{Float32Type, Int8Type, UInt8Type};
-    use arrow_array::{Array, BooleanArray};
+    distance_type: DistanceType,
+) -> Result<Option<BooleanArray>> {
+    use arrow_array::Array;
+    use arrow_array::types::{Float16Type, Float32Type, Int8Type, UInt8Type};
     use arrow_schema::DataType;
-    use lance_linalg::distance::DistanceType;
-
-    use crate::dataset::mem_wal::hnsw::{
-        all_f32_slice_finite, is_f32_cosine_row_fast_eligible, is_f32_fsl_row_eligible,
-    };
 
     if fsl.is_empty() {
         return Ok(None);
@@ -44,32 +64,15 @@ pub fn eligible_fsl_mask(
     }
 
     match fsl.value_type() {
-        DataType::Float32 => {
-            let values_f32 = fsl.values().as_primitive::<Float32Type>();
-            let expected = fsl.len() * dim;
-            let values_slice = &values_f32.values()[..expected];
-            if fsl.null_count() == 0 {
-                let all_eligible = match distance_type {
-                    DistanceType::Cosine => values_slice
-                        .chunks_exact(dim)
-                        .all(is_f32_cosine_row_fast_eligible),
-                    _ => values_f32.null_count() == 0 && all_f32_slice_finite(values_slice),
-                };
-                if all_eligible {
-                    return Ok(None);
-                }
-            }
-            let mask = BooleanArray::from_iter((0..fsl.len()).map(|row| {
-                Some(is_f32_fsl_row_eligible(
-                    fsl,
-                    values_f32,
-                    dim,
-                    row,
-                    distance_type,
-                ))
-            }));
-            Ok((mask.true_count() != fsl.len()).then_some(mask))
+        DataType::Float16 if distance_type == DistanceType::Cosine => {
+            let mask = floating_eligible_mask::<Float16Type>(fsl, dim, distance_type);
+            Ok(mask)
         }
+        DataType::Float32 => Ok(floating_eligible_mask::<Float32Type>(
+            fsl,
+            dim,
+            distance_type,
+        )),
         DataType::Float16 | DataType::Float64 => {
             let mask = if distance_type == DistanceType::Cosine {
                 let normalized = lance_linalg::kernels::normalize_fsl(fsl)?;

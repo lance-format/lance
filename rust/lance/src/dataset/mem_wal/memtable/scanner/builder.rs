@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use arrow_array::{Array, RecordBatch};
+use arrow_array::{Array, RecordBatch, cast::AsArray};
 use arrow_schema::{DataType, Field, SchemaRef};
 use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
@@ -741,9 +741,28 @@ impl MemTableScanner {
     /// * `k` - Number of nearest neighbors to return.
     pub fn nearest(&mut self, column: &str, query: &dyn Array, k: usize) -> Result<&mut Self> {
         validate_nearest_query(query, k)?;
+        let mut query_vector = query.slice(0, query.len());
+        if let Ok(field) = self.schema.field_with_name(column)
+            && let DataType::FixedSizeList(item, dim) = field.data_type()
+            && item.data_type() == &DataType::Float16
+        {
+            use crate::dataset::mem_wal::scanner::{coerce_f16_fsl_query, coerce_f16_query};
+
+            query_vector = if let Some(fsl) = query.as_fixed_size_list_opt() {
+                Arc::new(coerce_f16_fsl_query(fsl, *dim)?)
+            } else {
+                if query.len() != *dim as usize {
+                    return Err(Error::invalid_input(format!(
+                        "query vector dimension {} does not match column dimension {dim}",
+                        query.len()
+                    )));
+                }
+                coerce_f16_query(query_vector)?
+            };
+        }
         self.search.set_vector(VectorQuery {
             column: column.to_string(),
-            query_vector: query.slice(0, query.len()),
+            query_vector,
             k,
             nprobes: 1,
             maximum_nprobes: None,

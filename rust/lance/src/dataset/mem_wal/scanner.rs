@@ -31,10 +31,11 @@
 //! let stream = scanner.try_into_stream().await?;
 //! ```
 
-use arrow_array::Array;
-use arrow_schema::Schema as ArrowSchema;
+use arrow_array::{Array, ArrayRef, FixedSizeListArray, cast::AsArray, types::Float32Type};
+use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use datafusion::common::ToDFSchema;
 use datafusion::prelude::{Expr, SessionContext};
+use lance_arrow::floats::{FloatType, coerce_float_vector};
 use lance_core::{Error, Result};
 
 mod block_list;
@@ -219,4 +220,42 @@ pub(crate) fn validate_nearest_query(query: &dyn Array, k: usize) -> Result<()> 
         ));
     }
     validate_query_non_null(query)
+}
+
+/// Coerce a non-null query for a Float16 column as the dataset scanner does.
+pub(super) fn coerce_f16_query(query: ArrayRef) -> Result<ArrayRef> {
+    match query.data_type() {
+        DataType::Float16 => Ok(query),
+        DataType::Float32 => Ok(coerce_float_vector(
+            query.as_primitive::<Float32Type>(),
+            FloatType::Float16,
+        )?),
+        dtype => Err(Error::invalid_input(format!(
+            "Float16 vector column requires a Float16 or Float32 query, got {dtype}"
+        ))),
+    }
+}
+
+/// Validate a single list query for a Float16 column and coerce its values.
+pub(super) fn coerce_f16_fsl_query(
+    query: &FixedSizeListArray,
+    dim: i32,
+) -> Result<FixedSizeListArray> {
+    validate_query_non_null(query)?;
+    if query.len() != 1 || query.value_length() != dim {
+        return Err(Error::invalid_input(format!(
+            "Float16 vector search expects one query of dimension {dim}, got {} vectors of dimension {}",
+            query.len(),
+            query.value_length()
+        )));
+    }
+    if query.value_type() == DataType::Float16 {
+        return Ok(query.clone());
+    }
+    Ok(FixedSizeListArray::try_new(
+        std::sync::Arc::new(Field::new("item", DataType::Float16, true)),
+        dim,
+        coerce_f16_query(query.value(0))?,
+        None,
+    )?)
 }

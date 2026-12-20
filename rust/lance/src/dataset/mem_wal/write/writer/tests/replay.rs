@@ -1688,9 +1688,11 @@ async fn test_replay_recovers_oldest_write_millis_from_wal_entry() {
 async fn test_replay_after_unclosed_drop_recovers_hnsw_with_nonfinite_and_child_nulls(
     #[values(
         lance_linalg::distance::DistanceType::L2,
-        lance_linalg::distance::DistanceType::Cosine
+        lance_linalg::distance::DistanceType::Cosine,
+        lance_linalg::distance::DistanceType::Dot
     )]
     metric: lance_linalg::distance::DistanceType,
+    #[values(DataType::Float16, DataType::Float32)] element_type: DataType,
 ) {
     use arrow_array::types::Float32Type;
 
@@ -1706,7 +1708,10 @@ async fn test_replay_after_unclosed_drop_recovers_hnsw_with_nonfinite_and_child_
         ),
         Field::new(
             "vector",
-            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), dim),
+            DataType::FixedSizeList(
+                Arc::new(Field::new("item", element_type.clone(), true)),
+                dim,
+            ),
             true,
         ),
     ]));
@@ -1725,7 +1730,8 @@ async fn test_replay_after_unclosed_drop_recovers_hnsw_with_nonfinite_and_child_
             rows.iter().map(|(_, v)| *v),
             dim,
         );
-        RecordBatch::try_new(schema.clone(), vec![Arc::new(ids), Arc::new(vecs)]).unwrap()
+        let vectors = arrow::compute::cast(&vecs, schema.field(1).data_type()).unwrap();
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(ids), vectors]).unwrap()
     };
 
     // Writer A: durable puts across 2 WAL batches, then drop WITHOUT `close()` so
@@ -1830,35 +1836,63 @@ async fn test_replay_after_unclosed_drop_recovers_hnsw_with_nonfinite_and_child_
         );
 
         // 2. Vector search returns exact eligible rows without NaN/±inf leaks.
-        let knn_builder =
-            LsmScanner::without_base_table(schema, base_uri, vec![snap], vec!["id".to_string()])
-                .with_in_memory_memtables(shard_id, in_mem);
-        let knn_batches: Vec<RecordBatch> = knn_builder
+        let knn_builder = || {
+            LsmScanner::without_base_table(
+                schema.clone(),
+                base_uri,
+                vec![snap.clone()],
+                vec!["id".to_string()],
+            )
+            .with_in_memory_memtables(shard_id, in_mem.clone())
+        };
+        let result = knn_builder()
             .nearest("vector", query, 8)
             .unwrap()
             .distance_metric(metric)
-            .try_into_stream()
-            .await
-            .unwrap()
-            .try_collect()
+            .try_into_batch()
             .await
             .unwrap();
-        let mut ids: Vec<i32> = knn_batches
-            .iter()
-            .flat_map(|b| {
-                b.column_by_name("id")
-                    .unwrap()
-                    .as_primitive::<arrow_array::types::Int32Type>()
-                    .values()
-                    .iter()
-                    .copied()
-            })
-            .collect();
+        let mut ids = result["id"]
+            .as_primitive::<arrow_array::types::Int32Type>()
+            .values()
+            .to_vec();
         ids.sort_unstable();
         if metric == lance_linalg::distance::DistanceType::Cosine {
             assert_eq!(ids, vec![3, 4, 7]);
         } else {
             assert_eq!(ids, vec![2, 4, 7]);
+        }
+
+        // The same query passes through MemTable brute-force filtering while
+        // active, and standard Lance ANN plus refinement once flushed.
+        let filtered = knn_builder()
+            .nearest("vector", query, 8)
+            .unwrap()
+            .distance_metric(metric)
+            .filter("id >= 4")
+            .unwrap()
+            .refine(2)
+            .try_into_batch()
+            .await
+            .unwrap();
+        let ids = filtered["id"]
+            .as_primitive::<arrow_array::types::Int32Type>()
+            .values();
+        let distances = filtered["_distance"]
+            .as_primitive::<arrow_array::types::Float32Type>()
+            .values();
+        let expected = match metric {
+            lance_linalg::distance::DistanceType::L2 => [20.0, 26.0],
+            lance_linalg::distance::DistanceType::Cosine => [0.4, 1.0],
+            lance_linalg::distance::DistanceType::Dot => [-2.0, 1.0],
+            _ => unreachable!(),
+        };
+        assert_eq!(ids.as_ref(), &[4, 7]);
+        for (&actual, expected) in distances.iter().zip(expected) {
+            assert!(
+                (actual - expected).abs() < 1e-5,
+                "{metric:?}: {actual} vs {expected}"
+            );
         }
     }
 
@@ -1888,10 +1922,12 @@ async fn test_replay_after_unclosed_drop_recovers_hnsw_with_nonfinite_and_child_
 /// rotates and flushes both a mixed finite/non-finite generation and an
 /// all-ineligible generation (`FlushOutcome::Skip`) during `ShardWriter::open`,
 /// losing zero durable rows and keeping vector search exact.
+#[rstest]
 #[tokio::test]
-async fn test_wal_only_mid_replay_rotation_flushes_mixed_and_all_ineligible_generations() {
+async fn test_wal_only_mid_replay_rotation_flushes_mixed_and_all_ineligible_generations(
+    #[values(DataType::Float16, DataType::Float32)] element_type: DataType,
+) {
     use arrow_array::types::Float32Type;
-    use futures::TryStreamExt;
     use lance_linalg::distance::DistanceType;
 
     let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
@@ -1906,7 +1942,10 @@ async fn test_wal_only_mid_replay_rotation_flushes_mixed_and_all_ineligible_gene
         ),
         Field::new(
             "vector",
-            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), dim),
+            DataType::FixedSizeList(
+                Arc::new(Field::new("item", element_type.clone(), true)),
+                dim,
+            ),
             true,
         ),
     ]));
@@ -1925,7 +1964,8 @@ async fn test_wal_only_mid_replay_rotation_flushes_mixed_and_all_ineligible_gene
             rows.iter().map(|(_, v)| *v),
             dim,
         );
-        RecordBatch::try_new(schema.clone(), vec![Arc::new(ids), Arc::new(vecs)]).unwrap()
+        let vectors = arrow::compute::cast(&vecs, schema.field(1).data_type()).unwrap();
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(ids), vectors]).unwrap()
     };
 
     // Writer A is WAL-only (`enable_memtable: false`, see `replay.rs:561-585`).
@@ -2042,27 +2082,34 @@ async fn test_wal_only_mid_replay_rotation_flushes_mixed_and_all_ineligible_gene
     }
     assert_eq!(all_rows, 10);
 
-    // Vector search under Dot `[1, 1, 0, 0]` must return only eligible finite rows `[9, 1, 4]`
-    // in exact Dot order (`-inf` from id=5 in the skipped generation must NEVER appear!).
+    // The collector sees the indexed L1 generation, the unindexed L1
+    // generation and the active HNSW together. Verify plan_search directly,
+    // as well as the LsmScanner facade below.
+    use crate::dataset::mem_wal::scanner::{LsmDataSourceCollector, LsmVectorSearchPlanner};
+    use lance_arrow::FixedSizeListArrayExt;
     let in_mem = writer_b.in_memory_memtable_refs().await.unwrap();
     let query = Float32Array::from(vec![1.0_f32, 1.0, 0.0, 0.0]);
-    let knn_batches: Vec<RecordBatch> =
-        LsmScanner::without_base_table(schema, &base_uri, vec![snap], vec!["id".to_string()])
-            .with_in_memory_memtables(shard_id, in_mem)
-            .nearest("vector", &query, 10)
-            .unwrap()
-            .distance_metric(DistanceType::Dot)
-            .try_into_stream()
-            .await
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
-    let ids: Vec<i32> = knn_batches
+    let fsl = FixedSizeListArray::try_new_from_values(query.clone(), dim).unwrap();
+    let collector = LsmDataSourceCollector::without_base_table(&base_uri, vec![snap.clone()])
+        .with_in_memory_memtables(shard_id, in_mem.clone());
+    let planner = LsmVectorSearchPlanner::new(
+        collector,
+        vec!["id".to_string()],
+        schema.clone(),
+        "vector".to_string(),
+        DistanceType::Dot,
+    );
+    let plan = planner
+        .plan_search(&fsl, 10, 1, None, true, 1.0)
+        .await
+        .unwrap();
+    let batches = datafusion::physical_plan::collect(plan, Arc::new(Default::default()))
+        .await
+        .unwrap();
+    let ids: Vec<i32> = batches
         .iter()
-        .flat_map(|b| {
-            b.column_by_name("id")
-                .unwrap()
+        .flat_map(|batch| {
+            batch["id"]
                 .as_primitive::<arrow_array::types::Int32Type>()
                 .values()
                 .iter()
@@ -2070,6 +2117,58 @@ async fn test_wal_only_mid_replay_rotation_flushes_mixed_and_all_ineligible_gene
         })
         .collect();
     assert_eq!(ids, vec![9, 1, 4]);
+
+    let key: arrow_array::ArrayRef = if element_type == DataType::Float16 {
+        let overflow_key = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![1e8, 1.0, 0.0, 0.0]),
+            dim,
+        )
+        .unwrap();
+        let empty = planner
+            .plan_search(&overflow_key, 10, 1, None, true, 1.0)
+            .await
+            .unwrap();
+        let batches = datafusion::physical_plan::collect(empty, Arc::new(Default::default()))
+            .await
+            .unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+
+        let null_key = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            [Some([Some(1.0), None, Some(0.0), Some(0.0)])],
+            dim,
+        );
+        let error = planner
+            .plan_search(&null_key, 10, 1, None, true, 1.0)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("non-null"), "{error}");
+
+        Arc::new(arrow_array::Float16Array::from(vec![
+            half::f16::ONE,
+            half::f16::ONE,
+            half::f16::ZERO,
+            half::f16::ZERO,
+        ]))
+    } else {
+        Arc::new(query)
+    };
+    let result =
+        LsmScanner::without_base_table(schema, &base_uri, vec![snap], vec!["id".to_string()])
+            .with_in_memory_memtables(shard_id, in_mem)
+            .nearest("vector", key.as_ref(), 10)
+            .unwrap()
+            .distance_metric(DistanceType::Dot)
+            .try_into_batch()
+            .await
+            .unwrap();
+    assert_eq!(
+        result["id"]
+            .as_primitive::<arrow_array::types::Int32Type>()
+            .values()
+            .as_ref(),
+        &[9, 1, 4],
+    );
 
     writer_b.close().await.unwrap();
 }

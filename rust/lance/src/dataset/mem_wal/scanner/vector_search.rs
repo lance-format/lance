@@ -8,8 +8,7 @@
 use std::sync::Arc;
 
 use arrow_array::{Array, FixedSizeListArray};
-use arrow_schema::SchemaRef;
-use arrow_schema::SortOptions;
+use arrow_schema::{DataType, SchemaRef, SortOptions};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_plan::ExecutionPlan;
@@ -481,6 +480,19 @@ impl LsmVectorSearchPlanner {
             ));
         }
         super::validate_query_non_null(query_vector)?;
+        // The dataset scanner also casts Float32 queries to the column dtype.
+        // Do it before the shared eligibility check so all tiers see the same
+        // key, including values that overflow or round to zero in Float16.
+        let coerced;
+        let query_vector = if let Ok(field) = self.base_schema.field_with_name(&self.vector_column)
+            && let DataType::FixedSizeList(item, dim) = field.data_type()
+            && item.data_type() == &DataType::Float16
+        {
+            coerced = super::coerce_f16_fsl_query(query_vector, *dim)?;
+            &coerced
+        } else {
+            query_vector
+        };
 
         let sources = self.collector.collect_uncompacted().await?;
         validate_projection_names(projection, &self.base_schema, &[DISTANCE_COLUMN])?;

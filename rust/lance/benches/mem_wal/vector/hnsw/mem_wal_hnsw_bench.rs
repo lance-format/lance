@@ -7,7 +7,7 @@ use std::error::Error;
 use std::sync::Arc;
 use std::time::Instant;
 
-use arrow_array::{ArrayRef, FixedSizeListArray, Float32Array};
+use arrow_array::{ArrayRef, FixedSizeListArray, Float32Array, types::Float32Type};
 use arrow_schema::{DataType, Field};
 use lance_linalg::distance::DistanceType;
 use rayon::prelude::*;
@@ -406,7 +406,11 @@ impl Ord for ExactNeighbor {
     }
 }
 
-fn exact_top_k(query: &[f32], k: usize, vectors: &impl VectorSource) -> Vec<u32> {
+fn exact_top_k(
+    query: &[f32],
+    k: usize,
+    vectors: &impl VectorSource<Element = Float32Type>,
+) -> Vec<u32> {
     let mut heap = std::collections::BinaryHeap::with_capacity(k);
     for id in 0..vectors.len() as u32 {
         let candidate = ExactNeighbor {

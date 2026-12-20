@@ -15,6 +15,7 @@ use std::collections::HashSet;
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
 
+use arrow_array::types::{Float16Type, Float32Type};
 use arrow_array::{Array, BooleanArray, Float32Array, RecordBatch, UInt64Array, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::ScalarValue;
@@ -41,7 +42,8 @@ use lance_linalg::distance::DistanceType;
 use super::super::builder::VectorQuery;
 use super::newest_pk_positions;
 use super::vector::DISTANCE_COLUMN;
-use crate::dataset::mem_wal::hnsw::{is_f32_fsl_row_eligible, is_f32_slice_eligible};
+
+use crate::dataset::mem_wal::hnsw::{HnswElement, is_f32_slice_eligible, is_fsl_row_eligible};
 use crate::dataset::mem_wal::index::IndexStore;
 use crate::dataset::mem_wal::index::{SearchContext, evaluate_index_filter};
 use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
@@ -373,9 +375,18 @@ impl MemTableBruteForceVectorExec {
         let query_flat = self.query_as_flat()?;
         let column_name = self.query.column.as_str();
         let distance_type = self.query.distance_type.unwrap_or(DEFAULT_DISTANCE_TYPE);
-        if let Some(query_f32) = query_flat.as_primitive_opt::<arrow_array::types::Float32Type>()
-            && !is_f32_slice_eligible(query_f32.values(), distance_type)
-        {
+        let query_is_eligible = match query_flat.data_type() {
+            DataType::Float16 => Float16Type::row_eligible(
+                query_flat.as_primitive::<Float16Type>().values(),
+                distance_type,
+            ),
+            DataType::Float32 => is_f32_slice_eligible(
+                query_flat.as_primitive::<Float32Type>().values(),
+                distance_type,
+            ),
+            _ => true,
+        };
+        if !query_is_eligible {
             return Ok(Vec::new());
         }
 
@@ -436,9 +447,7 @@ impl MemTableBruteForceVectorExec {
             })?;
 
             let dim = column_fsl.value_length() as usize;
-            let values_f32 = column_fsl
-                .values()
-                .as_primitive_opt::<arrow_array::types::Float32Type>();
+            let values_f32 = column_fsl.values().as_primitive_opt::<Float32Type>();
             let non_f32_mask = if values_f32.is_none() {
                 eligible_fsl_mask(column_fsl, distance_type)?
             } else {
@@ -456,7 +465,13 @@ impl MemTableBruteForceVectorExec {
             for row in rows {
                 let row_usize = row as usize;
                 if let Some(vals) = values_f32
-                    && !is_f32_fsl_row_eligible(column_fsl, vals, dim, row_usize, distance_type)
+                    && !is_fsl_row_eligible::<Float32Type>(
+                        column_fsl,
+                        vals,
+                        dim,
+                        row_usize,
+                        distance_type,
+                    )
                 {
                     continue;
                 }
@@ -824,7 +839,7 @@ mod tests {
             let dists = batch
                 .column_by_name(DISTANCE_COLUMN)
                 .unwrap()
-                .as_primitive::<arrow_array::types::Float32Type>();
+                .as_primitive::<Float32Type>();
             for i in 0..batch.num_rows() {
                 id_dist.push((ids.value(i), dists.value(i)));
             }
