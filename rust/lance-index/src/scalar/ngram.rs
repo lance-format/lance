@@ -117,6 +117,11 @@ const POSTING_LIST_READ_BATCH_ROWS: usize = 1024;
 /// Input batches decoded ahead of the consumer.
 const POSTING_LIST_READ_BATCH_READAHEAD: u32 = 2;
 
+/// Target 4 MiB of decoded postings per batch on local spills. This uses
+/// V2.0's deferred payload reads so posting bytes are scheduled when the
+/// decoder needs them.
+const SPILL_READ_BATCH_BYTES: u64 = 4 * 1024 * 1024;
+
 use std::sync::LazyLock;
 
 pub static TOKENS_FIELD: LazyLock<Field> =
@@ -1377,11 +1382,14 @@ impl NGramIndexBuilder {
         let tokenizer = NGRAM_TOKENIZER.clone();
 
         let tmpdir = Arc::new(TempDir::default());
-        let spill_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
-            tmpdir.obj_path(),
-            Arc::new(LanceCache::no_cache()),
-        ));
+        let spill_store = Arc::new(
+            LanceIndexStore::new(
+                Arc::new(ObjectStore::local()),
+                tmpdir.obj_path(),
+                Arc::new(LanceCache::no_cache()),
+            )
+            .with_read_batch_size_bytes(SPILL_READ_BATCH_BYTES),
+        );
 
         Ok(Self {
             tokenizer,
@@ -3693,12 +3701,8 @@ mod tests {
 
     #[tokio::test]
     async fn spill_merge_preserves_postings_with_a_tight_read_budget() {
-        let tmp = TempDir::default();
-        let store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
-            tmp.obj_path(),
-            Arc::new(LanceCache::no_cache()),
-        ));
+        let builder = NGramIndexBuilder::try_new(Default::default()).unwrap();
+        let store = builder.spill_store.clone();
         for (id, tokens, row_addresses) in [(1, vec![1, 3], [2, 4]), (2, vec![2, 3], [2, 6])] {
             let mut writer = store
                 .new_index_file(
