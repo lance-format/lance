@@ -14677,8 +14677,8 @@ def test_create_table_from_pylist(tmp_path):
 @pytest.mark.parametrize("operation", ["create", "append", "merge"])
 @pytest.mark.parametrize(
     "first",
-    [{"id": 1}, {"id": 1, "score": None, "label": None}],
-    ids=["late_keys", "complete_first_row"],
+    [{"id": 1}, {"id": 1, "score": None}, {"id": 1, "score": None, "label": None}],
+    ids=["late_keys", "equal_width_different_keys", "complete_first_row"],
 )
 def test_pylist_keeps_keys_from_later_rows(tmp_path, operation, first):
     rows = [first.copy(), {"id": 2, "score": 42}, {"id": 3, "label": "new"}]
@@ -14687,7 +14687,7 @@ def test_pylist_keeps_keys_from_later_rows(tmp_path, operation, first):
     )
 
     if operation == "create":
-        ds = lance.write_dataset(rows, tmp_path)
+        ds = lance.write_dataset(rows, tmp_path, max_rows_per_file=2)
     elif operation == "append":
         ds = lance.write_dataset(expected.slice(0, 0), tmp_path)
         ds.insert(rows)

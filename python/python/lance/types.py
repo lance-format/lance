@@ -272,7 +272,7 @@ def _fill_missing_keys(rows: list[object]) -> list[object]:
     # Arrow infers columns from the first row only, dropping keys that appear later.
     if not all(isinstance(row, dict) for row in rows):
         return rows
-    keys = dict.fromkeys(key for row in rows for key in row)
+    keys = dict.fromkeys(itertools.chain.from_iterable(rows))
     if all(len(row) == len(keys) for row in rows):
         return rows
     # Arrow fills absent values with null once the first row names every column.
