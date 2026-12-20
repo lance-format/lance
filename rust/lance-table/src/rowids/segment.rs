@@ -6,6 +6,8 @@ use std::ops::{Range, RangeInclusive};
 use super::{bitmap::Bitmap, encoded_array::EncodedU64Array, runs::HoleRuns};
 use lance_core::deepsize::DeepSizeOf;
 
+pub(super) mod split;
+
 /// Convert an estimated serialized byte cost from `u128` to `usize`, saturating
 /// at [`usize::MAX`] when the value does not fit (infeasible encodings).
 #[inline]
@@ -1119,6 +1121,8 @@ impl SegmentCursorState {
         let range_start = range.start;
         let bitmap_bytes = bitmap.bytes();
         while let Some(&byte) = bitmap_bytes.get(self.byte_idx) {
+            #[cfg(test)]
+            super::bitmap::work_counter::record_select_byte_visit();
             let ones = byte.count_ones() as usize;
             if remaining < ones {
                 let mut b = byte;
