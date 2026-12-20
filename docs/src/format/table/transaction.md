@@ -147,8 +147,8 @@ values used by the delete predicate and the physical row offsets used by the del
 delete updates, the rebased transaction uses the current data files.
 
 These operations conflict with delete but can potentially be rebased. Two Deletes
-may merge their deletion vectors; overlapping rows are a retryable conflict for
-every other pair of operations.
+may merge their deletion vectors; if either operation is an Update, overlapping
+rows are a retryable conflict.
 
 - Delete: two Deletes that modify the same fragment may merge their deletion
   vectors even when both delete the same rows. The merged vector must be the
@@ -460,10 +460,14 @@ are rebaseable conflicts with Update:
 - Update
 
 An Update must not merge with a concurrent Delete or Update that modified the same
-rows; the conflict is retryable. An Update writes the new version of each row it
-changes into a new fragment. Rebased over a Delete of that row, it would bring a
-deleted row back. Over another Update, the row would appear twice, once per Update.
-Two Deletes may merge; see [Delete Compatibility](#delete-compatibility).
+rows; the conflict is retryable. The Update read its rows from a snapshot and wrote
+their new values against it. Rebased over a Delete of a row it selected, REWRITE_ROWS
+re-inserts the deleted row. Rebased over another Update on the same rows, REWRITE_ROWS
+inserts a second copy of the row, and REWRITE_COLUMNS leaves two column versions for
+the same rows, so one Update's values are lost. In the other direction, a pending
+Delete selected rows by values the committed Update has since changed, and
+REWRITE_ROWS may have moved them to other fragments. Two Deletes may merge; see
+[Delete Compatibility](#delete-compatibility).
 
 ### UpdateConfig
 
