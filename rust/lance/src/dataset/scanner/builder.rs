@@ -671,6 +671,9 @@ impl Scanner {
     /// underlying storage.  These rows will have the `_rowid` column set to NULL.  The other columns
     /// (include _rowaddr) will be set to their deleted values.
     ///
+    /// A cast that rewrites part of a list of structs stores no items for rows that were
+    /// already deleted.  Those rows have an empty list in that column.
+    ///
     /// This can be useful for generating aligned fragments or debugging
     ///
     /// Note: when entire fragments are deleted, the scanner will not emit any rows for that fragment
