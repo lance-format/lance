@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use tokio::sync::Barrier;
+
 use arrow_array::types::{Float32Type, Int32Type};
 use arrow_array::{RecordBatchIterator, cast::AsArray, record_batch};
 use bytes::Bytes;
@@ -55,16 +57,18 @@ impl Drop for InFlightGuard {
     }
 }
 
-/// Records peak distinct in-flight file paths for selected FTS file suffixes and
-/// optionally injects deterministic per-path delays and errors. Never holds a
-/// mutex guard across `.await`.
+/// Records peak in-flight reads for selected FTS file suffixes and optionally
+/// injects deterministic per-path delays and errors. Never holds a mutex guard
+/// across `.await`.
 #[derive(Debug)]
 struct FtsReadProbe {
     suffixes: &'static [&'static str],
     enabled: Arc<AtomicBool>,
     in_flight: Arc<Mutex<HashMap<String, usize>>>,
     peak: Arc<AtomicUsize>,
-    hold_until: Arc<AtomicUsize>,
+    gate: Arc<Mutex<Option<Arc<Barrier>>>>,
+    gate_waiters: Arc<AtomicUsize>,
+    count_requests: bool,
     faults: Arc<HashMap<String, (Duration, &'static str)>>,
 }
 
@@ -75,7 +79,11 @@ impl FtsReadProbe {
             enabled: Arc::new(AtomicBool::new(true)),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             peak: Arc::new(AtomicUsize::new(0)),
-            hold_until: Arc::new(AtomicUsize::new(hold_until)),
+            gate: Arc::new(Mutex::new(
+                (hold_until > 1).then(|| Arc::new(Barrier::new(2))),
+            )),
+            gate_waiters: Arc::new(AtomicUsize::new(0)),
+            count_requests: false,
             faults: Arc::new(HashMap::new()),
         }
     }
@@ -86,6 +94,11 @@ impl FtsReadProbe {
         probe
     }
 
+    fn with_request_count(mut self) -> Self {
+        self.count_requests = true;
+        self
+    }
+
     fn with_faults(mut self, faults: HashMap<String, (Duration, &'static str)>) -> Self {
         self.faults = Arc::new(faults);
         self
@@ -94,7 +107,8 @@ impl FtsReadProbe {
     fn reset_and_enable(&self, hold_until: usize) {
         self.in_flight.lock().unwrap().clear();
         self.peak.store(0, Ordering::SeqCst);
-        self.hold_until.store(hold_until, Ordering::SeqCst);
+        *self.gate.lock().unwrap() = (hold_until > 1).then(|| Arc::new(Barrier::new(2)));
+        self.gate_waiters.store(0, Ordering::SeqCst);
         self.enabled.store(true, Ordering::SeqCst);
     }
 
@@ -111,7 +125,9 @@ impl WrappingObjectStore for FtsReadProbe {
             enabled: self.enabled.clone(),
             in_flight: self.in_flight.clone(),
             peak: self.peak.clone(),
-            hold_until: self.hold_until.clone(),
+            gate: self.gate.clone(),
+            gate_waiters: self.gate_waiters.clone(),
+            count_requests: self.count_requests,
             faults: self.faults.clone(),
         })
     }
@@ -132,7 +148,9 @@ struct FtsReadProbeStore {
     enabled: Arc<AtomicBool>,
     in_flight: Arc<Mutex<HashMap<String, usize>>>,
     peak: Arc<AtomicUsize>,
-    hold_until: Arc<AtomicUsize>,
+    gate: Arc<Mutex<Option<Arc<Barrier>>>>,
+    gate_waiters: Arc<AtomicUsize>,
+    count_requests: bool,
     faults: Arc<HashMap<String, (Duration, &'static str)>>,
 }
 
@@ -168,22 +186,22 @@ impl FtsReadProbeStore {
         let current = {
             let mut active = self.in_flight.lock().unwrap();
             *active.entry(path_owned.clone()).or_insert(0) += 1;
-            active.len()
+            if self.count_requests {
+                active.values().sum()
+            } else {
+                active.len()
+            }
         };
         let guard = InFlightGuard {
             in_flight: self.in_flight.clone(),
             path: path_owned,
         };
         self.peak.fetch_max(current, Ordering::SeqCst);
-        let hold_until = self.hold_until.load(Ordering::SeqCst);
-        if hold_until > 1 {
-            // Bounded paths never reach `hold_until` and exit via timeout.
-            let _ = tokio::time::timeout(Duration::from_millis(300), async {
-                while self.peak.load(Ordering::SeqCst) < hold_until {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-            })
-            .await;
+        let gate = self.gate.lock().unwrap().clone();
+        if let Some(gate) = gate
+            && self.gate_waiters.fetch_add(1, Ordering::SeqCst) < 2
+        {
+            gate.wait().await;
         }
         Ok(Some(guard))
     }
@@ -548,7 +566,7 @@ async fn combined_fields_honors_tightest_remote_base_io_parallelism() {
     )
     .await;
     let tokens = Tokens::new(vec!["alpha".to_string(), "beta".to_string()], DocType::Text);
-    stats_probe.reset_and_enable(3);
+    stats_probe.reset_and_enable(2);
     let _scorer =
         build_combined_bm25_scorer(&mixed_cols, &tokens, CombinedCorpusStats::IndexOnly, None)
             .await
@@ -569,8 +587,8 @@ async fn combined_fields_stale_overlay_stats_overlap_within_cap() {
     let stale_rows = Arc::new(RowAddrTreeMap::from_iter([0u64, 1u64 << 32]));
 
     // Single-segment overlap check: 1 column x 1 segment isolates concurrent
-    // base (`part_0_invert.lance`) and stale (`part_0_docs.lance`) reads.
-    let probe = Arc::new(FtsReadProbe::disabled(&["docs.lance", "invert.lance"]));
+    // base/stale posting reads from `part_0_invert.lance`.
+    let probe = Arc::new(FtsReadProbe::disabled(&["invert.lance"]).with_request_count());
     let overlap_cols = load_cold_columns(
         dir.as_str(),
         &cols[..1],
@@ -603,7 +621,8 @@ async fn combined_fields_stale_overlay_stats_overlap_within_cap() {
         "expected single-segment base/stale stats overlap peak to equal 2, got {overlap_peak}"
     );
 
-    // Multi-segment cap check: hold_until = 3 catches any semaphore leak above cap 2.
+    // Multi-segment cap check: the barrier forces two requests to overlap, while
+    // the exact peak assertion catches both under-parallelism and semaphore leaks.
     let parallel_cols = load_cold_columns(
         dir.as_str(),
         &cols,
@@ -615,7 +634,7 @@ async fn combined_fields_stale_overlay_stats_overlap_within_cap() {
         Some(stale_rows.clone()),
     )
     .await;
-    probe.reset_and_enable(3);
+    probe.reset_and_enable(2);
     let parallel_scorer = build_combined_bm25_scorer(
         &parallel_cols,
         &tokens,
