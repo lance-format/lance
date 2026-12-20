@@ -31,6 +31,41 @@ struct Publication {
     source_transaction: String,
 }
 
+impl Publication {
+    fn validate(&self, version: u64) -> Result<()> {
+        if self.request_id.trim().is_empty()
+            || self.generation.is_empty()
+            || self.source_transaction.is_empty()
+            || self.fork == 0
+            || self.fork >= version
+            || self.after < self.fork
+            || self.after >= self.through
+        {
+            return Err(Error::invalid_input(format!(
+                "invalid {PUBLICATION} identity or range at main version {version}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn parse(raw: &str, version: u64) -> Result<Self> {
+        // Serde also accepts a positional array for a named struct. Decode
+        // the object directly to retain duplicate-field checks.
+        if !raw.trim_start().starts_with('{') {
+            return Err(Error::invalid_input(format!(
+                "expected a {PUBLICATION} object at main version {version}"
+            )));
+        }
+        let record: Self = serde_json::from_str(raw).map_err(|err| {
+            Error::invalid_input(format!(
+                "invalid {PUBLICATION} at main version {version}: {err}"
+            ))
+        })?;
+        record.validate(version)?;
+        Ok(record)
+    }
+}
+
 impl CommitBuilder<'_> {
     /// Publish one conditional attempt. The dataset adapter retries with a
     /// fresh target and the same reviewed source when main advances.
@@ -214,6 +249,7 @@ async fn plan<'a>(
         through: child.version,
         source_transaction: tip,
     };
+    range.validate(main.version + 1)?;
     let target_table = target.to_table();
     let target_history = history(&target_table, fork);
     futures::pin_mut!(target_history);
@@ -231,7 +267,7 @@ async fn plan<'a>(
         else {
             continue;
         };
-        let previous: Publication = serde_json::from_str(raw)?;
+        let previous = Publication::parse(raw, version)?;
         if previous == range {
             replay = true;
         } else if (previous.fork == fork && previous.request_id == range.request_id)

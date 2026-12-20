@@ -8145,6 +8145,41 @@ fn id_rows(start: i32, rows: u64) -> impl RecordBatchReader + Send + 'static {
         .into_reader_rows(RowCount::from(rows), BatchCount::from(1))
 }
 
+#[rstest]
+#[case::positional(r#"["other",1,"child",1,2,"tx"]"#)]
+#[case::missing("{}")]
+#[case::duplicate(r#"{"request_id":"a","request_id":"b","fork":1,"generation":"child","after":1,"through":2,"source_transaction":"tx"}"#)]
+#[case::empty_range(r#"{"request_id":"other","fork":1,"generation":"child","after":2,"through":2,"source_transaction":"tx"}"#)]
+#[tokio::test]
+async fn merge_branch_appends_rejects_invalid_records_on_replay(#[case] value: &str) {
+    MockClock::set_system_time(Duration::from_secs(1));
+    let dir = TempDir::default();
+    let mut main = Dataset::write(id_rows(0, 1), &dir.path_str(), None)
+        .await
+        .unwrap();
+    let mut child = main.create_branch("checked", 1, None).await.unwrap();
+    child.append(id_rows(1, 1), None).await.unwrap();
+    let mut published = main.merge_appends(&child, 1, "batch").await.unwrap();
+    let properties = HashMap::from([("lance.branch_appends".to_owned(), value.to_owned())]);
+    published
+        .append(
+            id_rows(2, 1),
+            Some(WriteParams {
+                transaction_properties: Some(Arc::new(properties)),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+    let err = published
+        .merge_appends(&child, 1, "batch")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("lance.branch_appends"), "{err}");
+    assert_eq!(main.latest_version_id().await.unwrap(), 3);
+}
+
 #[tokio::test]
 async fn merge_branch_appends_reads_cold_tips() {
     MockClock::set_system_time(Duration::from_secs(1));
@@ -8226,6 +8261,21 @@ async fn merge_branch_appends_pins_range_and_retries_once() {
     let published = first.unwrap();
     assert_eq!(published.version_id(), 4);
     assert_eq!(retry.unwrap().version_id(), 4);
+    let tx = published.read_transaction().await.unwrap().unwrap();
+    let properties = tx.transaction_properties.unwrap();
+    let record: serde_json::Value =
+        serde_json::from_str(&properties["lance.branch_appends"]).unwrap();
+    assert_eq!(
+        record,
+        serde_json::json!({
+            "request_id": "release",
+            "fork": 2,
+            "generation": reviewed.branch_identifier().await.unwrap().version_mapping[0].1,
+            "after": 2,
+            "through": 4,
+            "source_transaction": reviewed.read_transaction().await.unwrap().unwrap().uuid,
+        })
+    );
     let batch = published
         .scan()
         .with_row_id()
