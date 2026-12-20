@@ -70,7 +70,7 @@ pub struct LogicalScalarIndex {
     fanout: SegmentFanout,
 }
 
-pub(crate) fn next_cache_snapshot() -> u64 {
+pub fn next_cache_snapshot() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }

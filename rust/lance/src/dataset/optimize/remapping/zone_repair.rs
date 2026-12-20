@@ -522,7 +522,7 @@ async fn publish(
 }
 
 /// Outputs staged from the snapshot whose ordinary append task admitted them.
-pub(crate) struct StagedZonemapRepairAndAppend {
+pub struct StagedZonemapRepairAndAppend {
     read_version: u64,
     incoming: Vec<IndexMetadata>,
     removed: Vec<IndexMetadata>,
@@ -589,7 +589,7 @@ fn project_zonemap_coverage(
 
 /// Try the combined publication only after the ordinary planner has produced
 /// a single, unbounded append task with a definite scope.
-pub(crate) async fn stage_zonemap_repair_and_append(
+pub async fn stage_zonemap_repair_and_append(
     dataset: &Dataset,
     indices: &[IndexMetadata],
     task: &OptimizeIndexTask,
