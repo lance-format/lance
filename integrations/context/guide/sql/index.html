@@ -1889,6 +1889,39 @@ pending requests. Local stores and the <code>file-object-store</code> facade als
 empty directories; an already absent local directory counts as removed. Provider listing pages and internal buffers retain their
 own allocation behavior; this is a bound on query-layer cleanup requests and
 retained keys, not a complete provider or process memory bound.</p>
+<p><strong>Request geometry.</strong> Each task attempt writes one data object and one index
+object. Below the upload part size (at least 5 MiB) each is one conditional
+PUT; above it, one multipart upload of <code>ceil(bytes / part size)</code> parts. A
+reader of one output partition of a producer task makes, before its first row:</p>
+<ul>
+<li>two HEAD requests, checking the sizes of the data and index objects;</li>
+<li>two passes over the producer's whole index, each in ranged GETs of at most
+  the read chunk (8 MiB by default). The first checks the index; the second
+  finds the partition's frames as it delivers them. An index holds 16 bytes
+  plus 80 per frame of every partition of the producer task;</li>
+<li>one ranged GET per read chunk of each of its own frames, for exactly their
+  bytes.</li>
+</ul>
+<p>A consumer partition reads every producer task, so a shuffle stage of <code>P</code>
+producer tasks read by <code>N</code> consumer partitions opens <code>P·N</code> readers, with
+<code>2·P·N</code> HEADs and at least <code>2·P·N</code> index GETs, empty partitions included. It
+fetches <code>2·N</code> times the index bytes and the data bytes once: its read
+amplification, fetched bytes over delivered bytes, is
+<code>1 + 2·N·(index bytes) / (data bytes)</code>. A read that starts over after a
+failure opens a new reader and delivers its frames again from the first. The
+owner's head stage reads like a consumer. The owner also commits each
+manifest (a staging PUT and a rename on local storage, one conditional PUT on
+object stores), lists stage prefixes when it repairs lost outputs, and reads
+indexes to sample split points. Removing a query's outputs is one directory
+removal per pass on local storage, and a listing plus one DELETE per object on
+object stores.</p>
+<p>Each node counts these requests in its <a href="#metrics">metrics</a>, by the scope that
+made them: <code>task</code> (a task attempt, on the node that ran it), <code>head</code> and
+<code>coordinator</code> (on the query's owner), <code>cleanup</code> and <code>retention</code>. A scope's
+counts appear when it ends. The counts include requests that failed and the
+requests of attempts that lost a race or were cancelled; they exclude retries
+inside the object store client and the pages of one listing (the
+<code>lance-io-metrics</code> feature counts those per store).</p>
 <p><strong>Upgrading the query pool:</strong> worker protocol revision 12 carries the owner
 retention in materialization plans. Output directories use
 <code>=v1=&lt;seconds&gt;=&lt;nanoseconds&gt;=&lt;query-id&gt;</code>; public IDs, Arrow/index objects, manifests
@@ -2836,8 +2869,10 @@ query, its part on the owner). A query leaves the queue when it is
 cancelled or its deadline passes.</p>
 <h2 id="metrics">Metrics<a class="headerlink" href="#metrics" title="Permanent link">&para;</a></h2>
 <p>The server's <code>/metrics</code> endpoint exports the SQL engine's series. Labels are
-bounded (mode, state, error code, placement, outcome, pool); per-query detail such as
-stages and their rows is in each query's <code>stats</code>, not in labels.</p>
+bounded (mode, state, error code, placement, outcome, pool, and the phase,
+operation, object kind and size bucket of intermediate storage requests);
+per-query detail such as stages and their rows is in each query's <code>stats</code>, not
+in labels.</p>
 <table>
 <thead>
 <tr>
@@ -2951,6 +2986,51 @@ stages and their rows is in each query's <code>stats</code>, not in labels.</p>
 <td><code>sql_worker_unserved_requests_total{reason}</code></td>
 <td>counter</td>
 <td>Capacity requests that left the queue without task slots: <code>expired</code> (they reached their wait limit), <code>cancelled</code> (their caller left) or <code>closed</code> (the worker began draining).</td>
+</tr>
+<tr>
+<td><code>sql_scales_io_requests_total{phase, op, object}</code></td>
+<td>counter</td>
+<td>Requests of staged execution to its intermediate storage, failed ones included. <code>phase</code>: <code>task</code>, <code>head</code>, <code>coordinator</code>, <code>cleanup</code> or <code>retention</code>. <code>op</code>: <code>put</code>, <code>multipart_create</code>, <code>multipart_part</code>, <code>multipart_complete</code>, <code>multipart_abort</code>, <code>get</code>, <code>ranged_get</code>, <code>head</code>, <code>list</code>, <code>delete</code>, <code>delete_prefix</code> (a local directory removal), <code>copy</code> or <code>rename</code>. <code>object</code>: <code>data</code>, <code>index</code>, <code>manifest</code> or <code>other</code>.</td>
+</tr>
+<tr>
+<td><code>sql_scales_io_failed_requests_total{phase, op}</code></td>
+<td>counter</td>
+<td>The requests of <code>sql_scales_io_requests_total</code> that failed.</td>
+</tr>
+<tr>
+<td><code>sql_scales_io_get_bytes_total{phase, object}</code></td>
+<td>counter</td>
+<td>Bytes the successful GETs returned.</td>
+</tr>
+<tr>
+<td><code>sql_scales_io_put_bytes_total{phase, object}</code></td>
+<td>counter</td>
+<td>Bytes of the PUTs and multipart parts.</td>
+</tr>
+<tr>
+<td><code>sql_scales_io_request_sizes_total{phase, op, size}</code></td>
+<td>counter</td>
+<td>GETs (<code>op="get"</code>) and PUTs or parts (<code>op="put"</code>), each counted once under the upper bound of its size bucket: <code>256B</code>, <code>1KiB</code>, <code>4KiB</code>, <code>16KiB</code>, <code>64KiB</code>, <code>256KiB</code>, <code>1MiB</code>, <code>4MiB</code>, <code>16MiB</code>, <code>64MiB</code> or <code>larger</code>.</td>
+</tr>
+<tr>
+<td><code>sql_scales_io_listed_objects_total{phase}</code></td>
+<td>counter</td>
+<td>Objects the listings returned.</td>
+</tr>
+<tr>
+<td><code>sql_scales_io_reader_events_total{phase, event}</code></td>
+<td>counter</td>
+<td>What the readers of intermediate outputs did: <code>open</code> (opened an object), <code>empty_open</code> (for a partition without rows), <code>index_read</code> (one pass over an index), <code>frame</code> (delivered a frame), <code>restart</code> (started a read over).</td>
+</tr>
+<tr>
+<td><code>sql_scales_io_delivered_bytes_total{phase, delivery}</code></td>
+<td>counter</td>
+<td>Frame bytes the readers delivered: <code>first</code>, or <code>again</code> after a read started over. GET bytes of <code>data</code> objects over <code>first</code> bytes is the data read amplification.</td>
+</tr>
+<tr>
+<td><code>sql_scales_attempt_io_requests_total{outcome}</code></td>
+<td>counter</td>
+<td>The intermediate storage requests of task attempts by how the attempt ended: <code>succeeded</code>, <code>failed</code> or <code>cancelled</code>.</td>
 </tr>
 </tbody>
 </table>
