@@ -53,19 +53,22 @@ pub struct DataOverlayRebase {
     /// The version the overlay was written against.
     pub read_version: u64,
     /// Covered rows whose overlay values moved to a new address because a
-    /// compaction rewrote their fragment.
+    /// compaction rewrote their fragment or, with stable row ids, an update
+    /// that assigned only some fields moved the row.
     pub rows_translated: u64,
     /// Bytes of overlay files the rebase wrote in place of the originals.
     pub bytes_written: u64,
     /// Covered rows deleted since the read version. Their values are dropped.
     pub deleted_rows: RoaringTreemap,
-    /// Covered rows that a newer version of the row replaced (a row move or an
-    /// upsert), when the overlay declares no input fields. Their values are
+    /// Covered rows that a newer version of the row replaced (an upsert, an
+    /// update that assigned every field, or any row move without stable row
+    /// ids), when the overlay declares no input fields. Their values are
     /// dropped: the new row outranks them.
     pub replaced_rows: RoaringTreemap,
     /// Covered rows whose declared input fields changed since the read version,
-    /// including rows a row move or upsert replaced. Their values are left out
-    /// of the commit; the job recomputes only these rows.
+    /// including rows a row move replaced or moved with a new input value.
+    /// Their values are left out of the commit; the job recomputes only these
+    /// rows.
     pub conflicting_rows: RoaringTreemap,
     /// The read-version address of each covered row the rebase moved, keyed by
     /// its address after the rebase, so a later commit attempt can report rows

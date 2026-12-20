@@ -602,10 +602,16 @@ moved are handled when the commit is rebased:
   overlay files of the affected fragments are rewritten with the same values at the
   new addresses.
 - A row-moving Update or merge insert (any update that is not a `REWRITE_COLUMNS`
-  column rewrite) replaces each row it moves with a newer version of that row. The
-  overlay value of a replaced row is dropped, whichever fields the update changed:
-  the newer row supersedes it, and the transaction does not record which fields a
-  row move rewrote.
+  column rewrite) deletes each row it moves and writes it again in a new fragment.
+  The fields the update assigned are recorded in `fields_for_preserving_frag_bitmap`.
+    - On a table with stable row ids, a move that assigned only some fields keeps the
+      row: it is found again by row id in the update's new fragments, and the
+      overlay values move with it. The overlay still wins for its own fields.
+    - A move that assigned every field (a merge insert that updates matched rows,
+      including an upsert) or recorded no fields replaces the row: the newer row
+      supersedes it and its overlay values are dropped.
+    - On a table without stable row ids every row move replaces the row, since
+      nothing identifies the moved row in the new fragments.
 
 The rebase is recorded on the committed operation as `DataOverlayRebase`: the read
 version, how many rows were moved, the bytes of overlay files written, and the
@@ -618,9 +624,9 @@ makes that row conflict: its values are left out of the commit and the row is
 listed as conflicting, so the writer recomputes only those rows. A field is changed
 by another DataOverlay of it (the rows it covers), a `REWRITE_COLUMNS` update of it
 (the updated rows, or the whole fragment when the update did not record them), a
-DataReplacement of it with `data_change` (the whole fragment), a row-moving Update
-or merge insert (every row it moves, whose replacement is listed as conflicting
-rather than replaced), or a Project that drops it (every covered row). A Merge, which
+DataReplacement of it with `data_change` (the whole fragment), a row move that
+assigned it or replaced the row (that row, listed as conflicting rather than
+replaced), or a Project that drops it (every covered row). A Merge, which
 is how a column type change commits, stays a retryable conflict.
 Changes to other fields or other rows do not conflict. Without declared inputs the
 overlay is a blind write and the newer committed value of a cell wins.

@@ -1069,15 +1069,19 @@ impl<'a> TransactionRebase<'a> {
                 deleted_fragment_ids,
                 ..
             } => {
-                self.record_overlay_deletions(updated_fragments, deleted_fragment_ids, false);
+                self.record_overlay_deletions(
+                    updated_fragments,
+                    deleted_fragment_ids,
+                    RowRemoval::Deleted,
+                );
                 Ok(())
             }
             // A row-moving update (RewriteRows) deletes the rows it touches and
-            // re-creates them in new fragments from the pre-overlay base: the new
-            // row outranks the overlay's values for the old one, which are dropped
-            // and reported. An in-place column rewrite (RewriteColumns) preserves
-            // rows and tombstones the overlaid fields at build time, so it only
-            // matters when it rewrote a declared input field.
+            // re-creates them in new fragments; the replay decides from the
+            // fields it assigned whether a row moved or was replaced. An in-place
+            // column rewrite (RewriteColumns) preserves rows and tombstones the
+            // overlaid fields at build time, so it only matters when it rewrote a
+            // declared input field.
             Operation::Update {
                 removed_fragment_ids,
                 updated_fragments,
@@ -1085,13 +1089,26 @@ impl<'a> TransactionRebase<'a> {
                 fields_modified,
                 update_mode,
                 updated_fragment_offsets,
+                fields_for_preserving_frag_bitmap,
                 ..
             } => {
                 let moves_rows = !new_fragments.is_empty()
                     && matches!(update_mode, Some(UpdateMode::RewriteRows) | None);
                 // Without new fragments (a delete-only merge insert) the removed
-                // rows are deleted rather than replaced.
-                self.record_overlay_deletions(updated_fragments, removed_fragment_ids, moves_rows);
+                // rows are deleted rather than moved.
+                let removal = if moves_rows {
+                    RowRemoval::Moved {
+                        assigned: fields_for_preserving_frag_bitmap
+                            .iter()
+                            .map(|&id| id as i32)
+                            .collect(),
+                        new_fragments: new_fragments.clone(),
+                        version: other_version,
+                    }
+                } else {
+                    RowRemoval::Deleted
+                };
+                self.record_overlay_deletions(updated_fragments, removed_fragment_ids, removal);
                 if has_inputs && !fields_modified.is_empty() && !moves_rows {
                     let fields = fields_modified
                         .iter()
@@ -1145,20 +1162,20 @@ impl<'a> TransactionRebase<'a> {
     }
 
     /// Record the deletion vectors a Delete or Update committed, and the
-    /// fragments it removed. `replaces` says the removed rows were re-created
-    /// elsewhere (a row move) rather than deleted. Not filtered by the fragments
-    /// we overlay: an earlier rewrite may have moved our rows onto these.
+    /// fragments it removed. `removal` says what became of the removed rows.
+    /// Not filtered by the fragments we overlay: an earlier rewrite may have
+    /// moved our rows onto these.
     fn record_overlay_deletions(
         &mut self,
         updated_fragments: &[Fragment],
         removed_fragment_ids: &[u64],
-        replaces: bool,
+        removal: RowRemoval,
     ) {
         if !updated_fragments.is_empty() || !removed_fragment_ids.is_empty() {
             self.overlay_events.push(OverlayEvent::Deletions {
                 fragments: updated_fragments.to_vec(),
                 removed_fragment_ids: removed_fragment_ids.to_vec(),
-                replaces,
+                removal,
             });
         }
     }

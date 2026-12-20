@@ -18,12 +18,13 @@ use lance_core::ROW_ADDR;
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_core::utils::address::RowAddress;
 use lance_table::transaction::{DataOverlayGroup, DataOverlayRebase};
+use lance_table_runtime::write::AppliedDeletions;
 use roaring::RoaringTreemap;
 use rstest::rstest;
 
 use crate::Dataset;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
-use crate::dataset::transaction::Operation;
+use crate::dataset::transaction::{Operation, UpdateMode};
 use crate::dataset::{
     MergeInsertBuilder, MergeInsertWriteMode, UpdateBuilder, WhenMatched, WhenNotMatched,
     WriteDestination, WriteParams,
@@ -394,6 +395,181 @@ async fn test_replaced_rows_are_dropped_and_reported(#[case] how: RowMove) {
     assert!(rebase.deleted_rows.is_empty());
     assert!(rebase.conflicting_rows.is_empty());
     assert_eq!(rebase.rows_translated, 0);
+}
+
+/// How a commit moves a covered row on a table with stable row ids.
+#[derive(Debug, Clone, Copy)]
+enum StableMove {
+    /// An update that assigns `tag` only.
+    Partial,
+    /// An update that assigns `src` only, the job's input.
+    PartialInput,
+    /// An update that assigns every field.
+    EveryField,
+    /// A merge insert that updates the whole row.
+    Upsert,
+    /// A row-moving update whose commit does not say which fields it assigned.
+    Unrecorded,
+}
+
+async fn update_row(dataset: &Dataset, id: i32, assignments: &[(&str, &str)]) {
+    let mut builder = UpdateBuilder::new(Arc::new(dataset.clone()))
+        .update_where(&format!("id = {id}"))
+        .unwrap();
+    for (column, value) in assignments {
+        builder = builder.set(*column, value).unwrap();
+    }
+    builder.build().unwrap().execute().await.unwrap();
+}
+
+async fn move_row_with_stable_ids(dataset: &Dataset, how: StableMove, id: i32) {
+    match how {
+        StableMove::Partial => update_row(dataset, id, &[("tag", "-1")]).await,
+        StableMove::PartialInput => update_row(dataset, id, &[("src", "-2")]).await,
+        StableMove::EveryField => {
+            let id_value = id.to_string();
+            let assignments = [
+                ("id", id_value.as_str()),
+                ("val", "-7"),
+                ("tag", "-1"),
+                ("src", "-2"),
+            ];
+            update_row(dataset, id, &assignments).await;
+        }
+        StableMove::Upsert => {
+            move_row(dataset, RowMove::Upsert, id).await;
+        }
+        StableMove::Unrecorded => {
+            let uncommitted = UpdateBuilder::new(Arc::new(dataset.clone()))
+                .update_where(&format!("id = {id}"))
+                .unwrap()
+                .set("tag", "-1")
+                .unwrap()
+                .build()
+                .unwrap()
+                .execute_uncommitted()
+                .await
+                .unwrap();
+            let AppliedDeletions {
+                updated_fragments,
+                removed_fragment_ids,
+            } = uncommitted
+                .deletions
+                .into_applied_deletions(dataset.table_view())
+                .unwrap();
+            Dataset::commit(
+                WriteDestination::Dataset(Arc::new(dataset.clone())),
+                Operation::Update {
+                    removed_fragment_ids,
+                    updated_fragments,
+                    new_fragments: uncommitted.new_fragments,
+                    fields_modified: vec![],
+                    mem_wal_dir_id: None,
+                    compacted_sstables: Vec::new(),
+                    fields_for_preserving_frag_bitmap: vec![],
+                    update_mode: Some(UpdateMode::RewriteRows),
+                    inserted_rows_filter: None,
+                    updated_fragment_offsets: None,
+                },
+                Some(dataset.version().version),
+                None,
+                None,
+                Arc::new(Default::default()),
+                false,
+            )
+            .await
+            .unwrap();
+        }
+    }
+}
+
+/// What a rebase does with a covered row a commit moved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MovedRow {
+    Followed,
+    Replaced,
+    Conflicting,
+}
+
+/// On a table with stable row ids, an update that assigned only some fields
+/// moves the row under its row id: the overlay follows it and keeps its own
+/// cells. A move that rewrote every field, or did not say which, replaces the
+/// row; with declared inputs, a move conflicts when it replaced the row or
+/// assigned an input. Without stable row ids every move replaces the row (see
+/// `test_replaced_rows_are_dropped_and_reported`).
+#[rstest]
+#[case::partial(StableMove::Partial, false, false, MovedRow::Followed)]
+#[case::partial_then_compaction(StableMove::Partial, false, true, MovedRow::Followed)]
+#[case::partial_other_than_inputs(StableMove::Partial, true, false, MovedRow::Followed)]
+#[case::partial_undeclared_input(StableMove::PartialInput, false, false, MovedRow::Followed)]
+#[case::partial_input(StableMove::PartialInput, true, false, MovedRow::Conflicting)]
+#[case::every_field(StableMove::EveryField, false, false, MovedRow::Replaced)]
+#[case::every_field_with_inputs(StableMove::EveryField, true, false, MovedRow::Conflicting)]
+#[case::upsert(StableMove::Upsert, false, false, MovedRow::Replaced)]
+#[case::upsert_with_inputs(StableMove::Upsert, true, false, MovedRow::Conflicting)]
+#[case::unrecorded(StableMove::Unrecorded, false, false, MovedRow::Replaced)]
+#[tokio::test]
+async fn test_row_moves_with_stable_row_ids(
+    #[case] how: StableMove,
+    #[case] declare_inputs: bool,
+    #[case] then_compact: bool,
+    #[case] expected: MovedRow,
+) {
+    let pinned = dataset(true).await;
+    let calls = AtomicUsize::new(0);
+    let groups = run_job(&pinned, "val", &[1, 2, 5], &calls).await;
+    move_row_with_stable_ids(&pinned, how, 2).await;
+    if then_compact {
+        let mut latest = pinned.clone();
+        latest.checkout_latest().await.unwrap();
+        compact_all(&mut latest, false).await;
+    }
+    let inputs = if declare_inputs {
+        vec![field_id(&pinned, "src")]
+    } else {
+        vec![]
+    };
+
+    let dataset = commit_overlay(&pinned, groups, inputs).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let rows = rows(&dataset).await;
+    assert_eq!(rows[&1].0, 1001);
+    assert_eq!(rows[&5].0, 1005);
+    let moved_val = match how {
+        StableMove::EveryField => -7,
+        StableMove::Upsert => -5,
+        _ => 20,
+    };
+    let moved_tag = match how {
+        StableMove::PartialInput => 200,
+        _ => -1,
+    };
+    let rebase = committed(&dataset).await.1.unwrap();
+    assert!(rebase.deleted_rows.is_empty());
+    match expected {
+        MovedRow::Followed => {
+            // The moved row keeps the overlay's value and the update's others.
+            assert_eq!(rows[&2], (1002, moved_tag));
+            assert!(rebase.replaced_rows.is_empty());
+            assert!(rebase.conflicting_rows.is_empty());
+            assert!(
+                rebase
+                    .moved_rows
+                    .values()
+                    .any(|&origin| origin == addr_of(2))
+            );
+        }
+        MovedRow::Replaced => {
+            assert_eq!(rows[&2], (moved_val, moved_tag));
+            assert_eq!(rebase.replaced_rows, treemap(&[addr_of(2)]));
+            assert!(rebase.conflicting_rows.is_empty());
+        }
+        MovedRow::Conflicting => {
+            assert_eq!(rows[&2], (moved_val, moved_tag));
+            assert_eq!(rebase.conflicting_rows, treemap(&[addr_of(2)]));
+            assert!(rebase.replaced_rows.is_empty());
+        }
+    }
 }
 
 #[tokio::test]

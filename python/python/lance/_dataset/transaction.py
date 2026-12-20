@@ -664,20 +664,23 @@ class LanceOperation:
             The version the overlay was written against.
         rows_translated : int
             Covered rows whose values moved to a new address because a
-            compaction rewrote their fragment.
+            compaction rewrote their fragment, or, on a table with stable row
+            ids, an update that assigned only some fields moved the row.
         bytes_written : int
             Bytes of overlay files written in place of the originals.
         deleted_rows : List[int]
             Covered rows deleted since ``read_version``; their values are
             dropped.
         replaced_rows : List[int]
-            Covered rows replaced by a newer version of the row (a row move or
-            an upsert) when the overlay declares no input fields; their values
-            are dropped.
+            Covered rows replaced by a newer version of the row (an upsert, an
+            update that assigned every field, or any row move on a table
+            without stable row ids) when the overlay declares no input fields;
+            their values are dropped.
         conflicting_rows : List[int]
             Covered rows whose declared input fields changed since
-            ``read_version``, including rows a row move or upsert replaced.
-            Their values were left out of the commit; recompute only these.
+            ``read_version``, including rows a row move replaced or moved with
+            a new value for an input field. Their values were left out of the
+            commit; recompute only these.
         """
 
         read_version: int
@@ -701,8 +704,9 @@ class LanceOperation:
 
         A commit that lands after a compaction of an overlaid fragment is
         rebased without recomputing anything: covered rows are translated to
-        their new addresses, rows deleted or replaced since the read version
-        are dropped, and only the affected overlay files are rewritten. The
+        their new addresses (also when an update that assigned only some
+        fields moved them, on a table with stable row ids), rows deleted or
+        replaced since the read version are dropped, and only the affected overlay files are rewritten. The
         committed transaction's ``rebase`` says what happened.
 
         Attributes

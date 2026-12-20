@@ -2609,7 +2609,8 @@ pub mod transaction {
         #[prost(uint64, tag = "1")]
         pub read_version: u64,
         /// Covered rows whose values moved to a new address because a compaction
-        /// rewrote their fragment.
+        /// rewrote their fragment, or, with stable row ids, an update that assigned
+        /// only some fields moved the row.
         #[prost(uint64, tag = "2")]
         pub rows_translated: u64,
         /// Bytes of overlay files written in place of the originals.
@@ -2618,13 +2619,14 @@ pub mod transaction {
         /// Covered rows deleted since read_version; their values are dropped.
         #[prost(bytes = "vec", tag = "4")]
         pub deleted_rows: ::prost::alloc::vec::Vec<u8>,
-        /// Covered rows replaced by a newer version of the row (a row move or an
-        /// upsert) when no input fields are declared; their values are dropped.
+        /// Covered rows replaced by a newer version of the row (an upsert, an update
+        /// that assigned every field, or any row move without stable row ids) when
+        /// no input fields are declared; their values are dropped.
         #[prost(bytes = "vec", tag = "5")]
         pub replaced_rows: ::prost::alloc::vec::Vec<u8>,
         /// Covered rows whose declared input fields changed since read_version,
-        /// including rows a row move or upsert replaced; their values are left out
-        /// of the commit.
+        /// including rows a row move replaced or moved with a new input value;
+        /// their values are left out of the commit.
         #[prost(bytes = "vec", tag = "6")]
         pub conflicting_rows: ::prost::alloc::vec::Vec<u8>,
     }

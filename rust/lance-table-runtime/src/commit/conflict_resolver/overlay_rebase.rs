@@ -12,8 +12,14 @@
 //!   id when the table has them, otherwise through the fragment reuse index's
 //!   recorded mapping, otherwise by the ordered-compaction rule compaction
 //!   itself uses (surviving rows keep their order across the new fragments);
-//! - a delete drops the rows it deleted, and a row move or upsert drops the rows
-//!   it replaced, since the new row outranks the overlay's values for the old one;
+//! - a delete drops the rows it deleted;
+//! - on a table with stable row ids, an update that assigned only some fields
+//!   moves each row it touched to a new address under the same row id, where
+//!   the overlay's values follow it and still win for the overlay's fields;
+//! - a move that rewrote every field (a merge insert, an upsert) or did not say
+//!   which fields it assigned, and any move on a table without stable row ids,
+//!   replaces the row: the new row outranks the overlay's values for the old
+//!   one, which are dropped;
 //! - a change to a declared input field of a covered row makes the row conflict.
 //!
 //! Only the overlay files that must change are rebuilt: the surviving values are
@@ -52,12 +58,12 @@ pub(super) enum OverlayEvent {
         version: u64,
     },
     /// A Delete or Update committed these deletion vectors on fragments holding
-    /// covered rows, and removed these fragments. `replaces` says the removed
-    /// rows were re-created as new rows (a row move or upsert).
+    /// covered rows, and removed these fragments. `removal` says what became
+    /// of the removed rows.
     Deletions {
         fragments: Vec<Fragment>,
         removed_fragment_ids: Vec<u64>,
-        replaces: bool,
+        removal: RowRemoval,
     },
     /// New values for `fields` in `rows` of `fragment_id`: every row when
     /// `rows` is `None`, every fragment when `fragment_id` is `None`.
@@ -65,6 +71,21 @@ pub(super) enum OverlayEvent {
         fields: Vec<i32>,
         fragment_id: Option<u64>,
         rows: Option<Arc<RoaringBitmap>>,
+    },
+}
+
+/// What became of the rows a Delete or Update removed.
+#[derive(Debug)]
+pub(super) enum RowRemoval {
+    /// They were deleted.
+    Deleted,
+    /// An update committed at `version` re-created them in `new_fragments` with
+    /// new values for the `assigned` fields (every field when empty: the commit
+    /// did not say).
+    Moved {
+        assigned: Vec<i32>,
+        new_fragments: Vec<Fragment>,
+        version: u64,
     },
 }
 
@@ -148,12 +169,29 @@ impl Replay<'_> {
         }
     }
 
-    fn removed_fate(&self, replaces: bool) -> RowFate {
-        match (replaces, self.has_inputs()) {
-            (false, _) => RowFate::Deleted,
-            (true, false) => RowFate::Replaced,
-            (true, true) => RowFate::Conflicting,
+    /// The fate of a covered row `removal` removed, or `None` when the row
+    /// moved under its stable row id and must be followed.
+    fn removed_fate(&self, removal: &RowRemoval) -> Option<RowFate> {
+        let assigned = match removal {
+            RowRemoval::Deleted => return Some(RowFate::Deleted),
+            RowRemoval::Moved { assigned, .. } => assigned,
+        };
+        let schema = self.dataset.schema();
+        let whole_row = assigned.is_empty()
+            || schema
+                .fields_pre_order()
+                .all(|field| assigned.contains(&field.id));
+        if !whole_row && self.dataset.manifest.uses_stable_row_ids() {
+            if assigned.iter().any(|field| self.inputs.contains(field)) {
+                return Some(RowFate::Conflicting);
+            }
+            return None;
         }
+        Some(if self.has_inputs() {
+            RowFate::Conflicting
+        } else {
+            RowFate::Replaced
+        })
     }
 
     async fn apply(&mut self, event: &OverlayEvent) -> Result<()> {
@@ -161,9 +199,14 @@ impl Replay<'_> {
             OverlayEvent::Deletions {
                 fragments,
                 removed_fragment_ids,
-                replaces,
+                removal,
             } => {
-                let fate = self.removed_fate(*replaces);
+                let fate = self.removed_fate(removal);
+                let mut moved = Vec::new();
+                let mut set_removed = |replay: &mut Self, row: (u64, usize)| match fate {
+                    Some(fate) => replay.set_fate(row, fate),
+                    None => moved.push(row),
+                };
                 let mut live_by_fragment = self.live_by_fragment();
                 for fragment in fragments {
                     let Some(live) = live_by_fragment.remove(&fragment.id) else {
@@ -183,15 +226,25 @@ impl Replay<'_> {
                         let offset =
                             RowAddress::new_from_u64(self.rows[&row.0].current[row.1]).row_offset();
                         if now.contains(offset) && !before.contains(offset) {
-                            self.set_fate(row, fate);
+                            set_removed(self, row);
                         }
                     }
                     self.deletions.insert(fragment.id, now);
                 }
                 for fragment_id in removed_fragment_ids {
                     for row in live_by_fragment.remove(fragment_id).unwrap_or_default() {
-                        self.set_fate(row, fate);
+                        set_removed(self, row);
                     }
+                }
+                if let RowRemoval::Moved {
+                    new_fragments,
+                    version,
+                    ..
+                } = removal
+                    && !moved.is_empty()
+                {
+                    self.follow_moved_rows(moved, new_fragments, *version)
+                        .await?;
                 }
             }
             OverlayEvent::Rewrite { groups, version } => {
@@ -272,6 +325,58 @@ impl Replay<'_> {
         for new in &group.new_fragments {
             let deletions = read_fragment_deletion_bitmap(self.dataset, new).await?;
             self.deletions.insert(new.id, deletions);
+        }
+        Ok(())
+    }
+
+    /// Follow rows an update moved, under their stable row ids, from the
+    /// fragments they were on before `version` to the `new_fragments` it
+    /// committed. A row not found there was replaced.
+    async fn follow_moved_rows(
+        &mut self,
+        moved: Vec<(u64, usize)>,
+        new_fragments: &[Fragment],
+        version: u64,
+    ) -> Result<()> {
+        let before = self.dataset.checkout_version(version - 1).await?;
+        let sources = moved
+            .iter()
+            .map(|&(source, i)| {
+                u64::from(RowAddress::new_from_u64(self.rows[&source].current[i]).fragment_id())
+            })
+            .collect::<HashSet<_>>();
+        let group = RewriteGroup {
+            old_fragments: before
+                .manifest
+                .fragments
+                .iter()
+                .filter(|fragment| sources.contains(&fragment.id))
+                .cloned()
+                .collect(),
+            new_fragments: new_fragments.to_vec(),
+        };
+        let group = self.with_committed_fragments(&group, version).await?;
+        let addrs = moved
+            .iter()
+            .map(|&(source, i)| self.rows[&source].current[i])
+            .collect::<Vec<_>>();
+        let translated = translate_by_row_id(self.dataset, &group, &addrs).await?;
+        for (row, new_addr) in moved.into_iter().zip(translated) {
+            match new_addr {
+                Some(new_addr) => {
+                    if let Some(rows) = self.rows.get_mut(&row.0) {
+                        rows.current[row.1] = new_addr;
+                    }
+                }
+                None => {
+                    let fate = if self.has_inputs() {
+                        RowFate::Conflicting
+                    } else {
+                        RowFate::Replaced
+                    };
+                    self.set_fate(row, fate);
+                }
+            }
         }
         Ok(())
     }
