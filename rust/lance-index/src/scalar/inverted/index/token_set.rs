@@ -65,12 +65,12 @@ impl TokenMap {
 }
 
 #[derive(Clone, Debug, DeepSizeOf)]
-pub enum TokenBacking {
+pub(super) enum TokenBacking {
     Owned(TokenMap),
     Admitted(Arc<AdmittedTokenMap>),
 }
 
-pub struct AdmittedTokenMap {
+pub(super) struct AdmittedTokenMap {
     map: TokenMap,
     _reservation: Box<dyn Send + Sync>,
 }
@@ -118,7 +118,7 @@ impl TokenBacking {
 #[derive(Debug, Clone, Default, DeepSizeOf)]
 pub struct TokenSet {
     // token -> token_id
-    pub(crate) tokens: TokenBacking,
+    pub(super) tokens: TokenBacking,
     pub(crate) next_id: u32,
     total_length: usize,
 }

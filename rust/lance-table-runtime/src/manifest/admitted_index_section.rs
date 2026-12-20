@@ -19,6 +19,7 @@ const LENGTH_BYTES: u64 = 4;
 /// Read the pinned manifest message without prefetching any index, dictionary,
 /// or history sections. Its caller retains the construction lease with the
 /// resulting table, including its fragment and schema bindings.
+#[doc(hidden)]
 pub async fn read_admitted_manifest(
     store: &ObjectStore,
     location: &ManifestLocation,

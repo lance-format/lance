@@ -927,6 +927,11 @@ impl InvertedIndex {
         memory: Option<Arc<FtsSearchMemory>>,
     ) -> Result<FtsSearchResults<ScoredDoc>> {
         self.validate_initial_score_floor(initial_score_floor)?;
+        if index_payload_budget(self.store.as_ref()).is_some() {
+            return Err(Error::backpressure(
+                "admitted FTS readers require a prepared query",
+            ));
+        }
         if base_scorer.is_some() && params.expands_vocabulary() {
             return Err(Error::invalid_input(
                 "fuzzy BM25 search cannot use an injected scorer without its prepared vocabulary; use bm25_search_prepared or bm25_search_prepared_documents",
@@ -984,6 +989,7 @@ impl InvertedIndex {
             None,
             None,
             memory,
+            None,
         )
         .await
     }
@@ -1176,6 +1182,7 @@ impl InvertedIndex {
         {
             return Ok(FtsSearchResults::unaccounted(Vec::new()));
         }
+        let prepared_owner = prepared.clone();
         let scorer = prepared.scorer();
         let reusable_scorer = prepared.reusable_scorer();
         let term_ids = prepared
@@ -1193,6 +1200,7 @@ impl InvertedIndex {
             term_ids,
             locations,
             memory,
+            Some(prepared_owner),
         )
         .await
     }
@@ -1995,6 +2003,7 @@ impl InvertedIndex {
         term_ids: Option<SegmentTermIds<'_>>,
         locations: Option<&mut FtsSearchResults<(u64, u32)>>,
         memory: Option<Arc<FtsSearchMemory>>,
+        prepared_owner: Option<Arc<crate::scalar::inverted::PreparedBm25Query>>,
     ) -> Result<FtsSearchResults<ScoredDoc>> {
         // The wand only consults `scorer.doc_weight`, which is metadata-free.
         // Candidate rescoring also consults `query_weight`. The impact scorer
@@ -2041,6 +2050,7 @@ impl InvertedIndex {
                 term_ids,
                 locations,
                 memory,
+                prepared_owner,
             })
             .await
         }
@@ -2336,6 +2346,7 @@ impl InvertedIndex {
             term_ids,
             locations,
             memory,
+            prepared_owner,
         } = request;
         if self.partitions.len() > u32::MAX as usize {
             return Err(Error::index(format!(
@@ -2343,6 +2354,7 @@ impl InvertedIndex {
                 self.partitions.len()
             )));
         }
+        let strict = index_payload_budget(self.store.as_ref()).is_some();
         let impact_shared_threshold = Arc::new(AtomicU32::new(
             initial_score_floor.unwrap_or(f32::NEG_INFINITY).to_bits(),
         ));
@@ -2392,6 +2404,7 @@ impl InvertedIndex {
                 let impact_shared_threshold = impact_shared_threshold.clone();
                 let shared_norm_addends = shared_norm_addends.clone();
                 let memory = memory.clone();
+                let prepared_owner = prepared_owner.clone();
                 async move {
                     let load_tokens = tokens.clone();
                     let load_params = params.clone();
@@ -2410,7 +2423,11 @@ impl InvertedIndex {
                             let documents = part.docs.modern().ok_or_else(|| {
                                 Error::internal("modern index contains legacy partition documents")
                             })?;
-                            let materialize_selected = operator == Operator::Or
+                            if mask.max_len() == Some(0) {
+                                return Result::Ok(None);
+                            }
+                            let materialize_selected = !strict
+                                && operator == Operator::Or
                                 && mask.max_len().is_some_and(|selected| {
                                     u128::from(selected).saturating_mul(100)
                                         <= u128::from(*FLAT_SEARCH_PERCENT_THRESHOLD)
@@ -2485,6 +2502,7 @@ impl InvertedIndex {
                         chunk_size,
                         |(_, _, _, _, postings, _)| postings.approx_retained_bytes(),
                         move |loaded| {
+                            let _prepared = &prepared_owner;
                             let mut results =
                                 FtsSearchResults::with_capacity(loaded.len(), memory.as_deref())?;
                             for (

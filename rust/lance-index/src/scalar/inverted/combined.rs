@@ -38,6 +38,7 @@ use std::sync::Arc;
 use lance_core::{Error, Result};
 use lance_select::RowAddrTreeMap;
 
+#[doc(hidden)]
 pub use admitted::{
     AdmittedCombinedFields, combined_fields_score_window_admitted, prepare_combined_fields_admitted,
 };

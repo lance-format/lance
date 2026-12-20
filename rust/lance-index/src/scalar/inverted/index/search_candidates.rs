@@ -58,6 +58,7 @@ pub(super) struct ModernSearchRequest<'a> {
     pub(super) term_ids: Option<SegmentTermIds<'a>>,
     pub(super) locations: Option<&'a mut FtsSearchResults<(u64, u32)>>,
     pub(super) memory: Option<Arc<FtsSearchMemory>>,
+    pub(super) prepared_owner: Option<Arc<crate::scalar::inverted::PreparedBm25Query>>,
 }
 
 /// Per-partition token ids of a prepared query's unique terms, recorded while

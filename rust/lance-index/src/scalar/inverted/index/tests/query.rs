@@ -6113,3 +6113,250 @@ async fn budgeted_fts_prepared_query_enforces_identity_across_ordinary_and_cross
     assert_eq!(pool_c.reserved(), 0);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn budgeted_fts_document_search_skips_selective_or_lookup_and_retains_prepared_lease_on_cancel()
+-> Result<()> {
+    use lance_file::version::ConcreteFileVersion;
+    use lance_index_core::metrics::MetricsCollector;
+
+    struct PauseInCpuScoringMetrics {
+        entered_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        proceed_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        dropped_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    }
+
+    impl MetricsCollector for PauseInCpuScoringMetrics {
+        fn record_parts_loaded(&self, _num_parts: usize) {}
+        fn record_index_loads(&self, _num_indexes: usize) {}
+        fn record_comparisons(&self, _num_comparisons: usize) {
+            if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.proceed_rx.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+        }
+    }
+
+    impl Drop for PauseInCpuScoringMetrics {
+        fn drop(&mut self) {
+            if let Some(tx) = self.dropped_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    const N: usize = 128;
+    let os = Arc::new(ObjectStore::memory());
+    let base_store = LanceIndexStore::with_format_version(
+        os,
+        object_store::path::Path::from("admitted-doc-search-selective-cancel-v22"),
+        Arc::new(LanceCache::no_cache()),
+        ConcreteFileVersion::V2_2,
+    );
+    let addrs: Vec<u64> = (0..N as u64).rev().collect();
+    let texts: Vec<String> = addrs
+        .iter()
+        .map(|&addr| {
+            if addr == 17 {
+                "alpha beta".to_owned()
+            } else {
+                "alpha other".to_owned()
+            }
+        })
+        .collect();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("text", DataType::Utf8, false),
+        Field::new(lance_core::ROW_ADDR, DataType::UInt64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from(texts)) as ArrayRef,
+            Arc::new(UInt64Array::from(addrs)) as ArrayRef,
+        ],
+    )?;
+    let stream = Box::pin(RecordBatchStreamAdapter::new(
+        schema,
+        stream::once(async move { Ok(batch) }),
+    ));
+    InvertedIndexBuilder::new(
+        InvertedIndexParams::default()
+            .with_position(true)
+            .num_workers(1),
+    )
+    .update(stream, &base_store, None)
+    .await?;
+
+    let cache = LanceCache::no_cache();
+    let ordinary = InvertedIndex::load(Arc::new(base_store.clone()), None, &cache).await?;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+    let admitted = InvertedIndex::load(
+        Arc::new(base_store.with_payload_read_budget(memory.clone())),
+        None,
+        &cache,
+    )
+    .await?;
+    let open_reserved = pool.reserved();
+
+    let params = Arc::new(FtsSearchParams::new().with_limit(Some(10)));
+    let tokens = Tokens::new(vec!["alpha".to_owned(), "beta".to_owned()], DocType::Text);
+    let filter: Arc<dyn PreFilter> = Arc::new(MaskFilter(RowAddrMask::from_allowed(
+        RowAddrTreeMap::from_iter([5_u64, 17, 64, 100]),
+    )));
+
+    // Unprepared document search on an admitted reader must be rejected.
+    assert!(matches!(
+        admitted
+            .bm25_search_documents_with_memory(
+                Arc::new(tokens.clone()),
+                params.clone(),
+                Operator::Or,
+                filter.clone(),
+                Arc::new(NoOpMetricsCollector),
+                None,
+                None,
+                Some(memory.clone()),
+            )
+            .await
+            .unwrap_err(),
+        lance_core::Error::Backpressure { .. }
+    ));
+
+    // 1. Selective OR on unordered addresses builds the reverse lookup on ordinary readers,
+    //    but skips unaccounted reverse-lookup materialization on admitted readers while
+    //    returning identical scored rows.
+    let ordinary_prepared = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query_with_operator(
+            std::slice::from_ref(&ordinary),
+            tokens.clone(),
+            &params,
+            Operator::Or,
+            None,
+            None,
+        )
+        .await?,
+    );
+    let ordinary_docs = ordinary
+        .bm25_search_prepared_documents(
+            ordinary_prepared,
+            params.clone(),
+            Operator::Or,
+            filter.clone(),
+            Arc::new(NoOpMetricsCollector),
+        )
+        .await?;
+    assert!(
+        ordinary.partitions[0]
+            .docs
+            .prewarm_status()
+            .reverse_lookup_ready
+    );
+
+    let admitted_prepared = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query_with_operator(
+            std::slice::from_ref(&admitted),
+            tokens.clone(),
+            &params,
+            Operator::Or,
+            None,
+            None,
+        )
+        .await?,
+    );
+    let admitted_docs = admitted
+        .bm25_search_prepared_documents_with_memory(
+            admitted_prepared,
+            params.clone(),
+            Operator::Or,
+            filter,
+            Arc::new(NoOpMetricsCollector),
+            None,
+            Some(memory.clone()),
+        )
+        .await?;
+    assert!(
+        !admitted.partitions[0]
+            .docs
+            .prewarm_status()
+            .reverse_lookup_ready,
+        "admitted selective OR document search must not build an unaccounted reverse lookup"
+    );
+    assert_eq!(admitted_docs.rows, ordinary_docs);
+    drop(admitted_docs);
+    let settled_reserved = pool.reserved();
+    assert!(settled_reserved >= open_reserved);
+
+    // 2. Cancelling `bm25_search_prepared_documents_with_memory` while CPU scoring is active
+    //    must retain `PreparedBm25Query` admission leases until the CPU closure finishes.
+    let cancel_prepared = crate::scalar::inverted::prepare_bm25_query_with_operator(
+        std::slice::from_ref(&admitted),
+        tokens,
+        &params,
+        Operator::Or,
+        None,
+        None,
+    )
+    .await?;
+    let extra_lease = memory.reservation();
+    extra_lease.try_grow(64 * 1024).unwrap();
+    let cancel_prepared = Arc::new(cancel_prepared.with_input_reservation(extra_lease));
+    let reserved_with_prepared = pool.reserved();
+    assert!(reserved_with_prepared >= settled_reserved + 64 * 1024);
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+    let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+    let pause_metrics: Arc<dyn MetricsCollector> = Arc::new(PauseInCpuScoringMetrics {
+        entered_tx: std::sync::Mutex::new(Some(entered_tx)),
+        proceed_rx: std::sync::Mutex::new(Some(proceed_rx)),
+        dropped_tx: std::sync::Mutex::new(Some(dropped_tx)),
+    });
+    let idx_task = admitted.clone();
+    let prep_task = cancel_prepared;
+    let mem_task = memory.clone();
+    let handle = tokio::spawn(async move {
+        idx_task
+            .bm25_search_prepared_documents_with_memory(
+                prep_task,
+                params,
+                Operator::Or,
+                Arc::new(NoFilter),
+                pause_metrics,
+                None,
+                Some(mem_task),
+            )
+            .await
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered_rx)
+        .await
+        .expect("CPU scoring did not enter record_comparisons")
+        .unwrap();
+    handle.abort();
+    let _ = handle.await;
+    assert!(
+        pool.reserved() >= reserved_with_prepared,
+        "cancelling document search must keep prepared query reservations ({reserved_with_prepared} B) live while CPU scoring is still running; got {} B",
+        pool.reserved()
+    );
+
+    proceed_tx.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), dropped_rx)
+        .await
+        .expect("CPU scoring closure did not finish after unblock")
+        .unwrap();
+    for _ in 0..50 {
+        if pool.reserved() == settled_reserved {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(pool.reserved(), settled_reserved);
+
+    drop((admitted, memory));
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}

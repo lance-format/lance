@@ -2304,7 +2304,10 @@ mod tests {
             let mut fut = Box::pin(reader.read_ranges(&[100..200, 400..500], Some(&["tokens"])));
             let waker = futures::task::noop_waker();
             let mut cx = std::task::Context::from_waker(&waker);
-            let _ = fut.as_mut().poll(&mut cx);
+            assert!(
+                fut.as_mut().poll(&mut cx).is_pending(),
+                "lookup future must still be pending when cancelled"
+            );
         }
         drop((reader, admitted_store));
         for _ in 0..50 {
