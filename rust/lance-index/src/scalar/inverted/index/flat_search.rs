@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use std::cell::LazyCell;
 
 pub fn doc_index_storage_column(rank: usize) -> String {
     format!("{DOC_INDEX_STORAGE_PREFIX}{rank}")
@@ -60,6 +61,7 @@ pub(super) fn do_flat_full_text_search(
     let mut tokenizer =
         tokenizer.unwrap_or_else(|| InvertedIndexParams::default().build().unwrap());
     let query_tokens = try_collect_query_tokens(query, &mut tokenizer)?;
+    let query_groups = LazyCell::new(|| query_position_groups(&query_tokens, true));
 
     for batch in batches {
         let row_id_array = batch[fts_identity_column_of(batch)].as_primitive::<UInt64Type>();
@@ -68,7 +70,18 @@ pub(super) fn do_flat_full_text_search(
             let Some(doc) = doc else {
                 continue;
             };
-            if document_matches_flat_query(doc, &mut tokenizer, &query_tokens, phrase_slop)? {
+            let matches = if let Some(slop) = phrase_slop {
+                document_matches_flat_phrase(
+                    doc,
+                    &mut tokenizer,
+                    &query_tokens,
+                    &query_groups,
+                    slop,
+                )?
+            } else {
+                has_query_token(doc, &mut tokenizer, &query_tokens)
+            };
+            if matches {
                 results.push(*row_id);
             }
         }
@@ -88,6 +101,7 @@ pub(super) fn do_flat_full_text_search_list<ListOffset: OffsetSizeTrait>(
     let mut tokenizer =
         tokenizer.unwrap_or_else(|| InvertedIndexParams::default().build().unwrap());
     let query_tokens = try_collect_query_tokens(query, &mut tokenizer)?;
+    let query_groups = LazyCell::new(|| query_position_groups(&query_tokens, true));
 
     for batch in batches {
         let row_id_array = batch[fts_identity_column_of(batch)].as_primitive::<UInt64Type>();
@@ -106,12 +120,18 @@ pub(super) fn do_flat_full_text_search_list<ListOffset: OffsetSizeTrait>(
                 continue;
             }
             let elements = doc_array.value(i);
-            let matches = if phrase_slop.is_some() {
+            let matches = if let Some(slop) = phrase_slop {
                 let document = iter_str_array(elements.as_ref())
                     .flatten()
                     .collect::<Vec<_>>()
                     .join(" ");
-                document_matches_flat_query(&document, &mut tokenizer, &query_tokens, phrase_slop)?
+                document_matches_flat_phrase(
+                    &document,
+                    &mut tokenizer,
+                    &query_tokens,
+                    &query_groups,
+                    slop,
+                )?
             } else {
                 iter_str_array(elements.as_ref())
                     .flatten()
@@ -126,16 +146,13 @@ pub(super) fn do_flat_full_text_search_list<ListOffset: OffsetSizeTrait>(
     Ok(results)
 }
 
-pub(super) fn document_matches_flat_query(
+fn document_matches_flat_phrase(
     document: &str,
     tokenizer: &mut Box<dyn LanceTokenizer>,
     query_tokens: &Tokens,
-    phrase_slop: Option<u32>,
+    query_groups: &[Vec<usize>],
+    slop: u32,
 ) -> Result<bool> {
-    let Some(slop) = phrase_slop else {
-        return Ok(has_query_token(document, tokenizer, query_tokens));
-    };
-
     let mut document_positions = (0..query_tokens.len())
         .map(|_| Vec::new())
         .collect::<Vec<_>>();
@@ -155,7 +172,7 @@ pub(super) fn document_matches_flat_query(
     }
     Ok(phrase_matches_positions(
         query_tokens,
-        &query_position_groups(query_tokens, true),
+        query_groups,
         &document_positions,
         slop,
     ))
