@@ -1090,9 +1090,11 @@ impl<'a> CommitBuilder<'a> {
                 } else {
                     transaction.read_version
                 };
-                CommitDestination::Table(
-                    Self::bind_catalog(dataset, &commit_handler, version).await?,
-                )
+                let mut bound = Self::bind_catalog(dataset, &commit_handler, version).await?;
+                if !Arc::ptr_eq(&bound.state.session, &session) {
+                    Arc::make_mut(&mut bound).state.set_session(session.clone());
+                }
+                CommitDestination::Table(bound)
             }
             CommitDestination::Uri(uri) => {
                 // Check if it already exists.
@@ -1294,7 +1296,9 @@ impl<'a> CommitBuilder<'a> {
             CommitDestination::Table(dataset) => {
                 let mut committed = dataset.as_ref().clone();
                 committed.set_manifest(Arc::new(manifest), manifest_location);
-                committed.state.session = session;
+                if !Arc::ptr_eq(&committed.state.session, &session) {
+                    committed.state.set_session(session);
+                }
                 Ok(committed)
             }
             CommitDestination::Uri(uri) => {
