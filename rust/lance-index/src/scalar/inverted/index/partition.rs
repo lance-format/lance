@@ -6,6 +6,7 @@ use crate::scalar::inverted::builder::inverted_list_schema_for_version_with_bloc
 use crate::scalar::inverted::document_tokenizer::DocType;
 use crate::scalar::inverted::index::posting_prewarm::ChunkPostingMode;
 use crate::scalar::inverted::search_memory::{FtsSearchMemory, FtsSearchResults, reserve_bytes};
+use crate::scalar::lance_format::index_payload_budget;
 use datafusion_execution::memory_pool::MemoryReservation;
 use smallvec::SmallVec;
 use std::collections::VecDeque;
@@ -962,7 +963,8 @@ impl InvertedPartition {
             ),
             async {
                 let invert_list_file = store.open_index_file(&posting_path).await?;
-                PostingListReader::try_new(invert_list_file, index_cache).await
+                let budget = index_payload_budget(store.as_ref());
+                PostingListReader::try_new_with_budget(invert_list_file, index_cache, budget).await
             },
             store.open_index_file(&docs_path_owned),
         )?;
@@ -1014,7 +1016,8 @@ impl InvertedPartition {
             ),
             async {
                 let invert_list_file = store.open_index_file(&posting_path).await?;
-                PostingListReader::try_new(invert_list_file, index_cache).await
+                let budget = index_payload_budget(store.as_ref());
+                PostingListReader::try_new_with_budget(invert_list_file, index_cache, budget).await
             },
             store.open_index_file(&docs_path),
         )?;
@@ -1121,7 +1124,7 @@ impl InvertedPartition {
         limit: usize,
         candidates: &mut BTreeSet<String>,
     ) -> Result<()> {
-        if let TokenMap::Fst(ref map) = self.tokens.tokens {
+        if let TokenMap::Fst(map) = self.tokens.token_map() {
             let mut expanded = Vec::new();
             take_fst_keys(map.search(automaton), &mut expanded, limit);
             candidates.extend(expanded);
@@ -1605,7 +1608,8 @@ impl InvertedPartition {
                     PostingList::Plain(_) => Default::default(),
                 })
                 .collect::<Vec<_>>();
-            let pins = memory.pin_postings(&allocations)?;
+            let strict = index_payload_budget(self.store.as_ref()).is_some();
+            let pins = memory.pin_postings(&allocations, strict)?;
             for ((_, _, _, posting), pins) in loaded_postings.iter_mut().zip(pins) {
                 if let PostingList::Compressed(posting) = posting {
                     posting.pin_for_query(pins);

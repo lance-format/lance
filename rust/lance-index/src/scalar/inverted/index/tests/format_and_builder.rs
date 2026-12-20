@@ -2325,7 +2325,10 @@ async fn test_token_dictionary_keeps_loaded_token_ids(#[case] format: TokenSetFo
 #[test]
 fn test_token_dictionary_rejects_sparse_token_ids() {
     let mut tokens = TokenSet::default();
-    tokens.tokens = TokenMap::HashMap(HashMap::from([("a".to_owned(), 0), ("b".to_owned(), 5)]));
+    tokens.tokens = TokenBacking::Owned(TokenMap::HashMap(HashMap::from([
+        ("a".to_owned(), 0),
+        ("b".to_owned(), 5),
+    ])));
     let err = TokenDictionary::try_from_token_set(tokens).unwrap_err();
     assert!(err.to_string().contains("distinct ids below 2"), "{err}");
 }
