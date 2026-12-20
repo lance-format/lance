@@ -1679,3 +1679,397 @@ async fn test_replay_recovers_oldest_write_millis_from_wal_entry() {
         Some(wal_entry.last_modified_millis),
     );
 }
+
+/// Durable writes dropped WITHOUT `close()` must replay through `HnswMemIndex`
+/// into the active MemTable without poisoning or panicking on non-finite,
+/// child-null, or Cosine zero-norm vectors, then flush to a valid SSTable.
+#[rstest]
+#[tokio::test]
+async fn test_replay_after_unclosed_drop_recovers_hnsw_with_nonfinite_and_child_nulls(
+    #[values(
+        lance_linalg::distance::DistanceType::L2,
+        lance_linalg::distance::DistanceType::Cosine
+    )]
+    metric: lance_linalg::distance::DistanceType,
+) {
+    use arrow_array::types::Float32Type;
+
+    let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
+    let dim = 4;
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int32, false).with_metadata(
+            [(
+                "lance-schema:unenforced-primary-key".to_string(),
+                "true".to_string(),
+            )]
+            .into(),
+        ),
+        Field::new(
+            "vector",
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), dim),
+            true,
+        ),
+    ]));
+    let shard_id = Uuid::new_v4();
+    let specs = vec![MemIndexSpec::hnsw("vec_idx", 1, "vector", metric)];
+    let config = ShardWriterConfig {
+        durable_write: true,
+        max_wal_buffer_size: 1,
+        max_wal_flush_interval: Some(Duration::from_secs(60)),
+        ..memtable_config_with_pk(shard_id)
+    };
+
+    let make_batch = |rows: &[(i32, Option<[Option<f32>; 4]>)]| {
+        let ids = Int32Array::from_iter_values(rows.iter().map(|(id, _)| *id));
+        let vecs = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            rows.iter().map(|(_, v)| *v),
+            dim,
+        );
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(ids), Arc::new(vecs)]).unwrap()
+    };
+
+    // Writer A: durable puts across 2 WAL batches, then drop WITHOUT `close()` so
+    // no SSTable is flushed and `replay_after_wal_entry_position` stays at 0.
+    {
+        let writer_a = ShardWriter::open(
+            store.clone(),
+            base_path.clone(),
+            base_uri.clone(),
+            config.clone(),
+            schema.clone(),
+            specs.clone(),
+        )
+        .await
+        .unwrap();
+        writer_a
+            .put(vec![make_batch(&[
+                (0, Some([Some(f32::NEG_INFINITY); 4])),
+                (1, Some([Some(f32::NAN), Some(1.0), Some(0.0), Some(0.0)])),
+                (2, Some([Some(0.0); 4])),
+                (3, Some([Some(3.0), None, Some(4.0), Some(0.0)])),
+                (4, Some([Some(1.0), Some(0.0), Some(0.0), Some(0.0)])),
+            ])])
+            .await
+            .unwrap();
+        writer_a
+            .put(vec![make_batch(&[
+                (5, None),
+                (6, Some([Some(f32::INFINITY); 4])),
+                (7, Some([Some(0.0), Some(1.0), Some(0.0), Some(0.0)])),
+            ])])
+            .await
+            .unwrap();
+        // Intentionally drop without `close()`.
+    }
+
+    // Writer B reopens and replays WAL entries into the ACTIVE MemTable.
+    let writer_b = ShardWriter::open(
+        store.clone(),
+        base_path.clone(),
+        base_uri.clone(),
+        config,
+        schema.clone(),
+        specs,
+    )
+    .await
+    .expect("replay of non-finite/null batches into HnswMemIndex must succeed");
+
+    // Confirm recovery happened into the active MemTable (zero flushed SSTables yet).
+    if let Some(manifest) = writer_b.manifest().await.unwrap() {
+        assert!(
+            manifest.sstables.is_empty(),
+            "unclosed writer_a must not have flushed SSTables before replay"
+        );
+    }
+    let stats = writer_b.memtable_stats().await.unwrap();
+    assert_eq!(
+        stats.row_count, 8,
+        "all 8 durable rows must be replayed into active MemTable"
+    );
+
+    async fn check_lsm(
+        writer_ref: &ShardWriter,
+        base_uri: &str,
+        schema: Arc<ArrowSchema>,
+        shard_id: Uuid,
+        query: &Float32Array,
+        metric: lance_linalg::distance::DistanceType,
+    ) {
+        use futures::TryStreamExt;
+
+        let in_mem = writer_ref.in_memory_memtable_refs().await.unwrap();
+        let snap = match writer_ref.manifest().await.unwrap() {
+            Some(m) => {
+                let mut s =
+                    ShardSnapshot::new(shard_id).with_current_generation(m.current_generation);
+                for sst in &m.sstables {
+                    s = s.with_sstable(sst.generation, sst.path.clone());
+                }
+                s
+            }
+            None => ShardSnapshot::new(shard_id).with_current_generation(1),
+        };
+        // 1. Full scan preserves all 8 rows.
+        let scan_builder = LsmScanner::without_base_table(
+            schema.clone(),
+            base_uri,
+            vec![snap.clone()],
+            vec!["id".to_string()],
+        )
+        .with_in_memory_memtables(shard_id, in_mem.clone());
+        let all_batches: Vec<RecordBatch> = scan_builder
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            all_batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            8
+        );
+
+        // 2. Vector search returns exact eligible rows without NaN/±inf leaks.
+        let knn_builder =
+            LsmScanner::without_base_table(schema, base_uri, vec![snap], vec!["id".to_string()])
+                .with_in_memory_memtables(shard_id, in_mem);
+        let knn_batches: Vec<RecordBatch> = knn_builder
+            .nearest("vector", query, 8)
+            .unwrap()
+            .distance_metric(metric)
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let mut ids: Vec<i32> = knn_batches
+            .iter()
+            .flat_map(|b| {
+                b.column_by_name("id")
+                    .unwrap()
+                    .as_primitive::<arrow_array::types::Int32Type>()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        ids.sort_unstable();
+        if metric == lance_linalg::distance::DistanceType::Cosine {
+            assert_eq!(ids, vec![3, 4, 7]);
+        } else {
+            assert_eq!(ids, vec![2, 4, 7]);
+        }
+    }
+
+    let query = Float32Array::from(vec![3.0_f32, 0.0, 4.0, 0.0]);
+    // Verify in-memory active MemTable immediately after WAL replay.
+    check_lsm(
+        &writer_b,
+        &base_uri,
+        schema.clone(),
+        shard_id,
+        &query,
+        metric,
+    )
+    .await;
+
+    // Freeze & flush active MemTable to SSTable, then re-verify over flushed SSTable!
+    let handle = writer_b.force_freeze_active().await.unwrap();
+    handle.wait().await.unwrap();
+    let manifest = writer_b.manifest().await.unwrap().unwrap();
+    assert_eq!(manifest.sstables.len(), 1);
+    check_lsm(&writer_b, &base_uri, schema, shard_id, &query, metric).await;
+
+    writer_b.close().await.unwrap();
+}
+
+/// WAL-only (`enable_memtable: false`) mid-replay rotation with `HnswMemIndex`:
+/// rotates and flushes both a mixed finite/non-finite generation and an
+/// all-ineligible generation (`FlushOutcome::Skip`) during `ShardWriter::open`,
+/// losing zero durable rows and keeping vector search exact.
+#[tokio::test]
+async fn test_wal_only_mid_replay_rotation_flushes_mixed_and_all_ineligible_generations() {
+    use arrow_array::types::Float32Type;
+    use futures::TryStreamExt;
+    use lance_linalg::distance::DistanceType;
+
+    let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
+    let dim = 4;
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int32, false).with_metadata(
+            [(
+                "lance-schema:unenforced-primary-key".to_string(),
+                "true".to_string(),
+            )]
+            .into(),
+        ),
+        Field::new(
+            "vector",
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), dim),
+            true,
+        ),
+    ]));
+    let shard_id = Uuid::new_v4();
+    let cap = 4usize;
+    let specs = vec![MemIndexSpec::hnsw(
+        "vec_idx",
+        1,
+        "vector",
+        DistanceType::Dot,
+    )];
+
+    let make_batch = |rows: &[(i32, Option<[Option<f32>; 4]>)]| {
+        let ids = Int32Array::from_iter_values(rows.iter().map(|(id, _)| *id));
+        let vecs = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            rows.iter().map(|(_, v)| *v),
+            dim,
+        );
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(ids), Arc::new(vecs)]).unwrap()
+    };
+
+    // Writer A is WAL-only (`enable_memtable: false`, see `replay.rs:561-585`).
+    let writer_a_config = ShardWriterConfig {
+        enable_memtable: false,
+        ..memtable_config_with_pk(shard_id)
+    };
+    {
+        let writer_a = ShardWriter::open(
+            store.clone(),
+            base_path.clone(),
+            base_uri.clone(),
+            writer_a_config,
+            schema.clone(),
+            vec![],
+        )
+        .await
+        .unwrap();
+
+        // Window 1 (4 rows -> rotates & flushes indexed SSTable gen 1): mixed finite + NaN + child-null.
+        writer_a
+            .put(vec![make_batch(&[
+                (1, Some([Some(1.0), Some(1.0), Some(0.0), Some(0.0)])),
+                (2, Some([Some(f32::NAN); 4])),
+                (3, Some([Some(2.0), None, Some(0.0), Some(0.0)])),
+                (4, Some([Some(0.5), Some(0.5), Some(0.0), Some(0.0)])),
+            ])])
+            .await
+            .unwrap();
+
+        // Window 2 (4 rows -> rotates & flushes ALL-INELIGIBLE `FlushOutcome::Skip` SSTable gen 2!):
+        // includes `[+inf, 1.0, 0.0, 0.0]` which under Dot would score `-inf` if flat fallback didn't filter!
+        writer_a
+            .put(vec![make_batch(&[
+                (
+                    5,
+                    Some([Some(f32::INFINITY), Some(1.0), Some(0.0), Some(0.0)]),
+                ),
+                (6, Some([Some(f32::NEG_INFINITY); 4])),
+                (7, Some([Some(f32::NAN); 4])),
+                (8, None),
+            ])])
+            .await
+            .unwrap();
+
+        // Tail (2 rows -> stays in active MemTable gen 3): 1 finite + 1 `+inf`.
+        writer_a
+            .put(vec![make_batch(&[
+                (9, Some([Some(2.0), Some(2.0), Some(0.0), Some(0.0)])),
+                (10, Some([Some(f32::INFINITY); 4])),
+            ])])
+            .await
+            .unwrap();
+        // Drop without `close()`.
+    }
+
+    let writer_b_config = ShardWriterConfig {
+        max_memtable_rows: cap,
+        ..memtable_config_with_pk(shard_id)
+    };
+    let writer_b = ShardWriter::open(
+        store,
+        base_path,
+        base_uri.clone(),
+        writer_b_config,
+        schema.clone(),
+        specs,
+    )
+    .await
+    .expect("mid-replay rotation over mixed and all-ineligible generations must succeed");
+
+    let manifest = writer_b.manifest().await.unwrap().unwrap();
+    assert_eq!(
+        manifest.sstables.len(),
+        2,
+        "replay must have rotated and flushed both 4-row windows into SSTables"
+    );
+    let active_stats = writer_b.memtable_stats().await.unwrap();
+    assert_eq!(
+        active_stats.row_count, 2,
+        "2 tail rows must remain in active MemTable"
+    );
+
+    // Verify one flushed SSTable built an index and the all-ineligible SSTable skipped index creation.
+    let mut indexed_count = 0usize;
+    let mut skipped_count = 0usize;
+    let mut snap =
+        ShardSnapshot::new(shard_id).with_current_generation(manifest.current_generation);
+    for sst in &manifest.sstables {
+        snap = snap.with_sstable(sst.generation, sst.path.clone());
+        let ds = Dataset::open(&format!(
+            "{}/_mem_wal/{}/{}",
+            base_uri.trim_end_matches('/'),
+            shard_id,
+            sst.path
+        ))
+        .await
+        .unwrap();
+        if ds.load_indices().await.unwrap().is_empty() {
+            skipped_count += 1;
+        } else {
+            indexed_count += 1;
+        }
+    }
+    assert_eq!(indexed_count, 1);
+    assert_eq!(skipped_count, 1);
+
+    // Full scan must return all 10 durable rows (zero data loss!).
+    let mut all_rows = active_stats.row_count;
+    for sstable in &manifest.sstables {
+        let gen_uri = format!("{}/_mem_wal/{}/{}", base_uri, shard_id, sstable.path);
+        let dataset = Dataset::open(&gen_uri).await.unwrap();
+        all_rows += dataset.count_rows(None).await.unwrap();
+    }
+    assert_eq!(all_rows, 10);
+
+    // Vector search under Dot `[1, 1, 0, 0]` must return only eligible finite rows `[9, 1, 4]`
+    // in exact Dot order (`-inf` from id=5 in the skipped generation must NEVER appear!).
+    let in_mem = writer_b.in_memory_memtable_refs().await.unwrap();
+    let query = Float32Array::from(vec![1.0_f32, 1.0, 0.0, 0.0]);
+    let knn_batches: Vec<RecordBatch> =
+        LsmScanner::without_base_table(schema, &base_uri, vec![snap], vec!["id".to_string()])
+            .with_in_memory_memtables(shard_id, in_mem)
+            .nearest("vector", &query, 10)
+            .unwrap()
+            .distance_metric(DistanceType::Dot)
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+    let ids: Vec<i32> = knn_batches
+        .iter()
+        .flat_map(|b| {
+            b.column_by_name("id")
+                .unwrap()
+                .as_primitive::<arrow_array::types::Int32Type>()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect();
+    assert_eq!(ids, vec![9, 1, 4]);
+
+    writer_b.close().await.unwrap();
+}
