@@ -48,6 +48,13 @@ pub trait Scorer: Send + Sync {
     }
 }
 
+#[inline]
+pub(super) fn finite_doc_weight_upper_bound<S: Scorer + ?Sized>(scorer: &S) -> Option<f32> {
+    scorer
+        .doc_weight_upper_bound()
+        .filter(|&bound| bound.is_finite() && bound >= 0.0)
+}
+
 impl<T: Scorer + ?Sized> Scorer for Arc<T> {
     fn query_weight(&self, token: &str) -> f32 {
         self.as_ref().query_weight(token)
