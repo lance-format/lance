@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::{
-    collections::HashSet,
+    collections::BTreeSet,
     fmt,
     sync::{Arc, OnceLock},
 };
@@ -12,7 +12,7 @@ use arrow_array::{
     RecordBatchOptions, StructArray, UInt64Array, cast::AsArray, make_array,
 };
 use arrow_buffer::{BooleanBufferBuilder, NullBuffer, OffsetBuffer};
-use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
+use arrow_schema::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use futures::{
     FutureExt, Stream, StreamExt,
     future::{BoxFuture, Shared},
@@ -126,59 +126,64 @@ struct DeletedRows {
 }
 
 impl DeletedRows {
-    /// False for the deleted rows of a batch, or `None` if it has none.
-    fn keep_mask(&self, batch_offset: usize, num_rows: usize) -> Result<Option<BooleanArray>> {
+    /// The positions of the deleted rows in a batch.
+    fn in_batch(&self, batch_offset: usize, num_rows: usize) -> Result<Vec<usize>> {
         let selection = self.params.slice(batch_offset, num_rows)?;
         let ranges = selection.iter_offset_ranges()?.collect::<Vec<_>>();
-        Ok(self
+        let keep = self
             .deletion_vector
-            .build_keep_mask(&ranges, num_rows as u32))
+            .build_keep_mask(&ranges, num_rows as u32);
+        Ok(keep.map_or_else(Vec::new, |keep| {
+            (!keep.values()).set_indices().collect::<Vec<_>>()
+        }))
     }
 }
 
-/// Empty the lists of deleted rows in the columns that several batches hold a part of.
+/// Empty the lists of deleted rows that `batches` hold parts of with different lengths.
 ///
 /// Rewriting one child of a `list<struct>` stores no items for rows that were already
-/// deleted, while the file with the other children still has them. The two parts of
-/// such a row cannot be merged, and its value is not needed.
-fn empty_split_lists(
+/// deleted, while the file with the other children still has them. The parts of such a
+/// list cannot be merged. Lists whose parts agree keep their items.
+fn empty_mismatched_lists(
     batches: &mut [RecordBatch],
     deleted: &DeletedRows,
     batch_offset: usize,
 ) -> Result<()> {
-    let holders = |name: &str| {
-        let holds = |batch: &&RecordBatch| batch.schema_ref().column_with_name(name).is_some();
-        batches.iter().filter(holds).count()
-    };
-    let split = batches
-        .iter()
-        .flat_map(|batch| batch.schema_ref().fields())
-        .filter(|field| holds_list(field.data_type()) && holders(field.name()) > 1)
-        .map(|field| field.name().clone())
-        .collect::<HashSet<_>>();
-    if split.is_empty() {
+    let fields = batches.iter().map(|batch| batch.schema_ref().fields());
+    if split_list_names(&fields.collect::<Vec<_>>()).is_empty() {
         return Ok(());
     }
-    let Some(keep) = deleted.keep_mask(batch_offset, batches[0].num_rows())? else {
+    let rows = deleted.in_batch(batch_offset, batches[0].num_rows())?;
+    if rows.is_empty() {
         return Ok(());
-    };
-    for batch in batches {
-        let columns = batch
-            .schema_ref()
-            .fields()
-            .iter()
-            .zip(batch.columns())
-            .map(|(field, column)| {
-                if split.contains(field.name()) {
-                    empty_lists(column, &keep)
-                } else {
-                    Ok(column.clone())
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
-        *batch = RecordBatch::try_new(batch.schema(), columns)?;
+    }
+    let mut parts = batches
+        .iter()
+        .map(|batch| StructArray::from(batch.clone()))
+        .collect::<Vec<_>>();
+    empty_mismatched_children(&mut parts, &rows)?;
+    for (batch, part) in batches.iter_mut().zip(parts) {
+        *batch = RecordBatch::try_new_with_options(
+            batch.schema(),
+            part.into_parts().1,
+            &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+        )?;
     }
     Ok(())
+}
+
+/// The names of the fields with a list that more than one of `parts` has.
+fn split_list_names(parts: &[&Fields]) -> BTreeSet<String> {
+    let holders = |name: &str| {
+        let holds = |fields: &&&Fields| fields.find(name).is_some();
+        parts.iter().filter(holds).count()
+    };
+    parts
+        .iter()
+        .flat_map(|fields| fields.iter())
+        .filter(|field| holds_list(field.data_type()) && holders(field.name()) > 1)
+        .map(|field| field.name().clone())
+        .collect()
 }
 
 /// Whether `data_type` is a list or a struct with a list somewhere below it.
@@ -190,48 +195,127 @@ fn holds_list(data_type: &DataType) -> bool {
     }
 }
 
-/// Empty the lists in `array`, also those below structs, in rows where `keep` is false.
-fn empty_lists(array: &ArrayRef, keep: &BooleanArray) -> Result<ArrayRef> {
+fn empty_mismatched_children(parts: &mut [StructArray], rows: &[usize]) -> Result<()> {
+    let fields = parts.iter().map(|part| part.fields()).collect::<Vec<_>>();
+    for name in split_list_names(&fields) {
+        let (holders, mut columns): (Vec<_>, Vec<_>) = parts
+            .iter()
+            .enumerate()
+            .filter_map(|(part, array)| Some((part, array.column_by_name(&name)?.clone())))
+            .unzip();
+        let is_struct = |column: &ArrayRef| matches!(column.data_type(), DataType::Struct(_));
+        if columns.iter().all(is_struct) {
+            let mut children = columns
+                .iter()
+                .map(|column| column.as_struct().clone())
+                .collect::<Vec<_>>();
+            empty_mismatched_children(&mut children, rows)?;
+            columns = children
+                .into_iter()
+                .map(|child| Arc::new(child) as ArrayRef)
+                .collect();
+        } else {
+            // An all-null part stands in for children its fragment lacks and takes the
+            // lengths of the other parts.
+            let parts = columns
+                .iter()
+                .filter(|column| column.null_count() < column.len())
+                .collect::<Vec<_>>();
+            let differs = |row: &usize| {
+                parts
+                    .windows(2)
+                    .any(|pair| !same_lengths(pair[0], *row, pair[1], *row))
+            };
+            let rows = rows.iter().copied().filter(differs).collect::<Vec<_>>();
+            if rows.is_empty() {
+                continue;
+            }
+            columns = columns
+                .iter()
+                .map(|column| empty_lists(column, &rows))
+                .collect::<Result<Vec<_>>>()?;
+        }
+        for (part, column) in holders.into_iter().zip(columns) {
+            let (fields, mut children, nulls) = parts[part].clone().into_parts();
+            let (index, _) = fields.find(&name).expect("the part holds this field");
+            children[index] = column;
+            parts[part] = StructArray::try_new(fields, children, nulls)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether the lists that `left` and `right` hold in a row have the same lengths, with
+/// the lists inside them.
+fn same_lengths(left: &ArrayRef, left_row: usize, right: &ArrayRef, right_row: usize) -> bool {
+    fn same<T: OffsetSizeTrait>(
+        left: &GenericListArray<T>,
+        left_row: usize,
+        right: &GenericListArray<T>,
+        right_row: usize,
+    ) -> bool {
+        let length = left.value_length(left_row);
+        if length != right.value_length(right_row) {
+            return false;
+        }
+        let left_start = left.value_offsets()[left_row].as_usize();
+        let right_start = right.value_offsets()[right_row].as_usize();
+        let (left, right) = (left.values(), right.values());
+        !holds_list(left.data_type())
+            || (0..length.as_usize())
+                .all(|item| same_lengths(left, left_start + item, right, right_start + item))
+    }
+    match (left.data_type(), right.data_type()) {
+        (DataType::List(_), DataType::List(_)) => {
+            same::<i32>(left.as_list(), left_row, right.as_list(), right_row)
+        }
+        (DataType::LargeList(_), DataType::LargeList(_)) => {
+            same::<i64>(left.as_list(), left_row, right.as_list(), right_row)
+        }
+        (DataType::Struct(fields), DataType::Struct(_)) => {
+            let (left, right) = (left.as_struct(), right.as_struct());
+            fields.iter().zip(left.columns()).all(|(field, left)| {
+                right
+                    .column_by_name(field.name())
+                    .is_none_or(|right| same_lengths(left, left_row, right, right_row))
+            })
+        }
+        _ => true,
+    }
+}
+
+/// Empty the lists in `rows` of a list array.
+fn empty_lists(array: &ArrayRef, rows: &[usize]) -> Result<ArrayRef> {
     fn empty<T: OffsetSizeTrait>(
         list: &GenericListArray<T>,
         item: &FieldRef,
-        keep: &BooleanArray,
+        rows: &[usize],
     ) -> Result<ArrayRef> {
         let offsets = list.value_offsets();
-        let mut keep_items = BooleanBufferBuilder::new(list.values().len());
-        keep_items.append_n(offsets[0].as_usize(), false);
-        let lengths = offsets.windows(2).enumerate().map(|(row, bounds)| {
-            let length = (bounds[1] - bounds[0]).as_usize();
-            keep_items.append_n(length, keep.value(row));
-            if keep.value(row) { length } else { 0 }
-        });
-        let offsets = OffsetBuffer::<T>::from_lengths(lengths.collect::<Vec<_>>());
-        keep_items.append_n(list.values().len() - keep_items.len(), false);
-        let items =
-            arrow::compute::filter(list.values(), &BooleanArray::new(keep_items.finish(), None))?;
+        let mut lengths = list.offsets().lengths().collect::<Vec<_>>();
+        let mut keep = BooleanBufferBuilder::new(list.values().len());
+        keep.append_n(list.values().len(), true);
+        for row in rows {
+            lengths[*row] = 0;
+            for item in offsets[*row].as_usize()..offsets[*row + 1].as_usize() {
+                keep.set_bit(item, false);
+            }
+        }
+        // A slice also holds the items before and after its own.
+        let start = offsets[0].as_usize();
+        let length = offsets[list.len()].as_usize() - start;
+        let keep = BooleanArray::new(keep.finish().slice(start, length), None);
+        let items = arrow::compute::filter(&list.values().slice(start, length), &keep)?;
         Ok(Arc::new(GenericListArray::try_new(
             item.clone(),
-            offsets,
+            OffsetBuffer::<T>::from_lengths(lengths),
             items,
             list.nulls().cloned(),
         )?))
     }
     match array.data_type() {
-        DataType::List(item) => empty::<i32>(array.as_list(), item, keep),
-        DataType::LargeList(item) => empty::<i64>(array.as_list(), item, keep),
-        DataType::Struct(fields) if holds_list(array.data_type()) => {
-            let array = array.as_struct();
-            let columns = array
-                .columns()
-                .iter()
-                .map(|column| empty_lists(column, keep))
-                .collect::<Result<Vec<_>>>()?;
-            Ok(Arc::new(StructArray::try_new(
-                fields.clone(),
-                columns,
-                array.nulls().cloned(),
-            )?))
-        }
+        DataType::List(item) => empty::<i32>(array.as_list(), item, rows),
+        DataType::LargeList(item) => empty::<i64>(array.as_list(), item, rows),
         _ => Ok(array.clone()),
     }
 }
@@ -268,7 +352,7 @@ impl MergeStream {
         let task = async move {
             let mut batches = batches.try_collect::<Vec<_>>().await?;
             if let Some(deleted) = deleted {
-                empty_split_lists(&mut batches, &deleted, row_offset)?;
+                empty_mismatched_lists(&mut batches, &deleted, row_offset)?;
             }
             let mut batches = batches.into_iter();
             let Some(mut batch) = batches.next() else {
@@ -353,8 +437,8 @@ pub fn merge_streams(streams: Vec<ReadBatchTaskStream>) -> ReadBatchTaskStream {
 
 /// Like [`merge_streams`], for the files of a fragment with deleted rows.
 ///
-/// `params` selects the rows the streams read. A list column that several files hold
-/// a part of is empty in the deleted rows, where the files need not agree.
+/// `params` selects the rows the streams read. In a deleted row, a list that several
+/// files hold parts of is empty if those parts have different lengths.
 pub fn merge_streams_with_deletions(
     streams: Vec<ReadBatchTaskStream>,
     params: ReadBatchParams,
@@ -1650,9 +1734,9 @@ mod tests {
     }
 
     #[rstest]
-    #[case::full(ReadBatchParams::RangeFull, &[1, 4])]
-    #[case::range(ReadBatchParams::Range(10..16), &[0, 11, 14])]
-    #[case::ranges(ReadBatchParams::Ranges(vec![3..6, 20..23].into()), &[4, 6, 21])]
+    #[case::full(ReadBatchParams::RangeFull, &[1, 3, 4])]
+    #[case::range(ReadBatchParams::Range(10..16), &[0, 11, 13, 14])]
+    #[case::ranges(ReadBatchParams::Ranges(vec![3..6, 20..23].into()), &[4, 6, 20, 21])]
     #[tokio::test]
     async fn test_merge_split_lists_of_deleted_rows(
         #[case] params: ReadBatchParams,
@@ -1660,7 +1744,7 @@ mod tests {
         #[values(false, true)] large: bool,
         #[values(false, true)] in_struct: bool,
     ) {
-        // The parts of the second and fifth row differ in length.
+        // The second, fourth and fifth row are deleted. The parts of the fourth agree.
         let left = split_list("a", [2, 3, 0, 1, 1, 2], large, in_struct);
         let right = split_list("b", [2, 0, 0, 1, 4, 2], large, in_struct);
         let merged = merge_split_lists(left, right, params, deleted)

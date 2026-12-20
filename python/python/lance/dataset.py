@@ -1095,7 +1095,9 @@ class LanceDataset(pa.dataset.Dataset):
             If True, then rows that have been deleted, but are still present in the
             fragment, will be returned.  These rows will have the _rowid column set
             to null.  All other columns will reflect the value stored on disk and may
-            not be null.
+            not be null.  A cast that rewrites part of a list of structs stores no
+            items for rows that were already deleted, so those rows have an empty
+            list in that column.
 
             Note: if this is a search operation, or a take operation (including scalar
             indexed scans) then deleted rows cannot be returned.
@@ -1595,7 +1597,9 @@ class LanceDataset(pa.dataset.Dataset):
             If True, then rows that have been deleted, but are still present in the
             fragment, will be returned.  These rows will have the _rowid column set
             to null.  All other columns will reflect the value stored on disk and may
-            not be null.
+            not be null.  A cast that rewrites part of a list of structs stores no
+            items for rows that were already deleted, so those rows have an empty
+            list in that column.
 
             Note: if this is a search operation, or a take operation (including scalar
             indexed scans) then deleted rows cannot be returned.

@@ -2137,7 +2137,7 @@ mod test {
         ArrayRef, BinaryArray, Date64Array, Decimal128Array, DictionaryArray, FixedSizeListArray,
         Float32Array, Float64Array, Int32Array, Int64Array, LargeStringArray, ListArray,
         RecordBatchIterator, StringArray, StructArray, TimestampNanosecondArray,
-        TimestampSecondArray, record_batch,
+        TimestampSecondArray, UInt32Array, record_batch,
     };
     use arrow_buffer::{NullBuffer, OffsetBuffer};
     use arrow_cast::cast_with_options;
@@ -7318,7 +7318,7 @@ mod test {
             })
             .execute(vec![batch])
             .await?;
-        let live = if update {
+        let mut live = if update {
             // Moves rows 1 and 4 to a new fragment and deletes them from the first one.
             dataset = crate::dataset::UpdateBuilder::new(Arc::new(dataset))
                 .update_where("id = 1 OR id = 4")?
@@ -7339,8 +7339,7 @@ mod test {
             .await?;
 
         let table = table(DataType::Int64)?;
-        let live = arrow_array::UInt32Array::from(live);
-        let expected = arrow::compute::take_record_batch(&table, &live)?;
+        let expected = arrow::compute::take_record_batch(&table, &UInt32Array::from(live.clone()))?;
         assert_eq!(dataset.scan().try_into_batch().await?, expected);
         let filtered = dataset.scan().filter("id >= 0")?.try_into_batch().await?;
         assert_eq!(filtered, expected);
@@ -7353,6 +7352,15 @@ mod test {
         let all = arrow::compute::filter_record_batch(&all, &is_live)?;
         assert_eq!(all.project(&[0, 1])?, expected);
 
+        // A row deleted after the cast has its items in both files and keeps them.
+        dataset.delete("id = 2").await?;
+        let mut scan = dataset.scan();
+        scan.with_row_id().include_deleted_rows();
+        let all = scan.try_into_batch().await?.project(&[0, 1])?;
+        assert_eq!(all.slice(2, 1), table.slice(2, 1));
+
+        live.retain(|row| *row != 2);
+        let expected = arrow::compute::take_record_batch(&table, &UInt32Array::from(live))?;
         let options = CompactionOptions {
             materialize_deletions_threshold: 0.0,
             ..Default::default()
@@ -7360,6 +7368,52 @@ mod test {
         compact_files(&mut dataset, options, None).await?;
         assert_eq!(dataset.count_deleted_rows().await?, 0);
         assert_eq!(dataset.scan().try_into_batch().await?, expected);
+        Ok(())
+    }
+
+    /// Casting one field of a struct leaves the lists beside it in a single file, so a
+    /// deleted row keeps their items.
+    #[rstest]
+    #[tokio::test]
+    async fn test_cast_beside_list_keeps_deleted_items(
+        #[values(LanceFileVersion::V2_1, LanceFileVersion::Stable)]
+        data_storage_version: LanceFileVersion,
+        #[values(false, true)] delete_first: bool,
+    ) -> Result<()> {
+        let items = ListArray::from_iter_primitive::<Int32Type, _, _>(
+            (0..3).map(|row| Some(vec![Some(row); row as usize + 1])),
+        );
+        let items = Arc::new(items) as ArrayRef;
+        let tags = Arc::new(Int32Array::from_iter_values(0..3)) as ArrayRef;
+        let s = StructArray::from(RecordBatch::try_from_iter_with_nullable([
+            ("tag", tags.clone(), true),
+            ("items", items.clone(), true),
+        ])?);
+        let s = Arc::new(s) as ArrayRef;
+        let batch = RecordBatch::try_from_iter_with_nullable([("id", tags, true), ("s", s, true)])?;
+        let mut dataset = InsertBuilder::new("memory://")
+            .with_params(&WriteParams {
+                data_storage_version: Some(data_storage_version),
+                ..Default::default()
+            })
+            .execute(vec![batch])
+            .await?;
+
+        if delete_first {
+            dataset.delete("id = 1").await?;
+        }
+        dataset
+            .alter_columns(&[ColumnAlteration::new("s.tag".into()).cast_to(DataType::Int64)])
+            .await?;
+        if !delete_first {
+            dataset.delete("id = 1").await?;
+        }
+
+        let mut scan = dataset.scan();
+        scan.with_row_id().include_deleted_rows();
+        let all = scan.try_into_batch().await?;
+        assert_eq!(all["_rowid"].null_count(), 1);
+        assert_eq!(&all["s"].as_struct()["items"], &items);
         Ok(())
     }
 
