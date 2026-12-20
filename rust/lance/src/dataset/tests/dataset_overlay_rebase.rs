@@ -396,6 +396,35 @@ async fn test_replaced_rows_are_dropped_and_reported(#[case] how: RowMove) {
     assert_eq!(rebase.rows_translated, 0);
 }
 
+#[tokio::test]
+async fn test_rows_deleted_by_merge_insert_are_reported() {
+    let pinned = dataset(false).await;
+    let calls = AtomicUsize::new(0);
+    let groups = run_job(&pinned, "val", &[1, 2], &calls).await;
+    let source = arrow_array::record_batch!(("id", Int32, [2])).unwrap();
+    let schema = source.schema();
+    MergeInsertBuilder::try_new(Arc::new(pinned.clone()), vec!["id".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::Delete)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .try_build()
+        .unwrap()
+        .execute_reader(Box::new(RecordBatchIterator::new(vec![Ok(source)], schema)))
+        .await
+        .unwrap();
+
+    let dataset = commit_overlay(&pinned, groups, vec![field_id(&pinned, "src")])
+        .await
+        .unwrap();
+    let rows = rows(&dataset).await;
+    assert!(!rows.contains_key(&2));
+    assert_eq!(rows[&1].0, 1001);
+    let rebase = committed(&dataset).await.1.unwrap();
+    assert_eq!(rebase.deleted_rows, treemap(&[addr_of(2)]));
+    assert!(rebase.replaced_rows.is_empty());
+    assert!(rebase.conflicting_rows.is_empty());
+}
+
 /// A change to `src`, the column the job's values were computed from.
 #[derive(Debug, Clone, Copy)]
 enum InputChange {

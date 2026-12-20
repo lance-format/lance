@@ -1089,9 +1089,9 @@ impl<'a> TransactionRebase<'a> {
             } => {
                 let moves_rows = !new_fragments.is_empty()
                     && matches!(update_mode, Some(UpdateMode::RewriteRows) | None);
-                if moves_rows || !removed_fragment_ids.is_empty() {
-                    self.record_overlay_deletions(updated_fragments, removed_fragment_ids, true);
-                }
+                // Without new fragments (a delete-only merge insert) the removed
+                // rows are deleted rather than replaced.
+                self.record_overlay_deletions(updated_fragments, removed_fragment_ids, moves_rows);
                 if has_inputs && !fields_modified.is_empty() && !moves_rows {
                     let fields = fields_modified
                         .iter()
