@@ -81,7 +81,7 @@ Create an `INVERTED` index on a text column:
 
 The default index name is `<column>_idx`. Use a custom `name=...` when a column needs more than one index, such as both an inverted index and an N-gram index.
 
-Use `with_position=True` when phrase queries are required. Positions increase index size but do not affect non-phrase query performance:
+Use `with_position=True` for faster phrase queries. Positions increase index size but do not affect non-phrase query performance:
 
 === "Python"
 
@@ -404,7 +404,7 @@ Exporting statistics does not run a distributed search.
 
 ## Phrase Queries
 
-Phrase queries require an index built with `with_position=True`:
+Phrase queries are fastest on an index built with `with_position=True`:
 
 === "Python"
 
@@ -444,6 +444,8 @@ Phrase queries require an index built with `with_position=True`:
       }
     }
     ```
+
+On an index without positions, a standalone phrase query re-reads the text of each candidate row to confirm the phrase. It finds the same matches, more slowly, and logs a warning. A phrase query inside a Boolean or Boost query still requires positions and fails without them.
 
 Stop words affect phrase positions. If phrases must contain stop words, build the index with `remove_stop_words=False`; otherwise those words are absent from the indexed positions and the exact phrase may not match.
 
