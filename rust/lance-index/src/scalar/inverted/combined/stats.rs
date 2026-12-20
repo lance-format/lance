@@ -7,9 +7,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Error, Result};
-use lance_select::RowAddrMask;
+use lance_select::{RowAddrMask, RowAddrTreeMap};
+use tokio::sync::Semaphore;
 
+use super::super::index::InvertedIndex;
 use super::super::query::Tokens;
 use super::super::scorer::CombinedFieldsBM25Scorer;
 use super::{CombinedFieldColumn, unique_terms};
@@ -239,44 +242,65 @@ pub async fn build_combined_bm25_scorer(
         debug_assert_eq!(flat.doc_counts.len(), columns.len());
         debug_assert!(flat.doc_freqs.iter().all(|df| df.len() == terms.len()));
     }
+    let has_indexed_segments =
+        corpus.folds_index_stats() && columns.iter().any(|column| !column.indices.is_empty());
     let mut weights = Vec::with_capacity(columns.len());
-    let mut doc_counts = Vec::with_capacity(columns.len());
-    let mut total_tokens_per_col = Vec::with_capacity(columns.len());
-    let mut doc_freqs_per_col = Vec::with_capacity(columns.len());
+    let mut doc_counts = vec![0usize; columns.len()];
+    let mut total_tokens_per_col = vec![0u64; columns.len()];
+    let mut doc_freqs_per_col = vec![vec![0usize; terms.len()]; columns.len()];
+
+    if has_indexed_segments {
+        let cap = columns
+            .iter()
+            .flat_map(|col| col.indices.iter())
+            .map(|index| index.store.io_parallelism())
+            .min()
+            .unwrap_or(1)
+            .max(1);
+        let permits = Arc::new(Semaphore::new(cap));
+        let mut segment_futs = Vec::new();
+        for (column_slot, column) in columns.iter().enumerate() {
+            let stale_rows = column.stale_rows.as_deref();
+            for index in &column.indices {
+                segment_futs.push(fetch_segment_bm25_stats(
+                    column_slot,
+                    index.as_ref(),
+                    &terms,
+                    stale_rows,
+                    metrics,
+                    Arc::clone(&permits),
+                ));
+            }
+        }
+        let segment_results: Vec<SegmentBm25Stats> = stream::iter(segment_futs)
+            .buffered(cap)
+            .try_collect()
+            .await?;
+
+        for SegmentBm25Stats {
+            column_slot,
+            total_tokens,
+            num_docs,
+            token_docs,
+        } in segment_results
+        {
+            total_tokens_per_col[column_slot] += total_tokens;
+            doc_counts[column_slot] += num_docs;
+            for (slot, df) in token_docs.into_iter().enumerate() {
+                doc_freqs_per_col[column_slot][slot] += df;
+            }
+        }
+    }
 
     for (column_slot, column) in columns.iter().enumerate() {
-        let mut column_num_docs = 0usize;
-        let mut column_total_tokens = 0u64;
-        let mut column_doc_freq = vec![0usize; terms.len()];
-        if corpus.folds_index_stats() {
-            for index in &column.indices {
-                // Row granularity, not document granularity: `combined_fields_search`
-                // blends every posting a row owns into one `tf'` and every document
-                // length it owns into one `dl'`, and released V1/V2 indexes may hold
-                // one document per list element. See
-                // [`InvertedIndex::bm25_row_stats_for_terms`].
-                let (total_tokens, num_docs, token_docs) = index
-                    .bm25_row_stats_for_terms(&terms, column.stale_rows.as_deref(), metrics)
-                    .await?;
-                column_total_tokens += total_tokens;
-                column_num_docs += num_docs;
-                for (slot, df) in token_docs.into_iter().enumerate() {
-                    column_doc_freq[slot] += df;
-                }
-            }
-        }
         if let Some(flat) = corpus.flat() {
-            column_num_docs += flat.doc_counts[column_slot];
-            column_total_tokens += flat.total_tokens[column_slot];
+            doc_counts[column_slot] += flat.doc_counts[column_slot];
+            total_tokens_per_col[column_slot] += flat.total_tokens[column_slot];
             for (slot, df) in flat.doc_freqs[column_slot].iter().enumerate() {
-                column_doc_freq[slot] += df;
+                doc_freqs_per_col[column_slot][slot] += df;
             }
         }
-
         weights.push(column.weight);
-        doc_counts.push(column_num_docs);
-        total_tokens_per_col.push(column_total_tokens);
-        doc_freqs_per_col.push(column_doc_freq);
     }
 
     build_combined_bm25_scorer_from_totals(
@@ -286,6 +310,37 @@ pub async fn build_combined_bm25_scorer(
         &terms,
         &doc_freqs_per_col,
     )
+}
+
+struct SegmentBm25Stats {
+    column_slot: usize,
+    total_tokens: u64,
+    num_docs: usize,
+    token_docs: Vec<usize>,
+}
+
+async fn fetch_segment_bm25_stats(
+    column_slot: usize,
+    index: &InvertedIndex,
+    terms: &[String],
+    stale_rows: Option<&RowAddrTreeMap>,
+    metrics: Option<&dyn MetricsCollector>,
+    permits: Arc<Semaphore>,
+) -> Result<SegmentBm25Stats> {
+    // Row granularity, not document granularity: `combined_fields_search`
+    // blends every posting a row owns into one `tf'` and every document
+    // length it owns into one `dl'`, and released V1/V2 indexes may hold
+    // one document per list element. See
+    // [`InvertedIndex::bm25_row_stats_for_terms`].
+    let (total_tokens, num_docs, token_docs) = index
+        .bm25_row_stats_for_terms_with_permits(terms, stale_rows, metrics, Some(permits))
+        .await?;
+    Ok(SegmentBm25Stats {
+        column_slot,
+        total_tokens,
+        num_docs,
+        token_docs,
+    })
 }
 
 #[cfg(test)]

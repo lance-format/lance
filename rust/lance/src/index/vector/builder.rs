@@ -23,10 +23,10 @@ use futures::{
     prelude::stream::{StreamExt, TryStreamExt},
 };
 use lance_arrow::{FixedSizeListArrayExt, RecordBatchExt};
-use lance_core::ROW_ID;
 use lance_core::datatypes::Schema;
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
-use lance_core::{Error, ROW_ID_FIELD, Result};
+use lance_core::{Error, ROW_ADDR_FIELD, ROW_ID_FIELD, Result};
+use lance_core::{ROW_ADDR, ROW_ID};
 use lance_file::version::ConcreteFileVersion;
 use lance_file::versions as file_versions;
 use lance_file::writer::FileWriterOptions;
@@ -50,6 +50,7 @@ use lance_index::vector::quantizer::{QuantizerMetadata, QuantizerStorage};
 use lance_index::vector::segment_ef::SegmentRows;
 use lance_index::vector::shared::{SupportedIvfIndexType, write_unified_ivf_and_index_metadata};
 use lance_index::vector::storage::STORAGE_METADATA_KEY;
+use lance_index::vector::storage::identity_column_for_version;
 use lance_index::vector::transform::Flatten;
 use lance_index::vector::v3::shuffler::{
     DEFAULT_PARTITION_WINDOW_BYTES, EmptyReader, IvfShufflerReader,
@@ -73,7 +74,7 @@ use lance_index::{
 };
 use lance_index::{
     INDEX_METADATA_SCHEMA_KEY, IndexMetadata, IndexType, MAX_PARTITION_SIZE_FACTOR,
-    MIN_PARTITION_SIZE_PERCENT, scalar::OldIndexDataFilter,
+    MIN_PARTITION_SIZE_PERCENT, VECTOR_ROW_ADDR_DOMAIN_VERSION, scalar::OldIndexDataFilter,
 };
 use lance_io::local::to_local_path;
 use lance_io::stream::{BatchStream, RecordBatchStream};
@@ -89,8 +90,8 @@ use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use tracing::{Level, instrument, span};
 
 use crate::Dataset;
-use crate::dataset::ProjectionRequest;
 use crate::dataset::index::dataset_format_version;
+use crate::dataset::{ProjectionRequest, TakeBuilder};
 use crate::index::append::build_old_data_filter;
 use crate::index::vector::bounded_partition_stream::{
     BoundedPartitionStream, Budgeted, OrderedPartitionResults, WeightedJob,
@@ -101,7 +102,7 @@ use crate::index::vector::utils::{
 
 use super::v2::IVFIndex;
 use super::{
-    has_unowned_fragment_rows,
+    fresh_vector_build_address_domain, has_unowned_fragment_rows,
     ivf::load_precomputed_partitions_if_available,
     partition_artifact::PartitionArtifactShuffleReader,
     remap_for_owned_fragments, resolve_shared_remap,
@@ -529,6 +530,11 @@ async fn remap_hnsw_partition<S: IvfSubIndex + 'static, Q: Quantization>(
 #[derive(Clone)]
 pub struct ExistingIndex {
     pub index: Arc<dyn VectorIndex>,
+    /// Whether the segment's stored identifiers are physical row addresses
+    /// rather than row ids. Everything that reads those identifiers back --
+    /// the coverage filter, a split or join that re-reads their raw vectors --
+    /// has to name the same domain the segment stores.
+    address_domain: bool,
     coverage: Option<Arc<SegmentCoverage>>,
     // Dataset indices contain one entry per single-vector row. Public builder
     // inputs may instead contain repeated ids, even when coverage is supplied.
@@ -545,23 +551,35 @@ struct SegmentCoverage {
 
 impl ExistingIndex {
     /// An existing index whose rows are all still valid.
-    pub fn unfiltered(index: Arc<dyn VectorIndex>) -> Self {
+    pub fn unfiltered(index: Arc<dyn VectorIndex>, address_domain: bool) -> Self {
         Self {
             index,
+            address_domain,
             coverage: None,
             is_dataset_index: false,
         }
     }
 
+    /// Whether this segment's stored identifiers are row addresses.
+    pub fn stores_row_addrs(&self) -> bool {
+        self.address_domain
+    }
+
     /// An existing index that may only contribute rows still live in `effective_frags`.
+    ///
+    /// `address_domain` is the domain the segment's own stored identifiers are
+    /// in; the filter has to name the same thing the segment stores or it
+    /// keeps and drops the wrong rows.
     pub fn with_coverage(
         index: Arc<dyn VectorIndex>,
         dataset: Dataset,
         effective_frags: RoaringBitmap,
         deleted_frags: RoaringBitmap,
+        address_domain: bool,
     ) -> Self {
         Self {
             index,
+            address_domain,
             coverage: Some(Arc::new(SegmentCoverage {
                 dataset,
                 effective_frags,
@@ -579,8 +597,15 @@ impl ExistingIndex {
         dataset: Dataset,
         effective_frags: RoaringBitmap,
         deleted_frags: RoaringBitmap,
+        address_domain: bool,
     ) -> Self {
-        let mut source = Self::with_coverage(index, dataset, effective_frags, deleted_frags);
+        let mut source = Self::with_coverage(
+            index,
+            dataset,
+            effective_frags,
+            deleted_frags,
+            address_domain,
+        );
         source.is_dataset_index = true;
         source
     }
@@ -607,7 +632,7 @@ impl ExistingIndex {
                     &coverage.dataset,
                     &coverage.effective_frags,
                     &coverage.deleted_frags,
-                    false,
+                    self.address_domain,
                 )
             })
             .await?;
@@ -773,6 +798,11 @@ impl BuiltPartition {
 /// The `S × Q`-specific facts `merge_partitions` needs to write the index files.
 struct MergeLayout {
     quantization_type: QuantizationType,
+    /// The identity field the auxiliary file is written with: `_rowaddr`
+    /// from `VECTOR_ROW_ADDR_DOMAIN_VERSION` onward, `_rowid` below it.
+    /// The build pipeline names it `_rowid` throughout, so each batch is
+    /// renamed on its way to the writer.
+    identity_field: Field,
     /// Storage schema fields when the quantizer stores codes (not flat).
     storage_fields: Vec<Field>,
     index_schema: Schema,
@@ -963,7 +993,10 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             shuffle_reader: None,
             shuffle_data_input: Mutex::new(None),
             ivf_update: None,
-            existing_indices: vec![ExistingIndex::unfiltered(index)],
+            // Only an address-domain segment is remapped: a row-id-domain one
+            // on a stable-row-id dataset keeps its ids through a rewrite, and
+            // without stable row ids the two domains coincide.
+            existing_indices: vec![ExistingIndex::unfiltered(index, true)],
             frag_reuse_index: None,
             fragment_filter: None,
             optimize_options: None,
@@ -1014,6 +1047,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             merge_write_pipeline_depth: self.merge_write_pipeline_depth,
             optimize_options: self.optimize_options.clone(),
             target_partition_size: self.target_partition_size,
+            address_domain: self.address_domain(),
         }
     }
 
@@ -1115,7 +1149,12 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                 .quantizer
                 .as_ref()
                 .ok_or_else(|| Error::invalid_input("quantizer not set before remapping"))?;
-            let mut storage_fields = vec![ROW_ID_FIELD.clone(), quantizer.field()];
+            // A remap rewrites the segment it reads and keeps its domain, so
+            // the streamed output names its identity the way the rest of the
+            // remap's output does.
+            let identity_field =
+                pipeline::segment_identity_field::<S, Q>(self.writes_row_addr_identity())?;
+            let mut storage_fields = vec![identity_field.clone(), quantizer.field()];
             storage_fields.extend(quantizer.extra_fields());
             let storage_schema = Arc::new(arrow_schema::Schema::new(storage_fields));
             let row_bytes =
@@ -1128,7 +1167,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                     remap_concurrency,
                 )
             });
-            Some((storage_schema, row_bytes, threshold_bytes))
+            Some((identity_field, storage_schema, row_bytes, threshold_bytes))
         } else {
             None
         };
@@ -1141,15 +1180,14 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             // `partition_size` reads the auxiliary storage row count (unlike
             // `ivf_model().lengths`, which is 0 for `FlatIndex` sub-indices).
             let part_rows = existing_index.partition_size(part_id);
-            let stream_schema =
-                flat_rq_stream_ctx
-                    .as_ref()
-                    .and_then(|(schema, row_bytes, threshold_bytes)| {
-                        (part_rows > 0 && part_rows.saturating_mul(*row_bytes) > *threshold_bytes)
-                            .then(|| Arc::clone(schema))
-                    });
+            let stream_schema = flat_rq_stream_ctx.as_ref().and_then(
+                |(identity_field, schema, row_bytes, threshold_bytes)| {
+                    (part_rows > 0 && part_rows.saturating_mul(*row_bytes) > *threshold_bytes)
+                        .then(|| (identity_field.clone(), Arc::clone(schema)))
+                },
+            );
             async move {
-                if let Some(storage_schema) = stream_schema {
+                if let Some((identity_field, storage_schema)) = stream_schema {
                     if let Some(counter) = streamed_partition_counter {
                         counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
@@ -1158,6 +1196,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                         part_id,
                         mapping,
                         owned_fragments,
+                        identity_field,
                         storage_schema,
                     );
                     return Result::Ok(Budgeted::untracked(PartitionBuildResult::streamed(
@@ -1235,10 +1274,18 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         self
     }
 
-    /// Read existing rows from `indices`, keeping every row they hold.
-    pub fn with_existing_indices(&mut self, indices: Vec<Arc<dyn VectorIndex>>) -> &mut Self {
+    /// Read existing rows from `indices`, keeping every row they hold, in the
+    /// identity domain `address_domain` names (see [`ExistingIndex`]).
+    pub fn with_existing_indices(
+        &mut self,
+        indices: Vec<Arc<dyn VectorIndex>>,
+        address_domain: bool,
+    ) -> &mut Self {
         self.with_existing_index_sources(
-            indices.into_iter().map(ExistingIndex::unfiltered).collect(),
+            indices
+                .into_iter()
+                .map(|index| ExistingIndex::unfiltered(index, address_domain))
+                .collect(),
         )
     }
 
@@ -1431,6 +1478,35 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         Ok(self)
     }
 
+    /// Whether the segment this build writes is stamped from
+    /// `VECTOR_ROW_ADDR_DOMAIN_VERSION` onward, which is exactly when the
+    /// auxiliary file names its identity column `_rowaddr`.
+    ///
+    /// Without stable row ids a row id and a row address are the same number
+    /// and the segment keeps its subtype's `row_id_domain_version`, so the
+    /// column keeps the older name too and an older reader still understands
+    /// the file it reads.
+    fn writes_row_addr_identity(&self) -> bool {
+        self.dataset
+            .as_ref()
+            .is_some_and(|dataset| dataset.manifest.uses_stable_row_ids())
+            && self.address_domain()
+    }
+
+    /// The identity domain the partitions this build reads and writes are in:
+    /// whatever the segments it extends store, and for a fresh build what
+    /// [`fresh_vector_build_address_domain`] decides -- the same decision
+    /// `create_index` stamps onto the segment's `index_version`, so the two
+    /// agree. A split or join re-reads raw vectors by this.
+    fn address_domain(&self) -> bool {
+        match self.existing_indices.first() {
+            Some(existing) => existing.stores_row_addrs(),
+            None => self.dataset.as_ref().is_some_and(|dataset| {
+                fresh_vector_build_address_domain(dataset, self.ivf_params.as_ref())
+            }),
+        }
+    }
+
     async fn write_partitions(&self, build_stream: BuildStream) -> Result<Vec<IndexFile>> {
         let ivf = self
             .ivf
@@ -1444,6 +1520,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             quantizer,
             self.sub_index_params.as_ref(),
             self.transpose_codes,
+            self.writes_row_addr_identity(),
         )?;
         let target = MergeTarget {
             store: &self.store,
@@ -1868,6 +1945,7 @@ async fn merge_partitions(
     } = target;
     let MergeLayout {
         quantization_type,
+        identity_field,
         storage_fields,
         index_schema,
         sub_index_metadata_key,
@@ -1976,6 +2054,7 @@ async fn merge_partitions(
                 None => storage_ivf.add_partition(0),
                 Some(storage_batches) => {
                     for mut batch in storage_batches {
+                        batch = rename_identity_column(batch, &identity_field)?;
                         if is_pq
                             && !transpose_codes
                             && batch.num_rows() > 0
@@ -2010,6 +2089,7 @@ async fn merge_partitions(
                         }
 
                         if storage_writer.is_none() {
+                            check_identity_column(batch.schema_ref(), &identity_field)?;
                             let storage_schema: Schema = batch.schema_ref().as_ref().try_into()?;
                             storage_writer = Some(file_versions::create_writer(
                                 format_version,
@@ -2070,7 +2150,7 @@ async fn merge_partitions(
             ));
         };
         let flat_schema = arrow_schema::Schema::new(vec![
-            ROW_ID_FIELD.as_ref().clone(),
+            identity_field.clone(),
             arrow_schema::Field::new(
                 lance_index::vector::flat::storage::FLAT_COLUMN,
                 DataType::FixedSizeList(
@@ -2164,10 +2244,72 @@ async fn merge_partitions(
     ])
 }
 
-fn rename_row_id(
+/// Fail unless `schema`, about to create the auxiliary file's writer, names
+/// its identity column `identity_field`.
+///
+/// The `index_version` the segment is stamped with fixes that name, and a
+/// reader refuses a file whose column disagrees with it when it opens the
+/// segment. Checking here turns a writer path that forgot to rename the
+/// column into a failed build instead of a committed, unreadable segment.
+pub(super) fn check_identity_column(
+    schema: &arrow_schema::Schema,
+    identity_field: &Field,
+) -> Result<()> {
+    if schema.column_with_name(identity_field.name()).is_none() {
+        return Err(Error::internal(format!(
+            "vector index auxiliary file would be written without its identity column '{}'; \
+             the batch schema has columns {:?}",
+            identity_field.name(),
+            schema.fields().iter().map(|f| f.name()).collect::<Vec<_>>(),
+        )));
+    }
+    Ok(())
+}
+
+/// Rename a storage batch's `_rowid` column to the name the auxiliary file
+/// gives it. A no-op when the file keeps the `_rowid` name.
+pub(super) fn rename_identity_column(
+    batch: RecordBatch,
+    identity_field: &Field,
+) -> Result<RecordBatch> {
+    if identity_field.name() == ROW_ID {
+        return Ok(batch);
+    }
+    let fields = batch
+        .schema()
+        .fields
+        .iter()
+        .map(|field| {
+            if field.name() == ROW_ID {
+                Arc::new(identity_field.clone())
+            } else {
+                field.clone()
+            }
+        })
+        .collect::<Fields>();
+    let schema = Arc::new(arrow_schema::Schema::new_with_metadata(
+        fields,
+        batch.schema().metadata.clone(),
+    ));
+    Ok(RecordBatch::try_new(schema, batch.columns().to_vec())?)
+}
+
+/// Rename whichever identity column `stream` carries to `_rowid`, the name
+/// the whole vector build pipeline uses for the one u64 identity per vector.
+///
+/// A scan of the row-address domain produces `_rowaddr`, and a precomputed
+/// shuffle buffer produces `row_id` (it cannot use the reserved `_rowid`
+/// name). A stream that already uses `_rowid` is returned untouched. The
+/// domain the values are in is recorded by the segment's `index_version`, not
+/// by this name.
+pub(crate) fn rename_identity_column_to_row_id(
     stream: impl RecordBatchStream + Unpin + 'static,
-    row_id_idx: usize,
 ) -> impl RecordBatchStream + Unpin + 'static {
+    let schema = stream.schema();
+    let row_id_idx = [ROW_ADDR, "row_id"]
+        .into_iter()
+        .find_map(|name| schema.column_with_name(name))
+        .map(|(index, _)| index);
     let new_schema = Arc::new(arrow_schema::Schema::new(
         stream
             .schema()
@@ -2175,7 +2317,7 @@ fn rename_row_id(
             .iter()
             .enumerate()
             .map(|(field_idx, field)| {
-                if field_idx == row_id_idx {
+                if Some(field_idx) == row_id_idx {
                     arrow_schema::Field::new(ROW_ID, field.data_type().clone(), field.is_nullable())
                 } else {
                     field.as_ref().clone()
@@ -2311,16 +2453,27 @@ async fn shuffle_transformed(
 
 /// The raw vectors of `row_ids` in chunks of `rows_per_chunk` rows with up
 /// to `prefetch` chunks in flight, each batch with schema | row_id | vector |.
-async fn take_vectors_stream(
+///
+/// `row_ids` are whatever the partitions store, so `address_domain` says how
+/// to resolve them: a row address names a physical slot directly, while a row
+/// id has to go through the row-id index first. Reading a stored address as if
+/// it were a row id would return some other row's vector on a stable-row-id
+/// dataset.
+pub(super) async fn take_vectors_stream(
     dataset: &Dataset,
     column: &str,
     row_ids: &[u64],
     rows_per_chunk: usize,
     prefetch: usize,
+    address_domain: bool,
 ) -> Result<impl Stream<Item = Result<RecordBatch>> + Send + 'static> {
     let projection = Arc::new(dataset.schema().project(&[column])?);
-    let row_ids = dataset.filter_deleted_ids(row_ids).await?;
-    let dataset = dataset.clone();
+    let row_ids = if address_domain {
+        dataset.filter_deleted_addresses(row_ids).await?
+    } else {
+        dataset.filter_deleted_ids(row_ids).await?
+    };
+    let dataset = Arc::new(dataset.clone());
     Ok(fetch_in_chunks(
         &row_ids,
         rows_per_chunk,
@@ -2329,9 +2482,15 @@ async fn take_vectors_stream(
             let dataset = dataset.clone();
             let projection = projection.clone();
             async move {
-                dataset
-                    .take_rows(&chunk, ProjectionRequest::Schema(projection))
-                    .await
+                let request = ProjectionRequest::Schema(projection);
+                if address_domain {
+                    let plan = Arc::new(request.into_projection_plan(dataset.clone())?);
+                    TakeBuilder::try_new_from_addresses(dataset, chunk, plan)?
+                        .execute()
+                        .await
+                } else {
+                    dataset.take_rows(&chunk, request).await
+                }
             }
         },
     ))
@@ -3733,6 +3892,8 @@ mod tests {
     #[rstest::rstest]
     // 50 of the old graph's 500 rows moved out and 100 rows moved in.
     #[case::rows_moved(50..600, 0..500)]
+    // 100 rows appended: inserted into the old graph.
+    #[case::rows_added(0..600, 0..500)]
     // Nothing changed: the old graph is reused as is.
     #[case::unchanged(0..500, 0..500)]
     // Most old rows moved out: rebuilt.
@@ -3742,6 +3903,8 @@ mod tests {
     fn test_merge_partition_graphs(
         #[case] final_rows: std::ops::Range<u64>,
         #[case] old_rows: std::ops::Range<u64>,
+        // Written by a version with misaligned level offsets: rebuilt.
+        #[values(false, true)] legacy_level_offsets: bool,
     ) {
         use lance_index::vector::hnsw::builder::HnswBuildParams;
 
@@ -3760,9 +3923,21 @@ mod tests {
             .unwrap()
         };
         let (old_storage, old_graph) = build(old_rows);
+        let old_batch = if legacy_level_offsets {
+            let batch = old_graph.to_legacy_batch().unwrap();
+            assert!(
+                HNSW::load(batch.clone())
+                    .unwrap()
+                    .top_level_node()
+                    .is_none()
+            );
+            batch
+        } else {
+            old_graph.to_batch().unwrap()
+        };
         let old_graphs = vec![OldPartitionGraph {
             row_ids: old_storage.row_ids().copied().map(Some).collect(),
-            graph: old_graph.to_batch().unwrap(),
+            graph: old_batch,
         }];
 
         let (storage, graph) = pipeline::merge_partition_graphs::<HNSW, FlatQuantizer>(
@@ -3780,6 +3955,12 @@ mod tests {
         row_ids.sort_unstable();
         assert_eq!(row_ids, final_rows.clone().collect::<Vec<_>>());
         assert_eq!(graph.len(), storage.len());
+        let written = graph.to_batch().unwrap();
+        assert_eq!(
+            graph.metadata().level_offsets.last().copied(),
+            Some(written.num_rows())
+        );
+        assert!(HNSW::load(written).unwrap().top_level_node().is_some());
 
         // Each partition row finds itself.
         let query_params = lance_index::vector::hnsw::builder::HnswQueryParams {
@@ -4326,7 +4507,7 @@ mod tests {
                 .open_vector_index("vec", &segment.uuid, &NoOpMetricsCollector)
                 .await
                 .unwrap();
-            existing.push(ExistingIndex::unfiltered(index));
+            existing.push(ExistingIndex::unfiltered(index, true));
         }
         // Partition 0 holds ids 0..1000 and the delta's 1600..1800; one node in
         // five lost its row.
@@ -5458,6 +5639,7 @@ mod tests {
         );
         let layout = MergeLayout {
             quantization_type: QuantizationType::Product,
+            identity_field: ROW_ID_FIELD.as_ref().clone(),
             storage_fields: vec![ROW_ID_FIELD.clone(), quantizer_field],
             index_schema: FlatIndex::schema().as_ref().try_into().unwrap(),
             sub_index_metadata_key: "flat",

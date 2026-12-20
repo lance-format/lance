@@ -31,6 +31,11 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 use uuid::Uuid;
 
+mod intent;
+mod tag_listing;
+mod target;
+use intent::{BranchIntent, Operation};
+
 pub const MAIN_BRANCH: &str = "main";
 
 /// Lance Ref
@@ -96,6 +101,7 @@ pub struct Refs {
     object_store: Arc<ObjectStore>,
     commit_handler: Arc<dyn CommitHandler>,
     base_location: BranchLocation,
+    pub(crate) opened: Option<Arc<BranchIdentifier>>,
 }
 
 impl Refs {
@@ -108,7 +114,25 @@ impl Refs {
             object_store,
             commit_handler,
             base_location,
+            opened: None,
         }
+    }
+
+    /// Replace storage for this same table without losing its opened branch generation.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance_table_runtime::refs::Refs;
+    /// # use lance_io::object_store::ObjectStore;
+    /// # use lance_table::io::commit::CommitHandler;
+    /// # fn example(refs: &mut Refs, store: Arc<ObjectStore>, handler: Arc<dyn CommitHandler>) {
+    /// refs.rebind(store, handler);
+    /// # }
+    /// ```
+    #[doc(hidden)]
+    pub fn rebind(&mut self, store: Arc<ObjectStore>, handler: Arc<dyn CommitHandler>) {
+        self.object_store = store;
+        self.commit_handler = handler;
     }
 
     pub fn tags(&self) -> Tags<'_> {
@@ -167,6 +191,12 @@ impl TagSnapshot {
 enum TagRead {
     ForMutation,
     ForObservation,
+}
+
+pub(crate) enum BranchCreation {
+    // The low-level API can attach metadata to an existing version chain.
+    MetadataOnly,
+    Reserve(HashMap<String, String>),
 }
 
 /// Branches operation
@@ -239,110 +269,6 @@ fn select_ref_page(
 }
 
 impl Tags<'_> {
-    pub async fn fetch_tags(&self) -> Result<Vec<(String, TagContents)>> {
-        Ok(self.fetch_page(None, None).await?.0)
-    }
-
-    /// Read metadata for at most `limit` tags after an exclusive name boundary.
-    /// An absent limit reads all remaining entries. Pass the returned token
-    /// unchanged to continue. Each page lists the current names anew.
-    ///
-    /// ```
-    /// # async fn example(refs: &lance_table_runtime::refs::Refs) -> lance_core::Result<()> {
-    /// let (page, next) = refs.tags().fetch_page(None, Some(10)).await?;
-    /// assert!(page.len() <= 10);
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub async fn fetch_page(
-        &self,
-        start_after: Option<&str>,
-        limit: Option<usize>,
-    ) -> Result<(Vec<(String, TagContents)>, Option<String>)> {
-        if limit == Some(0) {
-            return Ok((Vec::new(), None));
-        }
-        let root_location = self.refs.root()?;
-        let base_path = base_tags_path(&root_location.path);
-        let files = self
-            .object_store()
-            .list_with_delimiter(Some(&base_path))
-            .await?;
-        let mut records = Vec::with_capacity(files.objects.len());
-        let mut name_counts: HashMap<String, usize> = HashMap::new();
-        for file in files.objects {
-            let Some(stem) = file
-                .location
-                .filename()
-                .and_then(|name| name.strip_suffix(".json"))
-            else {
-                continue;
-            };
-            let name = tag_name_from_selector(stem)?.into_owned();
-            *name_counts.entry(name.clone()).or_default() += 1;
-            records.push((stem.to_owned(), name, file.location));
-        }
-
-        // Historical S3 adapters could write the same tag at different locations.
-        // Keep every version visible to cleanup. Only the object addressed by get/update/delete
-        // may claim the logical name when there is a collision.
-        let tags = records.into_iter().map(|(stem, name, location)| {
-            let key = if name_counts[&name] == 1 || location == tag_path(&root_location.path, &name)
-            {
-                name
-            } else if stem == name {
-                // The raw spelling needs an alias. Its once-escaped spelling is available
-                // because the canonical object uses the logical name above.
-                PathPart::from(stem.as_str()).as_ref().to_owned()
-            } else {
-                stem
-            };
-            (key, location)
-        });
-
-        let mut tags = tags.collect();
-        let next = select_ref_page(&mut tags, start_after, limit, |name| {
-            tag_path(&root_location.path, name)
-        });
-        let page = futures::stream::iter(tags)
-            .map(|(name, path)| async move {
-                let contents = TagContents::from_path(&path, self.object_store()).await?;
-                Ok::<_, Error>((name, contents))
-            })
-            .buffer_unordered(10)
-            .try_collect::<Vec<_>>()
-            .await?;
-        Ok((page, next))
-    }
-
-    /// List tag names and the contents of their stored records.
-    ///
-    /// If historical records decode to the same name, the record addressed by
-    /// [`Self::get`] takes that name. Other records use percent-escaped read
-    /// selectors so all tagged versions remain addressable and visible to cleanup.
-    pub async fn list(&self) -> Result<HashMap<String, TagContents>> {
-        self.fetch_tags()
-            .await
-            .map(|tags| tags.into_iter().collect())
-    }
-
-    pub async fn list_tags_ordered(
-        &self,
-        order: Option<Ordering>,
-    ) -> Result<Vec<(String, TagContents)>> {
-        let mut tags = self.fetch_tags().await?;
-        tags.sort_by(|a, b| {
-            let desired_ordering = order.unwrap_or(Ordering::Greater);
-            let version_ordering = a.1.version.cmp(&b.1.version);
-            let version_result = match desired_ordering {
-                Ordering::Less => version_ordering,
-                _ => version_ordering.reverse(),
-            };
-            version_result.then_with(|| a.0.cmp(&b.0))
-        });
-        Ok(tags)
-    }
-
     pub async fn get_version(&self, tag: &str) -> Result<u64> {
         self.get(tag).await.map(|tag| tag.version)
     }
@@ -434,17 +360,11 @@ impl Tags<'_> {
         let tag_file = self.tag_path(tag)?;
 
         let now = Utc::now();
-        let tag_contents = self
+        let (contents, target) = self
             .build_tag_content_by_ref(reference, Some(now), Some(now), metadata)
             .await?;
-
-        put_ref_if_absent(
-            self.object_store(),
-            &tag_file,
-            serde_json::to_vec_pretty(&tag_contents)?,
-            format!("tag {} already exists", tag),
-        )
-        .await
+        self.publish(tag, &contents, Some(target), TagUpdate::Create(tag_file))
+            .await
     }
 
     /// Observe the tag generation on which a subsequent promotion depends.
@@ -547,15 +467,29 @@ impl Tags<'_> {
         current: TagContents,
         update: TagUpdate,
     ) -> Result<()> {
-        let tag_contents = self
+        // A version on the opened branch can lose that branch after we read
+        // the tag. A missing source tag or an unrelated branch is still a lookup error.
+        let reference = reference.into();
+        let on_current_branch = match &reference {
+            VersionNumber(_) => true,
+            Version(branch, _) => *branch == self.refs.base_location.branch,
+            Tag(_) => false,
+        };
+        let (contents, target) = self
             .build_tag_content_by_ref(
                 reference,
                 current.created_at,
                 Some(Utc::now()),
                 current.metadata,
             )
-            .await?;
-        update.write(self.object_store(), tag, &tag_contents).await
+            .await
+            .map_err(|error| match error {
+                Error::RefNotFound { message } if on_current_branch => {
+                    Error::RefConflict { message }
+                }
+                other => other,
+            })?;
+        self.publish(tag, &contents, Some(target), update).await
     }
 
     pub async fn replace_metadata(
@@ -565,7 +499,51 @@ impl Tags<'_> {
     ) -> Result<()> {
         let (mut current, update) = self.read_for_update(tag, TagRead::ForMutation).await?;
         current.metadata = metadata;
-        update.write(self.object_store(), tag, &current).await
+        self.publish(tag, &current, None, update).await
+    }
+
+    async fn publish(
+        &self,
+        tag: &str,
+        contents: &TagContents,
+        target: Option<BranchIdentifier>,
+        update: TagUpdate,
+    ) -> Result<()> {
+        let Some(branch) = contents.branch.as_deref().and_then(standardize_branch) else {
+            return update.write(self.object_store(), tag, contents).await;
+        };
+        check_valid_branch(&branch)?;
+        let mut intent = BranchIntent::acquire(self.refs, &branch, Operation::Publish).await?;
+        let result = async {
+            let current = self
+                .refs
+                .branches()
+                .get(&branch)
+                .await
+                .map_err(|error| match error {
+                    Error::RefNotFound { .. } => branch_conflict(&branch),
+                    other => other,
+                })?;
+            if let Some(target) = target {
+                // Manifest resolution may have raced a drop and recreation.
+                if current.identifier != target {
+                    return Err(Error::RefConflict {
+                        message: format!("branch {branch} changed while resolving tag {tag}"),
+                    });
+                }
+            } else if matches!(update, TagUpdate::Overwrite(_)) {
+                // A metadata-only overwrite must not restore an obsolete target.
+                let live = self.get(tag).await?;
+                if live.branch != contents.branch || live.version != contents.version {
+                    return Err(tag_conflict(tag));
+                }
+            }
+            intent
+                .write(update.write(self.object_store(), tag, contents))
+                .await
+        }
+        .await;
+        intent.finish(result).await
     }
 
     async fn build_tag_content_by_ref(
@@ -574,64 +552,23 @@ impl Tags<'_> {
         created_at: Option<DateTime<Utc>>,
         updated_at: Option<DateTime<Utc>>,
         metadata: HashMap<String, String>,
-    ) -> Result<TagContents> {
-        let reference = reference.into();
-        let (branch, version_number) = match reference {
-            Version(branch, version_number) => (branch, version_number),
-            VersionNumber(version_number) => {
-                (self.refs.base_location.branch.clone(), Some(version_number))
-            }
-            Tag(tag_name) => {
-                let tag_content = self.get(tag_name.as_str()).await?;
-                (tag_content.branch, Some(tag_content.version))
-            }
-        };
-
-        // Direct Ref::Version construction bypasses normalization in the tuple conversions.
-        let branch = branch.as_deref().and_then(standardize_branch);
-
-        let branch_location = self.refs.base_location.find_branch(branch.as_deref())?;
-        let manifest_file = if let Some(version_number) = version_number {
-            self.refs
-                .commit_handler
-                .resolve_version_location(
-                    &branch_location.path,
-                    version_number,
-                    &self.refs.object_store.inner,
-                )
-                .await?
-        } else {
-            self.refs
-                .commit_handler
-                .resolve_latest_location(&branch_location.path, &self.refs.object_store)
-                .await?
-        };
-
-        if !self.object_store().exists(&manifest_file.path).await? {
-            return Err(Error::VersionNotFound {
-                message: format!("version {} does not exist", Version(branch, version_number)),
-            });
-        }
-
-        let manifest_size = if let Some(size) = manifest_file.size {
-            size as usize
-        } else {
-            self.object_store().size(&manifest_file.path).await? as usize
-        };
-
-        let tag_contents = TagContents {
-            branch,
-            version: manifest_file.version,
+    ) -> Result<(TagContents, BranchIdentifier)> {
+        let target = self.refs.target(reference.into()).await?;
+        let snapshot = self.refs.resolve_target(target).await?;
+        let contents = TagContents {
+            branch: snapshot.branch,
+            version: snapshot.version,
             created_at,
             updated_at,
-            manifest_size,
+            manifest_size: snapshot.manifest_size,
             metadata,
         };
-        Ok(tag_contents)
+        Ok((contents, snapshot.identifier))
     }
 }
 
 enum TagUpdate {
+    Create(Path),
     #[cfg(unix)]
     Local(lance_io::object_store::LocalFileMutation),
     Conditional {
@@ -645,6 +582,9 @@ impl TagUpdate {
     async fn write(self, store: &ObjectStore, tag: &str, contents: &TagContents) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(contents)?;
         match self {
+            Self::Create(path) => {
+                put_ref_if_absent(store, &path, bytes, format!("tag {tag} already exists")).await
+            }
             #[cfg(unix)]
             Self::Local(local) => {
                 local
@@ -804,32 +744,7 @@ impl Branches<'_> {
             return Ok((Vec::new(), None));
         }
         let root_location = self.refs.root()?;
-        let base_path = base_branches_contents_path(&root_location.path);
-        // OpenDAL stores hierarchical names in nested keys. Retain the listed
-        // locations for the metadata reads so the adapter can reopen them.
-        let branch_files = self
-            .object_store()
-            .list(Some(base_path.clone()))
-            .try_collect::<Vec<_>>()
-            .await?;
-
-        let mut branches: Vec<(String, Path)> = branch_files
-            .into_iter()
-            .filter_map(|meta| {
-                let relative_path = Path::from_iter(meta.location.prefix_match(&base_path)?);
-                let name = relative_path.as_ref().strip_suffix(".json")?;
-                Some(
-                    Path::from_url_path(name)
-                        .map_err(|e| Error::InvalidRef {
-                            message: format!(
-                                "Failed to decode branch name: {} due to exception {}",
-                                name, e
-                            ),
-                        })
-                        .map(|path| (path.to_string(), meta.location)),
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut branches = self.branch_paths(&root_location.path).await?;
 
         let next = select_ref_page(&mut branches, start_after, limit, |name| {
             self.contents_path(&root_location.path, name)
@@ -848,6 +763,35 @@ impl Branches<'_> {
             .try_collect::<Vec<_>>()
             .await?;
         Ok((page, next))
+    }
+
+    async fn branch_paths(&self, root: &Path) -> Result<Vec<(String, Path)>> {
+        let base_path = base_branches_contents_path(root);
+        // OpenDAL stores hierarchical names in nested keys. Retain the listed
+        // locations for the metadata reads so the adapter can reopen them.
+        let branch_files = self
+            .object_store()
+            .list(Some(base_path.clone()))
+            .try_collect::<Vec<_>>()
+            .await?;
+
+        branch_files
+            .into_iter()
+            .filter_map(|meta| {
+                let relative_path = Path::from_iter(meta.location.prefix_match(&base_path)?);
+                let name = relative_path.as_ref().strip_suffix(".json")?;
+                Some(
+                    Path::from_url_path(name)
+                        .map_err(|e| Error::InvalidRef {
+                            message: format!(
+                                "Failed to decode branch name: {} due to exception {}",
+                                name, e
+                            ),
+                        })
+                        .map(|path| (path.to_string(), meta.location)),
+                )
+            })
+            .collect()
     }
 
     pub async fn list(&self) -> Result<HashMap<String, BranchContents>> {
@@ -889,70 +833,91 @@ impl Branches<'_> {
         version_number: u64,
         source_branch: Option<&str>,
     ) -> Result<BranchContents> {
-        self.create_with_metadata(branch_name, version_number, source_branch, HashMap::new())
-            .await
+        self.create_with_metadata(
+            branch_name,
+            Version(source_branch.map(str::to_owned), Some(version_number)),
+            BranchCreation::MetadataOnly,
+        )
+        .await
     }
 
     pub(crate) async fn create_with_metadata(
         &self,
         branch_name: &str,
-        version_number: u64,
-        source_branch: Option<&str>,
-        metadata: HashMap<String, String>,
+        reference: Ref,
+        creation: BranchCreation,
     ) -> Result<BranchContents> {
         check_valid_branch(branch_name)?;
+        let target = self.refs.target(reference).await?;
+        if matches!(creation, BranchCreation::Reserve(_))
+            && let Some(version) = target.version
+        {
+            ensure_clone_source_attached(version)?;
+        }
+        let mut intent = BranchIntent::acquire(self.refs, branch_name, Operation::Publish).await?;
+        let result = self
+            .publish_branch(branch_name, target, creation, &mut intent)
+            .await;
+        intent.finish(result).await
+    }
 
-        let source_branch = source_branch.and_then(standardize_branch);
-        let root_location = self.refs.root()?;
-        let branch_file = self.contents_path(&root_location.path, branch_name);
-
-        let branch_location = self
-            .refs
-            .base_location
-            .find_branch(source_branch.as_deref())?;
-        // Verify the source version exists
-        let manifest_file = self
-            .refs
-            .commit_handler
-            .resolve_version_location(
-                &branch_location.path,
-                version_number,
-                &self.refs.object_store.inner,
-            )
-            .await?;
-
-        if !self.object_store().exists(&manifest_file.path).await? {
-            return Err(Error::VersionNotFound {
-                message: format!("Manifest file {} does not exist", manifest_file.path),
-            });
+    async fn publish_branch(
+        &self,
+        branch_name: &str,
+        target: target::Target,
+        creation: BranchCreation,
+        intent: &mut BranchIntent<'_>,
+    ) -> Result<BranchContents> {
+        intent.subtree(branch_name, Operation::Publish).await?;
+        // Once the child ref is visible, normal dependency checks pin the source.
+        if let Some(parent) = &target.branch {
+            check_valid_branch(parent)?;
+            intent.register(parent, Operation::Publish).await?;
+        }
+        let root = self.refs.root()?;
+        let branch_file = self.contents_path(&root.path, branch_name);
+        let source = self.refs.resolve_target(target).await?;
+        let metadata = match creation {
+            BranchCreation::MetadataOnly => HashMap::new(),
+            BranchCreation::Reserve(metadata) => {
+                ensure_clone_source_attached(source.version)?;
+                if self.object_store().exists(&branch_file).await? {
+                    return Err(Error::RefConflict {
+                        message: format!("branch {branch_name} already exists"),
+                    });
+                }
+                // A failed cleanup can leave versions but no ref. Check under both
+                // intents so a concurrent delete cannot leave files after this read.
+                let versions_path = root.find_branch(Some(branch_name))?.path.join(VERSIONS_DIR);
+                if crate::base::has_any_entry(self.object_store(), &versions_path).await? {
+                    return Err(Error::RefConflict {
+                        message: format!(
+                            "Cannot create branch {branch_name}: {versions_path} contains leftover version data. \
+                             Use force_delete_branch to clean up the unused branch before retrying"
+                        ),
+                    });
+                }
+                metadata
+            }
         };
-
-        let parent_branch_id = if let Some(ref parent_branch) = source_branch {
-            self.get(parent_branch).await?.identifier
-        } else {
-            BranchIdentifier::main()
-        };
-
         let branch_contents = BranchContents {
-            parent_branch: source_branch,
-            identifier: BranchIdentifier::new(&parent_branch_id, version_number),
-            parent_version: version_number,
+            parent_branch: source.branch,
+            identifier: BranchIdentifier::new(&source.identifier, source.version),
+            parent_version: source.version,
             create_at: chrono::Utc::now().timestamp() as u64,
-            manifest_size: if let Some(size) = manifest_file.size {
-                size as usize
-            } else {
-                self.object_store().size(&manifest_file.path).await? as usize
-            },
+            manifest_size: source.manifest_size,
             metadata,
         };
 
-        put_ref_if_absent(
-            self.object_store(),
-            &branch_file,
-            serde_json::to_vec_pretty(&branch_contents)?,
-            format!("branch {} already exists", branch_name),
-        )
-        .await?;
+        let contents = serde_json::to_vec_pretty(&branch_contents)?;
+        intent
+            .write(put_ref_if_absent(
+                self.object_store(),
+                &branch_file,
+                contents,
+                format!("branch {} already exists", branch_name),
+            ))
+            .await?;
         Ok(branch_contents)
     }
 
@@ -961,9 +926,19 @@ impl Branches<'_> {
         branch: &str,
         metadata: HashMap<String, String>,
     ) -> Result<()> {
-        let (mut current, update) = self.read_for_update(branch).await?;
-        current.metadata = metadata;
-        update.write(self.object_store(), branch, &current).await
+        check_valid_branch(branch)?;
+        // Some stores still need an unconditional overwrite. Protect the read
+        // and write together so a delayed update cannot resurrect a deleted ref.
+        let mut intent = BranchIntent::acquire(self.refs, branch, Operation::Publish).await?;
+        let result = async {
+            let (mut current, update) = self.read_for_update(branch).await?;
+            current.metadata = metadata;
+            intent
+                .write(update.write(self.object_store(), branch, &current))
+                .await
+        }
+        .await;
+        intent.finish(result).await
     }
 
     /// Read the branch contents together with an update handle bound to that
@@ -1015,6 +990,17 @@ impl Branches<'_> {
     pub async fn delete(&self, branch: &str, force: bool) -> Result<()> {
         check_valid_branch(branch)?;
 
+        let mut intent = BranchIntent::acquire(self.refs, branch, Operation::Delete).await?;
+        let result = self.delete_inner(branch, force, &mut intent).await;
+        intent.finish(result).await
+    }
+
+    async fn delete_inner(
+        &self,
+        branch: &str,
+        force: bool,
+        intent: &mut BranchIntent<'_>,
+    ) -> Result<()> {
         let all_branches = self.list().await?;
         let branch_id = all_branches
             .get(branch)
@@ -1090,10 +1076,14 @@ impl Branches<'_> {
             #[cfg(unix)]
             let needs_storage_delete = match store.open_local_mutation(&branch_file).await {
                 Ok(Some(local)) => {
-                    local
-                        .publish(None)
-                        .await
-                        .map_err(|error| branch_io_error(error, branch))?;
+                    intent
+                        .write(async {
+                            local
+                                .publish(None)
+                                .await
+                                .map_err(|error| branch_io_error(error, branch))
+                        })
+                        .await?;
                     false
                 }
                 Ok(None) => true,
@@ -1103,7 +1093,7 @@ impl Branches<'_> {
             #[cfg(not(unix))]
             let needs_storage_delete = true;
             if needs_storage_delete {
-                store.delete(&branch_file).await?;
+                intent.write(store.delete(&branch_file)).await?;
             }
         }
 
@@ -1111,7 +1101,7 @@ impl Branches<'_> {
         let surviving = self.list().await?;
         if !surviving.contains_key(branch) {
             let remaining = surviving.keys().map(String::as_str).collect_vec();
-            self.cleanup_branch_directories(branch, &remaining, CleanupMode::Remove)
+            self.cleanup_branch_directories(branch, &remaining, CleanupMode::Remove(intent))
                 .await?;
         }
         Ok(())
@@ -1139,7 +1129,7 @@ impl Branches<'_> {
         &self,
         branch: &str,
         remaining_branches: &[&str],
-        mode: CleanupMode,
+        mut mode: CleanupMode<'_, '_>,
     ) -> Result<()> {
         let mut cleanup =
             Self::get_cleanup_path(branch, remaining_branches, &self.refs.base_location)?;
@@ -1155,60 +1145,36 @@ impl Branches<'_> {
         } else {
             None
         };
-        let mut has_pending_directory = false;
-        let mut unresolved_path = None;
-        let mut remaining_paths = Vec::with_capacity(remaining_branches.len() + 1);
-        for remaining in remaining_branches {
-            let path = self.refs.base_location.find_branch(Some(remaining))?.path;
-            let mut canonical_path = self.object_store().canonicalize_local_path(&path).await?;
-            let canonical_retained_dirs = if has_local_paths {
-                let retained_dirs = if canonical_path.is_some() {
-                    self.collect_canonical_retained_dirs(&path, branch).await?
-                } else if let Some(local_root) = &canonical_root {
-                    let directory =
-                        Self::locate_reserved_directory(local_root, remaining, branch).await;
-                    if !self
-                        .object_store()
-                        .exists(&self.contents_path(&root, remaining))
-                        .await?
-                    {
-                        continue;
-                    }
-                    match directory? {
-                        ReservedDirectory::Pending(directory) => {
-                            has_pending_directory = true;
-                            Some(vec![directory])
-                        }
-                        ReservedDirectory::Exists(directory) => {
-                            canonical_path = Some(directory);
-                            self.collect_canonical_retained_dirs(&path, branch).await?
-                        }
-                    }
-                } else {
-                    None
-                };
-                let Some(retained_dirs) = retained_dirs else {
-                    let remaining_ref = self.contents_path(&root, remaining);
-                    if !self.object_store().exists(&remaining_ref).await? {
-                        // Another delete finished after cleanup listed the refs.
-                        continue;
-                    }
-                    unresolved_path = Some(path);
-                    continue;
-                };
-                retained_dirs
-            } else {
-                Vec::new()
-            };
-            remaining_paths.push(RemainingBranchPath {
-                path,
-                canonical_path,
-                canonical_retained_dirs,
-                is_named_branch: true,
-            });
+        let mut retained = self
+            .retained_paths(branch, remaining_branches, &root, canonical_root.as_deref())
+            .await?;
+        if let CleanupMode::Remove(intent) = &mut mode {
+            // A reservation can become visible while we resolve pending directories.
+            // Freeze this subtree before the final listing. If a branch appeared,
+            // re-evaluate ownership as well as the physical paths it protects.
+            intent.subtree(branch, Operation::Delete).await?;
+            let paths = self.branch_paths(&root).await?;
+            let current = paths.iter().map(|(name, _)| name.as_str()).collect_vec();
+            let known = remaining_branches.iter().copied().collect::<HashSet<_>>();
+            if retained.remaining_paths.len() != remaining_branches.len()
+                || current.iter().any(|name| !known.contains(name))
+            {
+                cleanup = Self::get_cleanup_path(branch, &current, &self.refs.base_location)?;
+                if matches!(cleanup, BranchCleanup::Skip) {
+                    return Ok(());
+                }
+                retained = self
+                    .retained_paths(branch, &current, &root, canonical_root.as_deref())
+                    .await?;
+            }
         }
+        let RetainedPaths {
+            mut remaining_paths,
+            has_pending_directory,
+            mut unresolved_path,
+        } = retained;
 
-        if mode == CleanupMode::Check && !has_pending_directory {
+        if matches!(mode, CleanupMode::Check) && !has_pending_directory {
             return Ok(());
         }
 
@@ -1318,13 +1284,16 @@ impl Branches<'_> {
                     // A shared directory must remain, but the deleted branch's own
                     // files (especially its manifests) must not remain accessible.
                     let entries = self.object_store().list_with_delimiter(Some(&path)).await?;
-                    if mode == CleanupMode::Remove {
-                        futures::stream::iter(entries.objects.into_iter().map(Ok))
-                            .try_for_each_concurrent(
-                                self.object_store().io_parallelism(),
-                                |file| async move { self.object_store().delete(&file.location).await },
-                            )
-                            .await?;
+                    if let CleanupMode::Remove(intent) = &mut mode {
+                        let deletes =
+                            futures::stream::iter(entries.objects.into_iter().map(Ok))
+                                .try_for_each_concurrent(
+                                    self.object_store().io_parallelism(),
+                                    |file| async move {
+                                        self.object_store().delete(&file.location).await
+                                    },
+                                );
+                        intent.write(deletes).await?;
                     }
                     // Hierarchical stores may include the listed directory's marker.
                     let canonical_path = if has_local_paths {
@@ -1376,6 +1345,74 @@ impl Branches<'_> {
                 Ok(())
             }
         }
+    }
+
+    async fn retained_paths(
+        &self,
+        branch: &str,
+        remaining_branches: &[&str],
+        root: &Path,
+        canonical_root: Option<&std::path::Path>,
+    ) -> Result<RetainedPaths> {
+        let has_local_paths =
+            self.object_store().is_local() || self.object_store().scheme() == "file-object-store";
+        let mut has_pending_directory = false;
+        let mut unresolved_path = None;
+        let mut remaining_paths = Vec::with_capacity(remaining_branches.len() + 1);
+        for remaining in remaining_branches {
+            let path = self.refs.base_location.find_branch(Some(remaining))?.path;
+            let mut canonical_path = self.object_store().canonicalize_local_path(&path).await?;
+            let canonical_retained_dirs = if has_local_paths {
+                let retained_dirs = if canonical_path.is_some() {
+                    self.collect_canonical_retained_dirs(&path, branch).await?
+                } else if let Some(local_root) = canonical_root {
+                    let directory =
+                        Self::locate_reserved_directory(local_root, remaining, branch).await;
+                    if !self
+                        .object_store()
+                        .exists(&self.contents_path(root, remaining))
+                        .await?
+                    {
+                        continue;
+                    }
+                    match directory? {
+                        ReservedDirectory::Pending(directory) => {
+                            has_pending_directory = true;
+                            Some(vec![directory])
+                        }
+                        ReservedDirectory::Exists(directory) => {
+                            canonical_path = Some(directory);
+                            self.collect_canonical_retained_dirs(&path, branch).await?
+                        }
+                    }
+                } else {
+                    None
+                };
+                let Some(retained_dirs) = retained_dirs else {
+                    let remaining_ref = self.contents_path(root, remaining);
+                    if !self.object_store().exists(&remaining_ref).await? {
+                        // Another delete finished after cleanup listed the refs.
+                        continue;
+                    }
+                    unresolved_path = Some(path);
+                    continue;
+                };
+                retained_dirs
+            } else {
+                Vec::new()
+            };
+            remaining_paths.push(RemainingBranchPath {
+                path,
+                canonical_path,
+                canonical_retained_dirs,
+                is_named_branch: true,
+            });
+        }
+        Ok(RetainedPaths {
+            remaining_paths,
+            has_pending_directory,
+            unresolved_path,
+        })
     }
 
     // A reservation can precede its directory. Retain the future path as well
@@ -1596,8 +1633,16 @@ impl Branches<'_> {
             relative_dir = deleted_branch.segments[0].to_string();
         }
 
-        let absolute_dir = base_location.find_branch(Some(relative_dir.as_str()))?;
-        Ok(BranchCleanup::Recursive(absolute_dir.path))
+        // A literal prefix such as "main" in "main/experiment" must never
+        // be interpreted as the alias for the dataset root.
+        let tree = base_location.find_main()?.path.join(BRANCH_DIR);
+        let absolute_dir = Path::parse(format!("{tree}/{relative_dir}"))?;
+        if absolute_dir == tree || !absolute_dir.prefix_matches(&tree) {
+            return Err(Error::InvalidRef {
+                message: format!("Invalid cleanup path for branch {branch}: {absolute_dir}"),
+            });
+        }
+        Ok(BranchCleanup::Recursive(absolute_dir))
     }
 
     async fn classify_shared_branch_path(
@@ -1664,6 +1709,12 @@ impl Branches<'_> {
     }
 }
 
+struct RetainedPaths {
+    remaining_paths: Vec<RemainingBranchPath>,
+    has_pending_directory: bool,
+    unresolved_path: Option<Path>,
+}
+
 struct RemainingBranchPath {
     path: Path,
     canonical_path: Option<PathBuf>,
@@ -1676,19 +1727,25 @@ enum ReservedDirectory {
     Exists(PathBuf),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CleanupMode {
+enum CleanupMode<'a, 'store> {
     Check,
-    Remove,
+    Remove(&'a mut BranchIntent<'store>),
 }
 
-impl CleanupMode {
-    async fn remove_directory(self, store: &ObjectStore, path: Path) -> Result<()> {
-        if self == Self::Remove {
-            match store.remove_dir_all(path).await {
-                Err(Error::NotFound { .. }) => log::debug!("Branch directory already deleted"),
-                result => return result,
-            }
+impl CleanupMode<'_, '_> {
+    async fn remove_directory(&mut self, store: &ObjectStore, path: Path) -> Result<()> {
+        if let Self::Remove(intent) = self {
+            intent
+                .write(async {
+                    match store.remove_dir_all(path).await {
+                        Err(Error::NotFound { .. }) => {
+                            log::debug!("Branch directory already deleted")
+                        }
+                        result => return result,
+                    }
+                    Ok(())
+                })
+                .await?;
         }
         Ok(())
     }
@@ -2334,6 +2391,9 @@ pub fn ensure_clone_source_attached(version: u64) -> Result<()> {
 mod tests {
     use super::*;
 
+    mod branch_tags;
+    mod tag_filter;
+
     #[cfg(any(feature = "gcp", feature = "azure"))]
     use lance_io::object_store::{ObjectStoreParams, ObjectStoreRegistry, StorageOptionsAccessor};
     use lance_table::io::commit::ConditionalPutCommitHandler;
@@ -2899,7 +2959,7 @@ mod tests {
     #[case("feature/auth", &["feature/auth/sub"], ExpectedCleanup::Selective("feature/auth"))]
     #[case("feature", &["feature/sub1", "feature/sub2"], ExpectedCleanup::Selective("feature"))]
     #[case("a/b", &["a/b/c", "b/c/d"], ExpectedCleanup::Selective("a/b"))]
-    #[case("main", &[], ExpectedCleanup::Recursive("main"))]
+    #[case("main/experiment", &[], ExpectedCleanup::Recursive("main"))]
     #[case("a", &["a"], ExpectedCleanup::Skip)]
     #[case("feature/auth", &["feature/login", "feature/signup"], ExpectedCleanup::Recursive("feature/auth"))]
     #[case("feature/sub", &["feature", "other"], ExpectedCleanup::Recursive("feature/sub"))]
@@ -2933,7 +2993,16 @@ mod tests {
             (ExpectedCleanup::Skip, BranchCleanup::Skip) => {}
             (ExpectedCleanup::Recursive(relative), BranchCleanup::Recursive(actual))
             | (ExpectedCleanup::Selective(relative), BranchCleanup::Selective(actual)) => {
-                let expected = base_location.find_branch(Some(relative)).unwrap().path;
+                let expected = if relative == MAIN_BRANCH {
+                    base_location
+                        .find_main()
+                        .unwrap()
+                        .path
+                        .join(BRANCH_DIR)
+                        .join(MAIN_BRANCH)
+                } else {
+                    base_location.find_branch(Some(relative)).unwrap().path
+                };
                 assert_eq!(actual, expected);
             }
             (expected, actual) => {

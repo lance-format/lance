@@ -36,12 +36,12 @@ use lance_datafusion::exec::RecordBatchExec;
 use lance_datafusion::expr::safe_coerce_scalar;
 use lance_index::scalar::expression::ScalarIndexExpr;
 use lance_select::result::IndexExprResultWireFormat;
-use lance_select::{IndexExprResult, RowAddrMask, RowAddrTreeMap};
+use lance_select::{IndexExprResult, MaskDomain, RowAddrMask, RowAddrTreeMap};
 use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 
 use crate::dataset::rowids::{
-    translate_row_id_plain_mask_to_row_addrs, translate_row_id_treemap_to_row_addrs,
+    DomainMask, translate_mask_to_domain, translate_row_id_treemap_to_row_addrs,
 };
 use crate::dataset::{row_offsets_to_row_addresses, versions};
 use crate::datatypes::Schema;
@@ -58,8 +58,8 @@ use crate::io::exec::{
 use crate::{Error, Result};
 
 use super::{
-    LEGACY_DEFAULT_FRAGMENT_READAHEAD, PlannedFilteredScan, Scanner, default_io_buffer_size,
-    validate_batch_size,
+    LEGACY_DEFAULT_FRAGMENT_READAHEAD, PlannedFilteredScan, ScalarIndexPolicy, Scanner,
+    default_io_buffer_size, validate_batch_size,
 };
 
 // Carried descriptors and payloads share field identities but cannot satisfy each other's layout.
@@ -527,6 +527,13 @@ impl Scanner {
             overlay_stale_rows = self
                 .overlay_stale_index_rows(index_query, &candidate_frags)
                 .await?;
+            if self.scalar_index_policy == ScalarIndexPolicy::RequireFull
+                && !overlay_stale_rows.is_empty()
+            {
+                return Err(Error::invalid_input(
+                    "scalar_index_policy=require_full cannot replay stale index rows after an overlay",
+                ));
+            }
             // This feeds `FilteredReadExec`'s `EvaluatedIndex::without_rows`, which
             // ANDs it with a `ScalarIndexExec`-produced `IndexExprResult` — always
             // address-domain on the wire — so the block must be address-domain too.
@@ -557,6 +564,15 @@ impl Scanner {
             )
             .await?
                 & target_fragments;
+            if self.scalar_index_policy == ScalarIndexPolicy::RequireFull
+                && fragment_scope.len() != fragments_in_scope.len() as u64
+            {
+                return Err(Error::invalid_input(format!(
+                    "scalar_index_policy=require_full: scalar indices cover {} of {} fragments in the scan",
+                    fragment_scope.len(),
+                    fragments_in_scope.len()
+                )));
+            }
             // Manifest row counts are already in memory, so reporting coverage
             // in rows needs no extra I/O. Unknown counts (legacy manifests,
             // unknown deletion sizes) leave the whole figure unreported.
@@ -635,11 +651,9 @@ impl Scanner {
         )?);
         if let Some(mask) = &self.external_row_mask {
             stale_node = if masks_by_row_addr {
-                let mask = crate::io::exec::utils::row_id_mask_to_row_addr_domain(
-                    &self.dataset,
-                    mask.clone(),
-                )
-                .await?;
+                let mask = DomainMask::row_ids(mask.clone())
+                    .into_domain(&self.dataset, MaskDomain::RowAddress)
+                    .await?;
                 Arc::new(RowAddrMaskFilterExec::new_by_row_addr(stale_node, mask))
             } else {
                 Arc::new(RowAddrMaskFilterExec::new(stale_node, mask.clone()))
@@ -737,7 +751,7 @@ impl Scanner {
             return Ok(None);
         };
         Ok(Some(
-            translate_row_id_plain_mask_to_row_addrs(&self.dataset, external.clone()).await?,
+            translate_mask_to_domain(&self.dataset, external, MaskDomain::RowAddress).await?,
         ))
     }
 

@@ -105,8 +105,8 @@ jobs:
         working-directory: python
     env:
       # Need up-to-date compilers for kernels
-      CC: clang-18
-      CXX: clang++-18
+      CC: clang
+      CXX: clang++
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - name: Set up Python
@@ -141,8 +141,8 @@ jobs:
         working-directory: python
     env:
       # Need up-to-date compilers for kernels
-      CC: clang-18
-      CXX: clang++-18
+      CC: clang
+      CXX: clang++
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - name: Set up Python

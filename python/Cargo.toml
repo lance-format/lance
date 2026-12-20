@@ -25,6 +25,7 @@ arrow-cast = "59.2.0"
 arrow-data = "59.2.0"
 arrow-schema = "59.2.0"
 object_store = "0.14.3"
+percent-encoding = "2.3"
 url = "2.5.7"
 datafusion = { version = "55.0.0", default-features = false }
 datafusion-ffi = { version = "55.0.0", default-features = false }

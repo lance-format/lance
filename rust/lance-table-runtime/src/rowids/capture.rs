@@ -115,7 +115,7 @@ impl CapturedRowIds {
         match self {
             Self::AddressStyle(ids) => {
                 // Assume they are sorted
-                ids.append(row_ids.iter().cloned())
+                ids.append(row_ids.iter().copied())
                     .map_err(|e| Error::execution(e.to_string()))?;
             }
             Self::SequenceStyle {

@@ -19,8 +19,8 @@ use lance_linalg::distance::l2::F32L2Kernel;
 use num_traits::Float;
 use prost::bytes;
 use rayon::prelude::*;
+use std::sync::Arc;
 use std::sync::LazyLock;
-use std::{ops::Range, sync::Arc};
 
 use super::pb;
 use crate::pb::Tensor;
@@ -213,44 +213,56 @@ impl SimpleIndex {
     }
 }
 
-/// Cap on how many cache lines one `do_prefetch` call touches.
+/// Cap on how many 64-byte stride prefetch hints one `do_prefetch` call issues
+/// (up to 512 bytes, matching 8 lines on 64-byte-line CPUs).
 ///
 /// Distance kernels read a vector sequentially, so once its head is resident
 /// the hardware stream prefetcher covers the tail; issuing one prefetch
-/// instruction per line of a large vector (48 for a 768-dim f32 vector) costs
-/// more in issue overhead and cache pollution than the misses it hides. Eight
-/// lines is one full 128-dim f32 vector, so smaller vectors are prefetched
-/// exactly as before, while at 768 dims the cap turns a within-noise effect
-/// into a 20-28% search speedup on the `search_hnsw_prefetch` bench
-/// (issue #8275).
-#[cfg(target_arch = "x86_64")]
+/// instruction per 64-byte chunk of a large vector (48 for a 768-dim f32
+/// vector) costs more in issue overhead and cache pollution than the misses it
+/// hides. Eight 64-byte steps is one full 128-dim f32 vector, so smaller
+/// vectors are prefetched exactly as before, while at 768 dims the cap turns a
+/// within-noise effect into a 20-28% search speedup on the `x86_64`
+/// `search_hnsw_prefetch` bench (issue #8275).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const PREFETCH_MAX_CACHE_LINES: usize = 8;
 
 #[inline]
-pub(crate) fn do_prefetch<T>(ptrs: Range<*const T>) {
-    // TODO use rust intrinsics instead of x86 intrinsics
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: all callers pass as_ptr_range() from a live slice. The capped
-    // offsets stay inside that allocation, and SSE is baseline on x86_64.
+pub(crate) fn do_prefetch<T>(data: &[T]) {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    // SAFETY: `data` is a live slice and `len` is bounded by `size_of_val(data)`,
+    // so every `start.add(offset)` stays inside `data`'s allocation. SSE is
+    // baseline on x86_64 and `prfm pldl1keep` is a baseline hint instruction on
+    // aarch64.
     unsafe {
-        use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
         const CACHE_LINE_SIZE: usize = 64;
         // Cap the byte length before any pointer arithmetic: `ptr::add` must
         // stay within the allocation even for intermediate values, and a
         // short vector at the end of its backing buffer has fewer bytes left
         // than the cap.
-        let start = ptrs.start as *const i8;
-        let len = (ptrs.end as usize)
-            .saturating_sub(ptrs.start as usize)
-            .min(PREFETCH_MAX_CACHE_LINES * CACHE_LINE_SIZE);
+        let start = data.as_ptr().cast::<i8>();
+        let len = std::mem::size_of_val(data).min(PREFETCH_MAX_CACHE_LINES * CACHE_LINE_SIZE);
         let mut offset = 0;
         while offset < len {
-            _mm_prefetch(start.add(offset), _MM_HINT_T0);
+            let ptr = start.add(offset);
+            #[cfg(target_arch = "x86_64")]
+            {
+                use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                _mm_prefetch(ptr, _MM_HINT_T0);
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                core::arch::asm!(
+                    "prfm pldl1keep, [{ptr}]",
+                    ptr = in(reg) ptr,
+                    options(nostack, preserves_flags, readonly),
+                );
+            }
             offset += CACHE_LINE_SIZE;
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = ptrs;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = data;
 }
 
 impl From<pb::tensor::DataType> for DataType {
@@ -439,11 +451,20 @@ mod tests {
     /// line (UB under Miri; caught in review of #8882).
     #[test]
     fn test_do_prefetch_stays_in_short_allocations() {
+        let empty: &[f32] = &[];
+        do_prefetch(empty);
+
+        let one_float: Vec<f32> = vec![0.0; 1]; // 4 bytes, sub-cache-line
+        do_prefetch(&one_float);
+
         let one_line: Vec<f32> = vec![0.0; 16]; // 64 bytes, far below the cap
-        do_prefetch(one_line.as_ptr_range());
+        do_prefetch(&one_line);
 
         let odd_length: Vec<f32> = vec![0.0; 24]; // 96 bytes, not line-aligned
-        do_prefetch(odd_length.as_ptr_range());
+        do_prefetch(&odd_length);
+
+        let unaligned: Vec<u8> = vec![0; 131]; // odd length and unaligned start
+        do_prefetch(&unaligned[1..]);
     }
 
     use arrow_array::{Float16Array, Float32Array, Float64Array, UInt8Array};

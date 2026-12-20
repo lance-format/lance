@@ -107,6 +107,10 @@ impl Scanner {
 
     pub(super) fn validate_split_scan(&self) -> Result<()> {
         let refused = [
+            (
+                "scalar_index_policy=require_full",
+                self.scalar_index_policy == super::ScalarIndexPolicy::RequireFull,
+            ),
             ("nearest", self.nearest.is_some()),
             ("full_text_search", self.full_text_query.is_some()),
             ("minhash_search", self.minhash_query.is_some()),

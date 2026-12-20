@@ -132,7 +132,7 @@ impl PageTable {
         let num_batches = self
             .pages
             .values()
-            .flat_map(|c_map| c_map.keys().max())
+            .filter_map(|c_map| c_map.keys().max())
             .max()
             .unwrap()
             + 1;

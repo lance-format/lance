@@ -15,7 +15,6 @@ use lance_arrow::*;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result, assume_eq};
 use lance_linalg::distance::{DistanceType, Dot, L2, dot::DotPrepared, l2::L2Prepared};
-use lance_table::utils::LanceIteratorExtension;
 use num_traits::{Float, ToPrimitive};
 use prost::Message;
 use storage::{PQ_METADATA_KEY, ProductQuantizationMetadata, ProductQuantizationStorage};
@@ -73,17 +72,13 @@ impl DeepSizeOf for ProductQuantizer {
 }
 
 impl ProductQuantizer {
-    /// Build per-sub-vector L2Prepared from the codebook if applicable.
-    fn build_l2_targets(
+    /// Build per-sub-vector L2Prepared from an f32/f16 codebook.
+    fn prepare_l2_targets_from_codebook(
         codebook: &FixedSizeListArray,
-        distance_type: DistanceType,
         num_sub_vectors: usize,
         num_bits: u32,
         dimension: usize,
-    ) -> Option<Arc<Vec<L2Prepared>>> {
-        if distance_type != DistanceType::L2 {
-            return None;
-        }
+    ) -> Option<Vec<L2Prepared>> {
         let widened: Vec<f32>;
         let values: &[f32] = match codebook.value_type() {
             DataType::Float32 => codebook
@@ -102,12 +97,27 @@ impl ProductQuantizer {
             }
             _ => return None,
         };
-        Some(Arc::new(prepare_l2_targets(
+        Some(prepare_l2_targets(
             values,
             num_bits,
             num_sub_vectors,
             dimension,
-        )))
+        ))
+    }
+
+    /// Build per-sub-vector L2Prepared from the codebook if applicable.
+    fn build_l2_targets(
+        codebook: &FixedSizeListArray,
+        distance_type: DistanceType,
+        num_sub_vectors: usize,
+        num_bits: u32,
+        dimension: usize,
+    ) -> Option<Arc<Vec<L2Prepared>>> {
+        if distance_type != DistanceType::L2 {
+            return None;
+        }
+        Self::prepare_l2_targets_from_codebook(codebook, num_sub_vectors, num_bits, dimension)
+            .map(Arc::new)
     }
 
     /// Build f32 PQ8 Dot targets that can be shared across partition searches.
@@ -203,6 +213,79 @@ impl ProductQuantizer {
         }
     }
 
+    /// Assign PQ codes using pre-transposed L2 targets with vector tiling to
+    /// improve cache locality across sub-vector codebooks and bound f16
+    /// widening scratch memory to a single tile.
+    fn assign_l2_prepared_tiled<const NUM_BITS: u32, T: ArrowPrimitiveType>(
+        targets: &[L2Prepared],
+        flat: &[T::Native],
+        num_vectors: usize,
+        num_sub_vectors: usize,
+        dim: usize,
+    ) -> Vec<u8>
+    where
+        T::Native: ToPrimitive,
+    {
+        const VEC_TILE: usize = 256;
+        let sub_dim = dim / num_sub_vectors;
+        let num_centroids = 2_usize.pow(NUM_BITS);
+        let bytes_per_vector = num_sub_vectors / (8 / NUM_BITS as usize);
+        let mut values = vec![0u8; num_vectors * bytes_per_vector];
+        let mut dist_buf = vec![0.0f32; num_centroids];
+        let mut tile_f32 = if T::DATA_TYPE == DataType::Float32 {
+            Vec::new()
+        } else {
+            vec![0.0f32; VEC_TILE.min(num_vectors) * dim]
+        };
+        for v_start in (0..num_vectors).step_by(VEC_TILE) {
+            let v_end = (v_start + VEC_TILE).min(num_vectors);
+            let tile_len = v_end - v_start;
+            let raw_tile = &flat[v_start * dim..v_end * dim];
+            let tile_slice: &[f32] = if T::DATA_TYPE == DataType::Float32 {
+                // SAFETY: T::Native is f32 when T::DATA_TYPE is Float32.
+                unsafe {
+                    std::slice::from_raw_parts(raw_tile.as_ptr() as *const f32, raw_tile.len())
+                }
+            } else {
+                let dst = &mut tile_f32[..raw_tile.len()];
+                for (out_v, in_v) in dst.iter_mut().zip(raw_tile.iter()) {
+                    *out_v = in_v.to_f32().unwrap_or(f32::NAN);
+                }
+                dst
+            };
+            if NUM_BITS == 4 {
+                for pair_idx in 0..bytes_per_vector {
+                    let s0 = pair_idx * 2;
+                    let lo_target = &targets[s0];
+                    let hi_target = &targets[s0 + 1];
+                    let off0 = s0 * sub_dim;
+                    let off1 = off0 + sub_dim;
+                    for local_idx in 0..tile_len {
+                        let row = &tile_slice[local_idx * dim..];
+                        let lo = lo_target
+                            .nearest_into(&row[off0..][..sub_dim], &mut dist_buf)
+                            .unwrap_or(0) as u8;
+                        let hi = hi_target
+                            .nearest_into(&row[off1..][..sub_dim], &mut dist_buf)
+                            .unwrap_or(0) as u8;
+                        values[(v_start + local_idx) * bytes_per_vector + pair_idx] =
+                            (hi << 4) | lo;
+                    }
+                }
+            } else {
+                for (sub_idx, target) in targets.iter().enumerate() {
+                    let s_off = sub_idx * sub_dim;
+                    for local_idx in 0..tile_len {
+                        let sv = &tile_slice[local_idx * dim + s_off..][..sub_dim];
+                        values[(v_start + local_idx) * bytes_per_vector + sub_idx] =
+                            target.nearest_into(sv, &mut dist_buf).unwrap_or(0) as u8;
+                    }
+                }
+            }
+        }
+        values
+    }
+
     fn transform_impl<const NUM_BITS: u32, T: ArrowPrimitiveType>(
         &self,
         vectors: &dyn Array,
@@ -224,67 +307,103 @@ impl ProductQuantizer {
                 num_sub_vectors,
             )));
         }
-        let codebook = self.codebook.values().as_primitive::<T>();
-
-        let flatten_data = fsl.values().as_primitive::<T>();
-        let sub_dim = dim / num_sub_vectors;
-        let num_centroids = 2_usize.pow(NUM_BITS);
-        let total_code_length = fsl.len() * num_sub_vectors / (8 / NUM_BITS as usize);
-
-        let values = if let Some(targets) = &self.l2_targets {
-            // Fast path for L2: pre-transposed f32 codebook. A half-precision batch
-            // is widened once here rather than once per distance.
-            let widened: Vec<f32>;
-            let flat_f32: &[f32] = if T::DATA_TYPE == DataType::Float32 {
-                // SAFETY: T::Native is f32 when T::DATA_TYPE is Float32.
-                unsafe {
-                    std::slice::from_raw_parts(
-                        flatten_data.values().as_ptr() as *const f32,
-                        flatten_data.values().len(),
-                    )
-                }
-            } else {
-                widened = flatten_data
-                    .values()
-                    .iter()
-                    .map(|v| v.to_f32().unwrap_or(f32::NAN))
-                    .collect();
-                &widened
-            };
-            let mut values = vec![0u8; total_code_length];
-            let bytes_per_vector = num_sub_vectors / (8 / NUM_BITS as usize);
-            let mut dist_buf = vec![0.0f32; num_centroids];
-            for (vec_idx, vector) in flat_f32.chunks_exact(dim).enumerate() {
-                let out = &mut values[vec_idx * bytes_per_vector..][..bytes_per_vector];
-                if NUM_BITS == 4 {
-                    for (pair_idx, pair) in vector.chunks_exact(sub_dim * 2).enumerate() {
-                        let lo = targets[pair_idx * 2]
-                            .nearest_into(&pair[..sub_dim], &mut dist_buf)
-                            .unwrap_or(0) as u8;
-                        let hi = targets[pair_idx * 2 + 1]
-                            .nearest_into(&pair[sub_dim..], &mut dist_buf)
-                            .unwrap_or(0) as u8;
-                        out[pair_idx] = (hi << 4) | lo;
-                    }
-                } else {
-                    for (sub_idx, sv) in vector.chunks_exact(sub_dim).enumerate() {
-                        out[sub_idx] = targets[sub_idx]
-                            .nearest_into(sv, &mut dist_buf)
-                            .unwrap_or(0) as u8;
-                    }
-                }
-            }
-            values
+        if fsl.value_length() as usize != dim {
+            return Err(Error::index(format!(
+                "PQ: expected vector dimension {}, got {}",
+                dim,
+                fsl.value_length(),
+            )));
+        }
+        let num_sub_vectors_in_byte = if NUM_BITS == 4 {
+            num_sub_vectors / 2
         } else {
-            let mut distances = vec![0.0; num_centroids];
-            flatten_data
-                .values()
-                .chunks_exact(dim)
-                .flat_map(|vector| {
-                    let sub_vec_code: Vec<u8> = vector
-                        .chunks_exact(sub_dim)
-                        .enumerate()
-                        .map(|(sub_idx, sub_vector)| {
+            num_sub_vectors
+        };
+
+        let values = if fsl.is_empty() {
+            Vec::new()
+        } else {
+            let codebook = self.codebook.values().as_primitive::<T>();
+            let flatten_data = fsl.values().as_primitive::<T>();
+            let sub_dim = dim / num_sub_vectors;
+            let num_centroids = 2_usize.pow(NUM_BITS);
+            let bytes_per_vector = num_sub_vectors_in_byte;
+            let total_code_length = fsl.len() * bytes_per_vector;
+
+            // Build temporary L2Prepared targets for sufficiently large f32/f16
+            // batches when `self.l2_targets` is absent (Dot / manual Cosine) so we
+            // get the fast SIMD path without storing duplicate targets in storage.
+            let min_temp_prepare_batch = if NUM_BITS == 8 { 8 } else { 256 };
+            let temp_targets = if self.l2_targets.is_none()
+                && matches!(T::DATA_TYPE, DataType::Float32 | DataType::Float16)
+                && fsl.len() >= min_temp_prepare_batch
+            {
+                Self::prepare_l2_targets_from_codebook(
+                    &self.codebook,
+                    num_sub_vectors,
+                    NUM_BITS,
+                    dim,
+                )
+            } else {
+                None
+            };
+            let prepared_targets = self
+                .l2_targets
+                .as_deref()
+                .map(Vec::as_slice)
+                .or(temp_targets.as_deref());
+
+            if let Some(targets) = prepared_targets {
+                Self::assign_l2_prepared_tiled::<NUM_BITS, T>(
+                    targets,
+                    flatten_data.values(),
+                    fsl.len(),
+                    num_sub_vectors,
+                    dim,
+                )
+            } else {
+                let mut values = vec![0u8; total_code_length];
+                let mut distances = vec![0.0; num_centroids];
+                for (vec_idx, vector) in flatten_data.values().chunks_exact(dim).enumerate() {
+                    let out = &mut values[vec_idx * bytes_per_vector..][..bytes_per_vector];
+                    // Codes go to the nearest codeword by L2 for every metric, as
+                    // the index build assigns them. The metric only decides how
+                    // search scores the codes, so a quantizer reopened from a Dot
+                    // index, as optimize does, must still encode new rows by L2.
+                    if NUM_BITS == 4 {
+                        for (pair_idx, pair) in vector.chunks_exact(sub_dim * 2).enumerate() {
+                            let lo_centroids = get_sub_vector_centroids::<NUM_BITS, _>(
+                                codebook.values(),
+                                dim,
+                                num_sub_vectors,
+                                pair_idx * 2,
+                            );
+                            let hi_centroids = get_sub_vector_centroids::<NUM_BITS, _>(
+                                codebook.values(),
+                                dim,
+                                num_sub_vectors,
+                                pair_idx * 2 + 1,
+                            );
+                            assume_eq!(lo_centroids.len(), num_centroids * sub_dim);
+                            assume_eq!(hi_centroids.len(), num_centroids * sub_dim);
+                            let lo = compute_partition(
+                                lo_centroids,
+                                &pair[..sub_dim],
+                                DistanceType::L2,
+                                &mut distances,
+                            )
+                            .unwrap_or(0) as u8;
+                            let hi = compute_partition(
+                                hi_centroids,
+                                &pair[sub_dim..],
+                                DistanceType::L2,
+                                &mut distances,
+                            )
+                            .unwrap_or(0) as u8;
+                            out[pair_idx] = (hi << 4) | lo;
+                        }
+                    } else {
+                        for (sub_idx, sub_vector) in vector.chunks_exact(sub_dim).enumerate() {
                             let centroids = get_sub_vector_centroids::<NUM_BITS, _>(
                                 codebook.values(),
                                 dim,
@@ -292,39 +411,18 @@ impl ProductQuantizer {
                                 sub_idx,
                             );
                             assume_eq!(centroids.len(), num_centroids * sub_dim);
-                            // Codes go to the nearest codeword by L2 for every
-                            // metric, as the index build assigns them. The
-                            // metric only decides how search scores the codes,
-                            // so a quantizer reopened from a Dot index, as
-                            // optimize does, must still encode new rows by L2.
-                            compute_partition(
+                            out[sub_idx] = compute_partition(
                                 centroids,
                                 sub_vector,
                                 DistanceType::L2,
                                 &mut distances,
                             )
-                            .unwrap_or(0) as u8
-                        })
-                        .collect();
-                    if NUM_BITS == 4 {
-                        sub_vec_code
-                            .as_chunks::<2>()
-                            .0
-                            .iter()
-                            .map(|v| (v[1] << 4) | v[0])
-                            .collect::<Vec<_>>()
-                    } else {
-                        sub_vec_code
+                            .unwrap_or(0) as u8;
+                        }
                     }
-                })
-                .exact_size(total_code_length)
-                .collect::<Vec<_>>()
-        };
-
-        let num_sub_vectors_in_byte = if NUM_BITS == 4 {
-            num_sub_vectors / 2
-        } else {
-            num_sub_vectors
+                }
+                values
+            }
         };
 
         debug_assert_eq!(values.len(), fsl.len() * num_sub_vectors_in_byte);
@@ -420,7 +518,7 @@ impl ProductQuantizer {
     }
 
     fn compute_dot_distance(&self, distance_table: &[f32], code: &UInt8Array) -> Float32Array {
-        let distances = compute_pq_distance(
+        let mut distances = compute_pq_distance(
             distance_table,
             self.num_bits,
             self.num_sub_vectors,
@@ -428,7 +526,9 @@ impl ProductQuantizer {
         );
 
         let diff = self.num_sub_vectors as f32 - 1.0;
-        let distances = distances.into_iter().map(|d| d - diff).collect::<Vec<_>>();
+        for d in &mut distances {
+            *d -= diff;
+        }
         distances.into()
     }
 
@@ -1140,5 +1240,231 @@ mod tests {
             error.to_string().contains("not representable"),
             "an absurd num_bits must be reported rather than wrapping: {error}"
         );
+    }
+
+    #[test]
+    fn test_quantize_deterministic_fastpath_thresholds_and_f64() {
+        use arrow_array::Float64Array;
+
+        const DIM: usize = 8;
+        const NUM_SUB_VECTORS: usize = 2;
+        const SUB_DIM: usize = DIM / NUM_SUB_VECTORS;
+        // Distinct well-separated codewords per sub-vector so expected codes are
+        // analytically fixed across SIMD tiers and asymmetric for PQ4 nibble order.
+        const TARGET_PAIR: [(u8, u8); 2] = [(1, 2), (3, 1)]; // PQ4 bytes: 0x21, 0x13
+
+        for num_bits in [4u32, 8] {
+            let num_centroids = 2usize.pow(num_bits);
+            let mut cb = vec![100.0f32; NUM_SUB_VECTORS * num_centroids * SUB_DIM];
+            for s in 0..NUM_SUB_VECTORS {
+                let base = s * num_centroids * SUB_DIM;
+                for c in 0..num_centroids {
+                    cb[base + c * SUB_DIM] = (c as f32) * 10.0;
+                    cb[base + c * SUB_DIM + 1..base + (c + 1) * SUB_DIM].fill(0.0);
+                }
+            }
+            let cb_f32 = Arc::new(Float32Array::from(cb)) as ArrayRef;
+            let cb_f16 = arrow::compute::cast(&cb_f32, &DataType::Float16).unwrap();
+
+            let total_vecs = 270usize;
+            let mut vecs = Vec::with_capacity(total_vecs * DIM);
+            for i in 0..total_vecs {
+                let (c0, c1) = TARGET_PAIR[i % TARGET_PAIR.len()];
+                vecs.extend_from_slice(&[
+                    (c0 as f32) * 10.0 + 0.5,
+                    0.0,
+                    0.0,
+                    0.0,
+                    (c1 as f32) * 10.0 - 0.5,
+                    0.0,
+                    0.0,
+                    0.0,
+                ]);
+            }
+            let vecs_f32 = Arc::new(Float32Array::from(vecs)) as ArrayRef;
+            let vecs_f16 = arrow::compute::cast(&vecs_f32, &DataType::Float16).unwrap();
+
+            let batch_sizes: &[usize] = if num_bits == 8 {
+                &[0, 1, 7, 8, 261]
+            } else {
+                &[0, 1, 255, 256, 261]
+            };
+            let check_codes = |codes: &ArrayRef, start: usize, n: usize, label: &str| {
+                let fsl = codes.as_fixed_size_list();
+                assert_eq!(fsl.len(), n, "{label}");
+                let bytes = fsl.values().as_primitive::<UInt8Type>().values();
+                for i in 0..n {
+                    let (c0, c1) = TARGET_PAIR[(start + i) % TARGET_PAIR.len()];
+                    if num_bits == 4 {
+                        assert_eq!(bytes[i], (c1 << 4) | c0, "{label} i={i}");
+                    } else {
+                        assert_eq!(bytes[i * 2], c0, "{label} i={i} s=0");
+                        assert_eq!(bytes[i * 2 + 1], c1, "{label} i={i} s=1");
+                    }
+                }
+            };
+
+            for (cb_arr, vec_arr, dtype) in
+                [(&cb_f32, &vecs_f32, "f32"), (&cb_f16, &vecs_f16, "f16")]
+            {
+                let cb_fsl =
+                    FixedSizeListArray::try_new_from_values(cb_arr.clone(), DIM as i32).unwrap();
+                let vec_fsl =
+                    FixedSizeListArray::try_new_from_values(vec_arr.clone(), DIM as i32).unwrap();
+                for dt in [DistanceType::L2, DistanceType::Dot, DistanceType::Cosine] {
+                    let pq =
+                        ProductQuantizer::new(NUM_SUB_VECTORS, num_bits, DIM, cb_fsl.clone(), dt);
+                    assert_eq!(pq.l2_targets.is_some(), dt == DistanceType::L2);
+                    for &n in batch_sizes {
+                        let codes = pq.quantize(&vec_fsl.slice(0, n)).unwrap();
+                        check_codes(&codes, 0, n, &format!("{dt} PQ{num_bits} {dtype} n={n}"));
+                    }
+                    // Non-zero slice offset crossing VEC_TILE=256.
+                    let sliced = pq.quantize(&vec_fsl.slice(5, 261)).unwrap();
+                    check_codes(
+                        &sliced,
+                        5,
+                        261,
+                        &format!("{dt} PQ{num_bits} {dtype} sliced"),
+                    );
+                    assert_eq!(pq.l2_targets.is_some(), dt == DistanceType::L2);
+                }
+            }
+
+            // f64 with values > f32::MAX (1e100) must not narrow to f32, above threshold too.
+            const BIG: f64 = 1.0e100;
+            let mut cb64 = vec![0.0f64; NUM_SUB_VECTORS * num_centroids * SUB_DIM];
+            for s in 0..NUM_SUB_VECTORS {
+                let base = s * num_centroids * SUB_DIM;
+                for c in 0..num_centroids {
+                    cb64[base + c * SUB_DIM..base + (c + 1) * SUB_DIM].copy_from_slice(&[
+                        BIG,
+                        0.0,
+                        8192.0,
+                        (c as f64) * 10.0,
+                    ]);
+                }
+            }
+            let cb64_fsl =
+                FixedSizeListArray::try_new_from_values(Float64Array::from(cb64), DIM as i32)
+                    .unwrap();
+            let mut vecs64 = Vec::with_capacity(261 * DIM);
+            for i in 0..261 {
+                let (c0, c1) = TARGET_PAIR[i % TARGET_PAIR.len()];
+                vecs64.extend_from_slice(&[
+                    BIG,
+                    0.0,
+                    8192.0,
+                    (c0 as f64) * 10.0,
+                    BIG,
+                    0.0,
+                    8192.0,
+                    (c1 as f64) * 10.0,
+                ]);
+            }
+            let vecs64_fsl =
+                FixedSizeListArray::try_new_from_values(Float64Array::from(vecs64), DIM as i32)
+                    .unwrap();
+            for dt in [DistanceType::L2, DistanceType::Dot] {
+                let pq =
+                    ProductQuantizer::new(NUM_SUB_VECTORS, num_bits, DIM, cb64_fsl.clone(), dt);
+                assert!(pq.l2_targets.is_none());
+                let codes = pq.quantize(&vecs64_fsl).unwrap();
+                check_codes(&codes, 0, 261, &format!("{dt} PQ{num_bits} f64"));
+            }
+        }
+    }
+
+    #[test]
+    fn test_quantize_edge_cases() {
+        const DIM: usize = 8;
+        const NUM_SUB_VECTORS: usize = 2;
+        const SUB_DIM: usize = DIM / NUM_SUB_VECTORS;
+
+        // 1. Odd num_sub_vectors for PQ4 still errors, including on empty batch.
+        let odd_cb =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0f32; 16 * 12]), 12)
+                .unwrap();
+        let odd_pq = ProductQuantizer::new(3, 4, 12, odd_cb, DistanceType::Dot);
+        let odd_empty =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(Vec::<f32>::new()), 12)
+                .unwrap();
+        assert!(odd_pq.quantize(&odd_empty).is_err());
+
+        // 2. Mismatched input vector width must error on empty, slow, and fast paths.
+        let cb8 = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![0.0f32; 256 * DIM]),
+            DIM as i32,
+        )
+        .unwrap();
+        let pq_dot = ProductQuantizer::new(NUM_SUB_VECTORS, 8, DIM, cb8, DistanceType::Dot);
+        for n in [0usize, 7, 8] {
+            let bad =
+                FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0f32; n * 4]), 4)
+                    .unwrap();
+            let err = pq_dot.quantize(&bad).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("expected vector dimension 8, got 4"),
+                "unexpected error for n={n}: {err}"
+            );
+        }
+
+        // 3. NaN, +Inf, partial-dim NaN (query & codebook), and equidistant ties.
+        for num_bits in [4u32, 8] {
+            let num_centroids = 2usize.pow(num_bits);
+            let mut cb = vec![100.0f32; NUM_SUB_VECTORS * num_centroids * SUB_DIM];
+            for s in 0..NUM_SUB_VECTORS {
+                let base = s * num_centroids * SUB_DIM;
+                cb[base + 2 * SUB_DIM] = 2.0;
+                cb[base + 2 * SUB_DIM + 1..base + 3 * SUB_DIM].fill(0.0);
+                cb[base + 5 * SUB_DIM] = -2.0;
+                cb[base + 5 * SUB_DIM + 1..base + 6 * SUB_DIM].fill(0.0);
+                cb[base + 3 * SUB_DIM] = f32::NAN;
+                cb[base + 7 * SUB_DIM] = 10.0;
+                cb[base + 7 * SUB_DIM + 1..base + 8 * SUB_DIM].fill(0.0);
+            }
+            let cb_fsl =
+                FixedSizeListArray::try_new_from_values(Float32Array::from(cb), DIM as i32)
+                    .unwrap();
+            let patterns: [[f32; DIM]; 5] = [
+                [f32::NAN; DIM],                                    // all NaN -> 0
+                [f32::INFINITY; DIM],                               // all +Inf -> 0
+                [f32::NAN, 0.0, 0.0, 0.0, f32::NAN, 0.0, 0.0, 0.0], // partial NaN -> 0
+                [0.0; DIM],                                         // tie (2 vs 5) -> 2
+                [10.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0],         // skips NaN cw 3 -> 7
+            ];
+            let expected_codes = [0u8, 0, 0, 2, 7];
+
+            for n in [1usize, 260] {
+                let mut flat = Vec::with_capacity(n * DIM);
+                for i in 0..n {
+                    flat.extend_from_slice(&patterns[i % patterns.len()]);
+                }
+                let fsl =
+                    FixedSizeListArray::try_new_from_values(Float32Array::from(flat), DIM as i32)
+                        .unwrap();
+
+                for dt in [DistanceType::L2, DistanceType::Dot] {
+                    let pq =
+                        ProductQuantizer::new(NUM_SUB_VECTORS, num_bits, DIM, cb_fsl.clone(), dt);
+                    let codes = pq.quantize(&fsl).unwrap();
+                    let bytes = codes
+                        .as_fixed_size_list()
+                        .values()
+                        .as_primitive::<UInt8Type>()
+                        .values();
+                    for i in 0..n {
+                        let exp = expected_codes[i % expected_codes.len()];
+                        if num_bits == 4 {
+                            assert_eq!(bytes[i], (exp << 4) | exp, "PQ4 {dt} n={n} i={i}");
+                        } else {
+                            assert_eq!(bytes[i * 2], exp, "PQ8 {dt} n={n} i={i} s=0");
+                            assert_eq!(bytes[i * 2 + 1], exp, "PQ8 {dt} n={n} i={i} s=1");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

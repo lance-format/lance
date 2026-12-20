@@ -43,6 +43,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 twox-hash.workspace = true
 url.workspace = true
+uuid.workspace = true
 log.workspace = true
 
 [dev-dependencies]

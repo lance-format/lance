@@ -143,14 +143,14 @@ impl ObjectType {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CreateTableMode {
+pub(crate) enum CreateTableMode {
     Create,
     ExistOk,
     Overwrite,
 }
 
 impl CreateTableMode {
-    fn parse(mode: Option<&str>) -> Result<Self> {
+    pub(crate) fn parse(mode: Option<&str>) -> Result<Self> {
         match mode {
             None => Ok(Self::Create),
             Some(mode) if mode.eq_ignore_ascii_case("create") => Ok(Self::Create),
@@ -171,7 +171,7 @@ impl CreateTableMode {
         }
     }
 
-    fn write_mode(self) -> WriteMode {
+    pub(crate) fn write_mode(self) -> WriteMode {
         match self {
             Self::Overwrite => WriteMode::Overwrite,
             Self::Create | Self::ExistOk => WriteMode::Create,
@@ -2716,6 +2716,67 @@ impl ManifestNamespace {
         }
 
         Ok(locations)
+    }
+
+    /// List every table registered in the manifest, in the root and in all child
+    /// namespaces, as `(table id, location)` pairs.
+    ///
+    /// When `include_declared` is false, tables whose location has no committed
+    /// manifest yet are skipped.
+    pub(crate) async fn list_all_manifest_tables(
+        &self,
+        include_declared: bool,
+    ) -> Result<Vec<(Vec<String>, String)>> {
+        let (mut scanner, has_escaped_ids) = self.manifest_scanner().await?;
+        scanner.filter("object_type = 'table'").map_err(|e| {
+            lance_core::Error::from(NamespaceError::Internal {
+                message: format!("Failed to filter: {:?}", e),
+            })
+        })?;
+        scanner.project(&["object_id", "location"]).map_err(|e| {
+            lance_core::Error::from(NamespaceError::Internal {
+                message: format!("Failed to project: {:?}", e),
+            })
+        })?;
+
+        let batches = Self::execute_scanner(scanner).await?;
+        let mut entries = Vec::new();
+        for batch in batches {
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            let object_id_array = Self::get_string_column(&batch, "object_id")?;
+            let location_array = Self::get_string_column(&batch, "location")?;
+            for i in 0..batch.num_rows() {
+                let (mut id, name) = Self::parse_object_id(&Self::canonical_object_id(
+                    object_id_array.value(i),
+                    has_escaped_ids,
+                ));
+                id.push(name);
+                entries.push((id, location_array.value(i).to_string()));
+            }
+        }
+
+        if include_declared {
+            return Ok(entries);
+        }
+
+        let mut stream = futures::stream::iter(entries.into_iter().map(|entry| async move {
+            if self.location_has_actual_manifests(&entry.1).await? {
+                Ok::<_, Error>(Some(entry))
+            } else {
+                Ok::<_, Error>(None)
+            }
+        }))
+        .buffered(DECLARED_FILTER_CONCURRENCY);
+
+        let mut filtered = Vec::new();
+        while let Some(result) = stream.next().await {
+            if let Some(entry) = result? {
+                filtered.push(entry);
+            }
+        }
+        Ok(filtered)
     }
 
     /// Insert an entry into the manifest table

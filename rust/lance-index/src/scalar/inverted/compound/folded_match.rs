@@ -30,10 +30,7 @@ use lance_core::{Error, Result};
 use super::super::{
     FtsRankedDocumentHeap, FtsSearchMemory, InvertedIndex, PreparedBm25Query,
     prepare_bm25_query_with_operator,
-    query::{
-        FtsQuery, FtsSearchParams, MatchQuery, Operator, Tokens, normalize_fts_score,
-        uses_fuzzy_expansion,
-    },
+    query::{FtsQuery, FtsSearchParams, MatchQuery, Operator, Tokens, normalize_fts_score},
     scorer::{MemBM25Scorer, Scorer},
 };
 use super::{
@@ -216,7 +213,7 @@ pub(super) fn extract_foldable_match_group(query: &FtsQuery) -> Option<FoldableM
     let boost_bits = first.boost.to_bits();
     for leaf in &leaves {
         // Fuzzy expansion budgets (`max_expansions`) are per-leaf.
-        if uses_fuzzy_expansion(leaf.fuzziness) {
+        if leaf.expands_vocabulary() {
             return None;
         }
         if leaf.column != first.column {

@@ -36,7 +36,7 @@ use datafusion_substrait::substrait::proto::{
         FieldReference, Literal, ReferenceSegment, RexType, SingularOrList,
         field_reference::{ReferenceType, RootType},
         literal::{
-            LiteralType, PrecisionTimestamp,
+            LiteralType, PrecisionTime, PrecisionTimestamp,
             user_defined::{TypeAnchorType, Val},
         },
         nested::NestedType,
@@ -52,7 +52,8 @@ use datafusion_substrait::substrait::proto::{
     r#type::{self, Kind, Struct},
 };
 use datafusion_substrait::variation_const::{
-    LARGE_CONTAINER_TYPE_VARIATION_REF, UNSIGNED_INTEGER_TYPE_VARIATION_REF,
+    DATE_64_TYPE_VARIATION_REF, LARGE_CONTAINER_TYPE_VARIATION_REF, TIME_32_TYPE_VARIATION_REF,
+    TIME_64_TYPE_VARIATION_REF, UNSIGNED_INTEGER_TYPE_VARIATION_REF,
 };
 use lance_core::{Error, Result};
 use prost::Message;
@@ -518,7 +519,13 @@ enum AceroType {
     UInt64,
     LargeUtf8,
     LargeBinary,
+    Date64,
+    Time32Second,
+    Time32Millisecond,
+    Time64Nanosecond,
 }
+
+const MILLISECONDS_PER_DAY: i64 = 86_400_000;
 
 impl AceroType {
     /// The names Arrow gives these types in its Substrait extension types.
@@ -530,6 +537,10 @@ impl AceroType {
             "u64" => Some(Self::UInt64),
             "large_string" => Some(Self::LargeUtf8),
             "large_binary" => Some(Self::LargeBinary),
+            "date_millis" => Some(Self::Date64),
+            "time_seconds" => Some(Self::Time32Second),
+            "time_millis" => Some(Self::Time32Millisecond),
+            "time_nanos" => Some(Self::Time64Nanosecond),
             _ => None,
         }
     }
@@ -562,6 +573,27 @@ impl AceroType {
                 type_variation_reference: large,
                 nullability,
             }),
+            Self::Date64 => Kind::Date(r#type::Date {
+                type_variation_reference: DATE_64_TYPE_VARIATION_REF,
+                nullability,
+            }),
+            Self::Time32Second | Self::Time32Millisecond | Self::Time64Nanosecond => {
+                let (precision, type_variation_reference) = self.time_precision();
+                Kind::PrecisionTime(r#type::PrecisionTime {
+                    precision,
+                    type_variation_reference,
+                    nullability,
+                })
+            }
+        }
+    }
+
+    /// The Substrait precision and type variation of a time type.
+    fn time_precision(self) -> (i32, u32) {
+        match self {
+            Self::Time32Second => (0, TIME_32_TYPE_VARIATION_REF),
+            Self::Time32Millisecond => (3, TIME_32_TYPE_VARIATION_REF),
+            _ => (9, TIME_64_TYPE_VARIATION_REF),
         }
     }
 
@@ -572,6 +604,8 @@ impl AceroType {
             Self::UInt8 | Self::UInt16 | Self::UInt32 | Self::UInt64 => "UInt64Value",
             Self::LargeUtf8 => "StringValue",
             Self::LargeBinary => "BytesValue",
+            Self::Time32Second | Self::Time32Millisecond => "Int32Value",
+            Self::Date64 | Self::Time64Nanosecond => "Int64Value",
         };
         if type_url != format!("type.googleapis.com/google.protobuf.{wrapper}") {
             return Err(Error::invalid_input(format!(
@@ -600,6 +634,31 @@ impl AceroType {
                 LiteralType::Binary(Vec::<u8>::decode(bytes).map_err(invalid)?),
                 LARGE_CONTAINER_TYPE_VARIATION_REF,
             ),
+            // DataFusion only decodes a date literal as days. A date64 holds whole days, and
+            // comparing the column with the day literal coerces it back to milliseconds.
+            Self::Date64 => {
+                let millis = i64::decode(bytes).map_err(invalid)?;
+                if millis % MILLISECONDS_PER_DAY != 0 {
+                    return Err(Error::invalid_input(format!(
+                        "date64 literal {millis} is not a whole number of days"
+                    )));
+                }
+                let days = i32::try_from(millis / MILLISECONDS_PER_DAY).map_err(|_| {
+                    Error::invalid_input(format!("date64 literal {millis} is out of range"))
+                })?;
+                (LiteralType::Date(days), 0)
+            }
+            Self::Time32Second | Self::Time32Millisecond | Self::Time64Nanosecond => {
+                let value = match self {
+                    Self::Time64Nanosecond => i64::decode(bytes).map_err(invalid)?,
+                    _ => i64::from(i32::decode(bytes).map_err(invalid)?),
+                };
+                let (precision, variation) = self.time_precision();
+                (
+                    LiteralType::PrecisionTime(PrecisionTime { precision, value }),
+                    variation,
+                )
+            }
         })
     }
 }
@@ -2466,6 +2525,153 @@ mod tests {
                 .to_string()
                 .contains("not yet supported by Substrait conversion"),
             "{error}"
+        );
+    }
+
+    /// PyArrow (Acero) also encodes `date64`, `time32` and `time64("ns")` columns as Arrow's
+    /// user-defined Substrait types, with literals in an `Int64Value` or `Int32Value` wrapper.
+    /// A filter such as `pc.field("x") > datetime.time(1, 0, 1)` on such a column must select
+    /// the same rows as the SQL filter.
+    #[rstest]
+    #[case::date64(
+        "date_millis",
+        DataType::Date64,
+        "Int64Value",
+        (19_723i64 * 86_400_000).encode_to_vec(),
+        Arc::new(arrow_array::Date64Array::from(vec![
+            19_722 * 86_400_000,
+            19_723 * 86_400_000,
+            19_724 * 86_400_000,
+        ])) as arrow_array::ArrayRef
+    )]
+    #[case::time32_second(
+        "time_seconds",
+        DataType::Time32(TimeUnit::Second),
+        "Int32Value",
+        3_601i32.encode_to_vec(),
+        Arc::new(arrow_array::Time32SecondArray::from(vec![3_600, 3_601, 3_602])) as arrow_array::ArrayRef
+    )]
+    #[case::time32_millisecond(
+        "time_millis",
+        DataType::Time32(TimeUnit::Millisecond),
+        "Int32Value",
+        3_601_000i32.encode_to_vec(),
+        Arc::new(arrow_array::Time32MillisecondArray::from(vec![
+            3_600_000, 3_601_000, 3_602_000,
+        ])) as arrow_array::ArrayRef
+    )]
+    #[case::time64_nanosecond(
+        "time_nanos",
+        DataType::Time64(TimeUnit::Nanosecond),
+        "Int64Value",
+        3_601_000_000_000i64.encode_to_vec(),
+        Arc::new(arrow_array::Time64NanosecondArray::from(vec![
+            3_600_000_000_000,
+            3_601_000_000_000,
+            3_602_000_000_000,
+        ])) as arrow_array::ArrayRef
+    )]
+    #[tokio::test]
+    async fn test_pyarrow_user_defined_temporal_types(
+        #[case] name: &str,
+        #[case] data_type: DataType,
+        #[case] wrapper_name: &str,
+        #[case] wrapper: Vec<u8>,
+        #[case] values: arrow_array::ArrayRef,
+    ) {
+        use datafusion_substrait::substrait::proto::{
+            expression::literal::{
+                UserDefined as UserDefinedLiteral,
+                user_defined::{TypeAnchorType, Val},
+            },
+            extensions::simple_extension_declaration::ExtensionType,
+            r#type::UserDefined,
+        };
+
+        // Encode `x > 0` on an integer column, then give the column and the literal the
+        // user-defined types PyArrow writes for `data_type`.
+        let int_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("x", DataType::Int64, true),
+        ]));
+        let state = session_state();
+        let bytes = encode_substrait(col("x").gt(lit(0i64)), int_schema, &state).unwrap();
+        let mut envelope = ExtendedExpression::decode(bytes.as_slice()).unwrap();
+        envelope.version.as_mut().unwrap().producer = "Acero 26.0.1".into();
+        let anchor = 900;
+        envelope.extensions.push(SimpleExtensionDeclaration {
+            mapping_type: Some(MappingType::ExtensionType(ExtensionType {
+                type_anchor: anchor,
+                name: name.into(),
+                ..Default::default()
+            })),
+        });
+        envelope
+            .base_schema
+            .as_mut()
+            .unwrap()
+            .r#struct
+            .as_mut()
+            .unwrap()
+            .types[1]
+            .kind = Some(Kind::UserDefined(UserDefined {
+            type_reference: anchor,
+            nullability: Nullability::Nullable as i32,
+            ..Default::default()
+        }));
+        let Some(ExprType::Expression(Expression {
+            rex_type: Some(RexType::ScalarFunction(function)),
+        })) = envelope.referred_expr[0].expr_type.as_mut()
+        else {
+            panic!("expected a scalar function");
+        };
+        let Some(ArgType::Value(Expression {
+            rex_type: Some(RexType::Literal(literal)),
+        })) = function.arguments[1].arg_type.as_mut()
+        else {
+            panic!("expected a literal argument");
+        };
+        let mut value_literal = Val::Value(Default::default());
+        if let Val::Value(any) = &mut value_literal {
+            any.type_url = format!("type.googleapis.com/google.protobuf.{wrapper_name}");
+            any.value = wrapper.into();
+        }
+        literal.type_variation_reference = 0;
+        literal.literal_type = Some(LiteralType::UserDefined(UserDefinedLiteral {
+            type_anchor_type: Some(TypeAnchorType::TypeReference(anchor)),
+            val: Some(value_literal),
+            ..Default::default()
+        }));
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("x", data_type, true),
+        ]));
+        let filter = parse_substrait(&envelope.encode_to_vec(), schema.clone(), &state)
+            .await
+            .unwrap();
+
+        // Only the last of the three rows is after the literal.
+        let planner = crate::planner::Planner::new(schema.clone());
+        let filter = planner.optimize_expr(filter).unwrap();
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(arrow_array::Int64Array::from(vec![0, 1, 2])),
+                values,
+            ],
+        )
+        .unwrap();
+        let selected = planner
+            .create_physical_expr(&filter)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        assert_eq!(
+            selected.as_boolean(),
+            &arrow_array::BooleanArray::from(vec![false, false, true])
         );
     }
 

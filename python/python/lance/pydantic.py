@@ -636,7 +636,7 @@ def _prepare_pydantic_rows(model, rows, schema: pa.Schema) -> pa.Schema:
 
 def _pydantic_table_with_schema(model, data, schema: pa.Schema) -> pa.Table:
     fields = _model_fields(model)
-    if list(fields) != schema.names:
+    if sorted(fields) != sorted(schema.names):
         raise ValueError(f"Model fields {list(fields)} do not match {schema.names}")
     rows = [_dump_model(item, use_field_names=True) for item in data]
     source_schema = _prepare_pydantic_rows(model, rows, schema)

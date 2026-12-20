@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use lance_table::transaction::RewrittenIndex;
 use lance_table::transaction::action::{
     Action as TxnAction, CompositeOperation, FieldRef, Ref as ActionRef, TombstoneFieldData,
     UserStep,
@@ -1851,4 +1852,138 @@ fn test_create_index_vs_update_mem_wal_state_rebase() {
         rebase.conflicting_mem_wal_compacted_sstables[0].generation,
         10
     );
+}
+
+#[rstest::rstest]
+#[case::drop_remapped_eager(true, false, false, true, false, true)]
+#[case::drop_remapped_deferred(true, true, false, true, false, true)]
+#[case::drop_kept_eager(true, false, false, true, true, true)]
+#[case::drop_unrelated_eager(true, false, false, false, false, false)]
+#[case::drop_deferred_without_remap(true, true, false, false, false, false)]
+#[case::replace_disjoint_remapped_eager(true, false, true, true, false, true)]
+#[case::replace_disjoint_remapped_deferred(true, true, true, true, false, true)]
+#[case::rewrite_after_drop_eager(false, false, false, true, false, false)]
+#[case::rewrite_after_drop_deferred(false, true, false, true, false, false)]
+fn test_create_index_removal_vs_rewrite(
+    #[case] is_rewrite_committed: bool,
+    #[case] is_deferred: bool,
+    #[case] is_disjoint_replacement: bool,
+    #[case] is_same_uuid: bool,
+    #[case] is_kept_uuid: bool,
+    #[case] expect_conflict: bool,
+) {
+    let target_uuid = Uuid::new_v4();
+    let rewritten_old_id = if is_same_uuid {
+        target_uuid
+    } else {
+        Uuid::new_v4()
+    };
+    let rewritten_new_id = if is_kept_uuid {
+        rewritten_old_id
+    } else {
+        Uuid::new_v4()
+    };
+    let make_index = |uuid, fragment_id| IndexMetadata {
+        uuid,
+        name: "id_idx".to_string(),
+        fields: vec![0],
+        covering_fields: vec![],
+        dataset_version: 1,
+        fragment_bitmap: Some(RoaringBitmap::from_iter([fragment_id])),
+        index_details: None,
+        index_version: 0,
+        created_at: None,
+        base_id: None,
+        files: None,
+        clustering_id: None,
+        metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
+    };
+    let frag_reuse_index = is_deferred.then(|| IndexMetadata {
+        uuid: Uuid::new_v4(),
+        name: FRAG_REUSE_INDEX_NAME.to_string(),
+        fields: vec![],
+        covering_fields: vec![],
+        dataset_version: 2,
+        fragment_bitmap: Some(RoaringBitmap::from_iter([2u32])),
+        index_details: None,
+        index_version: 0,
+        created_at: None,
+        base_id: None,
+        files: None,
+        clustering_id: None,
+        metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
+    });
+    let rewritten_indices = if is_same_uuid || (!is_deferred && is_rewrite_committed) {
+        vec![RewrittenIndex {
+            old_id: rewritten_old_id,
+            new_id: rewritten_new_id,
+            new_index_details: prost_types::Any::default(),
+            new_index_version: 0,
+            new_index_files: None,
+            new_minor_version: None,
+        }]
+    } else {
+        vec![]
+    };
+    let create_index_op = Operation::CreateIndex {
+        new_indices: if is_disjoint_replacement {
+            vec![make_index(Uuid::new_v4(), 9)]
+        } else {
+            vec![]
+        },
+        removed_indices: vec![make_index(target_uuid, 0)],
+    };
+    let rewrite_op = Operation::Rewrite {
+        groups: vec![RewriteGroup {
+            old_fragments: vec![Fragment::new(0), Fragment::new(1)],
+            new_fragments: vec![Fragment::new(2)],
+        }],
+        rewritten_indices,
+        frag_reuse_index,
+    };
+    let (current_op, committed_op) = if is_rewrite_committed {
+        (create_index_op, rewrite_op)
+    } else {
+        (rewrite_op, create_index_op)
+    };
+    let mut rebase = TransactionRebase {
+        row_history: None,
+        transaction: Transaction::new(1, current_op, None),
+        initial_fragments: HashMap::new(),
+        modified_fragment_ids: HashSet::new(),
+        affected_rows: None,
+        frag_reuse_base: None,
+        conflicting_mem_wal_compacted_sstables: Vec::new(),
+        current_lineage: None,
+        untagged_reuse: None,
+        current_live: None,
+        current_schema: None,
+        read_fragments: None,
+        read_schema: None,
+        reuse: Default::default(),
+        staged_replay: false,
+    };
+
+    let result = rebase.check_txn(&Transaction::new(1, committed_op, None), 2);
+    if expect_conflict {
+        assert!(
+            matches!(result, Err(Error::RetryableCommitConflict { .. })),
+            "expected retryable conflict, got {result:?}"
+        );
+        let message = result.unwrap_err().to_string();
+        assert!(
+            message.contains("preempted by concurrent transaction")
+                && message.contains("version 2"),
+            "unexpected conflict message: {message}"
+        );
+    } else {
+        assert!(
+            result.is_ok(),
+            "expected compatible transactions, got {result:?}"
+        );
+    }
 }

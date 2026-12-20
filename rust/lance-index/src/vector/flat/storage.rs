@@ -647,7 +647,7 @@ where
     #[inline]
     fn prefetch(&self, id: u32) {
         let vector = self.get_vector(id);
-        do_prefetch(vector.as_ptr_range())
+        do_prefetch(vector)
     }
 }
 

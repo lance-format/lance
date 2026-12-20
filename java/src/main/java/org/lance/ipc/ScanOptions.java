@@ -28,6 +28,25 @@ import java.util.UUID;
 
 /** Lance scan options. */
 public class ScanOptions {
+  /** Coverage required for an expression filter. See {@link Builder#scalarIndexPolicy}. */
+  public enum ScalarIndexPolicy {
+    /** Allow fallback scans, subject to the fast search setting. */
+    AUTO("auto"),
+    /** Require an exact index result on all selected fragments. */
+    REQUIRE_FULL("require_full");
+
+    private final String rustValue;
+
+    ScalarIndexPolicy(String rustValue) {
+      this.rustValue = rustValue;
+    }
+
+    /** Returns the name the Rust binding parses. */
+    public String toRustString() {
+      return rustValue;
+    }
+  }
+
   /** Whether a scan may read a B-tree index in key order to serve the column orderings. */
   public enum OrderedIndexMode {
     /** Always sort. */
@@ -76,6 +95,7 @@ public class ScanOptions {
   private final Optional<MaterializationStyle> lateMaterialization;
   private final Optional<List<ColumnOrdering>> columnOrderings;
   private final boolean useScalarIndex;
+  private final ScalarIndexPolicy scalarIndexPolicy;
   private final Optional<List<String>> ignoredScalarIndices;
   private final OrderedIndexMode orderedIndex;
   private final Optional<ByteBuffer> substraitAggregate;
@@ -279,6 +299,7 @@ public class ScanOptions {
         Optional.empty(),
         columnOrderings,
         useScalarIndex,
+        ScalarIndexPolicy.AUTO,
         Optional.empty(),
         OrderedIndexMode.AUTO,
         substraitAggregate,
@@ -314,6 +335,7 @@ public class ScanOptions {
       Optional<MaterializationStyle> lateMaterialization,
       Optional<List<ColumnOrdering>> columnOrderings,
       boolean useScalarIndex,
+      ScalarIndexPolicy scalarIndexPolicy,
       Optional<List<String>> ignoredScalarIndices,
       OrderedIndexMode orderedIndex,
       Optional<ByteBuffer> substraitAggregate,
@@ -371,6 +393,7 @@ public class ScanOptions {
     this.lateMaterialization = lateMaterialization;
     this.columnOrderings = columnOrderings;
     this.useScalarIndex = useScalarIndex;
+    this.scalarIndexPolicy = scalarIndexPolicy;
     ignoredScalarIndices.ifPresent(
         names -> {
           for (String name : names) {
@@ -611,6 +634,11 @@ public class ScanOptions {
     return useScalarIndex;
   }
 
+  /** Returns the scalar index coverage policy. */
+  public ScalarIndexPolicy getScalarIndexPolicy() {
+    return scalarIndexPolicy;
+  }
+
   /**
    * Get scalar index names ignored during expression-filter planning.
    *
@@ -708,6 +736,7 @@ public class ScanOptions {
         .add("lateMaterialization", lateMaterialization.orElse(null))
         .add("columnOrdering", columnOrderings)
         .add("useScalarIndex", useScalarIndex)
+        .add("scalarIndexPolicy", scalarIndexPolicy)
         .add("ignoredScalarIndices", ignoredScalarIndices.orElse(null))
         .add("orderedIndex", orderedIndex)
         .add("fastSearch", fastSearch)
@@ -747,6 +776,7 @@ public class ScanOptions {
     private Optional<MaterializationStyle> lateMaterialization = Optional.empty();
     private Optional<List<ColumnOrdering>> columnOrderings = Optional.empty();
     private boolean useScalarIndex = true;
+    private ScalarIndexPolicy scalarIndexPolicy = ScalarIndexPolicy.AUTO;
     private Optional<List<String>> ignoredScalarIndices = Optional.empty();
     private OrderedIndexMode orderedIndex = OrderedIndexMode.AUTO;
     private boolean fastSearch = false;
@@ -788,6 +818,7 @@ public class ScanOptions {
       this.lateMaterialization = options.getLateMaterialization();
       this.columnOrderings = options.getColumnOrderings();
       this.useScalarIndex = options.isUseScalarIndex();
+      this.scalarIndexPolicy = options.getScalarIndexPolicy();
       this.ignoredScalarIndices = options.getIgnoredScalarIndices();
       this.orderedIndex = options.getOrderedIndex();
       this.fastSearch = options.isFastSearch();
@@ -1111,6 +1142,21 @@ public class ScanOptions {
     }
 
     /**
+     * Set the scalar index coverage policy. The default is {@link ScalarIndexPolicy#AUTO}.
+     *
+     * <p>For example, {@code filter("id = 42").scalarIndexPolicy(ScalarIndexPolicy.REQUIRE_FULL)}
+     * fails planning if any selected fragment needs a fallback scan, recheck or overlay replay.
+     * Fetching matching rows can still be expensive. Requires an ordinary filtered V2 scan with
+     * scalar indices enabled. Searches, ordering, row masks, fragment slices, deleted-row inclusion
+     * and fast search are incompatible with this mode.
+     */
+    public Builder scalarIndexPolicy(ScalarIndexPolicy policy) {
+      this.scalarIndexPolicy =
+          Preconditions.checkNotNull(policy, "scalarIndexPolicy cannot be null");
+      return this;
+    }
+
+    /**
      * Ignore named scalar indices from expression-filter planning and ordered reads.
      *
      * <p>Other scalar indices remain eligible, and the original filter is still evaluated for rows
@@ -1278,6 +1324,7 @@ public class ScanOptions {
           lateMaterialization,
           columnOrderings,
           useScalarIndex,
+          scalarIndexPolicy,
           ignoredScalarIndices,
           orderedIndex,
           substraitAggregate,

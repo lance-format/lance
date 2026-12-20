@@ -50,6 +50,7 @@ use lance_table::io::commit::ManifestNamingScheme;
 use object_store::path::{Path, PathPart};
 use object_store::{Error as ObjectStoreError, ObjectStoreExt};
 
+use super::manifest::CreateTableMode;
 use super::marker::{MarkerFileError, put_marker_file_atomic};
 use super::query::query_request_for_analysis;
 use super::versions::{ExistingTableVersionResolve, TableDeleteEntry};
@@ -293,7 +294,7 @@ impl LanceNamespace for DirectoryNamespace {
             && !skip_manifest_for_root
         {
             match manifest_ns.table_exists(request.clone()).await {
-                Ok(()) => return Ok(()),
+                Ok(()) => return self.check_table_exists_version(&request).await,
                 Err(e) if manifest_feature_flags::is_incompatible_manifest_error(&e) => {
                     // An incompatible manifest must surface "please upgrade"
                     // rather than degrading to a directory-listing view.
@@ -337,7 +338,7 @@ impl LanceNamespace for DirectoryNamespace {
             .into());
         }
 
-        Ok(())
+        self.check_table_exists_version(&request).await
     }
 
     async fn drop_table(&self, request: DropTableRequest) -> Result<DropTableResponse> {
@@ -434,42 +435,83 @@ impl LanceNamespace for DirectoryNamespace {
 
         Self::validate_dir_only_properties(request.properties.as_ref(), "create_table")?;
 
+        let create_mode = CreateTableMode::parse(request.mode.as_deref())?;
         let table_name = Self::table_name_from_id(&request.id)?;
         let table_uri = self.table_full_uri(&table_name);
         let status = self.check_table_status(&table_name).await?;
         let (reader, _num_rows) =
             Self::ipc_reader_from_request_data(&request_data, "create_table")?;
 
-        if status.exists && self.table_has_actual_manifests(&table_name).await? {
+        // A deregistered table keeps its data at this location but stays hidden,
+        // so no create mode may claim it: `exist_ok` would report a table that
+        // cannot be loaded, and `overwrite` would replace the retained data.
+        if status.is_deregistered {
             return Err(NamespaceError::TableAlreadyExists {
-                message: table_name,
+                message: format!("{} (location holds a deregistered table)", table_name),
             }
             .into());
         }
+
+        let table_exists = status.exists && self.table_has_actual_manifests(&table_name).await?;
+        if table_exists {
+            match create_mode {
+                CreateTableMode::Create => {
+                    return Err(NamespaceError::TableAlreadyExists {
+                        message: table_name,
+                    }
+                    .into());
+                }
+                CreateTableMode::ExistOk => {
+                    let storage_options = self
+                        .get_storage_options_for_table(
+                            &table_uri,
+                            true,
+                            request.identity.as_deref(),
+                        )
+                        .await?;
+                    return Ok(CreateTableResponse {
+                        location: Some(table_uri),
+                        storage_options,
+                        ..Default::default()
+                    });
+                }
+                CreateTableMode::Overwrite => {}
+            }
+        }
+        let write_mode = if table_exists {
+            create_mode.write_mode()
+        } else {
+            WriteMode::Create
+        };
 
         let write_result = self
             .write_reader_to_table(
                 &table_uri,
                 None,
                 reader,
-                WriteMode::Create,
+                write_mode,
                 request.storage_options.clone(),
             )
             .await;
-        if let Err(err) = write_result {
-            if self.table_uri_has_actual_manifests(&table_uri).await? {
-                return Err(NamespaceError::TableAlreadyExists {
-                    message: table_name,
+        let dataset = match write_result {
+            Ok(dataset) => dataset,
+            Err(err) => {
+                if matches!(write_mode, WriteMode::Create)
+                    && self.table_uri_has_actual_manifests(&table_uri).await?
+                {
+                    return Err(NamespaceError::TableAlreadyExists {
+                        message: table_name,
+                    }
+                    .into());
                 }
-                .into());
+                return Err(err);
             }
-            return Err(err);
-        }
+        };
         let storage_options = self
             .get_storage_options_for_table(&table_uri, true, request.identity.as_deref())
             .await?;
         Ok(CreateTableResponse {
-            version: Some(1),
+            version: Some(dataset.version().version as i64),
             location: Some(table_uri),
             storage_options,
             properties: request.properties,
@@ -1614,12 +1656,50 @@ impl LanceNamespace for DirectoryNamespace {
     }
 
     async fn list_all_tables(&self, request: ListTablesRequest) -> Result<ListTablesResponse> {
-        // In dir-only mode there are no child namespaces, so all tables live in the
-        // root directory. This is equivalent to listing the root namespace.
-        let mut tables = self.list_directory_tables().await?;
-        tables = self
-            .filter_declared_tables(tables, request.include_declared.unwrap_or(true))
-            .await?;
+        let mode = self.table_discovery_mode;
+        let include_declared = request.include_declared.unwrap_or(true);
+
+        if mode.has_manifest() {
+            self.ensure_read_manifest().await?;
+        }
+
+        // Tables in child namespaces only exist in the manifest. Root tables come from
+        // the same sources `list_tables` uses for the root namespace.
+        let mut tables = Vec::new();
+        let mut manifest_root_locations = std::collections::HashSet::new();
+        if let Some(manifest_ns) = self.manifest_ns_for_read() {
+            for (id, location) in manifest_ns
+                .list_all_manifest_tables(include_declared)
+                .await?
+            {
+                if id.len() == 1 {
+                    if !mode.uses_manifest_for_root() {
+                        continue;
+                    }
+                    manifest_root_locations.insert(location);
+                }
+                tables.push(super::manifest::ManifestNamespace::str_object_id(&id));
+            }
+        }
+
+        if mode.has_directory_listing() {
+            let dir_tables = self
+                .filter_declared_tables(self.list_directory_tables().await?, include_declared)
+                .await?;
+            for table_name in dir_tables {
+                let full_location = format!("{}/{}.lance", self.root, table_name);
+                let relative_location = format!("{}.lance", table_name);
+                if !manifest_root_locations.contains(&full_location)
+                    && !manifest_root_locations.contains(&relative_location)
+                {
+                    // Encode the name like a manifest ID, so a root table `a$b` does
+                    // not collide with the table `b` in child namespace `a`.
+                    tables.push(super::manifest::ManifestNamespace::str_object_id(&[
+                        table_name,
+                    ]));
+                }
+            }
+        }
         let next_page_token =
             Self::apply_pagination(&mut tables, request.page_token, request.limit);
         let mut response = ListTablesResponse::new(tables);
@@ -2313,16 +2393,28 @@ impl LanceNamespace for DirectoryNamespace {
             .load_branch_dataset(&table_uri, branch, None, "create_table_tag")
             .await?;
 
-        dataset
+        if let Err(err) = dataset
             .tags()
             .create(&request.tag, request.version as u64)
             .await
-            .map_err(|e| match e {
-                Error::RefConflict { .. } => Error::from(NamespaceError::TableTagAlreadyExists {
-                    message: format!("tag '{}' for table at '{}'", request.tag, table_uri),
-                }),
+        {
+            // Publication can conflict with deletion even when the tag is absent.
+            return Err(match err {
+                Error::RefConflict { .. } if dataset.tags().get(&request.tag).await.is_ok() => {
+                    NamespaceError::TableTagAlreadyExists {
+                        message: format!(
+                            "tag '{}' for table at '{}': {err}",
+                            request.tag, table_uri
+                        ),
+                    }
+                    .into()
+                }
+                Error::RefNotFound { message } if branch.is_some() => {
+                    NamespaceError::ConcurrentModification { message }.into()
+                }
                 other => Self::map_tag_error(other, &request.tag, &table_uri),
-            })?;
+            });
+        }
 
         Ok(CreateTableTagResponse {
             transaction_id: None,
@@ -2424,35 +2516,52 @@ impl LanceNamespace for DirectoryNamespace {
         };
 
         let table_uri = self.resolve_table_location(&request.id).await?;
-        let mut dataset = self
+        let dataset = self
             .load_dataset(&table_uri, None, "create_table_branch")
             .await?;
-
-        dataset
-            .create_branch(
+        let missing_source = |err: Error| {
+            Error::from(NamespaceError::InvalidInput {
+                message: format!(
+                    "from_branch/from_version for branch '{}' refers to a source that does not exist: {err}",
+                    request.name
+                ),
+            })
+        };
+        // Before reservation a missing ref is the source. During completion
+        // it means another writer removed the destination we just reserved.
+        let reservation = match dataset
+            .reserve_branch(
                 &request.name,
                 (request.from_branch.as_deref(), from_version),
-                None,
             )
             .await
-            .map_err(|e| {
-                // Missing sources can be detected while reserving the branch name or cloning.
-                // Both phases must preserve the create API's InvalidInput response.
-                if matches!(
-                    e,
-                    lance_core::Error::DatasetNotFound { .. }
-                        | lance_core::Error::VersionNotFound { .. }
-                ) {
-                    NamespaceError::InvalidInput {
-                        message: format!(
-                            "from_branch/from_version for branch '{}' refers to a source that does not exist: {}",
-                            request.name, e
-                        ),
-                    }
-                    .into()
-                } else {
-                    Self::map_branch_error(e, &request.name, &table_uri)
+        {
+            Ok(reservation) => reservation,
+            Err(
+                err @ (Error::DatasetNotFound { .. }
+                | Error::VersionNotFound { .. }
+                | Error::RefNotFound { .. }),
+            ) => {
+                return Err(missing_source(err));
+            }
+            Err(Error::RefConflict { message })
+                if dataset.branches().get(&request.name).await.is_err() =>
+            {
+                return Err(NamespaceError::ConcurrentModification { message }.into());
+            }
+            Err(err) => return Err(Self::map_branch_error(err, &request.name, &table_uri)),
+        };
+        dataset
+            .complete_branch(reservation, None)
+            .await
+            .map_err(|err| match err {
+                Error::DatasetNotFound { .. } | Error::VersionNotFound { .. } => {
+                    missing_source(err)
                 }
+                Error::RefConflict { message } | Error::RefNotFound { message } => {
+                    NamespaceError::ConcurrentModification { message }.into()
+                }
+                other => Self::map_branch_error(other, &request.name, &table_uri),
             })?;
 
         Ok(CreateTableBranchResponse {

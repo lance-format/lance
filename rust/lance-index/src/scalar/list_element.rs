@@ -57,11 +57,11 @@
 
 use std::{collections::HashSet, ops::Bound, sync::Arc};
 
-use arrow::compute::{cast, concat, is_null, nullif, take};
+use arrow::compute::{cast, concat, nullif, take};
 use arrow::row::{RowConverter, SortField};
 use arrow_array::{
-    Array, ArrayRef, GenericListArray, OffsetSizeTrait, RecordBatch, StructArray, UInt32Array,
-    UInt64Array, cast::AsArray, new_null_array,
+    Array, ArrayRef, BooleanArray, GenericListArray, OffsetSizeTrait, RecordBatch, StructArray,
+    UInt32Array, UInt64Array, cast::AsArray, new_null_array,
 };
 use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef, SortOptions};
 use datafusion_common::{DataFusionError, ScalarValue, tree_node::TreeNode};
@@ -71,13 +71,15 @@ use datafusion_physical_expr::{PhysicalSortExpr, expressions::Column};
 use datafusion_physical_plan::{
     ExecutionPlan, sorts::sort::SortExec, stream::RecordBatchStreamAdapter,
 };
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt, future::Either, stream};
 use lance_core::{
     Error, ROW_ADDR, Result, cache::LanceCache, datatypes::LogicalType, deepsize::DeepSizeOf,
     utils::row_addr_remap::RowAddrRemap,
 };
 use lance_datafusion::udf::{ANY_ELEMENT, any_element_predicate, plan_element_predicate};
-use lance_datafusion_exec::exec::{LanceExecutionOptions, OneShotExec, execute_plan};
+use lance_datafusion_exec::exec::{
+    LanceExecutionOptions, OneShotExec, execute_plan, new_session_config,
+};
 use lance_derive::async_trait;
 use lance_index_core::remapping::{BatchRowIdRemapper, RowAddrTranslator};
 use lance_select::{NullableRowAddrSet, RowAddrTreeMap, RowSetOps};
@@ -528,65 +530,24 @@ fn training_schema() -> SchemaRef {
     ]))
 }
 
-/// Element positions (into the list's values) with their list's row, and the
-/// rows whose list is NULL.
-fn explode_offsets<O: OffsetSizeTrait>(
-    list: &GenericListArray<O>,
-) -> (UInt64Array, UInt32Array, UInt32Array) {
-    let offsets = list.value_offsets();
-    let mut elements = Vec::with_capacity(offsets[list.len()].as_usize() - offsets[0].as_usize());
-    let mut parents = Vec::with_capacity(elements.capacity());
-    let mut null_rows = Vec::new();
-    for row in 0..list.len() {
-        if list.is_null(row) {
-            null_rows.push(row as u32);
-            continue;
-        }
-        for element in offsets[row].as_usize()..offsets[row + 1].as_usize() {
-            elements.push(element as u64);
-            parents.push(row as u32);
-        }
-    }
-    (
-        UInt64Array::from(elements),
-        UInt32Array::from(parents),
-        UInt32Array::from(null_rows),
-    )
-}
-
-/// `(list<struct>, _rowaddr)` rows to `(encoded key, _rowaddr)` rows: one per
-/// element, plus a NULL key for each NULL list.
-fn explode_batch(batch: &RecordBatch, codec: &KeyCodec) -> Result<RecordBatch> {
-    let values = batch
-        .column_by_name(VALUE_COLUMN_NAME)
-        .unwrap_or_else(|| batch.column(0));
-    let row_addrs = batch
-        .column_by_name(ROW_ADDR)
-        .ok_or_else(|| Error::internal("list-element training data has no _rowaddr column"))?;
-    let (list_values, (elements, parents, null_rows)) = match values.data_type() {
-        DataType::List(_) => {
-            let list = values.as_list::<i32>();
-            (list.values().clone(), explode_offsets(list))
-        }
-        DataType::LargeList(_) => {
-            let list = values.as_list::<i64>();
-            (list.values().clone(), explode_offsets(list))
-        }
-        other => {
-            return Err(Error::invalid_input(format!(
-                "a list-element index needs a list<struct> column, got {other}"
-            )));
-        }
-    };
-    let structs: &StructArray = list_values
-        .as_struct_opt()
-        .ok_or_else(|| Error::invalid_input("a list-element index needs a list of structs"))?;
-    // A NULL element reads as NULL in every key.
-    let element_is_null = if structs.null_count() > 0 {
-        Some(take(&is_null(structs)?, &elements, None)?)
-    } else {
-        None
-    };
+/// Encode a bounded group of list elements, with a separate NULL key for
+/// each NULL list. A NULL element reads as NULL in every key field.
+fn encode_chunk(
+    structs: &StructArray,
+    row_addrs: &ArrayRef,
+    codec: &KeyCodec,
+    elements: UInt64Array,
+    parents: UInt32Array,
+    null_rows: UInt32Array,
+) -> Result<RecordBatch> {
+    let element_is_null = (structs.null_count() > 0).then(|| {
+        BooleanArray::from_iter(
+            elements
+                .values()
+                .iter()
+                .map(|&i| Some(structs.is_null(i as usize))),
+        )
+    });
     let key_columns = codec
         .fields
         .iter()
@@ -602,25 +563,119 @@ fn explode_batch(batch: &RecordBatch, codec: &KeyCodec) -> Result<RecordBatch> {
                 child = cast(&child, field.data_type())?;
             }
             if let Some(mask) = &element_is_null {
-                child = nullif(&child, mask.as_boolean())?;
+                child = nullif(&child, mask)?;
             }
             Ok(child)
         })
         .collect::<Result<Vec<_>>>()?;
     let keys = codec.encode_columns(&key_columns)?;
-    let null_keys = new_null_array(&DataType::Binary, null_rows.len());
-    let value = concat(&[keys.as_ref(), null_keys.as_ref()])?;
-    let addrs = concat(&[
-        take(row_addrs.as_ref(), &parents, None)?.as_ref(),
-        take(row_addrs.as_ref(), &null_rows, None)?.as_ref(),
-    ])?;
-    Ok(RecordBatch::try_new(training_schema(), vec![value, addrs])?)
+    let addrs = take(row_addrs.as_ref(), &parents, None)?;
+    let (keys, addrs) = if null_rows.is_empty() {
+        (keys, addrs)
+    } else {
+        (
+            concat(&[
+                keys.as_ref(),
+                new_null_array(&DataType::Binary, null_rows.len()).as_ref(),
+            ])?,
+            concat(&[
+                addrs.as_ref(),
+                take(row_addrs.as_ref(), &null_rows, None)?.as_ref(),
+            ])?,
+        )
+    };
+    Ok(RecordBatch::try_new(training_schema(), vec![keys, addrs])?)
 }
 
-fn explode_stream(data: SendableRecordBatchStream, codec: KeyCodec) -> SendableRecordBatchStream {
-    let stream =
-        data.map(move |batch| explode_batch(&batch?, &codec).map_err(DataFusionError::from));
-    Box::pin(RecordBatchStreamAdapter::new(training_schema(), stream))
+/// Bound work in *expanded* rows, even when a single list crosses a chunk
+/// boundary. Keep the source list (not all of its encoded keys) across polls.
+fn explode_chunks<O: OffsetSizeTrait>(
+    list: GenericListArray<O>,
+    row_addrs: ArrayRef,
+    codec: KeyCodec,
+    max_rows: usize,
+) -> Result<impl Iterator<Item = datafusion_common::Result<RecordBatch>>> {
+    let structs = list
+        .values()
+        .as_struct_opt()
+        .ok_or_else(|| Error::invalid_input("a list-element index needs a list of structs"))?
+        .clone();
+    let mut row = 0;
+    let mut child = list.value_offsets()[0].as_usize();
+    Ok(std::iter::from_fn(move || {
+        let offsets = list.value_offsets();
+        let mut elements = Vec::new();
+        let mut parents = Vec::new();
+        let mut null_rows = Vec::new();
+        while row < list.len() && elements.len() + null_rows.len() < max_rows {
+            let end = offsets[row + 1].as_usize();
+            if list.is_null(row) {
+                null_rows.push(row as u32);
+                child = end; // A NULL list can hold masked physical children.
+            } else {
+                let n = (max_rows - elements.len() - null_rows.len()).min(end - child);
+                elements.extend((child as u64)..((child + n) as u64));
+                parents.extend(std::iter::repeat_n(row as u32, n));
+                child += n;
+            }
+            if child == end {
+                row += 1;
+            }
+        }
+        if elements.is_empty() && null_rows.is_empty() {
+            return None;
+        }
+        Some(
+            encode_chunk(
+                &structs,
+                &row_addrs,
+                &codec,
+                elements.into(),
+                parents.into(),
+                null_rows.into(),
+            )
+            .map_err(DataFusionError::from),
+        )
+    }))
+}
+
+fn explode_stream(
+    data: SendableRecordBatchStream,
+    codec: KeyCodec,
+    max_rows: usize,
+) -> SendableRecordBatchStream {
+    let batches = data
+        .map(move |batch| {
+            let batch = batch?;
+            let values = batch
+                .column_by_name(VALUE_COLUMN_NAME)
+                .unwrap_or_else(|| batch.column(0));
+            let addrs = batch.column_by_name(ROW_ADDR).ok_or_else(|| {
+                Error::internal("list-element training data has no _rowaddr column")
+            })?;
+            let chunks = match values.data_type() {
+                DataType::List(_) => Either::Left(stream::iter(explode_chunks(
+                    values.as_list::<i32>().clone(),
+                    addrs.clone(),
+                    codec.clone(),
+                    max_rows,
+                )?)),
+                DataType::LargeList(_) => Either::Right(stream::iter(explode_chunks(
+                    values.as_list::<i64>().clone(),
+                    addrs.clone(),
+                    codec.clone(),
+                    max_rows,
+                )?)),
+                other => {
+                    return Err(DataFusionError::from(Error::invalid_input(format!(
+                        "a list-element index needs a list<struct> column, got {other}"
+                    ))));
+                }
+            };
+            Ok(chunks)
+        })
+        .try_flatten();
+    Box::pin(RecordBatchStreamAdapter::new(training_schema(), batches))
 }
 
 /// Sort the exploded rows by key, nulls first, spilling as needed: the B-tree
@@ -632,8 +687,17 @@ fn explode_stream(data: SendableRecordBatchStream, codec: KeyCodec) -> SendableR
 // TODO: size the pool for the exploded rows. A prototype build over 100M
 // elements exhausted the default pool while merging spills and needed
 // `LANCE_MEM_POOL_SIZE=8GiB`.
-async fn sort_by_key(data: SendableRecordBatchStream) -> Result<SendableRecordBatchStream> {
-    let input = Arc::new(OneShotExec::new(data));
+async fn sort_by_key(
+    data: SendableRecordBatchStream,
+    codec: KeyCodec,
+) -> Result<SendableRecordBatchStream> {
+    let mut options = LanceExecutionOptions {
+        use_spilling: true,
+        ..Default::default()
+    };
+    let max_rows = new_session_config(&options).batch_size();
+    options.batch_size = Some(max_rows);
+    let input = Arc::new(OneShotExec::new(explode_stream(data, codec, max_rows)));
     let value_idx = input.schema().index_of(VALUE_COLUMN_NAME)?;
     let sort_expr = PhysicalSortExpr {
         expr: Arc::new(Column::new(VALUE_COLUMN_NAME, value_idx)),
@@ -643,13 +707,7 @@ async fn sort_by_key(data: SendableRecordBatchStream) -> Result<SendableRecordBa
         },
     };
     let plan: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new([sort_expr].into(), input));
-    execute_plan(
-        plan,
-        LanceExecutionOptions {
-            use_spilling: true,
-            ..Default::default()
-        },
-    )
+    execute_plan(plan, options)
 }
 
 /// The types the key fields `keys` of the elements of `list_type` are encoded
@@ -1153,7 +1211,7 @@ impl ScalarIndex for ListElementIndex {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
-        let new_data = sort_by_key(explode_stream(new_data, self.codec.clone())).await?;
+        let new_data = sort_by_key(new_data, self.codec.clone()).await?;
         let target = self
             .target
             .update(new_data, dest_store, old_data_filter)
@@ -1270,7 +1328,7 @@ impl BasicTrainer for ListElementIndexPlugin {
         let request = (request as Box<dyn std::any::Any>)
             .downcast::<ListElementTrainingRequest>()
             .map_err(|_| Error::internal("list-element training got a foreign request"))?;
-        let sorted = sort_by_key(explode_stream(data, request.codec.clone())).await?;
+        let sorted = sort_by_key(data, request.codec.clone()).await?;
         let target_request = BTreeIndexPlugin.new_training_request(
             &Self::btree_params(&request.params),
             &Field::new(VALUE_COLUMN_NAME, DataType::Binary, true),
@@ -1603,6 +1661,104 @@ mod tests {
 
     fn person(c: f32) -> Option<Det> {
         Some((Some("person"), Some(c)))
+    }
+
+    #[rstest]
+    #[case::list(false)]
+    #[case::large_list(true)]
+    #[tokio::test]
+    async fn test_expansion_bounds_rows_and_preserves_keys(#[case] large: bool) {
+        // A sliced array, an empty list, a NULL list with masked children,
+        // and one list spanning multiple output batches.
+        let values = list(&[
+            Some(vec![person(1.0)]),
+            Some(vec![]),
+            Some(vec![car(0.5), car(0.5)]),
+            Some(vec![
+                car(0.95),
+                None,
+                car(0.95),
+                person(0.5),
+                car(0.95),
+                None,
+                car(0.95),
+            ]),
+            None,
+        ]);
+        let lists = values.as_list::<i32>();
+        let nulls = Some(NullBuffer::from(vec![true, true, false, true, false]));
+        let item = Arc::new(Field::new("item", DataType::Struct(det_fields()), true));
+        let values: ArrayRef = if large {
+            Arc::new(GenericListArray::<i64>::new(
+                item,
+                OffsetBuffer::from_lengths([1, 0, 2, 7, 0]),
+                lists.values().clone(),
+                nulls,
+            ))
+        } else {
+            Arc::new(ListArray::new(
+                item,
+                lists.offsets().clone(),
+                lists.values().clone(),
+                nulls,
+            ))
+        };
+        let values = values.slice(1, 4);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(VALUE_COLUMN_NAME, values.data_type().clone(), true),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![values, Arc::new(UInt64Array::from(vec![60, 20, 80, 40]))],
+        )
+        .unwrap();
+        let data = Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream::iter([Ok(batch)]),
+        ));
+        let mut batches = explode_stream(data, codec(), 3);
+        let mut actual = vec![];
+        while let Some(batch) = batches.next().await {
+            let batch = batch.unwrap();
+            assert!(
+                (1..=3).contains(&batch.num_rows()),
+                "expanded {} rows",
+                batch.num_rows()
+            );
+            let keys = batch.column(0).as_binary::<i32>();
+            let parents = batch
+                .column(1)
+                .as_primitive::<arrow_array::types::UInt64Type>();
+            actual.extend(
+                keys.iter()
+                    .zip(parents.values())
+                    .map(|(key, &row)| (row, key.map(|v| v.to_vec()))),
+            );
+        }
+        let encode = |label: Option<&str>, score: Option<f32>| {
+            Some(
+                codec()
+                    .encode_tuple(&[
+                        ScalarValue::Utf8(label.map(str::to_string)),
+                        ScalarValue::Float32(score),
+                    ])
+                    .unwrap(),
+            )
+        };
+        let mut expected = vec![
+            (20, None),
+            (40, None),
+            (80, encode(Some("person"), Some(0.5))),
+        ];
+        expected.extend(std::iter::repeat_n(
+            (80, encode(Some("car"), Some(0.95))),
+            4,
+        ));
+        expected.extend(std::iter::repeat_n((80, encode(None, None)), 2));
+        expected.sort();
+        actual.sort();
+        assert_eq!(actual, expected);
     }
 
     /// Row i has row address i.

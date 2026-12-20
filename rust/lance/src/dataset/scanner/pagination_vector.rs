@@ -48,7 +48,7 @@ use lance_index::vector::canonical::{
 };
 use lance_index::vector::{DIST_COL, Query, VectorIndex};
 use lance_linalg::distance::MetricType;
-use lance_select::RowAddrMask;
+use lance_select::{MaskDomain, RowAddrMask};
 use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 
@@ -62,7 +62,7 @@ use crate::index::vector::utils::{
     default_distance_type_for, get_vector_type, validate_distance_type_for,
 };
 use crate::index::visibility::IndexVisibility;
-use crate::io::exec::utils::{IndexMetrics, prefilter_mask_future};
+use crate::io::exec::utils::{IndexMetrics, source_mask_in_domain};
 use crate::io::exec::{
     AddRowOffsetExec, FilterPlan as ExprFilterPlan, LanceFilterExec, Planner, RowAddrMaskFilterExec,
 };
@@ -1535,6 +1535,18 @@ impl Scanner {
                             ),
                         }));
                     }
+                    // Cursors, ranking and hydration here are keyed by row id,
+                    // so a segment that reports row addresses would page the
+                    // wrong rows. Address-domain vector segments only exist
+                    // behind an experimental opt-in for now.
+                    if seg_meta.results_are_row_addrs() {
+                        return Err(pagination_err(PaginationError::Unsupported {
+                            reason: format!(
+                                "vector search cursor pagination does not support row-address-domain index segment {}",
+                                seg_meta.uuid
+                            ),
+                        }));
+                    }
                     let centroids = index.ivf_model().centroids_array().ok_or_else(|| {
                         pagination_err(PaginationError::Unsupported {
                             reason: "vector search cursor pagination requires IVF v2 centroids"
@@ -1723,7 +1735,7 @@ impl Scanner {
         }
 
         // 2. Plan scalar filter once via Lance's internal `prefilter_source` +
-        //    `prefilter_mask_future` (direct `ScalarIndexExec` fast path, no 100k row-ID scan).
+        //    `source_mask_in_domain` (direct `ScalarIndexExec` fast path, no 100k row-ID scan).
         let filter_plan = base_scanner
             .create_filter_plan(base_scanner.use_scalar_index, None, None)
             .await?;
@@ -1747,13 +1759,14 @@ impl Scanner {
             let prefilter_src = base_scanner
                 .prefilter_source(&filter_plan.expr_filter_plan, all_indexed_frags)
                 .await?;
-            let shared_filter_mask: Option<Arc<RowAddrMask>> = match prefilter_mask_future(
+            // Every accepted segment is in the row-id domain.
+            let shared_filter_mask: Option<Arc<RowAddrMask>> = match source_mask_in_domain(
                 context.clone(),
                 0,
                 &prefilter_src,
-                None,
                 &metrics_set,
                 self.dataset.clone(),
+                MaskDomain::RowId,
             )? {
                 Some(fut) => Some(fut.await?),
                 None => None,
@@ -1768,6 +1781,8 @@ impl Scanner {
                     self.dataset.clone(),
                     std::slice::from_ref(&seg.metadata),
                     filter_fut,
+                    // Every accepted segment is in the row-id domain.
+                    false,
                 );
                 if let Some(ref block) = overlay_block {
                     pf = pf.with_overlay_block(block.clone());
@@ -2821,6 +2836,65 @@ mod tests {
                 PaginationError::Unsupported { .. }
             ))
         ));
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn row_addr_domain_segments_are_rejected(#[values(false, true)] row_addr_domain: bool) {
+        init_test_clock();
+        let dir = tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let dim = 16;
+        let batch = make_vector_batch(0, 128, dim, 16, None);
+        let schema = batch.schema();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            uri,
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        if row_addr_domain {
+            ds.update_config([(
+                crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+                "true",
+            )])
+            .await
+            .unwrap();
+        }
+        let params = VectorIndexParams::ivf_flat(2, MetricType::L2);
+        ds.create_index(&["vec"], IndexType::Vector, None, &params, true)
+            .await
+            .unwrap();
+
+        let query = Float32Array::from(vec![0.1_f32; dim]);
+        let mut s = ds.scan();
+        s.nearest("vec", &query, 10).unwrap();
+        s.paginate(PageRequest::new(NonZeroUsize::new(10).unwrap()));
+        let res = s
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await;
+        if row_addr_domain {
+            assert!(matches!(
+                res,
+                Err(MetadataExecutionError::Pagination(
+                    PaginationError::Unsupported { .. }
+                ))
+            ));
+        } else {
+            let rows: usize = res
+                .unwrap()
+                .try_collect::<Vec<RecordBatch>>()
+                .await
+                .unwrap()
+                .iter()
+                .map(|b| b.num_rows())
+                .sum();
+            assert_eq!(rows, 10);
+        }
     }
 
     #[tokio::test]

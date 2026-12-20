@@ -160,6 +160,7 @@ use super::vector::ivf::{
     IVFIndex as LegacyIvfIndex, VectorSegmentCompatibility, check_legacy_segment_readable,
     optimize_vector_indices, select_steady_state_rebalance, vector_segment_compatibility,
 };
+use super::vector::vector_index_version_for;
 use super::vector::{
     LogicalVectorIndex, VectorIndexParams, build_vector_model_segment, fresh_vector_segment_params,
 };
@@ -1350,7 +1351,9 @@ async fn train_model_segment(
             params,
             built.target_partition_size,
         ))),
-        index_version: params.index_type().version(),
+        // A freshly trained model segment is built from the dataset the way
+        // any new index is, so it is labelled the same way.
+        index_version: vector_index_version_for(dataset, params.index_type(), params) as i32,
         created_at: Some(Utc::now()),
         base_id: None,
         files: Some(built.files),
@@ -3224,7 +3227,6 @@ mod tests {
         publish(first).await.unwrap();
     }
 
-    #[cfg(debug_assertions)]
     #[rstest::rstest]
     #[case::recorded(true)]
     #[case::legacy(false)]
@@ -3402,7 +3404,6 @@ mod tests {
         assert_srid_zonemap_null_ids(&published, &expected).await;
     }
 
-    #[cfg(debug_assertions)]
     #[rstest::rstest]
     #[case::attached(false)]
     #[case::detached(true)]
@@ -3502,7 +3503,6 @@ mod tests {
         assert_srid_index_ids(&valid, index_type, "value IS NULL", &expected).await;
     }
 
-    #[cfg(debug_assertions)]
     #[rstest::rstest]
     #[case::separate_destination(101)]
     #[case::shared_destination(52)]
@@ -3627,7 +3627,6 @@ mod tests {
         assert_srid_index_ids(&published, index_type, "value IS NOT NULL", &non_nulls).await;
     }
 
-    #[cfg(debug_assertions)]
     #[rstest::rstest]
     #[case::index_dropped(true, false)]
     #[case::compacted_again(false, false)]
@@ -3758,12 +3757,10 @@ mod tests {
         }
     }
 
-    #[cfg(debug_assertions)]
     async fn assert_srid_zonemap_null_ids(dataset: &Dataset, expected: &[i32]) {
         assert_srid_index_ids(dataset, IndexType::ZoneMap, "value IS NULL", expected).await;
     }
 
-    #[cfg(debug_assertions)]
     #[rstest::rstest]
     #[case::zonemap(IndexType::ZoneMap)]
     #[case::bloomfilter(IndexType::BloomFilter)]
@@ -3895,7 +3892,6 @@ mod tests {
         .unwrap()
     }
 
-    #[cfg(debug_assertions)]
     async fn remove_staged_coverage_receipt(dataset: &Dataset, segment: &IndexMetadata) {
         let proof = dataset
             .indice_files_dir(segment)
@@ -3911,7 +3907,6 @@ mod tests {
             .unwrap();
     }
 
-    #[cfg(debug_assertions)]
     #[rstest::rstest]
     #[case::zonemap_after_compact(IndexType::ZoneMap, true, false, true)]
     #[case::btree_after_compact(IndexType::BTree, true, false, true)]
@@ -4296,7 +4291,6 @@ mod tests {
             ))
             .await;
 
-        #[cfg_attr(not(debug_assertions), allow(unused_variables, unused_mut))]
         let mut after_publish = match raw_result {
             Ok(published) => {
                 assert_full_scan_parity(&published).await;
@@ -4337,93 +4331,89 @@ mod tests {
             }
         };
 
-        #[cfg(debug_assertions)]
-        {
-            let fresh = CreateIndexBuilder::new(
-                &mut after_publish,
-                &["value"],
-                IndexType::BTree,
-                &btree_params,
-            )
-            .name(SCALAR_INDEX.into())
-            .replace(true)
-            .fragments(vec![2, 3])
-            .execute_uncommitted()
-            .await
-            .unwrap();
+        let fresh = CreateIndexBuilder::new(
+            &mut after_publish,
+            &["value"],
+            IndexType::BTree,
+            &btree_params,
+        )
+        .name(SCALAR_INDEX.into())
+        .replace(true)
+        .fragments(vec![2, 3])
+        .execute_uncommitted()
+        .await
+        .unwrap();
 
-            compact_files(
-                &mut after_publish,
-                CompactionOptions {
-                    target_rows_per_fragment: 100,
-                    excluded_fragment_ids: [0, 1].into_iter().collect(),
-                    defer_index_remap: true,
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .unwrap();
-            let live = after_publish.fragment_bitmap().as_ref().clone();
-            let kept_live = RoaringBitmap::from_iter([0, 1]);
-            let compacted = &live - &kept_live;
-            assert_eq!(compacted.len(), 1);
-            assert!(kept_live.is_subset(&live));
+        compact_files(
+            &mut after_publish,
+            CompactionOptions {
+                target_rows_per_fragment: 100,
+                excluded_fragment_ids: [0, 1].into_iter().collect(),
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let live = after_publish.fragment_bitmap().as_ref().clone();
+        let kept_live = RoaringBitmap::from_iter([0, 1]);
+        let compacted = &live - &kept_live;
+        assert_eq!(compacted.len(), 1);
+        assert!(kept_live.is_subset(&live));
 
-            let existing = segments(&after_publish, SCALAR_INDEX).await;
-            let v0_inputs = if existing.is_empty() {
-                match after_publish
-                    .merge_existing_index_segments(vec![merged, fresh.clone()])
-                    .await
-                {
-                    Ok(remerged) => {
-                        assert!(!remerged.fragment_bitmap.as_ref().unwrap().contains(1));
-                        (vec![remerged], vec![])
-                    }
-                    Err(err) => {
-                        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
-                        let valid = after_publish
-                            .merge_existing_index_segments(vec![fresh])
-                            .await
-                            .unwrap();
-                        (vec![valid], vec![])
-                    }
+        let existing = segments(&after_publish, SCALAR_INDEX).await;
+        let v0_inputs = if existing.is_empty() {
+            match after_publish
+                .merge_existing_index_segments(vec![merged, fresh.clone()])
+                .await
+            {
+                Ok(remerged) => {
+                    assert!(!remerged.fragment_bitmap.as_ref().unwrap().contains(1));
+                    (vec![remerged], vec![])
                 }
-            } else {
-                let mut inputs = existing.clone();
-                inputs.push(fresh);
-                let remerged = after_publish
-                    .merge_existing_index_segments(inputs)
-                    .await
-                    .unwrap();
-                assert!(!remerged.fragment_bitmap.as_ref().unwrap().contains(1));
-                assert_eq!(remerged.fragment_bitmap.as_ref(), Some(&compacted));
-                (vec![remerged], existing)
-            };
-
-            let v0_published = CommitBuilder::new(Arc::new(after_publish.clone()))
-                .execute(Transaction::new(
-                    after_publish.version_id(),
-                    Operation::CreateIndex {
-                        new_indices: v0_inputs.0,
-                        removed_indices: v0_inputs.1,
-                    },
-                    None,
-                ))
+                Err(err) => {
+                    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+                    let valid = after_publish
+                        .merge_existing_index_segments(vec![fresh])
+                        .await
+                        .unwrap();
+                    (vec![valid], vec![])
+                }
+            }
+        } else {
+            let mut inputs = existing.clone();
+            inputs.push(fresh);
+            let remerged = after_publish
+                .merge_existing_index_segments(inputs)
                 .await
                 .unwrap();
-            assert!(!coverage(&segments(&v0_published, SCALAR_INDEX).await).contains(1));
-            assert_eq!(
-                coverage(&segments(&v0_published, SCALAR_INDEX).await),
-                compacted
-            );
-            assert_srid_index_ids(&v0_published, IndexType::BTree, "value = 53", &[53]).await;
-            assert_srid_index_ids(&v0_published, IndexType::BTree, "value = 555", &[]).await;
-            assert_full_scan_parity(&v0_published).await;
-        }
+            assert!(!remerged.fragment_bitmap.as_ref().unwrap().contains(1));
+            assert_eq!(remerged.fragment_bitmap.as_ref(), Some(&compacted));
+            (vec![remerged], existing)
+        };
+
+        let v0_published = CommitBuilder::new(Arc::new(after_publish.clone()))
+            .execute(Transaction::new(
+                after_publish.version_id(),
+                Operation::CreateIndex {
+                    new_indices: v0_inputs.0,
+                    removed_indices: v0_inputs.1,
+                },
+                None,
+            ))
+            .await
+            .unwrap();
+        assert!(!coverage(&segments(&v0_published, SCALAR_INDEX).await).contains(1));
+        assert_eq!(
+            coverage(&segments(&v0_published, SCALAR_INDEX).await),
+            compacted
+        );
+        assert_srid_index_ids(&v0_published, IndexType::BTree, "value = 53", &[53]).await;
+        assert_srid_index_ids(&v0_published, IndexType::BTree, "value = 555", &[]).await;
+        assert_full_scan_parity(&v0_published).await;
     }
 
-    #[cfg(debug_assertions)]
     #[rstest::rstest]
     #[case::attached_restore(false, false, false)]
     #[case::attached_restore_with_receipt(false, true, false)]
@@ -4588,6 +4578,68 @@ mod tests {
             let mut ids = batch["id"].as_primitive::<Int32Type>().values().to_vec();
             ids.sort_unstable();
             assert_eq!(ids, expected);
+        }
+    }
+
+    /// A merge stamps its oldest input's version but can hold values written
+    /// after it. Merged again on that version, it must not be certified as
+    /// built there: a restore to that version would then serve the newer values.
+    #[rstest::rstest]
+    #[case::without_record(true)]
+    #[case::with_record(false)]
+    #[tokio::test]
+    async fn test_remerge_on_oldest_input_version_is_not_certified(#[case] delete_record: bool) {
+        let dir = TempStrDir::default();
+        let mut dataset = write_dataset(dir.as_str(), 100, 50).await;
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+        let first = CreateIndexBuilder::new(&mut dataset, &["value"], IndexType::BTree, &params)
+            .fragments(vec![0])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let base = dataset.clone();
+        let mut later = rewrite_values(dataset, dir.as_str(), 1, &[3], &[Some(555)]).await;
+        let new = CreateIndexBuilder::new(&mut later, &["value"], IndexType::BTree, &params)
+            .fragments(vec![1])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let merged = later
+            .merge_existing_index_segments(vec![first, new])
+            .await
+            .unwrap();
+        assert_eq!(merged.dataset_version, base.version_id());
+        if delete_record {
+            // Older writers did not record the merge's build snapshot.
+            let proof = later
+                .indice_files_dir(&merged)
+                .unwrap()
+                .join(merged.uuid.to_string())
+                .join(super::super::provenance::STAGED_COVERAGE_FILE);
+            later
+                .object_store_for_index(&merged)
+                .await
+                .unwrap()
+                .delete(&proof)
+                .await
+                .unwrap();
+        }
+
+        let remerged = base
+            .merge_existing_index_segments(vec![merged])
+            .await
+            .unwrap();
+        let mut restored = base.clone();
+        restored.restore().await.unwrap();
+        match restored
+            .commit_existing_index_segments(SCALAR_INDEX, "value", vec![remerged])
+            .await
+        {
+            Err(error) => assert!(error.to_string().contains("unverified coverage"), "{error}"),
+            Ok(()) => {
+                assert_eq!(ids_where(&restored, "value = 53").await, vec![53]);
+                assert!(ids_where(&restored, "value = 555").await.is_empty());
+            }
         }
     }
 

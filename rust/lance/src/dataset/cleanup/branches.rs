@@ -5,7 +5,7 @@
 
 use super::expiry::VersionExpiry;
 use super::inspection::{
-    ManifestBudget, is_removed_detached_version, needs_full_index_metadata, read_listed_manifest,
+    ManifestBudget, is_removed_detached_version, is_tagged_frag_reuse_index, read_listed_manifest,
 };
 use super::locations::remove_prefix;
 use super::{CleanupAction, CleanupInspection, CleanupOperation, CleanupTask, DeleteExecution};
@@ -318,7 +318,7 @@ impl<'a> CleanupTask<'a> {
         let mut branch_parent_map_ids: Vec<String> = Vec::new();
         let mut fri_unresolvable = false;
         for entry in indexes.iter() {
-            if needs_full_index_metadata(&entry.summary) {
+            if is_tagged_frag_reuse_index(&entry.summary) {
                 let index = entry.metadata.as_ref().ok_or_else(|| {
                     Error::internal(format!(
                         "selective index read did not decode fragment reuse entry {}",

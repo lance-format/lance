@@ -6964,3 +6964,746 @@ async fn test_compaction_reads_inline_blob_payloads_in_batches(#[case] managed: 
         assert_eq!(value.unwrap(), payload(row).as_slice());
     }
 }
+
+use crate::dataset::transaction::UpdateMode;
+use crate::dataset::write::merge_insert::MergeStats;
+use crate::dataset::{
+    MergeInsertBuilder, MergeInsertJob, Session, WhenMatched, WhenNotMatched, WriteDestination,
+    prepare_blob_descriptors_for_target,
+};
+use crate::index::DatasetIndexExt;
+use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
+use lance_index::{IndexType, scalar::ScalarIndexParams};
+use lance_io::object_store::providers::{local::FileStoreProvider, memory::MemoryStoreProvider};
+use lance_table_runtime::session::UnregisteredExternalBlobPolicy;
+use object_store::{
+    ObjectStore as DynOs, list::PaginatedListStore, path::Path as OsPath, prefix::PrefixStore,
+};
+
+#[derive(Clone, Copy, Debug)]
+enum BlobAt {
+    Top,
+    Struct,
+    ListItem,
+}
+
+impl BlobAt {
+    fn col(self) -> &'static str {
+        match self {
+            Self::Top => "blob",
+            Self::Struct => "meta",
+            Self::ListItem => "items",
+        }
+    }
+
+    fn place(self, field: Field, col: ArrayRef) -> (Field, ArrayRef) {
+        let (rows, f, name) = (col.len(), Arc::new(field), self.col());
+        match self {
+            Self::Top => (f.as_ref().clone(), col),
+            Self::Struct => {
+                let fs: arrow_schema::Fields = vec![f].into();
+                let s = Arc::new(StructArray::new(fs.clone(), vec![col], None));
+                (Field::new(name, DataType::Struct(fs), true), s)
+            }
+            Self::ListItem => {
+                let off = OffsetBuffer::from_lengths(vec![1; rows]);
+                let l = Arc::new(arrow_array::ListArray::new(f.clone(), off, col, None));
+                (Field::new(name, DataType::List(f), true), l)
+            }
+        }
+    }
+
+    fn values(self, col: &ArrayRef) -> ArrayRef {
+        match self {
+            Self::Top => Arc::clone(col),
+            Self::Struct => Arc::clone(&col.as_struct()["blob"]),
+            Self::ListItem => Arc::clone(col.as_list::<i32>().values()),
+        }
+    }
+}
+
+struct FnWrapper<F>(F);
+impl<F> std::fmt::Debug for FnWrapper<F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FnWrapper")
+    }
+}
+impl<F: Fn(Arc<dyn DynOs>) -> Arc<dyn DynOs> + Send + Sync> WrappingObjectStore for FnWrapper<F> {
+    fn wrap(&self, _: &str, o: Arc<dyn DynOs>) -> Arc<dyn DynOs> {
+        (self.0)(o)
+    }
+    fn wrap_paginated(
+        &self,
+        _: &str,
+        _: Arc<dyn PaginatedListStore>,
+    ) -> Option<Arc<dyn PaginatedListStore>> {
+        None
+    }
+}
+
+fn assert_err<T: std::fmt::Debug>(res: Result<T>, needle: &str) {
+    let err = res.unwrap_err().to_string();
+    assert!(err.contains(needle), "expected {needle:?} in {err}");
+}
+
+fn blob_batch(ids: &[i32], f: Field, c: ArrayRef, managed: bool) -> RecordBatch {
+    let fs = vec![Field::new("id", DataType::Int32, false), f];
+    let s = if managed {
+        managed_blob_schema(fs)
+    } else {
+        Schema::new(fs)
+    };
+    let id_col: ArrayRef = Arc::new(Int32Array::from(ids.to_vec()));
+    RecordBatch::try_new(Arc::new(s), vec![id_col, c]).unwrap()
+}
+
+fn put_blob(dir: &str, name: &str, bytes: &[u8]) {
+    let d = std::path::Path::new(dir).join("_blobs");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join(name), bytes).unwrap();
+}
+
+fn with_bases(bases: &[(u32, &str)]) -> WriteParams {
+    let b = bases
+        .iter()
+        .map(|&(id, p)| BasePath::new(id, p.into(), None, false))
+        .collect();
+    WriteParams {
+        initial_bases: Some(b),
+        ..Default::default()
+    }
+}
+
+async fn try_write(
+    dest: impl Into<WriteDestination<'_>>,
+    batch: RecordBatch,
+    mut p: WriteParams,
+) -> Result<Dataset> {
+    p.data_storage_version = Some(LanceFileVersion::V2_2);
+    let s = batch.schema();
+    Dataset::write(RecordBatchIterator::new([Ok(batch)], s), dest, Some(p)).await
+}
+
+async fn write_v2(uri: &str, batch: RecordBatch, p: WriteParams) -> Dataset {
+    try_write(uri, batch, p).await.unwrap()
+}
+
+async fn try_append(ds: Dataset, batch: RecordBatch, mut p: WriteParams) -> Result<Dataset> {
+    p.mode = WriteMode::Append;
+    try_write(Arc::new(ds), batch, p).await
+}
+
+async fn scan_descs(ds: &Dataset) -> RecordBatch {
+    let mut scan = ds.scan();
+    scan.with_row_address();
+    scan.try_into_batch().await.unwrap()
+}
+
+fn prep_batch(ids: &[i32], at: BlobAt, descs: Vec<BlobDescriptor>) -> RecordBatch {
+    let mut b = BlobDescriptorArrayBuilder::new("blob");
+    descs.into_iter().for_each(|d| b.push(d).unwrap());
+    let (f, c) = b.finish().unwrap().into_parts();
+    let (f, c) = at.place(f, c);
+    blob_batch(ids, f, c, true)
+}
+
+fn prep_same(base_id: Option<u32>) -> RecordBatch {
+    let d = BlobDescriptor::Managed {
+        base_id,
+        uri: "_blobs/same.blob".into(),
+        offset: 0,
+        size: 6,
+    };
+    prep_batch(&[1], BlobAt::Top, vec![d])
+}
+
+async fn seed_table(dir: &str, complete: bool, at: BlobAt, other: bool, p: WriteParams) -> Dataset {
+    let (f, c) = if complete {
+        let v = vec![Some(b"seed".to_vec()); 2];
+        let a = complete_blob_v2_array(v, vec![None; 2], vec![None; 2], vec![None; 2], None);
+        (complete_blob_v2_field("blob", true), a)
+    } else {
+        let mut b = BlobArrayBuilder::new(2);
+        for _ in 0..2 {
+            b.push_bytes(b"seed").unwrap();
+        }
+        (blob_field("blob", true), b.finish().unwrap())
+    };
+    let (f, c) = at.place(f, c);
+    let mut fs = vec![Field::new("id", DataType::Int32, false), f];
+    let mut cs: Vec<ArrayRef> = vec![Arc::new(Int32Array::from(vec![0, 1])), c];
+    if other {
+        fs.push(Field::new("other", DataType::Int32, true));
+        cs.push(Arc::new(Int32Array::from(vec![6, 7])));
+    }
+    let batch = RecordBatch::try_new(Arc::new(managed_blob_schema(fs)), cs).unwrap();
+    write_v2(dir, batch, p).await
+}
+
+fn merge_job(ds: Dataset, m: WhenMatched) -> MergeInsertJob {
+    let mut b = MergeInsertBuilder::try_new(Arc::new(ds), vec!["id".into()]).unwrap();
+    b.when_matched(m)
+        .when_not_matched(WhenNotMatched::InsertAll);
+    b.try_build().unwrap()
+}
+
+async fn try_merge(
+    ds: Dataset,
+    src: RecordBatch,
+    m: WhenMatched,
+) -> Result<(Arc<Dataset>, MergeStats)> {
+    let s = src.schema();
+    merge_job(ds, m)
+        .execute_reader(RecordBatchIterator::new([Ok(src)], s))
+        .await
+}
+
+async fn merge_rewrite(ds: Dataset, src: RecordBatch) -> (Arc<Dataset>, MergeStats) {
+    let res = try_merge(ds, src, WhenMatched::UpdateAll).await.unwrap();
+    let tx = res.0.read_transaction().await.unwrap().unwrap();
+    let rw = UpdateMode::RewriteRows;
+    assert!(matches!(tx.operation, Operation::Update { update_mode: Some(u), .. } if u == rw));
+    res
+}
+
+async fn assert_rows(
+    ds: &Dataset,
+    at: BlobAt,
+    exp: &[(i32, &[u8], Option<i32>)],
+    uri_chk: Option<(&[i32], &str)>,
+) {
+    let mut scan = ds.scan();
+    scan.blob_handling(BlobHandling::AllBinary);
+    let rows = scan.try_into_batch().await.unwrap();
+    let (ids, blobs) = (
+        rows["id"].as_primitive::<Int32Type>(),
+        at.values(&rows[at.col()]),
+    );
+    let blobs = blobs.as_binary::<i64>();
+    let other = rows
+        .column_by_name("other")
+        .map(|c| c.as_primitive::<Int32Type>());
+    let got: HashMap<_, _> = (0..rows.num_rows())
+        .map(|r| {
+            (
+                ids.value(r),
+                (
+                    blobs.value(r).to_vec(),
+                    other.and_then(|c| c.is_valid(r).then(|| c.value(r))),
+                ),
+            )
+        })
+        .collect();
+    let exp: HashMap<_, _> = exp.iter().map(|&(i, b, o)| (i, (b.to_vec(), o))).collect();
+    assert_eq!(got, exp);
+
+    if let Some((check_ids, uri)) = uri_chk {
+        let rows = ds.scan().try_into_batch().await.unwrap();
+        let (ids, vals) = (
+            rows["id"].as_primitive::<Int32Type>(),
+            at.values(&rows[at.col()]),
+        );
+        let d = vals.as_struct();
+        for r in (0..rows.num_rows()).filter(|&r| check_ids.contains(&ids.value(r))) {
+            let k = d["kind"].as_primitive::<UInt8Type>().value(r);
+            let bid = d["blob_id"].as_primitive::<UInt32Type>().value(r);
+            let u = d["blob_uri"].as_string::<i32>().value(r);
+            assert_eq!((k, bid, u), (BlobKind::Managed as u8, 0, uri));
+        }
+    }
+}
+
+fn managed_src(dir: &TempStrDir, at: BlobAt, ids: &[i32], ranges: &[(u64, u64)]) -> RecordBatch {
+    put_blob(dir.as_ref(), "adopted.blob", &vec![b'v'; 1000]);
+    let ds = ranges
+        .iter()
+        .map(|&(offset, size)| BlobDescriptor::Managed {
+            base_id: None,
+            uri: "_blobs/adopted.blob".into(),
+            offset,
+            size,
+        })
+        .collect();
+    prep_batch(ids, at, ds)
+}
+
+async fn adopt(src: &Arc<Dataset>, tgt: &Dataset, batch: RecordBatch) -> Result<RecordBatch> {
+    prepare_blob_descriptors_for_target(src, tgt, batch, false).await
+}
+
+async fn index_id(ds: &mut Dataset) {
+    let p = ScalarIndexParams::default();
+    ds.create_index(&["id"], IndexType::BTree, None, &p, true)
+        .await
+        .unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn merge_insert_adopts_prepared_managed_references(
+    #[values(false, true)] partial: bool,
+    #[values(false, true)] complete: bool,
+    #[values(BlobAt::Top, BlobAt::Struct, BlobAt::ListItem)] at: BlobAt,
+    #[values(false, true)] indexed: bool,
+) {
+    let dir = TempStrDir::default();
+    let mut ds = seed_table(&dir, complete, at, partial, WriteParams::default()).await;
+    if indexed {
+        index_id(&mut ds).await;
+    }
+    let src = managed_src(&dir, at, &[1, 2], &[(0, 400), (400, 200)]);
+    let job = merge_job(ds.clone(), WhenMatched::UpdateAll);
+    assert_eq!(
+        job.explain_plan(Some(src.schema().as_ref()), false)
+            .await
+            .is_err(),
+        indexed && !partial
+    );
+    let (ds, stats) = merge_rewrite(ds, src).await;
+    assert_eq!((stats.num_updated_rows, stats.num_inserted_rows), (1, 1));
+    let (v1, v2) = (vec![b'v'; 400], vec![b'v'; 200]);
+    let exp = [
+        (0, &b"seed"[..], partial.then_some(6)),
+        (1, &v1, partial.then_some(7)),
+        (2, &v2, None),
+    ];
+    assert_rows(&ds, at, &exp, Some((&[1, 2], "_blobs/adopted.blob"))).await;
+}
+
+#[tokio::test]
+async fn merge_insert_prepared_sidecar_descriptor_and_logical_edge_cases() {
+    let (dir, ext_dir) = (TempStrDir::default(), TempDir::default());
+    let ext_file = ext_dir.std_path().join("external.bin");
+    std::fs::write(&ext_file, b"0123456789").unwrap();
+    let ext_uri = format!("file://{}", ext_dir.std_path().display());
+    let mut ds = seed_table(&dir, false, BlobAt::Top, true, with_bases(&[(1, &ext_uri)])).await;
+    let ver = ds.version().version;
+
+    // 1. Prepared Packed/Dedicated sidecars are refused by both merge_insert and append.
+    for (needle, desc) in [
+        (
+            "prepared Packed blob",
+            BlobDescriptor::Packed {
+                blob_id: 1,
+                offset: 0,
+                size: 4,
+            },
+        ),
+        (
+            "prepared Dedicated blob",
+            BlobDescriptor::Dedicated {
+                blob_id: 1,
+                size: 4,
+            },
+        ),
+    ] {
+        let src = prep_batch(&[1], BlobAt::Top, vec![desc]);
+        assert_err(
+            try_merge(ds.clone(), src.clone(), WhenMatched::UpdateAll).await,
+            needle,
+        );
+        assert_err(
+            try_append(ds.clone(), src, WriteParams::default()).await,
+            needle,
+        );
+    }
+    assert_eq!(
+        Dataset::open(dir.as_ref()).await.unwrap().version().version,
+        ver
+    );
+
+    // 2. Insert-only indexed join adopts prepared references and keeps matched rows unchanged.
+    index_id(&mut ds).await;
+    let src = managed_src(&dir, BlobAt::Top, &[1, 2], &[(0, 400), (400, 200)]);
+    let job = merge_job(ds.clone(), WhenMatched::DoNothing);
+    assert!(
+        job.explain_plan(Some(src.schema().as_ref()), false)
+            .await
+            .is_err()
+    );
+    let (ds, stats) = try_merge(ds, src, WhenMatched::DoNothing).await.unwrap();
+    assert_eq!((stats.num_updated_rows, stats.num_inserted_rows), (0, 1));
+    let v200 = vec![b'v'; 200];
+    let exp1 = [
+        (0, &b"seed"[..], Some(6)),
+        (1, &b"seed"[..], Some(7)),
+        (2, &v200, None),
+    ];
+    assert_rows(&ds, BlobAt::Top, &exp1, None).await;
+
+    // 3. Descriptor layout input is refused by merge_insert.
+    let desc = lance_table_runtime::blob::prepared_blob_batch_to_descriptors(&managed_src(
+        &dir,
+        BlobAt::Top,
+        &[1],
+        &[(0, 4)],
+    ))
+    .unwrap();
+    assert_err(
+        try_merge((*ds).clone(), desc, WhenMatched::UpdateAll).await,
+        "descriptor layout",
+    );
+
+    // 4. Logical external byte range survives a partial-column merge_insert.
+    let uri = format!("file://{}", ext_file.display());
+    let arr = complete_blob_v2_array(
+        vec![None],
+        vec![Some(uri)],
+        vec![Some(2)],
+        vec![Some(3)],
+        None,
+    );
+    let src2 = blob_batch(&[1], complete_blob_v2_field("blob", true), arr, false);
+    let (ds, _) = merge_rewrite((*ds).clone(), src2).await;
+    let exp2 = [
+        (0, &b"seed"[..], Some(6)),
+        (1, &b"234"[..], Some(7)),
+        (2, &v200, None),
+    ];
+    assert_rows(&ds, BlobAt::Top, &exp2, None).await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn prepare_blob_descriptors_for_target_adopts_sstable_without_payload_io(
+    #[values(BlobAt::Top, BlobAt::Struct, BlobAt::ListItem)] at: BlobAt,
+) {
+    let (dir, ext_dir) = (TempStrDir::default(), TempDir::default());
+    let base_uri = format!("file-object-store://{}", dir.as_str());
+    let policy = Arc::new(std::sync::Mutex::new(ProxyObjectStorePolicy::new()));
+    let pc = policy.clone();
+    let wrap = Arc::new(FnWrapper(move |o| {
+        Arc::new(ProxyObjectStore::new(o, pc.clone())) as Arc<dyn DynOs>
+    }));
+    let sp = ObjectStoreParams {
+        object_store_wrapper: Some(wrap),
+        ..Default::default()
+    };
+    std::fs::write(ext_dir.std_path().join("ext.bin"), b"0123456789").unwrap();
+    let ext_uri = format!("file://{}", ext_dir.std_path().display());
+
+    let sess = Arc::new(Session::default());
+    let bp = WriteParams {
+        session: Some(sess.clone()),
+        store_params: Some(sp.clone()),
+        ..with_bases(&[(1, &ext_uri)])
+    };
+    let base_table = seed_table(&base_uri, false, at, false, bp).await;
+    put_blob(dir.as_ref(), "sstable-adopted.blob", &vec![b'm'; 1000]);
+
+    // SSTable registers base_id=1 -> base_uri and base_id=2 -> ext_uri (remapped to target id=1).
+    let d1 = BlobDescriptor::Managed {
+        base_id: Some(1),
+        uri: "_blobs/sstable-adopted.blob".into(),
+        offset: 10,
+        size: 300,
+    };
+    let d2 = BlobDescriptor::Inline {
+        data: Bytes::from_static(b"tiny"),
+    };
+    let d3 = BlobDescriptor::External {
+        base_id: 2,
+        uri: "ext.bin".into(),
+        offset: 2,
+        size: 4,
+    };
+    let sst_batch = prep_batch(&[1, 2, 3], at, vec![d1, d2, d3]);
+    let sst_dir = std::path::Path::new(dir.as_ref()).join("_mem_wal/sstable_gen_1");
+    let sst_uri = format!("file-object-store://{}", sst_dir.display());
+    let sst_p = WriteParams {
+        session: Some(sess),
+        store_params: Some(sp),
+        ..with_bases(&[(1, &base_uri), (2, &ext_uri)])
+    };
+    let sstable = Arc::new(write_v2(&sst_uri, sst_batch, sst_p).await);
+
+    let blob_io = Arc::new(AtomicUsize::new(0));
+    let c = blob_io.clone();
+    policy.lock().unwrap().set_before_policy(
+        "io",
+        Arc::new(move |_, p| {
+            if p.as_ref().ends_with("sstable-adopted.blob") {
+                c.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }),
+    );
+
+    let descs = scan_descs(&sstable).await;
+    let prep_addr = prepare_blob_descriptors_for_target(&sstable, &base_table, descs.clone(), true)
+        .await
+        .unwrap();
+    assert_err(
+        adopt(&sstable, &base_table, prep_addr).await,
+        "prepared input layout",
+    );
+
+    let prepared = adopt(&sstable, &base_table, descs).await.unwrap();
+    let (merged, stats) = merge_rewrite(base_table, prepared).await;
+    assert_eq!((stats.num_updated_rows, stats.num_inserted_rows), (1, 2));
+    assert_eq!(blob_io.load(Ordering::SeqCst), 0);
+
+    policy.lock().unwrap().clear_before_policy("io");
+    drop(sstable);
+    std::fs::remove_dir_all(&sst_dir).unwrap();
+
+    let m300 = vec![b'm'; 300];
+    let exp = [
+        (0, &b"seed"[..], None),
+        (1, &m300, None),
+        (2, b"tiny", None),
+        (3, b"2345", None),
+    ];
+    assert_rows(
+        &merged,
+        at,
+        &exp,
+        Some((&[1], "_blobs/sstable-adopted.blob")),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn cross_dataset_adoption_rejects_unowned_and_untrusted_stores() {
+    #[derive(Debug)]
+    struct RedirectingLocalProvider(OsPath);
+    #[async_trait::async_trait]
+    impl lance_io::object_store::ObjectStoreProvider for RedirectingLocalProvider {
+        async fn new_store(&self, b: url::Url, p: &ObjectStoreParams) -> Result<ObjectStore> {
+            let mut s = FileStoreProvider.new_store(b, p).await?;
+            s.inner = Arc::new(PrefixStore::new(s.inner, self.0.clone()));
+            Ok(s)
+        }
+    }
+
+    async fn check(src: Dataset, tgt: &Dataset) {
+        let src = Arc::new(src);
+        assert_err(
+            adopt(&src, tgt, scan_descs(&src).await).await,
+            "not owned by or registered on",
+        );
+    }
+    let write_mem = |s: Arc<Session>, sp: ObjectStoreParams| {
+        let p = WriteParams {
+            session: Some(s),
+            store_params: Some(sp),
+            ..Default::default()
+        };
+        write_v2("memory://table", prep_same(None), p)
+    };
+    async fn check_base_pair(s1: Arc<Session>, s2: Arc<Session>, uri: &str) {
+        let (d1, d2) = (TempStrDir::default(), TempStrDir::default());
+        let mk = |d: String, s: Arc<Session>| {
+            let mut p = with_bases(&[(7, uri)]);
+            p.session = Some(s);
+            p.base_store_params = Some(HashMap::from([(
+                uri.to_string(),
+                ObjectStoreParams::default(),
+            )]));
+            async move { write_v2(&d, prep_same(Some(7)), p).await }
+        };
+        check(mk(d1.to_string(), s1).await, &mk(d2.to_string(), s2).await).await;
+    }
+
+    // 1. Foreign managed base and external packed sidecar are rejected.
+    let (tgt_dir, src_a, src_b, foreign) = (
+        TempStrDir::default(),
+        TempStrDir::default(),
+        TempStrDir::default(),
+        TempStrDir::default(),
+    );
+    let target = seed_table(&tgt_dir, false, BlobAt::Top, false, WriteParams::default()).await;
+    put_blob(foreign.as_ref(), "same.blob", b"source");
+    let ds_a = write_v2(
+        src_a.as_ref(),
+        prep_same(Some(1)),
+        with_bases(&[(1, foreign.as_str())]),
+    )
+    .await;
+    check(ds_a, &target).await;
+    let mut b = BlobArrayBuilder::new(1);
+    b.push_bytes(vec![b'p'; 100 * 1024]).unwrap();
+    let ds_b = write_v2(
+        src_b.as_ref(),
+        blob_batch(&[1], blob_field("blob", true), b.finish().unwrap(), false),
+        WriteParams::default(),
+    )
+    .await;
+    check(ds_b, &target).await;
+
+    // 2. Distinct memory:// stores (sessions, params, replaced provider).
+    for mode in 0..3 {
+        let s = Arc::new(Session::default());
+        let src = write_mem(s.clone(), ObjectStoreParams::default()).await;
+        let (ts, tp) = match mode {
+            0 => (Arc::new(Session::default()), ObjectStoreParams::default()),
+            1 => (
+                s,
+                ObjectStoreParams {
+                    list_is_lexically_ordered: Some(true),
+                    ..Default::default()
+                },
+            ),
+            _ => {
+                s.store_registry()
+                    .insert("memory", Arc::new(MemoryStoreProvider));
+                (s, ObjectStoreParams::default())
+            }
+        };
+        check(src, &write_mem(ts, tp).await).await;
+    }
+
+    // 3. Distinct path-rewriting store wrappers at the same URI.
+    let (d1, d2) = (TempStrDir::default(), TempStrDir::default());
+    let mk_wrap = |d: &TempStrDir| {
+        let root = OsPath::from_filesystem_path(d.as_str()).unwrap();
+        let w = Arc::new(FnWrapper(move |o| {
+            Arc::new(PrefixStore::new(o, root.clone())) as Arc<dyn DynOs>
+        }));
+        let sp = ObjectStoreParams {
+            object_store_wrapper: Some(w),
+            ..Default::default()
+        };
+        write_v2(
+            "file-object-store:///table",
+            prep_same(None),
+            WriteParams {
+                store_params: Some(sp),
+                ..Default::default()
+            },
+        )
+    };
+    check(mk_wrap(&d1).await, &mk_wrap(&d2).await).await;
+
+    // 4. Custom/instance-local provider under known/custom schemes.
+    for uri in [
+        "s3://bucket/root",
+        "file-object-store:///root",
+        "custom://bucket/root",
+    ] {
+        let scheme = url::Url::parse(uri).unwrap().scheme().to_string();
+        let sess = || {
+            let s = Arc::new(Session::default());
+            s.store_registry()
+                .insert(&scheme, Arc::new(MemoryStoreProvider));
+            s
+        };
+        check_base_pair(sess(), sess(), uri).await;
+    }
+
+    // 5. Custom provider delegating to built-in FileStoreProvider under a built-in scheme.
+    let (b1, b2) = (TempStrDir::default(), TempStrDir::default());
+    let redir = |b: &TempStrDir| {
+        let s = Arc::new(Session::default());
+        let p = OsPath::from_filesystem_path(b.as_str()).unwrap();
+        s.store_registry()
+            .insert("file-object-store", Arc::new(RedirectingLocalProvider(p)));
+        s
+    };
+    check_base_pair(redir(&b1), redir(&b2), "file-object-store:///shared_root").await;
+}
+
+#[tokio::test]
+async fn cross_dataset_adoption_target_base_and_unregistered_external_policy() {
+    // 1. Primary-root adoption into a different target_base preserves when registered, rejects otherwise.
+    for register_primary in [false, true] {
+        let (primary, other) = (TempStrDir::default(), TempStrDir::default());
+        let mut p = with_bases(&[(9, other.as_str())]);
+        if register_primary {
+            p.initial_bases.as_mut().unwrap().push(BasePath::new(
+                1,
+                primary.to_string(),
+                None,
+                true,
+            ));
+        }
+        let table = write_v2(primary.as_str(), prep_same(None), p).await;
+        put_blob(primary.as_str(), "same.blob", b"source");
+        put_blob(other.as_str(), "same.blob", b"TARGET");
+
+        let adopted = adopt(&Arc::new(table.clone()), &table, scan_descs(&table).await)
+            .await
+            .unwrap();
+        let res = try_append(
+            table,
+            adopted,
+            WriteParams {
+                target_bases: Some(vec![9]),
+                ..Default::default()
+            },
+        )
+        .await;
+        if register_primary {
+            let vals = read_blob_bytes(&res.unwrap(), |b| b["blob"].clone()).await;
+            assert_eq!(vals[1].as_deref(), Some(b"source".as_slice()));
+        } else {
+            assert_err(res, "no explicit base_id");
+        }
+    }
+
+    // 2. Unregistered external blob adoption enforces target table & session policy.
+    let (ext_dir, src_dir, tgt_dir) = (
+        TempStrDir::default(),
+        TempStrDir::default(),
+        TempStrDir::default(),
+    );
+    let ext_file = std::path::Path::new(ext_dir.as_str()).join("ext.bin");
+    std::fs::write(&ext_file, b"unregistered-ext").unwrap();
+    let mut blobs = BlobArrayBuilder::new(1);
+    blobs
+        .push_uri(url::Url::from_file_path(&ext_file).unwrap().as_str())
+        .unwrap();
+    let allow_p = WriteParams {
+        allow_external_blob_outside_bases: true,
+        ..Default::default()
+    };
+    let src_batch = blob_batch(
+        &[1],
+        blob_field("blob", true),
+        blobs.finish().unwrap(),
+        true,
+    );
+    let source = Arc::new(write_v2(src_dir.as_str(), src_batch, allow_p.clone()).await);
+    let default_tgt = seed_table(&tgt_dir, false, BlobAt::Top, true, WriteParams::default()).await;
+    let descs = scan_descs(&source).await;
+
+    assert_err(
+        adopt(&source, &default_tgt, descs.clone()).await,
+        "allow_external_blob_outside_bases=true",
+    );
+
+    let open = |sess: Option<Arc<Session>>| async {
+        let mut b =
+            DatasetBuilder::from_uri(tgt_dir.as_str()).with_allow_external_blob_outside_bases(true);
+        if let Some(s) = sess {
+            b = b.with_session(s);
+        }
+        b.load().await.unwrap()
+    };
+    let deny = Arc::new(
+        Session::default()
+            .with_unregistered_external_blob_policy(UnregisteredExternalBlobPolicy::Deny),
+    );
+    assert_err(
+        adopt(&source, &open(Some(deny)).await, descs.clone()).await,
+        "disallowed by the target session",
+    );
+
+    let allowed = open(None).await;
+    let adopted = adopt(&source, &allowed, descs).await.unwrap();
+    assert_err(
+        try_append(allowed.clone(), adopted.clone(), WriteParams::default()).await,
+        "base_id=0",
+    );
+    assert_err(
+        try_merge(allowed.clone(), adopted.clone(), WhenMatched::UpdateAll).await,
+        "base_id=0",
+    );
+
+    try_append(allowed, adopted, allow_p).await.unwrap();
+    let vals = read_blob_bytes(&open(None).await, |b| b["blob"].clone()).await;
+    assert_eq!(
+        vals.last().unwrap().as_deref(),
+        Some(b"unregistered-ext".as_slice())
+    );
+}

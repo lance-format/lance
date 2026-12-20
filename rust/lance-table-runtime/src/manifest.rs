@@ -30,6 +30,7 @@ use sha2::{Digest, Sha256};
 use crate::caches::{IndexMetadataKey, ManifestKey, ManifestTransactionKey, TransactionKey};
 use crate::{Table, TableSession, TableState, TableView, VersionTransaction, refs};
 
+pub mod loads;
 mod tagged_manifest;
 mod tagged_reader;
 pub use tagged_manifest::TaggedManifest;
@@ -1047,6 +1048,62 @@ impl Table {
         prefetched_tail: Option<PrefetchedManifestTail>,
         on_manifest_open: fn(),
     ) -> Result<(Arc<Manifest>, Option<Arc<Vec<IndexMetadata>>>)> {
+        // A version and path can be reused after a table is recreated. Only
+        // share a load when resolution identified the physical generation.
+        if !manifest_location.e_tag.as_deref().is_some_and(strong_etag) {
+            return Self::load_and_cache_manifest(
+                object_store,
+                manifest_location,
+                uri,
+                session,
+                prefetched_tail,
+                on_manifest_open,
+            )
+            .await;
+        }
+
+        let mut location = manifest_location.clone();
+        let loaded = session
+            .manifest_loads
+            .load(
+                object_store,
+                manifest_location,
+                uri,
+                prefetched_tail.as_ref(),
+                || {
+                    let prefetched_tail = prefetched_tail.clone();
+                    async move {
+                        let (manifest, indices) = Box::pin(Self::load_and_cache_manifest(
+                            object_store,
+                            &mut location,
+                            uri,
+                            session,
+                            prefetched_tail,
+                            on_manifest_open,
+                        ))
+                        .await?;
+                        Ok(loads::LoadedManifest {
+                            location,
+                            manifest,
+                            indices,
+                        })
+                    }
+                },
+            )
+            .await?;
+        manifest_location.size = loaded.location.size;
+        manifest_location.e_tag = loaded.location.e_tag;
+        Ok((loaded.manifest, loaded.indices))
+    }
+
+    async fn load_and_cache_manifest(
+        object_store: &ObjectStore,
+        manifest_location: &mut ManifestLocation,
+        uri: &str,
+        session: &TableSession,
+        prefetched_tail: Option<PrefetchedManifestTail>,
+        on_manifest_open: fn(),
+    ) -> Result<(Arc<Manifest>, Option<Arc<Vec<IndexMetadata>>>)> {
         let has_prefetched_tail = prefetched_tail.is_some();
         let read = ManifestRead::Ordinary(prefetched_tail.map_or(
             OrdinaryManifestRead::Storage,
@@ -1437,6 +1494,11 @@ fn unquote_etag(etag: &str) -> &str {
         .unwrap_or(etag)
 }
 
+pub fn etags_match(scheme: &str, left: &str, right: &str) -> bool {
+    // Azure Blob listings use a bare ETag while GET uses a quoted HTTP validator.
+    left == right || (matches!(scheme, "az" | "abfss") && unquote_etag(left) == unquote_etag(right))
+}
+
 fn catch_up_snapshot_location<'a>(
     scheme: &str,
     listed: &'a ManifestLocation,
@@ -1449,14 +1511,7 @@ fn catch_up_snapshot_location<'a>(
     let observed = meta.e_tag.as_deref().filter(|etag| strong_etag(etag));
     let mut expected_lfs_oid = None;
     let same_etag = match (expected, observed) {
-        (Some(expected), Some(observed)) if expected == observed => true,
-        // Azure Blob listings use a bare ETag while GET uses a quoted HTTP validator.
-        (Some(expected), Some(observed))
-            if matches!(scheme, "az" | "abfss")
-                && unquote_etag(expected) == unquote_etag(observed) =>
-        {
-            true
-        }
+        (Some(expected), Some(observed)) if etags_match(scheme, expected, observed) => true,
         // The Hub lists an LFS SHA-256 OID. Its download can report a Xet hash instead.
         (Some(expected), Some(_))
             if scheme == "hf"

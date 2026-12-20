@@ -4,6 +4,7 @@
 use super::*;
 
 mod table_stats;
+mod transaction_lookup;
 
 #[tokio::test]
 async fn test_create_table() {
@@ -587,6 +588,79 @@ async fn test_table_exists() {
     assert!(result.unwrap_err().to_string().contains("Table not found"));
 }
 
+#[rstest]
+#[case::directory_only(false, vec!["t"])]
+#[case::manifest_root(true, vec!["t"])]
+#[case::manifest_child(true, vec!["n", "t"])]
+#[tokio::test]
+async fn test_table_exists_checks_requested_version(
+    #[case] manifest_enabled: bool,
+    #[case] id: Vec<&str>,
+) {
+    let temp_dir = TempStdDir::default();
+    let namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
+        .manifest_enabled(manifest_enabled)
+        .build()
+        .await
+        .unwrap();
+    let id: Vec<String> = id.into_iter().map(String::from).collect();
+    if id.len() > 1 {
+        let mut request = CreateNamespaceRequest::new();
+        request.id = Some(id[..id.len() - 1].to_vec());
+        namespace.create_namespace(request).await.unwrap();
+    }
+    let mut request = CreateTableRequest::new();
+    request.id = Some(id.clone());
+    namespace
+        .create_table(request, Bytes::from(create_scalar_table_ipc_data()))
+        .await
+        .unwrap();
+
+    let exists = |version: Option<i64>| {
+        let mut request = TableExistsRequest::new();
+        request.id = Some(id.clone());
+        request.version = version;
+        namespace.table_exists(request)
+    };
+    exists(None).await.unwrap();
+    exists(Some(1)).await.unwrap();
+
+    let err = exists(Some(2)).await.unwrap_err();
+    assert_eq!(mutation_error_code(err), ErrorCode::TableVersionNotFound);
+}
+
+#[rstest]
+#[case::directory_only(false)]
+#[case::manifest(true)]
+#[tokio::test]
+async fn test_table_exists_finds_a_readable_version_under_an_unreadable_head(
+    #[case] manifest_enabled: bool,
+) {
+    let temp_dir = TempStdDir::default();
+    let namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
+        .manifest_enabled(manifest_enabled)
+        .build()
+        .await
+        .unwrap();
+    let mut request = CreateTableRequest::new();
+    request.id = Some(vec!["t".to_string()]);
+    namespace
+        .create_table(request, Bytes::from(create_scalar_table_ipc_data()))
+        .await
+        .unwrap();
+    let dataset = open_dataset(&namespace, "t").await;
+    let head = append_unreadable_manifest(&namespace, &dataset).await;
+
+    let exists = |version: i64| {
+        let mut request = TableExistsRequest::new();
+        request.id = Some(vec!["t".to_string()]);
+        request.version = Some(version);
+        namespace.table_exists(request)
+    };
+    exists(1).await.unwrap();
+    exists(head).await.unwrap_err();
+}
+
 #[tokio::test]
 async fn test_drop_table() {
     let (namespace, _temp_dir) = create_test_namespace().await;
@@ -649,6 +723,119 @@ async fn test_list_all_tables() {
     let mut tables = response.tables;
     tables.sort();
     assert_eq!(tables, vec!["alpha", "beta"]);
+}
+
+#[rstest]
+#[case::directory_first(true, false)]
+#[case::manifest_first(true, true)]
+#[case::manifest_only(false, false)]
+#[tokio::test]
+async fn test_list_all_tables_includes_child_namespaces(
+    #[case] dir_listing_enabled: bool,
+    #[case] migration_enabled: bool,
+) {
+    use lance_namespace::models::{DeclareTableRequest, ListTablesRequest};
+
+    let temp_dir = TempStdDir::default();
+    let namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
+        .dir_listing_enabled(dir_listing_enabled)
+        .dir_listing_to_manifest_migration_enabled(migration_enabled)
+        .build()
+        .await
+        .unwrap();
+
+    for id in [vec!["n"], vec!["n", "c"]] {
+        let mut request = CreateNamespaceRequest::new();
+        request.id = Some(id.into_iter().map(String::from).collect());
+        namespace.create_namespace(request).await.unwrap();
+    }
+    for id in [vec!["alpha"], vec!["n", "t1"], vec!["n", "c", "t2"]] {
+        let mut request = CreateTableRequest::new();
+        request.id = Some(id.into_iter().map(String::from).collect());
+        namespace
+            .create_table(request, Bytes::from(create_scalar_table_ipc_data()))
+            .await
+            .unwrap();
+    }
+    let mut declare = DeclareTableRequest::new();
+    declare.id = Some(vec!["n".to_string(), "declared".to_string()]);
+    namespace.declare_table(declare).await.unwrap();
+
+    let list_all = |include_declared: Option<bool>| {
+        let request = ListTablesRequest {
+            include_declared,
+            ..Default::default()
+        };
+        namespace.list_all_tables(request)
+    };
+    assert_eq!(
+        list_all(None).await.unwrap().tables,
+        vec!["alpha", "n$c$t2", "n$declared", "n$t1"]
+    );
+    assert_eq!(
+        list_all(Some(false)).await.unwrap().tables,
+        vec!["alpha", "n$c$t2", "n$t1"]
+    );
+
+    let request = ListTablesRequest {
+        limit: Some(2),
+        page_token: Some("alpha".to_string()),
+        ..Default::default()
+    };
+    let response = namespace.list_all_tables(request).await.unwrap();
+    assert_eq!(response.tables, vec!["n$c$t2", "n$declared"]);
+    assert_eq!(response.page_token.as_deref(), Some("n$declared"));
+}
+
+#[rstest]
+#[case::directory_first(true, false)]
+#[case::manifest_first(true, true)]
+#[case::manifest_only(false, false)]
+#[tokio::test]
+async fn test_list_all_tables_root_name_with_delimiter(
+    #[case] dir_listing_enabled: bool,
+    #[case] migration_enabled: bool,
+) {
+    use lance_namespace::models::ListTablesRequest;
+
+    let temp_dir = TempStdDir::default();
+    let namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
+        .dir_listing_enabled(dir_listing_enabled)
+        .dir_listing_to_manifest_migration_enabled(migration_enabled)
+        .build()
+        .await
+        .unwrap();
+
+    let mut request = CreateNamespaceRequest::new();
+    request.id = Some(vec!["a".to_string()]);
+    namespace.create_namespace(request).await.unwrap();
+    // The root table `a$b` and the table `b` in namespace `a` must get different IDs.
+    for id in [vec!["a$b"], vec!["a", "b"]] {
+        let mut request = CreateTableRequest::new();
+        request.id = Some(id.into_iter().map(String::from).collect());
+        namespace
+            .create_table(request, Bytes::from(create_scalar_table_ipc_data()))
+            .await
+            .unwrap();
+    }
+
+    let mut tables = Vec::new();
+    let mut page_token = None;
+    loop {
+        let request = ListTablesRequest {
+            page_token: page_token.clone(),
+            limit: Some(1),
+            ..Default::default()
+        };
+        let response = namespace.list_all_tables(request).await.unwrap();
+        assert_eq!(response.tables.len(), 1);
+        tables.extend(response.tables);
+        page_token = response.page_token;
+        if page_token.is_none() {
+            break;
+        }
+    }
+    assert_eq!(tables, vec!["a$b", "a%24b"]);
 }
 
 #[tokio::test]

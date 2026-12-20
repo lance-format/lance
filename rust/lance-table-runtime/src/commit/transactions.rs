@@ -17,7 +17,7 @@ use lance_io::traits::Reader;
 use lance_io::utils::read_message;
 use lance_table::feature_flags::ensure_can_read_manifest;
 use lance_table::format::{Fragment, IndexMetadata, Manifest, pb};
-use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme};
+use lance_table::io::commit::ManifestLocation;
 use lance_table::transaction::Transaction;
 
 use crate::Table;
@@ -172,21 +172,25 @@ async fn read_catch_up_manifest(
         prefetch_indices,
     )
     .await?;
-    if sections.manifest.version != location.version
-        || sections.manifest.branch != dataset.manifest.branch
-    {
+    validate_manifest_location(dataset, location, &sections.manifest)?;
+    Ok(sections)
+}
+
+pub(super) fn validate_manifest_location(
+    dataset: &Table,
+    location: &ManifestLocation,
+    manifest: &Manifest,
+) -> Result<()> {
+    if manifest.version != location.version || manifest.branch != dataset.manifest.branch {
         return Err(Error::corrupt_file(
             location.path.clone(),
             format!(
                 "expected {:?}@{}, found {:?}@{}",
-                dataset.manifest.branch,
-                location.version,
-                sections.manifest.branch,
-                sections.manifest.version
+                dataset.manifest.branch, location.version, manifest.branch, manifest.version
             ),
         ));
     }
-    Ok(sections)
+    Ok(())
 }
 
 /// Read a historical parent from the active commit store, without using the
@@ -443,7 +447,7 @@ async fn finish_transaction(
 
 // Schema equality omits schema metadata. File sizes, on the other hand,
 // can be learned by a read without changing the published snapshot.
-fn same_read_snapshot(held: &Manifest, registered: &Manifest) -> bool {
+pub fn same_read_snapshot(held: &Manifest, registered: &Manifest) -> bool {
     if held.schema.metadata != registered.schema.metadata {
         return false;
     }
@@ -536,19 +540,11 @@ fn load_new_transactions(
     dataset: &Table,
     source: TransactionReadSource,
     registered: Option<Vec<ManifestLocation>>,
+    since_version: u64,
 ) -> NewTransactionResult<'_> {
-    // Include the current V1 version so even an up-to-date writer can observe
-    // migration without a second listing. Only newer transactions are loaded.
-    // On non-lexically-ordered stores the hint still avoids an O(n) listing.
     let io_parallelism = dataset.state.object_store.as_ref().io_parallelism();
     // Both stages must poll their input even when the store permits only one I/O.
     let stage_parallelism = (io_parallelism / 2).max(1);
-    let since_version = if dataset.state.manifest_location.naming_scheme == ManifestNamingScheme::V1
-    {
-        dataset.manifest.version.saturating_sub(1)
-    } else {
-        dataset.manifest.version
-    };
     let (location_tx, location_rx) = tokio::sync::oneshot::channel();
     let mut location_tx = Some(location_tx);
     let locations = match registered {
@@ -564,7 +560,10 @@ fn load_new_transactions(
             let _ = tx.send(location.clone());
         }
     })
-    .try_filter(|location| futures::future::ready(location.version > dataset.manifest.version));
+    // Locations are newest first. Stop at the base without fetching another page.
+    .try_take_while(|location| {
+        futures::future::ready(Ok(location.version > dataset.manifest.version))
+    });
 
     // Will send the latest manifest via a channel.
     let (latest_tx, latest_rx) = tokio::sync::oneshot::channel();
@@ -626,18 +625,23 @@ pub async fn load_and_sort_new_transactions(
 ) -> Result<(Table, Vec<(u64, Arc<Transaction>)>)> {
     let mut dataset = dataset.clone();
     let history = prepare_managed_history(&mut dataset).await?;
-    let (dataset, transactions, _) =
-        load_and_sort_new_transactions_with_location(&dataset, source, history).await?;
+    let (dataset, transactions, _) = load_and_sort_new_transactions_with_location(
+        &dataset,
+        source,
+        history,
+        dataset.version_id(),
+    )
+    .await?;
     Ok((dataset, transactions))
 }
 
 /// Also return the first authoritative location observed by the listing.
-/// It can be the current version after migration; it is absent if no retained
-/// manifest satisfies the listing bound, so a commit must use its resolver.
+/// For an unmanaged listing it is absent if no version exceeds the listing bound.
 pub(super) async fn load_and_sort_new_transactions_with_location(
     dataset: &Table,
     source: TransactionReadSource,
     registered: Option<Vec<ManifestLocation>>,
+    since_version: u64,
 ) -> Result<(
     Table,
     Vec<(u64, Arc<Transaction>)>,
@@ -646,7 +650,7 @@ pub(super) async fn load_and_sort_new_transactions_with_location(
     let NewTransactionResult {
         dataset: new_ds,
         new_transactions,
-    } = load_new_transactions(dataset, source, registered);
+    } = load_new_transactions(dataset, source, registered, since_version);
     let new_transactions = new_transactions.try_collect::<Vec<_>>();
     let ((new_ds, location), mut txns) =
         futures::future::try_join(new_ds, new_transactions).await?;

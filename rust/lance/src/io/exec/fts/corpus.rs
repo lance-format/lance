@@ -276,7 +276,7 @@ impl SharedFtsCorpus {
             if producer.query().terms != consumer.query().terms
                 || producer.query().column != consumer.query().column
                 || producer.query().operator != Operator::And
-                || producer.query().fuzziness != Some(0)
+                || producer.query().expands_vocabulary()
                 || producer.query().boost != 1.0
                 || producer.document_granularity() != consumer.document_granularity()
                 || producer.params().phrase_slop != consumer.params().phrase_slop
