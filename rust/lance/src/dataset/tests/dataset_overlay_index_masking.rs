@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use futures::TryStreamExt;
+use futures::{TryStreamExt, stream};
 
 use arrow_array::builder::{ListBuilder, StringBuilder};
 use arrow_array::cast::AsArray;
@@ -18,6 +18,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use chrono::DateTime;
 use lance_core::utils::address::RowAddress;
+use lance_core::utils::tempfile::TempStrDir;
 use lance_index::IndexType;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::optimize::OptimizeOptions;
@@ -2156,6 +2157,10 @@ async fn test_update_nonindexed_column_preserves_overlay_masking(
 /// Text dataset: two fragments, 6 rows each. Schema: id (Int32), text (Utf8).
 /// Texts are unique tokens so each row can be identified by its term.
 async fn create_text_dataset(stable_row_ids: bool) -> Dataset {
+    create_text_dataset_at("memory://", stable_row_ids).await
+}
+
+async fn create_text_dataset_at(uri: &str, stable_row_ids: bool) -> Dataset {
     let schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("id", DataType::Int32, true),
         ArrowField::new("text", DataType::Utf8, true),
@@ -2188,9 +2193,26 @@ async fn create_text_dataset(stable_row_ids: bool) -> Dataset {
         ..Default::default()
     };
     let reader = RecordBatchIterator::new(vec![Ok(batch)], schema.clone());
-    Dataset::write(reader, "memory://", Some(write_params))
+    Dataset::write(reader, uri, Some(write_params))
         .await
         .unwrap()
+}
+
+/// The text dataset with its full-text index, or a shallow clone of it. The
+/// returned directories must outlive the dataset.
+async fn indexed_text_dataset(stable_row_ids: bool, cloned: bool) -> (Dataset, [TempStrDir; 2]) {
+    // A shallow clone reads its source's files, so both need a shared store.
+    let dirs = [TempStrDir::default(), TempStrDir::default()];
+    let mut dataset = create_text_dataset_at(&dirs[0], stable_row_ids).await;
+    build_text_fts_index(&mut dataset).await;
+    if cloned {
+        let version = dataset.version().version;
+        dataset = dataset
+            .shallow_clone(&dirs[1], version, None)
+            .await
+            .unwrap();
+    }
+    (dataset, dirs)
 }
 
 async fn build_text_fts_index(dataset: &mut Dataset) {
@@ -3355,9 +3377,11 @@ async fn fts_phrase_ids_matching(dataset: &Dataset, phrase: &str) -> Vec<i32> {
 /// the old term must not return the stale row; searching for the new term must find it.
 #[rstest]
 #[tokio::test]
-async fn test_fts_overlay_stale_drop_and_new_match(#[values(false, true)] stable_row_ids: bool) {
-    let mut dataset = create_text_dataset(stable_row_ids).await;
-    build_text_fts_index(&mut dataset).await;
+async fn test_fts_overlay_stale_drop_and_new_match(
+    #[values(false, true)] stable_row_ids: bool,
+    #[values(false, true)] cloned: bool,
+) {
+    let (dataset, _dirs) = indexed_text_dataset(stable_row_ids, cloned).await;
 
     // fragment 0, row offset 1 (id=1): "apple banana" → "cherry mango"
     // field ID 1 is the `text` column.
@@ -4016,6 +4040,105 @@ async fn test_fts_overlay_unrelated_field_not_excluded() {
     // reflects the overlay even though the FTS index correctly returned that row.
     assert_eq!(fts_ids_matching(&dataset, "apple").await, vec![0, 999]);
     assert_eq!(fts_ids_matching(&dataset, "banana").await, vec![3, 999]);
+}
+
+/// How a commit writes new values of `id`, a field the FTS index on `text` does
+/// not index.
+#[derive(Debug, Clone, Copy)]
+enum OtherFieldWrite {
+    Overlay,
+    Replacement,
+}
+
+/// A write of a field an index does not index leaves that index's fragment
+/// coverage alone: the full-text query keeps using the index, without a flat
+/// scan of the written fragment.
+#[rstest]
+#[tokio::test]
+async fn test_fts_coverage_survives_write_of_other_field(
+    #[values(OtherFieldWrite::Overlay, OtherFieldWrite::Replacement)] write: OtherFieldWrite,
+    #[values(false, true)] stable_row_ids: bool,
+    #[values(false, true)] cloned: bool,
+) {
+    let (dataset, _dirs) = indexed_text_dataset(stable_row_ids, cloned).await;
+    let covered = |dataset: &Dataset| {
+        let dataset = dataset.clone();
+        async move {
+            let indices = dataset.load_indices().await.unwrap();
+            indices
+                .iter()
+                .filter(|index| index.fields == vec![1])
+                .map(|index| index.fragment_bitmap.clone().unwrap_or_default())
+                .fold(RoaringBitmap::new(), |all, bitmap| all | bitmap)
+        }
+    };
+    assert_eq!(covered(&dataset).await, RoaringBitmap::from_iter([0, 1]));
+
+    let dataset = match write {
+        OtherFieldWrite::Overlay => {
+            commit_overlay(
+                dataset,
+                "id_overlay_keeps_fts",
+                0,
+                &[0],
+                OverlayCoverage::dense(RoaringBitmap::from_iter([1])),
+                vec![i32_array([Some(999)])],
+            )
+            .await
+        }
+        OtherFieldWrite::Replacement => {
+            let schema = dataset.schema().project_by_ids(&[0], true);
+            let values: ArrayRef = Arc::new(Int32Array::from_iter_values(100..106));
+            let batch = RecordBatch::try_from_iter_with_nullable([("id", values, true)]).unwrap();
+            let replacement = dataset
+                .get_fragment(0)
+                .unwrap()
+                .write_columns(stream::iter([Ok(batch)]), &schema)
+                .await
+                .unwrap();
+            Dataset::commit(
+                WriteDestination::Dataset(Arc::new(dataset.clone())),
+                Operation::DataReplacement {
+                    replacements: vec![replacement],
+                    data_change: true,
+                },
+                Some(dataset.version().version),
+                None,
+                None,
+                Arc::new(Default::default()),
+                false,
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    assert_eq!(
+        covered(&dataset).await,
+        RoaringBitmap::from_iter([0, 1]),
+        "{write:?} of `id` must not drop fragment 0 from the FTS index on `text`"
+    );
+    let stats = dataset.index_statistics("text_idx").await.unwrap();
+    let stats: serde_json::Value = serde_json::from_str(&stats).unwrap();
+    assert_eq!(stats["num_indexed_fragments"], 2, "{stats}");
+    let mut scanner = dataset.scan();
+    scanner
+        .full_text_search(FullTextSearchQuery::new("apple".to_owned()))
+        .unwrap();
+    let plan = scanner.explain_plan(true).await.unwrap();
+    assert!(!plan.contains("FlatMatchQuery"), "{plan}");
+    let expected_id = match write {
+        OtherFieldWrite::Overlay => 999,
+        OtherFieldWrite::Replacement => 101,
+    };
+    let expected_first = match write {
+        OtherFieldWrite::Overlay => 0,
+        OtherFieldWrite::Replacement => 100,
+    };
+    assert_eq!(
+        fts_ids_matching(&dataset, "apple").await,
+        vec![expected_first, expected_id]
+    );
 }
 
 fn combined_fields_query(terms: &str, columns: &[&str]) -> FullTextSearchQuery {

@@ -21,7 +21,7 @@ use crate::index::frag_reuse_reader::FragmentReuseIndex;
 use crate::index::loading::load_all_indices;
 use crate::index::scalar::inverted::{FtsDocumentProofBudget, prove_fts_document_coverage};
 use crate::index::segment::{index_is_usable, segment_has_inverted_details};
-use crate::{Dataset, Result};
+use crate::{Dataset, Error, Result};
 
 use super::{read_index_publication, same_optimize_source_metadata, same_physical_segment};
 
@@ -407,10 +407,18 @@ async fn unverified_plain_fts_coverage(
     let mut doc_budget = FtsDocumentProofBudget::default();
     let mut unverified = HashMap::new();
 
+    let mut earliest: Option<Option<Dataset>> = None;
     let mut proven_coverage = Vec::with_capacity(group.len());
     for (index, candidates) in &group {
         let mut proven = RoaringBitmap::new();
-        if let Some(version) = local_build_version(dataset, index)
+        if index.base_id.is_some() && tagged.is_none() && legacy.is_none() {
+            if earliest.is_none() {
+                earliest = Some(earliest_local_snapshot(dataset).await?);
+            }
+            if let Some(Some(baseline)) = &earliest {
+                proven = prove_inherited_fts_coverage(baseline, index, candidates).await?;
+            }
+        } else if let Some(version) = local_build_version(dataset, index)
             .filter(|&version| version < dataset.manifest.version)
         {
             let published = match publications.entry(version) {
@@ -480,6 +488,59 @@ async fn unverified_plain_fts_coverage(
         }
     }
     Ok(unverified)
+}
+
+/// The earliest version this dataset still holds, when it predates `dataset`.
+async fn earliest_local_snapshot(dataset: &Dataset) -> Result<Option<Dataset>> {
+    let Some(earliest) = dataset
+        .versions_with_options(0, Some(1), false)
+        .await?
+        .into_iter()
+        .next()
+        .filter(|earliest| earliest.version < dataset.manifest.version)
+    else {
+        return Ok(None);
+    };
+    match dataset.checkout_version(earliest.version).await {
+        Ok(snapshot) => Ok(Some(snapshot)),
+        // Cleaned up since the listing: nothing to prove against.
+        Err(
+            Error::DatasetNotFound { .. } | Error::NotFound { .. } | Error::VersionNotFound { .. },
+        ) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Prove the claims of a segment a shallow clone inherited from its source,
+/// whose build publication is not in this dataset's history. A candidate is
+/// proven when `baseline`, an earlier local snapshot, already held a fragment
+/// of the same id that the same segment claimed and that no row move had
+/// written: row moves and compactions write their rows to new fragment ids, so
+/// every later change to that fragment (an overlay, a column replacement, a
+/// delete) happened in place and left the indexed documents where they were.
+async fn prove_inherited_fts_coverage(
+    baseline: &Dataset,
+    index: &IndexMetadata,
+    candidates: &RoaringBitmap,
+) -> Result<RoaringBitmap> {
+    let baseline_indices = load_all_indices(baseline).await?;
+    let Some(claimed) = baseline_indices
+        .iter()
+        .find(|segment| segment.uuid == index.uuid)
+        .and_then(|segment| segment.fragment_bitmap.as_ref())
+    else {
+        return Ok(RoaringBitmap::new());
+    };
+    let fragments = baseline.fragments();
+    Ok(candidates
+        .iter()
+        .filter(|&id| {
+            claimed.contains(id)
+                && fragments
+                    .binary_search_by_key(&u64::from(id), |fragment| fragment.id)
+                    .is_ok_and(|position| can_rule_out_late_row_rewrite(&fragments[position], None))
+        })
+        .collect())
 }
 
 fn can_rule_out_late_row_rewrite(fragment: &Fragment, build_version: Option<u64>) -> bool {
