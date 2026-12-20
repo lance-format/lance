@@ -2,17 +2,19 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use object_store::ObjectStore as OSObjectStore;
+use futures::stream::BoxStream;
+use object_store::{ObjectMeta, ObjectStore as OSObjectStore, path::Path};
 use opendal::{Operator, services::Tos};
 use url::Url;
 
 use crate::object_store::dynamic_opendal::DynamicOpenDalStore;
 use crate::object_store::opendal_store::OpendalStore;
 use crate::object_store::{
-    DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, DEFAULT_MAX_IOP_SIZE, ObjectStore,
-    ObjectStoreParams, ObjectStoreProvider, StorageOptions,
+    DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, DEFAULT_MAX_IOP_SIZE, FirstPageLister,
+    ObjectStore, ObjectStoreParams, ObjectStoreProvider, StorageOptions,
 };
 use lance_core::error::{Error, Result};
 
@@ -20,6 +22,34 @@ use super::opendal::finish_opendal_store;
 
 #[derive(Default, Debug)]
 pub struct TosStoreProvider;
+
+pub(in crate::object_store) trait TosList: OSObjectStore {
+    fn list_with_first_page_limit(
+        &self,
+        dir: &Path,
+        limit: NonZeroUsize,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>>;
+}
+
+impl TosList for OpendalStore {
+    fn list_with_first_page_limit(
+        &self,
+        dir: &Path,
+        limit: NonZeroUsize,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.list_files(Some(dir), None, Some(limit.get()))
+    }
+}
+
+impl TosList for DynamicOpenDalStore {
+    fn list_with_first_page_limit(
+        &self,
+        dir: &Path,
+        limit: NonZeroUsize,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.list_files(Some(dir), None, Some(limit.get()))
+    }
+}
 
 impl TosStoreProvider {
     fn tos_env_options_from_iter<I, K, V>(vars: I) -> HashMap<String, String>
@@ -125,7 +155,7 @@ impl ObjectStoreProvider for TosStoreProvider {
         let base_options = Self::base_tos_options(&base_path, &storage_options)?;
         let accessor = params.get_accessor();
 
-        let (inner, directory_store): (Arc<dyn OSObjectStore>, Arc<dyn OSObjectStore>) =
+        let (lister, directory_store): (Arc<dyn TosList>, Arc<dyn OSObjectStore>) =
             if let Some(accessor) = accessor.filter(|a| a.has_provider()) {
                 let dynamic = DynamicOpenDalStore::new(
                     format!("tos:{}", base_path),
@@ -144,6 +174,7 @@ impl ObjectStoreProvider for TosStoreProvider {
                 (Arc::new(store.clone()), Arc::new(store.directory_view()))
             };
 
+        let inner: Arc<dyn OSObjectStore> = lister.clone();
         let mut url = base_path;
         if !url.path().ends_with('/') {
             url.set_path(&format!("{}/", url.path()));
@@ -151,6 +182,7 @@ impl ObjectStoreProvider for TosStoreProvider {
 
         Ok(ObjectStore {
             scheme: "tos".to_string(),
+            first_page_lister: Some((FirstPageLister::Tos(lister), Arc::downgrade(&inner))),
             opendal_path_encoding: Some(Arc::downgrade(&inner)),
             directory_store: Some((directory_store, Arc::downgrade(&inner))),
             builtin_physical_store: Some((
@@ -175,7 +207,6 @@ impl ObjectStoreProvider for TosStoreProvider {
             store_prefix: self.calculate_object_store_prefix(&url, params.storage_options())?,
             // Listed in full: no paginated lister covers OpenDAL yet.
             paginated_lister: None,
-            native_s3_lister_backend: None,
             commit_handler_type: None,
         })
     }
@@ -192,9 +223,11 @@ mod tests {
     use serde_json::json;
     use std::collections::BTreeSet;
     use std::collections::HashMap;
+    use std::num::NonZeroUsize;
     use std::sync::{Arc, Mutex};
 
     use super::{Tos, TosStoreProvider};
+    use crate::object_store::FirstPageLister;
     use crate::object_store::StorageOptionsAccessor;
     use crate::object_store::dynamic_opendal::DynamicOpenDalStore;
     use crate::object_store::test_utils::StaticMockStorageOptionsProvider;
@@ -206,6 +239,8 @@ mod tests {
         prefix: String,
         delimiter: String,
         token: Option<String>,
+        start_after: Option<String>,
+        limit: Option<usize>,
     }
 
     #[derive(Clone, Default)]
@@ -215,7 +250,7 @@ mod tests {
         fail_delete: Option<String>,
         list_requests: Arc<Mutex<BTreeSet<ListRequest>>>,
         page_size: Option<usize>,
-        expected_start_after: Option<&'static str>,
+        expected_start_after: Option<String>,
     }
 
     impl HttpTransport for HierarchicalTos {
@@ -236,8 +271,12 @@ mod tests {
                     .query_pairs()
                     .find(|(key, _)| key == "start-after")
                     .map(|(_, value)| value.into_owned());
-                if token.is_none() {
-                    assert_eq!(start_after.as_deref(), self.expected_start_after);
+                let limit = url
+                    .query_pairs()
+                    .find(|(key, _)| key == "max-keys")
+                    .map(|(_, value)| value.parse::<usize>().unwrap());
+                if token.is_none() && limit.is_none() {
+                    assert_eq!(start_after.as_deref(), self.expected_start_after.as_deref());
                 }
                 let delimiter = url
                     .query_pairs()
@@ -248,7 +287,9 @@ mod tests {
                     self.list_requests.lock().unwrap().insert(ListRequest {
                         prefix: prefix.to_string(),
                         delimiter: delimiter.clone(),
-                        token: token.clone()
+                        token: token.clone(),
+                        start_after: start_after.clone(),
+                        limit,
                     }),
                     "a list page was read twice"
                 );
@@ -271,7 +312,13 @@ mod tests {
                     .filter(|(key, _)| after.as_ref().is_none_or(|after| key > after));
                 let page = remaining
                     .by_ref()
-                    .take(self.page_size.unwrap_or(usize::MAX))
+                    .take(
+                        limit
+                            .into_iter()
+                            .chain(self.page_size)
+                            .min()
+                            .unwrap_or(usize::MAX),
+                    )
                     .collect::<Vec<_>>();
                 let is_truncated = remaining.next().is_some();
                 let next_token = page.last().map(|(key, _)| key);
@@ -355,9 +402,155 @@ mod tests {
         let directories = Arc::new(native.directory_view());
         let (mut store, _) = ObjectStore::from_uri("memory://").await.unwrap();
         let store_mut = Arc::get_mut(&mut store).unwrap();
-        store_mut.inner = native;
+        store_mut.inner = native.clone();
+        store_mut.set_builtin_physical_store(Some(super::super::BuiltinPhysicalStoreKind::Tos));
+        store_mut.set_first_page_lister(Some(FirstPageLister::Tos(native)));
         store_mut.set_directory_store(Some(directories));
         store
+    }
+
+    #[rstest]
+    #[case::versions("18446744073709551613.manifest", "18446744073709551614.manifest")]
+    #[case::marker_then_valid("", "18446744073709551614.manifest")]
+    #[case::escaped_cursor("!", "#")]
+    #[tokio::test]
+    async fn bounded_tos_listing_resumes_with_raw_key(#[case] first: &str, #[case] second: &str) {
+        let dir = Path::from("table/_versions");
+        let keys = BTreeSet::from([
+            format!("{dir}/{first}"),
+            format!("{dir}/{second}"),
+            format!("{dir}/a"),
+            format!("{dir}/b"),
+            format!("{dir}/c"),
+            format!("{dir}/d"),
+        ]);
+        let cursor = keys.iter().nth(1).unwrap().clone();
+        let expected = keys
+            .iter()
+            .filter(|key| !key.ends_with('/'))
+            .map(|key| Path::from(key.as_str()))
+            .collect::<Vec<_>>();
+        let mock = HierarchicalTos {
+            keys: Arc::new(Mutex::new(keys)),
+            page_size: Some(3),
+            expected_start_after: Some(cursor.clone()),
+            ..Default::default()
+        };
+        let store = hierarchical_store(mock.clone()).await;
+        let mut stream = store
+            .try_list_with_first_page_limit(dir, NonZeroUsize::new(2).unwrap())
+            .unwrap();
+        let item = stream.try_next().await.unwrap().unwrap();
+        assert_eq!(item.location, expected[0]);
+        {
+            let requests = mock.list_requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests.first().unwrap().limit, Some(2));
+        }
+        let rest = stream
+            .map_ok(|meta| meta.location)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(rest, expected[1..]);
+        let requests = mock.list_requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(
+            requests
+                .iter()
+                .any(|r| r.limit.is_none() && r.start_after.as_ref() == Some(&cursor))
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|r| r.limit.is_none() && r.token.is_some())
+        );
+    }
+
+    #[tokio::test]
+    async fn dynamic_tos_binds_limit_before_resolving_credentials() {
+        let dynamic = DynamicOpenDalStore::new(
+            "tos",
+            HashMap::new(),
+            Arc::new(StorageOptionsAccessor::with_provider(Arc::new(
+                StaticMockStorageOptionsProvider {
+                    options: HashMap::new(),
+                },
+            ))),
+            |options| Ok(options.clone()),
+            |_| {
+                Ok(mock_tos_store(HierarchicalTos {
+                    keys: Arc::new(Mutex::new(BTreeSet::from([
+                        "v/a".into(),
+                        "v/b".into(),
+                        "v/c".into(),
+                    ]))),
+                    expected_start_after: Some("v/b".into()),
+                    ..Default::default()
+                }))
+            },
+        );
+        let mut store = ObjectStore::memory();
+        let dynamic = Arc::new(dynamic);
+        store.inner = dynamic.clone();
+        store.set_builtin_physical_store(Some(super::super::BuiltinPhysicalStoreKind::Tos));
+        store.set_first_page_lister(Some(FirstPageLister::Tos(dynamic)));
+        let dir = Path::from("v");
+        let limit = NonZeroUsize::new(2).unwrap();
+        let paths = store
+            .try_read_dir_all_with_first_page_limit(dir, limit)
+            .unwrap()
+            .map_ok(|m| m.location)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            paths,
+            [Path::from("v/a"), Path::from("v/b"), Path::from("v/c")]
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_listing_requires_native_ordered_tos() {
+        use crate::object_store::{ObjectStoreParams, ObjectStoreRegistry};
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_provider(
+                Arc::new(StaticMockStorageOptionsProvider {
+                    options: HashMap::new(),
+                }),
+            ))),
+            ..Default::default()
+        };
+        let (store, dir) = ObjectStore::from_uri_and_params(
+            Arc::new(ObjectStoreRegistry::default()),
+            "tos://bucket/table/_versions",
+            &params,
+        )
+        .await
+        .unwrap();
+        let mut store = (*store).clone();
+        let limit = NonZeroUsize::new(2).unwrap();
+        assert!(
+            store
+                .try_list_with_first_page_limit(dir.clone(), limit)
+                .is_some()
+        );
+        store.list_is_lexically_ordered = false;
+        assert!(
+            store
+                .try_list_with_first_page_limit(dir.clone(), limit)
+                .is_none()
+        );
+        store.list_is_lexically_ordered = true;
+        let mut replaced = store.clone();
+        replaced.inner = Arc::new(InMemory::new());
+        assert!(
+            replaced
+                .try_list_with_first_page_limit(dir.clone(), limit)
+                .is_none()
+        );
+        store.apply_wrapper(&crate::utils::tracking_store::IOTracker::default());
+        assert!(store.try_list_with_first_page_limit(dir, limit).is_none());
     }
 
     #[tokio::test]
@@ -379,7 +572,7 @@ mod tests {
                         "data/c".into(),
                         "other/d".into(),
                     ]))),
-                    expected_start_after: Some("data/a"),
+                    expected_start_after: Some("data/a".into()),
                     page_size: Some(1),
                     ..Default::default()
                 }))

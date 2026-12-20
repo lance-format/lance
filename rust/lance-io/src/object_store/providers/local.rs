@@ -192,7 +192,7 @@ impl ObjectStoreProvider for FileStoreProvider {
                 Arc::downgrade(&inner),
             )),
             opendal_path_encoding: None,
-            native_s3_lister_backend: None,
+            first_page_lister: None,
             builtin_physical_store: Some((
                 super::BuiltinPhysicalStoreKind::Local,
                 Arc::downgrade(&inner),

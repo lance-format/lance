@@ -25,7 +25,7 @@ use tracing::instrument;
 
 use lance_core::{Error, Result};
 
-use super::{LIST_MAX_RETRIES, ListRetryStream, ObjectStore};
+use super::{FirstPageLister, LIST_MAX_RETRIES, ListRetryStream, ObjectStore};
 
 #[cfg(feature = "metrics")]
 use crate::object_store::metrics::{InFlightGuard, record_outcome};
@@ -164,16 +164,28 @@ impl ObjectStore {
         dir: Path,
         limit: NonZeroUsize,
     ) -> Option<BoxStream<'static, object_store::Result<ObjectMeta>>> {
-        // S3 Standard supports ordered keys and continuing a listing with a
-        // different MaxKeys. The generic paginated API makes no such guarantees.
-        // The native S3 capability is bound to `inner`. A registered custom
-        // provider may reuse the scheme or even replace a native store's backend.
-        if self.scheme() != "s3"
-            || !self.list_is_lexically_ordered
-            || self.commit_handler_type().is_none()
-            || !self.has_native_s3_lister()
-        {
+        if !self.list_is_lexically_ordered {
             return None;
+        }
+        match self.selected_first_page_lister()? {
+            #[cfg(feature = "tos")]
+            FirstPageLister::Tos(lister)
+                if self.builtin_physical_store_kind()
+                    == Some(super::providers::BuiltinPhysicalStoreKind::Tos) =>
+            {
+                let stream = lister.list_with_first_page_limit(&dir, limit);
+                self.io_tracker.record_read("list", dir, 0, None);
+                #[cfg(feature = "metrics")]
+                let stream = if let Some(base) = self.io_tracker.metrics_base() {
+                    super::metrics::meter_list_stream(stream, base.to_owned())
+                } else {
+                    stream
+                };
+                return Some(stream);
+            }
+            FirstPageLister::S3
+                if self.scheme() == "s3" && self.commit_handler_type().is_some() => {}
+            _ => return None,
         }
         let lister = self.paginated_lister.clone()?;
         let store = self.clone();

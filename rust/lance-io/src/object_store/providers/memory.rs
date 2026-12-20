@@ -50,7 +50,7 @@ impl MemoryStoreProvider {
             // Listed in full: the store is already in memory, so a page costs no less than
             // the directory does.
             paginated_lister: None,
-            native_s3_lister_backend: None,
+            first_page_lister: None,
             builtin_physical_store: None,
             commit_handler_type: None,
         })

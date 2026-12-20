@@ -372,10 +372,11 @@ where
 
 fn can_prefetch(tailer: &WalTailer) -> bool {
     let store = &tailer.object_store;
-    // The lazy listing is only available for a current native S3 Standard
-    // backend. Check that capability without polling the stream. A wrapper
+    // Require native S3 Standard even when other backends support a bounded
+    // first page. Check that capability without polling the stream. A wrapper
     // can preserve native pagination while implementing its own HEAD/GET.
-    Arc::ptr_eq(store, &store.for_external_blobs())
+    store.scheme() == "s3"
+        && Arc::ptr_eq(store, &store.for_external_blobs())
         && store
             .try_read_dir_all_with_first_page_limit(tailer.wal_dir.clone(), NonZeroUsize::MIN)
             .is_some()

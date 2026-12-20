@@ -465,7 +465,7 @@ impl ObjectStoreRegistry {
         };
         let mutation_backend = store.selected_mutation_backend();
         let uses_opendal_path_encoding = store.uses_opendal_path_encoding();
-        let native_s3_lister_backend = store.has_native_s3_lister();
+        let first_page_lister = store.selected_first_page_lister().cloned();
         let builtin_physical_store = provider
             .builtin_physical_provider_token()
             .map(BuiltinPhysicalProviderToken::kind)
@@ -521,7 +521,7 @@ impl ObjectStoreRegistry {
         store.set_directory_store(directory_store);
         store.set_opendal_path_encoding(uses_opendal_path_encoding);
         store.commit_handler_type = Some((commit_handler_type, Arc::downgrade(&store.inner)));
-        store.set_native_s3_lister(native_s3_lister_backend && store.paginated_lister.is_some());
+        store.set_first_page_lister(first_page_lister);
         store.set_builtin_physical_store(builtin_physical_store);
         if let Some(kind) = mutation_backend
             && !store.has_wrapper()

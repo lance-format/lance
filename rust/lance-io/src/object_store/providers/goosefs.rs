@@ -516,7 +516,7 @@ impl ObjectStoreProvider for GooseFsStoreProvider {
                 .calculate_object_store_prefix(&base_path, params.storage_options())?,
             // Listed in full: no paginated lister covers OpenDAL yet.
             paginated_lister: None,
-            native_s3_lister_backend: None,
+            first_page_lister: None,
             commit_handler_type: None,
         })
     }

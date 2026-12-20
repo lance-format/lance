@@ -434,12 +434,7 @@ impl object_store::ObjectStore for MeteredObjectStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
-        record_count(&self.base, "list");
-        meter_list_stream(
-            self.target.list(prefix),
-            self.base.clone(),
-            InFlightGuard::new(&self.base, "list"),
-        )
+        meter_list_stream(self.target.list(prefix), self.base.clone())
     }
 
     fn list_with_offset(
@@ -447,11 +442,9 @@ impl object_store::ObjectStore for MeteredObjectStore {
         prefix: Option<&Path>,
         offset: &Path,
     ) -> BoxStream<'static, OSResult<ObjectMeta>> {
-        record_count(&self.base, "list");
         meter_list_stream(
             self.target.list_with_offset(prefix, offset),
             self.base.clone(),
-            InFlightGuard::new(&self.base, "list"),
         )
     }
 
@@ -482,11 +475,12 @@ impl object_store::ObjectStore for MeteredObjectStore {
 
 /// Count errors yielded while draining a list stream. The request itself is
 /// counted once when the stream is created (a single LIST may return many items).
-fn meter_list_stream(
+pub(super) fn meter_list_stream(
     stream: BoxStream<'static, OSResult<ObjectMeta>>,
     base: String,
-    in_flight: InFlightGuard,
 ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+    record_count(&base, "list");
+    let in_flight = InFlightGuard::new(&base, "list");
     stream
         .map(move |result| {
             // Reference `in_flight` so this `move` closure captures (owns) the
