@@ -5439,16 +5439,17 @@ mod composite {
 
     async fn index_coverage(dataset: &Dataset, name: &str) -> Vec<u32> {
         let indices = load_all_indices(dataset).await.unwrap();
-        let segment = indices
-            .iter()
-            .find(|index| index.name == name)
-            .expect("index segment should be committed");
-        segment
-            .fragment_bitmap
-            .as_ref()
-            .expect("coverage should be recorded")
-            .iter()
-            .collect()
+        let mut coverage = RoaringBitmap::new();
+        let mut found = false;
+        for segment in indices.iter().filter(|index| index.name == name) {
+            found = true;
+            coverage |= segment
+                .fragment_bitmap
+                .as_ref()
+                .expect("coverage should be recorded");
+        }
+        assert!(found, "index segment should be committed");
+        coverage.iter().collect()
     }
 
     #[rstest::rstest]
@@ -5480,6 +5481,9 @@ mod composite {
             HashMap::new()
         });
 
+        let btree_details = Some(Arc::new(
+            prost_types::Any::from_msg(&lance_index::pbold::BTreeIndexDetails::default()).unwrap(),
+        ));
         let dataset = commit(
             dataset,
             vec![
@@ -5503,13 +5507,19 @@ mod composite {
                     )
                     .unwrap(),
                 ),
-                // The index covers the fragment this same commit minted, which
-                // has no id until the commit lands.
                 Action::AddIndexSegment(
                     AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                        index_details: btree_details.clone(),
                         metadata: segment_metadata.clone(),
-                        ..index_segment("by_a", vec![Ref::Committed(existing), Ref::Local(0)])
-                            .into_parts()
+                        ..index_segment("by_a", vec![Ref::Committed(existing)]).into_parts()
+                    })
+                    .unwrap(),
+                ),
+                Action::AddIndexSegment(
+                    AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                        index_details: btree_details,
+                        metadata: segment_metadata.clone(),
+                        ..index_segment("by_a", vec![Ref::Local(0)]).into_parts()
                     })
                     .unwrap(),
                 ),
@@ -5530,8 +5540,12 @@ mod composite {
             fragment_metadata.as_ref()
         );
         let indices = load_all_indices(&reopened).await.unwrap();
-        assert_eq!(indices.len(), 1);
-        assert_eq!(&indices[0].metadata, segment_metadata.as_ref());
+        assert_eq!(indices.len(), 2);
+        assert!(
+            indices
+                .iter()
+                .all(|index| &index.metadata == segment_metadata.as_ref())
+        );
         assert_eq!(
             index_coverage(&reopened, "by_a").await,
             vec![existing as u32, appended as u32]

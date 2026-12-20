@@ -329,6 +329,11 @@ async fn record_built_coverage_parts(
     bitmap: &RoaringBitmap,
     segment_files: &[lance_table::format::IndexFile],
 ) -> Result<()> {
+    // Private staged views have no committed manifest path to attest against,
+    // so any receipt written here would always fail validation.
+    if dataset.staged_indices.is_some() {
+        return Ok(());
+    }
     let snapshot_etag = dataset.manifest_location().e_tag.clone();
     let covered = bitmap & dataset.fragment_bitmap().as_ref();
     if covered.is_empty() {

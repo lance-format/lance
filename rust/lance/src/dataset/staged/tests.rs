@@ -81,4 +81,5 @@ fn merge_small_fragments() -> CompactionOptions {
 
 mod append;
 mod delete_update;
+mod index;
 mod isolation;
