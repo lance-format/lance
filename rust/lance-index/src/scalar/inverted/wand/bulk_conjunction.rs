@@ -1320,14 +1320,25 @@ fn position_block(posting: &mut PostingIterator, target: u32) -> u64 {
     let PostingList::Compressed(ref list) = posting.list else {
         unreachable!("bulk AND requires compressed postings");
     };
-    let block_idx = posting.block_idx_for_doc(list, posting.block_idx, target);
-    let block_up_to = if block_idx + 1 < list.blocks.len() {
-        u64::from(list.block_least_doc_id(block_idx + 1)).saturating_sub(1)
-    } else {
-        TERMINATED_DOC_ID
-    };
-    posting.block_idx = block_idx;
-    block_up_to.max(u64::from(target))
+    let next_block_idx = posting.block_idx + 1;
+    if next_block_idx >= list.blocks.len() {
+        return TERMINATED_DOC_ID;
+    }
+
+    // Most windows stay in the same block. Its next boundary answers both
+    // the positioning check and the inclusive window-end calculation.
+    let first_docs = list.block_first_docs();
+    let mut next_first_doc = first_docs[next_block_idx];
+    if next_first_doc <= target {
+        posting.block_idx = posting.block_idx_for_doc(list, next_block_idx, target);
+        let Some(&first_doc) = first_docs.get(posting.block_idx + 1) else {
+            return TERMINATED_DOC_ID;
+        };
+        next_first_doc = first_doc;
+    }
+    u64::from(next_first_doc)
+        .saturating_sub(1)
+        .max(u64::from(target))
 }
 
 /// A clause's or member's decoded doc-ID block in a window: `len` documents
@@ -1411,6 +1422,49 @@ mod tests {
     use super::super::tests::generate_impact_posting_list_with_freqs_and_block_size;
     use super::*;
     use crate::scalar::inverted::LEGACY_BLOCK_SIZE;
+    use crate::scalar::inverted::impact::IMPACT_LEVEL1_BLOCKS;
+
+    #[rstest]
+    fn position_block_tracks_the_next_boundary(
+        #[values(LEGACY_BLOCK_SIZE, MAX_POSTING_BLOCK_SIZE)] block_size: usize,
+        #[values(false, true)] with_impacts: bool,
+    ) {
+        let group = IMPACT_LEVEL1_BLOCKS * block_size;
+        let len = 3 * group + 1;
+        let ids: Vec<_> = (0..len as u32).map(|i| 3 * i).collect();
+        let mut list = generate_impact_posting_list_with_freqs_and_block_size(
+            ids.clone(),
+            vec![1; len],
+            vec![1; len],
+            block_size,
+        );
+        if !with_impacts && let PostingList::Compressed(posting) = &mut list {
+            posting.impacts = None;
+        }
+        let mut posting = PostingIterator::new("term".into(), 0, 0, list, len);
+
+        // Stay in a block, land on its successor, jump across impact groups,
+        // and finally reach the one-document tail.
+        for target in [
+            0,
+            ids[block_size] - 1,
+            ids[block_size],
+            ids[9 * block_size],
+            ids[18 * block_size],
+            ids[2 * group - 1],
+            ids[2 * group] - 1,
+            ids[2 * group],
+            ids[len - 1],
+            u32::MAX,
+        ] {
+            let expected = (ids.partition_point(|&id| id <= target) - 1) / block_size;
+            let end = ids
+                .get((expected + 1) * block_size)
+                .map_or(TERMINATED_DOC_ID, |&id| u64::from(id - 1));
+            assert_eq!(position_block(&mut posting, target), end);
+            assert_eq!(posting.block_idx, expected);
+        }
+    }
 
     #[rstest]
     #[case::legacy(LEGACY_BLOCK_SIZE, 9)]
