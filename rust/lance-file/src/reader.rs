@@ -8,7 +8,10 @@ use std::{
     io::Cursor,
     ops::Range,
     pin::Pin,
-    sync::{Arc, OnceLock, RwLock},
+    sync::{
+        Arc, OnceLock, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use arrow_array::{RecordBatch, RecordBatchReader};
@@ -577,6 +580,15 @@ impl CachedProjectionPlan {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct AdmittedFlatReadScope {
+    pub(crate) projection: ReaderProjection,
+    pub(crate) disjoint_ranges: Box<[Range<u64>]>,
+    pub(crate) max_selected_rows: u64,
+    pub(crate) max_range_count: usize,
+    pub(crate) consumed: AtomicBool,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct DecodeEngine {
     path: Arc<Path>,
@@ -597,6 +609,8 @@ pub(crate) struct DecodeEngine {
     projection_plans: Arc<RwLock<Vec<Arc<CachedProjectionPlan>>>>,
     /// Optional explicit V2.0 codec memory pool cap (independent of `options.batch_size_bytes`).
     v20_codec_pool_budget: Option<u64>,
+    /// Single-read projection and row-range contract for `FileReader::admit_flat_index_ranges`.
+    pub(crate) admitted_flat_scope: Option<Arc<AdmittedFlatReadScope>>,
 }
 
 /// A projection-scoped reader for a current-format Lance file.
@@ -812,7 +826,8 @@ impl FileReader {
         if matches!(
             self.version(),
             ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0
-        ) {
+        ) || self.core.admitted_flat_scope.is_some()
+        {
             return Ok(None);
         }
         let Some(scheduler) = self.core.scheduler.with_decode_budget(bytes)? else {
@@ -2433,6 +2448,7 @@ impl DecodeEngine {
             base_plan: Arc::new(OnceLock::new()),
             projection_plans: Arc::new(RwLock::new(Vec::new())),
             v20_codec_pool_budget: None,
+            admitted_flat_scope: None,
         })
     }
 
@@ -2450,6 +2466,7 @@ impl DecodeEngine {
             base_plan: self.base_plan.clone(),
             projection_plans: self.projection_plans.clone(),
             v20_codec_pool_budget: self.v20_codec_pool_budget,
+            admitted_flat_scope: self.admitted_flat_scope.clone(),
         }
     }
 
@@ -2544,12 +2561,90 @@ impl DecodeEngine {
         Ok(())
     }
 
+    fn validate_admitted_projection(&self, projection: Option<&ReaderProjection>) -> Result<()> {
+        if let Some(scope) = &self.admitted_flat_scope {
+            let effective = projection.unwrap_or(&self.base_projection);
+            if !projections_match(effective, &scope.projection) {
+                return Err(Error::backpressure(
+                    "admitted flat index reader cannot read a different projection",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn consume_admitted_flat_read(
+        &self,
+        requested_rows: &RequestedRows,
+        filter_is_noop: bool,
+        mode: StreamMode,
+    ) -> Result<()> {
+        let Some(scope) = &self.admitted_flat_scope else {
+            return Ok(());
+        };
+        if mode == StreamMode::ByteViews {
+            return Err(Error::backpressure(
+                "admitted flat index reader does not size byte-view conversion",
+            ));
+        }
+        if !filter_is_noop {
+            return Err(Error::backpressure(
+                "admitted flat index reader does not size filter evaluation",
+            ));
+        }
+        let RequestedRows::Ranges(ranges) = requested_rows else {
+            return Err(Error::backpressure(
+                "admitted flat index reader requires row-range reads",
+            ));
+        };
+        if ranges.len() > scope.max_range_count {
+            return Err(Error::backpressure(
+                "admitted flat index reader requested more ranges than admitted",
+            ));
+        }
+        let mut selected_rows = 0u64;
+        for range in ranges {
+            if range.is_empty() {
+                continue;
+            }
+            selected_rows = selected_rows
+                .checked_add(range.end - range.start)
+                .ok_or_else(|| {
+                    Error::backpressure("admitted flat index read row count overflow")
+                })?;
+            let idx = scope
+                .disjoint_ranges
+                .partition_point(|admitted| admitted.end <= range.start);
+            let contained = scope
+                .disjoint_ranges
+                .get(idx)
+                .is_some_and(|admitted| range.start >= admitted.start && range.end <= admitted.end);
+            if !contained {
+                return Err(Error::backpressure(
+                    "admitted flat index reader requested rows outside the admitted ranges",
+                ));
+            }
+        }
+        if selected_rows > scope.max_selected_rows {
+            return Err(Error::backpressure(
+                "admitted flat index reader requested more rows than admitted",
+            ));
+        }
+        if scope.consumed.swap(true, Ordering::AcqRel) {
+            return Err(Error::backpressure(
+                "admitted flat index reader reservation has already been consumed",
+            ));
+        }
+        Ok(())
+    }
+
     async fn resolve_plan(
         &self,
         projection: Option<ReaderProjection>,
         expand_blobs: bool,
     ) -> Result<Arc<CachedProjectionPlan>> {
         self.require_decode_budget()?;
+        self.validate_admitted_projection(projection.as_ref())?;
         let (is_base, cached) = self.lookup_cached_plan(projection.as_ref());
         if let Some(plan) = cached {
             return Ok(plan);
@@ -2582,6 +2677,7 @@ impl DecodeEngine {
         projection: Option<ReaderProjection>,
     ) -> Result<Arc<CachedProjectionPlan>> {
         self.require_decode_budget()?;
+        self.validate_admitted_projection(projection.as_ref())?;
         let (is_base, cached) = self.lookup_cached_plan(projection.as_ref());
         if let Some(plan) = cached {
             return Ok(plan);
@@ -2607,13 +2703,14 @@ impl DecodeEngine {
         batch_size: u32,
         filter: FilterExpression,
     ) -> Result<Pin<Box<dyn Stream<Item = ReadBatchTask> + Send>>> {
+        let requested_rows = params_to_requested_rows(&params, plan.read_len)?;
+        let filter = if matches!(params, ReadBatchParams::Indices(_)) {
+            FilterExpression::no_filter()
+        } else {
+            filter
+        };
+        self.consume_admitted_flat_read(&requested_rows, filter.is_noop(), StreamMode::Default)?;
         let tasks = if let Some(scheduler) = &plan.scheduler {
-            let requested_rows = params_to_requested_rows(&params, plan.read_len)?;
-            let filter = if matches!(params, ReadBatchParams::Indices(_)) {
-                FilterExpression::no_filter()
-            } else {
-                filter
-            };
             scheduler
                 .schedule_and_decode(
                     requested_rows,
@@ -2653,21 +2750,27 @@ impl DecodeEngine {
         }
         let prefer_inline_decode = mode == StreamMode::PreferInline;
         let plan = self.resolve_plan(projection, true).await?;
+        if self.admitted_flat_scope.is_some() && mode == StreamMode::ByteViews {
+            return Err(Error::backpressure(
+                "admitted flat index reader does not size byte-view conversion",
+            ));
+        }
         if plan.output_schema.is_none()
             && let Some(scheduler) = &plan.scheduler
         {
+            let requested_rows = params_to_requested_rows(&params, plan.read_len)?;
+            let effective_filter = if matches!(params, ReadBatchParams::Indices(_)) {
+                FilterExpression::no_filter()
+            } else {
+                filter
+            };
+            self.consume_admitted_flat_read(&requested_rows, effective_filter.is_noop(), mode)?;
             let projected;
             let scheduler = if mode == StreamMode::ByteViews {
                 projected = scheduler.with_byte_views();
                 &projected
             } else {
                 scheduler.as_ref()
-            };
-            let requested_rows = params_to_requested_rows(&params, plan.read_len)?;
-            let effective_filter = if matches!(params, ReadBatchParams::Indices(_)) {
-                FilterExpression::no_filter()
-            } else {
-                filter
             };
             // Exact single-page-per-column single-GET fast path: when every
             // projected column has exactly one page matching a contiguous row
@@ -2790,6 +2893,11 @@ impl DecodeEngine {
     }
 
     pub(crate) async fn read_global_buffer(&self, index: u32) -> Result<Bytes> {
+        if self.admitted_flat_scope.is_some() {
+            return Err(Error::backpressure(
+                "admitted flat index reader cannot read global buffers",
+            ));
+        }
         let file_buffers = self.metadata_provider.file_buffers();
         let buffer_desc = file_buffers.get(index as usize).ok_or_else(|| {
             Error::invalid_input(format!(
@@ -3312,8 +3420,14 @@ impl FileReader {
         filter: FilterExpression,
     ) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
         let plan = self.core.resolve_plan_sync(self.metadata(), projection)?;
+        let requested_rows = params_to_requested_rows(&params, plan.read_len)?;
+        let filter_is_noop = matches!(params, ReadBatchParams::Indices(_)) || filter.is_noop();
+        self.core.consume_admitted_flat_read(
+            &requested_rows,
+            filter_is_noop,
+            StreamMode::Default,
+        )?;
         let reader = if let Some(scheduler) = &plan.scheduler {
-            let requested_rows = params_to_requested_rows(&params, plan.read_len)?;
             scheduler.schedule_and_decode_blocking(
                 requested_rows,
                 filter,

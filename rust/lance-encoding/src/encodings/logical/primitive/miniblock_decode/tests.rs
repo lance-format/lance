@@ -2044,8 +2044,16 @@ async fn dictionary_init_keeps_decode_lease_after_cancellation() {
     struct AdmittedIo(Arc<()>);
 
     impl EncodingsIo for AdmittedIo {
+        fn has_payload_read_budget(&self) -> bool {
+            true
+        }
+
         fn decode_reservation(&self) -> Option<Arc<dyn Send + Sync>> {
             Some(self.0.clone())
+        }
+
+        fn with_decode_budget(&self, _bytes: u64) -> crate::Result<Option<Arc<dyn EncodingsIo>>> {
+            Ok(Some(Arc::new(Self(self.0.clone()))))
         }
 
         fn submit_request(
@@ -2099,7 +2107,34 @@ async fn dictionary_init_keeps_decode_lease_after_cancellation() {
     let finished = Arc::new(AtomicBool::new(false));
     let lease = Arc::new(());
     let weak = Arc::downgrade(&lease);
-    let io: Arc<dyn EncodingsIo> = Arc::new(AdmittedIo(lease));
+    let raw_io: Arc<dyn EncodingsIo> = Arc::new(AdmittedIo(lease));
+    // Exercise the full production wrapper chain (`StructuralMetadataIo` ->
+    // `SchedulerContext` / `RequestBatch` + nested `RequestBatch` + `LateReadGuard`)
+    // and drop all wrapper handles before asserting the detached CPU lease.
+    let cache = lance_core::cache::LanceCache::with_capacity(1024);
+    let metadata_wrapped = super::super::structure::StructuralMetadataIo::wrap(
+        raw_io,
+        Some(lance_core::cache::WeakLanceCache::from(&cache)),
+    );
+    assert!(metadata_wrapped.has_payload_read_budget());
+    assert!(metadata_wrapped.decode_reservation().is_some());
+    let metadata_rebudgeted = metadata_wrapped
+        .with_decode_budget(64)
+        .unwrap()
+        .expect("StructuralMetadataIo::with_decode_budget");
+    let context = crate::decoder::SchedulerContext::new(
+        metadata_rebudgeted,
+        Arc::new(lance_core::cache::LanceCache::no_cache()),
+    );
+    assert!(context.io().has_payload_read_budget());
+    assert!(context.io().decode_reservation().is_some());
+    assert!(context.io().with_decode_budget(64).unwrap().is_some());
+    let late_guard: Arc<dyn EncodingsIo> = Arc::new(context.late_read_guard());
+    assert!(late_guard.has_payload_read_budget());
+    assert!(late_guard.decode_reservation().is_some());
+    assert!(late_guard.with_decode_budget(64).unwrap().is_some());
+    let io = context.io().clone();
+    drop((late_guard, context, metadata_wrapped));
     let chunk = miniblock_chunk(&0u32.to_le_bytes(), false);
     let word = (((chunk.len() / MINIBLOCK_ALIGNMENT - 1) << 4) as u16).to_le_bytes();
     let dict = Bytes::from(vec![0u8; 16 * 1024]);
@@ -2143,7 +2178,11 @@ async fn dictionary_init_keeps_decode_lease_after_cancellation() {
         .unwrap()
         .with_buffers(vec![Bytes::copy_from_slice(&word), dict])
         .unwrap();
-    let waiter = tokio::spawn(async move { scheduler.init_from_buffers(init, &io).await });
+    let waiter = tokio::spawn(async move {
+        let res = scheduler.init_from_buffers(init, &io).await;
+        drop(io);
+        res
+    });
     tokio::time::timeout(Duration::from_secs(3), async {
         while !started.load(Ordering::SeqCst) {
             tokio::task::yield_now().await;

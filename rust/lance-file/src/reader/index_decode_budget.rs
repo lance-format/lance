@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::{ops::Range, sync::Arc};
+use std::{
+    ops::Range,
+    sync::{Arc, atomic::AtomicBool},
+};
 
 use arrow_schema::DataType;
 use bytes::Bytes;
@@ -22,7 +25,7 @@ use lance_encoding::{
     },
 };
 
-use super::{FileReader, ReaderProjection, StructuralPageSchedulerPool};
+use super::{AdmittedFlatReadScope, FileReader, ReaderProjection, StructuralPageSchedulerPool};
 use crate::version::ConcreteFileVersion;
 
 #[derive(Default)]
@@ -244,6 +247,7 @@ impl FileReader {
     ) -> Result<Option<Self>> {
         if !self.core.scheduler.has_payload_read_budget()
             || self.core.scheduler.decode_reservation().is_some()
+            || self.core.admitted_flat_scope.is_some()
         {
             return Ok(None);
         }
@@ -269,7 +273,8 @@ impl FileReader {
         let per_range = (3 * std::mem::size_of::<usize>()
             + 2 * std::mem::size_of::<u32>()
             + 2 * std::mem::size_of::<Range<u64>>()) as u64;
-        let mut workspace = (ranges.len() as u64)
+        let max_range_count = ranges.len().max(1);
+        let mut workspace = (max_range_count as u64)
             .checked_mul(per_range)
             .and_then(|bytes| {
                 bytes.checked_add(u64::from(total_rows) * std::mem::size_of::<u32>() as u64)
@@ -373,20 +378,44 @@ impl FileReader {
                 return Err(Error::invalid_input("flat index read exceeds the column"));
             }
         }
-        drop((disjoint_ranges, range_prep_hold));
+        let scope_bytes = (std::mem::size_of::<AdmittedFlatReadScope>() as u64)
+            .checked_add(
+                (disjoint_ranges.len() as u64)
+                    .checked_mul(std::mem::size_of::<Range<u64>>() as u64)
+                    .ok_or_else(unsupported_layout)?,
+            )
+            .and_then(|bytes| {
+                bytes.checked_add(
+                    (projection.column_indices.len() as u64)
+                        .checked_mul(std::mem::size_of::<u32>() as u64)?,
+                )
+            })
+            .ok_or_else(unsupported_layout)?;
+        workspace = workspace
+            .checked_add(scope_bytes)
+            .ok_or_else(unsupported_layout)?;
         let mut reader = self
             .with_decode_budget(workspace)?
             .ok_or_else(unsupported_layout)?;
+        let scope = Arc::new(AdmittedFlatReadScope {
+            projection: projection.clone(),
+            disjoint_ranges: disjoint_ranges.into_boxed_slice(),
+            max_selected_rows: u64::from(total_rows),
+            max_range_count,
+            consumed: AtomicBool::new(false),
+        });
+        drop(range_prep_hold);
+        let no_cache = Arc::new(LanceCache::no_cache());
+        reader.core.cache = no_cache.clone();
+        reader.core.options.decoder_config.cache_repetition_index = false;
+        reader.core.page_pool = Arc::new(StructuralPageSchedulerPool::new_with_file_scoped_cache(
+            no_cache,
+        ));
         if !prefetched.is_empty() {
-            let no_cache = Arc::new(LanceCache::no_cache());
-            reader.core.cache = no_cache.clone();
-            reader.core.options.decoder_config.cache_repetition_index = false;
-            reader.core.page_pool = Arc::new(
-                StructuralPageSchedulerPool::new_with_file_scoped_cache(no_cache),
-            );
             let scheduler = prefetched.into_io(reader.core.scheduler.clone());
             reader = reader.with_scheduler(scheduler);
         }
+        reader.core.admitted_flat_scope = Some(scope);
         Ok(Some(reader))
     }
 
@@ -1741,6 +1770,602 @@ mod tests {
             .collect();
         assert_eq!(values, vec![2, 3, 600, 601, 602]);
         drop((batches, admitted, reader));
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn opens_admitted_file_with_extension_field_and_non_utf8_metadata() {
+        use byteorder::{ByteOrder, LittleEndian, WriteBytesExt};
+        use lance_arrow::ARROW_EXT_NAME_KEY;
+        use prost::Message;
+
+        let fs = FsFixture::default();
+        let mut field_meta = HashMap::new();
+        field_meta.insert(
+            ARROW_EXT_NAME_KEY.to_owned(),
+            "lance.test.ext_u32".to_owned(),
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("doc_id", DataType::UInt32, false).with_metadata(field_meta),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(UInt32Array::from_iter_values(0..128_u32)) as ArrayRef],
+        )
+        .unwrap();
+        write_lance_file(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            &fs,
+            ConcreteFileVersion::V2_2,
+            FileWriterOptions::default(),
+        )
+        .await;
+
+        // Patch raw non-UTF-8 byte values into both Schema.metadata and Field.metadata.
+        let orig = fs.object_store.read_one_all(&fs.tmp_path).await.unwrap();
+        let footer = FileReader::decode_footer(&orig).unwrap();
+        let gbo_slice = orig.slice(
+            footer.global_buff_offsets_start as usize..(orig.len() - crate::reader::FOOTER_LEN),
+        );
+        let mut gbo = FileReader::do_decode_gbo_table(&gbo_slice, &footer).unwrap();
+        let old_schema_pos = gbo[0].position as usize;
+        let old_schema_end = old_schema_pos + gbo[0].size as usize;
+        let mut descriptor =
+            crate::format::pb::FileDescriptor::decode(&orig[old_schema_pos..old_schema_end])
+                .unwrap();
+        let pb_schema = descriptor.schema.as_mut().unwrap();
+        assert_eq!(pb_schema.fields[0].extension_name, "lance.test.ext_u32");
+        pb_schema
+            .metadata
+            .insert("raw_schema".to_owned(), vec![0xff, 0xfe, 0x80]);
+        pb_schema.fields[0]
+            .metadata
+            .insert("raw_field".to_owned(), vec![0xc0, 0xaf]);
+        let new_schema_bytes = descriptor.encode_to_vec();
+        let delta = new_schema_bytes.len() as i64 - gbo[0].size as i64;
+        let shift = |pos: u64| (pos as i64 + delta) as u64;
+        gbo[0].size = new_schema_bytes.len() as u64;
+        for buf in gbo.iter_mut().skip(1) {
+            buf.position = shift(buf.position);
+        }
+
+        let mut patched = Vec::new();
+        patched.extend_from_slice(&orig[..old_schema_pos]);
+        patched.extend_from_slice(&new_schema_bytes);
+        patched.extend_from_slice(&orig[old_schema_end..footer.column_meta_offsets_start as usize]);
+        let old_cmo = &orig
+            [footer.column_meta_offsets_start as usize..footer.global_buff_offsets_start as usize];
+        for entry in old_cmo.as_chunks::<16>().0 {
+            let pos = LittleEndian::read_u64(&entry[..8]);
+            let len = LittleEndian::read_u64(&entry[8..]);
+            patched.write_u64::<LittleEndian>(shift(pos)).unwrap();
+            patched.write_u64::<LittleEndian>(len).unwrap();
+        }
+        let new_gbo_start = patched.len() as u64;
+        for buf in &gbo {
+            patched.write_u64::<LittleEndian>(buf.position).unwrap();
+            patched.write_u64::<LittleEndian>(buf.size).unwrap();
+        }
+        patched
+            .write_u64::<LittleEndian>(shift(footer.column_meta_start))
+            .unwrap();
+        patched
+            .write_u64::<LittleEndian>(shift(footer.column_meta_offsets_start))
+            .unwrap();
+        patched.write_u64::<LittleEndian>(new_gbo_start).unwrap();
+        patched
+            .write_u32::<LittleEndian>(footer.num_global_buffers)
+            .unwrap();
+        patched
+            .write_u32::<LittleEndian>(footer.num_columns)
+            .unwrap();
+        patched
+            .write_u16::<LittleEndian>(footer.major_version)
+            .unwrap();
+        patched
+            .write_u16::<LittleEndian>(footer.minor_version)
+            .unwrap();
+        patched.extend_from_slice(crate::format::MAGIC);
+
+        let patched_path = lance_core::utils::tempfile::TempObjFile::default();
+        fs.object_store.put(&patched_path, &patched).await.unwrap();
+
+        let scan = ScanScheduler::new(
+            fs.object_store.clone(),
+            SchedulerConfig::max_bandwidth(&fs.object_store),
+        );
+        let ordinary_file = scan
+            .open_file(&patched_path, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+        let ordinary_reader = FileReader::try_open(
+            ordinary_file,
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &LanceCache::no_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        let budget = CountingBudget::new(8 << 20);
+        let budgeted_file = scan
+            .open_file_with_payload_read_budget(
+                &patched_path,
+                0,
+                &CachedFileSize::unknown(),
+                budget.clone(),
+            )
+            .await
+            .unwrap();
+        let budgeted_reader = FileReader::try_open(
+            budgeted_file,
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &LanceCache::no_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(budgeted_reader.schema(), ordinary_reader.schema());
+        assert_eq!(
+            budgeted_reader.schema().metadata,
+            ordinary_reader.schema().metadata
+        );
+        assert_eq!(
+            budgeted_reader.schema().fields[0].extension_name(),
+            Some("lance.test.ext_u32")
+        );
+
+        let projection = ReaderProjection {
+            schema: budgeted_reader.schema().clone(),
+            column_indices: vec![0],
+        };
+        assert!(
+            ordinary_reader
+                .admit_flat_index_ranges(&[10..20], &projection)
+                .await
+                .unwrap()
+                .is_none(),
+            "unbudgeted reader must return Ok(None)"
+        );
+        let admitted = budgeted_reader
+            .admit_flat_index_ranges(&[10..20], &projection)
+            .await
+            .unwrap()
+            .expect("admitted reader");
+        let batches: Vec<RecordBatch> = admitted
+            .read_stream_projected(
+                ReadBatchParams::Range(10..20),
+                16,
+                1,
+                projection,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let values = batches[0].column(0).as_primitive::<UInt32Type>().values();
+        assert_eq!(values, &(10..20_u32).collect::<Vec<_>>()[..]);
+        drop((batches, admitted, budgeted_reader, ordinary_reader));
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn enforces_admitted_projection_ranges_and_single_consumption() {
+        let fs = FsFixture::default();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("col_a", DataType::UInt32, false),
+            Field::new("col_b", DataType::UInt32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt32Array::from_iter_values(0..512_u32)) as ArrayRef,
+                Arc::new(UInt32Array::from_iter_values(1000..1512_u32)) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        write_lance_file(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            &fs,
+            ConcreteFileVersion::V2_2,
+            FileWriterOptions::default(),
+        )
+        .await;
+
+        let budget = CountingBudget::new(8 << 20);
+        let scan = ScanScheduler::new(
+            fs.object_store.clone(),
+            SchedulerConfig::max_bandwidth(&fs.object_store),
+        );
+        let file = scan
+            .open_file_with_payload_read_budget(
+                &fs.tmp_path,
+                0,
+                &CachedFileSize::unknown(),
+                budget.clone(),
+            )
+            .await
+            .unwrap();
+        let reader = FileReader::try_open(
+            file,
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &LanceCache::no_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        let proj_a = ReaderProjection {
+            schema: Arc::new(reader.schema().project(&["col_a"]).unwrap()),
+            column_indices: vec![0],
+        };
+        let proj_b = ReaderProjection {
+            schema: Arc::new(reader.schema().project(&["col_b"]).unwrap()),
+            column_indices: vec![1],
+        };
+        let admitted = reader
+            .admit_flat_index_ranges(&[100..160, 160..220], &proj_a)
+            .await
+            .unwrap()
+            .expect("admitted reader");
+
+        assert!(admitted.with_decode_budget(1024).unwrap().is_none());
+        assert!(
+            admitted
+                .admit_flat_index_ranges(&[100..220], &proj_a)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let before = scan.stats();
+        // Mismatched column projection and full-schema base projection must be rejected.
+        assert!(
+            admitted
+                .read_stream_projected(
+                    ReadBatchParams::Range(100..220),
+                    120,
+                    1,
+                    proj_b,
+                    FilterExpression::no_filter(),
+                )
+                .await
+                .err()
+                .expect("wrong projection")
+                .is_backpressure()
+        );
+        assert!(
+            admitted
+                .read_stream(
+                    ReadBatchParams::Range(100..220),
+                    120,
+                    1,
+                    FilterExpression::no_filter(),
+                )
+                .await
+                .err()
+                .expect("base projection mismatch")
+                .is_backpressure()
+        );
+        // Out-of-bounds ranges, excess range count, excess duplicate rows, Indices, and ByteViews must fail.
+        for bad_params in [
+            ReadBatchParams::Range(99..220),
+            ReadBatchParams::Range(100..221),
+            ReadBatchParams::RangeFull,
+            ReadBatchParams::Ranges(Arc::from([100..110, 120..130, 140..150])),
+            ReadBatchParams::Ranges(Arc::from([100..220, 100..220])),
+            ReadBatchParams::Indices(UInt32Array::from(vec![100, 101])),
+        ] {
+            assert!(
+                admitted
+                    .read_stream_projected(
+                        bad_params,
+                        120,
+                        1,
+                        proj_a.clone(),
+                        FilterExpression::no_filter(),
+                    )
+                    .await
+                    .err()
+                    .expect("unadmitted params")
+                    .is_backpressure()
+            );
+        }
+        assert!(
+            admitted
+                .read_stream_with_byte_views(
+                    ReadBatchParams::Range(100..220),
+                    120,
+                    1,
+                    Some(proj_a.clone()),
+                    FilterExpression::no_filter(),
+                )
+                .await
+                .err()
+                .expect("byte views")
+                .is_backpressure()
+        );
+        assert!(
+            admitted
+                .read_stream_projected_blocking(
+                    ReadBatchParams::Range(0..512),
+                    120,
+                    Some(proj_a.clone()),
+                    FilterExpression::no_filter(),
+                )
+                .err()
+                .expect("blocking wider range")
+                .is_backpressure()
+        );
+        assert_eq!(scan.stats().iops - before.iops, 0);
+
+        // The admitted coalesced read succeeds once, and any second read on the reader or a clone fails.
+        let cloned = admitted.clone();
+        let batches: Vec<RecordBatch> = admitted
+            .read_stream_projected(
+                ReadBatchParams::Range(100..220),
+                120,
+                1,
+                proj_a.clone(),
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            batches[0].column(0).as_primitive::<UInt32Type>().values(),
+            &(100..220_u32).collect::<Vec<_>>()[..]
+        );
+        assert!(
+            cloned
+                .read_stream_projected(
+                    ReadBatchParams::Range(100..220),
+                    120,
+                    1,
+                    proj_a,
+                    FilterExpression::no_filter(),
+                )
+                .await
+                .err()
+                .expect("second read must fail")
+                .is_backpressure()
+        );
+        drop((batches, cloned, admitted, reader));
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn releases_admitted_flat_reservation_when_stream_cancelled_mid_read() {
+        let fs = FsFixture::default();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "tokens",
+            DataType::UInt32,
+            false,
+        )]));
+        let batch0 = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(UInt32Array::from_iter_values(0..512_u32)) as ArrayRef],
+        )
+        .unwrap();
+        let batch1 = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(UInt32Array::from_iter_values(512..1024_u32)) as ArrayRef],
+        )
+        .unwrap();
+        write_lance_file(
+            RecordBatchIterator::new([Ok(batch0), Ok(batch1)], schema),
+            &fs,
+            ConcreteFileVersion::V2_2,
+            FileWriterOptions {
+                data_cache_bytes: Some(1024),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let budget = CountingBudget::new(8 << 20);
+        let scan = ScanScheduler::new(
+            fs.object_store.clone(),
+            SchedulerConfig::max_bandwidth(&fs.object_store),
+        );
+        let file = scan
+            .open_file_with_payload_read_budget(
+                &fs.tmp_path,
+                0,
+                &CachedFileSize::unknown(),
+                budget.clone(),
+            )
+            .await
+            .unwrap();
+        let reader = FileReader::try_open(
+            file,
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &LanceCache::no_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        let projection = ReaderProjection {
+            schema: reader.schema().clone(),
+            column_indices: vec![0],
+        };
+        let admitted = reader
+            .admit_flat_index_ranges(&[0..1024], &projection)
+            .await
+            .unwrap()
+            .expect("admitted reader");
+        let mut stream = admitted
+            .read_stream_projected(
+                ReadBatchParams::Range(0..1024),
+                64,
+                2,
+                projection,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap();
+        let first = stream.try_next().await.unwrap().expect("first batch");
+        assert_eq!(first.num_rows(), 64);
+        // Cancel the multi-batch stream and drop the readers while keeping `first` alive.
+        drop((stream, admitted, reader));
+        assert!(
+            budget.used() > 0,
+            "live batch must hold reservation after stream drop"
+        );
+        drop(first);
+        for _ in 0..50 {
+            if budget.used() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancels_admitted_large_dictionary_file_read_through_scheduler_context_and_request_batch()
+     {
+        let fs = FsFixture::default();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "dict_payload",
+            DataType::LargeBinary,
+            false,
+        )]));
+        // 512 distinct incompressible 64-byte payloads across 16,384 rows produce a
+        // V2.2 MiniBlock dictionary page whose compressed dictionary exceeds 16 KiB
+        // (`ASYNC_DICTIONARY_DECODE_MIN_BYTES`), forcing `MiniBlockScheduler::init_from_buffers`
+        // onto `spawn_cpu` via `FileReader` -> `SchedulerContext` -> `RequestBatch`.
+        let dict_entries: Vec<Vec<u8>> = (0..512_u64)
+            .map(|entry| {
+                let mut state = entry.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(17);
+                (0..64)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        state as u8
+                    })
+                    .collect()
+            })
+            .collect();
+        let rows: Vec<&[u8]> = (0..16_384_usize)
+            .map(|i| dict_entries[i % dict_entries.len()].as_slice())
+            .collect();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(LargeBinaryArray::from(rows)) as ArrayRef],
+        )
+        .unwrap();
+        write_lance_file(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            &fs,
+            ConcreteFileVersion::V2_2,
+            FileWriterOptions::default(),
+        )
+        .await;
+
+        let budget = CountingBudget::new(32 << 20);
+        let scan = ScanScheduler::new(
+            fs.object_store.clone(),
+            SchedulerConfig::max_bandwidth(&fs.object_store),
+        );
+        let file = scan
+            .open_file_with_payload_read_budget(
+                &fs.tmp_path,
+                0,
+                &CachedFileSize::unknown(),
+                budget.clone(),
+            )
+            .await
+            .unwrap();
+        let reader = FileReader::try_open(
+            file,
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &LanceCache::no_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        let page = &reader.metadata().column_infos[0].page_infos[0];
+        let PageEncoding::Structural(layout) = &page.encoding else {
+            panic!("expected structural page");
+        };
+        let Some(Layout::MiniBlockLayout(mb)) = &layout.layout else {
+            panic!("expected miniblock page");
+        };
+        let buffers = MiniBlockBuffers::try_new(&page.buffer_offsets_and_sizes, mb).unwrap();
+        let (_, dict_bytes) = buffers.dictionary.expect("expected dictionary buffer");
+        assert!(
+            dict_bytes >= 16 * 1024,
+            "expected >= 16 KiB compressed dictionary for spawn_cpu path, got {dict_bytes}"
+        );
+
+        let projection = ReaderProjection {
+            schema: reader.schema().clone(),
+            column_indices: vec![0],
+        };
+        let admitted = reader
+            .admit_flat_index_ranges(&[100..220], &projection)
+            .await
+            .unwrap()
+            .expect("admitted reader");
+
+        // Verify `SchedulerContext` / `RequestBatch` constructed over the admitted `FileReader`
+        // scheduler preserves all three reservation-aware capabilities (`has_payload_read_budget`,
+        // `decode_reservation`, and `with_decode_budget`) and keeps the `CountingBudget` charge
+        // alive even after the `FileReader` handles drop.
+        let ctx = lance_encoding::decoder::SchedulerContext::new(
+            admitted.core.scheduler.clone(),
+            Arc::new(LanceCache::no_cache()),
+        );
+        assert!(ctx.io().has_payload_read_budget());
+        let batch_reservation = ctx
+            .io()
+            .decode_reservation()
+            .expect("RequestBatch must propagate FileReader decode_reservation");
+        let rebudgeted = ctx
+            .io()
+            .with_decode_budget(1024)
+            .unwrap()
+            .expect("RequestBatch must propagate with_decode_budget");
+        assert!(rebudgeted.has_payload_read_budget());
+        drop(rebudgeted);
+
+        // Start the `FileReader` read through `ReusableStructuralScheduler` -> `SchedulerContext`
+        // -> `RequestBatch` -> `MiniBlockScheduler` (`spawn_cpu` dictionary decode) and cancel it.
+        {
+            let mut fut = Box::pin(admitted.read_stream_projected(
+                ReadBatchParams::Range(100..220),
+                32,
+                2,
+                projection,
+                FilterExpression::no_filter(),
+            ));
+            let waker = futures::task::noop_waker();
+            let mut cx = std::task::Context::from_waker(&waker);
+            let _ = fut.as_mut().poll(&mut cx);
+        }
+        drop((ctx, admitted, reader));
+        assert!(
+            budget.used() > 0,
+            "RequestBatch decode_reservation must keep FileReader reservation charged until released"
+        );
+        drop(batch_reservation);
+        for _ in 0..50 {
+            if budget.used() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         assert_eq!(budget.used(), 0);
     }
 }

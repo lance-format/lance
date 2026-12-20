@@ -4899,6 +4899,18 @@ impl RequestBatch {
 }
 
 impl EncodingsIo for RequestBatch {
+    fn has_payload_read_budget(&self) -> bool {
+        self.shared.inner.has_payload_read_budget()
+    }
+
+    fn decode_reservation(&self) -> Option<Arc<dyn Send + Sync>> {
+        self.shared.inner.decode_reservation()
+    }
+
+    fn with_decode_budget(&self, bytes: u64) -> Result<Option<Arc<dyn EncodingsIo>>> {
+        self.shared.inner.with_decode_budget(bytes)
+    }
+
     fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {
         self.shared.inner.scoped_io_stats()
     }

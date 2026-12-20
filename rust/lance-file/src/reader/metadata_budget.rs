@@ -3,6 +3,7 @@
 
 use std::mem::size_of;
 
+use lance_arrow::ARROW_EXT_NAME_KEY;
 use lance_core::{Error, Result, datatypes::Field};
 use lance_encoding::{
     decoder::{ColumnInfo, PageInfo},
@@ -17,6 +18,8 @@ use crate::format::{pb, pbfile};
 pub(super) fn index_schema_workspace(wire: &[u8]) -> Result<u64> {
     let mut fields = 0u64;
     let mut entries = 0u64;
+    let mut ext_entries = 0u64;
+    let mut raw_metadata_value_bytes = 0u64;
     visit_bytes(wire, |tag, schema| {
         if tag != 1 {
             return Ok(());
@@ -32,14 +35,26 @@ pub(super) fn index_schema_workspace(wire: &[u8]) -> Result<u64> {
                                     "cannot size the index schema's field type",
                                 ));
                             }
-                            8 | 9 => {
+                            8 => {
                                 return Err(Error::backpressure(
-                                    "cannot size a deprecated dictionary or extension field",
+                                    "cannot size a deprecated dictionary field",
                                 ));
+                            }
+                            9 => {
+                                if std::str::from_utf8(value).is_err() {
+                                    return Err(Error::corrupt_file_named(
+                                        "file descriptor",
+                                        "non-UTF-8 field extension_name",
+                                    ));
+                                }
+                                if !value.is_empty() {
+                                    entries += 1;
+                                    ext_entries += 1;
+                                }
                             }
                             10 => {
                                 entries += 1;
-                                check_string_entry(value)?;
+                                check_metadata_entry(value, &mut raw_metadata_value_bytes)?;
                             }
                             _ => {}
                         }
@@ -48,7 +63,7 @@ pub(super) fn index_schema_workspace(wire: &[u8]) -> Result<u64> {
                 }
                 5 => {
                     entries += 1;
-                    check_string_entry(bytes)?;
+                    check_metadata_entry(bytes, &mut raw_metadata_value_bytes)?;
                 }
                 _ => {}
             }
@@ -78,13 +93,19 @@ pub(super) fn index_schema_workspace(wire: &[u8]) -> Result<u64> {
         + hash_slots::<(u32, u32)>();
     let bytes_per_entry = hash_slots::<(String, Vec<u8>)>() + 2 * hash_slots::<(String, String)>();
     // Strings and byte vectors have room for growth during wire parsing and
-    // for copies during schema construction. Metadata is validated UTF-8 so
-    // the conversion cannot expand it with replacement characters.
+    // for copies during schema construction. Map keys and `extension_name` are
+    // UTF-8 strings; arbitrary metadata value bytes convert with
+    // `String::from_utf8_lossy`, where each invalid byte can expand to a
+    // 3-byte U+FFFD sequence across temporary and owned schema/projection maps.
     let strings = (wire.len() as u64).checked_mul(6);
+    let ext_key_bytes = ext_entries.checked_mul((ARROW_EXT_NAME_KEY.len() as u64) * 8);
+    let lossy_metadata_expansion = raw_metadata_value_bytes.checked_mul(16);
     [
         fields.checked_mul(bytes_per_field),
         entries.checked_mul(bytes_per_entry),
         strings,
+        ext_key_bytes,
+        lossy_metadata_expansion,
     ]
     .into_iter()
     .try_fold(size_of::<pb::FileDescriptor>() as u64, |total, bytes| {
@@ -273,12 +294,21 @@ fn is_index_logical_type(bytes: &[u8]) -> bool {
     )
 }
 
-fn check_string_entry(bytes: &[u8]) -> Result<()> {
+fn check_metadata_entry(bytes: &[u8], raw_value_bytes: &mut u64) -> Result<()> {
     visit_bytes(bytes, |tag, value| {
-        if matches!(tag, 1 | 2) && std::str::from_utf8(value).is_err() {
-            return Err(Error::backpressure(
-                "cannot size non-UTF-8 index schema metadata",
-            ));
+        match tag {
+            1 if std::str::from_utf8(value).is_err() => {
+                return Err(Error::corrupt_file_named(
+                    "file descriptor",
+                    "non-UTF-8 schema metadata key",
+                ));
+            }
+            2 => {
+                *raw_value_bytes = raw_value_bytes
+                    .checked_add(value.len() as u64)
+                    .ok_or_else(|| Error::backpressure("index schema allocation bound overflow"))?;
+            }
+            _ => {}
         }
         Ok(())
     })
@@ -356,12 +386,76 @@ mod tests {
                 .unwrap_err()
                 .is_backpressure()
         );
-        let non_utf8 = descriptor("large_binary", vec![0xff]);
+        let deprecated_dict = pb::FileDescriptor {
+            schema: Some(pb::Schema {
+                fields: vec![pb::Field {
+                    id: 0,
+                    parent_id: -1,
+                    name: "legacy".to_owned(),
+                    logical_type: "string".to_owned(),
+                    dictionary: Some(pb::Dictionary {
+                        offset: 0,
+                        length: 8,
+                    }),
+                    ..Default::default()
+                }],
+                metadata: HashMap::new(),
+            }),
+            length: 4,
+        }
+        .encode_to_vec();
         assert!(
-            index_schema_workspace(&non_utf8)
+            index_schema_workspace(&deprecated_dict)
                 .unwrap_err()
                 .is_backpressure()
         );
+    }
+
+    #[test]
+    fn bounds_non_utf8_metadata_values_and_extension_name_fields() {
+        let ascii = descriptor("large_binary", vec![b'a'; 64]);
+        let non_utf8 = pb::FileDescriptor {
+            schema: Some(pb::Schema {
+                fields: vec![
+                    pb::Field {
+                        id: 0,
+                        parent_id: -1,
+                        name: "postings".to_owned(),
+                        logical_type: "list".to_owned(),
+                        extension_name: "lance.test.postings".to_owned(),
+                        metadata: HashMap::from([("raw_field_meta".to_owned(), vec![0xff, 0xfe])]),
+                        ..Default::default()
+                    },
+                    pb::Field {
+                        id: 1,
+                        parent_id: 0,
+                        name: "item".to_owned(),
+                        logical_type: "large_binary".to_owned(),
+                        ..Default::default()
+                    },
+                ],
+                metadata: HashMap::from([("index_version".to_owned(), vec![0xff; 64])]),
+            }),
+            length: 16,
+        }
+        .encode_to_vec();
+        let ascii_bound = index_schema_workspace(&ascii).unwrap();
+        let non_utf8_bound = index_schema_workspace(&non_utf8).unwrap();
+        // Worst-case U+FFFD replacement (3x) plus synthesized ARROW:extension:name entry.
+        assert!(non_utf8_bound > ascii_bound + 64 * 12 + ARROW_EXT_NAME_KEY.len() as u64);
+
+        // Invalid UTF-8 in a metadata map key (tag 1 of Schema.metadata tag 5) is corrupt wire input.
+        let bad_entry = [0x0au8, 0x02, 0xff, 0xfe, 0x12, 0x01, b'v'];
+        let mut bad_schema = Vec::new();
+        bad_schema.extend_from_slice(&[0x2a, bad_entry.len() as u8]);
+        bad_schema.extend_from_slice(&bad_entry);
+        let mut bad_descriptor = Vec::new();
+        bad_descriptor.extend_from_slice(&[0x0a, bad_schema.len() as u8]);
+        bad_descriptor.extend_from_slice(&bad_schema);
+        assert!(matches!(
+            index_schema_workspace(&bad_descriptor).unwrap_err(),
+            Error::CorruptFile { .. }
+        ));
     }
 
     fn direct<M: Message + prost::Name>(message: &M) -> pbfile::Encoding {
