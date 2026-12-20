@@ -3822,6 +3822,57 @@ def test_describe_index_runtime_hints_stored(tmp_path):
     assert hints.get("lance.pq.sample_rate") == "512"
 
 
+@pytest.mark.parametrize("index_type", ["IVF_SQ", "IVF_HNSW_SQ"])
+@pytest.mark.parametrize(
+    "options, ivf_rate, sq_rate",
+    [
+        ({"sample_rate": 8}, 8, 8),
+        ({"sample_rate": 8, "sq_sample_rate": None}, 8, 8),
+        ({"sq_sample_rate": 1}, 256, 1),
+        ({"sample_rate": 8, "sq_sample_rate": 1}, 8, 1),
+    ],
+)
+def test_sq_sample_rate(index_type, options, ivf_rate, sq_rate):
+    vectors = np.random.default_rng(42).standard_normal((300, 8)).astype(np.float32)
+    table = pa.table(
+        {
+            "vector": pa.array(
+                vectors.tolist() + [None], type=pa.list_(pa.float32(), 8)
+            ),
+            "id": range(len(vectors) + 1),
+        }
+    )
+    ds = lance.write_dataset(table, "memory://", max_rows_per_file=160)
+    ds.create_index("vector", index_type=index_type, num_partitions=2, **options)
+    hints = ds.describe_indices()[0].details["runtime_hints"]
+    assert hints["lance.ivf.sample_rate"] == str(ivf_rate)
+    assert hints["lance.sq.sample_rate"] == str(sq_rate)
+
+    nearest = {"column": "vector", "q": vectors[0], "k": 10, "nprobes": 2}
+    truth = ds.to_table(nearest={**nearest, "use_index": False})["id"].to_pylist()
+    result = ds.to_table(nearest=nearest)["id"].to_pylist()
+    assert len(result) == len(truth) == 10
+    assert len(vectors) not in result
+    assert len(set(result).intersection(truth)) / 10 >= 0.5
+
+
+@pytest.mark.parametrize(
+    "index_type, rate, error",
+    [
+        ("IVF_SQ", 0, ValueError),
+        ("IVF_SQ", -1, ValueError),
+        ("IVF_SQ", True, TypeError),
+        ("IVF_FLAT", 1, ValueError),
+    ],
+)
+def test_invalid_sq_sample_rate(index_type, rate, error):
+    ds = lance.write_dataset(create_table(nvec=32, ndim=8), "memory://")
+    with pytest.raises(error, match="sq_sample_rate"):
+        ds.create_index(
+            "vector", index_type=index_type, num_partitions=2, sq_sample_rate=rate
+        )
+
+
 def test_optimize_indices(indexed_dataset):
     data = create_table()
     indexed_dataset = lance.write_dataset(data, indexed_dataset.uri, mode="append")

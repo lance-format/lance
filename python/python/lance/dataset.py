@@ -5449,12 +5449,13 @@ class LanceDataset(pa.dataset.Dataset):
         kwargs :
             Parameters passed to the index building process.
 
-
-
-        The SQ (Scalar Quantization) is available for only ``IVF_HNSW_SQ`` index type,
-        this quantization method is used to reduce the memory usage of the index,
-        it maps the float vectors to integer vectors, each integer is of ``num_bits``,
-        now only 8 bits are supported.
+        ``IVF_SQ`` and ``IVF_HNSW_SQ`` use 8-bit scalar quantization (SQ).
+        The ``sample_rate`` option (default 256) controls both IVF and SQ
+        training. Set ``sq_sample_rate`` to a positive integer to override
+        the SQ rate only. If omitted or ``None``, it follows ``sample_rate``.
+        For example, ``sample_rate=32, sq_sample_rate=4``
+        requests up to ``32 * num_partitions`` vectors for IVF clustering
+        and ``4 * 256`` vectors for SQ training.
 
         If ``index_type`` is "IVF_*", then the following parameters are required:
             num_partitions
