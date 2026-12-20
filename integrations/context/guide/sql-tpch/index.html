@@ -466,8 +466,10 @@ parameters and result types can be compared across modes and revisions.</p>
 <p>The summary has, per mode and query, the runs, failures, wrong results,
 error codes and backends, and the median, quartiles and range of the
 end-to-end, submission, first-rows, planning, queueing, execution and
-first-batch times, shuffle bytes, and distributed and remote tasks; per
-mode, the failed queries and the sum of the 22 median end-to-end times,
+first-batch times, shuffle bytes, and distributed and remote tasks, and
+in <code>exchange</code> the same for each number of a streaming query's
+<code>stats.exchange</code> (wire and uncompressed bytes, encode and decode times,
+waits); per mode, the failed queries and the sum of the 22 median end-to-end times,
 which is only defined when every query succeeded. The printed table shows
 the median tasks as <code>tasks/remote</code>: a streaming run whose queries show
 <code>0/0</code> was planned as one task per stage and ran on its owner alone, as
@@ -626,9 +628,18 @@ its own <code>--out</code> and <code>--summary</code>, the same <code>--label</c
 answers:&lt;dir&gt;</code>, and <code>--exchange-compression</code> set to <code>none</code>, <code>lz4</code> or <code>zstd</code>.
 Alternate the order between repetitions (<code>none, lz4, zstd</code>, then <code>zstd, lz4,
 none</code>) so that drift on the host does not favour one codec, then <code>compare</code>
-the samples files pairwise. Each sample's <code>stats.shuffle_bytes</code> is what the
-exchanges sent, so the <code>none</code> run's bytes are the uncompressed size of the
-same exchanges.</p>
+the samples files pairwise. Each sample's <code>stats.exchange</code> has what the
+exchanges cost:
+- bytes received on the wire, and the same with compressed buffers at their
+  decoded length;
+- time spent encoding (compression included) and decoding (decompression
+  included);
+- time waiting to send, and waiting to receive the first and every later
+  message.</p>
+<p>The summaries give a spread of each per query. The times are sums over
+connections and streams, not wall time, and LZ4's decode time includes a
+validation pass that Zstandard's does not (see the SQL guide's query pools
+section).</p>
 <p>Investigate every <code>SLOWER</code> and <code>BROKEN</code> query, even when the sum of medians
 improved. A wide spread hides changes: when the bound is far above 5%,
 rerun with more iterations, check the host for other load

@@ -855,12 +855,49 @@ The encoder supplies one zero-copy slice at a time to Arrow, allowing
 backpressure between encoded chunks. It retains the input batch until its slices
 are consumed; dictionary compaction and IPC/compression workspace remain outside
 the encoded-message admission described above.</p>
+<p><strong>What exchanges cost.</strong> A streaming query reports the cost of its exchanges in
+<code>stats.exchange</code>, and each of its stages reports the cost of exchanging its
+output. Producing tasks report what they sent:
+- <code>sent_bytes</code>: the encoded messages they queued for the network.
+- <code>encode_ms</code>: encoding their partitions, which covers dictionary and view
+  compaction, chunking, Arrow IPC encoding and compression.
+- <code>send_wait_ms</code>: waiting for sender memory and for room in their streams'
+  queues.</p>
+<p>Consumers report what they received:
+- <code>messages</code>.
+- <code>wire_bytes</code>: the messages' encoded size, the same as <code>shuffle_bytes</code>.
+- <code>uncompressed_bytes</code>: the same messages with each compressed buffer counted at
+  its decoded length.
+- <code>decode_ms</code>: decoding, decompression included.
+- <code>receive_start_ms</code>: from requesting a task's partitions to their first message.
+- <code>receive_wait_ms</code>: waiting for each later message, whether starved by the
+  network or by the producer.
+- <code>receive_paused_ms</code>: pauses for a full connection buffer.</p>
+<p>How to read these numbers:
+- <strong>Times are sums.</strong> They add up over connections and partition streams, so
+  they are not wall time. They are summed in nanoseconds and rounded down to
+  whole milliseconds once.
+- <strong>Bytes not received.</strong> A consumer that stops early (a <code>LIMIT</code>, a
+  cancellation) leaves <code>sent_bytes</code> above <code>wire_bytes</code>.
+- <strong>Incompressible data.</strong> A buffer that compression would not shrink is sent
+  uncompressed. Its 8-byte length prefix is not counted, so for incompressible
+  data <code>uncompressed_bytes</code> can be slightly below <code>wire_bytes</code>.
+- <strong>Local reads.</strong> Partitions a consumer reads on its own worker never cross
+  the network and count nowhere here.
+- <strong>LZ4 decode time is overstated.</strong> Readers check every LZ4 buffer by
+  decompressing it once before Arrow decodes it, so LZ4's <code>decode_ms</code> includes
+  that extra pass and Zstandard's does not.
+- <strong>Older members.</strong> A stage whose tasks or readers ran on a member without
+  these measurements reports no <code>exchange</code>, and then neither does the query.</p>
+<p>The query totals also name the <code>compression</code> its exchanges used. Each node
+counts the bytes its own queries received, by codec, in
+<code>sql_exchange_bytes_total</code>.</p>
 <p>Worker protocol revision 12 includes the send/receive/decode-budget backports,
 incremental chunk encoding, staged attempt measurements and staged query output
 budget calls. Earlier revisions are refused
 before task dispatch. Standalone SQL and disabled SQL do not start a worker
 listener.
-The workspace pins a narrow <a href="https://github.com/jja725/datafusion-distributed/blob/356d29f48c067f09e361e0fe372402897d95c4de/BACKPORT.md">DFD 3.0.0 compatibility backport</a>
+The workspace pins a narrow <a href="https://github.com/jja725/datafusion-distributed/blob/e7b3b5a583cca86211542b29b1e5dcadce0d1a65/BACKPORT.md">DFD 3.0.0 compatibility backport</a>
 without changing the resolved DataFusion 54 / Arrow 58 versions or features.
 It also includes <a href="https://github.com/datafusion-contrib/datafusion-distributed/pull/780">upstream task-cache cleanup</a>:
 closing a coordinator channel releases the worker cache's plan and session
@@ -1304,15 +1341,18 @@ otherwise a <code>scales</code> candidate, which runs in <code>scales</code> mod
 <code>SQL_AUTO_SCALES</code> on. <code>SQL_ROUTING_UNCERTAINTY</code> picks the end of the range
 compared with the thresholds; when the range spans a threshold the reason
 says so. Each mode the node can run is then weighed for the query, with the
-work and state divided among the ready members for distributed modes (other
-members are assumed to have this node's memory pool and spill space),
+work divided among the ready members for distributed modes and their state
+held as the plan's stages would hold it (see below; other members are
+assumed to have this node's memory pool, spill space and settings),
 exchanges over the network (streaming) or through intermediate storage
 (staged), and the per-stage overheads:</p>
 <ul>
 <li>A mode is infeasible when it needs more state that cannot spill per member
-  than seven eighths of the memory pool (the budget admission gives such
-  state, see <a href="#admission">Admission</a>), more spill than the spill space left
-  (or any spill with spilling disabled), or, for distributed modes, fewer
+  than seven eighths of the smaller of the memory pool and the query's memory
+  limit (<code>SQL_QUERY_MEMORY_LIMIT_BYTES</code>, which bounds the query on every
+  member it runs on; seven eighths of the pool is the budget admission gives
+  such state, see <a href="#admission">Admission</a>), more spill than the spill space
+  left (or any spill with spilling disabled), or, for distributed modes, fewer
   than two ready members. An infeasible candidate gives way to the next feasible mode
   (<code>single</code> to <code>streaming</code>, then <code>scales</code>; <code>streaming</code> to <code>scales</code>, then
   <code>single</code>; <code>scales</code> to <code>streaming</code>, then <code>single</code>), and <code>scales</code> only with
@@ -1321,6 +1361,44 @@ exchanges over the network (streaming) or through intermediate storage
   the deadline and another feasible mode is not, the query runs in the fastest
   such mode. The deadline itself never changes.</li>
 </ul>
+<p>A distributed candidate's state comes from the stages its plan would run in.
+Routing predicts the stages DataFusion Distributed plans for the routed plan,
+by the same rules and with the same settings (<code>SQL_STAGE_MAX_TASKS</code>,
+<code>SQL_BROADCAST_JOINS</code>) and scan task sizes, so they carry the numbers and task
+counts the decision's <code>distribution</code> reports once the query is planned (for
+<code>EXPLAIN ANALYZE</code>, those of the analyzed statement, whose head stage also
+runs the analysis). Each stage's tasks are spread over the ready members, and
+the owner also runs the head stage. A build side that every task collects
+whole (a broadcast, or a join that runs in one task) is held by each task
+that probes it; other state divides among a stage's tasks. The inputs of a
+union run in tasks of their own, splitting the union's tasks in proportion to
+the tasks each asks for (an input left without one runs inside a task of
+another input), so their state divides among their own share, and a task of
+the union holds only the inputs it runs.</p>
+<ul>
+<li><strong>Streaming</strong> runs every stage at once: a member holds the state of all the
+  tasks it runs together, each exchange connection its tasks read buffers up
+  to <code>SQL_EXCHANGE_BUFFER_BYTES</code> (at most a sixteenth of what the query may
+  hold on the node), and each task producing a broadcast keeps its output for
+  the tasks that read it.</li>
+<li><strong>Staged</strong> execution starts a stage once the stages it reads have committed
+  their outputs and released their state, and runs at most
+  <code>SQL_SCALES_MAX_RUNNING_TASKS</code> tasks of the query at once (one per ready
+  member when <code>0</code>), each on the member running the fewest of them: a member
+  holds the busiest set of tasks that can run together (tasks of one stage,
+  or of stages that do not read each other), each with its upload buffer (two
+  parts of the intermediate storage's part size) and its readers' decode
+  buffers, and the owner also the head stage and the manifests of the outputs
+  it reads.</li>
+</ul>
+<p>The state a candidate needs per member is the larger of the owner's and the
+busiest other member's. The decision reports both, what one task of each
+stage holds (<code>candidates[].memory</code>) and the budget they were compared with
+(<code>candidates[].budget_bytes</code>), and <code>EXPLAIN</code> prints them. The single-node
+estimate, which the thresholds use, is unchanged. When a member's Lance scans
+are estimated to read ahead more than its native memory pool
+(<code>SQL_NATIVE_MEMORY_LIMIT_BYTES</code>; each scan stream reads up to
+<code>SQL_SCAN_IO_BUFFER_BYTES</code> ahead), the decision warns.</p>
 <p>The query runs on its owner alone without a pool, when fewer than two members
 are ready, and for metadata statements. A query whose scans do not all know
 their stored size and rows is not estimated: <code>auto</code> uses the fallback mode,
@@ -1948,8 +2026,10 @@ surviving the loss of a member, a failed task or lost intermediate outputs.
 but it is routed as the statement it explains would be (with the request's
 <code>execution</code> mode), and its <code>execution</code> and <code>estimate</code> are that statement's.
 Its output ends with a <code>routing</code> row (mode, reason, the estimate with its
-range, breakdown, state and basis, the candidates, warnings and, for
-distributed modes, the stages and their tasks) and, when the statement would be
+range, breakdown, state and basis, the candidates, for each distributed
+candidate the state its owner, its busiest other member and one task of each
+stage would hold, warnings and, for distributed modes, the stages and their
+tasks) and, when the statement would be
 distributed, a <code>distributed_plan</code> row showing each stage, its tasks and the
 fragments each task scans (for <code>scales</code>, under a <code>ScalesExec</code> line with the
 intermediate storage). <code>EXPLAIN ANALYZE</code> runs the statement in the chosen
@@ -2256,7 +2336,15 @@ plan's stages, for example <code>"distribution": {"distributed": true,
 "tasks": 2}], "exchange_compression": "lz4"}</code>. <code>exchange_compression</code>, the
 codec its streaming exchanges use, is absent for staged execution and for a
 plan that exchanges nothing; <code>EXPLAIN</code> shows it on its <code>distribution:</code> line
-(for example <code>lz4 exchanges</code>).</p>
+(for example <code>lz4 exchanges</code>). Each distributed candidate reports the stages
+it predicted and what they hold (see <a href="#routing">Routing</a>), with the budget
+each member grants when one is bounded, for example <code>"memory": {"owner":
+{"required_bytes": 67118080.0, "peak_bytes": 67125248.0, "spill_bytes": 0.0},
+"member": {...}, "native_bytes": 0.0, "tasks_at_once": 0, "stages":
+[{"stage": 1, "boundary": "shuffle", "tasks": 2, "task_required_bytes":
+4096.0, "task_peak_bytes": 11264.0}, ...]}, "budget_bytes": 234881024.0</code>
+(<code>tasks_at_once</code> is the tasks a member runs at once in staged execution, <code>0</code>
+in streaming, whose stages all run at once).</p>
 <p><code>state</code> is <code>queued</code>, <code>running</code>, <code>succeeded</code>, <code>failed</code>, <code>cancelled</code> or
 <code>expired</code>; <code>results</code> is <code>pending</code>, <code>reading</code>, <code>streaming</code>, <code>delivered</code>,
 <code>spooled</code> (a committed replayable result) or <code>discarded</code>. A replayable query
@@ -2297,12 +2385,16 @@ produced and delivered, and where the query ran:</p>
 <td>Bytes the query's stages read from each other over the network (a task's output read in process by the owner is not counted), or for a staged query, wrote to the intermediate storage. <code>0</code> for a query that ran on its owner alone; absent while a streaming query runs, and when some task's metrics never arrived.</td>
 </tr>
 <tr>
+<td><code>exchange</code></td>
+<td>For a streaming query, what its exchanges cost: <code>compression</code>, <code>messages</code>, <code>wire_bytes</code>, <code>uncompressed_bytes</code>, <code>sent_bytes</code>, <code>encode_ms</code>, <code>send_wait_ms</code>, <code>decode_ms</code>, <code>receive_start_ms</code>, <code>receive_wait_ms</code> and <code>receive_paused_ms</code> (see <a href="#query-pools">What exchanges cost</a>). All zeros for a query that ran on its owner alone. Absent for staged queries, while a streaming query runs, and when some task's metrics never arrived or did not include these measurements.</td>
+</tr>
+<tr>
 <td><code>charged_output_bytes</code></td>
 <td>For staged queries, cumulative data, index and manifest bytes charged before writes across all workers and attempts. Includes failed/cancelled writes and remains charged after cleanup. This is the write budget's usage, not currently retained storage.</td>
 </tr>
 <tr>
 <td><code>stages</code></td>
-<td>For a completed distributed query (for a staged query that did not complete, the stages it committed), per stage: <code>stage</code>, <code>tasks</code> (and <code>planned_tasks</code> when adaptive staged execution ran it as other tasks: fewer when it coalesced them, more when it split skewed ones), the rows its tasks produced (<code>output_rows</code>, and <code>min_task_rows</code>/<code>max_task_rows</code> over its tasks, which show skew), its <code>shuffle_bytes</code>, and the time its tasks took. <code>task_compute_ms</code> is DataFusion's operator time (<code>elapsed_compute</code>) of its tasks in whole milliseconds, with <code>min_task_compute_ms</code>/<code>max_task_compute_ms</code> for the tasks with the least and the most; operator times can overlap, so this is neither CPU nor wall time, and it is absent when no task reported it. For a staged query, <code>min_task_ms</code>/<code>max_task_ms</code> are the wall times of the shortest and the longest task, from the start of the attempt the stage committed to the owner receiving its output (absent for a stage read from the stage cache).</td>
+<td>For a completed distributed query (for a staged query that did not complete, the stages it committed), per stage: <code>stage</code>, <code>tasks</code> (and <code>planned_tasks</code> when adaptive staged execution ran it as other tasks: fewer when it coalesced them, more when it split skewed ones), the rows its tasks produced (<code>output_rows</code>, and <code>min_task_rows</code>/<code>max_task_rows</code> over its tasks, which show skew), its <code>shuffle_bytes</code>, for a streaming query the cost of exchanging its output (<code>exchange</code>, the same numbers as the query's without <code>compression</code>), and the time its tasks took. <code>task_compute_ms</code> is DataFusion's operator time (<code>elapsed_compute</code>) of its tasks in whole milliseconds, with <code>min_task_compute_ms</code>/<code>max_task_compute_ms</code> for the tasks with the least and the most; operator times can overlap, so this is neither CPU nor wall time, and it is absent when no task reported it. For a staged query, <code>min_task_ms</code>/<code>max_task_ms</code> are the wall times of the shortest and the longest task, from the start of the attempt the stage committed to the owner receiving its output (absent for a stage read from the stage cache).</td>
 </tr>
 <tr>
 <td><code>adaptive</code></td>
@@ -2332,8 +2424,9 @@ produced and delivered, and where the query ran:</p>
 </table>
 <p>A streaming stage of one task runs on the owner. A larger stage places its
 tasks round-robin over the ready members, starting one member further for each
-stage. Staged tasks are placed round-robin over the ready members, the owner
-included, and a retried task avoids the members it failed on.</p>
+stage. Each staged task is placed on the ready member, the owner included,
+running the fewest of the query's tasks (round-robin among equals), and a
+retried task avoids the members it failed on.</p>
 <h3 id="results">Results<a class="headerlink" href="#results" title="Permanent link">&para;</a></h3>
 <p>Results are delivered once, unless the query is
 <a href="#replayable-results">replayable</a>. A second results request gets <code>409
@@ -2732,7 +2825,11 @@ their worker operators' <code>elapsed_compute</code> sum as <code>compute_nanos<
 <code>spilled_bytes</code> sum as <code>spill_bytes</code>. The numbers travel with the attempt's
 output report and are counted once across its output partitions. They do not
 change which attempt is committed or consumed.
-Streaming task profiles use metrics reported by DFD. The final staged graph
+Streaming task profiles use metrics reported by DFD. They record what each
+task sent over Arrow Flight as <code>exchange_bytes</code>, with <code>encode_nanos</code> and
+<code>send_wait_nanos</code>. The plan's network boundaries carry their readers'
+<code>bytes_uncompressed</code>, <code>msg_count</code>, <code>decode_time</code>, <code>receive_start_time</code>,
+<code>receive_wait_time</code> and <code>receive_paused_time</code>. The final staged graph
 also retains original stage dependencies when the final coordinator plan has
 replaced them with committed-input reads (<code>retained_lineage</code>). Final operator
 nodes describe the captured execution tree; retained dependencies do not
@@ -2950,6 +3047,11 @@ in labels.</p>
 <td><code>sql_shuffle_bytes_total</code></td>
 <td>counter</td>
 <td>Bytes the stages of the queries this node owns read from each other over the network, or in staged (<code>scales</code>) execution wrote to the intermediate storage.</td>
+</tr>
+<tr>
+<td><code>sql_exchange_bytes_total</code></td>
+<td>counter</td>
+<td>Bytes the streaming exchanges of the queries this node owns received over the network. Labels: <code>compression</code> (the query's codec: <code>lz4</code>, <code>zstd</code> or <code>none</code>) and <code>size</code> (<code>wire</code> as received, or <code>uncompressed</code> with each compressed buffer at its decoded length).</td>
 </tr>
 <tr>
 <td><code>sql_task_retries_total</code></td>
