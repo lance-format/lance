@@ -5,18 +5,17 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::Dataset;
-use crate::dataset::transaction::{Operation, Transaction, TransactionBuilder};
+#[cfg(test)]
+use crate::dataset::transaction::Transaction;
+use crate::dataset::transaction::{Operation, TransactionBuilder};
 #[cfg(test)]
 use crate::index::frag_reuse::load_frag_reuse_index_details;
 use crate::index::frag_reuse::{
-    build_frag_reuse_index_metadata, decode_frag_reuse_ledger_from_content,
-    load_raw_frag_reuse_content,
+    decode_frag_reuse_ledger_from_content, load_raw_frag_reuse_content,
 };
 use crate::index::loading::DatasetIndexInternalExt;
 use lance_core::{Error, Result};
-use lance_index::frag_reuse::{
-    CompactFragReuseIndex, FRAG_REUSE_INDEX_NAME, FragReuseIndexDetails,
-};
+use lance_index::frag_reuse::{CompactFragReuseIndex, FRAG_REUSE_INDEX_NAME};
 use lance_index::is_system_index;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_table::format::IndexMetadata;
@@ -31,7 +30,7 @@ use lance_table::system_index::frag_reuse::retention::{
 };
 use lance_table_runtime::frag_reuse::{
     SUPERSEDED_PRUNE_PROPERTY, SUPERSEDED_PRUNE_REBASED_TO_NOOP, TAGGED_TRIM_REBASED_TO_NOOP,
-    TaggedTrimOutcome,
+    TaggedTrimOutcome, build_frag_reuse_entry,
 };
 use roaring::RoaringBitmap;
 
@@ -61,8 +60,7 @@ impl Dataset {
     ///   stale, for example after every row of the destination fragment is deleted.
     /// * Not every compaction records an FRI: it requires `defer_index_remap`,
     ///   and fresh index-free tables without stable row ids do not receive one
-    ///   automatically. Release builds reject the option on datasets with stable
-    ///   row ids.
+    ///   automatically.
     /// * Says nothing about deletion files, source-value changes, or whether an
     ///   address belongs to this table or branch.
     ///
@@ -138,6 +136,13 @@ impl Dataset {
 /// [`compact_files`]: crate::dataset::optimize::compact_files
 /// [`remap_column_index`]: crate::dataset::optimize::remapping::remap_column_index
 pub async fn cleanup_frag_reuse_index(dataset: &mut Dataset) -> lance_core::Result<()> {
+    cleanup_frag_reuse_index_with_transaction_properties(dataset, None).await
+}
+
+pub async fn cleanup_frag_reuse_index_with_transaction_properties(
+    dataset: &mut Dataset,
+    transaction_properties: Option<HashMap<String, String>>,
+) -> lance_core::Result<()> {
     // check against index metadata before auto-remap
     let indices = dataset
         .table_state
@@ -155,7 +160,7 @@ pub async fn cleanup_frag_reuse_index(dataset: &mut Dataset) -> lance_core::Resu
     // A tagged history is trimmed through its own derivation, which also prunes
     // superseded segments and rebases onto concurrent commits.
     if format == HistoryFormat::Tagged {
-        return cleanup_tagged_frag_reuse_index(dataset).await;
+        return cleanup_tagged_frag_reuse_index(dataset, transaction_properties).await;
     }
 
     // Raw content, not `FragReuseIndexDetails`: decoding the details drops
@@ -167,26 +172,24 @@ pub async fn cleanup_frag_reuse_index(dataset: &mut Dataset) -> lance_core::Resu
         return Ok(());
     };
     // The entry is kept even when every version is removed; the commit
-    // validates the trim against the manifest it publishes.
-    let retained = FragReuseIndexDetails {
-        versions: trimmed.legacy_versions().cloned().collect(),
-    };
-    let fragment_bitmap = retained.new_frag_bitmap();
-    let new_index_meta = build_frag_reuse_index_metadata(
-        dataset,
-        Some(frag_reuse_index_meta),
-        retained,
-        fragment_bitmap,
+    // validates the trim against the manifest it publishes. v0 entries have
+    // always been stamped with only the destination fragments.
+    let new_index_meta = build_frag_reuse_entry(
+        &dataset.table_view().to_table(),
+        format,
+        &trimmed.content(),
+        trimmed.destination_fragments(),
     )
     .await?;
-    let transaction = Transaction::new(
+    let transaction = TransactionBuilder::new(
         dataset.manifest.version,
         Operation::CreateIndex {
             new_indices: vec![new_index_meta],
             removed_indices: vec![frag_reuse_index_meta.clone()],
         },
-        None,
-    );
+    )
+    .transaction_properties(transaction_properties.map(Arc::new))
+    .build();
     dataset
         .apply_commit(transaction, &Default::default(), &Default::default())
         .await?;
@@ -325,7 +328,10 @@ pub(crate) async fn derive_superseded_segments(
 /// Remove superseded segments, re-deriving on every attempt: a conflicting
 /// concurrent commit (e.g. index maintenance under the same name) refreshes
 /// the dataset and the removal set is recomputed against the new state.
-async fn prune_superseded_segments(dataset: &mut Dataset) -> lance_core::Result<()> {
+async fn prune_superseded_segments(
+    dataset: &mut Dataset,
+    transaction_properties: Option<&HashMap<String, String>>,
+) -> lance_core::Result<()> {
     const MAX_ATTEMPTS: usize = 5;
     let mut last_conflict = None;
     for _ in 0..MAX_ATTEMPTS {
@@ -333,6 +339,8 @@ async fn prune_superseded_segments(dataset: &mut Dataset) -> lance_core::Result<
         if removals.is_empty() {
             return Ok(());
         }
+        let mut props = transaction_properties.cloned().unwrap_or_default();
+        props.insert(SUPERSEDED_PRUNE_PROPERTY.to_string(), "true".to_string());
         let transaction = TransactionBuilder::new(
             dataset.manifest.version,
             Operation::CreateIndex {
@@ -344,10 +352,7 @@ async fn prune_superseded_segments(dataset: &mut Dataset) -> lance_core::Result<
         // is otherwise indistinguishable from `drop_index`) and re-derive
         // the removal set whenever the commit rebases over a concurrent
         // commit; see `SUPERSEDED_PRUNE_PROPERTY`.
-        .transaction_properties(Some(Arc::new(HashMap::from([(
-            SUPERSEDED_PRUNE_PROPERTY.to_string(),
-            "true".to_string(),
-        )]))))
+        .transaction_properties(Some(Arc::new(props)))
         .build();
         match dataset
             .apply_commit(transaction, &Default::default(), &Default::default())
@@ -378,11 +383,14 @@ async fn prune_superseded_segments(dataset: &mut Dataset) -> lance_core::Result<
 /// The derivation runs again inside the commit path on every retry (see the
 /// conflict resolver's `finish_create_index`), so a concurrent append lands in
 /// the re-derived entry instead of being spliced away.
-async fn cleanup_tagged_frag_reuse_index(dataset: &mut Dataset) -> lance_core::Result<()> {
+async fn cleanup_tagged_frag_reuse_index(
+    dataset: &mut Dataset,
+    transaction_properties: Option<HashMap<String, String>>,
+) -> lance_core::Result<()> {
     // Superseded segments go first, so the trim below derives against the
     // pruned world and can release transitions that only those segments
     // needed, in the same maintenance invocation.
-    prune_superseded_segments(dataset).await?;
+    prune_superseded_segments(dataset, transaction_properties.as_ref()).await?;
 
     let operation = match derive_tagged_trim(dataset).await? {
         TaggedTrimOutcome::NothingToTrim => return Ok(()),
@@ -399,7 +407,9 @@ async fn cleanup_tagged_frag_reuse_index(dataset: &mut Dataset) -> lance_core::R
         },
     };
 
-    let transaction = Transaction::new(dataset.manifest.version, operation, None);
+    let transaction = TransactionBuilder::new(dataset.manifest.version, operation)
+        .transaction_properties(transaction_properties.map(Arc::new))
+        .build();
     match dataset.apply_tagged_frag_reuse_trim(transaction).await {
         Ok(()) => Ok(()),
         Err(error @ Error::RetryableCommitConflict { .. })
@@ -451,7 +461,7 @@ pub(crate) mod tests {
     use lance_datagen::Dimension;
     use lance_derive::async_trait;
     use lance_index::IndexType;
-    use lance_index::frag_reuse::FragReuseVersion;
+    use lance_index::frag_reuse::{FragReuseIndexDetails, FragReuseVersion};
     use lance_index::scalar::ScalarIndexParams;
     use lance_io::object_store::ObjectStore;
     use lance_table::format::Manifest;
@@ -3443,7 +3453,7 @@ pub(crate) mod tests {
             narrow_segment_bitmap(&mut dataset, "i_idx", delta, &[10]).await;
             let expected_version = dataset.manifest.version;
 
-            prune_superseded_segments(&mut stale).await.unwrap();
+            prune_superseded_segments(&mut stale, None).await.unwrap();
 
             stale.checkout_latest().await.unwrap();
             assert_eq!(

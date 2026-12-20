@@ -7,7 +7,7 @@ use std::sync::Arc;
 use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams};
-use lance_table::feature_flags::{CoveringContract, ensure_can_write_manifest};
+use lance_table::feature_flags::{CoveringContract, FLAG_TABLE_UUID, ensure_can_write_manifest};
 use lance_table::format::{
     IndexMetadata, Manifest, ManifestBuildConfig, operation_may_change_schema, pb,
 };
@@ -18,6 +18,7 @@ use lance_table::io::commit::{
 use lance_table::transaction::{Operation, Transaction, validate_operation};
 use object_store::path::Path;
 use prost::Message;
+use uuid::Uuid;
 
 use crate::caches::{DSMetadataCache, ManifestTransactionKey};
 use crate::{Table, TableSession};
@@ -77,6 +78,7 @@ pub async fn commit_new_dataset(
         metadata_cache,
         session,
         inherited_field_ids,
+        false,
         hooks,
         None,
         None,
@@ -102,6 +104,7 @@ pub(super) async fn commit_new_dataset_with_publication(
     metadata_cache: &DSMetadataCache,
     session: Arc<TableSession>,
     inherited_field_ids: bool,
+    enable_table_uuid: bool,
     hooks: CommitHooks<'_>,
     mut publication: Option<&mut ManifestPublication>,
     source_snapshot: Option<&Table>,
@@ -366,6 +369,16 @@ pub(super) async fn commit_new_dataset_with_publication(
             transaction.build_manifest(None, vec![], &transaction_file, &build_config)?;
         (manifest, indices)
     };
+
+    // Branches keep the source UUID. Independent clones inherit only the opt-in.
+    let assign_uuid = match transaction.operation {
+        Operation::Clone { .. } => manifest.branch.is_none() && manifest.table_uuid.is_some(),
+        _ => enable_table_uuid,
+    };
+    if assign_uuid {
+        manifest.table_uuid = Some(Uuid::new_v4());
+        manifest.writer_feature_flags |= FLAG_TABLE_UUID;
+    }
 
     if !manifest.uses_non_reusable_field_ids() {
         fix_schema(&mut manifest)?;

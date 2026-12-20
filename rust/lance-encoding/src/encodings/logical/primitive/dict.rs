@@ -401,6 +401,26 @@ where
     Some((indices_data_block, dictionary_data_block))
 }
 
+#[inline]
+fn estimated_fixed_indices_bytes(
+    num_values: usize,
+    bits_per_value: u64,
+    cardinality: usize,
+) -> usize {
+    if bits_per_value == 32 {
+        // 32-bit values cannot fit beneath a sub-1.0 size budget at 32 bits per index,
+        // so estimate the bit-packed index footprint (~ceil(log2(cardinality)) bits/value).
+        let index_bits = if cardinality <= 1 {
+            0
+        } else {
+            (usize::BITS - (cardinality - 1).leading_zeros()) as usize
+        };
+        num_values.saturating_mul(index_bits).div_ceil(8)
+    } else {
+        num_values.saturating_mul(DICT_INDICES_BITS_PER_VALUE as usize / 8)
+    }
+}
+
 fn dict_encode_fixed_scalar<V>(
     values: &[V],
     num_values: u64,
@@ -413,12 +433,10 @@ where
     V: ArrowNativeType + Copy + Eq,
 {
     let bytes_per_value = std::mem::size_of::<V>();
-    let total_indices_bytes = values
-        .len()
-        .saturating_mul(DICT_INDICES_BITS_PER_VALUE as usize / 8);
+    let initial_indices_bytes = estimated_fixed_indices_bytes(values.len(), bits_per_value, 1);
     if !values.is_empty()
         && (max_dict_entries == 0
-            || total_indices_bytes.saturating_add(bytes_per_value) > max_encoded_size)
+            || initial_indices_bytes.saturating_add(bytes_per_value) > max_encoded_size)
     {
         return None;
     }
@@ -451,8 +469,11 @@ where
                 {
                     return None;
                 }
-                let next_dict_bytes = (dictionary_buffer.len() + 1).saturating_mul(bytes_per_value);
-                if next_dict_bytes.saturating_add(total_indices_bytes) > max_encoded_size {
+                let next_cardinality = dictionary_buffer.len() + 1;
+                let next_dict_bytes = next_cardinality.saturating_mul(bytes_per_value);
+                let estimated_indices_bytes =
+                    estimated_fixed_indices_bytes(values.len(), bits_per_value, next_cardinality);
+                if next_dict_bytes.saturating_add(estimated_indices_bytes) > max_encoded_size {
                     return None;
                 }
                 dictionary_buffer.push(value);
@@ -494,7 +515,7 @@ where
 
 /// Dictionary encodes a data block
 ///
-/// Currently only supported for some common cases (string / binary / 64-bit / 128-bit)
+/// Currently only supported for some common cases (string / binary / 32-bit / 64-bit / 128-bit)
 ///
 /// Gives up (returns `None`) once the dictionary would exceed `max_dict_entries` entries,
 /// once dictionary plus indices would exceed `max_encoded_size`, or, for variable-width
@@ -510,6 +531,17 @@ pub fn dictionary_encode(
     match data_block {
         DataBlock::FixedWidth(fixed_width_data_block) => {
             match fixed_width_data_block.bits_per_value {
+                32 => {
+                    let u32_slice = fixed_width_data_block.data.borrow_to_typed_slice::<u32>();
+                    dict_encode_fixed_scalar(
+                        u32_slice.as_ref(),
+                        fixed_width_data_block.num_values,
+                        32,
+                        max_dict_entries,
+                        max_encoded_size,
+                        |v| mix_u64(u64::from(v)),
+                    )
+                }
                 64 => {
                     let u64_slice = fixed_width_data_block.data.borrow_to_typed_slice::<u64>();
                     dict_encode_fixed_scalar(
@@ -959,5 +991,85 @@ mod tests {
         .unwrap();
         let actual = make_array(reconstructed);
         assert_eq!(actual.as_ref(), &StringArray::from(values) as &dyn Array);
+    }
+
+    #[test]
+    fn test_estimated_fixed_indices_bytes() {
+        assert_eq!(estimated_fixed_indices_bytes(100, 32, 0), 0);
+        assert_eq!(estimated_fixed_indices_bytes(100, 32, 1), 0);
+        assert_eq!(estimated_fixed_indices_bytes(100, 32, 2), 13);
+        assert_eq!(estimated_fixed_indices_bytes(100, 32, 3), 25);
+        assert_eq!(estimated_fixed_indices_bytes(100, 32, 4), 25);
+        assert_eq!(estimated_fixed_indices_bytes(100, 32, 5), 38);
+        assert_eq!(estimated_fixed_indices_bytes(100, 32, 256), 100);
+        assert_eq!(estimated_fixed_indices_bytes(100, 32, 257), 113);
+        assert_eq!(estimated_fixed_indices_bytes(100, 64, 2), 400);
+        assert_eq!(estimated_fixed_indices_bytes(100, 128, 2), 400);
+    }
+
+    #[test]
+    fn test_dictionary_encode_32bit_fixed_width_budgets() {
+        let num_values = 1_000u64;
+        // 0.8 * (1000 * 4) = 3200 bytes
+        let default_budget = (num_values as usize * 4 * 4) / 5;
+
+        // Low-cardinality 32-bit values succeed under the default 0.8x budget and round-trip.
+        let low_card_patterns = [0u32, 0x8000_0000, 0x7fc0_0001, 1.5f32.to_bits()];
+        let low_card_values: Vec<u32> = (0..num_values)
+            .map(|i| low_card_patterns[(i % 4) as usize])
+            .collect();
+        let mut low_block = DataBlock::FixedWidth(FixedWidthDataBlock {
+            bits_per_value: 32,
+            data: LanceBuffer::reinterpret_vec(low_card_values.clone()),
+            num_values,
+            block_info: BlockInfo::default(),
+        });
+        low_block.compute_stat();
+        let (indices_blk, dict_blk) =
+            dictionary_encode(&low_block, 1000, default_budget, usize::MAX)
+                .expect("low-cardinality 32-bit block should dictionary encode");
+        assert_eq!(dict_blk.num_values(), 4);
+        assert_eq!(dict_blk.as_fixed_width_ref().unwrap().bits_per_value, 32);
+        assert_eq!(
+            indices_blk.as_fixed_width_ref().unwrap().bits_per_value,
+            DICT_INDICES_BITS_PER_VALUE
+        );
+        let decoded = crate::data::DictionaryDataBlock::from_parts(
+            indices_blk.as_fixed_width().unwrap(),
+            dict_blk,
+        )
+        .decode()
+        .unwrap()
+        .into_arrow(DataType::UInt32, true)
+        .unwrap();
+        let actual = make_array(decoded);
+        assert_eq!(
+            actual.as_ref(),
+            &arrow_array::UInt32Array::from(low_card_values) as &dyn Array
+        );
+
+        // High-cardinality 32-bit values abort under the 0.8x budget.
+        let unique_values: Vec<u32> = (0..num_values as u32).collect();
+        let mut high_block = DataBlock::FixedWidth(FixedWidthDataBlock {
+            bits_per_value: 32,
+            data: LanceBuffer::reinterpret_vec(unique_values),
+            num_values,
+            block_info: BlockInfo::default(),
+        });
+        high_block.compute_stat();
+        assert!(dictionary_encode(&high_block, 1000, default_budget, usize::MAX).is_none());
+
+        // Cardinality growth boundary: 200 distinct values in 1000 rows need 8-bit indices (1000 B)
+        // + 200 * 4 B dict (800 B) = 1800 B; at 1799 B it must abort when the 200th entry arrives.
+        let boundary_values: Vec<u32> = (0..num_values as u32).map(|i| i % 200).collect();
+        let mut boundary_block = DataBlock::FixedWidth(FixedWidthDataBlock {
+            bits_per_value: 32,
+            data: LanceBuffer::reinterpret_vec(boundary_values),
+            num_values,
+            block_info: BlockInfo::default(),
+        });
+        boundary_block.compute_stat();
+        assert!(dictionary_encode(&boundary_block, 1000, 1799, usize::MAX).is_none());
+        assert!(dictionary_encode(&boundary_block, 1000, 1800, usize::MAX).is_some());
     }
 }

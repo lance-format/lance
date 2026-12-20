@@ -88,6 +88,148 @@ fn assert_all_manifests_use_scheme(test_dir: &TempStdDir, scheme: ManifestNaming
     );
 }
 
+#[tokio::test]
+async fn deep_clone_with_resume_matches_a_normal_clone() {
+    let root = TempStdDir::default();
+    let source_path = root.join("source");
+    let target_path = root.join("resume");
+    let clean_path = root.join("clean");
+    let batch = gen_batch()
+        .col("n", array::step::<Int32Type>())
+        .into_batch_rows(RowCount::from(16))
+        .unwrap();
+    let reader = || RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+    let mut source = Dataset::write(reader(), source_path.to_str().unwrap(), None)
+        .await
+        .unwrap();
+    let version = source.version_id();
+    let resumed = source
+        .deep_clone_with_resume(target_path.to_str().unwrap(), version, None, true)
+        .await
+        .unwrap();
+    let clean = source
+        .deep_clone(clean_path.to_str().unwrap(), version, None)
+        .await
+        .unwrap();
+    let resumed_batch = resumed.scan().try_into_batch().await.unwrap();
+    let clean_batch = clean.scan().try_into_batch().await.unwrap();
+    assert_eq!(resumed_batch, clean_batch);
+    assert_eq!(resumed_batch, batch);
+    assert!(
+        source
+            .deep_clone_with_resume(target_path.to_str().unwrap(), version, None, true)
+            .await
+            .is_err()
+    );
+    assert!(
+        !target_path
+            .join("_versions/.tmp-lance-clone/resume-v1")
+            .exists()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resumable_dataset_clone_worker() {
+    let Some(root) = std::env::var_os("LANCE_RESUMABLE_DATASET_TEST_ROOT") else {
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let mut source = Dataset::open(root.join("source").to_str().unwrap())
+        .await
+        .unwrap();
+    let version = source.version_id();
+    source
+        .deep_clone_with_resume(root.join("resume").to_str().unwrap(), version, None, true)
+        .await
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupted_dataset_clone_resumes_without_recopying() {
+    use std::os::unix::fs::MetadataExt;
+
+    let root = TempStdDir::default();
+    let source_path = root.join("source");
+    let destination = root.join("resume");
+    let clean_path = root.join("clean");
+    let marker = root.join("first-file-complete");
+    let batch = gen_batch()
+        .col("n", array::step::<Int32Type>())
+        .into_batch_rows(RowCount::from(16))
+        .unwrap();
+    let reader = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+    let mut source = Dataset::write(
+        reader,
+        source_path.to_str().unwrap(),
+        Some(WriteParams {
+            max_rows_per_file: 4,
+            max_rows_per_group: 4,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(std::fs::read_dir(source_path.join("data")).unwrap().count() > 1);
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "dataset::tests::dataset_versioning::resumable_dataset_clone_worker",
+        ])
+        .env(
+            "LANCE_RESUMABLE_DATASET_TEST_ROOT",
+            source_path.parent().unwrap(),
+        )
+        .env("LANCE_RESUMABLE_DATASET_TEST_MARKER", &marker)
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let copied = loop {
+        if let Ok(path) = std::fs::read_to_string(&marker)
+            && !path.is_empty()
+            && destination.join(&path).is_file()
+        {
+            break Some(destination.join(path));
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("worker exited before its checkpoint: {status}");
+        }
+        if std::time::Instant::now() >= deadline {
+            break None;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success());
+    let copied = copied.expect("worker did not finish its first file");
+    let original_inode = std::fs::metadata(&copied).unwrap().ino();
+    assert!(Dataset::open(destination.to_str().unwrap()).await.is_err());
+    assert_eq!(
+        std::fs::read_dir(destination.join("data")).unwrap().count(),
+        1
+    );
+
+    let version = source.version_id();
+    let resumed = source
+        .deep_clone_with_resume(destination.to_str().unwrap(), version, None, true)
+        .await
+        .unwrap();
+    let clean = source
+        .deep_clone(clean_path.to_str().unwrap(), version, None)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::metadata(copied).unwrap().ino(), original_inode);
+    assert_eq!(
+        std::fs::read_dir(destination.join("data")).unwrap().count(),
+        std::fs::read_dir(clean_path.join("data")).unwrap().count(),
+    );
+    assert_eq!(
+        resumed.scan().try_into_batch().await.unwrap(),
+        clean.scan().try_into_batch().await.unwrap(),
+    );
+}
+
 #[cfg(target_os = "linux")]
 const INITIAL_CLONE_BARRIER: &str = "LANCE_INITIAL_CLONE_TEST_BARRIER";
 
@@ -1033,6 +1175,7 @@ async fn test_copy_of_emptied_table_keeps_stable_row_ids(#[case] copy: CopyKind)
         Some(WriteParams {
             max_rows_per_file: 10,
             enable_stable_row_ids: true,
+            enable_table_uuid: true,
             ..Default::default()
         }),
     )
@@ -1069,6 +1212,8 @@ async fn test_copy_of_emptied_table_keeps_stable_row_ids(#[case] copy: CopyKind)
         CopyKind::ShallowClone | CopyKind::DeepClone => Dataset::open(&copy_uri).await.unwrap(),
     };
     let mut copied = open_copy().await;
+    let same_uuid = copied.uuid().unwrap() == source.uuid().unwrap();
+    assert_eq!(same_uuid, matches!(copy, CopyKind::Branch));
     assert!(copied.manifest.fragments.is_empty());
     assert!(
         copied.manifest.uses_stable_row_ids(),
@@ -1246,6 +1391,7 @@ async fn test_copy_of_detached_version_is_rejected(
         }
     };
     assert_eq!(copied.version().version, restored);
+    assert_eq!(copied.uuid(), None);
     assert_eq!(copied.count_rows(None).await.unwrap(), 15);
 }
 
@@ -1403,6 +1549,7 @@ async fn test_restore(
         &test_uri,
         Some(WriteParams {
             data_storage_version: Some(data_storage_version),
+            enable_table_uuid: true,
             ..Default::default()
         }),
     )
@@ -1432,6 +1579,7 @@ async fn test_restore(
     // Restore to a previous version
     dataset.restore().await.unwrap();
     assert_eq!(dataset.manifest.version, 3);
+    assert_eq!(dataset.uuid(), original_manifest.table_uuid);
     assert_eq!(dataset.manifest.fragments, original_manifest.fragments);
     assert_eq!(dataset.manifest.schema, original_manifest.schema);
 
@@ -1964,6 +2112,8 @@ async fn test_concurrent_tag_creation_conflict() {
 #[case::filesystem(false)]
 #[tokio::test]
 async fn test_observed_tag_promotion(#[case] shared_memory: bool) {
+    // Publication needs a nonzero commit timestamp to verify the target.
+    MockClock::set_system_time(Duration::from_secs(1));
     let temp = TempDir::default();
     let uri = if shared_memory {
         format!("shared-memory://release-{}/table", uuid::Uuid::new_v4())
@@ -2021,8 +2171,44 @@ async fn test_observed_tag_promotion(#[case] shared_memory: bool) {
         3
     );
 
+    let pinned = peer.checkout_version(2).await.unwrap();
+    let observed = tags.observe("release").await.unwrap();
+    let created = observed.contents().created_at;
+    let metadata = HashMap::from([("qa".into(), "passed-v2".into())]);
+    observed.publish(&pinned, metadata.clone()).await.unwrap();
+    let published = peer.tags().get("release").await.unwrap();
+    assert_eq!(published.version, 2);
+    assert_eq!(published.created_at, created);
+    assert!(published.updated_at.is_some());
+    assert_eq!(published.metadata, metadata);
+    assert_eq!(
+        peer.checkout_version("release")
+            .await
+            .unwrap()
+            .count_rows(None)
+            .await
+            .unwrap(),
+        2
+    );
+    let first = peer.checkout_version(1).await.unwrap();
+    tags.observe("release")
+        .await
+        .unwrap()
+        .publish(&first, HashMap::new())
+        .await
+        .unwrap();
+    assert!(
+        peer.tags()
+            .get("release")
+            .await
+            .unwrap()
+            .metadata
+            .is_empty()
+    );
+
     for change in ["retarget", "metadata", "delete", "recreate"] {
         let observed = tags.observe("release").await.unwrap();
+        let release = tags.observe("release").await.unwrap();
         match change {
             "retarget" => {
                 peer.tags().update("release", 2).await.unwrap();
@@ -2047,6 +2233,13 @@ async fn test_observed_tag_promotion(#[case] shared_memory: bool) {
         }
         assert!(
             matches!(observed.update(3).await, Err(Error::RefConflict { .. })),
+            "{change}"
+        );
+        assert!(
+            matches!(
+                release.publish(&pinned, metadata.clone()).await,
+                Err(Error::RefConflict { .. })
+            ),
             "{change}"
         );
         if change == "delete" {
@@ -2249,6 +2442,7 @@ async fn test_overwrite_does_not_reuse_fragment_ids() {
         let params = WriteParams {
             mode,
             max_rows_per_file: 10,
+            enable_table_uuid: true,
             ..Default::default()
         };
         Dataset::write(reader, test_dir.as_str(), Some(params))
@@ -2262,9 +2456,11 @@ async fn test_overwrite_does_not_reuse_fragment_ids() {
     };
 
     let dataset = write(WriteMode::Create, 30).await.unwrap();
+    let table_uuid = dataset.uuid().unwrap();
     assert_eq!(fragment_ids(&dataset), vec![0, 1, 2]);
 
     let dataset = write(WriteMode::Overwrite, 20).await.unwrap();
+    assert_eq!(dataset.uuid(), Some(table_uuid));
     assert_eq!(fragment_ids(&dataset), vec![3, 4]);
     assert_eq!(dataset.manifest.max_fragment_id(), Some(4));
 
@@ -3871,8 +4067,13 @@ async fn test_concurrent_branch_creation_preserves_winner() {
     assert_eq!(contents.parent_branch, None);
 }
 
+#[rstest]
+#[case::failed(AmbiguousFailure::FailOutright)]
+#[case::in_flight(AmbiguousFailure::LandAfterError)]
 #[tokio::test]
-async fn test_failed_branch_clone_retains_reservation_until_explicit_cleanup() {
+async fn test_failed_branch_clone_retains_reservation_until_explicit_cleanup(
+    #[case] failure: AmbiguousFailure,
+) {
     let tempdir = TempStrDir::default();
     let handler = Arc::new(AmbiguousCommitHandler::default());
     let data = gen_batch()
@@ -3889,15 +4090,17 @@ async fn test_failed_branch_clone_retains_reservation_until_explicit_cleanup() {
     )
     .await
     .unwrap();
-    handler.fail_next(AmbiguousFailure::FailOutright);
+    handler.fail_next(failure);
 
     let error = dataset.create_branch("retry", 1, None).await.unwrap_err();
     assert!(matches!(error, Error::IO { .. }), "{error}");
-    assert!(
-        error
-            .to_string()
-            .contains("simulated outright commit failure")
-    );
+    let delayed = failure == AmbiguousFailure::LandAfterError;
+    let expected = if delayed {
+        "simulated manifest write timeout"
+    } else {
+        "simulated outright commit failure"
+    };
+    assert!(error.to_string().contains(expected), "{error}");
     let branches = dataset.list_branches().await.unwrap();
     assert_eq!(branches.len(), 1);
     let reservation = branches.get("retry").unwrap();
@@ -3906,6 +4109,32 @@ async fn test_failed_branch_clone_retains_reservation_until_explicit_cleanup() {
     assert!(matches!(error, Error::RefConflict { .. }), "{error}");
     assert!(error.to_string().contains("branch retry already exists"));
 
+    // Both failures look identical to the caller until the write settles.
+    let error = dataset.force_delete_branch("retry").await.unwrap_err();
+    assert!(matches!(error, Error::RefConflict { .. }), "{error}");
+    assert!(error.to_string().contains("publish-"), "{error}");
+    if delayed {
+        handler.land_delayed_write().await;
+        let landed = dataset.checkout_branch("retry").await.unwrap();
+        assert_eq!(
+            landed.scan().try_into_batch().await.unwrap(),
+            dataset.scan().try_into_batch().await.unwrap()
+        );
+    }
+
+    // The test owns the only writer and now knows its outcome.
+    let store = &dataset.table_state.object_store;
+    let directory = dataset
+        .table_state
+        .base
+        .clone()
+        .join("_refs")
+        .join("intents");
+    let mut intents = store.list(Some(directory));
+    let marker = intents.try_next().await.unwrap().unwrap().location;
+    assert!(intents.try_next().await.unwrap().is_none());
+    store.delete(&marker).await.unwrap();
+    drop(intents);
     dataset.force_delete_branch("retry").await.unwrap();
     let mut branch = dataset.create_branch("retry", 1, None).await.unwrap();
     assert_eq!(
@@ -3996,6 +4225,52 @@ async fn test_branch_clone_preserves_landed_commit(
         dataset.scan().try_into_batch().await.unwrap()
     );
     assert_eq!(branch.versions().await.unwrap().len(), 1);
+    if propagate_error {
+        // Readback proved the write landed despite the handler error.
+        dataset.delete_branch("retry").await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn test_branch_reservation_uses_replaced_object_store() {
+    let original = Dataset::write(
+        id_rows(0, 2),
+        "memory:///table",
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let source = &original.table_state.object_store;
+    let replacement = Arc::new(ObjectStore::memory());
+    let mut files = source.list(Some(original.table_state.base.clone()));
+    while let Some(file) = files.try_next().await.unwrap() {
+        let bytes = source.read_one_all(&file.location).await.unwrap();
+        replacement.put(&file.location, &bytes).await.unwrap();
+    }
+
+    // Only the replacement has leftover versions at the destination.
+    let leftover = original
+        .branch_location()
+        .find_branch(Some("candidate"))
+        .unwrap()
+        .path
+        .join("_versions")
+        .join("1.manifest");
+    replacement.put(&leftover, b"leftover").await.unwrap();
+    let rebound = original.with_object_store(replacement.clone(), None);
+    let error = rebound.reserve_branch("candidate", 1).await.unwrap_err();
+    assert!(matches!(error, Error::RefConflict { .. }), "{error}");
+    assert!(error.to_string().contains("leftover version data"));
+    assert!(original.list_branches().await.unwrap().is_empty());
+
+    replacement.delete(&leftover).await.unwrap();
+    let reservation = rebound.reserve_branch("candidate", 1).await.unwrap();
+    let contents = rebound.branches().get("candidate").await.unwrap();
+    assert_eq!(&contents.identifier, reservation.identifier());
+    assert!(original.list_branches().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -4255,6 +4530,42 @@ async fn test_reserve_branch_pins_latest_version_of_source_branch() {
     let contents = dataset.branches().get("child").await.unwrap();
     assert_eq!(contents.parent_branch.as_deref(), Some("dev"));
     assert_eq!(contents.parent_version, 2);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_branch_clone_excludes_delete_during_commit(#[values(false, true)] two_phase: bool) {
+    let dir = TempStrDir::default();
+    let root = Dataset::write(id_rows(0, 2), &dir, None).await.unwrap();
+    let mut writer = DatasetBuilder::from_uri(root.uri())
+        .with_commit_handler(Arc::new(DeleteBranchOnCommit {
+            root: root.clone(),
+            after_publish: false,
+            inner: AmbiguousCommitHandler::default(),
+        }))
+        .load()
+        .await
+        .unwrap();
+    // The injected handler propagates the competing delete's error.
+    let result = if two_phase {
+        let reservation = root.reserve_branch("exp", 1).await.unwrap();
+        writer.complete_branch(reservation, None).await
+    } else {
+        writer.create_branch("exp", 1, None).await
+    };
+    // A custom handler's failure is ambiguous. Keep protecting the original
+    // reservation even after the clone call returns.
+    let error = result.unwrap_err();
+    assert!(error.is_commit_status_unknown(), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("branch exp has a conflicting operation"),
+        "{error}"
+    );
+    let delete = root.branches().delete("exp", true).await.unwrap_err();
+    assert!(matches!(delete, Error::RefConflict { .. }), "{delete}");
+    assert_eq!(root.branches().get("exp").await.unwrap().parent_version, 1);
 }
 
 #[tokio::test]
@@ -5035,11 +5346,13 @@ async fn test_delete_branch_with_ref_removed_during_cleanup(#[case] use_object_s
 }
 
 #[rstest]
-#[case::local(false)]
-#[case::object_store(true)]
+#[case::child("a", "a/b")]
+#[case::legacy_parent("a/data", "a")]
 #[tokio::test]
 async fn test_delete_preserves_branch_created_during_cleanup(
-    #[case] use_object_store: bool,
+    #[case] deleted: &'static str,
+    #[case] created: &'static str,
+    #[values(false, true)] use_object_store: bool,
     #[values(false, true)] after_cleanup_listing: bool,
 ) {
     let tempdir = TempDir::default();
@@ -5060,7 +5373,11 @@ async fn test_delete_preserves_branch_created_during_cleanup(
     .await
     .unwrap();
     assert_eq!(dataset.get_fragments().len(), 2);
-    dataset.create_branch("a", 1, None).await.unwrap();
+    if deleted == "a/data" {
+        create_branch_before_name_check(&dataset, deleted).await;
+    } else {
+        dataset.create_branch(deleted, 1, None).await.unwrap();
+    }
 
     let reservation = if after_cleanup_listing {
         Some(dataset.reserve_branch("b", 1).await.unwrap())
@@ -5079,14 +5396,19 @@ async fn test_delete_preserves_branch_created_during_cleanup(
             .build()
             .unwrap()
             .block_on(async move {
-                let mut child = creator.create_branch("a/b", 1, None).await.unwrap();
+                let mut child = creator.create_branch(created, 1, None).await.unwrap();
                 child.append(id_rows(10, 2), None).await.unwrap();
+                child
+                    .tags()
+                    .create("release", child.version().version)
+                    .await
+                    .unwrap();
                 assert_eq!(child.count_rows(None).await.unwrap(), 4);
                 done_tx.send(()).unwrap();
             });
     });
 
-    let target = branch_contents_path(&dataset.table_state.base, "a");
+    let target = branch_contents_path(&dataset.table_state.base, deleted);
     let pending_ref = branch_contents_path(&dataset.table_state.base, "b");
     let unlink_started = AtomicBool::new(false);
     let pending_reads = AtomicUsize::new(0);
@@ -5132,17 +5454,19 @@ async fn test_delete_preserves_branch_created_during_cleanup(
         dataset.branch_location(),
     );
 
-    dataset.delete_branch("a").await.unwrap();
+    dataset.delete_branch(deleted).await.unwrap();
     creator_thread.join().unwrap();
     let branches = dataset.list_branches().await.unwrap();
     assert_eq!(branches.len(), 1 + usize::from(after_cleanup_listing));
     if let Some(reservation) = reservation {
         let independent = dataset.complete_branch(reservation, None).await.unwrap();
         assert_eq!(independent.count_rows(None).await.unwrap(), 2);
-        dataset.create_branch("a", 1, None).await.unwrap();
+        if deleted == "a" {
+            dataset.create_branch(deleted, 1, None).await.unwrap();
+        }
     }
-    assert!(branches.contains_key("a/b"));
-    let child = dataset.checkout_branch("a/b").await.unwrap();
+    assert!(branches.contains_key(created));
+    let child = dataset.checkout_version("release").await.unwrap();
     let batch = child.scan().try_into_batch().await.unwrap();
     assert_eq!(
         batch["id"].as_primitive::<Int32Type>().values().as_ref(),

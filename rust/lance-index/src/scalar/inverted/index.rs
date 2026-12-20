@@ -140,6 +140,8 @@ use prewarm::*;
 pub use scan_statistics::*;
 pub(super) use search::expand_fuzzy_vocabulary;
 pub(super) use search_candidates::*;
+#[cfg(test)]
+use token_set::TokenBacking;
 pub use token_set::*;
 
 /// Walk `posting` as `(row_id, frequency)` over the rows that still exist,

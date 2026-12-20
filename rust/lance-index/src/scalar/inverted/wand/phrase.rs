@@ -54,40 +54,36 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             .into_iter()
             .map(PostingIterator::position_cursor)
             .collect::<Result<Vec<_>>>()?;
+        if position_iters.len() < 2 {
+            return Ok(position_iters
+                .first()
+                .is_some_and(|cursor| cursor.len() > 0));
+        }
         position_iters.sort_unstable_by_key(|iter| iter.position_in_query);
 
-        loop {
-            let mut max_relative_pos = None;
-            let mut all_same = true;
-            for window in position_iters.windows(2) {
-                let last = window[0].relative_position();
-                let next = window[1].relative_position();
-                let (Some(last), Some(next)) = (last, next) else {
-                    return Ok(false);
-                };
+        // Adjacent relative positions must satisfy left <= right <= left + slop.
+        // Advance only the cursor that is too early. A valid prefix may still
+        // match a later occurrence of the next term.
+        let mut i = 0;
+        while i + 1 < position_iters.len() {
+            let (Some(left), Some(right)) = (
+                position_iters[i].relative_position(),
+                position_iters[i + 1].relative_position(),
+            ) else {
+                return Ok(false);
+            };
 
-                let last_i64 = i64::from(last);
-                let next_i64 = i64::from(next);
-                let move_to = if last_i64 > next_i64 {
-                    last
-                } else {
-                    std::cmp::max(last_i64 + 1, next_i64 - slop) as i32
-                };
-                max_relative_pos = max_relative_pos.max(Some(move_to));
-                if !(last_i64 <= next_i64 && next_i64 <= last_i64 + slop) {
-                    all_same = false;
-                    break;
-                }
+            if right < left {
+                position_iters[i + 1].advance_to_relative(left);
+            } else if right > left + slop {
+                position_iters[i].advance_to_relative(right - slop);
+                // Moving the left cursor can invalidate the preceding pair.
+                i = i.saturating_sub(1);
+            } else {
+                i += 1;
             }
-
-            if all_same {
-                return Ok(true);
-            }
-
-            position_iters.iter_mut().for_each(|iter| {
-                iter.advance_to_relative(max_relative_pos.unwrap());
-            });
         }
+        Ok(true)
     }
 
     /// Exact-phrase check for the bulk conjunction path, where every clause
@@ -184,7 +180,7 @@ fn exact_phrase_scan<'a>(
         let cursor = cursors[rarest]
             .as_ref()
             .expect("rarest clause cursor was just populated");
-        (cursor.len(), cursor.position_in_query as u32)
+        (cursor.len(), cursor.position_in_query)
     };
     if num_clauses == 1 {
         return Ok(n_pos > 0);
@@ -229,7 +225,7 @@ fn exact_phrase_scan<'a>(
             let query_offset = cursors[index]
                 .as_ref()
                 .expect("phrase clause cursor was just populated")
-                .position_in_query as u32;
+                .position_in_query;
             let Some(target) = base.checked_add(query_offset) else {
                 return Ok(false);
             };

@@ -6,6 +6,7 @@
 # PEP-585. Can be removed after deprecating python 3.8 support.
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import math
@@ -115,15 +116,26 @@ def _bf16_to_tensor(arr: pa.Array) -> torch.Tensor:
 
 # Convert an Arrow FSL array into a 2D torch tensor
 def _fsl_to_tensor(arr: pa.FixedSizeListArray, dimension: int) -> torch.Tensor:
-    # Note: FixedSizeListArray.values does not take offset/len into account and
-    # so may we need to slice here
-    values = arr.values
-    start = arr.offset * dimension
-    num_vals = len(arr) * dimension
-    values = values.slice(start, num_vals)
-    # Convert to numpy
-    nparr = values.to_numpy(zero_copy_only=False).reshape(-1, dimension)
-    return torch.from_numpy(nparr)
+    has_null_rows = arr.null_count > 0
+    if has_null_rows and pa.types.is_integer(arr.type.value_type):
+        raise ValueError(
+            "The default tensor converter cannot represent null rows in integer "
+            "vectors. Use to_tensor_fn=None to read Arrow batches or provide a "
+            "custom to_tensor_fn."
+        )
+    # The child array includes values outside the list slice.
+    values = arr.values.slice(arr.offset * dimension, len(arr) * dimension)
+    if _is_bfloat16_type(values.type):
+        tensor = _bf16_to_tensor(values).view(-1, dimension)
+    else:
+        nparr = values.to_numpy(zero_copy_only=False).reshape(-1, dimension)
+        tensor = torch.from_numpy(nparr)
+    if has_null_rows:
+        # Child validity does not include the list's parent validity.
+        # Do not write into tensors that may share the Arrow value buffer.
+        null_rows = torch.from_numpy(arr.is_null().to_numpy(zero_copy_only=False))
+        return tensor.masked_fill(null_rows[:, None], float("nan"))
+    return tensor
 
 
 def _to_tensor(
@@ -162,9 +174,10 @@ def _to_tensor(
             tensor_type = arr.type
             arr = arr.storage
 
-        if (pa.types.is_fixed_size_list(arr.type)) and (
+        if pa.types.is_fixed_size_list(arr.type) and (
             pa.types.is_floating(arr.type.value_type)
             or pa.types.is_integer(arr.type.value_type)
+            or _is_bfloat16_type(arr.type.value_type)
         ):
             tensor = _fsl_to_tensor(arr, arr.type.list_size)
             if tensor_type is not None:
@@ -175,14 +188,6 @@ def _to_tensor(
                     tensor = tensor.permute(
                         0, *(1 + dim for dim in tensor_type.permutation)
                     )
-        elif pa.types.is_fixed_size_list(arr.type) and _is_bfloat16_type(
-            arr.type.value_type
-        ):
-            values = arr.values
-            start = arr.offset * arr.type.list_size
-            num_vals = len(arr) * arr.type.list_size
-            values = values.slice(start, num_vals)
-            tensor = _bf16_to_tensor(values).view(-1, arr.type.list_size)
         elif (
             pa.types.is_integer(arr.type)
             or pa.types.is_floating(arr.type)
@@ -251,10 +256,7 @@ class TensorDataset(torch.utils.data.Dataset):
 
 def concat_batches(bs):
     return pa.RecordBatch.from_arrays(
-        [
-            pa.concat_arrays([b.columns[i] for b in bs])
-            for i in range(bs[0].num_columns)
-        ],
+        [pa.concat_arrays([b.column(i) for b in bs]) for i in range(bs[0].num_columns)],
         schema=bs[0].schema,
     )
 
@@ -316,6 +318,12 @@ class LanceDataset(torch.utils.data.IterableDataset):
         columns : list of str, optional
             The names of the column to read, by default None, which means reading all
             columns.
+        samples : int, optional
+            Target number of sampled rows. Zero or None leaves selection to the
+            sampler. A positive value cannot be combined with an explicit sampler.
+            With multiple shards, the target must be at least the pinned dataset's
+            row count. This performs a sharded full scan instead of assigning
+            a sampling quota to each shard.
         filter : str, optional
             Yield rows matching this predicate. To shuffle matching rows across
             ranks each epoch, pass a :class:`lance.sampler.ShardedBatchSampler`
@@ -326,7 +334,8 @@ class LanceDataset(torch.utils.data.IterableDataset):
             The following iterations will read from the cache.
             An interrupted first iteration discards its partial cache; the next
             iteration rebuilds it from the source. Interrupting a later iteration
-            preserves the completed cache.
+            preserves the completed cache. Blob lookups use the snapshot from
+            the pass that produced the cached rows.
         with_row_id : bool, optional
             If set true, the returned batch will have an additional column named
             `_rowid` that contains the row id of the batch.
@@ -352,7 +361,9 @@ class LanceDataset(torch.utils.data.IterableDataset):
             A function that converts a pyarrow RecordBatch to torch.Tensor.
             Should accept a batch (RecordBatch or Dict[str, pa.Array]) as the first
             argument, plus optional keyword arguments ``hf_converter`` and
-            ``use_blob_api``.
+            ``use_blob_api``. The default converter fills null rows in floating
+            point vectors with NaNs and rejects null rows in integer vectors.
+            Pass None to yield Arrow batches with their original validity.
         auto_detect_rank: bool = True, optional
             If set true, the rank and world_size will be detected automatically.
             With DataLoader workers, the distributed rank and worker ID together
@@ -410,6 +421,7 @@ class LanceDataset(torch.utils.data.IterableDataset):
 
         self.cache = cache
         self.cached_ds: Optional[CachedDataset] = None
+        self._cached_blob_dataset: Optional[lance.LanceDataset] = None
         self._auto_detect_rank = auto_detect_rank
 
     def __repr__(self) -> str:
@@ -502,8 +514,35 @@ class LanceDataset(torch.utils.data.IterableDataset):
         )
 
     def __iter__(self):
+        samples = self.samples
+        sharded_sampling = False
+        if samples and self.sampler is not None:
+            raise ValueError(
+                "samples cannot be combined with a sampler; omit samples "
+                "and let the sampler select rows"
+            )
+
         if self.sampler is None:
             rank, world_size = self._resolve_shard()
+            if samples:
+                if samples < 0:
+                    raise ValueError(f"n must be non-negative, got {samples}")
+                worker = torch.utils.data.get_worker_info()
+                if (
+                    worker is not None
+                    and worker.num_workers > 1
+                    and (
+                        not self._auto_detect_rank
+                        or self.rank is not None
+                        or self.world_size is not None
+                    )
+                ):
+                    raise ValueError(
+                        "using samples with multiple DataLoader workers requires "
+                        "automatic sharding; remove rank and world_size overrides "
+                        "and enable auto_detect_rank, or use num_workers=0"
+                    )
+                sharded_sampling = world_size is not None and world_size > 1
             if self.shard_granularity is None:
                 if rank is not None and world_size is not None:
                     sampler = ShardedFragmentSampler(rank=rank, world_size=world_size)
@@ -518,8 +557,10 @@ class LanceDataset(torch.utils.data.IterableDataset):
         else:
             sampler = self.sampler
 
-        projected_columns = self.columns or self.dataset.schema.names
-        if self._blob_columns:
+        dataset = self.dataset
+        use_blob_api = bool(self._blob_columns)
+        projected_columns = self.columns or dataset.schema.names
+        if use_blob_api:
             if isinstance(projected_columns, dict):
                 projected_columns = {
                     name: expr
@@ -540,13 +581,36 @@ class LanceDataset(torch.utils.data.IterableDataset):
             # The first cache fill was cancelled and its partial files removed.
             # Build a new scanner rather than reuse the interrupted source stream.
             self.cached_ds = None
+            self._cached_blob_dataset = None
         if self.cached_ds:
             stream = self.cached_ds
+            # Older serialized loaders may not carry the source reader.
+            cached_blob_dataset = getattr(self, "_cached_blob_dataset", None)
+            if cached_blob_dataset is not None:
+                dataset = cached_blob_dataset
         else:
-            if self.samples:
+            if sharded_sampling and (
+                type(dataset) is not lance.LanceDataset or dataset._default_scan_options
+            ):
+                raise ValueError(
+                    "samples with multiple shards requires an unscoped LanceDataset; "
+                    "omit samples to use the existing scan options, or sample on "
+                    "one rank without multiple DataLoader workers"
+                )
+            if use_blob_api or sharded_sampling:
+                # The count and scan must agree on the snapshot, as must any
+                # blob reads which use row IDs from the sampler.
+                dataset = copy.copy(dataset)
+            if samples and sharded_sampling and samples < dataset.count_rows():
+                raise ValueError(
+                    "partial sampling is not supported with multiple shards; "
+                    "omit samples for a sharded full scan, or sample on one "
+                    "rank without multiple DataLoader workers"
+                )
+            if samples and not sharded_sampling:
                 raw_stream = maybe_sample(
-                    self.dataset,
-                    n=self.samples,
+                    dataset,
+                    n=samples,
                     columns=projected_columns,
                     batch_size=self.batch_size,
                     filt=self.filter,
@@ -554,7 +618,7 @@ class LanceDataset(torch.utils.data.IterableDataset):
                 )
             else:
                 raw_stream = sampler(
-                    self.dataset,
+                    dataset,
                     columns=projected_columns,
                     filter=self.filter,
                     batch_size=self.batch_size,
@@ -566,9 +630,10 @@ class LanceDataset(torch.utils.data.IterableDataset):
 
             if self.cache:
                 self.cached_ds = CachedDataset(stream, cache=self.cache)
+                if use_blob_api:
+                    self._cached_blob_dataset = dataset
                 stream = self.cached_ds
 
-        use_blob_api = bool(self._blob_columns)
         for batch in stream:
             if use_blob_api:
                 dict_batch = {}
@@ -577,7 +642,7 @@ class LanceDataset(torch.utils.data.IterableDataset):
                 for col in batch.column_names:
                     dict_batch[col] = batch[col]
                 for col, source in self._blob_columns.items():
-                    dict_batch[col] = self.dataset.take_blobs(
+                    dict_batch[col] = dataset.take_blobs(
                         ids=row_ids.to_pylist(), blob_column=source
                     )
                 batch = dict_batch
@@ -609,19 +674,58 @@ class LanceDataset(torch.utils.data.IterableDataset):
 
 
 class SafeLanceDataset(torch.utils.data.Dataset):
+    """A map-style dataset whose row count and reads use one Lance snapshot."""
+
     def __init__(self, uri, *, dataset_options=None, **kwargs):
         super().__init__(**kwargs)
         self.uri = uri
-        self.dataset_options = dataset_options or {}
-        self._len = self._safe_preload()
-        self._ds = None
-
-    def _safe_preload(self):
-        """Main-process safe metadata loading"""
+        self.dataset_options = dict(dataset_options or {})
         ds = lance.dataset(self.uri, **self.dataset_options)
-        length = ds.count_rows()
-        del ds
-        return length
+        self._snapshot_uri = ds.uri
+        self._version = ds.version
+        self._snapshot_identity = ds.snapshot_identity
+        self._len = ds.count_rows()
+        self._ds = None
+        selector = self.dataset_options.get("version")
+        self._namespace_ref = None
+        if self.uri is None and isinstance(selector, str):
+            self._namespace_ref = (ds.tags.get(selector)["branch"], self._version)
+
+    def __getstate__(self):
+        # Spawned workers reopen the snapshot with their own native handle,
+        # even if the dataset has already been read in the parent process.
+        state = super().__getstate__()
+        fields, slots = state if isinstance(state, tuple) else (state, None)
+        if not fields or "_ds" not in fields:
+            return state
+        fields = {**fields, "_ds": None}
+        return (fields, slots) if slots is not None else fields
+
+    def _open_snapshot(self):
+        options = {**self.dataset_options, "version": self._version}
+        if self.uri is not None:
+            # Tags can name another branch with the same version number.
+            ds = lance.dataset(self._snapshot_uri, **options)
+        else:
+            # Namespace opens must keep resolving credentials through the catalog.
+            # When a tag selected a branch, check out its concrete version there.
+            if self._namespace_ref is not None:
+                options.update(version=None, asof=None)
+                ds = lance.dataset(None, **options).checkout_version(
+                    self._namespace_ref
+                )
+            else:
+                ds = lance.dataset(None, **options)
+            if ds.uri != self._snapshot_uri:
+                raise RuntimeError(
+                    "The namespace resolved a different snapshot location"
+                )
+        if (
+            self._snapshot_identity is not None
+            and ds.snapshot_identity != self._snapshot_identity
+        ):
+            raise RuntimeError("The Lance dataset snapshot identity changed")
+        return ds
 
     def __len__(self):
         return self._len
@@ -640,7 +744,7 @@ class SafeLanceDataset(torch.utils.data.Dataset):
         """
         if self._ds is None:
             # Worker-process initialization
-            self._ds = lance.dataset(self.uri, **self.dataset_options)
+            self._ds = self._open_snapshot()
 
         # Leverage native batch reading
         batch = self._ds.take(indices)

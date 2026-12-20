@@ -266,7 +266,11 @@ impl IndexDetailsType {
             // bumps unrelated to domain; see
             // `lance_index::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION`.
             Inverted => Some(4),
-            Vector => None,
+            // Vector's versions 1-3 distinguished vector subtypes from one
+            // another rather than tracking a domain; every subtype migrated at
+            // once, so one threshold covers them all. See
+            // `lance_index::VECTOR_ROW_ADDR_DOMAIN_VERSION`.
+            Vector => Some(4),
         }
     }
 
@@ -282,6 +286,7 @@ impl IndexDetailsType {
                 | Self::RTree
                 | Self::MinHashLsh
                 | Self::Inverted
+                | Self::Vector
         )
     }
 }
@@ -510,8 +515,10 @@ impl IndexMetadata {
     /// fragments, rather than just losing coverage of them until rebuilt.
     ///
     /// BTree, Bitmap, FMIndex, LabelList, ListElement, NGram, RTree, MinHash LSH,
-    /// and Inverted support eager remapping in their address-domain formats.
-    /// This gate recognizes those formats without opening index files.
+    /// Inverted and the vector indexes support eager remapping in their
+    /// address-domain formats (`ScalarIndexPlugin::can_remap`,
+    /// `VectorIndex::remap`). This gate recognizes those formats without
+    /// opening index files.
     pub fn supports_eager_remap(&self) -> bool {
         self.index_details.as_ref().is_some_and(|details| {
             details_capabilities(details).is_some_and(|caps| {

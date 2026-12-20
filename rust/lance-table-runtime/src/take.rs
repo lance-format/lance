@@ -37,7 +37,7 @@ use crate::rowids::resolve_take_row_ids;
 use crate::{FragReadConfig, FragmentReader, Table, TableView};
 
 #[doc(hidden)]
-pub use offsets::row_offsets_to_row_addresses;
+pub use offsets::{RowOffsetLookup, row_offsets_to_row_addresses};
 pub use projection::TakeProjection;
 
 /// Select rows within the checked-out snapshot.
@@ -504,6 +504,10 @@ impl<'a> TableView<'a> {
         let mut unique = row_addrs.to_vec();
         unique.sort_unstable();
         unique.dedup();
+        // The reorder below matches rows by their returned _rowaddr values, so
+        // the column is force-enabled here even when the caller did not ask for
+        // it; remember whether it was requested so it can be dropped afterwards.
+        let row_addr_requested = config.with_row_address;
         let batch = self
             .take_fragment_groups(
                 &unique,
@@ -517,9 +521,14 @@ impl<'a> TableView<'a> {
 
         // Some rows may have been deleted. Reorder using returned addresses
         // and restore duplicates from the original request.
+        let row_addr_index = batch
+            .schema_ref()
+            .fields()
+            .iter()
+            .position(|field| field.name() == ROW_ADDR)
+            .ok_or_else(|| Error::internal("_rowaddr column not found"))?;
         let returned = batch
-            .column_by_name(ROW_ADDR)
-            .ok_or_else(|| Error::internal("_rowaddr column not found"))?
+            .column(row_addr_index)
             .as_primitive::<UInt64Type>()
             .values();
         let positions: HashMap<u64, u64> = returned
@@ -535,7 +544,13 @@ impl<'a> TableView<'a> {
 
         // Arrow's take kernel does not handle empty structs.
         let reordered = take_struct_array(&batch.into(), &indices)?;
-        Ok(reordered.into())
+        let mut result: RecordBatch = reordered.into();
+        if !row_addr_requested {
+            // Keep the output schema independent of the requested address
+            // order: the sorted and contiguous paths never return _rowaddr.
+            result.remove_column(row_addr_index);
+        }
+        Ok(result)
     }
 
     async fn take_fragment_groups(

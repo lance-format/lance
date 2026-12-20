@@ -90,6 +90,7 @@ QUERIES = [[1, 0], [0, 1]]
             (pa.list_(pa.int32()), "list"),
             (pa.large_list(pa.float32()), "large_list"),
             (pa.list_(pa.float64(), 2), "fixed_size_list"),
+            (pa.fixed_shape_tensor(pa.float32(), [2]), "tensor"),
         ]
         for layout in ("array", "slice", "chunked")
     ]
@@ -118,6 +119,8 @@ def arrow_queries(request):
 def test_coerce_arrow_query_vectors(arrow_queries):
     result, dim = _coerce_query_vector(arrow_queries)
     reference = pa.array(QUERIES, type=arrow_queries.type)
+    if isinstance(reference, pa.FixedShapeTensorArray):
+        reference = reference.storage
     assert result.type.value_type == pa.float32()
     assert type(result.type) is type(reference.type)
     if isinstance(reference, pa.FixedSizeListArray):
@@ -126,6 +129,12 @@ def test_coerce_arrow_query_vectors(arrow_queries):
     assert len(result) == 2
     assert result.to_pylist() == reference.to_pylist()
     assert dim == 2
+
+
+def test_coerce_query_vector_rejects_matrix_tensors():
+    matrices = pa.array(QUERIES, type=pa.fixed_shape_tensor(pa.float32(), [1, 2]))
+    with pytest.raises(TypeError, match="query vector must be list-like"):
+        _coerce_query_vector(matrices)
 
 
 def test_coerce_fixed_size_list_slice_rejects_inexact_float32():
@@ -172,6 +181,20 @@ def test_nearest_series_with_integer_labels(vector_dataset, values):
     expected = vector_dataset.to_table(nearest={**options, "q": values})
     actual = vector_dataset.to_table(nearest={**options, "q": query})
     assert actual.equals(expected)
+
+
+@pytest.mark.parametrize(
+    "query_type",
+    [pa.list_(pa.float32()), pa.large_list(pa.float32()), pa.list_(pa.float32(), 2)],
+    ids=["list", "large_list", "fixed_size_list"],
+)
+def test_nearest_with_one_arrow_list_scalar(vector_dataset, query_type):
+    query = pa.array(QUERIES, type=query_type)[1]
+    result = vector_dataset.to_table(
+        nearest={"column": "vector", "q": query, "k": 1, "use_index": False}
+    )
+    assert result["id"].to_pylist() == [4]
+    assert "query_index" not in result.column_names
 
 
 def test_batch_search_with_arrow_queries(vector_dataset, arrow_queries):
@@ -260,6 +283,88 @@ def test_arrow_query_batches_preserve_float64_precision(tmp_path, query_type):
     assert batch["query_index"].to_pylist() == [0, 1]
     assert batch["id"].to_pylist() == [2, 1]
     assert batch.drop_columns(["query_index"]).equals(individual)
+
+
+@pytest.fixture(params=[False, True], ids=["flat", "ivf-flat"])
+def float64_dataset(tmp_path, request):
+    low = 100_000_000.0
+    vectors = [[low, 0.0], [low + 1.0, 0.0]]
+    # Enough vectors to train a one-partition IVF_FLAT index.
+    vectors += [[low + 20.0 * i, 0.0] for i in range(2, 64)]
+    dataset = lance.write_dataset(
+        pa.table(
+            {
+                "id": list(range(len(vectors))),
+                "vector": pa.array(vectors, type=pa.list_(pa.float64(), 2)),
+            }
+        ),
+        tmp_path / "float64_vectors",
+    )
+    if request.param:
+        dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
+    return dataset
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["list", "integer-list", "numpy", "arrow"],
+)
+def test_nearest_on_float64_vectors(float64_dataset, kind):
+    values = [100_000_001.0, 0.0]
+    if kind == "integer-list":
+        values = [int(value) for value in values]
+    elif kind == "numpy":
+        values = np.array(values, dtype=np.float64)
+    elif kind == "arrow":
+        values = pa.array(values, type=pa.float64())
+    result = float64_dataset.to_table(
+        columns=["id", "_distance"],
+        nearest={"column": "vector", "q": values, "k": 1, "nprobes": 1},
+    )
+    assert result.to_pydict() == {"id": [1], "_distance": [0.0]}
+
+
+@pytest.mark.parametrize("kind", ["list", "numpy", "strided-numpy", "arrow"])
+def test_batch_nearest_on_float64_vectors(float64_dataset, kind):
+    values = [[100_000_000.0, 0.0], [100_000_001.0, 0.0]]
+    if kind == "numpy":
+        values = np.array(values, dtype=np.float64)
+    elif kind == "strided-numpy":
+        backing = np.zeros((2, 4), dtype=np.float64)
+        backing[:, ::2] = values
+        values = backing[:, ::2]
+    elif kind == "arrow":
+        values = pa.array(values, type=pa.list_(pa.float64(), 2))
+    scanner = float64_dataset.scanner(
+        columns=["id", "_distance"],
+        nearest={"column": "vector", "q": values, "k": 1, "nprobes": 1},
+    )
+    if isinstance(values, np.ndarray):
+        # The scanner must own its inputs even when no dtype conversion is needed.
+        values[:] = 0.0
+    assert scanner.to_table().to_pydict() == {
+        "query_index": [0, 1],
+        "id": [0, 1],
+        "_distance": [0.0, 0.0],
+    }
+
+
+def test_multivector_search_on_float64_vectors(tmp_path):
+    vectors = [[[1.0, 0.0], [0.0, 2.0]], [[1.0 + 2**-26, 0.0], [0.0, 2.0]]]
+    dataset = lance.write_dataset(
+        pa.table(
+            {
+                "id": [0, 1],
+                "vector": pa.array(vectors, type=pa.list_(pa.list_(pa.float64(), 2))),
+            }
+        ),
+        tmp_path / "float64_multivectors",
+    )
+    result = dataset.to_table(
+        columns=["id", "_distance"],
+        nearest={"column": "vector", "q": vectors[1], "k": 1, "use_index": False},
+    )
+    assert result.to_pydict() == {"id": [1], "_distance": [0.0]}
 
 
 def test_batch_binary_search_with_large_list_queries(tmp_path):
@@ -370,3 +475,88 @@ def test_rejects_invalid_arrow_query_vectors(vector_dataset, query, message):
         vector_dataset.scanner(nearest=nearest)
     with pytest.raises(ValueError, match=message):
         vector_dataset._ds.scanner(nearest=nearest)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        np.array([3, -2], dtype=np.int8),
+        np.array([3, -2], dtype=np.int64),
+        [3, -2],
+        pa.array([3, -2], type=pa.int8()),
+    ],
+    ids=["numpy_int8", "numpy_int64", "list", "pa_int8"],
+)
+def test_nearest_on_int8_vectors(int8_dataset, query):
+    result = int8_dataset.to_table(
+        columns=["id"], nearest={"column": "vector", "q": query, "k": 2}
+    )
+    assert result["id"].to_pylist() == [2, 1]
+    assert result["_distance"].to_pylist() == [1.0, 13.0]
+
+    batch = int8_dataset.to_table(
+        columns=["id"],
+        nearest={"column": "vector", "q": np.array([query, [-5, 4]]), "k": 1},
+    )
+    assert batch["query_index"].to_pylist() == [0, 1]
+    assert batch["id"].to_pylist() == [2, 3]
+
+
+@pytest.fixture
+def int8_dataset(tmp_path):
+    return lance.write_dataset(
+        pa.table(
+            {
+                "id": [1, 2, 3],
+                "vector": pa.array(
+                    [[0, 0], [3, -1], [-5, 4]], type=pa.list_(pa.int8(), 2)
+                ),
+            }
+        ),
+        tmp_path / "int8_vectors",
+    )
+
+
+@pytest.mark.parametrize(
+    "queries",
+    [
+        pa.array([[3, -2], [-5, 4]], type=pa.list_(pa.int64())),
+        pa.array([[3, -2], [-5, 4]], type=pa.list_(pa.int64(), 2)),
+        np.array([[3, -2], [-5, 4]], dtype=np.float32),
+    ],
+    ids=["arrow_list_int64", "arrow_fixed_size_list_int64", "numpy_float32_matrix"],
+)
+def test_batch_nearest_on_int8_vectors(int8_dataset, queries):
+    batch = int8_dataset.to_table(
+        columns=["id"], nearest={"column": "vector", "q": queries, "k": 1}
+    )
+    assert batch["query_index"].to_pylist() == [0, 1]
+    assert batch["id"].to_pylist() == [2, 3]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        [0.5, 1.0],
+        [127.000001, 0],
+        np.array([127.000001, 0], dtype=np.float64),
+        np.array([128, 0], dtype=np.int64),
+        pa.array([127.000001, 0], type=pa.float64()),
+        [[127.000001, 0], [0, 0]],
+        pa.array([[127.000001, 0]], type=pa.list_(pa.float64())),
+    ],
+    ids=[
+        "list_fraction",
+        "list_fraction_above_range",
+        "numpy_float64_fraction_above_range",
+        "numpy_int64_out_of_range",
+        "arrow_float64_fraction_above_range",
+        "nested_list_fraction_above_range",
+        "arrow_list_float64_fraction_above_range",
+    ],
+)
+def test_nearest_on_int8_vectors_rejects_inexact_query(int8_dataset, query):
+    # The values are checked before any rounding to Float32, which would turn
+    # 127.000001 into 127.
+    with pytest.raises(pa.ArrowInvalid):
+        int8_dataset.to_table(nearest={"column": "vector", "q": query, "k": 1})

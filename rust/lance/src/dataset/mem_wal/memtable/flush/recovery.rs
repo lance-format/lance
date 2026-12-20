@@ -351,7 +351,7 @@ impl MemTableFlusher {
         let pk_columns = pk_columns.to_vec();
         let expected = memtable.row_count();
         let entries = stream::try_unfold(
-            (replay.positions.clone(), 0_usize),
+            (replay.positions.clone().into_iter(), 0_usize),
             move |(mut positions, mut rows)| {
                 let tailer = tailer.clone();
                 let target = target.clone();

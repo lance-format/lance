@@ -1071,10 +1071,21 @@ pub(super) fn flat_bm25_score(
         .values()
         .as_primitive::<UInt64Type>()
         .values();
-    let query_weights = query_tokens
+    let mut query_weights = query_tokens
         .into_iter()
         .map(|token| idf(scorer.num_docs_containing_token(token), scorer.num_docs()))
         .collect::<Vec<_>>();
+    if query_tokens.has_repeated_terms() {
+        // The inverted scan loads each term once per logical position. Keep
+        // the flat count slots aligned while suppressing duplicate weights.
+        let mut seen = HashSet::with_capacity(query_tokens.len());
+        for (idx, (token, weight)) in query_tokens.into_iter().zip(&mut query_weights).enumerate() {
+            let position = query_tokens.position_for_query(idx, phrase_slop.is_some());
+            if !seen.insert((position, token)) {
+                *weight = 0.0;
+            }
+        }
+    }
     let phrase_matches = phrase_slop
         .map(|_| {
             counted_input
@@ -1154,6 +1165,16 @@ pub(super) fn query_position_groups(
     let mut current_position = None;
     for idx in 0..query_tokens.len() {
         let position = query_tokens.position_for_query(idx, is_phrase_query);
+        if is_phrase_query && current_position.is_some_and(|previous| position < previous) {
+            // Some tokenizers emit phrase offsets out of order. Sort token
+            // indices so each group still addresses the original token columns.
+            return (0..query_tokens.len())
+                .sorted_unstable_by_key(|&index| (query_tokens.position(index), index))
+                .chunk_by(|&index| query_tokens.position(index))
+                .into_iter()
+                .map(|(_, group)| group.collect())
+                .collect();
+        }
         if current_position != Some(position) {
             current_position = Some(position);
             groups.push(Vec::new());
@@ -1300,6 +1321,8 @@ pub struct FlatBm25FuzzyOptions {
     pub max_expansions: usize,
     /// Exact prefix length that must match before fuzzy edits apply.
     pub prefix_length: u32,
+    /// Match the last query position as a prefix of document terms.
+    pub last_as_prefix: bool,
     /// Optional canonical pre-expanded vocabulary and corpus-wide BM25 scorer.
     /// When set, skips flat vocabulary discovery and scores directly against
     /// `prepared_query`.
@@ -1312,6 +1335,7 @@ impl Default for FlatBm25FuzzyOptions {
             fuzziness: Some(0),
             max_expansions: 50,
             prefix_length: 0,
+            last_as_prefix: false,
             prepared_query: None,
         }
     }
@@ -1357,6 +1381,13 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
     let input_domain = fts_identity_domain_of(input.schema().as_ref());
     // 1. Canonical prepared-query replay (exact or fuzzy, e.g. distributed flat).
     if let Some(prepared) = fuzzy.prepared_query {
+        if prepared.is_admitted() {
+            return Err(datafusion_common::DataFusionError::External(Box::new(
+                lance_core::Error::invalid_input(
+                    "an admitted prepared FTS scorer requires the same admitted index reader",
+                ),
+            )));
+        }
         let FlatBm25SearchOptions {
             target_batch_size,
             elapsed_compute,
@@ -1438,7 +1469,7 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
     }
 
     // 2. Exact flat search: delegate straight to the existing fast path.
-    if !uses_fuzzy_expansion(fuzzy.fuzziness) {
+    if !uses_fuzzy_expansion(fuzzy.fuzziness) && !fuzzy.last_as_prefix {
         let (stream, scorer) = flat_bm25_search_stream_with_options_and_scorer(
             input,
             doc_col,
@@ -1490,6 +1521,7 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
         .with_fuzziness(fuzzy.fuzziness)
         .with_max_expansions(fuzzy.max_expansions)
         .with_prefix_length(fuzzy.prefix_length)
+        .with_last_as_prefix(fuzzy.last_as_prefix)
         .with_phrase_slop(phrase_slop);
     let mut grouped = BTreeMap::<u32, BTreeSet<&str>>::new();
     for idx in 0..source_tokens.len() {
@@ -1499,14 +1531,16 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
             .or_default()
             .insert(source_tokens.get_token(idx));
     }
+    let prefix_group = prefix_query_group(&source_tokens, &fuzzy_params);
     let mut group_automatons = Vec::with_capacity(grouped.len());
-    for terms in grouped.values() {
+    for (group, terms) in &grouped {
         let mut automatons = Vec::with_capacity(terms.len());
         for term in terms {
             automatons.push(FuzzyAutomaton::new(
                 term,
                 source_tokens.token_type(),
                 &fuzzy_params,
+                prefix_group == Some(*group),
             )?);
         }
         group_automatons.push(automatons);

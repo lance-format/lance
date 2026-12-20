@@ -19,7 +19,7 @@ use lance_core::utils::address::RowAddress;
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_index::scalar::inverted::builder::ScoredDoc;
 use lance_index::scalar::inverted::query::{
-    FtsQuery, FtsSearchParams, FtsStableRowIdFn, Operator, Tokens, uses_fuzzy_expansion,
+    FtsQuery, FtsSearchParams, FtsStableRowIdFn, Operator, Tokens,
 };
 use lance_index::scalar::inverted::{
     DOC_INDEX_COL, FtsSearchMemory, FtsSearchResultMemory, FtsSearchResults, InvertedIndex,
@@ -649,7 +649,7 @@ pub(super) fn compound_leaf_columns(query: &FtsQuery) -> Result<Vec<&str>> {
 
 pub(super) fn compound_query_uses_fuzzy_expansion(query: &FtsQuery) -> bool {
     match query {
-        FtsQuery::Match(query) => uses_fuzzy_expansion(query.fuzziness),
+        FtsQuery::Match(query) => query.expands_vocabulary(),
         // combined_fields matches terms exactly; it has no fuzziness setting.
         FtsQuery::Phrase(_) | FtsQuery::CombinedFields(_) => false,
         FtsQuery::Boost(query) => {
@@ -659,7 +659,7 @@ pub(super) fn compound_query_uses_fuzzy_expansion(query: &FtsQuery) -> bool {
         FtsQuery::MultiMatch(query) => query
             .match_queries
             .iter()
-            .any(|query| uses_fuzzy_expansion(query.fuzziness)),
+            .any(|query| query.expands_vocabulary()),
         FtsQuery::Boolean(query) => query
             .should
             .iter()

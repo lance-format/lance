@@ -7,7 +7,7 @@ use super::*;
 use prost::Message;
 use serde::{Deserializer, Serializer, de::DeserializeOwned};
 
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
 // Bound transport allocations independently of the worker's spill budget.
 pub(super) const MAX_FRAME_BYTES: usize = 16 << 20;
 const MAX_STRING_BYTES: usize = 1 << 20;
@@ -277,6 +277,8 @@ impl CleanupPlanHeader {
                 || is_detached_version(o.read_version)
                 || Some(o.verification_threshold)
                     != self.options.discovery_start.checked_sub_signed(age)
+                || o.mem_wal_blobs_watermark
+                    .is_some_and(|w| w > self.options.discovery_start)
                 || (matches!(o.mode, Mode::FastPath) && o.delete_unverified)
             {
                 return Err(Error::invalid_input("Invalid cleanup header owner"));

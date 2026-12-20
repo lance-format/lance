@@ -91,7 +91,7 @@ impl Inventory {
         age: TimeDelta,
         discovery_start: DateTime<Utc>,
         merge: &mut PayloadMerge,
-    ) -> Result<BoxStream<'static, Result<CleanupFile>>> {
+    ) -> Result<BoxStream<'static, Result<(CleanupFile, Option<DateTime<Utc>>)>>> {
         let mut initialized = false;
         let entries = self
             .entries
@@ -107,24 +107,26 @@ impl Inventory {
                 let mut entries = DescriptorQueue::default();
                 let start = merge.spill_bytes();
                 while let Some(entry) = stream.try_next().await? {
-                    if entry
+                    let Some(last_modified) = entry
                         .last_modified
-                        .is_none_or(|time| time >= threshold || time > watermark)
-                    {
+                        .filter(|&time| time < threshold && time <= watermark)
+                    else {
                         super::telemetry::record_inventory("excluded");
                         continue;
+                    };
+                    let file = CleanupFile {
+                        path: entry.path,
+                        size_bytes: entry.size,
+                        kind: CleanupFileKind::Data,
+                        unverified: false,
+                    };
+                    if file.path.parts().any(|part| part.as_ref() == "_blobs") {
+                        entries
+                            .push_with_modified(file, last_modified, merge)
+                            .await?;
+                    } else {
+                        entries.push(file, merge).await?;
                     }
-                    entries
-                        .push(
-                            CleanupFile {
-                                path: entry.path,
-                                size_bytes: entry.size,
-                                kind: CleanupFileKind::Data,
-                                unverified: false,
-                            },
-                            merge,
-                        )
-                        .await?;
                     super::telemetry::record_inventory("admitted");
                 }
                 initialized = true;
@@ -146,6 +148,6 @@ impl Inventory {
         if !initialized {
             merge.charge_replay(entries.spill_bytes)?;
         }
-        Ok(entries.entries.clone().stream())
+        Ok(entries.entries.clone().stream_with_modified())
     }
 }

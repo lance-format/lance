@@ -125,7 +125,7 @@ async fn read_integer_bitpacking_file(reader: &FileReader, params: ReadBatchPara
 #[tokio::test]
 async fn test_integer_bitpacking_file_physical_types() {
     let narrow = || (0..283).map(|i| (i * 5 % 11) as i64 - 5);
-    // High cardinality keeps the default writer from using dictionary indices for 64-bit values.
+    // High cardinality keeps the default writer from using dictionary indices for 32- and 64-bit values.
     let stride = || -141i64..142;
     let base = 1_700_000_000_000_000i64;
     let arrays: Vec<(&str, ArrayRef)> = vec![
@@ -144,7 +144,7 @@ async fn test_integer_bitpacking_file_physical_types() {
         (
             "i32",
             Arc::new(Int32Array::from(
-                narrow().map(|v| v as i32).collect::<Vec<_>>(),
+                stride().map(|v| v as i32).collect::<Vec<_>>(),
             )),
         ),
         (
@@ -166,7 +166,7 @@ async fn test_integer_bitpacking_file_physical_types() {
         (
             "u32",
             Arc::new(UInt32Array::from(
-                narrow()
+                stride()
                     .map(|v| (3_000_000_000 + v) as u32)
                     .collect::<Vec<_>>(),
             )),
@@ -180,7 +180,7 @@ async fn test_integer_bitpacking_file_physical_types() {
         (
             "date32",
             Arc::new(Date32Array::from(
-                narrow().map(|v| v as i32).collect::<Vec<_>>(),
+                stride().map(|v| v as i32).collect::<Vec<_>>(),
             )),
         ),
         (
@@ -192,7 +192,7 @@ async fn test_integer_bitpacking_file_physical_types() {
         (
             "time32",
             Arc::new(Time32SecondArray::from(
-                narrow().map(|v| (40_000 + v) as i32).collect::<Vec<_>>(),
+                stride().map(|v| (40_000 + v) as i32).collect::<Vec<_>>(),
             )),
         ),
         (

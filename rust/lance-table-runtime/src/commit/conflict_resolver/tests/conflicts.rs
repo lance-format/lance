@@ -960,6 +960,135 @@ fn test_update_conflicts_with_data_overlay() {
     }
 }
 
+#[rstest::rstest]
+#[case::repacked_columns(false, false)]
+#[case::repacked_fragment_then_removed(false, true)]
+#[case::changed_predicate_value(true, false)]
+#[case::changed_predicate_value_in_whole_fragment(true, true)]
+#[tokio::test]
+async fn test_delete_over_data_replacement(
+    #[case] data_change: bool,
+    #[case] whole_fragment: bool,
+) {
+    let table = Arc::new(test_dataset(6, 2).await);
+    let read_version = table.manifest.version;
+    let mut fragment = table.fragments()[0].clone();
+    let (updated_fragments, deleted_fragment_ids, predicate) = if whole_fragment {
+        (vec![], vec![fragment.id], "a < 3")
+    } else {
+        let updated = apply_deletion(&[0], &mut fragment, &table).await;
+        (vec![updated], vec![], "a = 0")
+    };
+    let delete = Transaction::new_from_version(
+        read_version,
+        Operation::Delete {
+            updated_fragments,
+            deleted_fragment_ids,
+            predicate: predicate.to_string(),
+        },
+    );
+
+    let batch = arrow_array::RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, true),
+        ])),
+        vec![
+            Arc::new(arrow_array::Int32Array::from(vec![
+                if data_change { 9 } else { 0 },
+                1,
+                2,
+            ])),
+            Arc::new(arrow_array::Int32Array::from(vec![Some(0); 3])),
+        ],
+    )
+    .unwrap();
+    let replacement = crate::test_util::write_file(
+        &table.state.object_store,
+        &table.state.base,
+        "replacement.lance",
+        &batch,
+        lance_file::version::ConcreteFileVersion::V2_1,
+    )
+    .await;
+    let latest = CommitBuilder::new(table)
+        .execute(Transaction::new_from_version(
+            read_version,
+            Operation::DataReplacement {
+                replacements: vec![DataReplacementGroup(fragment.id, replacement)],
+                data_change,
+            },
+        ))
+        .await
+        .unwrap();
+
+    let result = CommitBuilder::new(Arc::new(latest.clone()))
+        .execute(delete)
+        .await;
+    if data_change {
+        let error = result.expect_err("the selected row no longer matches the delete predicate");
+        assert!(
+            matches!(error, Error::RetryableCommitConflict { .. }),
+            "{error}"
+        );
+        return;
+    }
+
+    let committed = result.expect("a repack kept the values seen by the delete");
+    let fragments = committed.fragments();
+    if whole_fragment {
+        assert_eq!(fragments.as_slice(), &latest.fragments()[1..]);
+        return;
+    }
+    assert_eq!(fragments.len(), 2);
+    assert_eq!(fragments[1], latest.fragments()[1]);
+    let fragment = &fragments[0];
+    assert_eq!(fragment.files.len(), 1);
+    assert_eq!(fragment.files[0].path, "replacement.lance");
+    let deletions = read_deletion_file(
+        fragment.id,
+        fragment.deletion_file.as_ref().unwrap(),
+        &committed.state.base,
+        committed.state.object_store.as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(deletions.len(), 1);
+    assert!(deletions.contains(0));
+
+    // A second delete prepared after the repack sees the repacked files.
+    // Its disjoint deletion must merge with the first delete.
+    let mut fragment = latest.fragments()[0].clone();
+    let updated = apply_deletion(&[1], &mut fragment, &latest).await;
+    let mut affected_rows = RowAddrTreeMap::new();
+    affected_rows.insert_bitmap(fragment.id as u32, [1].into_iter().collect());
+    let merged = CommitBuilder::new(Arc::new(latest.clone()))
+        .with_affected_rows(affected_rows)
+        .execute(Transaction::new_from_version(
+            latest.manifest.version,
+            Operation::Delete {
+                updated_fragments: vec![updated],
+                deleted_fragment_ids: vec![],
+                predicate: "a = 1".to_string(),
+            },
+        ))
+        .await
+        .expect("the first delete must record the repacked file layout");
+    let fragment = &merged.fragments()[0];
+    assert_eq!(fragment.files[0].path, "replacement.lance");
+    let deletions = read_deletion_file(
+        fragment.id,
+        fragment.deletion_file.as_ref().unwrap(),
+        &merged.state.base,
+        merged.state.object_store.as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(deletions.len(), 2);
+    assert!(deletions.contains(0));
+    assert!(deletions.contains(1));
+}
+
 /// Reverse direction of `test_data_overlay_conflicts`: our transaction is a
 /// Delete and a concurrent DataOverlay has already committed. The delete chose
 /// its rows from values read before the overlay, so it must retry when the

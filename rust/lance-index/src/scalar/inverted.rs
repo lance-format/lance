@@ -164,11 +164,12 @@ use std::sync::{Arc, LazyLock};
 use arrow_schema::{DataType, Field};
 pub use builder::InvertedIndexBuilder;
 pub use combined::{
-    CombinedCorpusStats, CombinedFieldColumn, FlatFieldStats, build_combined_bm25_scorer,
-    build_combined_bm25_scorer_from_totals, collect_flat_combined_field_stats,
+    AdmittedCombinedFields, CombinedCorpusStats, CombinedFieldColumn, FlatFieldStats,
+    build_combined_bm25_scorer, build_combined_bm25_scorer_from_totals,
+    collect_flat_combined_field_stats, combined_fields_score_window_admitted,
     combined_fields_search, combined_fields_search_with_stable_row_ids,
     flat_combined_fields_search_stream, flat_combined_fields_search_with_scorer_stream,
-    validate_combined_tokenizers,
+    prepare_combined_fields_admitted, validate_combined_tokenizers,
 };
 pub use compound::{
     PreparedFtsGlobalStatistics, PreparedFtsQueryLeaf, compound_search,
@@ -180,7 +181,10 @@ pub use compound::{
 };
 #[doc(hidden)]
 pub use cross_column::{
-    cross_column_compound_search, cross_column_compound_search_with_stable_row_ids,
+    CrossColumnScorerOverride, cross_column_compound_search,
+    cross_column_compound_search_prepared_leaves, cross_column_compound_search_with_base_scorers,
+    cross_column_compound_search_with_stable_row_ids,
+    cross_column_compound_search_with_stable_row_ids_and_override,
 };
 use datafusion_execution::SendableRecordBatchStream;
 use documents::DocumentRemapping;
@@ -196,7 +200,7 @@ pub use search_memory::{
 };
 pub use tokenizer::*;
 
-use crate::scalar::inverted::query::{FtsSearchParams, Operator, Tokens, uses_fuzzy_expansion};
+use crate::scalar::inverted::query::{FtsSearchParams, Operator, Tokens};
 
 /// Snapshot that supplied the optional stored values. Byte copies and row remaps
 /// preserve this hint. A reader without a verifiable source can still use table Take.
@@ -284,6 +288,8 @@ pub struct PreparedBm25Query {
     has_all_query_positions: bool,
     can_reuse_scorer: bool,
     term_ids: Option<Arc<PreparedTermIds>>,
+    admitted_budget: Option<crate::scalar::lance_format::AdmittedBudgetIdentity>,
+    _admitted_stats: Option<Arc<dyn Send + Sync>>,
 }
 
 impl std::fmt::Debug for PreparedBm25Query {
@@ -296,6 +302,27 @@ impl std::fmt::Debug for PreparedBm25Query {
             .field("scorer", &self.scorer)
             .finish()
     }
+}
+
+pub(super) fn reject_admitted_compound_inputs(
+    indices: &[Arc<InvertedIndex>],
+    prepared_leaves: Option<&[Arc<PreparedBm25Query>]>,
+) -> Result<()> {
+    if indices.iter().any(|index| {
+        crate::scalar::lance_format::index_payload_budget(index.store.as_ref()).is_some()
+    }) {
+        return Err(Error::backpressure(
+            "compound FTS search does not support strict admitted index readers",
+        ));
+    }
+    if prepared_leaves
+        .is_some_and(|leaves| leaves.iter().any(|leaf| leaf.admitted_budget.is_some()))
+    {
+        return Err(Error::invalid_input(
+            "admitted FTS prepared queries cannot be replayed through compound FTS search",
+        ));
+    }
+    Ok(())
 }
 
 impl PreparedBm25Query {
@@ -344,6 +371,8 @@ impl PreparedBm25Query {
             has_all_query_positions,
             can_reuse_scorer: false,
             term_ids: None,
+            admitted_budget: None,
+            _admitted_stats: None,
         }
     }
 
@@ -352,7 +381,8 @@ impl PreparedBm25Query {
         &self.tokens
     }
 
-    /// Corpus statistics paired with the canonical vocabulary.
+    /// Corpus statistics paired with the canonical vocabulary. Keep the
+    /// prepared query alive while borrowing an admitted scorer.
     pub fn scorer(&self) -> &Arc<MemBM25Scorer> {
         &self.scorer
     }
@@ -367,8 +397,32 @@ impl PreparedBm25Query {
         self.has_all_query_positions
     }
 
+    /// Keep the admitted input backing alive with the prepared query. This
+    /// includes tokens and masks captured by a started native scoring task.
+    #[doc(hidden)]
+    pub fn with_input_reservation(
+        mut self,
+        reservation: datafusion_execution::memory_pool::MemoryReservation,
+    ) -> Self {
+        self._admitted_stats = Some(Arc::new((self._admitted_stats.take(), reservation)));
+        self
+    }
+
     pub(in crate::scalar::inverted) fn term_ids(&self) -> Option<&PreparedTermIds> {
         self.term_ids.as_deref()
+    }
+
+    pub(in crate::scalar::inverted) fn is_admitted(&self) -> bool {
+        self.admitted_budget.is_some()
+    }
+
+    pub(in crate::scalar::inverted) fn matches_budget(
+        &self,
+        budget: &dyn lance_io::scheduler::PayloadReadBudget,
+    ) -> bool {
+        self.admitted_budget
+            .as_ref()
+            .is_some_and(|admitted| admitted.matches(budget))
     }
 }
 
@@ -378,7 +432,7 @@ pub(crate) fn final_query_tokens(
     params: &FtsSearchParams,
     operator: Operator,
 ) -> Result<Tokens> {
-    if !uses_fuzzy_expansion(params.fuzziness) {
+    if !params.expands_vocabulary() {
         return Ok(query_tokens.clone());
     }
     expand_fuzzy_vocabulary(
@@ -555,6 +609,150 @@ pub async fn prepare_bm25_query(
     .await
 }
 
+fn expand_query_tokens(
+    indices: &[Arc<InvertedIndex>],
+    query_tokens: Tokens,
+    params: &FtsSearchParams,
+    operator: Operator,
+) -> Result<(Arc<Tokens>, bool)> {
+    if params.expands_vocabulary() {
+        let tokens = Arc::new(final_query_tokens(
+            indices,
+            &query_tokens,
+            params,
+            operator,
+        )?);
+        let has_all =
+            has_all_query_positions(&query_tokens, tokens.as_ref(), params.phrase_slop.is_some());
+        Ok((tokens, has_all))
+    } else {
+        Ok((Arc::new(query_tokens), true))
+    }
+}
+
+async fn load_bm25_stats_for_terms(
+    indices: &[Arc<InvertedIndex>],
+    terms: &[String],
+    term_by_token: Box<[usize]>,
+    metrics: Option<&dyn crate::scalar::MetricsCollector>,
+) -> Result<(Arc<MemBM25Scorer>, Option<Arc<PreparedTermIds>>)> {
+    if let Some((scorer, segment_token_ids)) = bm25_scorer_from_loaded_stats(indices, terms)? {
+        let term_ids =
+            PreparedTermIds::from_segments(indices, term_by_token, terms.len(), segment_token_ids)?;
+        return Ok((scorer, Some(Arc::new(term_ids))));
+    }
+    // Read the segments' statistics together rather than one segment
+    // after another, up to the largest IO parallelism among the segments'
+    // stores, so uncached statistics cost about one segment's read latency
+    // per window instead of the sum over all segments.
+    let parallelism = indices
+        .iter()
+        .map(|index| index.store.io_parallelism())
+        .max()
+        .unwrap_or(1)
+        .min(indices.len());
+    // Collected first: holding a lazily mapped iterator across the await
+    // makes rustc check `Send` for the closure over every lifetime
+    // (rust-lang/rust#64552), which fails where callers box this future.
+    let fetches = indices
+        .iter()
+        .map(|index| index.bm25_stats_for_terms(terms, metrics))
+        .collect::<Vec<_>>();
+    let segment_stats = stream::iter(fetches)
+        .buffered(parallelism)
+        .try_collect::<Vec<_>>()
+        .await?;
+    let scorer = merge_loaded_bm25_stats(terms, segment_stats)?.ok_or_else(|| {
+        lance_core::Error::internal("BM25 scorer aggregation requires at least one segment")
+    })?;
+    Ok((scorer, None))
+}
+
+async fn prepare_exact_bm25_admitted(
+    indices: &[Arc<InvertedIndex>],
+    query_tokens: Tokens,
+    budget: &dyn lance_io::scheduler::PayloadReadBudget,
+    metrics: Option<&dyn crate::scalar::MetricsCollector>,
+    base_scorer: Option<Arc<MemBM25Scorer>>,
+) -> Result<PreparedBm25Query> {
+    let bound_overflow = || lance_core::Error::backpressure("FTS statistics workspace overflows");
+    let identity =
+        crate::scalar::lance_format::AdmittedBudgetIdentity::from_store(indices[0].store.as_ref())
+            .ok_or_else(|| {
+                lance_core::Error::internal("admitted FTS segment is missing its budget identity")
+            })?;
+    if let Some(scorer) = base_scorer {
+        for term in &query_tokens {
+            if !scorer.token_docs.contains_key(term.as_str()) {
+                return Err(lance_core::Error::invalid_input(format!(
+                    "injected BM25 scorer is missing compound FTS token '{term}'"
+                )));
+            }
+        }
+        let scorer_map_bytes = scorer
+            .token_docs
+            .capacity()
+            .checked_mul(size_of::<(String, usize)>() + 8)
+            .and_then(|map_bytes| {
+                scorer
+                    .token_docs
+                    .keys()
+                    .try_fold(map_bytes, |acc, key| acc.checked_add(key.capacity()))
+            })
+            .ok_or_else(bound_overflow)?;
+        let token_bytes = (&query_tokens).into_iter().try_fold(0usize, |acc, term| {
+            acc.checked_add(term.len().saturating_add(32))
+                .ok_or_else(bound_overflow)
+        })?;
+        let injected_bytes = scorer_map_bytes
+            .checked_add(token_bytes)
+            .and_then(|bytes| bytes.checked_add(size_of::<MemBM25Scorer>() + 256))
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or_else(bound_overflow)?;
+        let admission = budget.reserve(injected_bytes)?;
+        let mut prepared = PreparedBm25Query::from_parts(Arc::new(query_tokens), scorer, true);
+        prepared.admitted_budget = Some(identity);
+        prepared._admitted_stats = Some(admission.into());
+        return Ok(prepared);
+    }
+
+    let bytes = (&query_tokens).into_iter().try_fold(0_u64, |bytes, term| {
+        bytes
+            .checked_add(term.len() as u64)
+            .ok_or_else(bound_overflow)
+    })?;
+    // Account for both maps during vocabulary construction and for the
+    // retained scorer map, plus both owned copies of the term strings.
+    const BYTES_PER_TERM: u64 = (16 * (size_of::<(String, usize)>() + 1)) as u64;
+    let bytes = (query_tokens.len() as u64)
+        .checked_mul(BYTES_PER_TERM)
+        .and_then(|entries| entries.checked_add(bytes.checked_mul(2)?))
+        .and_then(|bytes| bytes.checked_add(512))
+        .ok_or_else(bound_overflow)?;
+    let admission = budget.reserve(bytes)?;
+    let (terms, _) = unique_terms(&query_tokens);
+    let mut frequencies = vec![0; terms.len()];
+    let mut num_docs = 0_usize;
+    let mut total_tokens = 0_u64;
+    for index in indices {
+        let (tokens, docs) = index
+            .accumulate_bm25_stats_with_budget(&terms, &mut frequencies, budget, metrics)
+            .await?;
+        num_docs = num_docs
+            .checked_add(docs)
+            .ok_or_else(|| lance_core::Error::index("FTS corpus document count overflows usize"))?;
+        total_tokens = total_tokens
+            .checked_add(tokens)
+            .ok_or_else(|| lance_core::Error::index("FTS corpus token count overflows u64"))?;
+    }
+    let token_docs = terms.into_iter().zip(frequencies).collect();
+    let scorer = Arc::new(MemBM25Scorer::new(total_tokens, num_docs, token_docs));
+    let mut prepared = PreparedBm25Query::from_parts(Arc::new(query_tokens), scorer, true);
+    prepared.admitted_budget = Some(identity);
+    prepared._admitted_stats = Some(admission.into());
+    Ok(prepared)
+}
+
 /// Prepare a Match operator's bounded vocabulary and its corpus statistics. Replay
 /// this vocabulary on workers that search a subset of the corpus.
 ///
@@ -586,22 +784,48 @@ pub async fn prepare_bm25_query_with_operator(
             "FTS index requires at least one segment",
         ));
     }
-    let (tokens, has_all_query_positions) = if uses_fuzzy_expansion(params.fuzziness) {
-        let tokens = Arc::new(final_query_tokens(
-            indices,
-            &query_tokens,
-            params,
-            operator,
-        )?);
-        let has_all_query_positions =
-            has_all_query_positions(&query_tokens, tokens.as_ref(), params.phrase_slop.is_some());
-        (tokens, has_all_query_positions)
-    } else {
-        (Arc::new(query_tokens), true)
-    };
+    let mut shared_budget = None;
+    let mut has_unadmitted_segment = false;
+    for index in indices {
+        match crate::scalar::lance_format::index_payload_budget(index.store.as_ref()) {
+            Some(budget) if shared_budget.is_none() => shared_budget = Some(budget),
+            Some(budget)
+                if shared_budget.is_some_and(|shared| std::ptr::addr_eq(shared, budget)) => {}
+            Some(_) => {
+                return Err(lance_core::Error::invalid_input(
+                    "preparing admitted FTS requires all input segments to share one budget",
+                ));
+            }
+            None => has_unadmitted_segment = true,
+        }
+    }
+    if let Some(shared) = shared_budget {
+        if has_unadmitted_segment {
+            return Err(lance_core::Error::invalid_input(
+                "preparing admitted FTS requires all input segments to share one budget",
+            ));
+        }
+        if params.expands_vocabulary() {
+            return Err(lance_core::Error::backpressure(
+                "cannot size admitted FTS vocabulary expansion before preparing the query",
+            ));
+        }
+        let analyzer = indices[0].params();
+        if indices
+            .iter()
+            .any(|index| !analyzer.same_tokenization(index.params()))
+        {
+            return Err(lance_core::Error::backpressure(
+                "admitted FTS requires one analyzer for the entire indexed corpus",
+            ));
+        }
+        return prepare_exact_bm25_admitted(indices, query_tokens, shared, metrics, base_scorer)
+            .await;
+    }
+    let (tokens, has_all_query_positions) =
+        expand_query_tokens(indices, query_tokens, params, operator)?;
     let (terms, term_by_token) = unique_terms(tokens.as_ref());
-    let mut term_ids = None;
-    let (scorer, can_reuse_scorer) = if let Some(scorer) = base_scorer {
+    let (scorer, can_reuse_scorer, term_ids) = if let Some(scorer) = base_scorer {
         if let Some(missing) = terms
             .iter()
             .find(|term| !scorer.token_docs.contains_key(term.as_str()))
@@ -610,42 +834,11 @@ pub async fn prepare_bm25_query_with_operator(
                 "injected BM25 scorer is missing compound FTS token '{missing}'"
             )));
         }
-        (scorer, false)
-    } else if let Some((scorer, segment_token_ids)) =
-        bm25_scorer_from_loaded_stats(indices, &terms)?
-    {
-        let mut prepared_term_ids = PreparedTermIds::new(term_by_token, terms.len());
-        for (index, token_ids) in indices.iter().zip(segment_token_ids) {
-            prepared_term_ids.push_segment(index, token_ids)?;
-        }
-        term_ids = Some(Arc::new(prepared_term_ids));
-        (scorer, true)
+        (scorer, false, None)
     } else {
-        // Read the segments' statistics together rather than one segment
-        // after another, up to the largest IO parallelism among the segments'
-        // stores, so uncached statistics cost about one segment's read latency
-        // per window instead of the sum over all segments.
-        let parallelism = indices
-            .iter()
-            .map(|index| index.store.io_parallelism())
-            .max()
-            .unwrap_or(1)
-            .min(indices.len());
-        // Collected first: holding a lazily mapped iterator across the await
-        // makes rustc check `Send` for the closure over every lifetime
-        // (rust-lang/rust#64552), which fails where callers box this future.
-        let fetches = indices
-            .iter()
-            .map(|index| index.bm25_stats_for_terms(&terms, metrics))
-            .collect::<Vec<_>>();
-        let segment_stats = stream::iter(fetches)
-            .buffered(parallelism)
-            .try_collect::<Vec<_>>()
-            .await?;
-        let scorer = merge_loaded_bm25_stats(&terms, segment_stats)?.ok_or_else(|| {
-            lance_core::Error::internal("BM25 scorer aggregation requires at least one segment")
-        })?;
-        (scorer, true)
+        let (scorer, term_ids) =
+            load_bm25_stats_for_terms(indices, &terms, term_by_token, metrics).await?;
+        (scorer, true, term_ids)
     };
 
     Ok(PreparedBm25Query {
@@ -654,6 +847,8 @@ pub async fn prepare_bm25_query_with_operator(
         has_all_query_positions,
         can_reuse_scorer,
         term_ids,
+        admitted_budget: None,
+        _admitted_stats: None,
     })
 }
 
@@ -681,6 +876,13 @@ pub async fn build_global_bm25_scorer(
     params: &FtsSearchParams,
     metrics: Option<&dyn crate::scalar::MetricsCollector>,
 ) -> Result<MemBM25Scorer> {
+    if indices.iter().any(|index| {
+        crate::scalar::lance_format::index_payload_budget(index.store.as_ref()).is_some()
+    }) {
+        return Err(Error::backpressure(
+            "retain the prepared query when using admitted FTS statistics",
+        ));
+    }
     let prepared = prepare_bm25_query(indices, query_tokens.clone(), params, metrics, None).await?;
     Ok(prepared.scorer.as_ref().clone())
 }

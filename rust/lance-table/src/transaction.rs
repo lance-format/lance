@@ -33,6 +33,7 @@ mod builder;
 mod conflicts;
 mod index_maintenance;
 mod manifest_build;
+mod manifest_seal;
 mod operation;
 mod prepare;
 mod proto;
@@ -42,12 +43,17 @@ mod update_map;
 mod validate;
 
 #[cfg(test)]
+mod manifest_build_lookup_tests;
+#[cfg(test)]
 mod mem_wal_schema_change_tests;
+#[cfg(test)]
+mod proto_decode_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
 
 pub use builder::{Transaction, TransactionBuilder};
 pub use manifest_build::RANGE_SEGMENTS_CONFIG_KEY;
+pub use manifest_seal::{check_fragment_ids, fix_schema, seal_manifest_after_migration};
 pub use operation::{
     DataOverlayGroup, DataReplacementGroup, FragmentColumnRewrite, Operation, RewriteGroup,
     RewrittenIndex, TaggedRewriteAssembly, UpdateMode, UpdatedFragmentOffsets, reordered_sources,

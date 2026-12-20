@@ -993,12 +993,20 @@ impl CompressedBufferEncoder {
     }
 }
 
-/// Below this many input bytes a page's values are processed in one CPU task.
+/// A page at least this large may be worth the sampling encoders do before choosing a
+/// codec. This is a planning heuristic, not the compression fan-out floor below.
 pub(crate) const PARALLEL_MIN_BYTES: usize = 8 * 1024 * 1024;
-/// Each parallel chunk gets at least this many input bytes.
-pub(crate) const PARALLEL_MIN_CHUNK_BYTES: usize = 1024 * 1024;
+/// Below this many input bytes a page's values are compressed in one CPU task.
+///
+/// The fan-out floor is lower than [`PARALLEL_MIN_BYTES`]: a one-megabyte page is
+/// cheap to split across the pool even though it is too small to justify the
+/// sampling those heuristics perform.
+pub(crate) const COMPRESSION_PARALLEL_MIN_BYTES: usize = 1024 * 1024;
+/// Each parallel compression chunk gets at least this many input bytes.
+pub(crate) const COMPRESSION_PARALLEL_MIN_CHUNK_BYTES: usize = 256 * 1024;
 
-/// Pages of at least [`PARALLEL_MIN_BYTES`] currently in async general compression.
+/// Pages of at least [`COMPRESSION_PARALLEL_MIN_BYTES`] currently in async general
+/// compression.
 static LARGE_PAGES_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
 /// Registers a page while it is being compressed. A page splits over the pool only
@@ -1018,7 +1026,7 @@ impl LargePagesInFlight {
     }
 
     fn enter_with_counter(total: usize, counter: &'static AtomicUsize) -> Self {
-        if total < PARALLEL_MIN_BYTES {
+        if total < COMPRESSION_PARALLEL_MIN_BYTES {
             return Self {
                 counter,
                 count: 1,
@@ -1058,10 +1066,11 @@ fn input_bytes<T: ArrowNativeType>(offsets: &[T]) -> usize {
 /// than half the pool claimed, staging the chunks costs more than the idle threads
 /// would gain (21% at full load in a four-page, four-thread encode).
 pub(crate) fn parallelism(total: usize, in_flight: usize, cpus: usize) -> usize {
-    if total < PARALLEL_MIN_BYTES || in_flight > cpus / 2 {
+    if total < COMPRESSION_PARALLEL_MIN_BYTES || in_flight > cpus / 2 {
         return 1;
     }
-    cpus.min(total / PARALLEL_MIN_CHUNK_BYTES).max(1)
+    cpus.min(total / COMPRESSION_PARALLEL_MIN_CHUNK_BYTES)
+        .max(1)
 }
 
 /// Chunk boundaries are indices into `offsets`, balanced by input bytes.
@@ -1502,8 +1511,11 @@ mod tests {
     fn test_large_pages_in_flight_raii_cleanup() {
         static TEST_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
-        // Pages smaller than PARALLEL_MIN_BYTES must not touch the counter.
-        let small = LargePagesInFlight::enter_with_counter(PARALLEL_MIN_BYTES - 1, &TEST_IN_FLIGHT);
+        // Pages smaller than COMPRESSION_PARALLEL_MIN_BYTES must not touch the counter.
+        let small = LargePagesInFlight::enter_with_counter(
+            COMPRESSION_PARALLEL_MIN_BYTES - 1,
+            &TEST_IN_FLIGHT,
+        );
         assert_eq!(small.count, 1);
         assert_eq!(TEST_IN_FLIGHT.load(Ordering::Relaxed), 0);
         drop(small);
@@ -1511,12 +1523,17 @@ mod tests {
 
         // Concurrent large pages increment and release on normal scope exit.
         {
-            let first = LargePagesInFlight::enter_with_counter(PARALLEL_MIN_BYTES, &TEST_IN_FLIGHT);
+            let first = LargePagesInFlight::enter_with_counter(
+                COMPRESSION_PARALLEL_MIN_BYTES,
+                &TEST_IN_FLIGHT,
+            );
             assert_eq!(first.count, 1);
             assert_eq!(TEST_IN_FLIGHT.load(Ordering::Relaxed), 1);
 
-            let second =
-                LargePagesInFlight::enter_with_counter(PARALLEL_MIN_BYTES * 2, &TEST_IN_FLIGHT);
+            let second = LargePagesInFlight::enter_with_counter(
+                COMPRESSION_PARALLEL_MIN_BYTES * 2,
+                &TEST_IN_FLIGHT,
+            );
             assert_eq!(second.count, 2);
             assert_eq!(TEST_IN_FLIGHT.load(Ordering::Relaxed), 2);
         }
@@ -1524,7 +1541,8 @@ mod tests {
 
         // Early error return releases the guard.
         fn fail_with_guard(counter: &'static AtomicUsize) -> Result<()> {
-            let _guard = LargePagesInFlight::enter_with_counter(PARALLEL_MIN_BYTES, counter);
+            let _guard =
+                LargePagesInFlight::enter_with_counter(COMPRESSION_PARALLEL_MIN_BYTES, counter);
             assert_eq!(counter.load(Ordering::Relaxed), 1);
             Err(Error::internal("simulated compression error"))?;
             Ok(())
@@ -1535,8 +1553,10 @@ mod tests {
 
         // Panic unwind also releases the guard.
         let unwind = std::panic::catch_unwind(|| {
-            let _guard =
-                LargePagesInFlight::enter_with_counter(PARALLEL_MIN_BYTES, &TEST_IN_FLIGHT);
+            let _guard = LargePagesInFlight::enter_with_counter(
+                COMPRESSION_PARALLEL_MIN_BYTES,
+                &TEST_IN_FLIGHT,
+            );
             assert_eq!(TEST_IN_FLIGHT.load(Ordering::Relaxed), 1);
             panic!("simulated compression panic");
         });
@@ -1545,9 +1565,12 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::small_page(PARALLEL_MIN_BYTES - 1, 1, 64, 1)]
+    #[case::small_page(COMPRESSION_PARALLEL_MIN_BYTES - 1, 1, 64, 1)]
+    #[case::one_mib_page(1 << 20, 1, 8, 4)]
+    #[case::two_mib_page(2 << 20, 1, 8, 8)]
     #[case::alone(64 << 20, 1, 8, 8)]
-    #[case::bounded_by_chunk_size(16 << 20, 1, 64, 16)]
+    #[case::bounded_by_chunk_size(4 << 20, 1, 64, 16)]
+    #[case::bounded_by_pool(16 << 20, 1, 64, 64)]
     #[case::half_pool_free(64 << 20, 4, 8, 8)]
     #[case::pool_mostly_claimed(64 << 20, 5, 8, 1)]
     #[case::pool_oversubscribed(64 << 20, 20, 8, 1)]
@@ -1566,7 +1589,7 @@ mod tests {
         T: ArrowNativeType + bytemuck::Pod + Send + Sync + std::fmt::Debug + 'static,
     {
         let encoder = CompressedBufferEncoder::default();
-        // 2560 values of ~4 KiB (10 MiB total) cross PARALLEL_MIN_BYTES.
+        // 2560 values of ~4 KiB (10 MiB total) cross COMPRESSION_PARALLEL_MIN_BYTES.
         let mut data = Vec::new();
         let mut offsets = vec![T::from_usize(0).unwrap()];
         for i in 0..2560u32 {

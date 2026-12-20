@@ -276,6 +276,11 @@ use crate::{BufferScheduler, EncodingsIo, SubmittedIoRequest};
 pub(crate) mod byte_views;
 pub use byte_views::schema as byte_view_schema;
 mod late_reads;
+mod reservation;
+
+#[doc(hidden)]
+pub use reservation::retain_batch_reservation;
+use reservation::run_batch_decode;
 
 pub(crate) use late_reads::LateReadGuard;
 use late_reads::{Charge, LateWindow};
@@ -534,7 +539,9 @@ impl PageEncoding {
 }
 
 #[doc(hidden)]
-pub use crate::encodings::logical::primitive::bounded_count::bounded_page_decode_bytes;
+pub use crate::encodings::logical::primitive::bounded_count::{
+    bounded_page_decode_bytes, bounded_page_ranges_decode_bytes,
+};
 
 /// Metadata describing a page in a file
 ///
@@ -1581,7 +1588,12 @@ impl DecodeBatchScheduler {
         decoder_config: &DecoderConfig,
         v20_admission: Option<Arc<V20AdmissionController>>,
     ) -> Result<Self> {
-        assert!(num_rows > 0);
+        if num_rows == 0 {
+            return Err(Error::invalid_input(
+                "Cannot create a decode scheduler for zero rows; empty reads must be \
+                 short-circuited by the caller",
+            ));
+        }
         let buffers = FileBuffers {
             positions_and_sizes: file_buffer_positions_and_sizes,
         };
@@ -1749,12 +1761,17 @@ impl DecodeBatchScheduler {
         priority: Option<Box<dyn PriorityRange>>,
     ) {
         let root_scheduler = self.root_scheduler.as_array();
+        // An empty selection schedules no rows. Guard the log bounds instead of
+        // indexing them so callers may pass an empty slice without panicking.
+        let Some((first_range, last_range)) = ranges.first().zip(ranges.last()) else {
+            return;
+        };
         let rows_requested = ranges.iter().map(|r| r.end - r.start).sum::<u64>();
         trace!(
             "Scheduling {} ranges across {}..{} ({} rows){}",
             ranges.len(),
-            ranges.first().unwrap().start,
-            ranges.last().unwrap().end,
+            first_range.start,
+            last_range.end,
             rows_requested,
             priority
                 .as_ref()
@@ -1820,6 +1837,11 @@ impl DecodeBatchScheduler {
         // tasks are scheduled at the same top level row.
         priority: Option<Box<dyn PriorityRange>>,
     ) {
+        if ranges.is_empty() {
+            // Nothing to schedule. Structural schedulers may assume at least one
+            // requested range, so short-circuit before constructing a job.
+            return;
+        }
         match &self.root_scheduler {
             RootScheduler::Array(_) => {
                 self.do_schedule_ranges_array(ranges, filter, io, schedule_action, priority)
@@ -2662,7 +2684,11 @@ impl<T: RootDecoderType> BatchDecodeIterator<T> {
             self.root_decoder.view_schema(),
         )?;
 
-        Ok(Some(batch))
+        let reservation = self
+            ._io_keepalive
+            .as_ref()
+            .and_then(|io| io.decode_reservation());
+        Ok(Some(retain_batch_reservation(batch, reservation)?))
     }
 }
 
@@ -3129,16 +3155,17 @@ impl StructuralBatchDecodeStream {
             let spawn_batch_decode_tasks = slf.spawn_batch_decode_tasks;
             let has_variable_width = slf.has_variable_width;
             let view_schema = slf.root_decoder.view_schema();
+            let reservation = slf
+                ._io_keepalive
+                .as_ref()
+                .and_then(|io| io.decode_reservation());
             let task = async move {
-                let (batch, data_size) = if spawn_batch_decode_tasks {
-                    lance_core::utils::tokio::spawn(async move {
-                        next_task.into_batch(emitted_batch_size_warning, view_schema)
-                    })
-                    .await
-                    .map_err(|err| Error::wrapped(err.into()))??
-                } else {
-                    next_task.into_batch(emitted_batch_size_warning, view_schema)?
-                };
+                let (batch, data_size) = run_batch_decode(
+                    move || next_task.into_batch(emitted_batch_size_warning, view_schema),
+                    reservation,
+                    spawn_batch_decode_tasks,
+                )
+                .await?;
                 // Dictionary blocks can expand when materialized as Arrow
                 // strings. Budget the buffers handed to the consumer instead
                 // of the smaller intermediate representation.
@@ -3217,7 +3244,7 @@ impl StructuralBatchDecodeStream {
             let view_schema = slf.root_decoder.view_schema();
             let result = next_task
                 .into_batch(emitted_batch_size_warning, view_schema)
-                .map(|(batch, data_size)| {
+                .and_then(|(batch, data_size)| {
                     if slf.batch_size_bytes.is_some() {
                         let data_size = if slf.has_variable_width {
                             batch
@@ -3240,7 +3267,11 @@ impl StructuralBatchDecodeStream {
                                 .store(next.max(1), Ordering::Relaxed);
                         }
                     }
-                    batch
+                    let reservation = slf
+                        ._io_keepalive
+                        .as_ref()
+                        .and_then(|io| io.decode_reservation());
+                    retain_batch_reservation(batch, reservation)
                 });
             Some((result, slf))
         })
@@ -4020,6 +4051,12 @@ async fn create_scheduler_decoder(
     let is_range_request = matches!(&requested_rows, RequestedRows::Ranges(_));
 
     let is_structural = column_infos[0].is_structural();
+    let admitted_io = config.io.decode_reservation().map(|_| config.io.clone());
+    if admitted_io.is_some() && !is_structural {
+        return Err(Error::not_supported(
+            "pre-admitted decoding requires structural encoding",
+        ));
+    }
     let spawn_structural_batch_decode_tasks = should_spawn_structural_batch_decode_tasks(
         is_range_request,
         num_rows,
@@ -4102,7 +4139,7 @@ async fn create_scheduler_decoder(
             spawn_structural_batch_decode_tasks,
             config.batch_size_bytes,
             config.decoder_config.batch_size_bytes_mode,
-            None,
+            admitted_io,
         )
         .into_stream_with_probe(is_range_request && filter.is_noop()));
     }
@@ -4127,7 +4164,7 @@ async fn create_scheduler_decoder(
             spawn_structural_batch_decode_tasks,
             config.batch_size_bytes,
             config.decoder_config.batch_size_bytes_mode,
-            None,
+            admitted_io,
         )
         .into_stream_with_probe(probe_width)
     } else {
@@ -4862,6 +4899,18 @@ impl RequestBatch {
 }
 
 impl EncodingsIo for RequestBatch {
+    fn has_payload_read_budget(&self) -> bool {
+        self.shared.inner.has_payload_read_budget()
+    }
+
+    fn decode_reservation(&self) -> Option<Arc<dyn Send + Sync>> {
+        self.shared.inner.decode_reservation()
+    }
+
+    fn with_decode_budget(&self, bytes: u64) -> Result<Option<Arc<dyn EncodingsIo>>> {
+        self.shared.inner.with_decode_budget(bytes)
+    }
+
     fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {
         self.shared.inner.scoped_io_stats()
     }
@@ -4922,6 +4971,7 @@ pub struct SchedulerContext {
     name: String,
     path: Vec<u32>,
     path_names: Vec<String>,
+    fsl_dimensions: Vec<u64>,
     v20_admission: Option<Arc<V20AdmissionController>>,
 }
 
@@ -4951,6 +5001,7 @@ impl SchedulerContext {
             name: "".to_string(),
             path: Vec::new(),
             path_names: Vec::new(),
+            fsl_dimensions: Vec::new(),
             v20_admission: None,
         }
     }
@@ -5014,6 +5065,26 @@ impl SchedulerContext {
 
     pub(crate) fn pop_index(&mut self) {
         self.path.pop();
+    }
+
+    pub(crate) fn push_fsl_dimension(&mut self, dimension: u64) {
+        self.fsl_dimensions.push(dimension);
+    }
+
+    pub(crate) fn pop_fsl_dimension(&mut self) {
+        self.fsl_dimensions.pop();
+    }
+
+    pub(crate) fn fsl_depth(&self) -> usize {
+        self.fsl_dimensions.len()
+    }
+
+    /// Product of enclosing structural fixed-size-list dimensions, or `None`
+    /// if a dimension is zero or the product overflows `u64`.
+    pub(crate) fn row_group_size(&self) -> Option<u64> {
+        self.fsl_dimensions.iter().try_fold(1u64, |acc, &dim| {
+            (dim > 0).then(|| acc.checked_mul(dim)).flatten()
+        })
     }
 
     pub fn path_name(&self) -> String {
@@ -5634,6 +5705,15 @@ pub async fn decode_batch(
     // The io is synchronous so it shouldn't be possible for any async stuff to still be in progress
     // Still, if we just use now_or_never we hit misfires because some futures (channels) need to be
     // polled twice.
+    if batch.num_rows == 0 {
+        // A zero-row batch has no pages to schedule. Match the non-empty path,
+        // which rebuilds the batch schema from fields and does not carry
+        // schema-level metadata into the decoded batch.
+        let arrow_schema = ArrowSchema::from(batch.schema.as_ref());
+        return Ok(RecordBatch::new_empty(Arc::new(ArrowSchema::new(
+            arrow_schema.fields().clone(),
+        ))));
+    }
 
     let io_scheduler = Arc::new(BufferScheduler::new(batch.data.clone())) as Arc<dyn EncodingsIo>;
     let cache = if let Some(cache) = cache {
@@ -5690,6 +5770,110 @@ mod tests {
     use futures::TryStreamExt;
     use std::{collections::VecDeque, sync::atomic::AtomicUsize, time::Duration};
     use tokio::sync::Barrier;
+
+    #[tokio::test]
+    async fn test_decode_batch_returns_empty_for_zero_rows() {
+        let arrow_schema =
+            ArrowSchema::new(vec![ArrowField::new("value", DataType::UInt32, false)]);
+        let schema = Arc::new(Schema::try_from(&arrow_schema).unwrap());
+        let batch = EncodedBatch {
+            data: Bytes::new(),
+            page_table: Vec::new(),
+            schema,
+            top_level_columns: Vec::new(),
+            num_rows: 0,
+        };
+        let decoded = decode_batch(
+            &batch,
+            &FilterExpression::no_filter(),
+            Arc::new(DecoderPlugins {}),
+            false,
+            EncodedBatchLayout::Structural,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(decoded.num_rows(), 0);
+        assert_eq!(decoded.num_columns(), 1);
+        assert_eq!(decoded.schema().as_ref(), &arrow_schema);
+    }
+
+    #[tokio::test]
+    async fn test_decode_scheduler_rejects_zero_rows() {
+        let arrow_schema =
+            ArrowSchema::new(vec![ArrowField::new("value", DataType::UInt32, false)]);
+        let schema = Schema::try_from(&arrow_schema).unwrap();
+        let column_infos: Vec<Arc<ColumnInfo>> = Vec::new();
+        let file_buffers: Vec<(u64, u64)> = Vec::new();
+        let io = Arc::new(BufferScheduler::new(Bytes::new())) as Arc<dyn EncodingsIo>;
+        let Err(error) = DecodeBatchScheduler::try_new(
+            &schema,
+            &[],
+            &column_infos,
+            &file_buffers,
+            0,
+            Arc::new(DecoderPlugins {}),
+            io,
+            Arc::new(LanceCache::no_cache()),
+            &FilterExpression::no_filter(),
+            &DecoderConfig::default(),
+        )
+        .await
+        else {
+            panic!("expected an invalid-input error for zero rows");
+        };
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn test_schedule_empty_ranges_is_a_noop() {
+        #[derive(Debug)]
+        struct NoopScheduler;
+
+        #[derive(Debug)]
+        struct NoopJob;
+
+        impl StructuralSchedulingJob for NoopJob {
+            fn schedule_next(
+                &mut self,
+                _context: &mut SchedulerContext,
+            ) -> Result<Vec<ScheduledScanLine>> {
+                Ok(Vec::new())
+            }
+        }
+
+        impl StructuralFieldScheduler for NoopScheduler {
+            fn initialize<'a>(
+                &'a mut self,
+                _requested_ranges: Option<&'a [Range<u64>]>,
+                _filter: &'a FilterExpression,
+                _context: &'a SchedulerContext,
+            ) -> BoxFuture<'a, Result<()>> {
+                std::future::ready(Ok(())).boxed()
+            }
+
+            fn schedule_ranges<'a>(
+                &'a self,
+                _ranges: &[Range<u64>],
+                _filter: &FilterExpression,
+            ) -> Result<Box<dyn StructuralSchedulingJob + 'a>> {
+                Ok(Box::new(NoopJob))
+            }
+        }
+
+        let mut scheduler = DecodeBatchScheduler {
+            root_scheduler: RootScheduler::Structural(Box::new(NoopScheduler)),
+            root_fields: Fields::empty(),
+            cache: Arc::new(LanceCache::no_cache()),
+            outer_batch: None,
+            v20_admission: None,
+        };
+        let io = Arc::new(BufferScheduler::new(Bytes::new())) as Arc<dyn EncodingsIo>;
+        let messages = scheduler
+            .schedule_ranges_to_vec(&[], &FilterExpression::no_filter(), io, None)
+            .unwrap();
+        assert!(messages.is_empty());
+    }
 
     #[derive(Debug)]
     struct LiteralPage(u32);

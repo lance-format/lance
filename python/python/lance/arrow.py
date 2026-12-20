@@ -217,10 +217,16 @@ class ImageArray(pa.ExtensionArray):
         elif isinstance(images, (pa.BinaryArray, pa.LargeBinaryArray)):
             return pa.ExtensionArray.from_storage(EncodedImageType(images.type), images)
         elif isinstance(images, pa.FixedShapeTensorArray):
-            shape = images.type.shape
+            permutation = images.type.permutation
+            if permutation is not None and list(permutation) != sorted(permutation):
+                # The image type has no permutation, so store each tensor in
+                # its logical order rather than reinterpreting the physical one.
+                storage, shape = _to_logical_order(images)
+            else:
+                storage, shape = images.storage, images.type.shape
             value_type = images.type.value_type
             typ = FixedShapeImageTensorType(value_type, shape)
-            return pa.ExtensionArray.from_storage(typ, images.storage)
+            return pa.ExtensionArray.from_storage(typ, storage)
         elif isinstance(
             images, (ImageURIArray, EncodedImageArray, FixedShapeImageTensorArray)
         ):
@@ -417,17 +423,40 @@ class EncodedImageArray(ImageArray):
 
         if not decoder:
 
-            def pillow_decoder(images) -> "np.ndarray":
+            def pillow_decoder(
+                images,
+            ) -> Union["np.ndarray", pa.FixedShapeTensorArray]:
                 import io
 
                 from PIL import Image
 
-                return np.stack(
-                    [
-                        np.asarray(Image.open(io.BytesIO(img)))
-                        for img in images.to_pylist()
-                    ]
+                decoded = [
+                    None if img is None else np.asarray(Image.open(io.BytesIO(img)))
+                    for img in images.to_pylist()
+                ]
+                present = [pixels for pixels in decoded if pixels is not None]
+                if len(present) == len(decoded):
+                    return np.stack(present)
+                if not present:
+                    raise ValueError(
+                        "Cannot infer the image shape because every image is null"
+                    )
+                # Keep null images null: give them zero pixels of the decoded
+                # shape and mark their slots invalid.
+                filler = np.zeros_like(present[0])
+                pixels = np.ascontiguousarray(
+                    np.stack([filler if p is None else p for p in decoded])
                 )
+                shape = list(pixels.shape[1:])
+                storage = pa.Array.from_buffers(
+                    pa.list_(pa.from_numpy_dtype(pixels.dtype), int(np.prod(shape))),
+                    len(decoded),
+                    [images.is_valid().buffers()[1]],
+                    null_count=len(decoded) - len(present),
+                    children=[pa.array(pixels.reshape(-1))],
+                )
+                tensor_type = pa.fixed_shape_tensor(storage.type.value_type, shape)
+                return pa.ExtensionArray.from_storage(tensor_type, storage)
 
             decoders = [("PIL", pillow_decoder)]
             for libname, decoder_function in decoders:
@@ -609,11 +638,16 @@ def cast(
         :py:class:`~lance._arrow.bf16.BFloat16Type`.
 
     """
-    from ml_dtypes import bfloat16
-
     if isinstance(arr.type, BFloat16Type):
+        from ml_dtypes import bfloat16
+
         # Casting bf16 to other float types
-        if not pa.types.is_floating(target_type):
+        float_type = (
+            pa.type_for_alias(target_type)
+            if isinstance(target_type, str)
+            else target_type
+        )
+        if not pa.types.is_floating(float_type):
             raise ValueError(
                 "Only support casting bfloat16 array to floating array,"
                 + f"got: {target_type}"
@@ -627,11 +661,12 @@ def cast(
             count=len(storage),
             offset=storage.offset * 2,
         )
-        float_type = typing.cast("pa.DataType", target_type)
         float_arr = np_arr.astype(float_type.to_pandas_dtype())
         mask = arr.is_null().to_numpy(zero_copy_only=False) if arr.null_count else None
         return pa.array(float_arr, mask=mask)
     elif isinstance(target_type, BFloat16Type) or target_type in ["bfloat16", "bf16"]:
+        from ml_dtypes import bfloat16
+
         if not pa.types.is_floating(arr.type):
             raise ValueError(
                 "Only support casting floating array to bfloat16 array,"

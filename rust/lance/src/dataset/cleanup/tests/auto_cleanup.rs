@@ -378,6 +378,22 @@ async fn dont_cleanup_recent_unverified_files() {
             .await
             .unwrap();
 
+        // RenameCommitHandler removes its staging manifest on rename failure,
+        // so seed an orphan staging manifest at the failed-commit time to
+        // cover cleanup of interrupted writes.
+        let orphan_staging = Path::parse(format!(
+            "{}-{}",
+            ManifestNamingScheme::V2.manifest_path(&dataset.table_state.base, 2),
+            Uuid::new_v4()
+        ))
+        .unwrap();
+        dataset
+            .table_state
+            .object_store
+            .put(&orphan_staging, b"orphan-staging")
+            .await
+            .unwrap();
+
         let staging_manifests = dataset
             .table_state
             .object_store

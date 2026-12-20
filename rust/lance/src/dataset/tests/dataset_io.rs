@@ -45,8 +45,9 @@ use arrow_array::{
     ArrayRef, BooleanArray, Decimal32Array, Decimal64Array, Decimal128Array, Int8Array,
     Int8DictionaryArray, Int32Array, Int64Array, RecordBatchIterator, StringArray, UInt8Array,
     UInt8DictionaryArray, UInt32Array,
+    builder::{MapBuilder, StringBuilder, StringDictionaryBuilder},
     cast::as_string_array,
-    types::{Float32Type, Int32Type},
+    types::{Float32Type, Int8Type, Int32Type},
 };
 use arrow_ord::sort::sort_to_indices;
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema, TimeUnit};
@@ -1831,6 +1832,7 @@ async fn test_write_manifest(
         "stable" | "next"
     ));
     assert_eq!(manifest.reader_feature_flags, 0);
+    assert_eq!(manifest.table_uuid, None);
     assert_eq!(manifest.writer_feature_flags, 0);
 
     // Create one with deletions
@@ -2187,24 +2189,38 @@ async fn same_fragment_mixed_v2_files_validate_and_scan() {
     assert_eq!(actual, expected);
 }
 
+#[rstest]
+#[case::unknown_flags(false, None, feature_flags::FLAG_UNKNOWN)]
+#[case::different_table_uuid(true, Some(uuid::Uuid::new_v4()), feature_flags::FLAG_TABLE_UUID)]
+#[case::current_without_uuid(false, Some(uuid::Uuid::new_v4()), feature_flags::FLAG_TABLE_UUID)]
+#[case::target_without_uuid(true, None, 0)]
 #[tokio::test]
-async fn test_restore_rejects_unknown_target_flags() {
+async fn test_restore_target_manifest(
+    #[case] enable_table_uuid: bool,
+    #[case] target_uuid: Option<uuid::Uuid>,
+    #[case] target_flags: u64,
+) {
     let test_uri = TempStrDir::default();
     let data = gen_batch()
         .col("i", array::step::<Int32Type>())
         .into_reader_rows(RowCount::from(1), BatchCount::from(1));
-    let dataset = Dataset::write(data, &test_uri, None).await.unwrap();
+    let params = WriteParams {
+        enable_table_uuid,
+        ..Default::default()
+    };
+    let dataset = Dataset::write(data, &test_uri, Some(params)).await.unwrap();
 
     let write_config = ManifestBuildConfig::default().with_auto_set_feature_flags(false);
-    let mut unknown_manifest = dataset.manifest.as_ref().clone();
-    unknown_manifest.version = 2;
-    unknown_manifest.reader_feature_flags |= feature_flags::FLAG_UNKNOWN;
-    unknown_manifest.writer_feature_flags |= feature_flags::FLAG_UNKNOWN;
+    let mut target = dataset.manifest.as_ref().clone();
+    target.version = 2;
+    target.table_uuid = target_uuid;
+    target.writer_feature_flags = target_flags;
+    target.reader_feature_flags = target_flags & feature_flags::FLAG_UNKNOWN;
     write_manifest_file(
         dataset.table_state.object_store.as_ref(),
         dataset.table_state.commit_handler.as_ref(),
         &dataset.table_state.base,
-        &mut unknown_manifest,
+        &mut target,
         None,
         &write_config,
         dataset.table_state.manifest_location.naming_scheme,
@@ -2232,7 +2248,7 @@ async fn test_restore_rejects_unknown_target_flags() {
     .await
     .unwrap();
 
-    let error = Dataset::commit(
+    let result = Dataset::commit(
         &test_uri,
         Operation::Restore { version: 2 },
         Some(3),
@@ -2241,10 +2257,18 @@ async fn test_restore_rejects_unknown_target_flags() {
         Default::default(),
         false,
     )
-    .await
-    .unwrap_err();
+    .await;
 
-    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+    if target_flags == feature_flags::FLAG_UNKNOWN {
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+    } else if target_uuid.is_some() {
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains("table_uuid"), "{error}");
+    } else {
+        assert_eq!(result.unwrap().uuid(), Some(dataset.uuid().unwrap()));
+    }
 }
 
 #[tokio::test]
@@ -4690,6 +4714,98 @@ async fn write_splits_files_before_dictionary_outgrows_key_type(
         concat_utf8(&actual).as_ref(),
         concat_utf8(&batches).as_ref()
     );
+    dataset.validate().await.unwrap();
+}
+
+/// The same split for a dictionary under a Map, which the encoder merges per page
+/// like any other dictionary. Map columns need file version 2.2.
+#[rstest]
+#[tokio::test]
+async fn write_splits_files_before_map_dictionary_outgrows_key_type(
+    #[values(false, true)] is_compaction: bool,
+) {
+    let batches = [0, 28, 128]
+        .into_iter()
+        .map(|start| {
+            let mut builder = MapBuilder::new(
+                None,
+                StringBuilder::new(),
+                StringDictionaryBuilder::<Int8Type>::new(),
+            );
+            for i in (start..start + 100).cycle().take(1000) {
+                builder.keys().append_value("k");
+                builder.values().append_value(format!("v{i}"));
+                builder.append(true).unwrap();
+            }
+            RecordBatch::try_from_iter([("m", Arc::new(builder.finish()) as ArrayRef)]).unwrap()
+        })
+        .collect::<Vec<_>>();
+    let schema = batches[0].schema();
+    let params = || {
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        })
+    };
+    let reader = |batches: Vec<RecordBatch>| {
+        RecordBatchIterator::new(batches.into_iter().map(Ok), schema.clone())
+    };
+
+    let dataset = if is_compaction {
+        let mut dataset = Dataset::write(reader(vec![batches[0].clone()]), "memory://", params())
+            .await
+            .unwrap();
+        for batch in &batches[1..] {
+            dataset
+                .append(reader(vec![batch.clone()]), None)
+                .await
+                .unwrap();
+        }
+        let metrics = compact_files(&mut dataset, CompactionOptions::default(), None)
+            .await
+            .unwrap();
+        assert_eq!((metrics.fragments_removed, metrics.fragments_added), (3, 2));
+        dataset
+    } else {
+        Dataset::write(reader(batches.clone()), "memory://", params())
+            .await
+            .unwrap()
+    };
+    let rows_per_fragment = dataset
+        .get_fragments()
+        .iter()
+        .map(|fragment| fragment.metadata().physical_rows)
+        .collect::<Vec<_>>();
+    assert_eq!(rows_per_fragment, [Some(2000), Some(1000)]);
+
+    // The files' dictionaries cannot share one Int8 array, so compare the values as strings.
+    let map_values = |batch: &RecordBatch| {
+        arrow_cast::cast(batch["m"].as_map().values(), &DataType::Utf8).unwrap()
+    };
+    let actual = dataset
+        .scan()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let dictionary_type = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+    assert!(
+        actual
+            .iter()
+            .all(|batch| batch["m"].as_map().values().data_type() == &dictionary_type)
+    );
+    let actual = actual.iter().map(map_values).collect::<Vec<_>>();
+    let expected = batches.iter().map(map_values).collect::<Vec<_>>();
+    let concat = |arrays: &[ArrayRef]| {
+        let arrays = arrays
+            .iter()
+            .map(|array| array.as_ref())
+            .collect::<Vec<_>>();
+        arrow_select::concat::concat(&arrays).unwrap()
+    };
+    assert_eq!(concat(&actual).as_ref(), concat(&expected).as_ref());
     dataset.validate().await.unwrap();
 }
 

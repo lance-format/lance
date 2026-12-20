@@ -20,17 +20,25 @@ pub(in super::super) struct PartitionCandidates<C> {
 ///
 /// `scorer` must carry the query's final corpus statistics. Positions without
 /// a posting keep 0.0; no candidate reports a frequency for them.
-pub(super) fn idf_by_position(postings: &[PostingIterator], scorer: &MemBM25Scorer) -> Vec<f32> {
+pub(super) fn idf_by_position(
+    postings: &[PostingIterator],
+    scorer: &MemBM25Scorer,
+    memory: Option<&MemoryReservation>,
+) -> Result<Vec<f32>> {
     let num_positions = postings
         .iter()
         .map(|posting| posting.term_index() as usize + 1)
         .max()
         .unwrap_or_default();
+    let bytes = num_positions
+        .checked_mul(size_of::<f32>())
+        .ok_or_else(|| Error::backpressure("FTS scoring positions exceed their size bound"))?;
+    reserve_bytes(memory, bytes)?;
     let mut idf_by_position = vec![0.0_f32; num_positions];
     for posting in postings {
         idf_by_position[posting.term_index() as usize] = scorer.query_weight(posting.token());
     }
-    idf_by_position
+    Ok(idf_by_position)
 }
 
 pub(super) struct ModernSearchRequest<'a> {
@@ -50,6 +58,7 @@ pub(super) struct ModernSearchRequest<'a> {
     pub(super) term_ids: Option<SegmentTermIds<'a>>,
     pub(super) locations: Option<&'a mut FtsSearchResults<(u64, u32)>>,
     pub(super) memory: Option<Arc<FtsSearchMemory>>,
+    pub(super) prepared_owner: Option<Arc<crate::scalar::inverted::PreparedBm25Query>>,
 }
 
 /// Per-partition token ids of a prepared query's unique terms, recorded while
@@ -59,7 +68,7 @@ pub(in super::super) struct PreparedTermIds {
     /// Unique-term ordinal of each final query token.
     term_by_token: Box<[usize]>,
     term_count: usize,
-    segments: Vec<PreparedSegmentTermIds>,
+    segments: Arc<[PreparedSegmentTermIds]>,
 }
 
 struct PreparedSegmentTermIds {
@@ -72,34 +81,44 @@ struct PreparedSegmentTermIds {
 }
 
 impl PreparedTermIds {
-    pub(in super::super) fn new(term_by_token: Box<[usize]>, term_count: usize) -> Self {
+    pub(in super::super) fn from_segments(
+        indices: &[Arc<InvertedIndex>],
+        term_by_token: Box<[usize]>,
+        term_count: usize,
+        segment_token_ids: Vec<Box<[Option<u32>]>>,
+    ) -> Result<Self> {
         debug_assert!(term_by_token.iter().all(|&term| term < term_count));
-        Self {
+        debug_assert_eq!(indices.len(), segment_token_ids.len());
+        let mut segments = Vec::with_capacity(indices.len());
+        for (segment, ids) in indices.iter().zip(segment_token_ids) {
+            let expected = segment.partitions.len().saturating_mul(term_count);
+            if ids.len() != expected {
+                return Err(Error::internal(format!(
+                    "resolved FTS token id count is {}, expected {expected} for {} partitions and {} terms",
+                    ids.len(),
+                    segment.partitions.len(),
+                    term_count
+                )));
+            }
+            segments.push(PreparedSegmentTermIds {
+                segment: Arc::downgrade(segment),
+                ids,
+            });
+        }
+        Ok(Self {
             term_by_token,
             term_count,
-            segments: Vec::new(),
-        }
+            segments: segments.into(),
+        })
     }
 
-    pub(in super::super) fn push_segment(
-        &mut self,
-        segment: &Arc<InvertedIndex>,
-        ids: Box<[Option<u32>]>,
-    ) -> Result<()> {
-        let expected = segment.partitions.len().saturating_mul(self.term_count);
-        if ids.len() != expected {
-            return Err(Error::internal(format!(
-                "resolved FTS token id count is {}, expected {expected} for {} partitions and {} terms",
-                ids.len(),
-                segment.partitions.len(),
-                self.term_count
-            )));
+    pub(in super::super) fn with_term_by_token(&self, term_by_token: Box<[usize]>) -> Self {
+        debug_assert!(term_by_token.iter().all(|&term| term < self.term_count));
+        Self {
+            term_by_token,
+            term_count: self.term_count,
+            segments: Arc::clone(&self.segments),
         }
-        self.segments.push(PreparedSegmentTermIds {
-            segment: Arc::downgrade(segment),
-            ids,
-        });
-        Ok(())
     }
 
     /// Token ids resolved against exactly this segment object for a query

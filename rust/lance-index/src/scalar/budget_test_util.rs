@@ -39,6 +39,7 @@ pub fn budgeted() -> (Arc<ReadMemoryBudget>, Budgeted) {
 pub struct PausedBitmapLoads {
     pub started: Semaphore,
     pub resume: Semaphore,
+    entries: Option<MokaCacheBackend>,
 }
 
 impl PausedBitmapLoads {
@@ -46,25 +47,47 @@ impl PausedBitmapLoads {
         Self {
             started: Semaphore::new(0),
             resume: Semaphore::new(0),
+            entries: None,
+        }
+    }
+
+    /// A pausing cache that can also seed a mixed set of hits and misses.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: Some(MokaCacheBackend::with_capacity(capacity)),
+            ..Self::new()
         }
     }
 }
 
 #[async_trait::async_trait]
 impl CacheBackend for PausedBitmapLoads {
-    async fn get(&self, _: &InternalCacheKey, _: Option<CacheCodec>) -> Option<CacheEntry> {
-        None
+    async fn get(&self, key: &InternalCacheKey, codec: Option<CacheCodec>) -> Option<CacheEntry> {
+        self.entries.as_ref()?.get(key, codec).await
     }
 
-    async fn insert(&self, _: &InternalCacheKey, _: CacheEntry, _: usize, _: Option<CacheCodec>) {}
+    async fn insert(
+        &self,
+        key: &InternalCacheKey,
+        entry: CacheEntry,
+        size: usize,
+        codec: Option<CacheCodec>,
+    ) {
+        if let Some(entries) = &self.entries {
+            entries.insert(key, entry, size, codec).await;
+        }
+    }
 
     async fn get_or_insert<'a>(
         &self,
-        _: &InternalCacheKey,
+        key: &InternalCacheKey,
         loader: CacheLoader<'a>,
-        _: Option<CacheCodec>,
+        codec: Option<CacheCodec>,
     ) -> Result<(CacheEntry, bool)> {
-        loader.await.map(|(entry, _)| (entry, false))
+        match &self.entries {
+            Some(entries) => entries.get_or_insert(key, loader, codec).await,
+            None => loader.await.map(|(entry, _)| (entry, false)),
+        }
     }
 
     async fn load_with_context<'a>(
@@ -80,14 +103,24 @@ impl CacheBackend for PausedBitmapLoads {
         loader.await
     }
 
-    async fn clear(&self) {}
+    async fn clear(&self) {
+        if let Some(entries) = &self.entries {
+            entries.clear().await;
+        }
+    }
 
     async fn num_entries(&self) -> usize {
-        0
+        match &self.entries {
+            Some(entries) => entries.num_entries().await,
+            None => 0,
+        }
     }
 
     async fn size_bytes(&self) -> usize {
-        0
+        match &self.entries {
+            Some(entries) => entries.size_bytes().await,
+            None => 0,
+        }
     }
 }
 

@@ -46,6 +46,7 @@ from .._dataset.transaction import (
     UpdateResult,
 )
 from ..commit import CommitLock
+from ..dataset import LanceDataset
 from ..fragment import (
     DataFile,
     FragmentMetadata,
@@ -179,6 +180,11 @@ def tokenize(
 
 class CleanupStats:
     bytes_removed: int
+    """Estimated bytes removed. May be a lower bound when
+    ``bytes_removed_is_estimate`` is true."""
+    bytes_removed_is_estimate: bool
+    """True when ``bytes_removed`` may undercount: the fast path derives some
+    sizes without listing."""
     old_versions: int
     data_files_removed: int
     transaction_files_removed: int
@@ -523,6 +529,7 @@ class TagSnapshot:
     def update(
         self, reference: int | str | Tuple[Optional[str], Optional[int]]
     ) -> None: ...
+    def publish(self, target: LanceDataset, metadata: Dict[str, str]) -> None: ...
     def close(self) -> None: ...
 
 class _Dataset:
@@ -568,6 +575,11 @@ class _Dataset:
     def data_storage_version(self) -> str: ...
     @property
     def has_stable_row_ids(self) -> bool: ...
+    @property
+    def snapshot_identity(self) -> str | None: ...
+    def fts_global_statistics(
+        self, query: PyFullTextQuery, *, index_name: Optional[str] = None
+    ) -> bytes: ...
     def index_statistics(self, index_name: str) -> str: ...
     def index_scan_statistics(
         self,
@@ -645,6 +657,7 @@ class _Dataset:
         ordered_results: Optional[bool] = None,
         ordered_index: Optional[str] = None,
         fragment_slices: Optional[List[Tuple[int, int, int]]] = None,
+        scalar_index_policy: Optional[str] = None,
     ) -> _Scanner: ...
     def count_rows(self, filter: Optional[str] = None) -> int: ...
     def take(
@@ -657,6 +670,14 @@ class _Dataset:
     def take_rows(
         self,
         row_indices: Union[List[int], pa.Array, pa.ChunkedArray],
+        columns: Optional[List[str]] = None,
+        columns_with_transform: Optional[List[Tuple[str, str]]] = None,
+        ignore_deletions: bool = False,
+        missing_row_policy: Literal["ignore", "error"] = "ignore",
+    ) -> pa.RecordBatch: ...
+    def take_row_addrs(
+        self,
+        row_addrs: Union[List[int], pa.Array, pa.ChunkedArray],
         columns: Optional[List[str]] = None,
         columns_with_transform: Optional[List[Tuple[str, str]]] = None,
         ignore_deletions: bool = False,
@@ -755,6 +776,7 @@ class _Dataset:
     ) -> int | None: ...
     def count_versions(self) -> int: ...
     def version_refs(self) -> List[VersionRef]: ...
+    def uuid(self) -> Optional[str]: ...
     def version(self) -> int: ...
     def current_version(self) -> Version: ...
     def latest_version(self) -> int: ...
@@ -783,6 +805,7 @@ class _Dataset:
         delete_concurrency: Optional[int] = None,
         keep_one_micros: Optional[Tuple[int, int]] = None,
         policy_json: Optional[str] = None,
+        unverified_min_age: Optional[timedelta] = None,
     ) -> CleanupStats: ...
     def explain_cleanup_old_versions(
         self,
@@ -796,6 +819,7 @@ class _Dataset:
         max_files: int = 1000,
         keep_one_micros: Optional[Tuple[int, int]] = None,
         policy_json: Optional[str] = None,
+        unverified_min_age: Optional[timedelta] = None,
     ) -> CleanupExplanation: ...
     def get_version(self, tag: str) -> int: ...
     # Tag operations
@@ -840,17 +864,22 @@ class _Dataset:
     ) -> None: ...
     def optimize_indices(self, **kwargs): ...
     def start_tracking_index_minor_versions(self) -> None: ...
-    def cleanup_frag_reuse_index(self) -> None: ...
+    def cleanup_frag_reuse_index(
+        self, *, commit_message: Optional[str] = None
+    ) -> None: ...
     def create_index(
         self,
         columns: List[str],
         index_type: str,
         name: Optional[str] = None,
         replace: Optional[bool] = None,
+        train: Optional[bool] = None,
         storage_options: Optional[Dict[str, str]] = None,
         kwargs: Optional[Dict[str, Any]] = None,
+        *,
+        commit_message: Optional[str] = None,
     ): ...
-    def drop_index(self, name: str): ...
+    def drop_index(self, name: str, *, commit_message: Optional[str] = None): ...
     def prewarm_index(
         self,
         name: str,
@@ -860,7 +889,12 @@ class _Dataset:
     ): ...
     def merge_existing_index_segments(self, segments: List[Index]) -> Index: ...
     def commit_existing_index_segments(
-        self, index_name: str, column: str, segments: List[Union[IndexSegment, Index]]
+        self,
+        index_name: str,
+        column: str,
+        segments: List[Union[IndexSegment, Index]],
+        *,
+        commit_message: Optional[str] = None,
     ) -> None: ...
     def count_fragments(self) -> int: ...
     def fragment_ids(self, filter: Optional[Union[str, bytes]] = None) -> Bitmap: ...
@@ -892,6 +926,7 @@ class _Dataset:
         enable_stable_row_ids: Optional[bool] = None,
         commit_timeout: Optional[timedelta] = None,
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        enable_table_uuid: bool = False,
         **kwargs,
     ) -> _Dataset: ...
     @staticmethod
@@ -910,6 +945,7 @@ class _Dataset:
         commit_timeout: Optional[timedelta] = None,
         append_idempotency_property: Optional[str] = None,
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        enable_table_uuid: bool = False,
     ) -> _Dataset: ...
     @staticmethod
     def commit_batch(
@@ -1158,10 +1194,38 @@ class _OverlayWriter:
 
 def iops_counter() -> int: ...
 def bytes_read_counter() -> int: ...
+
+class QueryCancelledError(RuntimeError):
+    """A blocking Lance call was stopped because its CancelToken was cancelled."""
+
+class CancelToken:
+    """Cancels blocking Lance calls made in Python contexts it is bound to.
+
+    ``with token:`` binds it to the current context; ``token.cancel()`` from any
+    thread makes the running call raise :class:`QueryCancelledError` within
+    about 100ms. Bindings follow ``contextvars`` propagation, including
+    ``asyncio.to_thread``. Readers surface cancellation as an Arrow error.
+    Meant for reads: a cancelled write may already have committed.
+    """
+
+    def __init__(self) -> None: ...
+    def cancel(self, reason: Optional[str] = None) -> bool: ...
+    @property
+    def cancelled(self) -> bool: ...
+    @property
+    def reason(self) -> Optional[str]: ...
+    def __enter__(self) -> "CancelToken": ...
+    def __exit__(self, *args: Any) -> bool: ...
+
+def _bound_cancel_tokens() -> int: ...
 def stable_version() -> str: ...
 def _write_dataset(
-    reader: pa.RecordBatchReader, uri: str | Path | _Dataset, params: Dict[str, Any]
-): ...
+    reader: pa.RecordBatchReader,
+    uri: str | Path | _Dataset,
+    params: Dict[str, Any],
+    *,
+    additional_readers: Optional[List[pa.RecordBatchReader]] = None,
+) -> _Dataset: ...
 def _write_fragments(
     dataset_uri: str | Path | _Dataset,
     reader: ReaderLike,
@@ -1329,6 +1393,7 @@ class BFloat16:
     @classmethod
     def from_bytes(cls, bytes: bytes) -> BFloat16: ...
     def as_float(self) -> float: ...
+    def __float__(self) -> float: ...
     def __lt__(self, other: BFloat16) -> bool: ...
     def __le__(self, other: BFloat16) -> bool: ...
     def __eq__(self, other: object) -> bool: ...
@@ -1350,6 +1415,7 @@ class PyFullTextQuery:
         prefix_length: int = 0,
         document_granularity: Optional[str] = None,
         json_path: Optional[str] = None,
+        last_as_prefix: bool = False,
     ) -> PyFullTextQuery: ...
     @staticmethod
     def phrase_query(

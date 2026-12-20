@@ -624,7 +624,8 @@ mod tests {
         let mut aborted = PairwiseSpillWriter::new(&store).await.unwrap();
         aborted.write(batch.clone()).await.unwrap();
         drop(aborted);
-        // Accepted writes retain the backing until their blocking I/O finishes.
+        // Dispatched writes retain the backing until their blocking I/O
+        // finishes; undispatched buffered writes are discarded on drop.
         tokio::time::timeout(Duration::from_secs(1), async {
             while std::fs::read_dir(&spill_dir).unwrap().count() != 0 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -693,6 +694,14 @@ mod tests {
             ready.await.unwrap();
 
             aborted.write(batch.clone()).await.unwrap();
+            // Push the buffered write into the blocked worker before aborting
+            // so the test exercises an in-flight local I/O task.
+            let mut flush = Box::pin(aborted.writer.flush());
+            assert!(matches!(
+                futures::poll!(flush.as_mut()),
+                std::task::Poll::Pending
+            ));
+            drop(flush);
             drop(aborted);
             assert_eq!(
                 std::fs::read_dir(&spill_dir).unwrap().count(),

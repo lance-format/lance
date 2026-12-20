@@ -137,6 +137,25 @@ impl<'a> InsertBuilder<'a> {
         dataset
     }
 
+    /// Write partitions of one input in parallel and publish one overwrite.
+    #[doc(hidden)]
+    pub async fn execute_overwrite_partitions<S: StreamingWriteSource>(
+        &self,
+        first: S,
+        remaining: Vec<S>,
+    ) -> Result<Dataset> {
+        let (params, session) = self.runtime_params();
+        let table = Box::pin(
+            self.runtime_builder(&params, &session)
+                .execute_overwrite_partitions(
+                    DataFusionWriteSource(first),
+                    remaining.into_iter().map(DataFusionWriteSource).collect(),
+                ),
+        )
+        .await?;
+        Ok(Dataset::from_committed_table(table, session))
+    }
+
     /// Write data files and return the physical [`WrittenFragments`] without
     /// wrapping them in a [`Transaction`].
     pub async fn write_uncommitted_fragments(

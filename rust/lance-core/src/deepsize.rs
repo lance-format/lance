@@ -72,6 +72,7 @@ impl_deep_size_primitive!(
     f32,
     f64,
     bool,
+    uuid::Uuid,
     ()
 );
 

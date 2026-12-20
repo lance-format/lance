@@ -109,6 +109,7 @@ class MatchQuery(FullTextQuery):
         prefix_length: int = 0,
         document_granularity: Optional[DocumentGranularity] = None,
         json_path: Optional[str] = None,
+        last_as_prefix: bool = False,
     ):
         """
         Match query for full-text search.
@@ -151,6 +152,14 @@ class MatchQuery(FullTextQuery):
             JSON ``INVERTED`` index, ``fuzziness=0``, and ``prefix_length=0``.
             Without that index, the current flat-search fallback does not enforce
             the JSON path.
+        last_as_prefix : bool, default False
+            Match the last query term as a prefix, for search-as-you-type.
+            ``"lazy wal"`` then matches ``lazy`` exactly, or as ``fuzziness``
+            says, and every term that starts with ``wal``. Each matching term is
+            scored with BM25. The prefix is the analyzed form of the term, so
+            with stemming ``running`` matches terms starting with ``run``. The
+            expansions share ``max_expansions``, which keeps the
+            lexicographically smallest terms.
 
         Examples
         --------
@@ -170,6 +179,7 @@ class MatchQuery(FullTextQuery):
                 document_granularity.value if document_granularity is not None else None
             ),
             json_path=json_path,
+            last_as_prefix=last_as_prefix,
         )
 
     def query_type(self) -> FullTextQueryType:

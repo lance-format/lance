@@ -290,7 +290,7 @@ dataset = lance.dataset("./alice_and_bob.lance")
 for idx in range(new_table.num_rows):
   name = new_table[0][idx].as_py()
   new_age = new_table[1][idx].as_py()
-  dataset.update({"age": new_age}, where=f"name='{name}'")
+  dataset.update({"age": str(new_age)}, where=f"name='{name}'")
 ```
 
 ## Merge Insert
@@ -1098,7 +1098,9 @@ A plain number in a comparison, `BETWEEN` or `IN` with a decimal column, such as
 `decimal_col < 0.055`, is compared exactly with the digits as written; it is not
 rounded to the column's scale or converted to a float. A number whose digits as
 written do not fit a 256-bit decimal, such as `1e-80` or `1e200`, is not
-supported.
+supported. Arithmetic on plain numbers, such as `decimal_col > 0.1 + 0.2`, is
+evaluated in floating point first and then compared as the shortest decimal
+that rounds to the result.
 
 For timestamp columns, the precision can be specified as a number in the type
 parameter. Microsecond precision (6) is the default.
@@ -1346,7 +1348,9 @@ Data files can be rewritten so there are fewer files. When passing a
 `target_rows_per_fragment` to `dataset.optimize.compact_files(...)`,
 Lance will skip any fragments that are already above that row count, and rewrite
 others. Fragments will be merged according to their fragment ids, so the inherent
-ordering of the data will be preserved.
+ordering of the data will be preserved. See [Compaction Algorithm](compaction.md)
+for details on candidate selection, boundary splitting, source budgets, and
+re-encode vs. binary copy execution.
 
 !!! note
 
@@ -1730,10 +1734,10 @@ ds.update_config({
 
 !!! warning
 
-    Auto cleanup runs as part of the commit path. If your writer does not have
-    delete permissions, or you are doing high-frequency writes where the extra
-    latency matters, pass `skip_auto_cleanup=True` to `write_dataset` to skip it
-    on a per-write basis.
+    The Python `lance.write_dataset` API has no per-write option to skip
+    automatic cleanup. If cleanup should run outside your write path, use
+    `ds.optimize.disable_auto_cleanup()` to turn it off for the dataset and
+    [run cleanup separately](#other-cleanup-strategies).
 
 ### Other cleanup strategies
 

@@ -320,6 +320,8 @@ class DatasetOptimizer:
         max_rows_to_consolidate: Optional[int] = None,
         segments_to_consolidate: Optional[Iterable[str | uuid.UUID]] = None,
         max_rows_to_upgrade: Optional[int] = None,
+        commit_message: Optional[str] = None,
+        transaction_properties: Optional[dict[str, str]] = None,
     ) -> None:
         """Optimizes index performance.
 
@@ -407,6 +409,14 @@ class DatasetOptimizer:
             rows per index; a segment over the remaining budget waits.
             Only a dataset that tracks minor versions has segments behind (see
             :py:meth:`lance.LanceDataset.start_tracking_index_minor_versions`).
+        commit_message: optional, str, default None
+            Optional commit message to store in the transaction properties as
+            ``__lance_commit_message``. If both ``commit_message`` and
+            ``transaction_properties`` specify ``__lance_commit_message``,
+            ``commit_message`` takes precedence.
+        transaction_properties: optional, dict[str, str], default None
+            Additional key-value pairs to store in the transaction properties
+            for the commit.
 
         See :py:class:`lance.optimize.OptimizeIndices` to run the same
         optimization as a plan whose tasks execute on several workers. Options
@@ -425,9 +435,11 @@ class DatasetOptimizer:
             max_rows_to_consolidate=max_rows_to_consolidate,
             segments_to_consolidate=segments_to_consolidate,
             max_rows_to_upgrade=max_rows_to_upgrade,
+            commit_message=commit_message,
+            transaction_properties=transaction_properties,
         )
 
-    def cleanup_frag_reuse_index(self) -> None:
+    def cleanup_frag_reuse_index(self, *, commit_message: Optional[str] = None) -> None:
         """Prune obsolete generations from the fragment-reuse system index.
 
         Compaction with ``defer_index_remap=True`` records row-address
@@ -440,6 +452,11 @@ class DatasetOptimizer:
 
         This is a no-op if the dataset has no fragment-reuse index or if every
         recorded generation is still required by at least one index.
+
+        Parameters
+        ----------
+        commit_message: optional, str, default None
+            Optional commit message to store with the transaction metadata.
 
         Raises
         ------
@@ -470,7 +487,7 @@ class DatasetOptimizer:
         >>> ds.stats.index_stats("__lance_frag_reuse")["num_versions"]
         0
         """
-        self._dataset._ds.cleanup_frag_reuse_index()
+        self._dataset._ds.cleanup_frag_reuse_index(commit_message=commit_message)
 
     def enable_auto_cleanup(self, auto_cleanup_config: AutoCleanupConfig, **kwargs):
         """Enable autocleaning for an existing dataset.

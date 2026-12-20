@@ -307,15 +307,16 @@ def test_randomization_effect(seed, epoch, preserve_random_state):
             seed=seed,
         )
         sampler.set_epoch(epoch)
+        # Shuffling must not reseed the caller's global generator.
+        state = random.getstate()
         assert len(sampler) == sum(1 for _ in sampler)
         # Reproduce the former eager layout and shuffle to pin seeded batch order.
         start, end = rank * 26, min((rank + 1) * 26, 101)
         expected = [list(range(i, min(i + 7, end))) for i in range(start, end, 7)]
-        rng = random.Random(seed + epoch)
-        rng.shuffle(expected)
+        random.Random(seed + epoch).shuffle(expected)
         assert list(sampler) == expected
-        assert random.getstate() == rng.getstate()
         assert list(sampler) == expected
+        assert random.getstate() == state
 
 
 @pytest.mark.parametrize("sampler_cls", [ShardedFragmentSampler, ShardedBatchSampler])
@@ -386,6 +387,58 @@ def test_sharded_batch_sampler_unfiltered_order(
         random.Random(49).shuffle(expected)
     with sampler(ds, columns=["id"], batch_size=3) as batches:
         assert [batch["id"].to_pylist() for batch in batches] == expected
+
+
+def _rank_batches(ds, world_size, batch_size, **kwargs):
+    per_rank = []
+    for rank in range(world_size):
+        sampler = ShardedBatchSampler(rank, world_size, **kwargs)
+        with sampler(ds, columns=["id"], batch_size=batch_size) as batches:
+            per_rank.append([batch["id"].to_pylist() for batch in batches])
+    return per_rank
+
+
+def test_sharded_batch_sampler_uneven_batches_by_default(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"id": range(96)}), tmp_path / "data.lance")
+    per_rank = _rank_batches(ds, world_size=2, batch_size=32)
+    assert [len(batches) for batches in per_rank] == [2, 1]
+
+
+@pytest.mark.parametrize("randomize", [False, True])
+@pytest.mark.parametrize(
+    "num_rows, batch_size, world_size",
+    [(96, 32, 2), (100, 32, 2), (96, 32, 4), (10, 4, 3), (5, 4, 3)],
+)
+def test_sharded_batch_sampler_even_batches_false(
+    tmp_path: Path, num_rows, batch_size, world_size, randomize
+):
+    ds = lance.write_dataset(
+        pa.table({"id": range(num_rows)}),
+        tmp_path / "data.lance",
+        max_rows_per_file=40,
+    )
+    per_rank = _rank_batches(
+        ds,
+        world_size,
+        batch_size,
+        randomize=randomize,
+        seed=3,
+        even_batches=False,
+    )
+
+    batches_per_rank = -(-num_rows // batch_size) // world_size
+    assert [len(batches) for batches in per_rank] == [batches_per_rank] * world_size
+    # Only the trailing batches that do not fill a group of world_size are dropped.
+    kept_rows = min(num_rows, batches_per_rank * world_size * batch_size)
+    ids = [i for batches in per_rank for batch in batches for i in batch]
+    assert sorted(ids) == list(range(kept_rows))
+
+
+def test_sharded_batch_sampler_even_batches_false_rejects_filter(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"id": range(10)}), tmp_path / "data.lance")
+    sampler = ShardedBatchSampler(0, 2, even_batches=False)
+    with pytest.raises(ValueError, match="even_batches=False.*filter"):
+        sampler(ds, batch_size=2, filter="id >= 0")
 
 
 @pytest.mark.parametrize("world_size", [3, 4])
@@ -526,6 +579,18 @@ def test_filtered_sharded_iterators_keep_seeded_order(
     assert sorted(expected) == list(range(280))
     assert list(zip(ids(), ids(), strict=True)) == [(row, row) for row in expected]
     assert random.getstate() == caller_state
+
+
+def test_filtered_shuffle_keeps_mixing_long_shards(tmp_path: Path):
+    # The shuffle buffer holds 256 batches. Long shards must keep mixing after
+    # it fills instead of drifting back to scan order.
+    dataset = lance.write_dataset(pa.table({"id": range(4000)}), tmp_path)
+    sampler = ShardedBatchSampler(rank=0, world_size=1, randomize=True, seed=7)
+    batches = sampler(dataset, columns=["id"], filter="id >= 0", batch_size=1)
+    ids = [batch["id"][0].as_py() for batch in batches]
+    assert sorted(ids) == list(range(4000))
+    in_scan_order = sum(b == a + 1 for a, b in zip(ids, ids[1:]))
+    assert in_scan_order / (len(ids) - 1) < 0.05
 
 
 def test_sharded_batch_sampler_filter_keeps_global_rng_without_randomize(
@@ -1198,6 +1263,55 @@ def test_sample_init_skips_nonfinite_rows_without_draining_prefetch(
     _assert_numpy_state(np.random.get_state(), states[2])
 
 
+@pytest.mark.parametrize(
+    "max_takes,filt",
+    [(8, None), (3, None), (3, "id IS NOT NULL")],
+    ids=["uniform", "stratified", "filtered"],
+)
+def test_maybe_sample_preserves_snapshot(
+    write_multifragment_dataset,
+    preserve_numpy_state,
+    preserve_random_state,
+    max_takes,
+    filt,
+):
+    ds = write_multifragment_dataset(
+        pa.table({"id": range(12)}), "sample.lance", max_rows_per_file=4
+    )
+
+    def sample():
+        return maybe_sample(ds, 6, "id", batch_size=2, max_takes=max_takes, filt=filt)
+
+    batches = sample()
+    first = next(batches)
+    ds.update({"id": "id + 100"})
+    current = pa.Table.from_batches([first, *batches])["id"].to_pylist()
+    fresh = pa.Table.from_batches(list(sample()))["id"].to_pylist()
+    assert len(set(current)) == len(set(fresh)) == 6
+    assert max(current) < 12
+    assert min(fresh) >= 100
+
+
+def test_maybe_sample_counts_the_same_snapshot(
+    write_multifragment_dataset, preserve_numpy_state, monkeypatch
+):
+    ds = write_multifragment_dataset(
+        pa.table({"id": range(12)}), "sample.lance", max_rows_per_file=4
+    )
+    original_len = lance.LanceDataset.__len__
+
+    def delete_after_count(dataset):
+        monkeypatch.setattr(lance.LanceDataset, "__len__", original_len)
+        count = original_len(dataset)
+        ds.delete("id >= 2")
+        return count
+
+    monkeypatch.setattr(lance.LanceDataset, "__len__", delete_after_count)
+    batches = list(maybe_sample(ds, 6, "id", batch_size=2, max_takes=3))
+    assert len(ds) == 2
+    assert pa.Table.from_batches(batches).num_rows == 6
+
+
 def test_maybe_sample_preserves_projection_nulls_and_deletions(
     write_multifragment_dataset, preserve_numpy_state
 ):
@@ -1370,3 +1484,37 @@ def test_sample_dataset_returns_n_rows(tmp_path: Path, n: int):
     assert len(set(ids)) == n
     # Samples are spread over the whole dataset, not just its head.
     assert max(ids) >= 10000 - 10000 // 32
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["sampler", "legacy-iterator"])
+@pytest.mark.parametrize("computed", [False, True], ids=["plain", "expression"])
+def test_batch_shard_preserves_snapshot(tmp_path, legacy, computed):
+    ds = lance.write_dataset(pa.table({"id": range(8)}), tmp_path)
+    columns = {"id": "id + 0"} if computed else ["id"]
+    if legacy:
+        from lance._dataset.sharded_batch_iterator import ShardedBatchIterator
+
+        with pytest.warns(UserWarning, match="deprecated"):
+            shard = ShardedBatchIterator(
+                ds, 0, 2, columns=columns, batch_size=2, granularity="batch"
+            )
+
+        def batches():
+            return iter(shard)
+    else:
+        sampler = ShardedBatchSampler(0, 2)
+
+        def batches():
+            return sampler(ds, batch_size=2, columns=columns)
+
+    current = batches()
+    assert next(current)["id"].to_pylist() == [0, 1]
+    ds.update({"id": "id + 100"})
+    assert next(current)["id"].to_pylist() == [4, 5]
+    assert list(current) == []
+    assert pa.Table.from_batches(list(batches()))["id"].to_pylist() == [
+        100,
+        101,
+        104,
+        105,
+    ]
