@@ -272,6 +272,83 @@ async fn test_ngram_phrase_preserves_positions_indexed_and_flat(
     );
 }
 
+#[cfg(feature = "tokenizer-jieba")]
+#[rstest::rstest]
+#[case::exact(0)]
+#[case::sloppy(1)]
+#[tokio::test]
+async fn flat_phrase_handles_unordered_jieba_positions(#[case] slop: u32) {
+    let mut jieba = jieba_rs::Jieba::empty();
+    jieba.add_word("NGP渗透率", Some(1_000_000), None);
+    jieba.add_word("渗透", Some(10_000), None);
+    jieba.add_word("透率", Some(10_000), None);
+    let analyzer = lance_tokenizer::JiebaTokenizer::new(jieba).analyzer();
+    let tokenizer: Box<dyn LanceTokenizer> = Box::new(
+        crate::scalar::inverted::tokenizer::document_tokenizer::TextTokenizer::new(analyzer),
+    );
+    let batch = arrow_array::record_batch!(
+        (
+            "doc",
+            Utf8,
+            vec![Some("NGP渗透率"), Some("渗透"), None, Some("")]
+        ),
+        ("_rowaddr", UInt64, vec![1_u64, 2, 3, 4])
+    )
+    .unwrap();
+    let direct =
+        flat_full_text_search(&[&batch], "doc", "\"NGP渗透率\"", Some(tokenizer.clone())).unwrap();
+    let (result, _) = flat_bm25_search_stream_with_options_and_scorer(
+        Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            stream::iter(vec![Ok(batch)]),
+        )),
+        "doc".into(),
+        "NGP渗透率".into(),
+        tokenizer,
+        None,
+        FlatBm25SearchOptions {
+            target_batch_size: 10,
+            elapsed_compute: None,
+            document_granularity: DocumentGranularity::Row,
+            operator: Operator::And,
+            boost: 1.0,
+            phrase_slop: Some(slop),
+        },
+    )
+    .await
+    .unwrap();
+    let batches = result.try_collect::<Vec<_>>().await.unwrap();
+    let scored = arrow::compute::concat_batches(&FTS_SCHEMA, &batches).unwrap();
+    let scored_rows = scored[ROW_ADDR].as_primitive::<UInt64Type>().values();
+    assert_eq!(
+        (direct.as_slice(), scored_rows.as_ref()),
+        (&[1_u64][..], &[1_u64][..])
+    );
+}
+
+#[rstest::rstest]
+#[case::exact(12, 0, true)]
+#[case::too_close(11, 1, false)]
+#[case::too_far(13, 0, false)]
+#[case::within_slop(13, 1, true)]
+fn flat_phrase_handles_unordered_alternatives_and_gaps(
+    #[case] end_position: u32,
+    #[case] slop: u32,
+    #[case] expected: bool,
+) {
+    let tokens = Tokens::with_positions(
+        vec!["end".into(), "start".into(), "alternative".into()],
+        vec![2, 0, 2],
+        DocType::Text,
+    );
+    let groups = query_position_groups(&tokens, true);
+    let document_positions = [vec![], vec![10], vec![end_position]];
+    assert_eq!(
+        phrase_matches_positions(&tokens, &groups, &document_positions, slop),
+        expected
+    );
+}
+
 #[rstest::rstest]
 #[case::bigrams((2, 2), "abcd", 0, &[1, 6], &[1, 2, 3, 4, 6, 7])]
 #[case::mixed_lengths((1, 3), "abcd", 0, &[1], &[1, 2, 3, 4, 6, 7])]

@@ -1154,6 +1154,16 @@ pub(super) fn query_position_groups(
     let mut current_position = None;
     for idx in 0..query_tokens.len() {
         let position = query_tokens.position_for_query(idx, is_phrase_query);
+        if is_phrase_query && current_position.is_some_and(|previous| position < previous) {
+            // Some tokenizers emit phrase offsets out of order. Sort token
+            // indices so each group still addresses the original token columns.
+            return (0..query_tokens.len())
+                .sorted_unstable_by_key(|&index| (query_tokens.position(index), index))
+                .chunk_by(|&index| query_tokens.position(index))
+                .into_iter()
+                .map(|(_, group)| group.collect())
+                .collect();
+        }
         if current_position != Some(position) {
             current_position = Some(position);
             groups.push(Vec::new());
