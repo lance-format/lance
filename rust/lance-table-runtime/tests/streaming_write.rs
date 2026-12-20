@@ -16,7 +16,8 @@ use bytes::Bytes;
 use futures::{TryStreamExt, stream};
 use lance_core::datatypes::BlobHandling;
 use lance_core::{
-    ROW_ADDR, ROW_ID, Result, datatypes::BlobKind, datatypes::Schema, utils::address::RowAddress,
+    Error, ROW_ADDR, ROW_ID, Result, datatypes::BlobKind, datatypes::Schema,
+    utils::address::RowAddress,
 };
 use lance_file::blob_ref_summary::{FieldIdBlobRefSummary, ManagedBlobObject};
 use lance_file::reader::{FileReader, FileReaderOptions};
@@ -123,6 +124,55 @@ async fn create_append_overwrite_and_reopen(#[case] version: LanceFileVersion) {
     assert_eq!(values(&taken), &[99]);
     let initial = reopened.checkout_version(1).await.unwrap();
     assert_eq!(initial.count_rows().await.unwrap(), 5);
+}
+
+#[tokio::test]
+async fn open_and_append_report_only_unsupported_feature_flags() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let uri = dir.path().to_str().unwrap();
+    let batch = record_batch!(("value", Int32, [1, 2]))?;
+    let table = InsertBuilder::new(uri)
+        .with_params(&WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: 1,
+            ..Default::default()
+        })
+        .execute(vec![batch.clone()])
+        .await?;
+    let mut manifest = table.manifest().clone();
+    manifest.writer_feature_flags |= (1 << 61) | (1 << 63);
+
+    // Writer-only requirements must not prevent opening the snapshot.
+    let readable = TableBuilder::from_uri(uri)
+        .with_serialized_manifest(&manifest.serialized())?
+        .load()
+        .await?;
+    let error = InsertBuilder::new(&readable)
+        .with_params(&WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        })
+        .execute_uncommitted(vec![batch])
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+    assert!(
+        error.to_string().contains("Unsupported flags: 2^61, 2^63."),
+        "{error}"
+    );
+
+    manifest.reader_feature_flags |= 1 << 62;
+    let error = TableBuilder::from_uri(uri)
+        .with_serialized_manifest(&manifest.serialized())?
+        .load()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+    assert!(
+        error.to_string().contains("Unsupported flags: 2^62."),
+        "{error}"
+    );
+    Ok(())
 }
 
 async fn check_blob_summaries(table: &Table, created: bool) -> Vec<FieldIdBlobRefSummary> {
