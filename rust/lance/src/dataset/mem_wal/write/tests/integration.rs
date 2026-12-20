@@ -13,12 +13,13 @@ use lance_arrow::FixedSizeListArrayExt;
 use lance_index::IndexType;
 use lance_index::scalar::inverted::{InvertedIndexParams, InvertedListFormatVersion};
 use lance_index::scalar::{FullTextSearchQuery, ScalarIndexParams};
+use lance_index::vector::hnsw::builder::HnswBuildParams;
 use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::pq::builder::PQBuildParams;
 use lance_linalg::distance::MetricType;
 use uuid::Uuid;
 
-use super::super::ShardWriterConfig;
+use super::super::{ShardWriterConfig, WriterOptions};
 use crate::dataset::mem_wal::DatasetMemWalExt;
 use crate::dataset::{Dataset, WriteParams};
 use crate::index::DatasetIndexExt;
@@ -97,6 +98,7 @@ pub(super) fn create_test_batch(
 }
 
 #[tokio::test]
+#[allow(deprecated)] // Exercise the original full-config APIs during migration.
 async fn test_initialize_mem_wal_records_writer_config_defaults() {
     let vector_dim = 128;
     let schema = create_test_schema(vector_dim);
@@ -154,11 +156,46 @@ async fn test_initialize_mem_wal_records_writer_config_defaults() {
     // Shard identity is not a configuration default.
     assert!(!defaults.contains_key("shard_id"));
     assert!(!defaults.contains_key("shard_spec_id"));
+
+    let writer = dataset
+        .mem_wal_writer_builder(Uuid::new_v4())
+        .open()
+        .await
+        .unwrap();
+    assert!(!writer.config().durable_write);
+    writer.close().await.unwrap();
+
+    // Explicitly restoring the built-in value overrides only that setting.
+    let writer = dataset
+        .mem_wal_writer_builder(Uuid::new_v4())
+        .with_durable_write(true)
+        .with_options(WriterOptions {
+            max_memtable_rows: Some(256),
+            ..Default::default()
+        })
+        .open()
+        .await
+        .unwrap();
+    assert!(writer.config().durable_write);
+    assert_eq!(writer.config().max_memtable_rows, 256);
+    assert_eq!(writer.config().max_memtable_size, 8 * 1024 * 1024);
+    writer.close().await.unwrap();
+
+    // The original API still treats the supplied config as complete.
+    let config = ShardWriterConfig::default();
+    let builtin_size = config.max_memtable_size;
+    let shard_id = Uuid::new_v4();
+    let writer = dataset.mem_wal_writer(shard_id, config).await.unwrap();
+    assert_eq!(writer.config().shard_id, shard_id);
+    assert_eq!(writer.config().dir_id, details.dir_id);
+    assert!(writer.config().durable_write);
+    assert_eq!(writer.config().max_memtable_size, builtin_size);
+    writer.close().await.unwrap();
 }
 
 /// A maintained index can be split across multiple physical segments once a
 /// delta is appended over previously uncovered fragments (the distributed
-/// indexer / `optimize_indices(append)` flow). `mem_wal_writer` must resolve
+/// indexer / `optimize_indices(append)` flow). The writer must resolve
 /// such an index by name without tripping the singular loader's "multiple
 /// indices of the same name" error — it only reads the shared type/params,
 /// which every segment carries identically.
@@ -228,12 +265,11 @@ async fn test_mem_wal_writer_with_multi_segment_index() {
     // The regression: loading the multi-segment maintained index must succeed.
     let shard_id = Uuid::new_v4();
     let writer = dataset
-        .mem_wal_writer(
-            shard_id,
-            ShardWriterConfig::new(shard_id).with_durable_write(false),
-        )
+        .mem_wal_writer_builder(shard_id)
+        .with_durable_write(false)
+        .open()
         .await
-        .expect("mem_wal_writer must accept a multi-segment maintained index");
+        .expect("the writer must accept a multi-segment maintained index");
 
     // And the resulting writer is functional.
     writer
@@ -284,10 +320,9 @@ async fn test_flush_all_tombstone_generation_skips_empty_hnsw() {
 
     let shard_id = Uuid::new_v4();
     let writer = dataset
-        .mem_wal_writer(
-            shard_id,
-            ShardWriterConfig::new(shard_id).with_durable_write(false),
-        )
+        .mem_wal_writer_builder(shard_id)
+        .with_durable_write(false)
+        .open()
         .await
         .unwrap();
 
@@ -356,9 +391,10 @@ async fn test_mem_wal_maintained_fts_v1_flush_preserves_format() {
         .expect("Failed to initialize MemWAL");
 
     let shard_id = Uuid::new_v4();
-    let config = ShardWriterConfig::new(shard_id).with_durable_write(true);
     let writer = dataset
-        .mem_wal_writer(shard_id, config)
+        .mem_wal_writer_builder(shard_id)
+        .with_durable_write(true)
+        .open()
         .await
         .expect("Failed to create MemWAL writer");
     writer
@@ -412,8 +448,6 @@ async fn test_mem_wal_maintained_fts_v1_flush_preserves_format() {
 
 #[tokio::test]
 async fn test_writer_hnsw_params_override() {
-    use lance_index::vector::hnsw::builder::HnswBuildParams;
-
     let vector_dim = 32;
     let schema = create_test_schema(vector_dim);
     // The generation flusher reopens by URI, so this independent open must
@@ -440,16 +474,19 @@ async fn test_writer_hnsw_params_override() {
         .await
         .expect("Failed to create vector index");
 
-    // Persisting a ShardWriterConfig that carries HNSW params records them
-    // in the writer-config defaults map under `hnsw.<index>.<field>` keys.
-    let configured = ShardWriterConfig::new(Uuid::new_v4()).with_hnsw_params(
-        "vector_idx",
-        HnswBuildParams::default().num_edges(7).ef_construction(48),
-    );
     dataset
         .initialize_mem_wal()
         .maintained_indexes(["vector_idx"])
-        .writer_config_defaults(configured)
+        .writer_defaults(WriterOptions {
+            hnsw_params: std::collections::HashMap::from([(
+                "vector_idx".into(),
+                HnswBuildParams {
+                    prefetch_distance: None,
+                    ..HnswBuildParams::default().num_edges(7).ef_construction(48)
+                },
+            )]),
+            ..Default::default()
+        })
         .execute()
         .await
         .expect("Failed to initialize MemWAL");
@@ -472,18 +509,14 @@ async fn test_writer_hnsw_params_override() {
         Some("48")
     );
 
-    // The writer's per-index HNSW override flows into the in-memory index.
-    let shard_id = Uuid::new_v4();
-    let config = ShardWriterConfig::new(shard_id)
-        .with_durable_write(false)
-        .with_hnsw_params(
-            "vector_idx",
-            HnswBuildParams::default().num_edges(7).ef_construction(48),
-        );
+    assert!(!defaults.contains_key("durable_write"));
+    // A writer override must leave the table's HNSW settings intact.
     let writer = dataset
-        .mem_wal_writer(shard_id, config)
+        .mem_wal_writer_builder(Uuid::new_v4())
+        .with_durable_write(false)
+        .open()
         .await
-        .expect("mem_wal_writer must accept the HNSW-param override");
+        .expect("the writer must accept the table HNSW settings");
     writer
         .put(vec![create_test_batch(&schema, 300, 10, vector_dim)])
         .await
@@ -496,8 +529,22 @@ async fn test_writer_hnsw_params_override() {
         .expect("maintained HNSW index should exist in the memtable");
     assert_eq!(hnsw.build_params().m, 7);
     assert_eq!(hnsw.build_params().ef_construction, 48);
+    assert_eq!(hnsw.build_params().prefetch_distance, None);
     drop(active);
+    writer.close().await.unwrap();
 
+    // A plugin override replaces the inherited settings for this index.
+    let settings = HnswBuildParams::default().num_edges(12).ef_construction(33);
+    let writer = dataset
+        .mem_wal_writer_builder(Uuid::new_v4())
+        .with_index_override("vector_idx", settings.clone())
+        .open()
+        .await
+        .unwrap();
+    let active = writer.active_memtable_ref().await.unwrap();
+    let hnsw = active.index_store.get_hnsw("vector_idx").unwrap();
+    assert_eq!(hnsw.build_params(), &settings);
+    drop(active);
     writer.close().await.unwrap();
 }
 
@@ -702,10 +749,10 @@ async fn test_shard_writer_smoke() {
 
     // Create shard writer
     let shard_id = Uuid::new_v4();
-    let config = ShardWriterConfig::new(shard_id).with_durable_write(false);
-
     let writer = dataset
-        .mem_wal_writer(shard_id, config)
+        .mem_wal_writer_builder(shard_id)
+        .with_durable_write(false)
+        .open()
         .await
         .expect("Failed to create writer");
 
@@ -760,10 +807,10 @@ async fn test_shard_writer_with_vector_index_searches_active_memtable() {
         .expect("Failed to initialize MemWAL");
 
     let shard_id = Uuid::new_v4();
-    let config = ShardWriterConfig::new(shard_id).with_durable_write(true);
-
     let writer = dataset
-        .mem_wal_writer(shard_id, config)
+        .mem_wal_writer_builder(shard_id)
+        .with_durable_write(true)
+        .open()
         .await
         .expect("Failed to create writer");
 
@@ -897,12 +944,11 @@ async fn test_shard_writer_s3_ivfpq() {
         .await
         .expect("Failed to initialize MemWAL");
 
-    // Create shard writer with default config
     let shard_id = Uuid::new_v4();
-    let config = ShardWriterConfig::new(shard_id).with_durable_write(false);
-
     let writer = dataset
-        .mem_wal_writer(shard_id, config)
+        .mem_wal_writer_builder(shard_id)
+        .with_durable_write(false)
+        .open()
         .await
         .expect("Failed to create writer");
 
@@ -974,14 +1020,13 @@ async fn test_shard_writer_e2e_correctness() {
 
     // Create shard writer with small memtable size to trigger flushes
     let shard_id = Uuid::new_v4();
-    let config = ShardWriterConfig::new(shard_id)
+    let writer = dataset
+        .mem_wal_writer_builder(shard_id)
         .with_durable_write(true) // Ensure WAL files are written
         .with_max_memtable_size(50 * 1024) // 50KB - triggers flush after ~8 batches
         .with_max_wal_buffer_size(10 * 1024) // 10KB WAL buffer
-        .with_max_wal_flush_interval(Duration::from_millis(50)); // Fast flush
-
-    let writer = dataset
-        .mem_wal_writer(shard_id, config)
+        .with_max_wal_flush_interval(Duration::from_millis(50)) // Fast flush
+        .open()
         .await
         .expect("Failed to create writer");
 
@@ -1116,10 +1161,10 @@ async fn test_shard_writer_e2e_correctness() {
     // rows stay invisible until the next flush. This test used to pass with
     // `durable_write(false)` only because an un-advanced cursor of 0 was
     // misread as "batch 0 is visible" — it was asserting the dirty read.
-    let new_config = ShardWriterConfig::new(new_shard_id).with_durable_write(true);
-
     let new_writer = dataset
-        .mem_wal_writer(new_shard_id, new_config)
+        .mem_wal_writer_builder(new_shard_id)
+        .with_durable_write(true)
+        .open()
         .await
         .expect("Failed to create new writer");
 
@@ -1183,11 +1228,13 @@ async fn test_flush_and_read_with_path_bound_object_store() {
         )),
         ..Default::default()
     };
-    let dataset = dataset.with_object_store(dataset.object_store.clone(), Some(store_params));
+    let dataset =
+        dataset.with_object_store(dataset.table_state.object_store.clone(), Some(store_params));
 
     let shard_id = Uuid::new_v4();
     let writer = dataset
-        .mem_wal_writer(shard_id, ShardWriterConfig::new(shard_id))
+        .mem_wal_writer_builder(shard_id)
+        .open()
         .await
         .expect("Failed to create writer");
     writer
@@ -1289,7 +1336,8 @@ async fn test_store_params_reach_generation_write_and_read() {
 
     let shard_id = Uuid::new_v4();
     let writer = dataset
-        .mem_wal_writer(shard_id, ShardWriterConfig::new(shard_id))
+        .mem_wal_writer_builder(shard_id)
+        .open()
         .await
         .expect("Failed to create writer");
     writer
@@ -1382,7 +1430,8 @@ async fn test_fresh_tier_scan_with_path_bound_object_store() {
 
     let shard_id = Uuid::new_v4();
     let writer = dataset
-        .mem_wal_writer(shard_id, ShardWriterConfig::new(shard_id))
+        .mem_wal_writer_builder(shard_id)
+        .open()
         .await
         .expect("Failed to create writer");
     writer

@@ -22,8 +22,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use lance_io::object_store::ObjectStoreParams;
 
 use crate::dataset::{Dataset, DatasetBuilder};
@@ -224,7 +224,7 @@ pub async fn open_sstable(
     if let Some(warmer) = warmer {
         let warmer = Arc::clone(warmer);
         let path = path.to_string();
-        tokio::spawn(async move {
+        lance_core::utils::tokio::spawn(async move {
             if let Err(e) = warmer.warm(&path).await {
                 tracing::debug!(generation = %path, error = %e, "warm-on-open failed");
             }

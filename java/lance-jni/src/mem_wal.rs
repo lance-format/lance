@@ -31,8 +31,8 @@ use lance::dataset::mem_wal::scanner::{
 };
 use lance::dataset::mem_wal::write::{MemTableStats, ShardMemory, WriteStatsSnapshot};
 use lance::dataset::mem_wal::{
-    DatasetMemWalExt, LsmScanner, ShardSnapshot, ShardWriter, ShardWriterConfig,
-    arrow_schema_with_field_ids, evaluate_sharding_spec_with_source_columns,
+    DatasetMemWalExt, LsmScanner, ShardSnapshot, ShardWriter, WriterOptions,
+    arrow_schema_with_field_ids, evaluate_sharding_spec_with_source_paths,
 };
 use lance::dataset::scanner::DatasetRecordBatchStream;
 use lance_index::mem_wal::{MemWalIndexDetails, ShardManifest, ShardingField, ShardingSpec};
@@ -41,6 +41,10 @@ use lance_io::ffi::to_ffi_arrow_array_stream;
 use lance_linalg::distance::DistanceType;
 use uuid::Uuid;
 
+use crate::arrow_compat::{
+    reject_java_narrow_decimals, reject_java_narrow_decimals_in_type, widen_reader_for_java,
+    widen_stream_for_java, widened_schema,
+};
 use crate::blocking_dataset::{BlockingDataset, NATIVE_DATASET};
 use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
@@ -114,11 +118,6 @@ fn inner_create_shard_writer<'local>(
 ) -> Result<JObject<'local>> {
     let shard_id: String = env.get_string(&shard_id)?.into();
     let uuid = parse_uuid(&shard_id)?;
-    let writer_config = if config.is_null() {
-        ShardWriterConfig::default()
-    } else {
-        build_writer_config(env, &config)?
-    };
 
     let dataset = {
         let guard =
@@ -126,7 +125,11 @@ fn inner_create_shard_writer<'local>(
         Arc::new(guard.inner.clone())
     };
 
-    let writer = block_on(dataset.mem_wal_writer(uuid, writer_config))?;
+    let mut builder = dataset.mem_wal_writer_builder(uuid);
+    if !config.is_null() {
+        builder = builder.with_options(writer_options(env, &config)?);
+    }
+    let writer = block_on(builder.open())?;
     let blocking = BlockingShardWriter {
         writer,
         shard_id: uuid,
@@ -170,6 +173,7 @@ pub extern "system" fn Java_org_lance_memwal_ShardWriter_nativePut(
 fn inner_put(env: &mut JNIEnv, this: JObject, stream_addr: jlong) -> Result<()> {
     let stream_ptr = stream_addr as *mut FFI_ArrowArrayStream;
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
+    reject_java_narrow_decimals(&arrow::record_batch::RecordBatchReader::schema(&reader))?;
     let batches: Vec<RecordBatch> = reader.collect::<std::result::Result<_, _>>()?;
     if batches.is_empty() {
         return Ok(());
@@ -193,6 +197,7 @@ pub extern "system" fn Java_org_lance_memwal_ShardWriter_nativeDelete(
 fn inner_delete(env: &mut JNIEnv, this: JObject, stream_addr: jlong) -> Result<()> {
     let stream_ptr = stream_addr as *mut FFI_ArrowArrayStream;
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
+    reject_java_narrow_decimals(&arrow::record_batch::RecordBatchReader::schema(&reader))?;
     let batches: Vec<RecordBatch> = reader.collect::<std::result::Result<_, _>>()?;
     if batches.is_empty() {
         return Ok(());
@@ -234,6 +239,7 @@ fn inner_write_pk_sidecar(
     let pk_columns = env.get_strings(&pk_columns)?;
     let stream_ptr = stream_addr as *mut FFI_ArrowArrayStream;
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
+    reject_java_narrow_decimals(&arrow::record_batch::RecordBatchReader::schema(&reader))?;
     let batches: Vec<RecordBatch> = reader.collect::<std::result::Result<_, _>>()?;
     let pk_refs: Vec<&str> = pk_columns.iter().map(String::as_str).collect();
     block_on(write_pk_sidecar(&gen_path, &batches, &pk_refs))?;
@@ -470,8 +476,8 @@ fn inner_scanner_limit(
     limit: JObject,
     offset: JObject,
 ) -> Result<()> {
-    let limit = env.get_u64_opt(&limit)?.map(|v| v as i64);
-    let offset = env.get_u64_opt(&offset)?.map(|v| v as i64);
+    let limit = env.get_long_opt(&limit)?;
+    let offset = env.get_long_opt(&offset)?;
     with_lsm_scanner(env, &this, |scanner| Ok(scanner.limit(limit, offset)?))
 }
 
@@ -515,8 +521,10 @@ fn inner_scanner_open_stream(env: &mut JNIEnv, this: JObject, stream_addr: jlong
         })?;
         block_on(scanner.try_into_stream())?
     };
-    let ffi_stream =
-        to_ffi_arrow_array_stream(DatasetRecordBatchStream::new(stream), RT.handle().clone())?;
+    let ffi_stream = to_ffi_arrow_array_stream(
+        widen_stream_for_java(DatasetRecordBatchStream::new(stream)),
+        RT.handle().clone(),
+    )?;
     unsafe { std::ptr::write_unaligned(stream_addr as *mut FFI_ArrowArrayStream, ffi_stream) }
     Ok(())
 }
@@ -592,6 +600,8 @@ fn inner_plan_import_schema(env: &mut JNIEnv, this: JObject, schema_addr: jlong)
         }?;
         guard.plan.schema()
     };
+    // Describes the stream from `toReader`, so it carries the same widening.
+    let schema = widened_schema(&schema).unwrap_or(schema);
     let ffi_schema = FFI_ArrowSchema::try_from(schema.as_ref())?;
     unsafe { std::ptr::write_unaligned(schema_addr as *mut FFI_ArrowSchema, ffi_schema) }
     Ok(())
@@ -673,7 +683,7 @@ fn inner_plan_open_stream(env: &mut JNIEnv, this: JObject, stream_addr: jlong) -
         batches.into_iter().map(Ok),
         schema,
     ));
-    let ffi_stream = FFI_ArrowArrayStream::new(reader);
+    let ffi_stream = FFI_ArrowArrayStream::new(widen_reader_for_java(reader));
     unsafe { std::ptr::write_unaligned(stream_addr as *mut FFI_ArrowArrayStream, ffi_stream) }
     Ok(())
 }
@@ -689,7 +699,7 @@ pub extern "system" fn Java_org_lance_memwal_ShardingEvaluator_nativeEvaluate<'l
     arrow_array_addr: jlong,
     arrow_schema_addr: jlong,
     sharding_spec: JObject<'local>,
-    source_id_to_column: JObject<'local>,
+    source_paths: JObject<'local>,
     stream_addr: jlong,
 ) {
     ok_or_throw_without_return!(
@@ -699,7 +709,7 @@ pub extern "system" fn Java_org_lance_memwal_ShardingEvaluator_nativeEvaluate<'l
             arrow_array_addr,
             arrow_schema_addr,
             sharding_spec,
-            source_id_to_column,
+            source_paths,
             stream_addr,
         )
     );
@@ -710,7 +720,7 @@ fn inner_evaluate_sharding(
     arrow_array_addr: jlong,
     arrow_schema_addr: jlong,
     sharding_spec: JObject,
-    source_id_to_column: JObject,
+    source_paths: JObject,
     stream_addr: jlong,
 ) -> Result<()> {
     let input = import_ffi_array(arrow_array_addr, arrow_schema_addr)?;
@@ -724,13 +734,12 @@ fn inner_evaluate_sharding(
         })?;
     let input_batch = RecordBatch::from(struct_array.clone());
     let spec = sharding_spec_from_java(env, &sharding_spec)?;
-    let source_id_to_column = i32_string_map_from_java(env, source_id_to_column)?;
-    let result =
-        evaluate_sharding_spec_with_source_columns(&input_batch, &spec, &source_id_to_column)?;
+    let source_paths = source_paths_from_java(env, source_paths)?;
+    let result = evaluate_sharding_spec_with_source_paths(&input_batch, &spec, &source_paths)?;
     let schema = result.schema();
     let reader: Box<dyn RecordBatchReader + Send> =
         Box::new(RecordBatchIterator::new([Ok(result)].into_iter(), schema));
-    let ffi_stream = FFI_ArrowArrayStream::new(reader);
+    let ffi_stream = FFI_ArrowArrayStream::new(widen_reader_for_java(reader));
     unsafe { std::ptr::write_unaligned(stream_addr as *mut FFI_ArrowArrayStream, ffi_stream) }
     Ok(())
 }
@@ -1062,7 +1071,7 @@ fn inner_initialize_mem_wal(env: &mut JNIEnv, jdataset: JObject, params: JObject
     let unsharded = env.call_method(&params, "unsharded", "()Z", &[])?.z()?;
     let writer_config =
         env.get_optional_from_method(&params, "writerConfigDefaults", |env, config_obj| {
-            build_writer_config(env, &config_obj)
+            writer_options(env, &config_obj)
         })?;
 
     let bucket = match (bucket_column.as_deref(), num_buckets) {
@@ -1100,7 +1109,7 @@ fn inner_initialize_mem_wal(env: &mut JNIEnv, jdataset: JObject, params: JObject
         builder = builder.maintained_indexes(maintained_indexes);
     }
     if let Some(config) = writer_config {
-        builder = builder.writer_config_defaults(config);
+        builder = builder.writer_defaults(config.with_builtin_defaults());
     }
     block_on(builder.execute())?;
     Ok(())
@@ -1143,8 +1152,8 @@ fn read_shard_snapshots(env: &mut JNIEnv, list_obj: &JObject) -> Result<Vec<Shar
     import_vec_to_rust(env, list_obj, |env, obj| {
         let shard_id = env.get_string_from_method(&obj, "shardId")?;
         let uuid = parse_uuid(&shard_id)?;
-        let spec_id = env.get_u32_from_method(&obj, "specId")?;
-        let current_generation = env.get_u64_from_method(&obj, "currentGeneration")?;
+        let spec_id = env.get_u32_bits_from_method(&obj, "specId")?;
+        let current_generation = env.get_u64_bits_from_method(&obj, "currentGeneration")?;
         let mut snapshot = ShardSnapshot::new(uuid)
             .with_spec_id(spec_id)
             .with_current_generation(current_generation);
@@ -1153,7 +1162,7 @@ fn read_shard_snapshots(env: &mut JNIEnv, list_obj: &JObject) -> Result<Vec<Shar
             .call_method(&obj, "sstables", "()Ljava/util/List;", &[])?
             .l()?;
         for sstable in import_vec(env, &sstable_list)? {
-            let generation = env.get_u64_from_method(&sstable, "generation")?;
+            let generation = env.get_u64_bits_from_method(&sstable, "generation")?;
             let path = env.get_string_from_method(&sstable, "path")?;
             snapshot = snapshot.with_sstable(generation, path);
         }
@@ -1286,47 +1295,11 @@ fn import_ffi_array(array_addr: jlong, schema_addr: jlong) -> Result<ArrayRef> {
         )
     };
     let array_data = unsafe { from_ffi(ffi_array, &ffi_schema) }?;
+    reject_java_narrow_decimals_in_type(array_data.data_type())?;
     Ok(make_array(array_data))
 }
 
-/// Build a [`ShardWriterConfig`] from a Java `ShardWriterConfig` object.
-fn build_writer_config(env: &mut JNIEnv, config: &JObject) -> Result<ShardWriterConfig> {
-    let mut writer_config = ShardWriterConfig::default();
-    if let Some(v) = read_optional_bool(env, config, "durableWrite")? {
-        writer_config = writer_config.with_durable_write(v);
-    }
-    if let Some(v) = read_optional_u64(env, config, "maxWalBufferSize")? {
-        writer_config = writer_config.with_max_wal_buffer_size(v as usize);
-    }
-    if let Some(v) = read_optional_u64(env, config, "maxWalFlushIntervalMs")? {
-        writer_config = writer_config.with_max_wal_flush_interval(Duration::from_millis(v));
-    }
-    if let Some(v) = read_optional_u64(env, config, "maxMemtableSize")? {
-        writer_config = writer_config.with_max_memtable_size(v as usize);
-    }
-    if let Some(v) = read_optional_u64(env, config, "maxMemtableRows")? {
-        writer_config = writer_config.with_max_memtable_rows(v as usize);
-    }
-    if let Some(v) = read_optional_u64(env, config, "maxMemtableBatches")? {
-        writer_config = writer_config.with_max_memtable_batches(v as usize);
-    }
-    if let Some(v) = read_optional_u64(env, config, "maxUnflushedMemtableBytes")? {
-        writer_config = writer_config.with_max_unflushed_memtable_bytes(v as usize);
-    }
-    if let Some(v) = read_optional_u64(env, config, "manifestScanBatchSize")? {
-        writer_config = writer_config.with_manifest_scan_batch_size(v as usize);
-    }
-    if let Some(v) = read_optional_u64(env, config, "backpressureLogIntervalMs")? {
-        writer_config = writer_config.with_backpressure_log_interval(Duration::from_millis(v));
-    }
-    if let Some(v) = read_optional_u64(env, config, "statsLogIntervalMs")? {
-        let interval = if v == 0 {
-            None
-        } else {
-            Some(Duration::from_millis(v))
-        };
-        writer_config = writer_config.with_stats_log_interval(interval);
-    }
+fn writer_options(env: &mut JNIEnv, config: &JObject) -> Result<WriterOptions> {
     let hnsw_params = import_vec_from_method(
         env,
         config,
@@ -1349,10 +1322,27 @@ fn build_writer_config(env: &mut JNIEnv, config: &JObject) -> Result<ShardWriter
             ))
         },
     )?;
-    for (index_name, params) in hnsw_params {
-        writer_config = writer_config.with_hnsw_params(index_name, params);
-    }
-    Ok(writer_config)
+    Ok(WriterOptions {
+        durable_write: read_optional_bool(env, config, "durableWrite")?,
+        max_wal_buffer_size: read_optional_u64(env, config, "maxWalBufferSize")?
+            .map(|v| v as usize),
+        max_wal_flush_interval: read_optional_u64(env, config, "maxWalFlushIntervalMs")?
+            .map(|ms| Some(Duration::from_millis(ms))),
+        max_memtable_size: read_optional_u64(env, config, "maxMemtableSize")?.map(|v| v as usize),
+        max_memtable_rows: read_optional_u64(env, config, "maxMemtableRows")?.map(|v| v as usize),
+        max_memtable_batches: read_optional_u64(env, config, "maxMemtableBatches")?
+            .map(|v| v as usize),
+        max_unflushed_memtable_bytes: read_optional_u64(env, config, "maxUnflushedMemtableBytes")?
+            .map(|v| v as usize),
+        manifest_scan_batch_size: read_optional_u64(env, config, "manifestScanBatchSize")?
+            .map(|v| v as usize),
+        backpressure_log_interval: read_optional_u64(env, config, "backpressureLogIntervalMs")?
+            .map(Duration::from_millis),
+        stats_log_interval: read_optional_u64(env, config, "statsLogIntervalMs")?
+            .map(|ms| (ms != 0).then(|| Duration::from_millis(ms))),
+        hnsw_params: hnsw_params.into_iter().collect(),
+        ..Default::default()
+    })
 }
 
 fn read_optional_bool(env: &mut JNIEnv, obj: &JObject, method: &str) -> Result<Option<bool>> {
@@ -1517,7 +1507,7 @@ fn sharding_spec_from_java(env: &mut JNIEnv, spec: &JObject) -> Result<ShardingS
     }
 
     env.with_local_frame(32, |env| {
-        let spec_id = env.call_method(spec, "specId", "()I", &[])?.i()? as u32;
+        let spec_id = env.get_u32_bits_from_method(spec, "specId")?;
         let fields_obj = env
             .call_method(spec, "fields", "()Ljava/util/List;", &[])?
             .l()?;
@@ -1563,20 +1553,14 @@ fn sharding_field_from_java(env: &mut JNIEnv, field: &JObject) -> Result<Shardin
     })
 }
 
-fn i32_string_map_from_java(env: &mut JNIEnv, map_obj: JObject) -> Result<HashMap<i32, String>> {
-    if map_obj.is_null() {
-        return Ok(HashMap::new());
-    }
-
+fn source_paths_from_java(env: &mut JNIEnv, map_obj: JObject) -> Result<HashMap<i32, Vec<String>>> {
     env.with_local_frame(32, |env| {
         let jmap = JMap::from_env(env, &map_obj)?;
         let mut iter = jmap.iter(env)?;
         let mut map = HashMap::new();
         while let Some((key, value)) = iter.next(env)? {
             let key = env.call_method(&key, "intValue", "()I", &[])?.i()?;
-            let value = JString::from(value);
-            let value: String = env.get_string(&value)?.into();
-            map.insert(key, value);
+            map.insert(key, env.get_strings(&value)?);
         }
         Ok::<_, Error>(map)
     })

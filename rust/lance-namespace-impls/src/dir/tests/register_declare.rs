@@ -2,6 +2,105 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use lance::dataset::ColumnAlteration;
+use lance_namespace::models::RegisterTableRequest;
+
+#[tokio::test]
+async fn test_describe_table_registered_snapshot() {
+    let temp = TempStdDir::default();
+    let root = temp.to_str().unwrap();
+    let listing = DirectoryNamespaceBuilder::new(root)
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap();
+    create_scalar_table(&listing, "source").await;
+    let mut main = open_dataset(&listing, "source").await;
+    let mut dev = main.create_branch("dev", 1, None).await.unwrap();
+    dev.tags().create("release", 1).await.unwrap();
+    main.tags().create("main-tag", 1).await.unwrap();
+    dev.alter_columns(&[ColumnAlteration::new("id".into()).rename("new_id".into())])
+        .await
+        .unwrap();
+
+    let catalog = DirectoryNamespaceBuilder::new(root)
+        .dir_listing_enabled(false)
+        .table_version_tracking_enabled(true)
+        .storage_options(HashMap::from([("application".into(), "reader".into())]))
+        .build()
+        .await
+        .unwrap();
+    let branch_path = uri_to_url(dev.uri()).unwrap().to_file_path().unwrap();
+    let id = Some(vec!["registered".into()]);
+    catalog
+        .register_table(RegisterTableRequest {
+            id: id.clone(),
+            ..RegisterTableRequest::new("source.lance/tree/dev".into())
+        })
+        .await
+        .unwrap();
+    let selected = DescribeTableRequest {
+        id,
+        tag: Some("release".into()),
+        load_detailed_metadata: Some(true),
+        ..Default::default()
+    };
+    let response = catalog.describe_table(selected.clone()).await.unwrap();
+    assert_eq!(
+        (
+            response.schema.unwrap().fields[0].name.as_str(),
+            response.version
+        ),
+        ("id", Some(1)),
+        "selected schema differs from the direct dataset snapshot"
+    );
+    assert_eq!(response.managed_versioning, Some(true));
+    assert!(response.storage_options.is_none());
+    assert_eq!(response.table_uri, response.location);
+    assert_eq!(
+        uri_to_url(&response.location.unwrap())
+            .unwrap()
+            .to_file_path()
+            .unwrap(),
+        branch_path
+    );
+    let manifest = catalog.manifest_ns_for_read().unwrap();
+    let direct = manifest.describe_table(selected.clone()).await.unwrap();
+    assert_eq!(direct.schema.unwrap().fields[0].name, "id");
+    assert_eq!(direct.storage_options.unwrap()["application"], "reader");
+    let private = manifest
+        .describe_table(DescribeTableRequest {
+            vend_credentials: Some(false),
+            ..selected.clone()
+        })
+        .await
+        .unwrap();
+    assert!(private.storage_options.is_none());
+    let error = catalog
+        .describe_table(DescribeTableRequest {
+            tag: Some("main-tag".into()),
+            ..selected.clone()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(mutation_error_code(error), ErrorCode::Unsupported);
+
+    append_unreadable_manifest(&catalog, &dev).await;
+    // A direct registration needs a readable local manifest to locate the owner of a tag.
+    let error = catalog.describe_table(selected.clone()).await.unwrap_err();
+    assert_eq!(mutation_error_code(error), ErrorCode::Unsupported);
+    let pinned = catalog
+        .describe_table(DescribeTableRequest {
+            tag: None,
+            branch: Some("dev".into()),
+            version: Some(1),
+            ..selected
+        })
+        .await
+        .unwrap();
+    assert_eq!(pinned.schema.unwrap().fields[0].name, "id");
+    assert_eq!(pinned.version, Some(1));
+}
 
 #[tokio::test]
 async fn test_register_table() {
@@ -891,6 +990,111 @@ async fn test_create_table_with_manifest_invalid_mode_rejected() {
 }
 
 #[tokio::test]
+async fn test_create_table_v1_mode_honors_mode() {
+    use lance_namespace::models::CreateTableRequest;
+
+    let temp_dir = TempStdDir::default();
+    let namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap();
+    let create = |mode: Option<&str>, data: Vec<u8>| {
+        let mut request = CreateTableRequest::new();
+        request.id = Some(vec!["test_table".to_string()]);
+        request.mode = mode.map(str::to_string);
+        namespace.create_table(request, bytes::Bytes::from(data))
+    };
+    let count_rows = async || {
+        open_dataset(&namespace, "test_table")
+            .await
+            .count_rows(None)
+            .await
+            .unwrap()
+    };
+
+    let response = create(None, create_non_empty_test_ipc_data())
+        .await
+        .unwrap();
+    assert_eq!(response.version, Some(1));
+    assert_eq!(count_rows().await, 2);
+
+    let err = create(Some("create"), create_single_row_test_ipc_data())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("already exists"), "{err}");
+
+    let response = create(Some("exist_ok"), create_single_row_test_ipc_data())
+        .await
+        .unwrap();
+    assert!(response.location.unwrap().ends_with("test_table.lance"));
+    assert_eq!(count_rows().await, 2);
+
+    let response = create(Some("overwrite"), create_single_row_test_ipc_data())
+        .await
+        .unwrap();
+    assert_eq!(response.version, Some(2));
+    assert_eq!(count_rows().await, 1);
+
+    let err = create(Some("append"), create_single_row_test_ipc_data())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Unsupported create_table mode"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn test_create_table_v1_rejects_deregistered_table_in_every_mode() {
+    use lance_namespace::models::{CreateTableRequest, DeregisterTableRequest, TableExistsRequest};
+
+    let temp_dir = TempStdDir::default();
+    let namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap();
+    let create = |mode: Option<&str>| {
+        let mut request = CreateTableRequest::new();
+        request.id = Some(vec!["test_table".to_string()]);
+        request.mode = mode.map(str::to_string);
+        namespace.create_table(
+            request,
+            bytes::Bytes::from(create_single_row_test_ipc_data()),
+        )
+    };
+
+    let mut request = CreateTableRequest::new();
+    request.id = Some(vec!["test_table".to_string()]);
+    namespace
+        .create_table(
+            request,
+            bytes::Bytes::from(create_non_empty_test_ipc_data()),
+        )
+        .await
+        .unwrap();
+    let mut deregister = DeregisterTableRequest::new();
+    deregister.id = Some(vec!["test_table".to_string()]);
+    namespace.deregister_table(deregister).await.unwrap();
+
+    let table_uri = temp_dir.join("test_table.lance");
+    let table_uri = table_uri.to_str().unwrap();
+    for mode in [None, Some("create"), Some("exist_ok"), Some("overwrite")] {
+        let err = create(mode).await.unwrap_err();
+        assert!(err.to_string().contains("deregistered"), "{mode:?}: {err}");
+
+        // The retained data is untouched and the table stays hidden.
+        let dataset = Dataset::open(table_uri).await.unwrap();
+        assert_eq!(dataset.version().version, 1, "{mode:?}");
+        assert_eq!(dataset.count_rows(None).await.unwrap(), 2, "{mode:?}");
+        let mut exists = TableExistsRequest::new();
+        exists.id = Some(vec!["test_table".to_string()]);
+        assert!(namespace.table_exists(exists).await.is_err(), "{mode:?}");
+    }
+}
+
+#[tokio::test]
 async fn test_merge_insert_into_declared_table_v1_mode_creates_table() {
     use lance_namespace::models::{
         DeclareTableRequest, DescribeTableRequest, ListTablesRequest, MergeInsertIntoTableRequest,
@@ -1660,4 +1864,117 @@ async fn test_atomic_table_status_check() {
     assert!(status.exists);
     assert!(!status.is_deregistered);
     assert!(!status.has_reserved_file);
+}
+
+/// The namespace root as a filesystem path or as a `file://` URI.
+fn root_location(dir: &std::path::Path, as_uri: bool) -> String {
+    if as_uri {
+        Url::from_directory_path(dir).unwrap().to_string()
+    } else {
+        dir.to_str().unwrap().to_string()
+    }
+}
+
+/// A root table lives at `{name}.lance`, so a name that is not one path segment
+/// must be refused before it can reach another table's directory or leave the root.
+/// Manifest mode encodes the URI segment, so it keeps names with URI delimiters.
+#[rstest]
+#[tokio::test]
+async fn test_root_table_name_must_be_one_path_segment(
+    #[values(false, true)] manifest_enabled: bool,
+    #[values(false, true)] root_as_uri: bool,
+    #[values(
+        "../escape",
+        "./v",
+        "x/../v",
+        "a/b",
+        "a\\b",
+        "v\n",
+        "\tv",
+        "v.lance#",
+        "v.lance?x",
+        "a%2Fb"
+    )]
+    name: &str,
+) {
+    let temp = TempStdDir::default();
+    let root = temp.join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    let namespace = DirectoryNamespaceBuilder::new(root_location(&root, root_as_uri))
+        .manifest_enabled(manifest_enabled)
+        .dir_listing_enabled(true)
+        .build()
+        .await
+        .unwrap();
+    create_scalar_table(&namespace, "v").await;
+    let mut expected_tables = vec!["v.lance".to_string()];
+    if manifest_enabled && name.contains(['?', '#', '%']) {
+        create_scalar_table(&namespace, name).await;
+        expected_tables.push(format!("{name}.lance"));
+    } else {
+        assert_refused(&namespace, name).await;
+    }
+    let mut entries: Vec<_> = std::fs::read_dir(&temp)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, ["root"]);
+    let mut tables: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name != "__manifest")
+        .collect();
+    tables.sort();
+    expected_tables.sort();
+    assert_eq!(tables, expected_tables);
+    assert_eq!(open_dataset(&namespace, "v").await.version().version, 1);
+}
+
+async fn assert_refused(namespace: &DirectoryNamespace, name: &str) {
+    let id = Some(vec![name.to_string()]);
+    let create = namespace
+        .create_table(
+            CreateTableRequest {
+                id: id.clone(),
+                ..Default::default()
+            },
+            Bytes::from(create_scalar_table_ipc_data()),
+        )
+        .await;
+    let declare = namespace
+        .declare_table(DeclareTableRequest {
+            id,
+            ..Default::default()
+        })
+        .await;
+    for (op, result) in [("create", create.err()), ("declare", declare.err())] {
+        let err = result.unwrap_or_else(|| panic!("{op} accepted {name:?}"));
+        assert_eq!(mutation_error_code(err), ErrorCode::InvalidInput, "{op}");
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_root_table_name_keeps_spaces_and_dots(
+    #[values(false, true)] manifest_enabled: bool,
+    #[values(false, true)] root_as_uri: bool,
+    #[values("my table", "..", "v.2")] name: &str,
+) {
+    let temp = TempStdDir::default();
+    let namespace = DirectoryNamespaceBuilder::new(root_location(&temp, root_as_uri))
+        .manifest_enabled(manifest_enabled)
+        .dir_listing_enabled(true)
+        .build()
+        .await
+        .unwrap();
+    create_scalar_table(&namespace, name).await;
+    assert_eq!(
+        open_dataset(&namespace, name)
+            .await
+            .count_rows(None)
+            .await
+            .unwrap(),
+        3
+    );
 }

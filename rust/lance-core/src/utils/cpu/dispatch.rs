@@ -111,13 +111,41 @@ macro_rules! impl_call {
     };
 }
 
+impl_call!(<A: ?Sized> fn(a: &A));
 impl_call!(<A: ?Sized, B: ?Sized> fn(a: &A, b: &B));
+impl_call!(<A: ?Sized, B: ?Sized> fn(a: &mut A, b: &B));
+impl_call!(<A: ?Sized> fn(a: &A, b: usize, c: u32));
 impl_call!(<A: ?Sized, C: ?Sized> fn(a: &A, b: f32, c: &C));
+impl_call!(<A: ?Sized, B: ?Sized, C: ?Sized> fn(a: &A, b: &B, c: &mut C));
+impl_call!(<A: ?Sized, B: ?Sized, C: ?Sized> fn(a: &A, b: &mut B, c: &mut C));
 impl_call!(<A: ?Sized, B: ?Sized, D: ?Sized> fn(a: &A, b: &B, c: usize, d: &mut D));
 impl_call!(<A: ?Sized, D: ?Sized> fn(a: &A, b: f32, c: f32, d: &D));
+impl_call!(<A: ?Sized, D: ?Sized> fn(a: &A, b: f32, c: f32, d: &mut D));
+impl_call!(<A: ?Sized, B: ?Sized, C: ?Sized, D: ?Sized> fn(a: &A, b: &B, c: &mut C, d: &mut D));
 impl_call!(
     <A: ?Sized, B: ?Sized, D: ?Sized, E: ?Sized>
     fn(a: &A, b: &B, c: usize, d: &D, e: &mut E)
+);
+impl_call!(
+    <A: ?Sized, B: ?Sized, C: ?Sized, D: ?Sized, E: ?Sized>
+    fn(a: &A, b: &B, c: &mut C, d: &mut D, e: &mut E)
+);
+impl_call!(
+    <A: ?Sized, B: ?Sized, D: ?Sized, F: ?Sized>
+    fn(a: &A, b: &B, c: u64, d: &D, e: i64, f: &mut F)
+);
+impl_call!(
+    <A: ?Sized, B: ?Sized, C: ?Sized, D: ?Sized, E: ?Sized>
+    fn(a: &A, b: &B, c: &C, d: &D, e: &mut E)
+);
+impl_call!(
+    <A: ?Sized, B: ?Sized, C: ?Sized, D: ?Sized, E: ?Sized>
+    fn(a: &A, b: &B, c: &C, d: &D, e: &E, f: f32, g: Option<f32>)
+);
+impl_call!(<B: ?Sized, C: ?Sized> fn(a: u64, b: &B, c: &mut C));
+impl_call!(
+    <A: ?Sized, C: ?Sized, D: ?Sized, E: ?Sized, G: ?Sized>
+    fn(a: &A, b: u64, c: &C, d: &D, e: &E, f: f32, g: &mut G)
 );
 
 /// One operation's kernels, best first, with the host's choice made once.
@@ -185,6 +213,12 @@ impl<F: Copy> Dispatch<F> {
             return Kernel(self.candidates[0].kernel);
         }
         Kernel(*self.selected.0.get_or_init(|| self.selected().kernel))
+    }
+
+    /// The last candidate, which every host supports.
+    pub fn fallback(&self) -> Kernel<F> {
+        // `new` rejects a last candidate that needs any feature.
+        Kernel(self.candidates[self.candidates.len() - 1].kernel)
     }
 
     /// The candidate [`Self::get`] returns.
@@ -417,6 +451,22 @@ mod tests {
         assert_eq!(UNSUPPORTED_FIRST.get().call(&[1.0, 2.0], &[3.0]), 6.0);
     }
 
+    // SAFETY: the kernel is a plain Rust function without target features.
+    const DOUBLED_SUM: Candidate<SumFn> =
+        unsafe { Candidate::new("doubled", CpuFeatures::empty(), doubled_sum) };
+
+    crate::dispatch! {
+        static DOUBLED_FIRST: Dispatch<SumFn> = &[DOUBLED_SUM, PORTABLE_SUM];
+    }
+
+    #[test]
+    fn fallback_is_the_last_candidate() {
+        assert_eq!(DOUBLED_FIRST.get().call(&[1.0, 2.0], &[3.0]), 12.0);
+        assert_eq!(DOUBLED_FIRST.fallback().call(&[1.0, 2.0], &[3.0]), 6.0);
+        assert_eq!(UNSUPPORTED_FIRST.fallback().call(&[1.0, 2.0], &[3.0]), 6.0);
+        assert_eq!(PORTABLE_ONLY.fallback().call(&[1.0, 2.0], &[3.0]), 6.0);
+    }
+
     #[test]
     fn new_rejects_candidate_lists_without_a_portable_fallback() {
         static SELECTED: Selection<SumFn> = Selection::new();
@@ -433,6 +483,25 @@ mod tests {
         let mut out = [0.0; 2];
         FILL.get().call(&[1.0], &[2.0, 3.0], 1, &mut out);
         assert_eq!(out, [3.0, 4.0]);
+    }
+
+    type NormFn = unsafe fn(&[f32]) -> f32;
+
+    crate::target_kernel! {
+        #[target_features()]
+        #[candidate(PORTABLE_NORM: NormFn)]
+        fn portable_norm(x: &[f32]) -> f32 {
+            x.iter().map(|v| v * v).sum::<f32>().sqrt()
+        }
+    }
+
+    crate::dispatch! {
+        static NORM: Dispatch<NormFn> = &[PORTABLE_NORM];
+    }
+
+    #[test]
+    fn single_argument_kernel_is_callable() {
+        assert_eq!(NORM.get().call(&[3.0, 4.0]), 5.0);
     }
 
     type ScaledSumFn = unsafe fn(&[f32], f32, &[f32]) -> f32;
@@ -462,10 +531,29 @@ mod tests {
         static DOUBLY_SCALED: Dispatch<DoublyScaledSumFn> = &[DOUBLY_SCALED_SUM];
     }
 
+    type BroadcastFn = unsafe fn(u64, &[u64], &mut [u32]);
+
+    crate::target_kernel! {
+        #[target_features()]
+        #[candidate(BROADCAST_XOR_POPCOUNT: BroadcastFn)]
+        fn broadcast_xor_popcount(x: u64, y: &[u64], out: &mut [u32]) {
+            for (o, y) in out.iter_mut().zip(y) {
+                *o = (x ^ y).count_ones();
+            }
+        }
+    }
+
+    crate::dispatch! {
+        static BROADCAST: Dispatch<BroadcastFn> = &[BROADCAST_XOR_POPCOUNT];
+    }
+
     #[test]
     fn scalar_argument_kernels_are_callable() {
         assert_eq!(SCALED.get().call(&[1.0], 2.0, &[3.0]), 8.0);
         assert_eq!(DOUBLY_SCALED.get().call(&[1.0], 2.0, 3.0, &[3.0]), 24.0);
+        let mut out = [0; 2];
+        BROADCAST.get().call(0b1010, &[0b0110, 0b1010], &mut out);
+        assert_eq!(out, [2, 0]);
     }
 
     #[test]

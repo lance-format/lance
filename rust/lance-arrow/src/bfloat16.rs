@@ -278,20 +278,12 @@ impl FloatArray<BFloat16Type> for FixedSizeBinaryArray {
 
     /// Returns the underlying `bf16` values as a borrowed slice.
     ///
-    /// # Preconditions
+    /// # Panics
     ///
-    /// - `value_length()` must be 2 (the `FixedSizeBinary(2)` storage shape
-    ///   used by [`BFloat16Array`]). Asserted at entry.
-    /// - The value buffer must be at least 2-byte aligned. Lance's in-tree
-    ///   constructors always satisfy this: value buffers are built either via
-    ///   `MutableBuffer` (aligned to arrow-buffer's `ALIGNMENT` constant, ≥32
-    ///   bytes) or via `Buffer::from_vec::<u16>` (aligned to `align_of::<u16>()`
-    ///   == 2); both meet `bf16`'s 2-byte requirement. Externally-built
-    ///   `FixedSizeBinaryArray`s arriving via FFI, IPC, or
-    ///   `Buffer::from_custom_allocation` are not required by arrow-rs to be
-    ///   aligned beyond a single byte; passing one to this method violates the
-    ///   precondition. A `debug_assert` below catches such inputs in debug and
-    ///   test builds.
+    /// Panics if `value_length()` is not 2 or the value buffer is not at least
+    /// 2-byte aligned, even for an empty array. Arrow's fixed-size binary
+    /// storage only requires byte alignment, so both conditions are checked
+    /// before constructing the typed slice.
     ///
     /// # Endianness
     ///
@@ -304,7 +296,7 @@ impl FloatArray<BFloat16Type> for FixedSizeBinaryArray {
             2,
             "BFloat16 arrays must use FixedSizeBinary(2) storage"
         );
-        debug_assert_eq!(
+        assert_eq!(
             (self.value_data().as_ptr() as usize) % std::mem::align_of::<bf16>(),
             0,
             "BFloat16 value buffer must be at least 2-byte aligned"
@@ -320,17 +312,9 @@ impl FloatArray<BFloat16Type> for FixedSizeBinaryArray {
         // - `bf16` is `#[repr(transparent)]` over `u16` (size 2, alignment 2);
         //   every `u16` bit pattern is a valid `bf16`, so any byte content
         //   yields a defined value — never UB.
-        // - Alignment is the caller's responsibility per the precondition
-        //   documented above. The `debug_assert_eq!` immediately preceding this
-        //   block catches violations in debug and test builds only — release
-        //   builds rely on callers honoring the precondition. arrow-rs
-        //   declares `FixedSizeBinary(n)`'s
-        //   `BufferSpec::FixedWidth { alignment: align_of::<u8>() == 1 }`
-        //   (arrow-data `data.rs`), so arrow-rs alone does not guarantee
-        //   2-byte alignment. Lance's in-tree construction paths build value
-        //   buffers via `MutableBuffer` (arrow-buffer `ALIGNMENT` constant,
-        //   ≥32 bytes) or `Buffer::from_vec::<u16>` (2-byte aligned), both of
-        //   which satisfy `bf16`'s 2-byte requirement.
+        // - The alignment assertion above is enabled in all build profiles,
+        //   including for empty buffers, since `from_raw_parts` requires an
+        //   aligned pointer even for a zero-length slice.
         // - The returned slice borrows from `self`; the underlying ref-counted,
         //   immutable Arrow buffer cannot be mutated or freed for the slice's
         //   lifetime.
@@ -350,6 +334,21 @@ impl FloatArray<BFloat16Type> for FixedSizeBinaryArray {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[case::nonempty(0, 2)]
+    #[case::sliced(1, 1)]
+    #[case::empty(1, 0)]
+    #[should_panic(expected = "BFloat16 value buffer must be at least 2-byte aligned")]
+    fn test_as_slice_rejects_unaligned_buffer(#[case] offset: usize, #[case] len: usize) {
+        let backing = Buffer::from_vec(vec![0_u8; 6]);
+        let byte_offset = usize::from((backing.as_ptr() as usize).is_multiple_of(2));
+        let values = backing.slice_with_length(byte_offset, 4);
+        let array = FixedSizeBinaryArray::new(2, values, None).slice(offset, len);
+        assert_eq!(array.value_data().as_ptr() as usize % 2, 1);
+
+        let _ = <FixedSizeBinaryArray as FloatArray<BFloat16Type>>::as_slice(&array);
+    }
 
     #[test]
     fn test_basics() {
@@ -384,6 +383,15 @@ mod tests {
 
         let arrow_array = array.into_inner();
         assert_eq!(arrow_array.as_slice(), values.as_slice());
+
+        let sliced = arrow_array.slice(1, 1);
+        let sliced_values = sliced.as_slice();
+        assert_eq!(sliced_values, &values[1..2]);
+        assert_eq!(
+            sliced_values.as_ptr().cast::<u8>(),
+            sliced.value_data().as_ptr()
+        );
+        assert!(arrow_array.slice(1, 0).as_slice().is_empty());
     }
 
     #[test]

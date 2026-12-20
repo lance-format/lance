@@ -17,11 +17,17 @@ import org.lance.index.IndexOptions;
 import org.lance.index.IndexParams;
 import org.lance.index.IndexType;
 import org.lance.index.scalar.ScalarIndexParams;
+import org.lance.memwal.CompactedSsTable;
+import org.lance.memwal.InitializeMemWalParams;
+import org.lance.merge.MergeInsertAnalysis;
 import org.lance.merge.MergeInsertParams;
 import org.lance.merge.MergeInsertResult;
+import org.lance.merge.UncommittedMergeInsertResult;
+import org.lance.operation.Update;
 
 import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.c.Data;
+import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.VarCharVector;
@@ -31,6 +37,7 @@ import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.apache.arrow.vector.ipc.ArrowStreamWriter;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
@@ -40,9 +47,11 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.Arrays;
@@ -286,6 +295,257 @@ public class MergeInsertTest {
 
         Assertions.assertEquals("{3=Person 3, 4=Person 4}", readAll(result.dataset()).toString());
       }
+    }
+  }
+
+  @Test
+  public void testUncommittedMergeInsertPublishesOnCommit() throws Exception {
+    String path = dataset.uri();
+    long originalVersion = dataset.version();
+    try (VectorSchemaRoot source = buildSource(testDataset.getSchema(), allocator);
+        ArrowArrayStream stream = convertToStream(source, allocator);
+        UncommittedMergeInsertResult result =
+            dataset.mergeInsertUncommitted(new MergeInsertParams(List.of("id")), stream);
+        Dataset beforeCommit = Dataset.open(path, allocator)) {
+      Assertions.assertSame(dataset, result.getDataset());
+      Assertions.assertEquals(originalVersion, result.getTransaction().readVersion());
+      Assertions.assertEquals(3, result.getStats().numInsertedRows());
+      Assertions.assertEquals(0, result.getStats().numUpdatedRows());
+      Assertions.assertEquals(0, result.getStats().numDeletedRows());
+      Assertions.assertEquals(1, result.getStats().numAttempts());
+      Assertions.assertTrue(result.getStats().bytesWritten() > 0);
+      Assertions.assertTrue(result.getStats().numFilesWritten() > 0);
+      Assertions.assertEquals(originalVersion, beforeCommit.version());
+      Assertions.assertEquals(5, beforeCommit.countRows());
+
+      try (Dataset committed = new CommitBuilder(result.dataset()).execute(result.transaction());
+          Dataset reopened = Dataset.open(path, allocator)) {
+        Assertions.assertEquals(originalVersion + 1, committed.version());
+        Assertions.assertEquals(committed.version(), reopened.version());
+        Assertions.assertEquals(8, reopened.countRows());
+        Assertions.assertEquals(
+            Map.of(
+                0,
+                "Person 0",
+                1,
+                "Person 1",
+                2,
+                "Person 2",
+                3,
+                "Person 3",
+                4,
+                "Person 4",
+                7,
+                "Source 7",
+                8,
+                "Source 8",
+                9,
+                "Source 9"),
+            readAll(reopened));
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testUncommittedMergeInsertSameFragmentConflicts(boolean commitByUri)
+      throws Exception {
+    String path = tempDir.resolve("same-fragment").toString();
+    MergeInsertParams params =
+        new MergeInsertParams(List.of("id"))
+            .withMatchedUpdateAll()
+            .withNotMatched(MergeInsertParams.WhenNotMatched.DoNothing)
+            .withWriteMode(MergeInsertParams.MergeWriteMode.RewriteRows);
+    try (Dataset target = writePreparedMergeTarget(path, testDataset.getSchema());
+        UncommittedMergeInsertResult first = prepareMerge(target, params, 0, "First");
+        UncommittedMergeInsertResult disjoint = prepareMerge(target, params, 1, "Disjoint");
+        UncommittedMergeInsertResult overlapping = prepareMerge(target, params, 1, "Overlapping")) {
+      List<Fragment> fragments = target.getFragments();
+      Assertions.assertEquals(2, fragments.size());
+      FragmentMetadata originalFragment = fragments.get(0).metadata();
+      Long metadataSize = originalFragment.getFiles().get(0).getFileMetadataSizeBytes();
+      Assertions.assertNotNull(metadataSize);
+      Assertions.assertEquals(1, first.stats().numUpdatedRows());
+      Assertions.assertEquals(1, disjoint.stats().numUpdatedRows());
+      Assertions.assertEquals(1, overlapping.stats().numUpdatedRows());
+      Assertions.assertEquals(target.version(), disjoint.transaction().readVersion());
+      CommitBuilder builder =
+          commitByUri ? new CommitBuilder(path, allocator) : new CommitBuilder(target);
+      try (Dataset committedFirst = builder.execute(first);
+          Dataset committedDisjoint = builder.execute(disjoint.transaction())) {
+        Assertions.assertEquals(committedFirst.version() + 1, committedDisjoint.version());
+        RuntimeException conflict =
+            Assertions.assertThrows(
+                RuntimeException.class, () -> builder.execute(overlapping).close());
+        Assertions.assertTrue(
+            conflict.getMessage().contains("both modified rows at addresses"),
+            conflict.getMessage());
+
+        try (Dataset reopened = Dataset.open(path, allocator)) {
+          Assertions.assertEquals(committedDisjoint.version(), reopened.version());
+          Assertions.assertEquals(
+              metadataSize,
+              reopened
+                  .getFragment(originalFragment.getId())
+                  .metadata()
+                  .getFiles()
+                  .get(0)
+                  .getFileMetadataSizeBytes());
+          Assertions.assertEquals(5, reopened.countRows());
+          Assertions.assertEquals(
+              Map.of(0, "First", 1, "Disjoint", 2, "Person 2", 3, "Person 3", 4, "Person 4"),
+              readAll(reopened));
+        }
+      }
+    }
+  }
+
+  @Test
+  public void testUncommittedMergeInsertMatchedDelete() throws Exception {
+    String path = dataset.uri();
+    long originalVersion = dataset.version();
+    Schema keys = new Schema(List.of(dataset.getSchema().findField("id")));
+    MergeInsertParams params =
+        new MergeInsertParams(List.of("id"))
+            .withMatchedDelete()
+            .withNotMatched(MergeInsertParams.WhenNotMatched.DoNothing);
+    try (VectorSchemaRoot source = VectorSchemaRoot.create(keys, allocator)) {
+      source.allocateNew();
+      IntVector ids = (IntVector) source.getVector("id");
+      ids.setSafe(0, 2);
+      ids.setSafe(1, 7);
+      source.setRowCount(2);
+      try (ArrowArrayStream stream = convertToStream(source, allocator);
+          UncommittedMergeInsertResult result = dataset.mergeInsertUncommitted(params, stream)) {
+        Assertions.assertEquals(1, result.stats().numDeletedRows());
+        Assertions.assertEquals(originalVersion, dataset.latestVersion());
+        try (Dataset committed = dataset.commitTransaction(result.transaction());
+            Dataset reopened = Dataset.open(path, allocator)) {
+          Assertions.assertEquals(originalVersion + 1, committed.version());
+          Assertions.assertEquals(committed.version(), reopened.version());
+          Assertions.assertEquals(
+              Map.of(0, "Person 0", 1, "Person 1", 3, "Person 3", 4, "Person 4"),
+              readAll(reopened));
+        }
+      }
+    }
+  }
+
+  @Test
+  public void testUncommittedMergeInsertPrimaryKeyConflict() throws Exception {
+    String path = tempDir.resolve("primary-key-conflict").toString();
+    MergeInsertParams params = new MergeInsertParams(List.of("id")).withMatchedUpdateAll();
+    try (Dataset target = writePreparedMergeTarget(path, primaryKeySchema());
+        UncommittedMergeInsertResult first = prepareMerge(target, params, 100, "First insert");
+        UncommittedMergeInsertResult second = prepareMerge(target, params, 100, "Second insert");
+        Dataset committed = target.commitTransaction(first.transaction())) {
+      Update update = Assertions.assertInstanceOf(Update.class, second.transaction().operation());
+      Assertions.assertTrue(update.getInsertedRowsFilter().isPresent());
+      RuntimeException conflict =
+          Assertions.assertThrows(
+              RuntimeException.class,
+              () -> new CommitBuilder(committed).execute(second.transaction()).close());
+      Assertions.assertTrue(
+          conflict.getMessage().contains("Retryable commit conflict"), conflict.getMessage());
+      try (Dataset reopened = Dataset.open(path, allocator)) {
+        Assertions.assertEquals(committed.version(), reopened.version());
+        Assertions.assertEquals(1, reopened.countRows("id = 100"));
+        Assertions.assertEquals("First insert", readAll(reopened).get(100));
+      }
+    }
+  }
+
+  @Test
+  public void testUncommittedMergeInsertPreservesMemWalCompaction() throws Exception {
+    String path = tempDir.resolve("memwal-compaction").toString();
+    String shardId = UUID.randomUUID().toString();
+    try (Dataset target = writePreparedMergeTarget(path, primaryKeySchema())) {
+      target.initializeMemWal(new InitializeMemWalParams().withUnsharded());
+      String dirId = target.memWalIndexDetails().orElseThrow().dirId();
+      MergeInsertParams params =
+          new MergeInsertParams(List.of("id"))
+              .withMatchedUpdateAll()
+              .markSstablesAsCompacted(dirId, List.of(new CompactedSsTable(shardId, 7)));
+      try (UncommittedMergeInsertResult result = prepareMerge(target, params, 100, "Compacted");
+          Dataset committed = new CommitBuilder(target).execute(result);
+          Dataset reopened = Dataset.open(path, allocator);
+          Transaction persisted = reopened.readTransaction().orElseThrow()) {
+        Assertions.assertEquals(committed.version(), reopened.version());
+        Assertions.assertEquals("Compacted", readAll(reopened).get(100));
+        Update update = Assertions.assertInstanceOf(Update.class, persisted.operation());
+        Assertions.assertTrue(update.getInsertedRowsFilter().isPresent());
+        Assertions.assertEquals(Optional.of(dirId), update.getMemWalDirId());
+        Assertions.assertEquals(1, update.getCompactedSstables().size());
+        CompactedSsTable compacted = update.getCompactedSstables().get(0);
+        Assertions.assertEquals(shardId, compacted.getShardId());
+        Assertions.assertEquals(7, compacted.getGeneration());
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+  public void testUncommittedMergeInsertAllocatorLifetime(
+      boolean callerOwnsAllocator, boolean useCommitBuilder) throws Exception {
+    String path = dataset.uri();
+    MergeInsertParams params =
+        new MergeInsertParams(List.of("id"))
+            .withMatchedUpdateAll()
+            .withNotMatched(MergeInsertParams.WhenNotMatched.DoNothing);
+    try (Dataset source = callerOwnsAllocator ? Dataset.open(path, allocator) : Dataset.open(path);
+        UncommittedMergeInsertResult result = prepareMerge(source, params, 0, "Updated");
+        Dataset committed =
+            useCommitBuilder
+                ? new CommitBuilder(source).execute(result.transaction())
+                : source.commitTransaction(result)) {
+      BufferAllocator committedAllocator = committed.allocator();
+      source.close();
+      Assertions.assertEquals("Updated", readAll(committed).get(0));
+      committed.close();
+      if (callerOwnsAllocator) {
+        Assertions.assertSame(allocator, committedAllocator);
+        allocator.assertOpen();
+      } else {
+        Assertions.assertThrows(IllegalStateException.class, committedAllocator::assertOpen);
+      }
+    }
+  }
+
+  private Dataset writePreparedMergeTarget(String path, Schema schema) throws Exception {
+    try (VectorSchemaRoot root =
+            buildSourceFrom(
+                schema,
+                allocator,
+                List.of(0, 1, 2, 3, 4),
+                List.of("Person 0", "Person 1", "Person 2", "Person 3", "Person 4"));
+        ArrowArrayStream stream = convertToStream(root, allocator)) {
+      return Dataset.write().allocator(allocator).stream(stream)
+          .uri(path)
+          .maxRowsPerFile(3)
+          .execute();
+    }
+  }
+
+  private Schema primaryKeySchema() {
+    return new Schema(
+        List.of(
+            new Field(
+                "id",
+                new FieldType(
+                    false,
+                    new ArrowType.Int(32, true),
+                    null,
+                    Map.of("lance-schema:unenforced-primary-key", "true")),
+                null),
+            testDataset.getSchema().findField("name")));
+  }
+
+  private UncommittedMergeInsertResult prepareMerge(
+      Dataset target, MergeInsertParams params, int id, String name) throws Exception {
+    try (VectorSchemaRoot source =
+            buildSourceFrom(target.getSchema(), allocator, List.of(id), List.of(name));
+        ArrowArrayStream stream = convertToStream(source, allocator)) {
+      return target.mergeInsertUncommitted(params, stream);
     }
   }
 
@@ -689,8 +949,10 @@ public class MergeInsertTest {
     }
   }
 
+  // One of three rows in each fragment matches, so Auto moves whole rows on the
+  // indexed partial-schema path, just as RewriteRows does.
   @ParameterizedTest
-  @CsvSource({"Auto, 2", "RewriteRows, 3"})
+  @CsvSource({"Auto, 3", "RewriteRows, 3"})
   public void testWriteModeOnIndexedPartialUpdate(
       MergeInsertParams.MergeWriteMode writeMode, int expectedFragments) throws Exception {
     try (Dataset wideDataset = createWideDataset()) {
@@ -759,6 +1021,110 @@ public class MergeInsertTest {
             e.getMessage().contains("RewriteColumns cannot express"),
             "expected the RewriteColumns rejection, got: " + e.getMessage());
       }
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testAnalyzeMergeInsert(boolean indexed) throws Exception {
+    try (Dataset wide = createWideDataset()) {
+      if (indexed) {
+        createIdIndex(wide);
+      }
+      long version = wide.version();
+      String before = readWide(wide).toString();
+      try (VectorSchemaRoot source = buildPartialSource(1, 4);
+          ArrowArrayStream stream = convertToStream(source, allocator)) {
+        MergeInsertAnalysis report =
+            wide.analyzeMergeInsert(
+                new MergeInsertParams(Collections.singletonList("id"))
+                    .withMatchedUpdateAll()
+                    .withNotMatched(MergeInsertParams.WhenNotMatched.DoNothing)
+                    .withWriteMode(MergeInsertParams.MergeWriteMode.RewriteColumns),
+                stream);
+        Assertions.assertEquals(
+            MergeInsertAnalysis.Outcome.COMPLETE, report.getExecution().getOutcome());
+        Assertions.assertEquals(Optional.of(indexed), report.getIndexUsed());
+        Assertions.assertEquals(indexed ? 1 : 0, report.getJoinIndexSegments().getAsLong());
+        Assertions.assertEquals(
+            MergeInsertAnalysis.WriteMode.REWRITE_COLUMNS, report.getWriteMode());
+        Assertions.assertEquals(2, report.getStats().get().getNumUpdatedRows());
+        Assertions.assertEquals(2, report.getFragmentsTouched().getAsLong());
+        Assertions.assertTrue(report.getReplaySpills().getBytesWritten().getAsLong() > 0);
+        Assertions.assertTrue(report.getReplaySpills().getBytesRead().getAsLong() > 0);
+        Assertions.assertFalse(report.getScratchSpills().isPresent());
+        Assertions.assertTrue(
+            report.getSubplans().stream()
+                .anyMatch(plan -> plan.getPurpose().equals("fragment_update_sort")));
+        Assertions.assertTrue(report.getJoinDurationNs().isPresent());
+        MergeInsertAnalysis decoded = new MergeInsertAnalysis(report.toBytes());
+        Assertions.assertEquals(report.getOperationId(), decoded.getOperationId());
+        Assertions.assertEquals(
+            report.getReplaySpills().getBytesWritten(),
+            decoded.getReplaySpills().getBytesWritten());
+      }
+      try (VectorSchemaRoot source = buildPartialSource(100);
+          ArrowArrayStream stream = convertToStream(source, allocator)) {
+        MergeInsertAnalysis insertReport =
+            wide.analyzeMergeInsert(
+                new MergeInsertParams(Collections.singletonList("id")).withMatchedDoNothing(),
+                stream);
+        Assertions.assertEquals(
+            MergeInsertAnalysis.Outcome.COMPLETE, insertReport.getExecution().getOutcome());
+        Assertions.assertEquals(Optional.of(indexed), insertReport.getIndexUsed());
+        Assertions.assertEquals(indexed ? 1 : 0, insertReport.getJoinIndexSegments().getAsLong());
+        Assertions.assertEquals(
+            MergeInsertAnalysis.WriteMode.REWRITE_ROWS, insertReport.getWriteMode());
+        Assertions.assertEquals(0, insertReport.getStats().get().getNumUpdatedRows());
+        Assertions.assertEquals(1, insertReport.getStats().get().getNumInsertedRows());
+        Assertions.assertEquals(0, insertReport.getFragmentsTouched().getAsLong());
+      }
+      Assertions.assertEquals(version, wide.version());
+      Assertions.assertEquals(before, readWide(wide).toString());
+    }
+  }
+
+  @Test
+  public void testAnalyzeMergeInsertSourceFailure() throws Exception {
+    try (Dataset wide = createWideDataset();
+        ArrowReader reader =
+            new ArrowReader(allocator) {
+              @Override
+              protected Schema readSchema() {
+                return PARTIAL_SOURCE_SCHEMA;
+              }
+
+              @Override
+              public boolean loadNextBatch() throws IOException {
+                throw new IOException("analysis source failed");
+              }
+
+              @Override
+              public long bytesRead() {
+                return 0;
+              }
+
+              @Override
+              protected void closeReadSource() {}
+            };
+        ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator)) {
+      long version = wide.version();
+      String before = readWide(wide).toString();
+      Data.exportArrayStream(allocator, reader, stream);
+      MergeInsertAnalysis report =
+          wide.analyzeMergeInsert(
+              new MergeInsertParams(Collections.singletonList("id"))
+                  .withMatchedUpdateAll()
+                  .withNotMatched(MergeInsertParams.WhenNotMatched.DoNothing),
+              stream);
+      Assertions.assertEquals(
+          MergeInsertAnalysis.Outcome.FAILED, report.getExecution().getOutcome());
+      Assertions.assertTrue(
+          report.getExecution().getError().get().contains("analysis source failed"));
+      Assertions.assertFalse(report.getStats().isPresent());
+      Assertions.assertFalse(report.getFragmentsTouched().isPresent());
+      Assertions.assertEquals(version, wide.version());
+      Assertions.assertEquals(before, readWide(wide).toString());
     }
   }
 

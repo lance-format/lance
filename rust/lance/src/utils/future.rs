@@ -16,6 +16,11 @@ use tracing::Instrument;
 pub struct SharedPrerequisite<T: Clone>(Arc<AsyncCell<std::result::Result<T, String>>>);
 
 impl<T: Clone> SharedPrerequisite<T> {
+    /// Returns `true` if the background task has already completed (successfully or with an error).
+    pub fn is_ready(&self) -> bool {
+        self.0.is_set()
+    }
+
     /// Synchronously get a cloned copy of the cached output
     ///
     /// Must be called after a call to `wait_ready`
@@ -47,7 +52,7 @@ impl<T: Clone> SharedPrerequisite<T> {
     {
         let cell = AsyncCell::<std::result::Result<T, String>>::shared();
         let dst = cell.clone();
-        tokio::spawn(
+        lance_core::utils::tokio::spawn(
             (async move {
                 let res = future.await;
                 dst.set(res.map_err(|err| err.to_string()));

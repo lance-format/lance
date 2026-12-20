@@ -100,9 +100,13 @@ impl DeletionVector {
     pub fn to_sorted_iter<'a>(&'a self) -> Box<dyn Iterator<Item = u32> + Send + 'a> {
         match self {
             Self::NoDeletions => Box::new(std::iter::empty()),
-            // We have to make a clone when we're using a set
-            // but sets should be relatively small.
-            Self::Set(_) => self.clone().into_sorted_iter(),
+            Self::Set(set) => {
+                // Only the offsets need copying, not the hash table. They are
+                // unique integers, so stable sorting adds no ordering guarantee.
+                let mut values = Vec::from_iter(set.iter().copied());
+                values.sort_unstable();
+                Box::new(values.into_iter())
+            }
             Self::Bitmap(bitmap) => Box::new(bitmap.iter()),
         }
     }
@@ -135,7 +139,9 @@ impl DeletionVector {
                 let mut base = 0;
                 for range in ranges {
                     for deleted in bitmap.range(range.clone()) {
-                        mask.delete(base + deleted - range.start);
+                        // Subtract first so high fragment offsets cannot overflow
+                        // before being translated to positions in this batch.
+                        mask.delete(base + (deleted - range.start));
                     }
                     base += range.end - range.start;
                 }
@@ -147,7 +153,7 @@ impl DeletionVector {
                 let mut base = 0;
                 for range in ranges {
                     for deleted in set.iter().copied().filter(|offset| range.contains(offset)) {
-                        mask.delete(base + deleted - range.start);
+                        mask.delete(base + (deleted - range.start));
                     }
                     base += range.end - range.start;
                 }
@@ -494,7 +500,17 @@ mod test {
 
     #[rstest]
     #[case::no_deletions(DeletionVector::NoDeletions, vec![])]
+    #[case::empty_set(set_dv([]), vec![])]
+    #[case::singleton_set(set_dv([u32::MAX]), vec![u32::MAX])]
     #[case::set(set_dv([3, 1, 2]), vec![1, 2, 3])]
+    #[case::set_duplicates_and_boundaries(
+        set_dv([u32::MAX, 0, 65536, u32::MAX, 0]),
+        vec![0, 65536, u32::MAX]
+    )]
+    #[case::set_near_bitmap_threshold(
+        set_dv((0..4999).rev()),
+        (0..4999).collect()
+    )]
     #[case::bitmap(bitmap_dv([30, 10, 20]), vec![10, 20, 30])]
     fn test_iterators(#[case] dv: DeletionVector, #[case] expected: Vec<u32>) {
         // Test iter()
@@ -585,6 +601,21 @@ mod test {
     // More deleted rows than the batch holds, so the per-row probe is used instead.
     #[case::set_probed(set_dv([0, 1, 2, 3, 4, 5, 6, 7]), vec![2..5], 3)]
     #[case::bitmap(bitmap_dv([2, 5, 11]), vec![0..8, 10..14], 12)]
+    #[case::set_walked_high_offsets(
+        set_dv([u32::MAX - 1]),
+        vec![0..2, u32::MAX - 2..u32::MAX],
+        4
+    )]
+    #[case::set_probed_high_offsets(
+        set_dv([0, 1, u32::MAX - 1]),
+        vec![0..2, u32::MAX - 2..u32::MAX],
+        4
+    )]
+    #[case::bitmap_high_offsets(
+        bitmap_dv([u32::MAX - 1]),
+        vec![0..2, u32::MAX - 2..u32::MAX],
+        4
+    )]
     fn test_build_keep_mask_matches_build_predicate(
         #[case] dv: DeletionVector,
         #[case] ranges: Vec<Range<u32>>,

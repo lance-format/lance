@@ -20,6 +20,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field};
 use lance_arrow::FixedSizeListArrayExt;
+use lance_core::utils::cpu::{Dispatch, Kernel};
 use lance_core::{Error, Result};
 use lance_linalg::distance::{DistanceType, dot_u8::dot_u8_u64};
 
@@ -40,6 +41,7 @@ const CODE_NORM: &str = "__pairwise_rq_code_norm";
 const CENTER_DOT: &str = "__pairwise_rq_center_dot";
 
 /// Partition-local RQ code scoring.
+#[derive(Debug)]
 pub struct RQPairScorer {
     dim: usize,
     bits: u8,
@@ -311,27 +313,84 @@ fn aligned<T: ArrowPrimitiveType>(values: &[T::Native]) -> PrimitiveArray<T> {
 /// Writes `Σ ōa·ōb` of one anchor row against consecutive candidate rows.
 /// Every backend computes the same exact integer and rounds it to f32 once,
 /// so all backends agree bit for bit.
-type SignDotsFn = fn(anchor: &[u64], candidates: &[u64], dim: usize, out: &mut [f32]);
+type SignDotsFn = unsafe fn(anchor: &[u64], candidates: &[u64], dim: usize, out: &mut [f32]);
 /// [`SignDotsFn`] for one integer code per dimension, given the staged code
 /// sums of the anchor and of each candidate, and `bias = 2^bits − 1`.
-type CodeDotsFn<T> =
-    fn(anchor: &[T], candidates: &[T], anchor_sum: u64, sums: &[u64], bias: i64, out: &mut [f32]);
+type CodeDotsFn<T> = unsafe fn(
+    anchor: &[T],
+    candidates: &[T],
+    anchor_sum: u64,
+    sums: &[u64],
+    bias: i64,
+    out: &mut [f32],
+);
+
+lance_core::dispatch! {
+    static SIGN_DOTS: Dispatch<SignDotsFn> = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            &[x86::SIGN_DOTS_AVX512_VPOPCNTDQ, SIGN_DOTS_PORTABLE]
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            &[aarch64::SIGN_DOTS_NEON, SIGN_DOTS_PORTABLE]
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            &[SIGN_DOTS_PORTABLE]
+        }
+    };
+}
+
+lance_core::dispatch! {
+    static U8_DOTS: Dispatch<CodeDotsFn<u8>> = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            &[x86::U8_DOTS_AVX512_VNNI, U8_DOTS_PORTABLE]
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            &[aarch64::U8_DOTS_NEON_DOTPROD, U8_DOTS_PORTABLE]
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            &[U8_DOTS_PORTABLE]
+        }
+    };
+}
+
+lance_core::dispatch! {
+    static U16_DOTS: Dispatch<CodeDotsFn<u16>> = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            &[x86::U16_DOTS_AVX512_VNNI, U16_DOTS_PORTABLE]
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            &[aarch64::U16_DOTS_NEON, U16_DOTS_PORTABLE]
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            &[U16_DOTS_PORTABLE]
+        }
+    };
+}
 
 enum RQCodes<'a> {
     Signs {
         anchor: &'a [u64],
         candidates: &'a [u64],
-        dots: SignDotsFn,
+        dots: Kernel<SignDotsFn>,
     },
     U8 {
         anchor: &'a [u8],
         candidates: &'a [u8],
-        dots: CodeDotsFn<u8>,
+        dots: Kernel<CodeDotsFn<u8>>,
     },
     U16 {
         anchor: &'a [u16],
         candidates: &'a [u16],
-        dots: CodeDotsFn<u16>,
+        dots: Kernel<CodeDotsFn<u16>>,
     },
 }
 
@@ -348,17 +407,20 @@ impl<'a> RQCodes<'a> {
             1 => Self::Signs {
                 anchor: list_values::<UInt64Type>(anchor, CODES)?,
                 candidates: list_values::<UInt64Type>(candidates, CODES)?,
-                dots: select_sign_dots(simd),
+                dots: select(&SIGN_DOTS, simd),
             },
             2..=8 => Self::U8 {
                 anchor: list_values::<UInt8Type>(anchor, CODES)?,
                 candidates: list_values::<UInt8Type>(candidates, CODES)?,
-                dots: select_u8_dots(simd && centered_fits_i32(scorer.dim, scorer.bits)),
+                dots: select(&U8_DOTS, simd && centered_fits_i32(scorer.dim, scorer.bits)),
             },
             _ => Self::U16 {
                 anchor: list_values::<UInt16Type>(anchor, CODES)?,
                 candidates: list_values::<UInt16Type>(candidates, CODES)?,
-                dots: select_u16_dots(simd && centered_fits_i32(scorer.dim, scorer.bits)),
+                dots: select(
+                    &U16_DOTS,
+                    simd && centered_fits_i32(scorer.dim, scorer.bits),
+                ),
             },
         })
     }
@@ -373,51 +435,28 @@ fn centered_fits_i32(dim: usize, bits: u8) -> bool {
         .is_some_and(|bound| bound <= i32::MAX as u64)
 }
 
-fn select_sign_dots(simd: bool) -> SignDotsFn {
-    #[cfg(target_arch = "x86_64")]
-    if simd && *x86::HAS_AVX512_POPCNT {
-        // SAFETY: the required CPU features were detected.
-        return |anchor, candidates, dim, out| unsafe {
-            x86::sign_dots(anchor, candidates, dim, out)
-        };
+/// The best kernel of `dispatch`, or with `simd = false` its portable one.
+fn select<F: Copy>(dispatch: &Dispatch<F>, simd: bool) -> Kernel<F> {
+    if simd {
+        dispatch.get()
+    } else {
+        dispatch.fallback()
     }
-    let _ = simd;
-    sign_dots_scalar
 }
 
-fn select_u8_dots(simd: bool) -> CodeDotsFn<u8> {
-    #[cfg(target_arch = "x86_64")]
-    if simd && *x86::HAS_AVX512_VNNI {
-        // SAFETY: the required CPU features were detected.
-        return |anchor, candidates, anchor_sum, sums, bias, out| unsafe {
-            x86::u8_dots(anchor, candidates, anchor_sum, sums, bias, out)
-        };
-    }
-    let _ = simd;
-    u8_dots_scalar
-}
-
-fn select_u16_dots(simd: bool) -> CodeDotsFn<u16> {
-    #[cfg(target_arch = "x86_64")]
-    if simd && *x86::HAS_AVX512_VNNI {
-        // SAFETY: the required CPU features were detected.
-        return |anchor, candidates, anchor_sum, sums, bias, out| unsafe {
-            x86::u16_dots(anchor, candidates, anchor_sum, sums, bias, out)
-        };
-    }
-    let _ = simd;
-    u16_dots_scalar
-}
-
-/// Sign codes center to `±1/2`: `Σ ōa·ōb = (dim − 2·popcount(a ⊕ b)) / 4`.
-fn sign_dots_scalar(anchor: &[u64], candidates: &[u64], dim: usize, out: &mut [f32]) {
-    for (out, y) in out.iter_mut().zip(candidates.chunks_exact(anchor.len())) {
-        let differences: u32 = anchor
-            .iter()
-            .zip(y)
-            .map(|(x, y)| (x ^ y).count_ones())
-            .sum();
-        *out = (dim as f32 - 2.0 * differences as f32) * 0.25;
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(SIGN_DOTS_PORTABLE: SignDotsFn)]
+    /// Sign codes center to `±1/2`: `Σ ōa·ōb = (dim − 2·popcount(a ⊕ b)) / 4`.
+    fn sign_dots_scalar(anchor: &[u64], candidates: &[u64], dim: usize, out: &mut [f32]) {
+        for (out, y) in out.iter_mut().zip(candidates.chunks_exact(anchor.len())) {
+            let differences: u32 = anchor
+                .iter()
+                .zip(y)
+                .map(|(x, y)| (x ^ y).count_ones())
+                .sum();
+            *out = (dim as f32 - 2.0 * differences as f32) * 0.25;
+        }
     }
 }
 
@@ -429,36 +468,44 @@ fn centered_from_product(product: u64, sums: u64, dim: usize, bias: i64) -> f32 
     centered as f32 * 0.25
 }
 
-fn u8_dots_scalar(
-    anchor: &[u8],
-    candidates: &[u8],
-    anchor_sum: u64,
-    sums: &[u64],
-    bias: i64,
-    out: &mut [f32],
-) {
-    let dim = anchor.len();
-    for ((out, y), &sum) in out.iter_mut().zip(candidates.chunks_exact(dim)).zip(sums) {
-        *out = centered_from_product(dot_u8_u64(anchor, y), anchor_sum + sum, dim, bias);
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(U8_DOTS_PORTABLE: CodeDotsFn<u8>)]
+    fn u8_dots_scalar(
+        anchor: &[u8],
+        candidates: &[u8],
+        anchor_sum: u64,
+        sums: &[u64],
+        bias: i64,
+        out: &mut [f32],
+    ) {
+        let dim = anchor.len();
+        for ((out, y), &sum) in out.iter_mut().zip(candidates.chunks_exact(dim)).zip(sums) {
+            *out = centered_from_product(dot_u8_u64(anchor, y), anchor_sum + sum, dim, bias);
+        }
     }
 }
 
-fn u16_dots_scalar(
-    anchor: &[u16],
-    candidates: &[u16],
-    anchor_sum: u64,
-    sums: &[u64],
-    bias: i64,
-    out: &mut [f32],
-) {
-    let dim = anchor.len();
-    for ((out, y), &sum) in out.iter_mut().zip(candidates.chunks_exact(dim)).zip(sums) {
-        let product = anchor
-            .iter()
-            .zip(y)
-            .map(|(&x, &y)| u64::from(x) * u64::from(y))
-            .sum();
-        *out = centered_from_product(product, anchor_sum + sum, dim, bias);
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(U16_DOTS_PORTABLE: CodeDotsFn<u16>)]
+    fn u16_dots_scalar(
+        anchor: &[u16],
+        candidates: &[u16],
+        anchor_sum: u64,
+        sums: &[u64],
+        bias: i64,
+        out: &mut [f32],
+    ) {
+        let dim = anchor.len();
+        for ((out, y), &sum) in out.iter_mut().zip(candidates.chunks_exact(dim)).zip(sums) {
+            let product = anchor
+                .iter()
+                .zip(y)
+                .map(|(&x, &y)| u64::from(x) * u64::from(y))
+                .sum();
+            *out = centered_from_product(product, anchor_sum + sum, dim, bias);
+        }
     }
 }
 
@@ -471,17 +518,8 @@ fn u16_dots_scalar(
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::arch::x86_64::*;
-    use std::sync::LazyLock;
 
-    pub(super) static HAS_AVX512_VNNI: LazyLock<bool> = LazyLock::new(|| {
-        is_x86_feature_detected!("avx512f")
-            && is_x86_feature_detected!("avx512bw")
-            && is_x86_feature_detected!("avx512vnni")
-    });
-
-    pub(super) static HAS_AVX512_POPCNT: LazyLock<bool> = LazyLock::new(|| {
-        is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512vpopcntdq")
-    });
+    use super::{CodeDotsFn, SignDotsFn};
 
     /// Candidates per group, one accumulator register each.
     const GROUP: usize = 16;
@@ -598,51 +636,51 @@ mod x86 {
         };
     }
 
-    /// `Σ ōa·ōb` for u8 codes. VPDPBUSD takes the candidate as the unsigned
-    /// operand and the anchor biased to `a − 128` as the signed one, so
-    /// `r = Σ b·(a − 128)` and `Σab = r + 128·Σb`.
-    ///
-    /// # Safety
-    /// The CPU supports AVX-512F, AVX-512BW and AVX-512 VNNI.
-    #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
-    pub(super) unsafe fn u8_dots(
-        anchor: &[u8],
-        candidates: &[u8],
-        anchor_sum: u64,
-        sums: &[u64],
-        bias: i64,
-        out: &mut [f32],
-    ) {
-        let dim = anchor.len();
-        let n = out.len();
-        assert!(
-            dim > 0 && candidates.len() >= n * dim && sums.len() >= n,
-            "RQ u8 kernel needs n={n} rows of dim={dim} > 0, got candidates.len()={} and sums.len()={}",
-            candidates.len(),
-            sums.len()
-        );
-        // 4Σab − 2·bias·(Σa + Σb) + dim·bias² = 4r + coef·Σb + offset.
-        let coef = 512 - 2 * bias;
-        let offset = dim as i64 * bias * bias - 2 * bias * anchor_sum as i64;
-        let mut first = 0;
-        while first < n {
-            let m = (n - first).min(GROUP);
-            let rows = &candidates[first * dim..(first + m) * dim];
-            // SAFETY: the caller guarantees this function's CPU features.
-            let acc = unsafe { group_by_width!(m, u8_group(anchor, rows)) };
-            // SAFETY: as above, and `sums` and `out` hold at least
-            // `n - first >= m` values from `first`.
-            unsafe {
-                store_centered(
-                    transpose_sum(&acc),
-                    coef,
-                    offset,
-                    &sums[first..],
-                    group_mask(m),
-                    &mut out[first..],
-                )
-            };
-            first += m;
+    lance_core::target_kernel! {
+        #[target_features("avx512f", "avx512bw", "avx512vnni")]
+        #[candidate(pub(super) U8_DOTS_AVX512_VNNI: CodeDotsFn<u8>)]
+        /// `Σ ōa·ōb` for u8 codes. VPDPBUSD takes the candidate as the unsigned
+        /// operand and the anchor biased to `a − 128` as the signed one, so
+        /// `r = Σ b·(a − 128)` and `Σab = r + 128·Σb`.
+        fn u8_dots(
+            anchor: &[u8],
+            candidates: &[u8],
+            anchor_sum: u64,
+            sums: &[u64],
+            bias: i64,
+            out: &mut [f32],
+        ) {
+            let dim = anchor.len();
+            let n = out.len();
+            assert!(
+                dim > 0 && candidates.len() >= n * dim && sums.len() >= n,
+                "RQ u8 kernel needs n={n} rows of dim={dim} > 0, got candidates.len()={} and sums.len()={}",
+                candidates.len(),
+                sums.len()
+            );
+            // 4Σab − 2·bias·(Σa + Σb) + dim·bias² = 4r + coef·Σb + offset.
+            let coef = 512 - 2 * bias;
+            let offset = dim as i64 * bias * bias - 2 * bias * anchor_sum as i64;
+            let mut first = 0;
+            while first < n {
+                let m = (n - first).min(GROUP);
+                let rows = &candidates[first * dim..(first + m) * dim];
+                // SAFETY: this kernel enables the group function's CPU features.
+                let acc = unsafe { group_by_width!(m, u8_group(anchor, rows)) };
+                // SAFETY: as above, and `sums` and `out` hold at least
+                // `n - first >= m` values from `first`.
+                unsafe {
+                    store_centered(
+                        transpose_sum(&acc),
+                        coef,
+                        offset,
+                        &sums[first..],
+                        group_mask(m),
+                        &mut out[first..],
+                    )
+                };
+                first += m;
+            }
         }
     }
 
@@ -686,49 +724,49 @@ mod x86 {
         acc
     }
 
-    /// `Σ ōa·ōb` for u16 codes below 2^15, which VPDPWSSD multiplies exactly
-    /// as signed words.
-    ///
-    /// # Safety
-    /// The CPU supports AVX-512F, AVX-512BW and AVX-512 VNNI.
-    #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
-    pub(super) unsafe fn u16_dots(
-        anchor: &[u16],
-        candidates: &[u16],
-        anchor_sum: u64,
-        sums: &[u64],
-        bias: i64,
-        out: &mut [f32],
-    ) {
-        let dim = anchor.len();
-        let n = out.len();
-        assert!(
-            dim > 0 && candidates.len() >= n * dim && sums.len() >= n,
-            "RQ u16 kernel needs n={n} rows of dim={dim} > 0, got candidates.len()={} and sums.len()={}",
-            candidates.len(),
-            sums.len()
-        );
-        let coef = -2 * bias;
-        let offset = dim as i64 * bias * bias - 2 * bias * anchor_sum as i64;
-        let mut first = 0;
-        while first < n {
-            let m = (n - first).min(GROUP);
-            let rows = &candidates[first * dim..(first + m) * dim];
-            // SAFETY: the caller guarantees this function's CPU features.
-            let acc = unsafe { group_by_width!(m, u16_group(anchor, rows)) };
-            // SAFETY: as above, and `sums` and `out` hold at least
-            // `n - first >= m` values from `first`.
-            unsafe {
-                store_centered(
-                    transpose_sum(&acc),
-                    coef,
-                    offset,
-                    &sums[first..],
-                    group_mask(m),
-                    &mut out[first..],
-                )
-            };
-            first += m;
+    lance_core::target_kernel! {
+        #[target_features("avx512f", "avx512bw", "avx512vnni")]
+        #[candidate(pub(super) U16_DOTS_AVX512_VNNI: CodeDotsFn<u16>)]
+        /// `Σ ōa·ōb` for u16 codes below 2^15, which VPDPWSSD multiplies exactly
+        /// as signed words.
+        fn u16_dots(
+            anchor: &[u16],
+            candidates: &[u16],
+            anchor_sum: u64,
+            sums: &[u64],
+            bias: i64,
+            out: &mut [f32],
+        ) {
+            let dim = anchor.len();
+            let n = out.len();
+            assert!(
+                dim > 0 && candidates.len() >= n * dim && sums.len() >= n,
+                "RQ u16 kernel needs n={n} rows of dim={dim} > 0, got candidates.len()={} and sums.len()={}",
+                candidates.len(),
+                sums.len()
+            );
+            let coef = -2 * bias;
+            let offset = dim as i64 * bias * bias - 2 * bias * anchor_sum as i64;
+            let mut first = 0;
+            while first < n {
+                let m = (n - first).min(GROUP);
+                let rows = &candidates[first * dim..(first + m) * dim];
+                // SAFETY: this kernel enables the group function's CPU features.
+                let acc = unsafe { group_by_width!(m, u16_group(anchor, rows)) };
+                // SAFETY: as above, and `sums` and `out` hold at least
+                // `n - first >= m` values from `first`.
+                unsafe {
+                    store_centered(
+                        transpose_sum(&acc),
+                        coef,
+                        offset,
+                        &sums[first..],
+                        group_mask(m),
+                        &mut out[first..],
+                    )
+                };
+                first += m;
+            }
         }
     }
 
@@ -771,40 +809,40 @@ mod x86 {
         acc
     }
 
-    /// `(dim − 2·popcount(a ⊕ b)) / 4` for packed sign words.
-    ///
-    /// # Safety
-    /// The CPU supports AVX-512F and AVX-512 VPOPCNTDQ.
-    #[target_feature(enable = "avx512f,avx512vpopcntdq")]
-    pub(super) unsafe fn sign_dots(
-        anchor: &[u64],
-        candidates: &[u64],
-        dim: usize,
-        out: &mut [f32],
-    ) {
-        let words = anchor.len();
-        let n = out.len();
-        assert!(
-            words > 0 && candidates.len() >= n * words,
-            "RQ sign kernel needs n={n} rows of {words} > 0 words (dim={dim}), got candidates.len()={}",
-            candidates.len()
-        );
-        let dim = _mm512_set1_ps(dim as f32);
-        let mut first = 0;
-        while first < n {
-            let m = (n - first).min(GROUP);
-            let rows = &candidates[first * words..(first + m) * words];
-            // SAFETY: the caller guarantees this function's CPU features.
-            let acc = unsafe { group_by_width!(m, sign_group(anchor, rows)) };
-            let differences = _mm512_cvtepi32_ps(transpose_sum(&acc));
-            let values = _mm512_mul_ps(
-                _mm512_sub_ps(dim, _mm512_mul_ps(_mm512_set1_ps(2.0), differences)),
-                _mm512_set1_ps(0.25),
+    lance_core::target_kernel! {
+        #[target_features("avx512f", "avx512vpopcntdq")]
+        #[candidate(pub(super) SIGN_DOTS_AVX512_VPOPCNTDQ: SignDotsFn)]
+        /// `(dim − 2·popcount(a ⊕ b)) / 4` for packed sign words.
+        fn sign_dots(
+            anchor: &[u64],
+            candidates: &[u64],
+            dim: usize,
+            out: &mut [f32],
+        ) {
+            let words = anchor.len();
+            let n = out.len();
+            assert!(
+                words > 0 && candidates.len() >= n * words,
+                "RQ sign kernel needs n={n} rows of {words} > 0 words (dim={dim}), got candidates.len()={}",
+                candidates.len()
             );
-            // SAFETY: the masked store writes only the first `m` lanes, and
-            // `out` holds `n - first >= m` floats from `first`.
-            unsafe { _mm512_mask_storeu_ps(out[first..].as_mut_ptr(), group_mask(m), values) };
-            first += m;
+            let dim = _mm512_set1_ps(dim as f32);
+            let mut first = 0;
+            while first < n {
+                let m = (n - first).min(GROUP);
+                let rows = &candidates[first * words..(first + m) * words];
+                // SAFETY: this kernel enables the group function's CPU features.
+                let acc = unsafe { group_by_width!(m, sign_group(anchor, rows)) };
+                let differences = _mm512_cvtepi32_ps(transpose_sum(&acc));
+                let values = _mm512_mul_ps(
+                    _mm512_sub_ps(dim, _mm512_mul_ps(_mm512_set1_ps(2.0), differences)),
+                    _mm512_set1_ps(0.25),
+                );
+                // SAFETY: the masked store writes only the first `m` lanes, and
+                // `out` holds `n - first >= m` floats from `first`.
+                unsafe { _mm512_mask_storeu_ps(out[first..].as_mut_ptr(), group_mask(m), values) };
+                first += m;
+            }
         }
     }
 
@@ -845,6 +883,341 @@ mod x86 {
             }
         }
         acc
+    }
+}
+
+/// NEON code kernels. They score one anchor row against groups of up to 8
+/// candidate rows so each anchor vector is loaded once per group and step.
+/// For valid `RQPairScorer` inputs, products and popcounts accumulate exactly
+/// without overflow and reuse the portable f32 finalization, so values are
+/// bit-identical to the portable kernels.
+#[cfg(target_arch = "aarch64")]
+mod aarch64 {
+    use std::arch::aarch64::*;
+
+    use super::{CodeDotsFn, SignDotsFn, centered_from_product};
+
+    /// Candidates per group, one accumulator register each.
+    const GROUP: usize = 8;
+
+    /// Each 16-byte XOR+CNT step adds at most 8 per byte lane; 30 steps cap
+    /// each `u8` lane at 240 (`<= u8::MAX`) before folding into `u32`.
+    const SIGN_FLUSH_STEPS: usize = 30;
+
+    /// Each `vdotq_u32` step adds at most `4 * 255 * 255 = 260_100` per `u32`
+    /// lane; 4_096 steps cap each lane at `1_065_369_600` (and even the 4-lane
+    /// sum at `4_261_478_400 <= u32::MAX`) before folding into `u64`.
+    const U8_FLUSH_STEPS: usize = 4_096;
+
+    /// Starts of the `N` rows of width `stride` in a group of
+    /// `rows.len() / stride` candidates, repeating the last row to fill the
+    /// group; lanes past the real candidates are never stored.
+    #[inline]
+    fn group_rows<T, const N: usize>(rows: &[T], stride: usize) -> [*const T; N] {
+        let last = rows.len() / stride - 1;
+        std::array::from_fn(|j| rows[j.min(last) * stride..].as_ptr())
+    }
+
+    macro_rules! group_by_width {
+        ($m:expr, $group:ident($($arg:expr),*)) => {
+            match $m {
+                5..=8 => $group::<8>($($arg),*),
+                _ => $group::<4>($($arg),*),
+            }
+        };
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("neon")]
+        #[candidate(pub(super) SIGN_DOTS_NEON: SignDotsFn)]
+        /// `(dim − 2·popcount(a ⊕ b)) / 4` for packed sign words.
+        fn sign_dots(anchor: &[u64], candidates: &[u64], dim: usize, out: &mut [f32]) {
+            let words = anchor.len();
+            let n = out.len();
+            assert!(
+                words > 0 && candidates.len() >= n * words,
+                "RQ sign kernel needs n={n} rows of {words} > 0 words (dim={dim}), got candidates.len()={}",
+                candidates.len()
+            );
+            let mut first = 0;
+            while first < n {
+                let m = (n - first).min(GROUP);
+                let rows = &candidates[first * words..(first + m) * words];
+                // SAFETY: this kernel enables NEON, and `rows` holds `m` rows
+                // of `words` elements with `m <= out.len() - first`.
+                unsafe {
+                    group_by_width!(m, sign_group(anchor, rows, dim, &mut out[first..first + m]));
+                }
+                first += m;
+            }
+        }
+    }
+
+    /// Computes `SIGN_DOTS_NEON` for one group of `out.len() <= N` candidates.
+    ///
+    /// # Safety
+    /// The CPU supports NEON, `anchor` is non-empty,
+    /// `rows.len() == out.len() * anchor.len()`, and `0 < out.len() <= N`.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn sign_group<const N: usize>(
+        anchor: &[u64],
+        rows: &[u64],
+        dim: usize,
+        out: &mut [f32],
+    ) {
+        let words = anchor.len();
+        let ptrs = group_rows::<u64, N>(rows, words);
+        let x = anchor.as_ptr();
+        let steps = words / 2;
+        let mut acc = [vdupq_n_u32(0); N];
+        let mut step = 0;
+        while step < steps {
+            let end = (step + SIGN_FLUSH_STEPS).min(steps);
+            let mut local = [vdupq_n_u8(0); N];
+            while step < end {
+                let at = step * 2;
+                // SAFETY: `at + 2 <= words`, so 16 bytes are in bounds of the
+                // anchor and every group row; NEON byte loads allow any alignment.
+                unsafe {
+                    let a = vld1q_u8(x.add(at).cast());
+                    for (sum, &row) in local.iter_mut().zip(&ptrs) {
+                        let b = vld1q_u8(row.add(at).cast());
+                        *sum = vaddq_u8(*sum, vcntq_u8(veorq_u8(a, b)));
+                    }
+                }
+                step += 1;
+            }
+            for (total, &chunk) in acc.iter_mut().zip(&local) {
+                *total = vpadalq_u16(*total, vpaddlq_u8(chunk));
+            }
+        }
+        let mut totals = [0u32; N];
+        for (dst, &sum) in totals.iter_mut().zip(&acc) {
+            *dst = vaddvq_u32(sum);
+        }
+        if !words.is_multiple_of(2) {
+            let tail = steps * 2;
+            // SAFETY: `tail == words - 1 < words`, in bounds for anchor and rows.
+            unsafe {
+                let a = *x.add(tail);
+                for (dst, &row) in totals.iter_mut().zip(&ptrs) {
+                    *dst += (a ^ *row.add(tail)).count_ones();
+                }
+            }
+        }
+        let dim_f = dim as f32;
+        for (dst, &differences) in out.iter_mut().zip(&totals) {
+            *dst = (dim_f - 2.0 * differences as f32) * 0.25;
+        }
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("dotprod")]
+        #[candidate(pub(super) U8_DOTS_NEON_DOTPROD: CodeDotsFn<u8>)]
+        /// `Σ ōa·ōb` for u8 codes using unsigned `vdotq_u32` (no bias needed).
+        fn u8_dots(
+            anchor: &[u8],
+            candidates: &[u8],
+            anchor_sum: u64,
+            sums: &[u64],
+            bias: i64,
+            out: &mut [f32],
+        ) {
+            let dim = anchor.len();
+            let n = out.len();
+            assert!(
+                dim > 0 && candidates.len() >= n * dim && sums.len() >= n,
+                "RQ u8 kernel needs n={n} rows of dim={dim} > 0, got candidates.len()={} and sums.len()={}",
+                candidates.len(),
+                sums.len()
+            );
+            let mut first = 0;
+            while first < n {
+                let m = (n - first).min(GROUP);
+                let rows = &candidates[first * dim..(first + m) * dim];
+                // SAFETY: this kernel enables dotprod (which implies NEON), and
+                // `rows`, `sums`, and `out` all hold `m` entries from `first`.
+                unsafe {
+                    group_by_width!(
+                        m,
+                        u8_group(
+                            anchor,
+                            rows,
+                            anchor_sum,
+                            &sums[first..first + m],
+                            bias,
+                            &mut out[first..first + m]
+                        )
+                    );
+                }
+                first += m;
+            }
+        }
+    }
+
+    /// Computes `U8_DOTS_NEON_DOTPROD` for one group of `out.len() <= N` candidates.
+    ///
+    /// # Safety
+    /// The CPU supports dotprod, `anchor` is non-empty,
+    /// `rows.len() == out.len() * anchor.len()`, `sums.len() == out.len()`,
+    /// and `0 < out.len() <= N`.
+    #[inline]
+    #[target_feature(enable = "dotprod")]
+    unsafe fn u8_group<const N: usize>(
+        anchor: &[u8],
+        rows: &[u8],
+        anchor_sum: u64,
+        sums: &[u64],
+        bias: i64,
+        out: &mut [f32],
+    ) {
+        let dim = anchor.len();
+        let ptrs = group_rows::<u8, N>(rows, dim);
+        let x = anchor.as_ptr();
+        let steps = dim / 16;
+        let mut totals = [0u64; N];
+        let mut step = 0;
+        while step < steps {
+            let end = (step + U8_FLUSH_STEPS).min(steps);
+            let mut acc = [vdupq_n_u32(0); N];
+            while step < end {
+                let at = step * 16;
+                // SAFETY: `at + 16 <= dim`, and anchor and every group row hold
+                // `dim` bytes; NEON loads allow any alignment.
+                unsafe {
+                    let a = vld1q_u8(x.add(at));
+                    for (sum, &row) in acc.iter_mut().zip(&ptrs) {
+                        let b = vld1q_u8(row.add(at));
+                        *sum = vdotq_u32(*sum, a, b);
+                    }
+                }
+                step += 1;
+            }
+            for (total, &chunk) in totals.iter_mut().zip(&acc) {
+                *total += vaddlvq_u32(chunk);
+            }
+        }
+        let tail_start = steps * 16;
+        if tail_start < dim {
+            for (total, &row) in totals.iter_mut().zip(&ptrs) {
+                let mut prod = *total;
+                for d in tail_start..dim {
+                    // SAFETY: `d < dim`, in bounds for anchor and every group row.
+                    unsafe {
+                        prod += u64::from(*x.add(d)) * u64::from(*row.add(d));
+                    }
+                }
+                *total = prod;
+            }
+        }
+        for ((dst, &product), &sum) in out.iter_mut().zip(&totals).zip(sums) {
+            *dst = centered_from_product(product, anchor_sum + sum, dim, bias);
+        }
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("neon")]
+        #[candidate(pub(super) U16_DOTS_NEON: CodeDotsFn<u16>)]
+        /// `Σ ōa·ōb` for u16 codes, widening products directly to `u64` lanes
+        /// so even full `u16::MAX` inputs cannot overflow `u32`.
+        fn u16_dots(
+            anchor: &[u16],
+            candidates: &[u16],
+            anchor_sum: u64,
+            sums: &[u64],
+            bias: i64,
+            out: &mut [f32],
+        ) {
+            let dim = anchor.len();
+            let n = out.len();
+            assert!(
+                dim > 0 && candidates.len() >= n * dim && sums.len() >= n,
+                "RQ u16 kernel needs n={n} rows of dim={dim} > 0, got candidates.len()={} and sums.len()={}",
+                candidates.len(),
+                sums.len()
+            );
+            let mut first = 0;
+            while first < n {
+                let m = (n - first).min(GROUP);
+                let rows = &candidates[first * dim..(first + m) * dim];
+                // SAFETY: this kernel enables NEON, and `rows`, `sums`, and
+                // `out` all hold `m` entries from `first`.
+                unsafe {
+                    group_by_width!(
+                        m,
+                        u16_group(
+                            anchor,
+                            rows,
+                            anchor_sum,
+                            &sums[first..first + m],
+                            bias,
+                            &mut out[first..first + m]
+                        )
+                    );
+                }
+                first += m;
+            }
+        }
+    }
+
+    /// Computes `U16_DOTS_NEON` for one group of `out.len() <= N` candidates.
+    ///
+    /// # Safety
+    /// The CPU supports NEON, `anchor` is non-empty,
+    /// `rows.len() == out.len() * anchor.len()`, `sums.len() == out.len()`,
+    /// and `0 < out.len() <= N`.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn u16_group<const N: usize>(
+        anchor: &[u16],
+        rows: &[u16],
+        anchor_sum: u64,
+        sums: &[u64],
+        bias: i64,
+        out: &mut [f32],
+    ) {
+        let dim = anchor.len();
+        let ptrs = group_rows::<u16, N>(rows, dim);
+        let x = anchor.as_ptr();
+        let steps = dim / 8;
+        let mut acc = [vdupq_n_u64(0); N];
+        for step in 0..steps {
+            let at = step * 8;
+            // SAFETY: `at + 8 <= dim`, and anchor and every group row hold
+            // `dim` `u16` elements; NEON loads allow any alignment.
+            unsafe {
+                let a = vld1q_u16(x.add(at));
+                let a_lo = vget_low_u16(a);
+                for (sum, &row) in acc.iter_mut().zip(&ptrs) {
+                    let b = vld1q_u16(row.add(at));
+                    // Fold each `vmull` directly into `u64` lanes because
+                    // `2 * u16::MAX^2` exceeds `u32::MAX`.
+                    *sum = vpadalq_u32(*sum, vmull_u16(a_lo, vget_low_u16(b)));
+                    *sum = vpadalq_u32(*sum, vmull_high_u16(a, b));
+                }
+            }
+        }
+        let mut totals = [0u64; N];
+        for (dst, &sum) in totals.iter_mut().zip(&acc) {
+            *dst = vaddvq_u64(sum);
+        }
+        let tail_start = steps * 8;
+        if tail_start < dim {
+            for (total, &row) in totals.iter_mut().zip(&ptrs) {
+                let mut prod = *total;
+                for d in tail_start..dim {
+                    // SAFETY: `d < dim`, in bounds for anchor and every group row.
+                    unsafe {
+                        prod += u64::from(*x.add(d)) * u64::from(*row.add(d));
+                    }
+                }
+                *total = prod;
+            }
+        }
+        for ((dst, &product), &sum) in out.iter_mut().zip(&totals).zip(sums) {
+            *dst = centered_from_product(product, anchor_sum + sum, dim, bias);
+        }
     }
 }
 
@@ -917,7 +1290,7 @@ impl<'a> RQKernel<'a> {
                 let words = self.scorer.words();
                 let x = &anchor[anchor_row * words..(anchor_row + 1) * words];
                 let y = &values[candidates.start * words..candidates.end * words];
-                dots(x, y, dim, out);
+                dots.call(x, y, dim, out);
             }
             RQCodes::U8 {
                 anchor,
@@ -927,7 +1300,7 @@ impl<'a> RQKernel<'a> {
                 let x = &anchor[anchor_row * dim..(anchor_row + 1) * dim];
                 let y = &values[candidates.start * dim..candidates.end * dim];
                 let sums = &self.candidates.sums[candidates];
-                dots(x, y, self.anchor.sums[anchor_row], sums, bias, out);
+                dots.call(x, y, self.anchor.sums[anchor_row], sums, bias, out);
             }
             RQCodes::U16 {
                 anchor,
@@ -937,7 +1310,7 @@ impl<'a> RQKernel<'a> {
                 let x = &anchor[anchor_row * dim..(anchor_row + 1) * dim];
                 let y = &values[candidates.start * dim..candidates.end * dim];
                 let sums = &self.candidates.sums[candidates];
-                dots(x, y, self.anchor.sums[anchor_row], sums, bias, out);
+                dots.call(x, y, self.anchor.sums[anchor_row], sums, bias, out);
             }
         }
     }
@@ -1180,7 +1553,7 @@ mod tests {
         values.iter().map(|v| v.to_bits()).collect()
     }
 
-    /// The dispatched code kernels agree bit for bit with the portable ones
+    /// Every host-supported code kernel agrees bit for bit with the portable one
     /// on candidate groups of every length and offset, dimension tails, and
     /// the extreme codes at the largest dimension the SIMD kernels accept.
     #[rstest]
@@ -1217,21 +1590,27 @@ mod tests {
             })
             .collect();
         let bytes: Vec<u8> = codes.iter().map(|&c| c as u8).collect();
-        let dots = |simd: bool, anchor: usize, candidates: Range<usize>| {
+        let num_candidates = match bits {
+            1 => SIGN_DOTS.candidates().len(),
+            2..=8 => U8_DOTS.candidates().len(),
+            _ => U16_DOTS.candidates().len(),
+        };
+        // Candidate `index`'s scores, or `None` if the host cannot run it.
+        let dots = |index: usize, anchor: usize, candidates: Range<usize>| {
             let mut out = vec![f32::NAN; candidates.len()];
             let sum = sums[anchor];
             let row_sums = &sums[candidates.clone()];
             match bits {
                 1 => {
                     let words = dim.div_ceil(64);
-                    select_sign_dots(simd)(
+                    SIGN_DOTS.candidates()[index].kernel()?.call(
                         &signs[anchor * words..(anchor + 1) * words],
                         &signs[candidates.start * words..candidates.end * words],
                         dim,
                         &mut out,
                     );
                 }
-                2..=8 => select_u8_dots(simd)(
+                2..=8 => U8_DOTS.candidates()[index].kernel()?.call(
                     &bytes[anchor * dim..(anchor + 1) * dim],
                     &bytes[candidates.start * dim..candidates.end * dim],
                     sum,
@@ -1239,7 +1618,7 @@ mod tests {
                     bias,
                     &mut out,
                 ),
-                _ => select_u16_dots(simd)(
+                _ => U16_DOTS.candidates()[index].kernel()?.call(
                     &codes[anchor * dim..(anchor + 1) * dim],
                     &codes[candidates.start * dim..candidates.end * dim],
                     sum,
@@ -1248,22 +1627,70 @@ mod tests {
                     &mut out,
                 ),
             }
-            out
+            Some(out)
         };
-        if bits > 1 {
-            assert!(centered_fits_i32(dim, bits));
-            let extreme = dots(true, 0, 1..2)[0];
-            assert_eq!(extreme, -((dim as i64 * bias * bias) as f32) * 0.25);
-        }
-        for anchor in [0, 1, 5] {
-            for candidates in [0..rows, 1..rows, 3..19, 2..17, 3..10, 7..8, 4..4] {
-                assert_eq!(
-                    to_bits(&dots(true, anchor, candidates.clone())),
-                    to_bits(&dots(false, anchor, candidates.clone())),
-                    "bits={bits} dim={dim} anchor={anchor} candidates={candidates:?}"
-                );
+        let portable = num_candidates - 1;
+        for index in 0..num_candidates {
+            if bits > 1
+                && let Some(extreme) = dots(index, 0, 1..2)
+            {
+                assert!(centered_fits_i32(dim, bits));
+                assert_eq!(extreme[0], -((dim as i64 * bias * bias) as f32) * 0.25);
+            }
+            for anchor in [0, 1, 5] {
+                for candidates in [0..rows, 1..rows, 3..19, 2..17, 3..10, 7..8, 4..4] {
+                    let Some(actual) = dots(index, anchor, candidates.clone()) else {
+                        continue;
+                    };
+                    let expected = dots(portable, anchor, candidates.clone()).unwrap();
+                    assert_eq!(
+                        to_bits(&actual),
+                        to_bits(&expected),
+                        "candidate={index} bits={bits} dim={dim} anchor={anchor} \
+                         candidates={candidates:?}"
+                    );
+                }
             }
         }
+    }
+
+    /// `bind` relies on `simd = false` to keep dims past the i32 bound off
+    /// the SIMD kernels.
+    #[test]
+    fn test_select_without_simd_is_portable() {
+        fn portable<F: Copy>(dispatch: &Dispatch<F>) -> F {
+            dispatch
+                .candidates()
+                .last()
+                .unwrap()
+                .kernel()
+                .unwrap()
+                .as_fn()
+        }
+        assert!(std::ptr::fn_addr_eq(
+            select(&SIGN_DOTS, false).as_fn(),
+            portable(&SIGN_DOTS)
+        ));
+        assert!(std::ptr::fn_addr_eq(
+            select(&SIGN_DOTS, true).as_fn(),
+            SIGN_DOTS.get().as_fn()
+        ));
+        assert!(std::ptr::fn_addr_eq(
+            select(&U8_DOTS, false).as_fn(),
+            portable(&U8_DOTS)
+        ));
+        assert!(std::ptr::fn_addr_eq(
+            select(&U8_DOTS, true).as_fn(),
+            U8_DOTS.get().as_fn()
+        ));
+        assert!(std::ptr::fn_addr_eq(
+            select(&U16_DOTS, false).as_fn(),
+            portable(&U16_DOTS)
+        ));
+        assert!(std::ptr::fn_addr_eq(
+            select(&U16_DOTS, true).as_fn(),
+            U16_DOTS.get().as_fn()
+        ));
     }
 
     #[test]
@@ -1272,5 +1699,94 @@ mod tests {
         assert!(!centered_fits_i32(33032, 8));
         assert!(centered_fits_i32(8224, 9));
         assert!(!centered_fits_i32(8232, 9));
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_aarch64_dispatch() {
+        assert!(std::ptr::fn_addr_eq(
+            SIGN_DOTS.get().as_fn(),
+            aarch64::SIGN_DOTS_NEON.kernel().unwrap().as_fn()
+        ));
+        assert!(std::ptr::fn_addr_eq(
+            U16_DOTS.get().as_fn(),
+            aarch64::U16_DOTS_NEON.kernel().unwrap().as_fn()
+        ));
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            assert!(std::ptr::fn_addr_eq(
+                U8_DOTS.get().as_fn(),
+                aarch64::U8_DOTS_NEON_DOTPROD.kernel().unwrap().as_fn()
+            ));
+        } else {
+            assert!(std::ptr::fn_addr_eq(
+                U8_DOTS.get().as_fn(),
+                U8_DOTS_PORTABLE.kernel().unwrap().as_fn()
+            ));
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_aarch64_overflow_and_tails() {
+        let sign_neon = aarch64::SIGN_DOTS_NEON.kernel().unwrap();
+        let sign_ref = SIGN_DOTS_PORTABLE.kernel().unwrap();
+        let u16_neon = aarch64::U16_DOTS_NEON.kernel().unwrap();
+        let u16_ref = U16_DOTS_PORTABLE.kernel().unwrap();
+        let u8_neon = aarch64::U8_DOTS_NEON_DOTPROD.kernel();
+        let u8_ref = U8_DOTS_PORTABLE.kernel().unwrap();
+
+        // SIGN_DOTS: exercise `> 31` 16B steps (flush boundary at 30 steps = 60 words)
+        // plus odd tail words and extreme all-0 vs all-u64::MAX inputs.
+        for words in [60usize, 61, 62, 64] {
+            let dim = words * 64 - 3;
+            let anchor = vec![0u64; words];
+            let mut candidates = vec![u64::MAX; 9 * words];
+            candidates[words..2 * words].fill(0);
+            let mut actual = vec![f32::NAN; 9];
+            let mut expected = vec![f32::NAN; 9];
+            sign_neon.call(&anchor, &candidates, dim, &mut actual);
+            sign_ref.call(&anchor, &candidates, dim, &mut expected);
+            assert_eq!(to_bits(&actual), to_bits(&expected), "sign words={words}");
+        }
+
+        // U16_DOTS: full `u16::MAX` inputs ensure no `u32` overflow on `2 * 65535^2`,
+        // plus non-multiple-of-8 tail width and group boundary (9 rows = 8 + 1).
+        for dim in [17usize, 33] {
+            let anchor = vec![u16::MAX; dim];
+            let anchor_sum = dim as u64 * u64::from(u16::MAX);
+            let mut candidates = vec![u16::MAX; 9 * dim];
+            candidates[dim..2 * dim].fill(0);
+            let mut sums = vec![anchor_sum; 9];
+            sums[1] = 0;
+            let mut actual = vec![f32::NAN; 9];
+            let mut expected = vec![f32::NAN; 9];
+            u16_neon.call(&anchor, &candidates, anchor_sum, &sums, 65_535, &mut actual);
+            u16_ref.call(
+                &anchor,
+                &candidates,
+                anchor_sum,
+                &sums,
+                65_535,
+                &mut expected,
+            );
+            assert_eq!(to_bits(&actual), to_bits(&expected), "u16 dim={dim}");
+        }
+
+        // U8_DOTS: `dim = 264_209` (`16_513 * 16 + 1`) crosses per-lane `u32::MAX`
+        // (`16_512 * 4 * 255^2`) with all-255 codes plus a 1-byte tail, so this
+        // fails if staged `u64` folding is removed.
+        if let Some(u8_neon) = u8_neon {
+            let dim = 264_209usize;
+            let anchor = vec![u8::MAX; dim];
+            let anchor_sum = dim as u64 * u64::from(u8::MAX);
+            let mut candidates = vec![u8::MAX; 2 * dim];
+            candidates[dim..].fill(0);
+            let sums = [anchor_sum, 0];
+            let mut actual = [f32::NAN; 2];
+            let mut expected = [f32::NAN; 2];
+            u8_neon.call(&anchor, &candidates, anchor_sum, &sums, 255, &mut actual);
+            u8_ref.call(&anchor, &candidates, anchor_sum, &sums, 255, &mut expected);
+            assert_eq!(to_bits(&actual), to_bits(&expected), "u8 flush dim={dim}");
+        }
     }
 }

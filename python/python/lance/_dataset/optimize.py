@@ -5,11 +5,13 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Literal, Optional, TypedDict
+from typing import TYPE_CHECKING, Iterable, Literal, Optional, TypedDict
 
 from ..lance import Compaction, CompactionMetrics
 
 if TYPE_CHECKING:
+    import uuid
+
     from ..dataset import LanceDataset
 
 
@@ -28,6 +30,7 @@ class DatasetOptimizer:
         target_rows_per_fragment: Optional[int] = None,
         max_rows_per_group: Optional[int] = None,
         max_bytes_per_file: Optional[int] = None,
+        min_bytes_per_file: Optional[int] = None,
         materialize_deletions: Optional[bool] = None,
         materialize_deletions_threshold: Optional[float] = None,
         defer_index_remap: Optional[bool] = None,
@@ -40,8 +43,15 @@ class DatasetOptimizer:
         max_source_fragments: Optional[int] = None,
         max_source_rows: Optional[int] = None,
         max_source_bytes: Optional[int] = None,
+        source_budget_mode: Optional[Literal["hard", "soft"]] = None,
         excluded_fragment_ids: Optional[list[int]] = None,
         data_storage_version: Optional[str] = None,
+        max_data_files_per_fragment: Optional[int] = None,
+        reclaim_dead_columns: bool = False,
+        scope: Optional[Literal["all", "rewrite_fragments", "repack_columns"]] = None,
+        data_cache_bytes: Optional[int] = None,
+        commit_message: Optional[str] = None,
+        transaction_properties: Optional[dict[str, str]] = None,
     ) -> CompactionMetrics:
         """Compacts small files in the dataset, reducing total number of files.
 
@@ -49,6 +59,8 @@ class DatasetOptimizer:
          * Removes deleted rows from fragments
          * Removes dropped columns from fragments
          * Merges small fragments into larger ones
+         * Repacks a fragment's columns into fewer data files, when
+           ``max_data_files_per_fragment`` asks for it
 
         This method preserves the insertion order of the dataset. This may mean
         it leaves small fragments in the dataset if they are not adjacent to
@@ -56,6 +68,11 @@ class DatasetOptimizer:
         with row counts 5 million, 100, and 5 million, the middle fragment will
         not be compacted because the fragments it is adjacent to do not need
         compaction.
+
+        The dataset moves to the new version once the compaction commits. If
+        another thread is using the dataset at that moment, it stays at its
+        previous version and a warning is logged; call ``checkout_latest()``
+        after that thread finishes to see the compacted fragments.
 
         Default values for these options can be stored in the dataset manifest
         config using keys prefixed with ``lance.compaction.``. For example,
@@ -67,6 +84,7 @@ class DatasetOptimizer:
         Supported config keys: ``lance.compaction.target_rows_per_fragment``,
         ``lance.compaction.max_rows_per_group``,
         ``lance.compaction.max_bytes_per_file``,
+        ``lance.compaction.min_bytes_per_file``,
         ``lance.compaction.materialize_deletions``,
         ``lance.compaction.materialize_deletions_threshold``,
         ``lance.compaction.defer_index_remap``,
@@ -76,6 +94,8 @@ class DatasetOptimizer:
         ``lance.compaction.max_source_fragments``,
         ``lance.compaction.max_source_rows``,
         ``lance.compaction.max_source_bytes``,
+        ``lance.compaction.max_data_files_per_fragment``,
+        ``lance.compaction.source_budget_mode``,
         ``lance.compaction.data_storage_version``.
 
         Parameters
@@ -92,12 +112,16 @@ class DatasetOptimizer:
             This setting only affects datasets using the legacy storage format.
             The newer format does not require row groups.
         max_bytes_per_file: Optional[int], default None
-            Max number of bytes in a single file.  This does not affect which
-            fragments need compaction, but does affect how they are re-written if
-            selected.  If this value is too small you may end up with fragments
-            that are smaller than `target_rows_per_fragment`.
-
-            The default will use the default from ``write_dataset``.
+            Maximum bytes per output file. See
+            :attr:`lance.optimize.CompactionOptions.max_bytes_per_file`
+            for defaults.
+        min_bytes_per_file: int, optional
+            Files at or above this size are excluded from small-file compaction.
+            When omitted or None, defaults to the dataset config value, or 95% of
+            :attr:`lance.optimize.CompactionOptions.max_bytes_per_file`.
+            Must be greater than zero and no greater than that limit.
+            Files needing cleanup may still be compacted.
+            For example, ``compact_files(min_bytes_per_file=512 * 1024 * 1024)``.
         materialize_deletions: bool, optional
             Whether to compact fragments with soft deleted rows so they are no
             longer present in the file. If not specified, uses the manifest
@@ -147,6 +171,16 @@ class DatasetOptimizer:
             would exceed this limit. Blob v2 payloads live in separate
             blob files and are not counted, so this is not a cap on total
             compaction I/O for datasets with blob columns.
+        source_budget_mode: {"hard", "soft"}, optional
+            Controls how all configured ``max_source_*`` budgets are applied
+            to cumulative totals across the tasks selected for one plan.
+            ``"hard"`` rejects a task when adding it would exceed any
+            cumulative budget and is the default. ``"soft"`` always admits
+            the first indivisible task. If that task exceeds a budget, the
+            plan stops there; otherwise later tasks use the same cumulative
+            checks as ``"hard"``. If a byte budget is set but the first task
+            has a source file without a recorded size, ``"soft"`` admits that
+            task and stops; ``"hard"`` reports an error.
         excluded_fragment_ids: list[int], optional
             Fragment IDs to exclude from compaction planning. Excluded
             fragments remain unchanged and act as boundaries, so fragments
@@ -157,6 +191,42 @@ class DatasetOptimizer:
             Uses the compaction config target when set, otherwise the dataset's
             default write version. Does not change that default or the versions
             of unselected files. V1/V2 cross-family targets are rejected.
+        max_data_files_per_fragment: int, optional
+            Maximum number of data files a fragment may hold columns in before
+            its columns are repacked into fewer files. Each ``add_columns``
+            backfill adds one file per fragment. A repack rewrites only the
+            columns that move and keeps rows, fragment ids and indices as they
+            are. If not specified, uses the manifest config value, or no limit.
+        reclaim_dead_columns: bool, default False
+            Repack one eligible V2 file per fragment that holds both live and
+            dead columns. Whole-fragment rewrites take precedence. Requires a
+            scope that allows repacks and a mode that allows re-encoding.
+        scope: str, optional
+            Which tasks to plan: ``"rewrite_fragments"`` only rewrites
+            fragments, ``"repack_columns"`` only repacks columns, and
+            ``"all"`` (the default) does both. ``"repack_columns"`` requires
+            ``max_data_files_per_fragment`` or ``reclaim_dead_columns=True``
+            and refuses the ``"force_binary_copy"`` mode. A run that
+            does both commits the rewrites and the repacks separately; if the
+            repack commit fails, the rewrites stay committed and the dataset is
+            left at their version, or at its previous version if another thread
+            is using it then.
+        data_cache_bytes: int, optional
+            Total budget in bytes for buffering column data in each output
+            file writer during re-encoding. Divided evenly among cache-owning
+            field encoders, including nested fields. Defaults to the Rust
+            writer's 8 MiB per cache owner when omitted or None. Must be
+            non-negative; zero is allowed. Does not affect binary copy or the
+            input scanner's buffers.
+            For example, ``compact_files(data_cache_bytes=4 * 1024 * 1024)``.
+        commit_message: str, optional
+            Message to store as ``__lance_commit_message`` in the transaction
+            properties of the compaction commit(s). If both ``commit_message``
+            and ``transaction_properties`` contain ``__lance_commit_message``,
+            ``commit_message`` takes precedence.
+        transaction_properties: dict[str, str], optional
+            Optional key-value pairs to store on the compaction transaction(s),
+            readable via :meth:`~lance.LanceDataset.read_transaction`.
 
         Returns
         -------
@@ -173,6 +243,7 @@ class DatasetOptimizer:
                 target_rows_per_fragment=target_rows_per_fragment,
                 max_rows_per_group=max_rows_per_group,
                 max_bytes_per_file=max_bytes_per_file,
+                min_bytes_per_file=min_bytes_per_file,
                 materialize_deletions=materialize_deletions,
                 materialize_deletions_threshold=materialize_deletions_threshold,
                 defer_index_remap=defer_index_remap,
@@ -183,8 +254,15 @@ class DatasetOptimizer:
                 max_source_fragments=max_source_fragments,
                 max_source_rows=max_source_rows,
                 max_source_bytes=max_source_bytes,
+                source_budget_mode=source_budget_mode,
                 excluded_fragment_ids=excluded_fragment_ids,
                 data_storage_version=data_storage_version,
+                max_data_files_per_fragment=max_data_files_per_fragment,
+                reclaim_dead_columns=reclaim_dead_columns,
+                scope=scope,
+                data_cache_bytes=data_cache_bytes,
+                commit_message=commit_message,
+                transaction_properties=transaction_properties,
             ).items()
             if v is not None
         }
@@ -230,7 +308,21 @@ class DatasetOptimizer:
         """
         return self._dataset._ds.inline_deletions()
 
-    def optimize_indices(self, **kwargs) -> None:
+    def optimize_indices(
+        self,
+        *,
+        num_indices_to_merge: Optional[int] = None,
+        enable_partition_rebalancing: Optional[bool] = None,
+        index_names: Optional[list[str]] = None,
+        retrain: Optional[bool] = None,
+        max_rows_per_task: Optional[int] = None,
+        max_rows_per_segment: Optional[int] = None,
+        max_rows_to_consolidate: Optional[int] = None,
+        segments_to_consolidate: Optional[Iterable[str | uuid.UUID]] = None,
+        max_rows_to_upgrade: Optional[int] = None,
+        commit_message: Optional[str] = None,
+        transaction_properties: Optional[dict[str, str]] = None,
+    ) -> None:
         """Optimizes index performance.
 
         As new data arrives it is not added to existing indexes automatically.
@@ -238,21 +330,39 @@ class DatasetOptimizer:
         an expensive unindexed search on the new data.  As the amount of new
         unindexed data grows this can have an impact on search latency.
         This function will add the new data to existing indexes, restoring the
-        performance. By default, this function does not retrain the index, it only
-        assigns the new data to existing partitions. This means an update is much
-        quicker than retraining the entire index but may have less accuracy
-        (especially if the new data exhibits new patterns, concepts, or trends)
+        performance. By default, this function does not retrain the index: it
+        assigns the new data to existing partitions, splitting vector index
+        partitions that grow too large and joining ones that shrink too small.
+        This means an update is much quicker than retraining the entire index but
+        may have less accuracy (especially if the new data exhibits new patterns,
+        concepts, or trends)
 
         Parameters
         ----------
         num_indices_to_merge: optional, int, default None
             The number of indices to merge.
             If set to 0, new delta index will be created.
-        index_names: List[str], default None
+            If set, vector index partitions are only split and joined when
+            `enable_partition_rebalancing` is true.
+        enable_partition_rebalancing: optional, bool, default None
+            Whether vector index partitions may split and join when
+            `num_indices_to_merge` is set. None is the same as False.
+            With a positive `num_indices_to_merge`, rebalancing is restricted
+            to the latest `num_indices_to_merge` segments, which are merged with
+            new data even when no partition needs adjustment. With
+            `num_indices_to_merge=0`, new data is still appended as a delta
+            segment unless a partition of the newest segments that share a
+            model outgrows (or shrinks well below) the index's
+            `target_partition_size`; only then are those segments merged with
+            the new data and every such partition rebalanced. With
+            `num_indices_to_merge` unset, partitions are always rebalanced.
+            Cannot be combined with `max_rows_per_task` or
+            `max_rows_per_segment`.
+        index_names: optional, list[str], default None
             The names of the indices to optimize.
             If None, all indices will be optimized.
-        retrain: bool, default False
-            Whether to retrain the whole index.
+        retrain: optional, bool, default None
+            Whether to retrain the whole index. None is the same as False.
             If true, the index will be retrained based on the current data,
             `num_indices_to_merge` will be ignored,
             and all indices will be merged into one.
@@ -260,6 +370,8 @@ class DatasetOptimizer:
             This is useful when the data distribution has changed significantly,
             and we want to retrain the index to improve the search quality.
             This rebuilds the index from the source data and may be expensive.
+            Only vector indices are retrained; scalar and full-text search
+            indices are not.
         max_rows_per_task: optional, int, default None
             Upper bound on the rows one build task covers. Setting this or
             `max_rows_per_segment` splits the build of every index whose
@@ -270,11 +382,112 @@ class DatasetOptimizer:
 
             The limits are packing targets: an indivisible fragment or segment
             larger than a target is processed on its own.
+        max_rows_to_consolidate: optional, int, default None
+            Consolidate the newest segments of each vector index within this
+            budget of physical rows, reusing the newest selected segment's
+            model instead of training. At least two whole segments must fit;
+            older segments and unindexed fragments are left untouched. A
+            segment counts the greater of its physical index entries and the
+            physical rows of the fragments it covers, deleted rows included.
+            Cannot be combined with `retrain`, `num_indices_to_merge` or
+            `max_rows_per_segment`; `max_rows_per_task` may bound the
+            re-encoding tasks, each of which must fit its fragments.
+        segments_to_consolidate: Iterable[str | uuid.UUID], default None
+            Consolidate these physical segments of one vector index, which
+            `index_names` must name exactly, with distinct ids. The output
+            reuses the newest selected segment's model, or is retrained as a
+            whole when the selected segments disagree; selected rows are
+            re-encoded, dropping deleted ones, and selected segments the
+            dataset no longer has are skipped. This is the only option that
+            takes `max_rows_per_segment`, packing the output into several
+            segments and splitting a selected segment larger than the limit.
+            Cannot be combined with `max_rows_to_consolidate`, `retrain`,
+            `num_indices_to_merge` or `enable_partition_rebalancing`.
+        max_rows_to_upgrade: optional, int, default None
+            Rebuild segments behind their type's current minor version from
+            their source rows, oldest first, within this budget of physical
+            rows per index; a segment over the remaining budget waits.
+            Only a dataset that tracks minor versions has segments behind (see
+            :py:meth:`lance.LanceDataset.start_tracking_index_minor_versions`).
+        commit_message: optional, str, default None
+            Optional commit message to store in the transaction properties as
+            ``__lance_commit_message``. If both ``commit_message`` and
+            ``transaction_properties`` specify ``__lance_commit_message``,
+            ``commit_message`` takes precedence.
+        transaction_properties: optional, dict[str, str], default None
+            Additional key-value pairs to store in the transaction properties
+            for the commit.
 
         See :py:class:`lance.optimize.OptimizeIndices` to run the same
-        optimization as a plan whose tasks execute on several workers.
+        optimization as a plan whose tasks execute on several workers. Options
+        that decide commit-time checks, such as `max_rows_to_consolidate` and
+        `segments_to_consolidate`, also belong to
+        :py:meth:`lance.optimize.OptimizeIndices.commit`, which uses the
+        defaults when they are omitted.
         """
-        self._dataset._ds.optimize_indices(**kwargs)
+        self._dataset._ds.optimize_indices(
+            num_indices_to_merge=num_indices_to_merge,
+            enable_partition_rebalancing=enable_partition_rebalancing,
+            index_names=index_names,
+            retrain=retrain,
+            max_rows_per_task=max_rows_per_task,
+            max_rows_per_segment=max_rows_per_segment,
+            max_rows_to_consolidate=max_rows_to_consolidate,
+            segments_to_consolidate=segments_to_consolidate,
+            max_rows_to_upgrade=max_rows_to_upgrade,
+            commit_message=commit_message,
+            transaction_properties=transaction_properties,
+        )
+
+    def cleanup_frag_reuse_index(self, *, commit_message: Optional[str] = None) -> None:
+        """Prune obsolete generations from the fragment-reuse system index.
+
+        Compaction with ``defer_index_remap=True`` records row-address
+        movements in the ``__lance_frag_reuse`` system index so existing
+        indices can translate old addresses without immediate remapping. Once
+        all user indices have caught up (for example after rebuilding with
+        ``replace=True`` or retraining/merging via :meth:`optimize_indices`),
+        this method trims generations that are no longer needed so opening
+        indices does not keep loading stale remap history.
+
+        This is a no-op if the dataset has no fragment-reuse index or if every
+        recorded generation is still required by at least one index.
+
+        Parameters
+        ----------
+        commit_message: optional, str, default None
+            Optional commit message to store with the transaction metadata.
+
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            If a concurrent commit modifies the fragment-reuse index or index
+            coverage. Call :meth:`LanceDataset.checkout_latest` and retry when
+            ``retryable`` is ``True``.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> ds = lance.write_dataset(
+        ...     pa.table({"i": range(200)}),
+        ...     "memory://cleanup_frag_reuse",
+        ...     max_rows_per_file=50,
+        ... )
+        >>> ds.create_scalar_index("i", "BTREE")
+        >>> _ = ds.optimize.compact_files(
+        ...     target_rows_per_fragment=200,
+        ...     defer_index_remap=True,
+        ...     num_threads=1,
+        ... )
+        >>> ds.stats.index_stats("__lance_frag_reuse")["num_versions"]
+        1
+        >>> ds.create_scalar_index("i", "BTREE", replace=True)
+        >>> ds.optimize.cleanup_frag_reuse_index()
+        >>> ds.stats.index_stats("__lance_frag_reuse")["num_versions"]
+        0
+        """
+        self._dataset._ds.cleanup_frag_reuse_index(commit_message=commit_message)
 
     def enable_auto_cleanup(self, auto_cleanup_config: AutoCleanupConfig, **kwargs):
         """Enable autocleaning for an existing dataset.

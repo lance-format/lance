@@ -11,8 +11,9 @@ use lance_arrow::FixedSizeListArrayExt;
 use num_traits::AsPrimitive;
 
 use super::{
-    Cosine, DistanceFunc, DistanceType, Dot, L2, Normalize, cosine_distance_batch_into,
-    dot_distance_batch_into, hamming, l2_distance_batch_into, norm_l2,
+    Cosine, DistanceType, Dot, L2, Normalize, cosine_distance_batch_into,
+    cosine_multivec::MultivecCosine, dot_distance_batch_into, hamming, int8,
+    l2_distance_batch_into, norm_l2,
 };
 use crate::Result;
 
@@ -75,7 +76,7 @@ impl Operation<'_> {
 
     fn numeric<T>(self, query: &[T], values: &[T], dim: usize) -> Result<Vec<f32>>
     where
-        T: L2 + Dot + Cosine + Normalize + AsPrimitive<f32> + AsPrimitive<f64>,
+        T: L2 + Dot + Cosine + MultivecCosine + Normalize + AsPrimitive<f32> + AsPrimitive<f64>,
     {
         match self {
             Self::Batch(metric) => {
@@ -92,9 +93,26 @@ impl Operation<'_> {
                 }
                 Ok(distances)
             }
-            Self::Multivec(metric, rows) => {
-                Ok(multivec(query, values, dim, rows, metric.try_func()?))
-            }
+            Self::Multivec(metric, rows) => match metric {
+                DistanceType::Cosine => {
+                    // The float types use the default `Cosine::cosine`, which is
+                    // `cosine_fast(x, norm_l2(x), y)`, so computing each query
+                    // sub-vector's norm once and reusing document sub-vector norms
+                    // inside tiled SIMD kernels gives bit-identical distances.
+                    let query_norms: Vec<f32> = query.chunks_exact(dim).map(norm_l2).collect();
+                    Ok(T::multivec_cosine_rows(
+                        query,
+                        &query_norms,
+                        values,
+                        dim,
+                        rows,
+                    ))
+                }
+                _ => {
+                    let distance = metric.try_func()?;
+                    Ok(multivec(query, values, dim, rows, |_, q, v| distance(q, v)))
+                }
+            },
             Self::Norm(Norm::L2) => Ok(values.chunks_exact(dim).map(norm_l2).collect()),
             Self::Norm(Norm::Squared) => Ok(values
                 .chunks_exact(dim)
@@ -124,12 +142,38 @@ impl Operation<'_> {
     fn binary(self, query: &[u8], values: &[u8], dim: usize) -> Result<Vec<f32>> {
         match self {
             Self::Batch(DistanceType::Hamming) => {
-                Ok(hamming::hamming_distance_batch(query, values, dim).collect())
+                let mut distances = vec![0.0; values.len() / dim];
+                hamming::hamming_distance_batch_into(query, values, dim, &mut distances);
+                Ok(distances)
             }
             Self::Multivec(DistanceType::Hamming, rows) => {
-                Ok(multivec(query, values, dim, rows, hamming::hamming))
+                Ok(multivec(query, values, dim, rows, |_, q, v| {
+                    hamming::hamming(q, v)
+                }))
             }
             _ => Err(self.error("UInt8 values require Hamming distance")),
+        }
+    }
+
+    fn int8(self, query: &[i8], values: &[i8], dim: usize) -> Result<Vec<f32>> {
+        match self {
+            Self::Batch(metric) => {
+                let mut distances = vec![0.0; values.len() / dim];
+                match metric {
+                    DistanceType::L2 => {
+                        int8::l2_distance_batch_into(query, values, dim, &mut distances)
+                    }
+                    DistanceType::Cosine => {
+                        int8::cosine_distance_batch_into(query, values, dim, &mut distances)
+                    }
+                    DistanceType::Dot => {
+                        int8::dot_distance_batch_into(query, values, dim, &mut distances)
+                    }
+                    _ => return Err(self.error("Hamming requires UInt8 values")),
+                }
+                Ok(distances)
+            }
+            _ => Err(self.error("unsupported vector element type Int8")),
         }
     }
 }
@@ -188,9 +232,23 @@ pub(super) fn dispatch(
         DataType::Float32 if int8_query => numeric_int8_query(operation, query, vectors, dim),
         DataType::Float32 => numeric::<Float32Type>(operation, query, vectors, dim),
         DataType::Float64 => numeric::<Float64Type>(operation, query, vectors, dim),
-        DataType::Int8 | DataType::Int16 | DataType::Int32 => {
-            numeric_int8_query(operation, query, vectors, dim)
+        DataType::Int8 => {
+            let query = query
+                .ok_or_else(|| operation.error("Int8 values require a query"))?
+                .as_primitive::<Int8Type>()
+                .values();
+            let values = vectors.values();
+            let values = values.as_primitive::<Int8Type>();
+            if values.null_count() == 0 {
+                operation.int8(query, values.values(), dim)
+            } else {
+                // Match the legacy `convert_to_floating_point()` behavior where
+                // element-level nulls in valid rows are treated as 0.
+                let zeroed: Vec<i8> = values.iter().map(|v| v.unwrap_or(0)).collect();
+                operation.int8(query, &zeroed, dim)
+            }
         }
+        DataType::Int16 | DataType::Int32 => numeric_int8_query(operation, query, vectors, dim),
         DataType::UInt8 => operation.binary(
             query.map_or(&[], |q| q.as_primitive::<UInt8Type>().values().as_ref()),
             vectors.values().as_primitive::<UInt8Type>().values(),
@@ -221,7 +279,7 @@ fn numeric<T>(
 ) -> Result<Vec<f32>>
 where
     T: ArrowPrimitiveType,
-    T::Native: L2 + Dot + Cosine + Normalize + AsPrimitive<f32> + AsPrimitive<f64>,
+    T::Native: L2 + Dot + Cosine + MultivecCosine + Normalize + AsPrimitive<f32> + AsPrimitive<f64>,
 {
     operation.numeric(
         query.map_or(&[], |q| q.as_primitive::<T>().values().as_ref()),
@@ -230,13 +288,10 @@ where
     )
 }
 
-fn multivec<T>(
-    query: &[T],
-    values: &[T],
-    dim: usize,
-    rows: &ListArray,
-    distance: DistanceFunc<T>,
-) -> Vec<f32> {
+fn multivec<T, F>(query: &[T], values: &[T], dim: usize, rows: &ListArray, distance: F) -> Vec<f32>
+where
+    F: Fn(usize, &[T], &[T]) -> f32,
+{
     rows.value_offsets()
         .windows(2)
         .enumerate()
@@ -247,10 +302,11 @@ fn multivec<T>(
             let values = &values[offsets[0] as usize * dim..offsets[1] as usize * dim];
             query
                 .chunks_exact(dim)
-                .map(|q| {
+                .enumerate()
+                .map(|(query_index, q)| {
                     values
                         .chunks_exact(dim)
-                        .map(|v| distance(q, v))
+                        .map(|v| distance(query_index, q, v))
                         .min_by(f32::total_cmp)
                         .unwrap_or(f32::NAN)
                 })

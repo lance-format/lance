@@ -26,9 +26,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use futures::TryStreamExt;
-use lance::dataset::mem_wal::DatasetMemWalExt;
-use lance::dataset::mem_wal::MemTableScanner;
-use lance::dataset::mem_wal::write::ShardWriterConfig;
+use lance::dataset::mem_wal::{DatasetMemWalExt, MemTableScanner, WriterOptions};
 use lance::dataset::{Dataset, WriteParams};
 use lance::index::vector::VectorIndexParams;
 use lance::index::{DatasetIndexExt, DatasetIndexInternalExt};
@@ -383,23 +381,19 @@ async fn run_checkpoint(
                 .ef_construction(efc),
         );
     }
-    let writer_config = ShardWriterConfig {
-        shard_id,
-        max_wal_persist_retries: 3,
-        wal_persist_retry_base_delay: std::time::Duration::from_millis(50),
-        shard_spec_id: 0,
-        durable_write: false,
-        max_memtable_size: cp.saturating_mul(row_size_estimate).saturating_mul(4),
-        max_memtable_rows: cp.saturating_mul(2),
-        max_memtable_batches: total_batches_max.saturating_mul(2).max(8_000),
-        max_wal_flush_interval: Some(Duration::from_millis(200)),
-        max_unflushed_memtable_bytes: usize::MAX / 2,
-        hnsw_params,
-        ..ShardWriterConfig::default()
-    };
     let writer = dataset
-        .as_ref()
-        .mem_wal_writer(shard_id, writer_config)
+        .mem_wal_writer_builder(shard_id)
+        .with_durable_write(false)
+        .with_max_memtable_size(cp.saturating_mul(row_size_estimate).saturating_mul(4))
+        .with_max_memtable_rows(cp.saturating_mul(2))
+        .with_max_memtable_batches(total_batches_max.saturating_mul(2).max(8_000))
+        .with_max_wal_flush_interval(Duration::from_millis(200))
+        .with_max_unflushed_memtable_bytes(usize::MAX / 2)
+        .with_options(WriterOptions {
+            hnsw_params,
+            ..Default::default()
+        })
+        .open()
         .await?;
 
     // Skip the base-table rows (1024) when assigning corpus IDs.
@@ -597,6 +591,8 @@ async fn run_checkpoint(
                     query_parallelism: 1,
                     dist_q_c: 0.0,
                     approx_mode: Default::default(),
+                    segment_ef: Default::default(),
+                    rq_graph_scoring: Default::default(),
                 };
                 // IVFIndex::search is intentionally unimplemented (top-level does
                 // partition-aware search); replicate the ANN exec node: pick the

@@ -148,6 +148,11 @@ fn try_rewrite(agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> 
     };
 
     let options = filtered_read.options();
+    // The index mask still contains entries invalidated by overlays. Replacing
+    // this read would bypass its stale-entry exclusion.
+    if options.overlay_block.is_some() {
+        return Ok(None);
+    }
     // We don't currently support count pushdown when the row selector
     // is a row stream.
     if filtered_read.row_stream_input().is_some() {
@@ -201,10 +206,10 @@ fn try_rewrite(agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> 
             let Ok(fragment_id) = u32::try_from(fragment.id) else {
                 return false;
             };
-            if !dataset.fragment_bitmap.contains(fragment_id) {
+            if !dataset.table_state.fragment_bitmap.contains(fragment_id) {
                 return false;
             }
-            let fragment_index = dataset.fragment_bitmap.rank(fragment_id) as usize - 1;
+            let fragment_index = dataset.table_state.fragment_bitmap.rank(fragment_id) as usize - 1;
             dataset.fragments().get(fragment_index) == Some(fragment)
         });
         if has_duplicate_fragments || !descriptors_are_current {
@@ -220,11 +225,7 @@ fn try_rewrite(agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> 
     let prefilter_input = filtered_read.index_input().cloned();
 
     // If there is a prefilter, inspect its ScalarIndexExpr leaves:
-    //   - Refuse to fire if any leaf is inexact (`needs_recheck`). The
-    //     prefilter's serialized batch carries an Exact/AtMost/AtLeast
-    //     discriminant but `load_prefilter` only reads the row-address mask
-    //     and would treat AtMost as Exact, silently overcounting (and
-    //     symmetrically AtLeast would undercount).
+    //   - An inexact leaf needs a scan to recheck the predicate before counting.
     //   - Compute the index's fragment coverage from leaf `fragment_bitmap`s.
     //     `None` means at least one leaf has no bitmap and we can't reason
     //     about coverage synchronously — refuse to fire.
@@ -616,6 +617,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rule_skips_overlay_block() {
+        let fixture = make_fixture().await;
+        let mut scanner = fixture.dataset.scan();
+        scanner.filter("ordered < 25").unwrap();
+        let (plan, _) = run_count(&mut scanner).await;
+        let aggregate = plan.downcast_ref::<AggregateExec>().unwrap();
+        let mut index_input = None;
+        plan.apply(|node| {
+            if node.is::<ScalarIndexExec>() {
+                index_input = Some(node.clone());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        assert!(index_input.is_some());
+
+        // Value 12 is a hit in fragment 1. The read must exclude it even when
+        // an aggregate is placed directly above it without a replay union.
+        let options = FilteredReadOptions::basic_full_read(&fixture.dataset).with_overlay_block(
+            RowAddrMask::from_block(RowAddrTreeMap::from_iter([u64::from(
+                RowAddress::new_from_parts(1, 2),
+            )])),
+        );
+        let read: Arc<dyn ExecutionPlan> = Arc::new(
+            FilteredReadExec::try_new(fixture.dataset.clone(), options, index_input).unwrap(),
+        );
+        let aggregate = AggregateExec::try_new(
+            AggregateMode::Single,
+            PhysicalGroupBy::default(),
+            aggregate.aggr_expr().to_vec(),
+            vec![None],
+            read.clone(),
+            read.schema(),
+        )
+        .unwrap();
+        assert!(try_rewrite(&aggregate).unwrap().is_none());
+        let batches = datafusion::physical_plan::collect(
+            Arc::new(aggregate),
+            Arc::new(datafusion::execution::TaskContext::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>()
+                .unwrap()
+                .value(0),
+            24
+        );
+    }
+
+    #[tokio::test]
     async fn rule_fires_when_filter_is_scoped_to_fragment() {
         let fixture = make_fixture().await;
         let mut scanner = fixture.dataset.get_fragments()[1].scan();
@@ -949,12 +1004,8 @@ mod tests {
 
     #[tokio::test]
     async fn rule_skips_when_index_is_inexact() {
-        // Zonemap-style indices return AtMost (over-approximation) and set
-        // ScalarIndexSearch.needs_recheck = true. CountFromMaskExec
-        // ignores the discriminant on the prefilter batch, so firing the
-        // rule against an inexact index would silently overcount. The rule
-        // must refuse — and the scan path with its recheck still answers
-        // correctly.
+        // A zone map can overestimate matches. Keep the scan's recheck
+        // instead of passing a candidate mask to CountFromMaskExec.
         let tmp = TempStrDir::default();
         let mut dataset = gen_batch()
             .col("ordered", lance_datagen::array::step::<UInt64Type>())

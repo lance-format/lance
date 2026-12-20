@@ -44,7 +44,7 @@ use std::cell::UnsafeCell;
 use std::collections::HashSet;
 use std::mem::MaybeUninit;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use arrow::array::ArrayData;
 use arrow_array::RecordBatch;
@@ -149,7 +149,7 @@ impl StoredBatch {
     /// [`Self::estimate_array_size`]) plus the struct overhead, so a column that
     /// is a zero-copy slice of a larger parent contributes only its own window
     /// rather than the whole shared buffer.
-    fn estimate_batch_size(batch: &RecordBatch) -> usize {
+    pub(crate) fn estimate_batch_size(batch: &RecordBatch) -> usize {
         batch
             .columns()
             .iter()
@@ -243,10 +243,17 @@ impl std::error::Error for StoreFull {}
 ///     // process batch...
 /// }
 /// ```
+/// Internal slot pairing a public [`StoredBatch`] with private write-group
+/// boundary metadata so `StoredBatch`'s public fields stay unchanged.
+struct BatchSlot {
+    stored: StoredBatch,
+    end_of_write: bool,
+}
+
 pub struct BatchStore {
     /// Pre-allocated storage slots.
-    /// Each slot is either uninitialized or contains a valid StoredBatch.
-    slots: Box<[UnsafeCell<MaybeUninit<StoredBatch>>]>,
+    /// Each slot is either uninitialized or contains a valid `BatchSlot`.
+    slots: Box<[UnsafeCell<MaybeUninit<BatchSlot>>]>,
 
     /// Number of committed (fully written) slots.
     /// Invariant: all slots [0, committed_len) contain valid data.
@@ -296,6 +303,10 @@ pub struct BatchStore {
     /// Generation-scoped Blob v2 writer. Durable puts reuse its current pack;
     /// the WAL path finishes it before persisting any descriptors that reference it.
     blob_preprocessor: AsyncMutex<BlobPreprocessorState>,
+
+    /// Highest durable WAL entry position known to cover batches from this store
+    /// (`0` if no WAL flush has committed batches from this store yet).
+    last_wal_entry_position: AtomicU64,
 }
 
 // SAFETY: Safe to share across threads because:
@@ -305,7 +316,6 @@ pub struct BatchStore {
 // - Slots are never modified after being written
 // - Blob preprocessing is serialized by its async mutex
 unsafe impl Sync for BatchStore {}
-unsafe impl Send for BatchStore {}
 
 struct BatchStoreWriterGuard<'a> {
     writer_active: &'a AtomicBool,
@@ -366,6 +376,7 @@ impl BatchStore {
             target,
             generation,
             blob_preprocessor: AsyncMutex::new(BlobPreprocessorState::default()),
+            last_wal_entry_position: AtomicU64::new(0),
         }
     }
 
@@ -439,7 +450,13 @@ impl BatchStore {
         // 3. Slot at idx is uninitialized (never written before, append-only)
         unsafe {
             let slot_ptr = self.slots[idx].get();
-            std::ptr::write(slot_ptr, MaybeUninit::new(stored));
+            std::ptr::write(
+                slot_ptr,
+                MaybeUninit::new(BatchSlot {
+                    stored,
+                    end_of_write: true,
+                }),
+            );
         }
 
         // Update counters (Relaxed - just tracking, not synchronization)
@@ -493,6 +510,7 @@ impl BatchStore {
         // Write all batches to slots (not yet visible to readers)
         for (i, batch) in batches.into_iter().enumerate() {
             let idx = start_idx + i;
+            let end_of_write = i + 1 == count;
             total_retained_added += self.charge_retained(&batch);
             let stored = StoredBatch::new(batch, row_offset, idx);
             let num_rows = stored.num_rows;
@@ -504,7 +522,13 @@ impl BatchStore {
             // 3. Slot at idx is uninitialized (never written before, append-only)
             unsafe {
                 let slot_ptr = self.slots[idx].get();
-                std::ptr::write(slot_ptr, MaybeUninit::new(stored));
+                std::ptr::write(
+                    slot_ptr,
+                    MaybeUninit::new(BatchSlot {
+                        stored,
+                        end_of_write,
+                    }),
+                );
             }
 
             results.push((idx, row_offset, estimated_size));
@@ -665,6 +689,20 @@ impl BatchStore {
         self.global_offset
     }
 
+    /// Record a durable WAL entry position covering batches in this store.
+    /// Monotonic, so out-of-order recordings cannot walk it backwards.
+    #[inline]
+    pub(crate) fn record_wal_entry_position(&self, position: u64) {
+        self.last_wal_entry_position
+            .fetch_max(position, Ordering::Release);
+    }
+
+    /// Highest durable WAL entry position recorded for this store (`0` if none).
+    #[inline]
+    pub(crate) fn last_wal_entry_position(&self) -> u64 {
+        self.last_wal_entry_position.load(Ordering::Acquire)
+    }
+
     pub(crate) fn target(&self) -> Option<&MemTableDataTarget> {
         self.target.as_ref()
     }
@@ -785,7 +823,23 @@ impl BatchStore {
         // 3. Slots are never modified after writing (append-only)
         unsafe {
             let slot_ptr = self.slots[index].get();
-            Some((*slot_ptr).assume_init_ref())
+            Some(&(*slot_ptr).assume_init_ref().stored)
+        }
+    }
+
+    /// Whether the batch at `index` terminates an atomic `put`/`delete` write group.
+    /// WAL slicing only cuts at `is_end_of_write == true` boundaries so a
+    /// multi-batch write is never torn across two WAL entries.
+    #[inline]
+    pub(crate) fn is_end_of_write(&self, index: usize) -> bool {
+        let len = self.committed_len.load(Ordering::Acquire);
+        if index >= len {
+            return true;
+        }
+        // SAFETY: same as `get` — index < len loaded with Acquire ordering.
+        unsafe {
+            let slot_ptr = self.slots[index].get();
+            (*slot_ptr).assume_init_ref().end_of_write
         }
     }
 
@@ -968,7 +1022,7 @@ impl<'a> Iterator for BatchStoreIter<'a> {
         // SAFETY: current < len, which was captured with Acquire ordering
         let batch = unsafe {
             let slot_ptr = self.store.slots[self.current].get();
-            (*slot_ptr).assume_init_ref()
+            &(*slot_ptr).assume_init_ref().stored
         };
 
         self.current += 1;
@@ -1009,7 +1063,7 @@ impl<'a> Iterator for BatchStoreIterReversed<'a> {
         // SAFETY: current is now in range [0, len), and len was captured with Acquire ordering
         let batch = unsafe {
             let slot_ptr = self.store.slots[self.current].get();
-            (*slot_ptr).assume_init_ref()
+            &(*slot_ptr).assume_init_ref().stored
         };
 
         Some(batch)

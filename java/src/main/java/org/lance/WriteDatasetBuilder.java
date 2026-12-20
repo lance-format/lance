@@ -79,6 +79,7 @@ public class WriteDatasetBuilder {
   private Optional<Long> maxBytesPerFile = Optional.empty();
   private FileWriteOptions fileWriteOptions = FileWriteOptions.builder().build();
   private Optional<Boolean> enableStableRowIds = Optional.empty();
+  private boolean enableTableUUID;
   private Optional<String> dataStorageVersion = Optional.empty();
   private Optional<List<BasePath>> initialBases = Optional.empty();
   private Optional<List<String>> targetBases = Optional.empty();
@@ -189,7 +190,9 @@ public class WriteDatasetBuilder {
   /**
    * Sets the schema for the dataset.
    *
-   * <p>If the reader and stream not provided, this is used to create an empty dataset
+   * <p>With no reader or stream, this creates an empty dataset. Use a schema in Arrow message
+   * format, such as {@link Dataset#getSchema()}. For dictionary fields the field type describes the
+   * values and the dictionary encoding describes the indices.
    *
    * @param schema The dataset schema
    * @return this builder instance
@@ -316,6 +319,17 @@ public class WriteDatasetBuilder {
   }
 
   /**
+   * Assign a persistent UUID on creation. Existing tables keep their setting. Defaults to false.
+   * Upgrade all writers before enabling this feature.
+   *
+   * <p>Example: {@code Dataset.write().enableTableUUID(true)}
+   */
+  public WriteDatasetBuilder enableTableUUID(boolean enabled) {
+    this.enableTableUUID = enabled;
+    return this;
+  }
+
+  /**
    * Sets the data storage version.
    *
    * @param dataStorageVersion The Lance file version to use (e.g., "legacy", "stable", "2.0")
@@ -384,6 +398,8 @@ public class WriteDatasetBuilder {
    *
    * @return Dataset
    * @throws IllegalArgumentException if required parameters are missing or invalid
+   * @throws DatasetAlreadyExistsException if the mode is {@link WriteParams.WriteMode#CREATE} and a
+   *     dataset already exists at the target location
    */
   public Dataset execute() {
     // Auto-create allocator if not provided
@@ -487,6 +503,7 @@ public class WriteDatasetBuilder {
     WriteParams.Builder paramsBuilder =
         new WriteParams.Builder()
             .withMode(mode)
+            .withEnableTableUUID(enableTableUUID)
             .withStorageOptions(mergedStorageOptions)
             .withBaseStoreParams(baseStoreParams)
             .withFileWriteOptions(fileWriteOptions);
@@ -526,6 +543,7 @@ public class WriteDatasetBuilder {
     WriteParams.Builder paramsBuilder =
         new WriteParams.Builder()
             .withMode(mode)
+            .withEnableTableUUID(enableTableUUID)
             .withStorageOptions(storageOptions)
             .withBaseStoreParams(baseStoreParams)
             .withFileWriteOptions(fileWriteOptions);

@@ -43,6 +43,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 twox-hash.workspace = true
 url.workspace = true
+uuid.workspace = true
 log.workspace = true
 
 [dev-dependencies]
@@ -51,6 +52,8 @@ proptest.workspace = true
 metrics-util.workspace = true
 rstest.workspace = true
 tokio-stream.workspace = true
+tracing-mock.workspace = true
+tracing = { workspace = true, features = ["log"] }
 
 [features]
 # Capture Rust backtraces in error types. When disabled (the default),

@@ -50,6 +50,10 @@ impl BFloat16 {
         self.0.to_f32()
     }
 
+    fn __float__(&self) -> f32 {
+        self.as_float()
+    }
+
     fn __repr__(&self) -> PyResult<String> {
         Ok(format!("{}", self.0))
     }

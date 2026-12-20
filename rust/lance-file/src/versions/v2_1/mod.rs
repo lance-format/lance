@@ -37,6 +37,7 @@ pub use reader::{
 };
 pub use writer::Writer;
 
+pub(crate) use reader::decode_column as decode_observed_column;
 #[cfg(test)]
 pub(crate) use reader::test_projection_length;
 pub(crate) use reader::{

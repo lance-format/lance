@@ -6,22 +6,222 @@ mod delete;
 mod in_place;
 mod write;
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder};
-use futures::StreamExt;
+use lance_core::Result;
+use lance_select::RowAddrTreeMap;
 use lance_table::format::Fragment;
-use roaring::RoaringTreemap;
+use lance_table_runtime::write::{
+    AppliedDeletions, DeletionArtifacts, FragmentColumnRewrite, materialize_column_rewrites,
+    rewritten_column_files, rewritten_column_offsets,
+};
 
 pub use condition::MergeConditionExec;
 pub use delete::DeleteOnlyMergeInsertExec;
 pub use in_place::InPlaceMergeInsertExec;
 pub use write::FullSchemaMergeInsertExec;
 
-use super::MergeStats;
+use super::inserted_rows::KeyExistenceFilter;
+use super::{MergeInsertParams, MergeStats};
 use crate::Dataset;
 use crate::dataset::WhenMatched;
+use crate::dataset::blob::BlobPayloadInventory;
+use crate::dataset::transaction::{Operation, Transaction, TransactionBuilder, UpdateMode};
+use crate::dataset::write::{CommitArtifacts, TargetBaseInfo};
+
+#[derive(Debug)]
+pub(super) enum MergeInsertWriteResult {
+    RewriteRows {
+        deletions: DeletionArtifacts,
+        updated_fragments: Vec<Fragment>,
+        inserted_fragments: Vec<Fragment>,
+        fields_for_preserving_frag_bitmap: Vec<u32>,
+        affected_rows: Option<RowAddrTreeMap>,
+    },
+    RewriteColumns {
+        rewritten_fragments: Vec<FragmentColumnRewrite>,
+        inserted_fragments: Vec<Fragment>,
+        fields_modified: Vec<u32>,
+    },
+}
+
+/// Physical outputs emitted by merge-insert execution before lowering into a
+/// legacy or staged transaction.
+pub(super) struct MergeInsertOutput {
+    pub(super) read_version: u64,
+    pub(super) write_result: MergeInsertWriteResult,
+    pub(super) inserted_rows_filter: Option<KeyExistenceFilter>,
+    pub(super) target_bases_info: Option<Vec<TargetBaseInfo>>,
+    pub(super) created_blob_payloads: Option<BlobPayloadInventory>,
+    pub(super) stats: MergeStats,
+}
+
+impl std::fmt::Debug for MergeInsertOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MergeInsertOutput")
+            .field("read_version", &self.read_version)
+            .field("write_result", &self.write_result)
+            .field("inserted_rows_filter", &self.inserted_rows_filter)
+            .field(
+                "target_bases_count",
+                &self.target_bases_info.as_ref().map(Vec::len),
+            )
+            .field(
+                "has_blob_payloads",
+                &self
+                    .created_blob_payloads
+                    .as_ref()
+                    .is_some_and(|p| !p.is_empty()),
+            )
+            .field("stats", &self.stats)
+            .finish()
+    }
+}
+
+impl MergeInsertOutput {
+    pub(super) fn affected_rows(&self) -> Option<&RowAddrTreeMap> {
+        match &self.write_result {
+            MergeInsertWriteResult::RewriteRows { affected_rows, .. } => affected_rows.as_ref(),
+            MergeInsertWriteResult::RewriteColumns { .. } => None,
+        }
+    }
+
+    pub(super) fn fragments_touched(&self) -> usize {
+        match &self.write_result {
+            MergeInsertWriteResult::RewriteRows { deletions, .. } => {
+                deletions.updated.len() + deletions.removed_fragment_ids.len()
+            }
+            MergeInsertWriteResult::RewriteColumns {
+                rewritten_fragments,
+                ..
+            } => rewritten_fragments.len(),
+        }
+    }
+
+    pub(super) fn commit_artifacts(&self) -> CommitArtifacts {
+        let (data_fragments, data_files, deletion_files) = match &self.write_result {
+            MergeInsertWriteResult::RewriteRows {
+                deletions,
+                updated_fragments,
+                inserted_fragments,
+                ..
+            } => (
+                updated_fragments
+                    .iter()
+                    .chain(inserted_fragments.iter())
+                    .cloned()
+                    .collect(),
+                Vec::new(),
+                deletions.external_relative_paths(),
+            ),
+            MergeInsertWriteResult::RewriteColumns {
+                rewritten_fragments,
+                inserted_fragments,
+                ..
+            } => (
+                inserted_fragments.clone(),
+                rewritten_column_files(rewritten_fragments),
+                Vec::new(),
+            ),
+        };
+        let mut artifacts = CommitArtifacts::new()
+            .with_data_fragments(data_fragments)
+            .with_data_files(data_files)
+            .with_target_bases(self.target_bases_info.clone())
+            .with_deletion_files(deletion_files);
+        if let Some(payloads) = self
+            .created_blob_payloads
+            .as_ref()
+            .filter(|payloads| !payloads.is_empty())
+        {
+            artifacts = artifacts.with_blob_payloads(Some(payloads.clone()));
+        }
+        artifacts
+    }
+
+    pub(super) async fn into_transaction(
+        self,
+        dataset: &Dataset,
+        params: &MergeInsertParams,
+        transaction_properties: Option<Arc<HashMap<String, String>>>,
+    ) -> Result<Transaction> {
+        let operation = match self.write_result {
+            MergeInsertWriteResult::RewriteRows {
+                deletions,
+                updated_fragments,
+                inserted_fragments,
+                fields_for_preserving_frag_bitmap,
+                ..
+            } => {
+                let AppliedDeletions {
+                    updated_fragments: deletion_updated_fragments,
+                    removed_fragment_ids,
+                } = deletions.into_applied_deletions(dataset.table_view())?;
+                let mut new_fragments = updated_fragments;
+                new_fragments.extend(inserted_fragments);
+                Operation::Update {
+                    removed_fragment_ids,
+                    updated_fragments: deletion_updated_fragments,
+                    new_fragments,
+                    fields_modified: vec![],
+                    compacted_sstables: params.compacted_sstables.clone(),
+                    mem_wal_dir_id: params.mem_wal_dir_id.clone(),
+                    fields_for_preserving_frag_bitmap,
+                    update_mode: Some(UpdateMode::RewriteRows),
+                    inserted_rows_filter: self.inserted_rows_filter,
+                    updated_fragment_offsets: None,
+                }
+            }
+            MergeInsertWriteResult::RewriteColumns {
+                rewritten_fragments,
+                inserted_fragments,
+                fields_modified,
+            } => {
+                let matched_offsets = rewritten_column_offsets(&rewritten_fragments);
+                let updated_fragments = materialize_column_rewrites(
+                    dataset.table_view(),
+                    rewritten_fragments,
+                    dataset.manifest.version.saturating_add(1),
+                )
+                .await?;
+                Operation::Update {
+                    removed_fragment_ids: Vec::new(),
+                    updated_fragments,
+                    new_fragments: inserted_fragments,
+                    fields_modified,
+                    compacted_sstables: params.compacted_sstables.clone(),
+                    mem_wal_dir_id: params.mem_wal_dir_id.clone(),
+                    fields_for_preserving_frag_bitmap: vec![],
+                    update_mode: Some(UpdateMode::RewriteColumns),
+                    inserted_rows_filter: self.inserted_rows_filter,
+                    updated_fragment_offsets: Some(matched_offsets),
+                }
+            }
+        };
+        Ok(TransactionBuilder::new(self.read_version, operation)
+            .transaction_properties(transaction_properties)
+            .build())
+    }
+}
+
+pub(super) fn take_exec_output(plan: &dyn ExecutionPlan) -> Option<MergeInsertOutput> {
+    if let Some(full_exec) = plan.downcast_ref::<FullSchemaMergeInsertExec>() {
+        full_exec.take_output()
+    } else if let Some(in_place_exec) = plan.downcast_ref::<InPlaceMergeInsertExec>() {
+        in_place_exec.take_output()
+    } else if let Some(delete_exec) = plan.downcast_ref::<DeleteOnlyMergeInsertExec>() {
+        delete_exec.take_output()
+    } else {
+        None
+    }
+}
+
+pub(super) fn all_preserving_field_ids(schema: &lance_core::datatypes::Schema) -> Vec<u32> {
+    schema.fields_pre_order().map(|f| f.id as u32).collect()
+}
 
 /// `when_matched` for a write node's plan display; an `UpdateIf` gated by
 /// `MergeConditionExec` names that node rather than a predicate it does not evaluate.
@@ -77,50 +277,4 @@ impl MergeInsertMetrics {
             num_skipped_duplicates,
         }
     }
-}
-
-pub(super) async fn apply_deletions(
-    dataset: &Dataset,
-    removed_row_addrs: &RoaringTreemap,
-) -> crate::Result<(Vec<Fragment>, Vec<u64>)> {
-    let bitmaps = Arc::new(removed_row_addrs.bitmaps().collect::<BTreeMap<_, _>>());
-
-    enum FragmentChange {
-        Unchanged,
-        Modified(Box<Fragment>),
-        Removed(u64),
-    }
-
-    let mut updated_fragments = Vec::new();
-    let mut removed_fragments = Vec::new();
-
-    let mut stream = futures::stream::iter(dataset.get_fragments())
-        .map(move |fragment| {
-            let bitmaps_ref = bitmaps.clone();
-            async move {
-                let fragment_id = fragment.id();
-                if let Some(bitmap) = bitmaps_ref.get(&(fragment_id as u32)) {
-                    match fragment.extend_deletions(*bitmap).await {
-                        Ok(Some(new_fragment)) => {
-                            Ok(FragmentChange::Modified(Box::new(new_fragment.metadata)))
-                        }
-                        Ok(None) => Ok(FragmentChange::Removed(fragment_id as u64)),
-                        Err(e) => Err(e),
-                    }
-                } else {
-                    Ok(FragmentChange::Unchanged)
-                }
-            }
-        })
-        .buffer_unordered(dataset.object_store.io_parallelism());
-
-    while let Some(res) = stream.next().await.transpose()? {
-        match res {
-            FragmentChange::Unchanged => {}
-            FragmentChange::Modified(fragment) => updated_fragments.push(*fragment),
-            FragmentChange::Removed(fragment_id) => removed_fragments.push(fragment_id),
-        }
-    }
-
-    Ok((updated_fragments, removed_fragments))
 }

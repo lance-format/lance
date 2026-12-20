@@ -8,7 +8,6 @@
 //! offset, filter, and row-identity contracts. Integration coverage lives in the
 //! `dataset_scanner_*` test modules.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_schema::SortOptions;
@@ -24,12 +23,14 @@ use lance_core::datatypes::OnMissing;
 use lance_index::IndexCriteria;
 use lance_index::scalar::minhash_lsh::{MinHashLshIndexParams, MinHashQuery};
 use lance_index::vector::DIST_COL;
-use lance_table::format::Fragment;
+use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 
-use crate::dataset::overlay::{collect_overlay_stale_rows_for_segment, overlaid_fragments};
 use crate::index::DatasetIndexExt;
+use crate::index::frag_reuse::resolve_query_segment_coverages;
 use crate::index::loading::DatasetIndexInternalExt;
+use crate::index::segment::validate_segment_params_compatible;
+use crate::index::visibility::IndexVisibility;
 use crate::io::exec::knn::knn_empty_result_schema;
 use crate::io::exec::{
     FilterPlan as ExprFilterPlan, FlatMinHashExec, LanceFilterExec, MinHashSearchExec, Planner,
@@ -38,6 +39,18 @@ use crate::io::exec::{
 use crate::{Error, Result};
 
 use super::{FilterPlan, PlannedFilteredScan, Scanner};
+
+/// Which identity column [`Scanner::plan_uncovered_rows_scan`] projects, and
+/// so which domain the rows it reads are ranked and merged in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UncoveredRowIdentity {
+    /// `_rowid`, for a branch whose index hits are translated to row ids
+    /// before they meet these rows.
+    RowId,
+    /// `_rowaddr`, for a branch that ranks on the identifier its postings
+    /// store and leaves translation to the take above the plan.
+    RowAddr,
+}
 
 impl Scanner {
     /// The source plan of a scan whose `nearest` is a MinHash search.
@@ -135,29 +148,17 @@ impl Scanner {
         // Rows whose value was replaced by a data overlay newer than the index
         // have stale signatures: the index branch blocks them and the flat
         // branch re-scores them from their current value.
-        let mut stale_rows: HashMap<u32, RoaringBitmap> = HashMap::new();
-        if target_fragments
-            .iter()
-            .any(|fragment| !fragment.overlays.is_empty())
-        {
-            let overlaid_frags = overlaid_fragments(target_fragments);
-            for segment in &segments {
-                collect_overlay_stale_rows_for_segment(
-                    segment,
-                    &overlaid_frags,
-                    &mut stale_rows,
-                    self.dataset.schema(),
-                )?;
-            }
-        }
+        let stale_rows =
+            IndexVisibility::from_segments(self.dataset.clone(), &segments, target_fragments)?;
 
         let indexed_plan = if all_unindexed {
             None
         } else {
-            let overlay_block = self.stale_rows_block_mask(&stale_rows).await?;
+            let overlay_block = stale_rows.block_mask().await?;
             let prefilter_source = self
                 .prefilter_source(filter_plan, self.get_indexed_frags(&segments))
                 .await?;
+            let segments = self.prune_minhash_segments(segments).await;
             Some(Arc::new(MinHashSearchExec::new(
                 self.dataset.clone(),
                 query.clone(),
@@ -223,16 +224,64 @@ impl Scanner {
         ))
     }
 
+    /// Avoid opening segments that cannot contain hits in an explicit scan scope.
+    /// The prefilter and overlay/flat plans still use the original segment set.
+    async fn prune_minhash_segments(&self, segments: Vec<IndexMetadata>) -> Vec<IndexMetadata> {
+        let Some(fragments) = &self.fragments else {
+            return segments;
+        };
+        if segments.len() < 2 {
+            return segments;
+        }
+        let target: RoaringBitmap = fragments
+            .iter()
+            .map(|fragment| fragment.id as u32)
+            .collect();
+        if target == *self.dataset.table_state.fragment_bitmap
+            || validate_segment_params_compatible(&[], &segments).is_err()
+        {
+            // Keep the full set so the execution node still reports mismatched parameters.
+            return segments;
+        }
+
+        let refs = segments.iter().collect::<Vec<_>>();
+        match resolve_query_segment_coverages(&self.dataset, &refs).await {
+            Ok(coverages)
+                if coverages
+                    .iter()
+                    .any(|coverage| !coverage.is_disjoint(&target)) =>
+            {
+                segments
+                    .into_iter()
+                    .zip(coverages)
+                    .filter_map(|(segment, coverage)| {
+                        (!coverage.is_disjoint(&target)).then_some(segment)
+                    })
+                    .collect()
+            }
+            // Do not interpret missing or unverifiable coverage as an empty segment.
+            _ => segments,
+        }
+    }
+
     /// One plan over the rows an index does not cover: whole unindexed
     /// fragments (filtered while reading) and stale rows of a data overlay
-    /// (taken by address, then filtered), projected to `_rowid` plus
+    /// (taken by address, then filtered), projected to `identity` plus
     /// `columns` and the filter's columns.
+    ///
+    /// `identity` is the column the caller's index branch identifies hits by,
+    /// so that the flat and indexed sides of one search can be unioned and
+    /// ranked against each other: MinHash translates its index hits to row ids
+    /// and so wants [`UncoveredRowIdentity::RowId`], while FTS keeps its whole
+    /// path in the row-address domain and wants
+    /// [`UncoveredRowIdentity::RowAddr`].
     pub(super) async fn plan_uncovered_rows_scan(
         &self,
         fragments: Vec<Fragment>,
-        stale_rows: HashMap<u32, RoaringBitmap>,
+        stale_rows: IndexVisibility,
         mut columns: Vec<String>,
         filter_plan: &ExprFilterPlan,
+        identity: UncoveredRowIdentity,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let filter_expr = if stale_rows.is_empty() {
             filter_plan.refine_expr.as_ref()
@@ -242,11 +291,11 @@ impl Scanner {
         if let Some(filter_expr) = filter_expr {
             columns.extend(Planner::column_names_in_expr(filter_expr));
         }
-        let scan_projection = self
-            .dataset
-            .empty_projection()
-            .with_row_id()
-            .union_columns(&columns, OnMissing::Error)?;
+        let scan_projection = match identity {
+            UncoveredRowIdentity::RowId => self.dataset.empty_projection().with_row_id(),
+            UncoveredRowIdentity::RowAddr => self.dataset.empty_projection().with_row_addr(),
+        }
+        .union_columns(&columns, OnMissing::Error)?;
 
         let mut inputs = Vec::with_capacity(2);
         if !fragments.is_empty() {
@@ -266,7 +315,9 @@ impl Scanner {
         }
         if !stale_rows.is_empty() {
             // A take by address applies no filter, so the whole plan runs here
-            let mut plan = self.stale_rows_take(&stale_rows, scan_projection).await?;
+            let mut plan = self
+                .row_addrs_take(stale_rows.physical_selection(), scan_projection)
+                .await?;
             if let Some(filter) = filter_plan.full_expr.as_ref() {
                 let planner = Planner::new(plan.schema());
                 let filter = planner.optimize_expr(filter.clone())?;
@@ -295,7 +346,7 @@ impl Scanner {
     async fn plan_flat_minhash(
         &self,
         fragments: Vec<Fragment>,
-        stale_rows: HashMap<u32, RoaringBitmap>,
+        stale_rows: IndexVisibility,
         query: &MinHashQuery,
         params: &MinHashLshIndexParams,
         limit: usize,
@@ -307,6 +358,7 @@ impl Scanner {
                 stale_rows,
                 vec![query.column.clone()],
                 filter_plan,
+                UncoveredRowIdentity::RowId,
             )
             .await?;
         let mut plan = self.ensure_column_alias(plan, &query.column)?;

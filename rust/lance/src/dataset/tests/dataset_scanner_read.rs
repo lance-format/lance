@@ -7,12 +7,16 @@ use std::time::{Duration, Instant};
 
 use arrow::array::as_primitive_array;
 use arrow::datatypes::{Int32Type, Int64Type};
+use arrow_array::builder::{LargeBinaryBuilder, MapBuilder, StringBuilder};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, UInt64Type};
 use arrow_array::{
-    ArrayRef, FixedSizeListArray, Float16Array, Float32Array, Int32Array, Int64Array,
-    LargeStringArray, RecordBatch, RecordBatchIterator, StringArray, StructArray,
+    Array, ArrayRef, BinaryArray, BooleanArray, Decimal128Array, DictionaryArray,
+    FixedSizeBinaryArray, FixedSizeListArray, Float16Array, Float32Array, Float64Array, Int32Array,
+    Int64Array, LargeBinaryArray, LargeListArray, LargeStringArray, ListArray, NullArray,
+    RecordBatch, RecordBatchIterator, StringArray, StructArray,
 };
+use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
 use arrow_select::concat::concat_batches;
 use futures::TryStreamExt;
@@ -20,14 +24,20 @@ use futures::stream::StreamExt;
 use half::f16;
 use lance_arrow::SchemaExt;
 use lance_core::ROW_ID;
+use lance_core::cache::{CacheSnapshotMode, LanceCache};
 use lance_core::utils::tempfile::TempStrDir;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_datagen::{
     ArrayGeneratorExt, BatchCount, ByteCount, Dimension, RowCount, array, gen_batch,
 };
+use lance_encoding::constants::STRUCTURAL_ENCODING_META_KEY;
+use lance_encoding::decoder::{DecoderPlugins, PageEncoding};
+use lance_encoding::format::metadata::page_layout::Layout as PageLayout;
+use lance_file::reader::{FOOTER_LEN, FileReader, FileReaderOptions};
 use lance_file::version::LanceFileVersion;
 use lance_index::IndexType;
 use lance_index::scalar::inverted::query::MatchQuery;
+use lance_index::scalar::minhash_lsh::MinHashQuery;
 use lance_index::scalar::{FullTextSearchQuery, ScalarIndexParams};
 use lance_index::vector::ApproxMode;
 use lance_index::vector::hnsw::builder::HnswBuildParams;
@@ -35,13 +45,18 @@ use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::pq::PQBuildParams;
 use lance_index::vector::sq::builder::SQBuildParams;
 use lance_io::object_store::ObjectStoreParams;
+use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::utils::CachedFileSize;
+use lance_io::utils::tracking_store::IOTracker;
 use lance_linalg::distance::MetricType;
 use lance_testing::datagen::{BatchGenerator, IncrementingInt32, RandomVector};
 use object_store::throttle::ThrottleConfig;
 use rstest::rstest;
 
 use crate::blob::{BlobArrayBuilder, blob_field};
+use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
+use crate::dataset::rowids::get_row_id_index;
 use crate::dataset::scanner::test_dataset::{
     TestVectorDataset, assert_scan_slice_matches, find_filtered_read,
 };
@@ -53,6 +68,1158 @@ use crate::index::vector::VectorIndexParams;
 use crate::io::exec::filtered_read::FilteredReadThreadingMode;
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount, ThrottledStoreWrapper};
 use crate::{Error, Result};
+
+#[tokio::test]
+async fn test_transform_elements_scan_and_update() {
+    let elements = StructArray::from(vec![(
+        Arc::new(ArrowField::new("label", DataType::Utf8, true)),
+        Arc::new(StringArray::from(vec!["car", "person", "bike", "car"])) as ArrayRef,
+    )]);
+    let lists = ListArray::new(
+        Arc::new(ArrowField::new("item", elements.data_type().clone(), true)),
+        OffsetBuffer::from_lengths([2, 0, 0, 1, 1]),
+        Arc::new(elements),
+        Some(NullBuffer::from(vec![true, true, false, true, true])),
+    );
+    let batch = RecordBatch::try_from_iter(vec![("items", Arc::new(lists) as ArrayRef)]).unwrap();
+    let dir = TempStrDir::default();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        &dir,
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 3);
+    let transformed = dataset
+        .scan()
+        .project_with_transform(&[("labels", "transform_elements(items, 'upper(label)')")])
+        .unwrap()
+        .batch_size(1)
+        .try_into_batch()
+        .await
+        .unwrap();
+    let labels = transformed["labels"].as_list::<i32>();
+    assert_eq!(labels.value_offsets(), &[0, 2, 2, 2, 3, 4]);
+    assert!(labels.is_null(2));
+    assert_eq!(
+        labels.values().as_string::<i32>(),
+        &StringArray::from(vec!["CAR", "PERSON", "BIKE", "CAR"])
+    );
+    let selected = dataset
+        .scan()
+        .filter("array_has(transform_elements(items, 'upper(label)'), 'CAR')")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(selected.num_rows(), 2);
+    assert_eq!(
+        selected["items"].as_ref(),
+        arrow_select::take::take(&batch["items"], &Int32Array::from(vec![0, 4]), None)
+            .unwrap()
+            .as_ref()
+    );
+    let updated = crate::dataset::UpdateBuilder::new(Arc::new(dataset))
+        .set(
+            "items",
+            "transform_elements(items, 'named_struct(''label'', upper(label))')",
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(updated.rows_updated, 5);
+    let stored = updated.new_dataset.scan().try_into_batch().await.unwrap();
+    let lists = stored["items"].as_list::<i32>();
+    assert_eq!(lists.value_offsets(), labels.value_offsets());
+    assert!(lists.is_null(2));
+    assert_eq!(
+        lists
+            .values()
+            .as_struct()
+            .column_by_name("label")
+            .unwrap()
+            .as_ref(),
+        labels.values().as_ref()
+    );
+}
+
+#[tokio::test]
+async fn test_transform_elements_nested_collection_scan_and_update() {
+    let nested = StructArray::new(
+        Fields::from(vec![ArrowField::new("value", DataType::Int32, true)]),
+        vec![Arc::new(Int32Array::from(vec![99, 7, 99]))],
+        Some(NullBuffer::from(vec![false, true, false])),
+    );
+    let nested = ListArray::new(
+        Arc::new(ArrowField::new("item", nested.data_type().clone(), true)),
+        OffsetBuffer::from_lengths([1, 1, 1]),
+        Arc::new(nested),
+        None,
+    );
+    let elements = StructArray::from(vec![
+        (
+            Arc::new(ArrowField::new("nested", nested.data_type().clone(), true)),
+            Arc::new(nested) as ArrayRef,
+        ),
+        (
+            Arc::new(ArrowField::new("value", DataType::Int32, true)),
+            Arc::new(Int32Array::from(vec![0, 0, 0])) as ArrayRef,
+        ),
+    ]);
+    let lists = ListArray::new(
+        Arc::new(ArrowField::new("item", elements.data_type().clone(), true)),
+        OffsetBuffer::from_lengths([1, 0, 1, 1]),
+        Arc::new(elements),
+        None,
+    );
+    let batch = RecordBatch::try_from_iter(vec![("items", Arc::new(lists) as ArrayRef)]).unwrap();
+    let dir = TempStrDir::default();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        &dir,
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+    let projected = dataset
+        .scan()
+        .project_with_transform(&[(
+            "values",
+            "transform_elements(items, 'nested[1][''value'']')",
+        )])
+        .unwrap()
+        .batch_size(1)
+        .try_into_batch()
+        .await
+        .unwrap();
+    let expected = Int32Array::from(vec![None, Some(7), None]);
+    assert_eq!(
+        projected["values"].as_list::<i32>().value_offsets(),
+        &[0, 1, 1, 2, 3]
+    );
+    assert_eq!(
+        projected["values"].as_list::<i32>().values().as_ref(),
+        &expected
+    );
+    assert_eq!(
+        dataset
+            .count_rows(Some(
+                "array_has(transform_elements(items, 'nested[1][''value'']'), 99)".to_string()
+            ))
+            .await
+            .unwrap(),
+        0
+    );
+    let updated = crate::dataset::UpdateBuilder::new(Arc::new(dataset))
+        .set(
+            "items",
+            "transform_elements(items, 'named_struct(''nested'', nested, ''value'', nested[1][''value''])')",
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(updated.rows_updated, 4);
+    let stored = updated.new_dataset.scan().try_into_batch().await.unwrap();
+    let values = stored["items"]
+        .as_list::<i32>()
+        .values()
+        .as_struct()
+        .column_by_name("value")
+        .unwrap();
+    assert_eq!(values.as_ref(), &expected);
+}
+
+fn structural_list_test_values(kind: &str) -> ArrayRef {
+    match kind {
+        "null" => Arc::new(NullArray::new(6)),
+        "empty_struct" => Arc::new(StructArray::new_empty_fields(
+            6,
+            Some(NullBuffer::from(vec![true, false, true, true, false, true])),
+        )),
+        "bool" => Arc::new(BooleanArray::from(vec![
+            Some(true),
+            None,
+            Some(false),
+            Some(true),
+            Some(false),
+            None,
+        ])),
+        "int" => Arc::new(Int64Array::from(vec![
+            Some(71),
+            None,
+            Some(-2),
+            Some(i64::MAX),
+            Some(0),
+            Some(9),
+        ])),
+        "float" => Arc::new(Float64Array::from(vec![
+            Some(f64::NAN),
+            None,
+            Some(-0.0),
+            Some(3.5),
+            Some(f64::INFINITY),
+            Some(-2.0),
+        ])),
+        "decimal" => Arc::new(
+            Decimal128Array::from(vec![
+                Some(12345),
+                None,
+                Some(-11),
+                Some(0),
+                Some(90),
+                Some(81),
+            ])
+            .with_precision_and_scale(20, 4)
+            .unwrap(),
+        ),
+        "string" => Arc::new(LargeStringArray::from(vec![
+            Some("payload"),
+            None,
+            Some(""),
+            Some("αβγ"),
+            Some("other"),
+            Some("last"),
+        ])),
+        "binary" => Arc::new(LargeBinaryArray::from_iter(
+            (0..6).map(|i| (i != 1).then(|| vec![i as u8; 1024])),
+        )),
+        "blob" => {
+            let mut builder = BlobArrayBuilder::new(6);
+            builder.push_bytes(vec![71; 16 * 1024]).unwrap();
+            builder.push_null().unwrap();
+            builder.push_empty().unwrap();
+            builder.push_bytes(vec![72; 16 * 1024]).unwrap();
+            builder.push_bytes(vec![73; 16 * 1024]).unwrap();
+            builder.push_null().unwrap();
+            builder.finish().unwrap()
+        }
+        "fixed_binary" => Arc::new(
+            FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                (0..6).map(|i| (i != 1).then(|| vec![i as u8; 32])),
+                32,
+            )
+            .unwrap(),
+        ),
+        "fixed_list" => Arc::new(FixedSizeListArray::new(
+            Arc::new(ArrowField::new("item", DataType::Int32, false)),
+            128,
+            Arc::new(Int32Array::from_iter_values(0..6 * 128)),
+            Some(NullBuffer::from(vec![true, false, true, true, true, true])),
+        )),
+        "fixed_nested" => {
+            let values = structural_list_test_values("nested");
+            let values = arrow_select::concat::concat(&[values.as_ref(), values.as_ref()]).unwrap();
+            Arc::new(FixedSizeListArray::new(
+                Arc::new(ArrowField::new("item", values.data_type().clone(), true)),
+                2,
+                values,
+                Some(NullBuffer::from(vec![true, false, true, true, true, true])),
+            ))
+        }
+        "list" | "large_list" => {
+            let values = structural_list_test_values("int");
+            let field = Arc::new(ArrowField::new("item", values.data_type().clone(), true));
+            let nulls = Some(NullBuffer::from(vec![true, true, false, true, false, true]));
+            if kind == "list" {
+                Arc::new(ListArray::new(
+                    field,
+                    OffsetBuffer::new(vec![0_i32, 2, 2, 4, 5, 5, 6].into()),
+                    values,
+                    nulls,
+                ))
+            } else {
+                Arc::new(LargeListArray::new(
+                    field,
+                    OffsetBuffer::new(vec![0_i64, 2, 2, 4, 5, 5, 6].into()),
+                    values,
+                    nulls,
+                ))
+            }
+        }
+        "struct" | "nested" => {
+            let child =
+                structural_list_test_values(if kind == "nested" { "list" } else { "binary" });
+            Arc::new(StructArray::new(
+                vec![
+                    ArrowField::new("id", DataType::Int32, false),
+                    ArrowField::new("value", child.data_type().clone(), true),
+                ]
+                .into(),
+                vec![Arc::new(Int32Array::from_iter_values(0..6)), child],
+                Some(NullBuffer::from(vec![true, false, true, true, true, true])),
+            ))
+        }
+        // A struct whose only child is stored full-zip, so list structure reads use that page.
+        "binary_struct" | "vector_struct" => {
+            let child: ArrayRef = if kind == "binary_struct" {
+                structural_list_test_values("binary")
+            } else {
+                Arc::new(FixedSizeListArray::new(
+                    Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                    128,
+                    Arc::new(Float32Array::from_iter_values(
+                        (0..6 * 128).map(|v| v as f32),
+                    )),
+                    None,
+                ))
+            };
+            Arc::new(StructArray::new(
+                vec![ArrowField::new("value", child.data_type().clone(), true)].into(),
+                vec![child],
+                None,
+            ))
+        }
+        "map" => {
+            let mut builder =
+                MapBuilder::new(None, StringBuilder::new(), LargeBinaryBuilder::new());
+            for i in 0..6 {
+                if i > 1 {
+                    builder.keys().append_value(format!("key-{i}"));
+                    builder.values().append_value(vec![i as u8; 512]);
+                }
+                builder.append(i != 0).unwrap();
+            }
+            Arc::new(builder.finish())
+        }
+        "dictionary" => Arc::new(
+            DictionaryArray::<arrow_array::types::Int16Type>::try_new(
+                arrow_array::Int16Array::from(vec![
+                    Some(0),
+                    None,
+                    Some(1),
+                    Some(0),
+                    Some(2),
+                    Some(1),
+                ]),
+                Arc::new(StringArray::from(vec!["red", "green", "blue"])),
+            )
+            .unwrap(),
+        ),
+        _ => panic!("Unknown fixture {kind}"),
+    }
+}
+
+#[rstest]
+#[case::null("null")]
+#[case::empty_struct("empty_struct")]
+#[case::boolean("bool")]
+#[case::integer("int")]
+#[case::float("float")]
+#[case::decimal("decimal")]
+#[case::string("string")]
+#[case::binary("binary")]
+#[case::fixed_binary("fixed_binary")]
+#[case::fixed_list("fixed_list")]
+#[case::fixed_nested("fixed_nested")]
+#[case::list("list")]
+#[case::large_list("large_list")]
+#[case::structure("struct")]
+#[case::nested("nested")]
+#[case::map("map")]
+#[case::dictionary("dictionary")]
+#[case::blob("blob")]
+#[tokio::test]
+async fn test_list_structure_element_types(
+    #[case] kind: &str,
+    #[values(false, true)] large_list: bool,
+    #[values(LanceFileVersion::V2_2, LanceFileVersion::V2_3)] version: LanceFileVersion,
+) {
+    let values = structural_list_test_values(kind);
+    let field = if kind == "blob" {
+        Arc::new(blob_field("item", true))
+    } else {
+        Arc::new(ArrowField::new("item", values.data_type().clone(), true))
+    };
+    let nulls = Some(NullBuffer::from(vec![false, true, true, true, true, true]));
+    let lists: ArrayRef = if large_list {
+        Arc::new(LargeListArray::new(
+            field,
+            OffsetBuffer::new(vec![0_i64, 0, 0, 1, 3, 4, 6].into()),
+            values,
+            nulls,
+        ))
+    } else {
+        Arc::new(ListArray::new(
+            field,
+            OffsetBuffer::new(vec![0_i32, 0, 0, 1, 3, 4, 6].into()),
+            values,
+            nulls,
+        ))
+    };
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "items",
+        lists.data_type().clone(),
+        true,
+    )]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![lists]).unwrap();
+    let expressions = [
+        ("length", "array_length(items)"),
+        ("present", "array_length(items) > 0"),
+        ("missing", "items IS NULL"),
+    ];
+    // Evaluate the original arrays with DataFusion, independently of the file reader.
+    let projection = lance_datafusion::projection::ProjectionPlan::from_expressions(
+        Arc::new(Schema::try_from(schema.as_ref()).unwrap()),
+        &expressions,
+    )
+    .unwrap();
+    let expected = projection.project_batch(batch.clone()).await.unwrap();
+    let dir = TempStrDir::default();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], schema),
+        &dir,
+        Some(WriteParams {
+            max_rows_per_file: 3,
+            data_storage_version: Some(version),
+            ..Default::default()
+        }),
+    )
+    .await;
+    // V2.2 never supported writing empty structs under lists. Preserve that
+    // existing format boundary; V2.3 exercises their structural read below.
+    if kind == "empty_struct" && version == LanceFileVersion::V2_2 {
+        let error = dataset.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("Empty structs with rep/def information")
+        );
+        return;
+    }
+    let dataset = dataset.unwrap();
+    let stored_baseline = dataset.scan().try_into_batch().await.unwrap();
+    let actual = dataset
+        .scan()
+        .project_with_transform(&expressions)
+        .unwrap()
+        .batch_size(1)
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        actual.schema().fields(),
+        expected.schema().fields(),
+        "{kind}, {version:?}"
+    );
+    assert_eq!(actual.columns(), expected.columns(), "{kind}, {version:?}");
+    let inner_expression = [("inner_length", "array_length(items, 2)")];
+    let inner_projection = lance_datafusion::projection::ProjectionPlan::from_expressions(
+        Arc::new(Schema::try_from(stored_baseline.schema().as_ref()).unwrap()),
+        &inner_expression,
+    )
+    .unwrap();
+    let expected_inner = inner_projection
+        .project_batch(stored_baseline.slice(2, 4))
+        .await
+        .unwrap();
+    let actual_inner = dataset
+        .scan()
+        .filter("array_length(items) > 0")
+        .unwrap()
+        .project_with_transform(&inner_expression)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(actual_inner, expected_inner, "Nested dimension, {kind}");
+    assert_eq!(
+        dataset
+            .count_rows(Some(
+                "items IS NOT NULL AND array_length(items) > 0".to_string()
+            ))
+            .await
+            .unwrap(),
+        4
+    );
+    let actual = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(
+        actual, stored_baseline,
+        "Normal reads must not observe placeholders"
+    );
+}
+
+#[tokio::test]
+async fn test_list_transforms_skip_values() {
+    // list<int32>: [NULL, [], [1], [2, 1, 2], [3, 3]]. The transforms preserve
+    // null-ness (and array_sort the length), so the structural read can skip the
+    // values without changing the result.
+    let values: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 1, 2, 3, 3]));
+    let lists: ArrayRef = Arc::new(ListArray::new(
+        Arc::new(ArrowField::new("item", DataType::Int32, true)),
+        OffsetBuffer::new(vec![0_i32, 0, 0, 1, 4, 6].into()),
+        values,
+        Some(NullBuffer::from(vec![false, true, true, true, true])),
+    ));
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "items",
+        lists.data_type().clone(),
+        true,
+    )]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![lists]).unwrap();
+    let expressions = [
+        ("sorted_null", "array_sort(items) IS NULL"),
+        ("distinct_null", "array_distinct(items) IS NULL"),
+        ("sorted_length", "array_length(array_sort(items))"),
+        ("outer_length", "array_length(array_sort(items), 1)"),
+        (
+            "descending_length",
+            "array_length(array_sort(items, 'DESC', 'NULLS LAST'))",
+        ),
+        (
+            "null_option",
+            "array_sort(items, CAST(NULL AS VARCHAR)) IS NULL",
+        ),
+    ];
+    let projection = lance_datafusion::projection::ProjectionPlan::from_expressions(
+        Arc::new(Schema::try_from(schema.as_ref()).unwrap()),
+        &expressions,
+    )
+    .unwrap();
+    let expected = projection.project_batch(batch.clone()).await.unwrap();
+    let dir = TempStrDir::default();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], schema),
+        &dir,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_3),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let actual = dataset
+        .scan()
+        .project_with_transform(&expressions)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(actual, expected);
+}
+
+#[rstest]
+#[case::inner_dimension(true, "array_length(array_sort(items), 2)")]
+#[case::dynamic_dimension(true, "array_length(array_sort(items), dimension)")]
+#[case::sort_null(
+    false,
+    "array_sort(items, CASE WHEN array_contains(items, 1) THEN CAST(NULL AS VARCHAR) ELSE 'ASC' END) IS NULL"
+)]
+#[case::sort_not_null(
+    false,
+    "array_sort(items, CASE WHEN array_contains(items, 1) THEN CAST(NULL AS VARCHAR) ELSE 'ASC' END) IS NOT NULL"
+)]
+#[case::sort_length(
+    false,
+    "array_length(array_sort(items, CASE WHEN array_contains(items, 1) THEN CAST(NULL AS VARCHAR) ELSE 'ASC' END))"
+)]
+#[case::sort_nonempty(
+    false,
+    "array_length(array_sort(items, CASE WHEN array_contains(items, 1) THEN CAST(NULL AS VARCHAR) ELSE 'ASC' END)) > 0"
+)]
+#[case::nested_sort(
+    false,
+    "array_sort(array_sort(items, CASE WHEN array_contains(items, 1) THEN CAST(NULL AS VARCHAR) ELSE 'ASC' END)) IS NULL"
+)]
+#[case::null_order(
+    false,
+    "array_length(array_sort(items, 'ASC', CASE WHEN array_contains(items, 1) THEN CAST(NULL AS VARCHAR) ELSE 'NULLS FIRST' END))"
+)]
+#[tokio::test]
+async fn test_list_transforms_value_dependencies(#[case] nested: bool, #[case] expression: &str) {
+    let lists: ArrayRef = if nested {
+        // Sorting [[2], [1, 2]] puts the longer sublist first only with real values.
+        let inner: ArrayRef = Arc::new(ListArray::new(
+            Arc::new(ArrowField::new("item", DataType::Int32, true)),
+            OffsetBuffer::new(vec![0_i32, 1, 3].into()),
+            Arc::new(Int32Array::from(vec![2, 1, 2])),
+            None,
+        ));
+        Arc::new(ListArray::new(
+            Arc::new(ArrowField::new("item", inner.data_type().clone(), true)),
+            OffsetBuffer::new(vec![0_i32, 2].into()),
+            inner,
+            None,
+        ))
+    } else {
+        Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>([Some(
+            vec![Some(1), Some(2)],
+        )]))
+    };
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("items", lists.data_type().clone(), true),
+        ArrowField::new("dimension", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![lists, Arc::new(Int64Array::from(vec![2]))],
+    )
+    .unwrap();
+    let expressions = [("result", expression)];
+    let projection = lance_datafusion::projection::ProjectionPlan::from_expressions(
+        Arc::new(Schema::try_from(schema.as_ref()).unwrap()),
+        &expressions,
+    )
+    .unwrap();
+    let expected = projection.project_batch(batch.clone()).await.unwrap();
+    let expected = concat_batches(&expected.schema(), [&expected, &expected]).unwrap();
+    let dir = TempStrDir::default();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone()), Ok(batch)], schema),
+        &dir,
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            data_storage_version: Some(LanceFileVersion::V2_3),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+    let ordinary = dataset
+        .scan()
+        .project_with_transform(&[("result", expression), ("raw", "items")])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        ordinary["result"].as_ref(),
+        expected["result"].as_ref(),
+        "{expression}"
+    );
+    let actual = dataset
+        .scan()
+        .project_with_transform(&expressions)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(actual, expected, "{expression}");
+}
+
+#[rstest]
+#[case::list_binary_22(false, false, false, LanceFileVersion::V2_2, "fullzip")]
+#[case::list_binary_23(false, false, false, LanceFileVersion::V2_3, "fullzip")]
+#[case::large_list_large_binary_22(true, true, true, LanceFileVersion::V2_2, "fullzip")]
+#[case::large_list_large_binary_23(true, true, true, LanceFileVersion::V2_3, "fullzip")]
+#[case::list_large_binary_22(false, true, true, LanceFileVersion::V2_2, "fullzip")]
+#[case::list_large_binary_23(false, true, true, LanceFileVersion::V2_3, "fullzip")]
+#[case::large_list_binary_22(true, false, false, LanceFileVersion::V2_2, "fullzip")]
+#[case::large_list_binary_23(true, false, false, LanceFileVersion::V2_3, "fullzip")]
+#[case::miniblock_22(false, true, true, LanceFileVersion::V2_2, "miniblock")]
+#[case::miniblock_23(true, false, true, LanceFileVersion::V2_3, "miniblock")]
+#[case::sparse_23(true, true, true, LanceFileVersion::V2_3, "sparse")]
+#[tokio::test]
+async fn test_list_structure_omits_image_payload(
+    #[case] large_list: bool,
+    #[case] large_binary: bool,
+    #[case] sliced: bool,
+    #[case] version: LanceFileVersion,
+    #[case] layout: &str,
+    #[values(false, true)] nested_column: bool,
+) {
+    let payloads = (1..=4)
+        .map(|seed| {
+            let mut state = seed * 0x9E37_79B9_u64;
+            (0..4096)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    state as u8
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    // A sliced input has a real child before the first visible row. The writer
+    // must normalize it without changing NULL / empty / NULL-element semantics.
+    let mut values: Vec<Option<&[u8]>> = if sliced {
+        vec![Some(b"prefix")]
+    } else {
+        vec![]
+    };
+    let base = values.len() as i64;
+    values.extend([
+        None,
+        Some(b"".as_slice()),
+        Some(&payloads[0]),
+        None,
+        Some(&payloads[1]),
+        Some(&payloads[2]),
+        Some(&payloads[3]),
+    ]);
+    let values: ArrayRef = if large_binary {
+        Arc::new(LargeBinaryArray::from(values))
+    } else {
+        Arc::new(BinaryArray::from(values))
+    };
+    let item = Arc::new(ArrowField::new("item", values.data_type().clone(), true));
+    let mut offsets = vec![
+        base,
+        base,
+        base,
+        base + 1,
+        base + 2,
+        base + 3,
+        base + 5,
+        base + 7,
+    ];
+    let mut validity = vec![false, true, true, true, true, true, true];
+    if sliced {
+        offsets.insert(0, 0);
+        validity.insert(0, true);
+    }
+    let images: ArrayRef = if large_list {
+        Arc::new(LargeListArray::new(
+            item,
+            OffsetBuffer::new(offsets.into()),
+            values,
+            Some(NullBuffer::from(validity)),
+        ))
+    } else {
+        Arc::new(ListArray::new(
+            item,
+            OffsetBuffer::new(
+                offsets
+                    .into_iter()
+                    .map(|n| n as i32)
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+            values,
+            Some(NullBuffer::from(validity)),
+        ))
+    };
+    let images = if sliced { images.slice(1, 7) } else { images };
+    let expected_images = images.clone();
+    let column = if nested_column {
+        "meta.images"
+    } else {
+        "images"
+    };
+    let (field, images): (ArrowField, ArrayRef) = if nested_column {
+        let fields: Fields =
+            vec![ArrowField::new("images", images.data_type().clone(), true)].into();
+        (
+            ArrowField::new("meta", DataType::Struct(fields.clone()), false),
+            Arc::new(StructArray::new(fields, vec![images], None)),
+        )
+    } else {
+        (
+            ArrowField::new("images", images.data_type().clone(), true),
+            images,
+        )
+    };
+    let field = field.with_metadata(std::collections::HashMap::from([(
+        STRUCTURAL_ENCODING_META_KEY.to_string(),
+        layout.to_string(),
+    )]));
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        field,
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int32Array::from_iter_values(0..7)), images],
+    )
+    .unwrap();
+    let dir = TempStrDir::default();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], schema),
+        &dir,
+        Some(WriteParams {
+            max_rows_per_file: 3,
+            data_storage_version: Some(version),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 3);
+
+    // Locate the input's actual, incompressible payloads in the written files.
+    // This oracle does not use the new reader's offset/header parsing.
+    let mut files = std::collections::HashMap::new();
+    let mut found = 0;
+    let mut actual_layouts = BTreeSet::new();
+    let scheduler = ScanScheduler::new(
+        dataset.table_state.object_store.clone(),
+        SchedulerConfig::max_bandwidth(&dataset.table_state.object_store),
+    );
+    for fragment in dataset.get_fragments() {
+        for file in &fragment.metadata().files {
+            let path = dataset
+                .data_file_dir(file)
+                .unwrap()
+                .join(file.path.as_str());
+            let bytes = dataset
+                .table_state
+                .object_store
+                .read_one_all(&path)
+                .await
+                .unwrap();
+            let file_size = bytes.len();
+            assert_eq!(
+                file.file_size_bytes.get().map(|size| size.get()),
+                Some(file_size as u64),
+                "manifest file size for {path}"
+            );
+            let reader = FileReader::try_open(
+                scheduler
+                    .open_file(&path, &file.file_size_bytes)
+                    .await
+                    .unwrap(),
+                None,
+                Arc::<DecoderPlugins>::default(),
+                &LanceCache::no_cache(),
+                FileReaderOptions::default(),
+            )
+            .await
+            .unwrap();
+            for page in reader.metadata().column_infos[1].page_infos.iter() {
+                let page_layout = match &page.encoding {
+                    PageEncoding::Structural(layout) => layout.as_ref().clone(),
+                    PageEncoding::Planar(layout) if layout.sparse().is_some() => {
+                        actual_layouts.insert("sparse");
+                        continue;
+                    }
+                    PageEncoding::Planar(layout) => layout.dense_execution_layout().unwrap(),
+                    PageEncoding::Legacy(_) => panic!("expected current-format fixture"),
+                };
+                actual_layouts.insert(match page_layout.layout.unwrap() {
+                    PageLayout::FullZipLayout(_) => "fullzip",
+                    PageLayout::MiniBlockLayout(_) => "miniblock",
+                    PageLayout::ConstantLayout(_) => "constant",
+                    PageLayout::BlobLayout(_) => "blob",
+                });
+            }
+            let spans = payloads
+                .iter()
+                .filter_map(|payload| {
+                    bytes
+                        .windows(payload.len())
+                        .position(|window| window == payload)
+                        .map(|start| {
+                            found += 1;
+                            start as u64..(start + payload.len()) as u64
+                        })
+                })
+                .collect::<Vec<_>>();
+            files.insert(path, (file_size, spans));
+        }
+    }
+    assert!(
+        actual_layouts.contains(layout),
+        "requested {layout}, actual layouts: {actual_layouts:?}"
+    );
+    assert_eq!(
+        found,
+        payloads.len(),
+        "fixture must store each image inline and uncompressed"
+    );
+
+    let small_file_block_size = files.values().map(|(size, _)| *size).max().unwrap();
+    let large_file_block_size = files.values().map(|(size, _)| *size).min().unwrap() - 1;
+    for (expression, block_size, clear_file_size) in [
+        (
+            format!("array_length({column})"),
+            small_file_block_size,
+            false,
+        ),
+        (
+            format!("list_length({column})"),
+            large_file_block_size,
+            false,
+        ),
+        (
+            format!("array_length({column}, 1)"),
+            small_file_block_size,
+            true,
+        ),
+    ] {
+        let tracker = Arc::new(IOTracker::default());
+        let mut dataset = DatasetBuilder::from_uri(dir.as_str())
+            .with_store_params(ObjectStoreParams {
+                block_size: Some(block_size),
+                object_store_wrapper: Some(tracker.clone()),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap();
+        let missing_size_path = if clear_file_size {
+            let file = &dataset.manifest.fragments[1].files[0];
+            let path = dataset
+                .data_file_dir(file)
+                .unwrap()
+                .join(file.path.as_str());
+            let manifest = Arc::make_mut(&mut dataset.manifest);
+            Arc::make_mut(&mut manifest.fragments)[1].files[0].file_size_bytes =
+                CachedFileSize::unknown();
+            Some(path)
+        } else {
+            None
+        };
+        tracker.incremental_stats();
+        let lengths = dataset
+            .scan()
+            .project_with_transform(&[("length", expression.as_str())])
+            .unwrap()
+            .batch_size(2)
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(
+            lengths
+                .column(0)
+                .as_primitive::<UInt64Type>()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![None, Some(0), Some(1), Some(1), Some(1), Some(2), Some(2)]
+        );
+        let stats = tracker.incremental_stats();
+        for (path, (file_size, payloads)) in &files {
+            let mut requests = stats
+                .requests
+                .iter()
+                .filter(|request| &request.path == path);
+            let expected_heads = usize::from(missing_size_path.as_ref() == Some(path));
+            assert_eq!(
+                requests
+                    .clone()
+                    .filter(|request| request.method == "head")
+                    .count(),
+                expected_heads,
+                "{expression}: HEAD count for {path}"
+            );
+            if expected_heads == 1 {
+                assert_eq!(requests.next().unwrap().method, "head", "{path}");
+            }
+            let mut ranges = requests.map(|request| {
+                assert_eq!(request.method, "get_opts", "{request:?}");
+                request.range.as_ref().unwrap()
+            });
+            let file_size = *file_size as u64;
+            let footer = file_size - FOOTER_LEN as u64..file_size;
+            let first_range = ranges
+                .next()
+                .unwrap_or_else(|| panic!("missing footer read for {path}"));
+            assert_eq!(first_range, &footer, "{expression}: first GET for {path}");
+            for range in std::iter::once(first_range).chain(ranges) {
+                assert_ne!(range, &(0..file_size), "{expression} read all of {path}");
+                assert!(
+                    !payloads
+                        .iter()
+                        .any(|payload| range.start < payload.end && payload.start < range.end),
+                    "{expression} read image payload in {path}: {range:?}"
+                );
+            }
+        }
+        // Reusing this session must not expose placeholders or poison a normal read.
+        let full = dataset
+            .scan()
+            .project_with_transform(&[("images", column)])
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(full.column(0).to_data(), expected_images.to_data());
+    }
+
+    let mut dataset = Dataset::open(&dir).await.unwrap();
+    dataset.delete("id = 4").await.unwrap();
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    dataset.table_state.object_store.io_stats_incremental();
+    let count = dataset
+        .count_rows(Some(format!(
+            "id >= 2 AND {column} IS NOT NULL AND array_length({column}) > 0"
+        )))
+        .await
+        .unwrap();
+    assert_eq!(count, 4);
+    for request in &dataset
+        .table_state
+        .object_store
+        .io_stats_incremental()
+        .requests
+    {
+        if let (Some((_, payloads)), Some(range)) = (files.get(&request.path), &request.range) {
+            assert!(
+                !payloads
+                    .iter()
+                    .any(|p| range.start < p.end && p.start < range.end),
+                "count read payload: {request:?}"
+            );
+        }
+    }
+    let mut mixed = dataset.scan();
+    mixed
+        .project_with_transform(&[
+            ("images", column),
+            ("length", format!("array_length({column})").as_str()),
+        ])
+        .unwrap();
+    let mixed = mixed.try_into_batch().await.unwrap();
+    assert_eq!(mixed.num_rows(), 6);
+    assert_eq!(
+        mixed.column(0).to_data(),
+        arrow_select::take::take(
+            expected_images.as_ref(),
+            &arrow_array::UInt32Array::from(vec![0, 1, 2, 3, 5, 6]),
+            None
+        )
+        .unwrap()
+        .to_data()
+    );
+}
+
+#[tokio::test]
+async fn test_array_slice_projection_and_filter() {
+    let values = ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
+        Some(vec![Some(10), Some(20), Some(30), Some(40)]),
+        Some(vec![]),
+        None,
+        Some(vec![Some(50)]),
+        Some(vec![Some(60), Some(70), Some(80)]),
+        Some(vec![None, Some(90), Some(100)]),
+    ]);
+    let batch = RecordBatch::try_from_iter(vec![
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3, 4, 5])) as ArrayRef,
+        ),
+        ("items", Arc::new(values) as ArrayRef),
+    ])
+    .unwrap();
+    let dir = TempStrDir::default();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        &dir,
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 3);
+    let result = dataset
+        .scan()
+        .project_with_transform(&[("id", "id"), ("slice", "items[2:4]")])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let expected = ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
+        Some(vec![Some(20), Some(30), Some(40)]),
+        Some(vec![]),
+        None,
+        Some(vec![]),
+        Some(vec![Some(70), Some(80)]),
+        Some(vec![Some(90), Some(100)]),
+    ]);
+    assert_eq!(result["id"].as_ref(), batch["id"].as_ref());
+    assert_eq!(result["slice"].as_ref(), &expected);
+
+    let result = dataset
+        .scan()
+        .filter("array_length(items[2:4]) >= 2")
+        .unwrap()
+        .project_with_transform(&[("id", "id"), ("last", "items[-1:-1][1]")])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(result["id"].as_ref(), &Int32Array::from(vec![0, 4, 5]));
+    assert_eq!(
+        result["last"].as_ref(),
+        &Int64Array::from(vec![40, 80, 100])
+    );
+}
+
+#[rstest]
+#[case::primitive("int")]
+#[case::nested_structure("nested")]
+// The second file has no nulls, so its full-zip pages have no control words.
+#[case::full_zip_variable("binary_struct")]
+#[case::full_zip_fixed("vector_struct")]
+#[tokio::test]
+async fn test_list_structure_fixed_outer(
+    #[case] kind: &str,
+    #[values(LanceFileVersion::V2_2, LanceFileVersion::V2_3)] version: LanceFileVersion,
+) {
+    let values = structural_list_test_values(kind);
+    let lists = Arc::new(FixedSizeListArray::new(
+        Arc::new(ArrowField::new("item", values.data_type().clone(), true)),
+        2,
+        values,
+        Some(arrow_buffer::NullBuffer::from(vec![true, false, true])),
+    ));
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "items",
+        lists.data_type().clone(),
+        true,
+    )]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![lists]).unwrap();
+    let dir = TempStrDir::default();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        &dir,
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            data_storage_version: Some(version),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let lengths = dataset
+        .scan()
+        .project_with_transform(&[("length", "array_length(items)")])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        lengths
+            .column(0)
+            .as_primitive::<UInt64Type>()
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![Some(2), None, Some(2)]
+    );
+    assert_eq!(
+        dataset
+            .count_rows(Some("array_length(items) > 0".to_string()))
+            .await
+            .unwrap(),
+        2
+    );
+}
 
 #[tokio::test]
 async fn test_batch_size() {
@@ -104,6 +1271,247 @@ async fn test_batch_size() {
             rows_read += next.num_rows();
         }
     }
+}
+
+#[rstest]
+#[case::binary(false)]
+#[case::utf8(true)]
+#[tokio::test]
+async fn filtered_variable_projection_preserves_automatic_row_batches(#[case] utf8: bool) {
+    let text = "x".repeat(17 * 1024 * 1024);
+    let values = ["first", text.as_str(), "last", ""];
+    let payload: ArrayRef = if utf8 {
+        Arc::new(StringArray::from_iter_values(values))
+    } else {
+        Arc::new(BinaryArray::from_iter_values(values.map(str::as_bytes)))
+    };
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3])) as ArrayRef,
+        ),
+        (
+            "wide",
+            Arc::new(FixedSizeBinaryArray::try_from_iter((0u8..4).map(|i| vec![i; 4096])).unwrap())
+                as ArrayRef,
+        ),
+        ("payload", payload),
+    ])
+    .unwrap();
+    let dir = TempStrDir::default();
+    let schema = batch.schema();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        &dir,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_1),
+            max_rows_per_file: 2,
+            max_rows_per_group: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    ds.delete("id = 3").await.unwrap();
+    let mut scanner = ds.scan();
+    scanner.filter("id % 2 = 1").unwrap();
+    scanner.materialization_style(
+        MaterializationStyle::all_early_except(&["payload"], ds.schema()).unwrap(),
+    );
+    for limit in [None, Some(1024 * 1024)] {
+        if let Some(limit) = limit {
+            scanner.batch_size_bytes(limit);
+        }
+        let plan = scanner.create_plan().await.unwrap();
+        assert_eq!(
+            find_filtered_read(plan.as_ref())
+                .unwrap()
+                .options()
+                .file_reader_options
+                .as_ref()
+                .and_then(|opts| opts.batch_size_bytes),
+            limit
+        );
+        let result = scanner.try_into_batch().await.unwrap();
+        assert_eq!(result.num_rows(), 1);
+        assert_eq!(result["id"].as_primitive::<Int32Type>().value(0), 1);
+        if utf8 {
+            assert_eq!(result["payload"].as_string::<i32>().value(0), text);
+        } else {
+            assert_eq!(
+                result["payload"].as_binary::<i32>().value(0),
+                text.as_bytes()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn automatic_byte_batches_follow_the_projected_width() {
+    let dataset = gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .col(
+            "wide",
+            array::rand_vec::<Float32Type>(Dimension::from(1024)),
+        )
+        .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(4))
+        .await
+        .unwrap();
+    let mut scanner = dataset.scan();
+    scanner.filter("id >= 0").unwrap();
+    for (column, expected) in [("wide", Some(16 * 1024 * 1024)), ("id", None)] {
+        scanner.project(&[column]).unwrap();
+        let plan = scanner.create_plan().await.unwrap();
+        assert_eq!(
+            find_filtered_read(plan.as_ref())
+                .unwrap()
+                .options()
+                .file_reader_options
+                .as_ref()
+                .and_then(|options| options.batch_size_bytes),
+            expected,
+        );
+        assert_eq!(scanner.try_into_batch().await.unwrap().num_rows(), 8);
+    }
+    scanner
+        .project(&["wide"])
+        .unwrap()
+        .batch_size(3)
+        .strict_batch_size(true);
+    let rows = scanner
+        .try_into_stream()
+        .await
+        .unwrap()
+        .map_ok(|batch| batch.num_rows())
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(rows, [3, 3, 2]);
+}
+
+#[tokio::test]
+async fn dictionary_projection_uses_the_width_of_its_other_columns() {
+    let tags = structural_list_test_values("dictionary");
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from_iter_values(0..6)) as ArrayRef,
+        ),
+        ("tag", tags.clone()),
+        (
+            "wide",
+            Arc::new(FixedSizeBinaryArray::try_from_iter((0u8..6).map(|i| vec![i; 4096])).unwrap())
+                as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let schema = batch.schema();
+    let dir = TempStrDir::default();
+    let ds = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        &dir,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_1),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    for (projection, filter, explicit, expected) in [
+        (vec!["id", "tag"], false, None, None),
+        (vec!["tag", "wide"], false, None, Some(16 << 20)),
+        (vec!["tag", "wide"], true, None, None),
+        (vec!["id", "tag"], false, Some(1024), Some(1024)),
+    ] {
+        let mut scanner = ds.scan();
+        scanner.project(&projection).unwrap();
+        if filter {
+            scanner.filter("id >= 0").unwrap();
+        }
+        if let Some(bytes) = explicit {
+            scanner.batch_size_bytes(bytes);
+        }
+        let plan = scanner.create_plan().await.unwrap();
+        assert_eq!(
+            find_filtered_read(plan.as_ref())
+                .unwrap()
+                .options()
+                .file_reader_options
+                .as_ref()
+                .and_then(|opts| opts.batch_size_bytes),
+            expected
+        );
+        let result = scanner.try_into_batch().await.unwrap();
+        assert_eq!(result["tag"].as_ref(), tags.as_ref());
+    }
+}
+
+#[rstest]
+#[case::structural(LanceFileVersion::V2_1)]
+#[case::v2_0(LanceFileVersion::V2_0)]
+#[tokio::test]
+async fn fixed_width_late_read_batches_keys_before_gathering(#[case] version: LanceFileVersion) {
+    const DIM: usize = 1024;
+    const ROWS: i32 = 6400;
+    const BUDGET: usize = 16 * 1024 * 1024;
+
+    let mut dataset = gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .col(
+            "wide",
+            array::cycle_vec(array::step::<Float32Type>(), Dimension::from(DIM as u32)),
+        )
+        .into_ram_dataset_with_params(
+            FragmentCount::from(2),
+            FragmentRowCount::from(3200),
+            Some(WriteParams {
+                data_storage_version: Some(version),
+                max_rows_per_file: 3200,
+                max_rows_per_group: 3200,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    dataset.delete("id % 97 = 0").await.unwrap();
+    let mut scanner = dataset.scan();
+    scanner
+        .project(&["id", "wide"])
+        .unwrap()
+        .filter("id % 7 != 0")
+        .unwrap()
+        .materialization_style(MaterializationStyle::AllLate);
+    if version == LanceFileVersion::V2_0 {
+        // V2.0 decoders ignore an explicit byte target. Keep their established
+        // post-gather splitting behavior for a batch between one and two targets.
+        scanner.batch_size_bytes(BUDGET as u64);
+    }
+    let plan = scanner.explain_plan(false).await.unwrap();
+    assert!(
+        plan.contains("projection=[wide], source=stream(_rowid)"),
+        "{plan}"
+    );
+
+    let mut expected = (0..ROWS).filter(|id| id % 97 != 0 && id % 7 != 0);
+    let mut batches = scanner.try_into_stream().await.unwrap();
+    let mut max_bytes = 0;
+    while let Some(batch) = batches.try_next().await.unwrap() {
+        max_bytes = max_bytes.max(batch.num_rows() * (4 + DIM * 4));
+        let ids = batch
+            .column_by_name("id")
+            .unwrap()
+            .as_primitive::<Int32Type>();
+        let wide = batch.column_by_name("wide").unwrap().as_fixed_size_list();
+        for (row, id) in ids.values().iter().copied().enumerate() {
+            assert_eq!(Some(id), expected.next());
+            let vector = wide.value(row);
+            let values = vector.as_primitive::<Float32Type>().values();
+            assert_eq!(values[0], (id as usize * DIM) as f32);
+            assert_eq!(values[DIM - 1], ((id as usize + 1) * DIM - 1) as f32);
+        }
+    }
+    assert!(expected.next().is_none());
+    assert_eq!(max_bytes <= BUDGET, version == LanceFileVersion::V2_1);
 }
 
 #[tokio::test]
@@ -224,7 +1632,7 @@ async fn test_batch_size_bytes_across_data_files() {
 // Payloads vary per row so they do not collapse under compression.
 // The legacy `lance-encoding:blob` metadata marker is rejected for file
 // version >= 2.2, so fixtures must use the v2 logical array.
-fn v2_blob_array(rows: usize, base: usize) -> ArrayRef {
+pub(super) fn v2_blob_array(rows: usize, base: usize) -> ArrayRef {
     let mut builder = BlobArrayBuilder::new(rows);
     for r in 0..rows {
         let seed = (base + r).wrapping_mul(2654435761);
@@ -402,6 +1810,47 @@ async fn test_strict_batch_size() {
 
     let batch_sizes = batches.iter().map(|b| b.num_rows()).collect::<Vec<_>>();
     assert_eq!(batch_sizes, vec![10, 10, 1]);
+}
+
+/// `batch_size` caps the rows per batch when a filter is followed by a
+/// late-materialization take, which merges the small filtered batches
+#[rstest]
+#[tokio::test]
+async fn test_filtered_late_materialization_respects_batch_size(
+    #[values(7, 10, 20)] batch_size: usize,
+    #[values(MaterializationStyle::AllLate, MaterializationStyle::Heuristic)]
+    style: MaterializationStyle,
+) {
+    let dataset = lance_datagen::gen_batch()
+        .col("id", array::step::<Int64Type>())
+        .col("v", array::cycle::<Int64Type>(vec![0, 1, 2, 3, 4]))
+        .col("s", array::rand_utf8(ByteCount::from(32), false))
+        .into_ram_dataset(FragmentCount::from(3), FragmentRowCount::from(100))
+        .await
+        .unwrap();
+
+    let mut scan = dataset.scan();
+    scan.batch_size(batch_size)
+        .project(&["s"])
+        .unwrap()
+        .filter("v = 2")
+        .unwrap()
+        .materialization_style(style);
+
+    let batches = scan
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+
+    let batch_sizes = batches.iter().map(|b| b.num_rows()).collect::<Vec<_>>();
+    assert_eq!(batch_sizes.iter().sum::<usize>(), 60);
+    assert!(
+        batch_sizes.iter().all(|&rows| rows <= batch_size),
+        "batch sizes {batch_sizes:?} exceed batch_size={batch_size}"
+    );
 }
 
 #[tokio::test]
@@ -1140,6 +2589,17 @@ async fn test_scan_order_survives_parallelism(
         batch["foo"].as_primitive::<Int32Type>().values(),
         expected.as_slice()
     );
+    let prefix: Vec<_> = scan
+        .try_into_stream_with_output_limit(Some(2))
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        concat_batches(&batch.schema(), &prefix).unwrap(),
+        batch.slice(0, 2)
+    );
 }
 
 #[tokio::test]
@@ -1156,6 +2616,23 @@ async fn test_unordered_scan_keeps_parallelism() {
     let mut values = batch["foo"].as_primitive::<Int32Type>().values().to_vec();
     values.sort_unstable();
     assert_eq!(values, (0..12_288).map(|idx| idx * 2).collect::<Vec<_>>());
+
+    let prefix: Vec<_> = scan
+        .try_into_stream_with_output_limit(Some(2))
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let prefix = concat_batches(&batch.schema(), &prefix).unwrap();
+    assert_eq!(prefix.num_rows(), 2);
+    assert!(
+        prefix["foo"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .all(|v| values.binary_search(v).is_ok())
+    );
 }
 
 #[rstest]
@@ -1577,8 +3054,11 @@ async fn test_ann_with_deletion(
 
         assert_eq!(
             dataset.index_cache_entry_count().await,
-            2, // 2 for index metadata at version 1 and 2.
+            4, // Raw metadata and query listings at versions 1 and 2.
         );
+        // Load the row-id lookup explicitly so cache counts are independent of
+        // which scan path resolves stable row ids.
+        get_row_id_index(&dataset).await.unwrap();
         let results = scan
             .try_into_stream()
             .await
@@ -1587,11 +3067,43 @@ async fn test_ann_with_deletion(
             .await
             .unwrap();
 
+        let occupancy = dataset
+            .session()
+            .cache_diagnostics_by_type(CacheSnapshotMode::Refreshed)
+            .await
+            .index
+            .by_type
+            .unwrap()
+            .occupancy
+            .unwrap();
+        let row_id_entries: Vec<_> = occupancy
+            .types
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.type_name.as_str(),
+                    "RowIdIndex" | "PreparedRowIdFragment" | "MergedRowIdGroup"
+                )
+            })
+            .map(|entry| (entry.type_name.as_str(), entry.num_entries))
+            .collect();
+        // Explicit complete-index loading and demand fragment lookups each
+        // own the allocations charged under their cache type.
+        assert_eq!(
+            row_id_entries,
+            if stable_row_ids {
+                vec![("RowIdIndex", 1)]
+            } else {
+                vec![]
+            }
+        );
         assert_eq!(
             dataset.index_cache_entry_count().await,
-            // the index, its partitions and the segment ownership mask, plus
-            // the index metadata of every version
-            6 + dataset.versions().await.unwrap().len()
+            // The vector index, its partitions and the segment ownership mask,
+            // plus versioned raw metadata and query listings, and the separately
+            // checked row-ID entries.
+            6 + 2 * dataset.versions().await.unwrap().len()
+                + row_id_entries.iter().map(|(_, count)| count).sum::<u64>() as usize
         );
         assert_eq!(results.len(), 1);
         let batch = &results[0];
@@ -2088,4 +3600,634 @@ async fn test_batch_readahead_bounds_decode_concurrency() {
             .to_string()
             .contains("batch_readahead must be greater than 0")
     );
+}
+
+#[rstest]
+#[case::derived_column("double_y > 10", vec![12])]
+#[case::inline_equivalent("y * 2 > 10", vec![12])]
+#[case::conjunction("y > 1 AND double_y > 10", vec![12])]
+#[case::disjunction("y > 100 OR double_y > 10", vec![12])]
+#[case::negation("NOT (double_y <= 10)", vec![12])]
+#[case::less_than("double_y < 5", vec![2])]
+#[case::scalar_function("abs(double_y) > 10", vec![12])]
+#[case::nested_function("abs(double_y) + 1 > 11", vec![12])]
+#[tokio::test]
+async fn test_filter_on_derived_projection_column(
+    #[case] predicate: &str,
+    #[case] expected: Vec<i32>,
+) {
+    let batch = arrow_array::record_batch!(("y", Int32, [1, 5, 6])).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .project_with_transform(&[("double_y", "y * 2")])
+        .unwrap()
+        .filter(predicate)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        result["double_y"].as_primitive::<Int32Type>().values(),
+        expected.as_slice(),
+        "predicate: {predicate}"
+    );
+}
+
+#[tokio::test]
+async fn test_filter_on_derived_column_with_nulls_and_multiple_fragments() {
+    let batch =
+        arrow_array::record_batch!(("y", Int32, [Some(1), None, Some(5), Some(6), None, Some(7)]))
+            .unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .project_with_transform(&[("double_y", "y * 2")])
+        .unwrap()
+        .filter("double_y > 10")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    let expected = vec![12, 14];
+    assert_eq!(
+        result["double_y"].as_primitive::<Int32Type>().values(),
+        expected.as_slice()
+    );
+}
+
+#[tokio::test]
+async fn test_filter_on_complex_derived_expression() {
+    let batch =
+        arrow_array::record_batch!(("a", Int32, [1, 5, 6]), ("b", Int32, [10, 20, 30])).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .project_with_transform(&[("total", "a + b"), ("magnitude", "abs(a - 10)")])
+        .unwrap()
+        .filter("total > 20 AND magnitude > 4")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    let expected = vec![25];
+    assert_eq!(
+        result["total"].as_primitive::<Int32Type>().values(),
+        expected.as_slice()
+    );
+}
+
+#[tokio::test]
+async fn test_filter_on_derived_column_with_limit() {
+    let batch = arrow_array::record_batch!(("y", Int32, [1, 5, 6, 7, 8])).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .project_with_transform(&[("double_y", "y * 2")])
+        .unwrap()
+        .filter("double_y > 10")
+        .unwrap()
+        .limit(Some(2), None)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    let expected = vec![12, 14];
+    assert_eq!(
+        result["double_y"].as_primitive::<Int32Type>().values(),
+        expected.as_slice()
+    );
+}
+
+#[tokio::test]
+async fn test_filter_on_unknown_column_is_still_rejected() {
+    let batch = arrow_array::record_batch!(("y", Int32, [1, 5, 6])).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let error = dataset
+        .scan()
+        .project_with_transform(&[("double_y", "y * 2")])
+        .unwrap()
+        .filter("missing_column > 10")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, lance_core::Error::InvalidInput { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("missing_column"), "{error}");
+}
+
+#[tokio::test]
+async fn test_filter_on_decimal_derived_alias() {
+    let prices = arrow_array::Decimal128Array::from(vec![Some(1055_i128), Some(2000_i128)])
+        .with_precision_and_scale(15, 2)
+        .unwrap();
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "price",
+        DataType::Decimal128(15, 2),
+        true,
+    )]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(prices)]).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .project_with_transform(&[("p", "price")])
+        .unwrap()
+        .filter("p = 10.55")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    assert_eq!(result.num_rows(), 1);
+    assert_eq!(
+        result["p"]
+            .as_primitive::<arrow_array::types::Decimal128Type>()
+            .values(),
+        &[1055]
+    );
+}
+
+#[tokio::test]
+async fn test_derived_column_filter_on_wide_schema() {
+    let columns: Vec<(String, ArrayRef)> = (0..64)
+        .map(|i| {
+            (
+                format!("c{i}"),
+                Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef,
+            )
+        })
+        .collect();
+    let batch = RecordBatch::try_from_iter(columns).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let full_scan = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(full_scan.num_columns(), 64);
+
+    let without_filter = dataset
+        .scan()
+        .project_with_transform(&[("double_c0", "c0 * 2")])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        without_filter["double_c0"]
+            .as_primitive::<Int32Type>()
+            .values(),
+        &[2, 4, 6]
+    );
+
+    let with_filter = dataset
+        .scan()
+        .project_with_transform(&[("double_c0", "c0 * 2")])
+        .unwrap()
+        .filter("double_c0 > 4")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        with_filter["double_c0"]
+            .as_primitive::<Int32Type>()
+            .values(),
+        &[6]
+    );
+}
+
+#[rstest]
+#[case::greater_than("_rowoffset > 2", vec![40, 50])]
+#[case::less_than("_rowoffset < 2", vec![10, 20])]
+#[case::not_equal("_rowoffset <> 2", vec![10, 20, 40, 50])]
+#[case::not_in("_rowoffset NOT IN (0, 1, 2)", vec![40, 50])]
+#[case::conjunction("x > 20 AND _rowoffset > 2", vec![40, 50])]
+#[case::disjunction("x < 20 OR _rowoffset > 3", vec![10, 50])]
+#[case::negation("NOT (_rowoffset <= 2)", vec![40, 50])]
+#[case::in_list_unchanged("_rowoffset IN (1, 3)", vec![20, 40])]
+#[case::in_list_with_conjunction("x > 20 AND _rowoffset IN (1, 3)", vec![40])]
+#[case::mixed_with_takeable_conjunct("_rowoffset IN (1, 3) AND _rowoffset > 2", vec![40])]
+#[case::mixed_two_rowoffset_predicates("_rowoffset > 2 AND _rowoffset IN (3, 4)", vec![40, 50])]
+#[tokio::test]
+async fn test_filter_on_row_offset(#[case] predicate: &str, #[case] expected: Vec<i32>) {
+    let batch = arrow_array::record_batch!(("x", Int32, [10, 20, 30, 40, 50])).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .filter(predicate)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        result["x"].as_primitive::<Int32Type>().values(),
+        expected.as_slice(),
+        "predicate: {predicate}"
+    );
+}
+
+#[tokio::test]
+async fn test_row_offset_filter_keeps_global_numbering() {
+    let batch = arrow_array::record_batch!(("x", Int32, [10, 20, 30, 40, 50])).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .filter("x > 20 AND _rowoffset > 2")
+        .unwrap()
+        .project_with_transform(&[("o", "_rowoffset")])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    assert_eq!(result["o"].as_primitive::<UInt64Type>().values(), &[3, 4]);
+}
+
+#[tokio::test]
+async fn test_row_offset_filter_with_limit_and_offset() {
+    let batch = arrow_array::record_batch!(("x", Int32, [10, 20, 30, 40, 50])).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .filter("_rowoffset > 1")
+        .unwrap()
+        .limit(Some(2), Some(1))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    assert_eq!(result["x"].as_primitive::<Int32Type>().values(), &[40, 50]);
+}
+
+#[tokio::test]
+async fn test_row_offset_filter_with_deletions() {
+    let batch = arrow_array::record_batch!(("x", Int32, [10, 20, 30, 40, 50, 60])).unwrap();
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset.delete("x = 20").await.unwrap();
+
+    let result = dataset
+        .scan()
+        .filter("_rowoffset > 2")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    assert_eq!(result["x"].as_primitive::<Int32Type>().values(), &[50, 60]);
+}
+
+#[rstest]
+#[case::disjunction("x > 40 OR _rowoffset < 1", vec![1, 5])]
+#[case::negation("NOT (x > 20 AND _rowoffset > 1)", vec![1, 2])]
+#[case::expression("x + CAST(_rowoffset AS INT) > 42", vec![4, 5])]
+#[tokio::test]
+async fn test_row_offset_filter_reads_unprojected_columns(
+    #[case] predicate: &str,
+    #[case] expected: Vec<i32>,
+) {
+    let batch = arrow_array::record_batch!(
+        ("id", Int32, [1, 2, 3, 4, 5]),
+        ("x", Int32, [10, 20, 30, 40, 50])
+    )
+    .unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let mut scan = dataset.scan();
+    scan.project(&["id"]).unwrap().filter(predicate).unwrap();
+    let result = scan.try_into_batch().await.unwrap();
+    assert_eq!(
+        result["id"].as_primitive::<Int32Type>().values(),
+        expected.as_slice(),
+        "predicate: {predicate}"
+    );
+
+    let mut count = dataset.scan();
+    count.filter(predicate).unwrap();
+    assert_eq!(count.count_rows().await.unwrap(), expected.len() as u64);
+}
+
+#[tokio::test]
+async fn test_row_offset_filter_precedes_ordered_limit() {
+    let batch = arrow_array::record_batch!(("x", Int32, [10, 20, 30, 40, 50])).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["x"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+
+    let mut scan = dataset.scan();
+    scan.filter("x >= 10 AND _rowoffset > 2")
+        .unwrap()
+        .order_by(Some(vec![ColumnOrdering::asc_nulls_last("x".into())]))
+        .unwrap()
+        .limit(Some(2), None)
+        .unwrap();
+
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert!(!plan.contains("OrderedIndexScan"), "{plan}");
+
+    let result = scan.try_into_batch().await.unwrap();
+    assert_eq!(result["x"].as_primitive::<Int32Type>().values(), &[40, 50]);
+}
+
+#[tokio::test]
+async fn test_row_offset_filter_rejects_vector_search() {
+    let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+        (0..5).map(|i| Some([Some(i as f32), Some(0.0)])),
+        2,
+    );
+    let batch = RecordBatch::try_from_iter(vec![
+        (
+            "x",
+            Arc::new(Int32Array::from(vec![10, 20, 30, 40, 50])) as ArrayRef,
+        ),
+        ("vec", Arc::new(vectors) as ArrayRef),
+    ])
+    .unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let mut scan = dataset.scan();
+    scan.nearest("vec", &Float32Array::from(vec![0.0, 0.0]), 2)
+        .unwrap()
+        .use_index(false)
+        .prefilter(true)
+        .filter("_rowoffset > 2")
+        .unwrap();
+
+    let error = scan.create_plan().await.unwrap_err();
+    assert!(
+        error.to_string().contains("cannot be combined with vector"),
+        "{error}"
+    );
+}
+
+#[rstest]
+#[case::full_text("full_text")]
+#[case::minhash("minhash")]
+#[tokio::test]
+async fn test_row_offset_filter_rejects_ranked_search(#[case] kind: &str) {
+    let mut fixture = TestVectorDataset::new(LanceFileVersion::Stable, false)
+        .await
+        .unwrap();
+    fixture.make_fts_index().await.unwrap();
+
+    let mut scan = fixture.dataset.scan();
+    scan.filter("_rowoffset > 2")
+        .unwrap()
+        .limit(Some(2), None)
+        .unwrap();
+    match kind {
+        "full_text" => {
+            scan.full_text_search(FullTextSearchQuery::new("s-1".into()))
+                .unwrap();
+        }
+        "minhash" => {
+            scan.minhash_search(MinHashQuery::new("s-1", "s")).unwrap();
+        }
+        _ => unreachable!(),
+    }
+
+    let error = scan.create_plan().await.unwrap_err();
+    assert!(
+        error.to_string().contains("cannot be combined with"),
+        "{error}"
+    );
+}
+
+#[rstest]
+#[case::limit("_rowoffset > 2", Some(2), None, false, vec![40, 50])]
+#[case::limit_and_offset("_rowoffset > 1", Some(2), Some(1), false, vec![40, 50])]
+#[case::mixed_predicate("x > 20 AND _rowoffset > 2", Some(1), None, false, vec![40])]
+#[case::offset_only("_rowoffset > 2", Some(1), Some(1), false, vec![50])]
+#[case::multi_fragment("_rowoffset > 2", Some(2), None, true, vec![40, 50])]
+#[tokio::test]
+async fn test_row_offset_filter_applies_limit_after_filter(
+    #[case] predicate: &str,
+    #[case] limit: Option<i64>,
+    #[case] offset: Option<i64>,
+    #[case] multi_fragment: bool,
+    #[case] expected: Vec<i32>,
+) {
+    let batch = arrow_array::record_batch!(("x", Int32, [10, 20, 30, 40, 50])).unwrap();
+    let params = multi_fragment.then(|| WriteParams {
+        max_rows_per_file: 2,
+        ..Default::default()
+    });
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        params,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .filter(predicate)
+        .unwrap()
+        .limit(limit, offset)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        result["x"].as_primitive::<Int32Type>().values(),
+        expected.as_slice(),
+        "predicate: {predicate}, limit: {limit:?}, offset: {offset:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_filter_with_registered_udf() {
+    let udf = Arc::new(datafusion::logical_expr::create_udf(
+        "test_scanner_registered_udf",
+        vec![DataType::Utf8],
+        DataType::Utf8,
+        datafusion::logical_expr::Volatility::Immutable,
+        Arc::new(|args: &[datafusion::logical_expr::ColumnarValue]| Ok(args[0].clone())),
+    ));
+    lance_datafusion::udf::register_filter_function(udf).unwrap();
+
+    let batch = arrow_array::record_batch!(("s", Utf8, ["high", "low", "high"])).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .filter("test_scanner_registered_udf(s) = 'high'")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        result["s"]
+            .as_string::<i32>()
+            .iter()
+            .map(|value| value.unwrap().to_string())
+            .collect::<Vec<_>>(),
+        vec!["high".to_string(), "high".to_string()]
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_scan_literal_column_names(#[values(false, true)] filtered: bool) {
+    let data = arrow_array::record_batch!(
+        ("a", Int64, [1, 2, 3]),
+        ("`a`", Int32, [10, 20, 30]),
+        ("a`b", Utf8, ["x", "y", "z"])
+    )
+    .unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(data.clone())], data.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let mut scanner = dataset.scan();
+    let expected = if filtered {
+        scanner.filter("a > 1").unwrap();
+        data.slice(1, 2)
+    } else {
+        data
+    };
+    let actual = scanner.try_into_batch().await.unwrap();
+    assert_eq!(actual, expected);
 }

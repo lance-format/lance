@@ -3,9 +3,9 @@
 
 use std::{any::Any, sync::Arc};
 
-use async_trait::async_trait;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use std::convert::TryFrom;
@@ -13,6 +13,15 @@ use std::convert::TryFrom;
 pub mod metrics;
 pub mod remapping;
 pub mod scalar;
+
+/// The vector index version from which a segment stores physical row addresses
+/// (`fragment_id << 32 | offset`) rather than the dataset's logical row ids.
+///
+/// Every vector subtype moved to the row-address domain together, so this is
+/// also the current [`IndexType::version`] of all of them. A build on a dataset
+/// without stable row ids keeps its subtype's [`IndexType::row_id_domain_version`]
+/// instead: the two domains coincide there, so an older reader can still read it.
+pub const VECTOR_ROW_ADDR_DOMAIN_VERSION: u32 = 4;
 
 /// Generic methods common across all types of secondary indices
 ///
@@ -31,6 +40,18 @@ pub trait Index: Send + Sync + DeepSizeOf {
     ///
     /// This will load the index into memory and cache it.
     async fn prewarm(&self) -> Result<()>;
+
+    /// Whether this index exposes residency checks for capacity-aware prewarm.
+    fn supports_scoped_prewarm(&self) -> bool {
+        false
+    }
+
+    /// Confirm that all entries required for a warmed index are still resident.
+    async fn verify_prewarm_residency(&self) -> Result<()> {
+        Err(lance_core::Error::not_supported(
+            "index does not expose prewarm residency",
+        ))
+    }
 
     /// Get the type of the index
     fn index_type(&self) -> IndexType;
@@ -89,6 +110,7 @@ pub enum IndexType {
     IvfHnswPq = 105,
     IvfHnswFlat = 106,
     IvfRq = 107,
+    IvfHnswRq = 108,
 }
 
 impl std::fmt::Display for IndexType {
@@ -113,6 +135,7 @@ impl std::fmt::Display for IndexType {
             Self::IvfHnswPq => write!(f, "IVF_HNSW_PQ"),
             Self::IvfHnswFlat => write!(f, "IVF_HNSW_FLAT"),
             Self::IvfRq => write!(f, "IVF_RQ"),
+            Self::IvfHnswRq => write!(f, "IVF_HNSW_RQ"),
         }
     }
 }
@@ -143,6 +166,7 @@ impl TryFrom<i32> for IndexType {
             v if v == Self::IvfHnswPq as i32 => Ok(Self::IvfHnswPq),
             v if v == Self::IvfHnswFlat as i32 => Ok(Self::IvfHnswFlat),
             v if v == Self::IvfRq as i32 => Ok(Self::IvfRq),
+            v if v == Self::IvfHnswRq as i32 => Ok(Self::IvfHnswRq),
             _ => Err(Error::invalid_input_source(
                 format!("the input value {} is not a valid IndexType", value).into(),
             )),
@@ -173,6 +197,7 @@ impl TryFrom<&str> for IndexType {
             "IVF_HNSW_FLAT" => Ok(Self::IvfHnswFlat),
             "IVF_HNSW_SQ" => Ok(Self::IvfHnswSq),
             "IVF_HNSW_PQ" => Ok(Self::IvfHnswPq),
+            "IVF_HNSW_RQ" => Ok(Self::IvfHnswRq),
             "FragmentReuse" => Ok(Self::FragmentReuse),
             "MemWal" => Ok(Self::MemWal),
             _ => Err(Error::invalid_input(format!(
@@ -212,6 +237,7 @@ impl IndexType {
                 | Self::IvfFlat
                 | Self::IvfSq
                 | Self::IvfRq
+                | Self::IvfHnswRq
         )
     }
 
@@ -246,6 +272,37 @@ impl IndexType {
             // changed. Compatibility filtering currently cannot distinguish vector
             // subtypes from details-only metadata, so vector versions effectively
             // share one global monotonic compatibility level.
+            //
+            // The row-address migration changed every subtype at once, so they
+            // share one version here. The per-subtype numbers they used to carry
+            // live on in [`Self::row_id_domain_version`], which a build without
+            // stable row ids still stamps.
+            Self::Vector
+            | Self::IvfFlat
+            | Self::IvfSq
+            | Self::IvfPq
+            | Self::IvfHnswSq
+            | Self::IvfHnswPq
+            | Self::IvfHnswFlat
+            | Self::IvfRq
+            | Self::IvfHnswRq => VECTOR_ROW_ADDR_DOMAIN_VERSION as i32,
+        }
+    }
+
+    /// The version a segment of this type is stamped with when it stores row
+    /// ids rather than row addresses.
+    ///
+    /// A dataset without stable row ids gives a row the same number for its id
+    /// and its address, so a segment built there is readable by any release
+    /// that understood the subtype and is labelled with the version it had
+    /// before the row-address migration. Only vector types differ from
+    /// [`Self::version`]; every other type answers the same as that.
+    pub fn row_id_domain_version(&self) -> i32 {
+        match self {
+            // Released readers accept vector versions up to 2 and cannot tell
+            // subtypes apart, so 3 makes them skip IVF_HNSW_RQ.
+            Self::IvfHnswRq => 3,
+            Self::IvfRq => 2,
             Self::Vector
             | Self::IvfFlat
             | Self::IvfSq
@@ -253,7 +310,7 @@ impl IndexType {
             | Self::IvfHnswSq
             | Self::IvfHnswPq
             | Self::IvfHnswFlat => 1,
-            Self::IvfRq => 2,
+            other => other.version(),
         }
     }
 
@@ -273,6 +330,7 @@ impl IndexType {
             Self::IvfHnswFlat => 1 << 20,
             Self::IvfHnswSq => 1 << 20,
             Self::IvfHnswPq => 1 << 20,
+            Self::IvfHnswRq => 1 << 20,
             _ => 8192,
         }
     }
@@ -288,6 +346,7 @@ impl IndexType {
             Self::IvfHnswPq,
             Self::IvfHnswFlat,
             Self::IvfRq,
+            Self::IvfHnswRq,
         ]
         .into_iter()
         .map(|index_type| index_type.version() as u32)
@@ -317,7 +376,8 @@ impl IndexType {
             | Self::IvfHnswSq
             | Self::IvfHnswPq
             | Self::IvfHnswFlat
-            | Self::IvfRq => url.ends_with("VectorIndexDetails"),
+            | Self::IvfRq
+            | Self::IvfHnswRq => url.ends_with("VectorIndexDetails"),
         }
     }
 }

@@ -52,6 +52,7 @@ public final class InvertedIndexParams {
     private Boolean stem;
     private Boolean removeStopWords;
     private List<String> customStopWords;
+    private List<String> coveringColumns = List.of();
     private Boolean asciiFolding;
     private Integer minNgramLength;
     private Integer maxNgramLength;
@@ -156,6 +157,8 @@ public final class InvertedIndexParams {
 
     /**
      * Configure whether to store token positions in the index.
+     *
+     * <p>This option is not supported with the {@code "ngram"} tokenizer when creating a new index.
      *
      * @param withPosition whether to store term positions
      * @return this builder
@@ -443,6 +446,12 @@ public final class InvertedIndexParams {
       return this;
     }
 
+    /** Store these top-level dataset columns alongside a row-level inverted index. */
+    public Builder coveringColumns(List<String> coveringColumns) {
+      this.coveringColumns = List.copyOf(coveringColumns);
+      return this;
+    }
+
     /** Build a {@link ScalarIndexParams} instance for an inverted index. */
     public ScalarIndexParams build() {
       if (formatVersion != null) {
@@ -453,6 +462,9 @@ public final class InvertedIndexParams {
             "code analyzer and baseTokenizer 'code' require formatVersion 3");
       }
       Map<String, Object> params = tokenizerParams();
+      if (!coveringColumns.isEmpty()) {
+        params.put("covering_columns", coveringColumns);
+      }
       if (withPosition != null) {
         params.put("with_position", withPosition);
       }

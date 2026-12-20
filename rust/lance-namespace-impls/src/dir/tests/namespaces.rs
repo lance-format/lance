@@ -122,6 +122,7 @@ async fn test_config_storage_options() {
     let namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
         .storage_option("option1", "value1")
         .storage_option("option2", "value2")
+        .vend_input_storage_options(true)
         .build()
         .await
         .unwrap();
@@ -166,13 +167,14 @@ async fn test_no_storage_options_without_vendor() {
     let schema = create_test_schema();
     let ipc_data = create_test_ipc_data(&schema);
 
-    // create_table
+    // create_table should not return the namespace's credentials without a vendor
     let mut create_req = CreateTableRequest::new();
     create_req.id = Some(vec!["t1".to_string()]);
-    namespace
+    let resp = namespace
         .create_table(create_req, bytes::Bytes::from(ipc_data))
         .await
         .unwrap();
+    assert!(resp.storage_options.is_none());
 
     // describe_table should not return storage options without a vendor
     let mut desc_req = DescribeTableRequest::new();
@@ -203,12 +205,14 @@ async fn test_no_storage_options_without_vendor_manifest() {
     let schema = create_test_schema();
     let ipc_data = create_test_ipc_data(&schema);
 
+    // create_table through manifest should not return the namespace's credentials
     let mut create_req = CreateTableRequest::new();
     create_req.id = Some(vec!["t1".to_string()]);
-    namespace
+    let resp = namespace
         .create_table(create_req, bytes::Bytes::from(ipc_data))
         .await
         .unwrap();
+    assert!(resp.storage_options.is_none());
 
     // describe_table through manifest should not return storage options without a vendor
     let mut desc_req = DescribeTableRequest::new();
@@ -290,6 +294,47 @@ async fn test_from_properties_defaults() {
     assert!(builder.manifest_enabled);
     assert!(builder.dir_listing_enabled);
     assert!(!builder.inline_optimization_enabled);
+}
+
+/// Present-but-unparsable typed properties must be rejected instead of
+/// silently falling back to the knob's default value.
+#[rstest]
+#[case::manifest_enabled("manifest_enabled", "tru")]
+#[case::dir_listing_enabled("dir_listing_enabled", "tru")]
+#[case::inline_optimization_enabled("inline_optimization_enabled", "tru")]
+#[case::table_version_tracking_enabled("table_version_tracking_enabled", "tru")]
+#[case::dir_listing_to_manifest_migration_enabled(
+    "dir_listing_to_manifest_migration_enabled",
+    "tru"
+)]
+#[case::vend_input_storage_options("vend_input_storage_options", "tru")]
+#[case::ops_metrics_enabled("ops_metrics_enabled", "tru")]
+#[case::commit_retries("commit_retries", "ten")]
+#[case::vend_input_storage_options_refresh_interval_millis(
+    "vend_input_storage_options_refresh_interval_millis",
+    "1.5"
+)]
+fn test_from_properties_rejects_unparsable_typed_values(#[case] key: &str, #[case] value: &str) {
+    let temp_dir = TempStdDir::default();
+
+    let mut properties = HashMap::new();
+    properties.insert("root".to_string(), temp_dir.to_str().unwrap().to_string());
+    properties.insert(key.to_string(), value.to_string());
+
+    let err = DirectoryNamespaceBuilder::from_properties(properties, None)
+        .expect_err("present-but-unparsable typed property should be rejected");
+    let code = match &err {
+        Error::Namespace { source, .. } => {
+            source.downcast_ref::<NamespaceError>().map(|e| e.code())
+        }
+        _ => None,
+    };
+    assert_eq!(code, Some(ErrorCode::InvalidInput), "{err}");
+    let message = err.to_string();
+    assert!(
+        message.contains(&format!("'{key}'")) && message.contains(&format!("'{value}'")),
+        "error should name the property and the offending value: {message}"
+    );
 }
 
 #[test]

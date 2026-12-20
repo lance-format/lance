@@ -88,8 +88,7 @@ pub(super) async fn blob_sidecars(store: &ObjectStore, data_dir: &Path) -> Vec<P
     use futures::TryStreamExt;
 
     let mut paths = store
-        .inner
-        .list(Some(data_dir))
+        .list_objects(Some(data_dir))
         .try_collect::<Vec<_>>()
         .await
         .unwrap()
@@ -408,7 +407,7 @@ pub(super) struct FreezeBlocker {
     pub(super) blocked: std::sync::atomic::AtomicBool,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl BackpressureController for FreezeBlocker {
     async fn maybe_apply_backpressure(&self, _shard: ShardMemory) -> Result<()> {
         Ok(())

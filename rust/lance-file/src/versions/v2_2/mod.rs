@@ -33,6 +33,7 @@ mod compression;
 mod reader;
 mod writer;
 
+pub(crate) use reader::decode_column as decode_observed_column;
 pub(crate) use reader::{
     decode_column_metadata, finish_metadata, finish_metadata_index, validate_global_buffers,
 };

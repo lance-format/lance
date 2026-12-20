@@ -12,6 +12,7 @@
 //! `NOT` is not evaluated from indexes: complementing a result needs each
 //! index's null rows, which they do not report, so such a filter is scanned.
 
+use std::any::Any;
 use std::collections::HashMap;
 
 use arrow_schema::DataType;
@@ -26,6 +27,7 @@ use lance_index::scalar::expression::{
 
 use super::query::{MemMatches, MemSearchResult, PositionSet, ScalarQuery, SearchContext};
 use super::{BTreeMemIndexPlugin, IndexStore, MemIndexPlugin, MemIndexSpec};
+use crate::dataset::mem_wal::nested_btree::NestedBTree;
 
 /// The name of the memtable's own key index: one no base-table index can have.
 pub const OWN_KEY_INDEX: &str = "\u{0}primary key";
@@ -35,6 +37,7 @@ pub const OWN_KEY_INDEX: &str = "\u{0}primary key";
 pub struct MemIndexCatalog {
     columns: HashMap<String, (DataType, MultiQueryParser)>,
     schema: Option<LanceSchema>,
+    nested: Option<(NestedBTree, DataType, MultiQueryParser)>,
 }
 
 impl MemIndexCatalog {
@@ -45,6 +48,7 @@ impl MemIndexCatalog {
         let mut catalog = Self {
             columns: HashMap::new(),
             schema: Some(schema.clone()),
+            nested: None,
         };
         for spec in specs {
             if let [column] = spec.columns.as_slice()
@@ -52,7 +56,19 @@ impl MemIndexCatalog {
                     .plugin
                     .query_parser(spec.name.clone(), spec.params.as_ref())
             {
-                catalog.add_parser(column, parser);
+                if let Some(nested) =
+                    (spec.params.as_ref() as &dyn Any).downcast_ref::<NestedBTree>()
+                {
+                    if let Some(field) = schema.field_by_id(nested.field_id()) {
+                        catalog.nested = Some((
+                            nested.clone(),
+                            field.data_type(),
+                            MultiQueryParser::single(parser),
+                        ));
+                    }
+                } else {
+                    catalog.add_parser(column, parser);
+                }
             }
         }
         catalog
@@ -112,6 +128,57 @@ pub fn plan_filter(filter: &Expr, catalog: &MemIndexCatalog) -> Result<Option<In
     if catalog.is_empty() {
         return Ok(None);
     }
+    split_filter(filter, catalog)
+}
+
+/// Only the LSM scan with a matching NULL-aware physical predicate can use
+/// the nested index. The default catalog is shared by other query paths.
+pub fn plan_scoped_filter(
+    filter: &Expr,
+    catalog: &MemIndexCatalog,
+    scope: Option<&NestedBTree>,
+) -> Result<Option<IndexedFilter>> {
+    let Some((nested, data_type, parser)) = catalog.nested.as_ref() else {
+        return plan_filter(filter, catalog);
+    };
+    if Some(nested) != scope
+        || filter
+            .column_refs()
+            .iter()
+            .any(|column| column.name == nested.path())
+    {
+        return plan_filter(filter, catalog);
+    }
+    let scoped = ScopedCatalog {
+        catalog,
+        path: nested.path(),
+        data_type,
+        parser,
+    };
+    split_filter(filter, &scoped)
+}
+
+struct ScopedCatalog<'a> {
+    catalog: &'a MemIndexCatalog,
+    path: &'a str,
+    data_type: &'a DataType,
+    parser: &'a MultiQueryParser,
+}
+
+impl IndexInformationProvider for ScopedCatalog<'_> {
+    fn get_index(&self, col: &str) -> Option<(&DataType, &MultiQueryParser)> {
+        if col == self.path {
+            Some((self.data_type, self.parser))
+        } else {
+            self.catalog.get_index(col)
+        }
+    }
+}
+
+fn split_filter(
+    filter: &Expr,
+    catalog: &dyn IndexInformationProvider,
+) -> Result<Option<IndexedFilter>> {
     let split = apply_scalar_indices(see_through_relabelling(filter, catalog), catalog)?;
     Ok(split
         .scalar_query
@@ -129,7 +196,7 @@ pub fn plan_filter(filter: &Expr, catalog: &MemIndexCatalog) -> Result<Option<In
 /// Field ids on a memtable's nested fields make comparing a list column with a
 /// list literal cast the column, which changes no value but hides the column
 /// from the parser. Only the index split looks through such a cast.
-fn see_through_relabelling(filter: &Expr, catalog: &MemIndexCatalog) -> Expr {
+fn see_through_relabelling(filter: &Expr, catalog: &dyn IndexInformationProvider) -> Expr {
     filter
         .clone()
         .transform_up(|expr| {
@@ -282,6 +349,7 @@ mod tests {
                 ),
             )]),
             schema: None,
+            nested: None,
         };
         let split = plan_filter(&filter, &catalog).unwrap();
         assert!(split.is_some(), "the label list must claim {filter}");
@@ -486,10 +554,7 @@ mod tests {
                 .expect("a sargable query");
             assert_eq!(
                 query,
-                &SargableQuery::IsIn(vec![
-                    ScalarValue::Float64(Some(-0.0)),
-                    ScalarValue::Float64(Some(0.0)),
-                ]),
+                &SargableQuery::IsIn(Arc::new(arrow_array::Float64Array::from(vec![-0.0, 0.0]))),
                 "{spelling} must reach the index as both encodings of zero"
             );
         }

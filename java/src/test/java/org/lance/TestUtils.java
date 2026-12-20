@@ -15,6 +15,7 @@ package org.lance;
 
 import org.lance.fragment.FragmentMergeResult;
 import org.lance.fragment.FragmentUpdateResult;
+import org.lance.ipc.ScanOptions;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableMap;
@@ -49,6 +50,7 @@ import org.apache.arrow.vector.util.ByteArrayReadableSeekableByteChannel;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.URISyntaxException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -67,6 +69,17 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class TestUtils {
+  // See src/test/resources/aggregates/README.md for the SQL and how to regenerate these plans.
+  public static ScanOptions.Builder aggregateScan(String name) throws IOException {
+    try (InputStream input =
+        TestUtils.class.getResourceAsStream("/aggregates/" + name + ".substrait")) {
+      assertNotNull(input, name);
+      byte[] bytes = input.readAllBytes();
+      return new ScanOptions.Builder()
+          .substraitAggregate(ByteBuffer.allocateDirect(bytes.length).put(bytes).flip());
+    }
+  }
+
   private abstract static class TestDataset {
     protected final BufferAllocator allocator;
     protected final String datasetPath;
@@ -573,6 +586,11 @@ public class TestUtils {
      * @return update result
      */
     public FragmentUpdateResult updateColumn(Fragment fragment, int updateNum) {
+      return updateColumn(fragment, updateNum, false);
+    }
+
+    /** Same as {@link #updateColumn(Fragment, int)}, optionally skipping nulls in the new data. */
+    public FragmentUpdateResult updateColumn(Fragment fragment, int updateNum, boolean skipNull) {
       assertEquals(actualUpdateRowCount, updateNum);
       try (VectorSchemaRoot root = VectorSchemaRoot.create(updateSchema, allocator)) {
         root.allocateNew();
@@ -615,7 +633,8 @@ public class TestUtils {
                     new ByteArrayReadableSeekableByteChannel(arrowData), allocator);
             ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator)) {
           Data.exportArrayStream(allocator, reader, stream);
-          return fragment.updateColumns(stream);
+          return fragment.updateColumns(
+              stream, MetadataColumns.ROWID, MetadataColumns.ROWID, skipNull);
         } catch (Exception e) {
           throw new RuntimeException("Cannot read arrow stream.", e);
         }

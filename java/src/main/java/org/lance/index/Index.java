@@ -45,6 +45,8 @@ public class Index {
   private final IndexType indexType;
   private final Long clusteringId;
   private final Map<String, String> metadata;
+  private final Map<Long, Long> localFragmentAliases;
+  private final int minorVersion;
 
   private Index(
       UUID uuid,
@@ -61,12 +63,19 @@ public class Index {
       List<IndexFile> files,
       IndexType indexType,
       Long clusteringId,
-      Map<String, String> metadata) {
+      Map<String, String> metadata,
+      Map<Long, Long> localFragmentAliases,
+      int minorVersion) {
+    this.minorVersion = minorVersion;
     this.clusteringId = clusteringId;
     this.metadata =
         metadata == null
             ? Collections.emptyMap()
             : Collections.unmodifiableMap(new HashMap<>(metadata));
+    this.localFragmentAliases =
+        localFragmentAliases == null
+            ? Collections.emptyMap()
+            : Collections.unmodifiableMap(new HashMap<>(localFragmentAliases));
     this.uuid = uuid;
     this.fields = fields;
     this.coveringFields = coveringFields;
@@ -110,12 +119,13 @@ public class Index {
   }
 
   /**
-   * Fields whose values this index carries but is not keyed on. Always a suffix of {@link
-   * #fields()}, and never all of it, so the first entry of {@code fields()} is always a column the
-   * index is keyed on. Empty for an index that carries no extra columns.
+   * Fields whose values this index carries. Empty for an index that carries no extra columns.
    *
-   * <p>These ids also appear in {@link #fields()} — that is deliberate, so that every consumer
-   * reading {@code fields()} as the index's dependency set also covers them with no change.
+   * <p>When these ids are a shorter trailing slice of {@link #fields()}, those trailing entries of
+   * {@code fields()} are carried, not keyed on, and the first entry of {@code fields()} is a column
+   * the index is keyed on. Otherwise every entry of {@code fields()} is a key, and this list may
+   * repeat entries of {@code fields()}. A consumer reading the index's dependency set reads both
+   * lists.
    *
    * @return the covering field IDs
    */
@@ -141,10 +151,25 @@ public class Index {
     return datasetVersion;
   }
 
+  /**
+   * Fragment IDs recorded in this index segment's manifest bitmap.
+   *
+   * <p>This reflects the raw fragment bitmap stored for the segment and may still include fragment
+   * IDs that have since been removed by deletes or compactions until index maintenance rewrites the
+   * segment.
+   *
+   * @return the recorded fragment IDs, or empty if no fragment bitmap is present
+   */
   public Optional<List<Integer>> fragments() {
     return Optional.ofNullable(fragments);
   }
 
+  /**
+   * Raw protobuf-encoded {@code google.protobuf.Any} index details stored in the manifest, or empty
+   * when the segment was committed without index details.
+   *
+   * @return the encoded index details bytes, or empty if absent
+   */
   public Optional<byte[]> indexDetails() {
     return Optional.ofNullable(indexDetails);
   }
@@ -190,6 +215,9 @@ public class Index {
   /**
    * Get the type of the index (e.g., BTREE, BITMAP, VECTOR).
    *
+   * <p>Resolved from {@link #indexDetails()} when present, or inferred from the index metadata and
+   * dataset files when {@code index_details} was not persisted in the manifest.
+   *
    * @return the index type, or null if unknown
    */
   public IndexType indexType() {
@@ -218,6 +246,21 @@ public class Index {
     return metadata;
   }
 
+  /** Local fragment aliases mapping stored fragment ids to committed fragment ids. */
+  public Map<Long, Long> localFragmentAliases() {
+    return localFragmentAliases;
+  }
+
+  /**
+   * The minor version of this segment's layout within its index version. Recorded only on datasets
+   * that track index minor versions.
+   *
+   * @return the minor version, 0 when unrecorded
+   */
+  public int minorVersion() {
+    return minorVersion;
+  }
+
   @Override
   public boolean equals(Object o) {
     if (this == o) return true;
@@ -237,7 +280,9 @@ public class Index {
         && Objects.equals(files, index.files)
         && indexType == index.indexType
         && Objects.equals(clusteringId, index.clusteringId)
-        && Objects.equals(metadata, index.metadata);
+        && Objects.equals(metadata, index.metadata)
+        && Objects.equals(localFragmentAliases, index.localFragmentAliases)
+        && minorVersion == index.minorVersion;
   }
 
   @Override
@@ -257,7 +302,9 @@ public class Index {
             fragments,
             indexType,
             clusteringId,
-            metadata);
+            metadata,
+            localFragmentAliases,
+            minorVersion);
     result = 31 * result + Arrays.hashCode(indexDetails);
     return result;
   }
@@ -278,6 +325,8 @@ public class Index {
         .add("files", files)
         .add("clusteringId", clusteringId)
         .add("metadata", metadata)
+        .add("localFragmentAliases", localFragmentAliases)
+        .add("minorVersion", minorVersion)
         .toString();
   }
 
@@ -307,6 +356,8 @@ public class Index {
     private IndexType indexType;
     private Long clusteringId;
     private Map<String, String> metadata = Collections.emptyMap();
+    private Map<Long, Long> localFragmentAliases = Collections.emptyMap();
+    private int minorVersion;
 
     private Builder() {}
 
@@ -390,6 +441,18 @@ public class Index {
       return this;
     }
 
+    /** Local fragment aliases attached to this segment. Null is treated as empty. */
+    public Builder localFragmentAliases(Map<Long, Long> localFragmentAliases) {
+      this.localFragmentAliases = localFragmentAliases;
+      return this;
+    }
+
+    /** The minor version of this segment's layout; must not be negative. */
+    public Builder minorVersion(int minorVersion) {
+      this.minorVersion = minorVersion;
+      return this;
+    }
+
     public Index build() {
       return new Index(
           uuid,
@@ -406,7 +469,9 @@ public class Index {
           files,
           indexType,
           clusteringId,
-          metadata);
+          metadata,
+          localFragmentAliases,
+          minorVersion);
     }
   }
 }

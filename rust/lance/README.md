@@ -10,10 +10,10 @@
 
 ## Installation
 
-Install using cargo:
+Add `lance` to your project with cargo:
 
 ```shell
-cargo install lance
+cargo add lance
 ```
 
 ## Examples
@@ -50,18 +50,19 @@ let batches: Vec<RecordBatch> = scanner
 ### Take
 
 ```rust
-let values: Result<RecordBatch> = dataset.take(&[200, 199, 39, 40, 100], &projection).await;
+let values: Result<RecordBatch> = dataset.take(&[200, 199, 39, 40, 100], projection).await;
 ```
 
 ### Vector index
 
 Assume "embeddings" is a FixedSizeListArray<f32>
 ```rust
-use ::lance::index::vector::VectorIndexParams;
+use ::lance::index::{DatasetIndexExt, vector::VectorIndexParams};
+use lance_index::IndexType;
+use lance_linalg::distance::MetricType;
 
-let params = VectorIndexParams::default();
-params.num_partitions = 256;
-params.num_sub_vectors = 16;
+// num_partitions, num_bits, num_sub_vectors, metric_type, max_iterations
+let params = VectorIndexParams::ivf_pq(256, 8, 16, MetricType::L2, 50);
 
 // this will Err if list_size(embeddings) / num_sub_vectors does not meet simd alignment
 dataset.create_index(&["embeddings"], IndexType::Vector, None, &params, true).await;

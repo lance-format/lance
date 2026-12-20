@@ -21,7 +21,8 @@ from typing import Optional
 import lance
 import numpy as np
 import pandas as pd
-from lance.torch.bench_utils import ground_truth as gt_func, recall
+from lance.torch.bench_utils import ground_truth as gt_func
+from lance.torch.bench_utils import recall
 
 
 def get_query_vectors(uri, nsamples=1000, normalize=False):
@@ -61,7 +62,7 @@ def test_dataset(
     query_vectors: ndarray
         Query vectors
     ground_truth: ndarray
-        Ground truth computed by brute force KNN
+        Lance row IDs returned by ground_truth for the same dataset version
     k: int
         Number of nearest neighbors to search for
     nprobes: int
@@ -80,6 +81,7 @@ def test_dataset(
         actual_sorted.append(ground_truth[i, :k])
         start = time.time()
         rs = dataset.to_table(
+            with_row_id=True,
             nearest={
                 "column": "vector",
                 "q": q,
@@ -90,7 +92,7 @@ def test_dataset(
         )
         end = time.time()
         tot += end - start
-        results.append(rs["id"].combine_chunks().to_numpy())
+        results.append(rs["_rowid"].combine_chunks().to_numpy())
     avg_latency = tot / ground_truth.shape[0]
     recalls = recall(np.array(actual_sorted), np.array(results))
     return recalls.mean(), avg_latency
@@ -107,7 +109,7 @@ if __name__ == "__main__":
         "-q",
         "--queries",
         type=str,
-        default=None,
+        required=True,
         help="lance dataset uri containing query vectors",
         metavar="URI",
     )
@@ -139,9 +141,6 @@ if __name__ == "__main__":
         args.queries, nsamples=args.samples, normalize=args.normalize
     )
     ds = lance.dataset(args.uri)
-    tbl = ds.to_table()
-    v = tbl["vector"].combine_chunks()
-    all_vectors = v.values.to_numpy().reshape(len(tbl), v.type.list_size)
     print("Computing ground truth")
     start = time.time()
     gt = (
@@ -171,7 +170,8 @@ if __name__ == "__main__":
             recall_at_k.append(recalls)
             mean_time.append(times)
             print(
-                f"nprobes: {n}, refine={rf}, recall@{args.top_k}={recalls:0.3f}, mean(s)={times}"
+                f"nprobes: {n}, refine={rf}, recall@{args.top_k}={recalls:0.3f}, "
+                f"mean(s)={times}"
             )
 
     df = pd.DataFrame(

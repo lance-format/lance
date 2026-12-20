@@ -18,20 +18,25 @@ use datafusion::prelude::SessionContext;
 use futures::TryStreamExt;
 use lance::dataset::Dataset as LanceDataset;
 use lance::dataset::mem_wal::scanner::{
-    LsmDataSourceCollector, LsmPointLookupPlanner, LsmVectorSearchPlanner, SsTable,
+    LsmDataSourceCollector, LsmPointLookupPlanner, LsmVectorSearchPlanner,
     parse_filter_expr as parse_lsm_filter_expr,
 };
-use lance::dataset::mem_wal::write::{MemTableStats, ShardMemory, WriteStatsSnapshot};
+use lance::dataset::mem_wal::write::{
+    MemTableStats, ShardMemory, WriteBatchBuffer, WriteStatsSnapshot,
+};
 use lance::dataset::mem_wal::{
     DatasetMemWalExt, LsmScanner, ShardSnapshot, ShardWriter, arrow_schema_with_field_ids,
     evaluate_sharding_spec,
 };
 use lance::dataset::scanner::DatasetRecordBatchStream;
+use lance_arrow::deepcopy::deep_copy_batch;
 use lance_index::mem_wal::{
     CompactedSsTable as LanceCompactedSsTable, ShardingField, ShardingSpec,
 };
-use lance_linalg::distance::DistanceType;
-use pyo3::exceptions::{PyIOError, PyRuntimeError, PyValueError};
+use lance_index::scalar::FullTextSearchQuery;
+use pyo3::exceptions::{
+    PyException, PyGeneratorExit, PyIOError, PyRuntimeError, PySystemExit, PyValueError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use tokio::sync::Mutex as TokioMutex;
@@ -40,7 +45,9 @@ use uuid::Uuid;
 use crate::dataset::Dataset as PyDataset;
 use crate::reader::LanceReader;
 use crate::rt;
+use crate::scanner::PyFullTextQuery;
 use crate::schema::LanceSchema as PyLanceSchema;
+use crate::utils::parse_distance_type;
 
 /// Evaluate a MemWAL sharding spec against one PyArrow RecordBatch.
 #[pyfunction(name = "_evaluate_sharding_spec", signature = (batch, spec, schema))]
@@ -216,6 +223,26 @@ impl PyShardSnapshot {
         self.inner.shard_id.to_string()
     }
 
+    #[getter]
+    pub fn spec_id(&self) -> u32 {
+        self.inner.spec_id
+    }
+
+    #[getter]
+    pub fn current_generation(&self) -> u64 {
+        self.inner.current_generation
+    }
+
+    /// The SSTables as `(generation, path)` pairs.
+    #[getter]
+    pub fn sstables(&self) -> Vec<(u64, String)> {
+        self.inner
+            .sstables
+            .iter()
+            .map(|sstable| (sstable.generation, sstable.path.clone()))
+            .collect()
+    }
+
     pub fn __repr__(&self) -> String {
         format!(
             "_ShardSnapshot(shard_id='{}', current_gen={}, sstables={})",
@@ -234,6 +261,8 @@ impl PyShardSnapshot {
 pub struct PyShardWriter {
     inner: Arc<TokioMutex<Option<ShardWriter>>>,
     closed_state: Arc<TokioMutex<Option<ClosedShardWriterState>>>,
+    /// The error of a `close()` that took the writer and did not finish cleanly.
+    close_error: Arc<TokioMutex<Option<String>>>,
     shard_id: Uuid,
     dataset: Arc<LanceDataset>,
 }
@@ -244,12 +273,142 @@ struct ClosedShardWriterState {
     memtable_stats: MemTableStats,
 }
 
-fn collect_record_batches(data: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
-    let reader = ArrowArrayStreamReader::from_pyarrow_bound(data)
-        .map_err(|e| PyValueError::new_err(format!("Cannot read data as Arrow: {}", e)))?;
-    reader
-        .collect::<Result<_, _>>()
-        .map_err(|e| PyIOError::new_err(format!("Failed to read batches: {}", e)))
+/// Why a `close()` call did not return cleanly.
+enum CloseFailure {
+    /// This call's flush failed.
+    Flush(String),
+    /// An earlier call gave the writer up; this is the error it recorded.
+    Recorded(String),
+}
+
+impl CloseFailure {
+    fn into_py_err(self) -> PyErr {
+        let (Self::Flush(message) | Self::Recorded(message)) = self;
+        PyIOError::new_err(message)
+    }
+}
+
+const DEFAULT_MAX_WRITE_BYTES: usize = 256 * 1024 * 1024;
+
+impl PyShardWriter {
+    fn collect_record_batches(
+        &self,
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        max_bytes: usize,
+    ) -> PyResult<Vec<RecordBatch>> {
+        let inner = self.inner.clone();
+        let mut buffer = rt()
+            .block_on(Some(py), async move {
+                let guard = inner.lock().await;
+                let writer = guard.as_ref().ok_or_else(|| {
+                    lance_core::Error::invalid_input("ShardWriter is already closed")
+                })?;
+                WriteBatchBuffer::new(writer.config(), max_bytes)
+            })?
+            .map_err(|e| PyIOError::new_err(e.to_string()))?;
+        // Iterating Python readers directly preserves their exceptions, including
+        // KeyboardInterrupt; exporting through the C stream turns them into strings.
+        let mut reader: Box<dyn Iterator<Item = PyResult<RecordBatch>> + '_> = if data
+            .is_instance(&py.import("pyarrow")?.getattr("RecordBatchReader")?)?
+        {
+            Box::new(
+                data.try_iter()?
+                    .map(|batch| RecordBatch::from_pyarrow_bound(&batch?)),
+            )
+        } else {
+            let reader = ArrowArrayStreamReader::from_pyarrow_bound(data)
+                .map_err(|e| PyValueError::new_err(format!("Cannot read data as Arrow: {}", e)))?;
+            Box::new(reader.map(|batch| {
+                batch.map_err(|e| PyIOError::new_err(format!("Failed to read batches: {}", e)))
+            }))
+        };
+        loop {
+            py.check_signals()?;
+            let Some(batch) = reader.next() else {
+                break;
+            };
+            // FFI buffer lengths cannot reveal opaque owners such as NumPy
+            // allocations. Copy every buffer, including nulls and dictionary
+            // children, so buffered batches cannot retain those foreign owners.
+            let batch = deep_copy_batch(&batch?)
+                .map_err(|e| PyIOError::new_err(format!("Failed to copy batch: {e}")))?;
+            buffer
+                .push(batch)
+                .map_err(|e| PyIOError::new_err(e.to_string()))?;
+        }
+        py.check_signals()?;
+        Ok(buffer.into_batches())
+    }
+
+    async fn flush_pending(inner: &TokioMutex<Option<ShardWriter>>) -> lance::Result<()> {
+        // Let other calls use the new MemTable while the captured generations flush.
+        let fence = {
+            let guard = inner.lock().await;
+            let writer = guard
+                .as_ref()
+                .ok_or_else(|| lance_core::Error::invalid_input("ShardWriter is already closed"))?;
+            writer.force_freeze_active().await?
+        };
+        fence.wait().await
+    }
+
+    fn close_writer(&self, py: Python<'_>) -> PyResult<Result<(), CloseFailure>> {
+        rt().block_on(
+            Some(py),
+            Self::close_and_record(
+                self.inner.clone(),
+                self.closed_state.clone(),
+                self.close_error.clone(),
+            ),
+        )
+    }
+
+    /// The body of `close_writer`, apart from the interrupt handling `block_on` adds, which
+    /// drops this future wherever it is waiting.
+    async fn close_and_record(
+        inner: Arc<TokioMutex<Option<ShardWriter>>>,
+        closed_state: Arc<TokioMutex<Option<ClosedShardWriterState>>>,
+        close_error: Arc<TokioMutex<Option<String>>>,
+    ) -> Result<(), CloseFailure> {
+        let mut guard = inner.lock().await;
+        let mut close_error = close_error.lock().await;
+        let Some(writer) = guard.take() else {
+            // The writer is gone: Ok after a clean close, the stored error otherwise.
+            return close_error
+                .clone()
+                .map_or(Ok(()), |message| Err(CloseFailure::Recorded(message)));
+        };
+        // Recorded before the drain, so a close() cancelled by an interrupt is not
+        // reported as clean by the next call.
+        *close_error = Some(
+            "ShardWriter.close() was interrupted before it finished; \
+             unflushed rows may be lost"
+                .to_string(),
+        );
+        let result: lance::Result<()> = async {
+            let stats_handle = writer.stats_handle();
+            // Snapshot stats before close so the captured state reflects
+            // what was written, not any internal bookkeeping done by close().
+            let stats_snapshot = stats_handle.snapshot();
+            let memtable_stats_before_close = writer.memtable_stats().await?;
+            // Locked before the drain so that nothing awaits between a successful close
+            // and clearing the interrupted marker.
+            let mut closed_guard = closed_state.lock().await;
+            writer.close().await?;
+            let closed_memtable_stats = closed_memtable_stats(memtable_stats_before_close);
+            *closed_guard = Some(ClosedShardWriterState {
+                stats: stats_snapshot,
+                memtable_stats: closed_memtable_stats,
+            });
+            Ok(())
+        }
+        .await;
+        *close_error = result.err().map(|err| err.to_string());
+        close_error
+            .clone()
+            .map_or(Ok(()), |message| Err(CloseFailure::Flush(message)))
+    }
 }
 
 #[pymethods]
@@ -258,8 +417,9 @@ impl PyShardWriter {
     ///
     /// Accepts any PyArrow-compatible data source (RecordBatch, Table,
     /// or an Arrow stream reader).
-    pub fn put(&self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<()> {
-        let batches = collect_record_batches(data)?;
+    #[pyo3(signature = (data, *, max_bytes=DEFAULT_MAX_WRITE_BYTES))]
+    pub fn put(&self, py: Python<'_>, data: &Bound<'_, PyAny>, max_bytes: usize) -> PyResult<()> {
+        let batches = self.collect_record_batches(py, data, max_bytes)?;
 
         if batches.is_empty() {
             return Ok(());
@@ -283,8 +443,14 @@ impl PyShardWriter {
     /// Accepts any PyArrow-compatible data source carrying the shard's primary
     /// key column(s). Rust core validates that primary keys exist and builds the
     /// tombstone rows.
-    pub fn delete(&self, py: Python<'_>, keys: &Bound<'_, PyAny>) -> PyResult<()> {
-        let batches = collect_record_batches(keys)?;
+    #[pyo3(signature = (keys, *, max_bytes=DEFAULT_MAX_WRITE_BYTES))]
+    pub fn delete(
+        &self,
+        py: Python<'_>,
+        keys: &Bound<'_, PyAny>,
+        max_bytes: usize,
+    ) -> PyResult<()> {
+        let batches = self.collect_record_batches(py, keys, max_bytes)?;
 
         if batches.is_empty() {
             return Ok(());
@@ -303,34 +469,21 @@ impl PyShardWriter {
         .map_err(|e: lance::Error| PyIOError::new_err(e.to_string()))
     }
 
+    /// Publish pending MemTables as SSTables without closing the writer.
+    pub fn flush(&self, py: Python<'_>) -> PyResult<()> {
+        rt().block_on(Some(py), Self::flush_pending(&self.inner))?
+            .map_err(|e| PyIOError::new_err(e.to_string()))
+    }
+
     /// Flush pending data and close the writer.
     ///
-    /// After close(), calling put() will raise an error.
-    /// This is called automatically when using the context manager.
+    /// After close() returns, or raises IOError for a failed flush or a recorded error, calling
+    /// put() will raise an error. A close() that failed, or was interrupted after it took the
+    /// writer, is reported again by every later close(); one interrupted before that leaves the
+    /// writer as it was. An interrupted close() raises whatever the signal handler raised.
+    /// Leaving a `with` block closes the writer too; see `__exit__` for which errors it raises.
     pub fn close(&self, py: Python<'_>) -> PyResult<()> {
-        let inner = self.inner.clone();
-        let closed_state = self.closed_state.clone();
-        rt().block_on(Some(py), async move {
-            let mut guard = inner.lock().await;
-            if let Some(writer) = guard.take() {
-                let stats_handle = writer.stats_handle();
-                // Snapshot stats before close so the captured state reflects
-                // what was written, not any internal bookkeeping done by close().
-                let stats_snapshot = stats_handle.snapshot();
-                let memtable_stats_before_close = writer.memtable_stats().await?;
-                writer.close().await?;
-                let closed_memtable_stats = closed_memtable_stats(memtable_stats_before_close);
-                let mut closed_guard = closed_state.lock().await;
-                *closed_guard = Some(ClosedShardWriterState {
-                    stats: stats_snapshot,
-                    memtable_stats: closed_memtable_stats,
-                });
-                Ok(())
-            } else {
-                Ok(())
-            }
-        })?
-        .map_err(|e: lance::Error| PyIOError::new_err(e.to_string()))
+        self.close_writer(py)?.map_err(CloseFailure::into_py_err)
     }
 
     /// Return a snapshot of current write statistics.
@@ -429,7 +582,7 @@ impl PyShardWriter {
                         let writer_snapshot = w
                             .manifest()
                             .await?
-                            .map(shard_snapshot_from_manifest)
+                            .map(ShardSnapshot::from)
                             .unwrap_or_else(|| ShardSnapshot::new(shard_id));
                         Ok((
                             in_memory_memtables,
@@ -469,11 +622,32 @@ impl PyShardWriter {
         &self,
         py: Python<'_>,
         _exc_type: &Bound<'_, PyAny>,
-        _exc_val: &Bound<'_, PyAny>,
+        exc_val: &Bound<'_, PyAny>,
         _exc_tb: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
-        self.close(py)?;
-        Ok(false)
+        let Err(failure) = self.close_writer(py)? else {
+            return Ok(false);
+        };
+        // With an exception propagating, raise only this call's own flush failure, and only
+        // over an `Exception`, `SystemExit` or `GeneratorExit`. Over KeyboardInterrupt or a
+        // cancellation, an OSError would let `except Exception` swallow it; not raising over
+        // SystemExit would let `sys.exit(0)` succeed with the rows unflushed. An error not
+        // raised here stays recorded for the next close().
+        let propagating = !exc_val.is_none();
+        let raise = match failure {
+            CloseFailure::Flush(_) => {
+                !propagating
+                    || exc_val.is_instance_of::<PyException>()
+                    || exc_val.is_instance_of::<PySystemExit>()
+                    || exc_val.is_instance_of::<PyGeneratorExit>()
+            }
+            CloseFailure::Recorded(_) => !propagating,
+        };
+        if raise {
+            Err(failure.into_py_err())
+        } else {
+            Ok(false)
+        }
     }
 }
 
@@ -483,6 +657,7 @@ impl PyShardWriter {
         Self {
             inner: Arc::new(TokioMutex::new(Some(writer))),
             closed_state: Arc::new(TokioMutex::new(None)),
+            close_error: Arc::new(TokioMutex::new(None)),
             shard_id,
             dataset,
         }
@@ -590,6 +765,20 @@ impl PyLsmScanner {
         })
     }
 
+    /// Create a scanner over the dataset and every SSTable its MemWAL shards
+    /// have flushed, discovered from the shard manifests.
+    #[staticmethod]
+    pub fn latest(py: Python<'_>, dataset: &Bound<'_, PyDataset>) -> PyResult<Self> {
+        let ds = dataset.borrow().ds.clone();
+        get_pk_columns(&ds)?;
+        let scanner = rt()
+            .block_on(Some(py), LsmScanner::latest(ds))?
+            .map_err(|e| PyIOError::new_err(e.to_string()))?;
+        Ok(Self {
+            inner: Some(scanner),
+        })
+    }
+
     /// Select specific columns to return.
     pub fn project(
         mut slf: PyRefMut<'_, Self>,
@@ -617,6 +806,23 @@ impl PyLsmScanner {
         slf.inner = Some(
             scanner
                 .filter(&expr)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+        );
+        Ok(slf)
+    }
+
+    /// Find rows matching a full-text query across all LSM levels.
+    pub fn full_text_search(
+        mut slf: PyRefMut<'_, Self>,
+        query: PyFullTextQuery,
+    ) -> PyResult<PyRefMut<'_, Self>> {
+        let scanner = slf
+            .inner
+            .take()
+            .ok_or_else(|| PyRuntimeError::new_err("Scanner has already been consumed"))?;
+        slf.inner = Some(
+            scanner
+                .full_text_search(FullTextSearchQuery::new_query(query.inner))
                 .map_err(|e| PyValueError::new_err(e.to_string()))?,
         );
         Ok(slf)
@@ -839,7 +1045,20 @@ impl PyLsmVectorSearchPlanner {
         // See the point-lookup planner: a rename moves a name and keeps the id.
         let identity_schema = Arc::new(arrow_schema_with_field_ids(ds.schema()));
 
-        let dist_type = parse_distance_type(distance_type.as_deref().unwrap_or("l2"))?;
+        let distance_type = distance_type.as_deref().unwrap_or("l2");
+        // MemWAL callers historically used `inner_product` for dot. Keep that
+        // alias here instead of broadening the shared DistanceType parser.
+        let normalized_distance_type = if distance_type.eq_ignore_ascii_case("inner_product") {
+            "dot"
+        } else {
+            distance_type
+        };
+        let dist_type = parse_distance_type(normalized_distance_type).map_err(|_| {
+            PyValueError::new_err(format!(
+                "Unknown distance_type '{}'. Valid values: 'l2', 'cosine', 'dot', 'hamming'",
+                distance_type
+            ))
+        })?;
 
         let vector_dim = get_vector_dim(&ds, &vector_column)?;
         let filter = filter
@@ -954,20 +1173,6 @@ pub(crate) fn get_pk_columns(ds: &LanceDataset) -> PyResult<Vec<String>> {
         ));
     }
     Ok(pk_fields.iter().map(|f| f.name.clone()).collect())
-}
-
-/// Parse distance type string to DistanceType enum.
-fn parse_distance_type(s: &str) -> PyResult<DistanceType> {
-    match s.to_lowercase().as_str() {
-        "l2" | "euclidean" => Ok(DistanceType::L2),
-        "cosine" => Ok(DistanceType::Cosine),
-        "dot" | "inner_product" => Ok(DistanceType::Dot),
-        "hamming" => Ok(DistanceType::Hamming),
-        _ => Err(PyValueError::new_err(format!(
-            "Unknown distance_type '{}'. Valid values: 'l2', 'cosine', 'dot', 'hamming'",
-            s
-        ))),
-    }
 }
 
 /// Get the vector dimension from the dataset schema for a given column.
@@ -1101,22 +1306,6 @@ fn scalar_values_from_pk_value(
     Ok(pk_values)
 }
 
-fn shard_snapshot_from_manifest(manifest: lance_index::mem_wal::ShardManifest) -> ShardSnapshot {
-    ShardSnapshot {
-        shard_id: manifest.shard_id,
-        spec_id: manifest.shard_spec_id,
-        current_generation: manifest.current_generation,
-        sstables: manifest
-            .sstables
-            .into_iter()
-            .map(|sstable| SsTable {
-                generation: sstable.generation,
-                path: sstable.path,
-            })
-            .collect(),
-    }
-}
-
 fn closed_memtable_stats(stats_before_close: MemTableStats) -> MemTableStats {
     // Close awaits every frozen memtable's flush, so nothing is owed afterwards
     // regardless of whether the active memtable had buffered batches.
@@ -1146,5 +1335,180 @@ fn closed_memtable_stats(stats_before_close: MemTableStats) -> MemTableStats {
         pending_wal_row_count: 0,
         pending_wal_estimated_bytes: 0,
         frozen_count: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::{Int32Array, record_batch};
+    use futures::FutureExt;
+    use lance::dataset::mem_wal::WriterOptions;
+    use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY;
+
+    use super::*;
+
+    async fn open_writer(options: WriterOptions) -> (ShardWriter, RecordBatch) {
+        let batch = record_batch!(("id", Int32, [1])).unwrap();
+        let mut dataset = LanceDataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        dataset.initialize_mem_wal().execute().await.unwrap();
+        let writer = dataset
+            .mem_wal_writer_builder(Uuid::new_v4())
+            .with_options(options)
+            .open()
+            .await
+            .unwrap();
+        (writer, batch)
+    }
+
+    #[tokio::test]
+    async fn flush_releases_writer_and_excludes_later_generations() {
+        let (writer, batch) = open_writer(WriterOptions {
+            durable_write: Some(false),
+            ..Default::default()
+        })
+        .await;
+        writer.put(vec![batch.clone()]).await.unwrap();
+        let inner = TokioMutex::new(Some(writer));
+        {
+            // On this single-thread runtime the background flush cannot run until we yield.
+            let mut flush = std::pin::pin!(PyShardWriter::flush_pending(&inner));
+            tokio::task::yield_now().await;
+            assert!(futures::poll!(&mut flush).is_pending());
+            let guard = inner.try_lock().unwrap();
+            let writer = guard.as_ref().unwrap();
+            let first = writer.force_freeze_active().await.unwrap();
+            assert_eq!(first.frozen_generation(), None);
+            writer.put(vec![batch]).await.unwrap();
+            first.wait().await.unwrap();
+
+            // The original wait must finish even with another flush outstanding.
+            let second = writer.force_freeze_active().await.unwrap();
+            assert!(second.frozen_generation().is_some());
+            let mut later = std::pin::pin!(second.wait());
+            assert!(futures::poll!(&mut later).is_pending());
+            flush.now_or_never().unwrap().unwrap();
+            later.await.unwrap();
+        }
+        inner.into_inner().unwrap().close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn flush_rejects_wal_only_writer() {
+        let (writer, _) = open_writer(WriterOptions {
+            enable_memtable: Some(false),
+            ..Default::default()
+        })
+        .await;
+        let inner = TokioMutex::new(Some(writer));
+        let err = PyShardWriter::flush_pending(&inner).await.unwrap_err();
+        assert!(matches!(err, lance::Error::InvalidInput { .. }));
+        assert!(err.to_string().contains("WAL-only mode"));
+        inner.into_inner().unwrap().close().await.unwrap();
+    }
+
+    #[test]
+    fn interrupted_close_is_reported_only_after_it_took_the_writer() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let primary_key = HashMap::from([(
+                LANCE_UNENFORCED_PRIMARY_KEY.to_string(),
+                "true".to_string(),
+            )]);
+            let schema = Arc::new(ArrowSchema::new(vec![
+                Field::new("id", DataType::Int32, false).with_metadata(primary_key),
+            ]));
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int32Array::from(vec![1]))],
+            )
+            .unwrap();
+            let uri = format!("memory://{}", Uuid::new_v4());
+            let mut dataset = LanceDataset::write(
+                RecordBatchIterator::new([Ok(batch.clone())], schema),
+                &uri,
+                None,
+            )
+            .await
+            .unwrap();
+            dataset
+                .initialize_mem_wal()
+                .unsharded()
+                .execute()
+                .await
+                .unwrap();
+            let writer = dataset
+                .mem_wal_writer_builder(Uuid::new_v4()).open()
+                .await
+                .unwrap();
+            writer.put(vec![batch]).await.unwrap();
+
+            let inner = Arc::new(TokioMutex::new(Some(writer)));
+            let closed_state = Arc::new(TokioMutex::new(None));
+            let close_error = Arc::new(TokioMutex::new(None));
+
+            // A close dropped before it takes the writer records nothing and leaves the
+            // writer in place. Boxed so that dropping it drops the future, not only a
+            // reference to it. First it waits for `inner`, which another call holds.
+            let busy = inner.lock().await;
+            let mut close = Box::pin(PyShardWriter::close_and_record(
+                inner.clone(),
+                closed_state.clone(),
+                close_error.clone(),
+            ));
+            // A fresh coop budget, so the poll below reaches `inner` and waits there.
+            tokio::task::yield_now().await;
+            assert!(futures::poll!(close.as_mut()).is_pending());
+            drop(close);
+            drop(busy);
+            assert!(inner.lock().await.is_some());
+            assert!(close_error.lock().await.is_none());
+
+            // Then it holds `inner` but has not taken the writer, and waits for close_error.
+            let recording = close_error.lock().await;
+            let mut close = Box::pin(PyShardWriter::close_and_record(
+                inner.clone(),
+                closed_state.clone(),
+                close_error.clone(),
+            ));
+            // A fresh coop budget, so the poll below gets past `inner`.
+            tokio::task::yield_now().await;
+            assert!(futures::poll!(close.as_mut()).is_pending());
+            // The released lock goes to the close only if it is queued there.
+            drop(recording);
+            assert!(close_error.try_lock().is_err());
+            drop(close);
+            assert!(inner.lock().await.is_some());
+            assert!(close_error.lock().await.is_none());
+
+            // Holding closed_state parks the close after it has taken the writer.
+            let held = closed_state.lock().await;
+            let mut close = Box::pin(PyShardWriter::close_and_record(
+                inner.clone(),
+                closed_state.clone(),
+                close_error.clone(),
+            ));
+            // The close holds close_error from the moment it takes the writer.
+            while close_error.try_lock().is_ok() {
+                assert!(futures::poll!(close.as_mut()).is_pending());
+                tokio::task::yield_now().await;
+            }
+            // Dropped where it waits, as `block_on` does on an interrupt.
+            drop(close);
+            drop(held);
+
+            let next = PyShardWriter::close_and_record(inner, closed_state.clone(), close_error)
+                .await;
+            assert!(
+                matches!(&next, Err(CloseFailure::Recorded(message)) if message.contains("interrupted")),
+                "the next close must report the interrupted one"
+            );
+            assert!(closed_state.lock().await.is_none());
+        });
     }
 }

@@ -161,15 +161,31 @@ SSTable holds, as the writer's MemTable accounted for it at flush:
 - `primary_key_bytes`: total payload size of the primary-key columns over every
   row in `physical_rows`. Not a per-row size, which varies for a
   variable-length key.
+- `oldest_write_millis`: earliest write wall-clock time covered by the SSTable,
+  in UTC milliseconds since the Unix epoch. Writers record it from the clock on
+  the MemTable's first write, or recover it from the oldest replayed WAL entry's
+  modification time after a crash. Base-table cleanup uses `oldest_write_millis`
+  together with unflushed WAL entry modification times and a 5-minute margin
+  (covering clock skew and the bounded delay between `_blobs/` upload completion
+  and WAL entry persistence) to protect uncompacted managed blobs under
+  `_blobs/` (see [Blob v2 Garbage Collection](blob.md#garbage-collection)).
+- `blob_bytes`: total payload size of out-of-line blob values (managed blobs or
+  legacy sidecars) referenced by the SSTable, summed over every row in
+  `physical_rows`. Absent when the SSTable has no out-of-line blobs or predates
+  this field.
 
-All three are estimates of payload, not bounds on what reading the SSTable
+The size fields are estimates of payload, not bounds on what reading the SSTable
 costs: they exclude the per-array structure a reader materializes, and
 `primary_key_bytes` is not the size of any encoded form of the key. A consumer
 budgeting memory from them adds its own headroom.
 
-All three are optional. An entry written before they existed records none of
-them, and a reader must not treat an absent value as zero; `primary_key_bytes`
-is also absent on a table with no primary key.
+All five fields are optional. An entry written before they existed records none
+of them, and a reader must not treat an absent value as zero;
+`primary_key_bytes` is also absent on a table with no primary key, and
+`blob_bytes` is absent when the SSTable has no out-of-line blobs. When
+`oldest_write_millis` is absent on a live (uncompacted) SSTable, base-table
+cleanup must treat the SSTable's write age as unbounded and skip unverified
+`_blobs/` orphan collection for that run.
 
 The SSTable directory is a standard Lance dataset written with the base table's data storage version.
 Each SSTable is written as one fragment.
@@ -378,7 +394,9 @@ Two rules bound what a commit may record. It never credits more than its own `co
 
 Because the position is derived rather than transmitted, it cannot go stale between inspection and commit, and it survives rebase — `read_version` is fixed for a transaction's life, so what a commit can prove does not move, though a rebased attempt may record a different result because the head it commits against has changed. Any commit can earn a position, so an ordinary index build that happens to cover the table records catch-up as a side effect. A dedicated repair is still needed where no such commit occurs, or where an index does not yet span the table.
 
-A read version with no fragments proves nothing, even though an index trivially covers an empty table. An empty fragment list is also what a manifest written before the `UpdateMemWalState` fragment fix looks like, where the SSTables are the last copy of those rows; crediting coverage there would retire them. The cost is that a table whose rows have all been deleted keeps its SSTables.
+An index trivially covers a read version with no fragments, so a table whose rows have all been deleted is credited and its SSTables can be retired.
+
+The read version's `compacted_sstables` count only when its MemWAL index has the same `dir_id` as the one this commit publishes. A MemWAL disabled and set up again may reuse shard ids and generations, and the old WAL's progress says nothing about the new one's rows.
 
 Shard snapshots, when present, use the following Lance file schema:
 
@@ -540,6 +558,10 @@ The garbage collector may remove obsolete SSTables after:
     Fencing detects a stalled writer when its put-if-not-exists for the next WAL entry collides with a newer writer's entry at the same position.
     If garbage collection has removed that WAL file, the stalled writer may write into empty space with an old `writer_epoch`.
     Implementations that garbage collect WAL files must compensate by re-checking fence state after WAL writes, partitioning WAL positions by epoch, or otherwise preventing stale writers from landing at positions that have been garbage collected.
+
+## Restore
+
+Restoring a table with a MemWAL to an earlier version is not supported: a restore is rejected when the current or the target version has a MemWAL. A restore rolls back the base table and the MemWAL index (`compacted_sstables`, `index_catchup`) but not shard state: SSTables, WAL entries and MemTables written since remain visible, and SSTables garbage-collected since may leave compacted rows unreadable. Catch-up credit likewise assumes rows a transaction read as deleted stay deleted.
 
 ## Reader Expectations
 

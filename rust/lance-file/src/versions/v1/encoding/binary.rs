@@ -62,12 +62,7 @@ impl<'a> BinaryEncoder<'a> {
 
             let start = offsets[0].as_usize();
             let end = offsets[offsets.len() - 1].as_usize();
-            let b = unsafe {
-                std::slice::from_raw_parts(
-                    arr.to_data().buffers()[1].as_ptr().add(start),
-                    end - start,
-                )
-            };
+            let b = &arr.value_data()[start..end];
             self.writer.write_all(b).await?;
 
             let start_offset = offsets[0].as_usize();
@@ -187,6 +182,7 @@ impl<'a, T: ByteArrayType> BinaryDecoder<'a, T> {
     ///
     ///  - *positions*: position array for the batch.
     ///  - *range*: range of rows to read.
+    #[expect(deprecated, reason = "The V1 decoder uses pointer-sized file offsets")]
     async fn get_range(&self, positions: &Int64Array, range: Range<usize>) -> Result<ArrayRef> {
         assert!(positions.len() >= range.end);
         let start = positions.value(range.start);

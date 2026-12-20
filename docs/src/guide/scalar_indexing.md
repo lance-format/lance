@@ -22,6 +22,7 @@ The workflows below cover the Python (`pylance`), Rust (`lance`), and Java (`org
 | `NGRAM` | Substring search in text | `contains(column, 'substring')` | May return candidates that need rechecking; use `INVERTED` for BM25 search |
 | `BLOOMFILTER` | Membership-oriented equality checks | Equality and inequality filters | Inexact and limited predicate support |
 | `FM` | Exact substring search, including one-character patterns | `contains(column, 'substring')` | Specialized index; use scalar indexes for ordinary comparisons |
+| `LISTELEMENT` (experimental) | Fields of the elements of a `list<struct>` column, such as object detections | `any_element(column, 'predicate')`, see [Filtering on elements of a list of structs](read_and_write.md#filtering-on-elements-of-a-list-of-structs) | The predicate must fix the first key |
 
 B-tree is the usual default for scalar columns. Choose bitmap for genuinely low-cardinality columns, and zone maps when data is sorted or nearly sorted. See [Performance Guide](performance.md#indexes) for resource tradeoffs.
 
@@ -152,6 +153,11 @@ For approximately sorted data, a zone map can provide cheap range pruning:
             .replace(true)
             .build());
     ```
+
+A table can set `lance.zone_write_seeds.enabled` (see [Table Configuration](../format/table/table_config.md)) so that writers store zone statistics with each new data file. A zone map created or updated later is built from those statistics instead of rescanning the new data.
+
+!!! warning
+    If a table has a nested column with the same name as a top-level column (for example `st.val` and `val`), and the nested column has a zone map index, every client that runs `optimize_indices` on the table must be version 14.0.0 or later before this setting is enabled. Older clients can store wrong zone bounds for the nested column, and queries can then miss rows.
 
 For tag arrays, use a label-list index:
 
@@ -351,7 +357,7 @@ Array membership filters can use a label-list index:
     }
     ```
 
-Scalar indexes support common equality, comparison, range, set-membership, and null predicates. Multiple indexed predicates can be combined with `AND` or `OR`. A predicate such as `id = 1 OR unindexed_column = 2` may not be able to use the index on `id`, because the unindexed branch must also be evaluated.
+Scalar indexes support common equality, comparison, range, set-membership, and null predicates. Multiple indexed predicates can be combined with `AND` or `OR`. A predicate such as `id = 1 OR unindexed_column = 2` may not be able to use the index on `id`, because the unindexed branch must also be evaluated. An `OR` whose branches each include an indexed predicate, such as `(id = 1 AND unindexed_column = 2) OR id = 3`, still uses the index: the index finds the candidate rows and the whole filter is applied to them.
 
 Set `use_scalar_index=False` (Python), `.use_scalar_index(false)` (Rust), or `.useScalarIndex(false)` (Java) on a scanner to disable scalar-index acceleration for a specific query.
 
@@ -389,7 +395,7 @@ print(stats["num_unindexed_rows"], stats["num_indexed_rows"])
 
 ## Maintain Indexes
 
-Appends do not automatically add rows to existing scalar indexes. Queries still include new rows by scanning unindexed fragments, but this becomes more expensive as unindexed coverage grows. Periodically run:
+By default, appends leave existing scalar indexes unchanged. Queries still include new rows by scanning unindexed fragments. Run `optimize_indices` periodically to reduce the cost of those scans.
 
 === "Python"
 
@@ -425,6 +431,49 @@ Appends do not automatically add rows to existing scalar indexes. Queries still 
 Omit `index_names` to optimize every index. Use `fast_search=True` only when it is acceptable to skip recently appended unindexed data in exchange for lower latency.
 
 For more on updates, compaction, and replacement, see [Indexing and Search](indexing.md#index-lifecycle).
+
+### Bounded ZoneMap maintenance in Rust
+
+First [create a ZoneMap](#create-indexes) on each column to maintain. Creation can backfill existing fragments without compacting data files. To collect statistics before the first index exists, enable [write-time seeds](../format/table/table_config.md). Set `use_seeds` to `true` on the index to reuse seeds for narrow numeric types as well. The builder combines compatible seeds with scans of missing data.
+
+For recurring appends, opt in on the writer's session. Other sessions and other index types keep their existing behavior.
+
+```rust
+use std::sync::Arc;
+use lance::dataset::builder::DatasetBuilder;
+use lance::index::optimize::ZoneMapMaintenance;
+use lance::session::Session;
+
+let policy = ZoneMapMaintenance::default();
+let session = Arc::new(Session::default().with_zone_map_maintenance(policy));
+let mut dataset = DatasetBuilder::from_uri(uri).with_session(session).load().await?;
+dataset.append(batches, None).await?;
+
+// The append returns its own version. Pick up any subsequent index commit.
+dataset.checkout_latest().await?;
+// Process a remaining batch below the automatic thresholds.
+policy.run(&mut dataset).await?;
+```
+
+A committed append through `Dataset::append` or `InsertBuilder` checks each existing ZoneMap independently. By default, 8 uncovered fragments trigger a refresh and 8 segments trigger a merge. Set `ZoneMapMaintenance::new(min_fragments, merge_segments, max_rows)` to tune these limits. The first threshold must be positive, a merge needs at least two segments, and the row budget must be positive.
+
+A pass starts with the largest backlog, processes one index at a time, and publishes its results in one index commit. When both thresholds are met, new fragments take priority. When only a merge is due, the newest whole segments take priority. An explicit `run` bypasses the thresholds and returns whether it committed any work.
+
+Each attempt admits up to 1,048,576 physical rows by default and at most 64 fragment inputs across columns. A fragment indexed for two columns counts twice. Merge inputs count even when a merge can reuse zones, since incompatible segments can require a rebuild. A segment without any live fragments costs one input slot. These limits bound the data processed. Planning still examines index metadata, and memory also depends on the column type, zone size and index file sizes.
+
+Queries scan uncovered fragments until a later pass catches up. A single oversized fragment or segment is deferred. Increase the row budget or use `optimize_indices` for work that cannot fit. Reads, including statistics requests, never trigger maintenance. A dropped index stays dropped.
+
+The writer waits for the pass. Concurrent appends in the same session skip the check while one pass is active. The index commit honors the append's `skip_auto_cleanup` setting. After a retryable conflict, Lance replans once on the latest snapshot if the original indices are still present. Automatic failures produce a warning and leave the successful append intact. A later append can try again. Explicit calls return errors to the caller.
+
+### Maintenance Across Lance Versions
+
+On datasets with stable row IDs, newer Lance versions can rebuild legacy scalar index segments using physical row addresses during `optimize_indices()`. The data file version (for example, `2.2`) does not pin the index format. B-tree format version 1 requires Lance 14 or later, and label-list format version 2 requires Lance 15 or later. Older readers skip these segments and scan the data instead.
+
+In Python, `create_scalar_index(..., format_version=...)` controls only the `INVERTED` / `FTS` format. `BTREE` and `LABEL_LIST` ignore this parameter; it does not select their persisted `index_version`. Lance 15 has no creation or maintenance option to force these indexes into formats usable by Lance 11 on a dataset with stable row IDs. Upgrade clients that need to use the maintained indexes. If the indexes are still in the legacy format, keep index maintenance on the older version until those clients are upgraded.
+
+!!! warning
+
+    Upgrade compaction jobs and other writers before maintaining indexes with a newer Lance version. Lance 11 compaction does not enforce the writer feature flags that protect row-address indexes and can silently drop their metadata, even though reads still work. A newer library cannot change the behavior of an already deployed Lance 11 writer. Rebuild indexes that have already been lost with a version that supports their formats.
 
 ## Nulls and Empty Collections
 
