@@ -4,29 +4,30 @@
 //! MemTableScanExec - Full table scan with MVCC visibility filtering.
 
 use std::fmt::{Debug, Formatter};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
-use arrow_array::{BooleanArray, RecordBatch, UInt64Array};
+use arrow_array::{Array, BooleanArray, RecordBatch, UInt64Array};
 use arrow_schema::SchemaRef;
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::error::Result as DataFusionResult;
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::apply_expression_roots;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
+    DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties, RecordBatchStream,
     SendableRecordBatchStream, Statistics,
 };
 use datafusion::prelude::Expr;
 use datafusion_physical_expr::{EquivalenceProperties, PhysicalExprRef};
-use futures::stream::{self, StreamExt};
+use futures::Stream;
 
 use crate::dataset::blob::prepared_blob_batch_to_descriptors;
-use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
+use crate::dataset::mem_wal::memtable::batch_store::{BatchStore, StoredBatch};
 use crate::dataset::mem_wal::memtable::scanner::exec::take_projected_columns;
 
 /// Column name for row address (consistent with base table scanner).
@@ -146,6 +147,138 @@ impl MemTableScanExec {
     }
 }
 
+/// Lazily scans, filters, and projects the captured visible batches in order.
+struct MemTableScanStream {
+    /// Visible batch handles snapshotted at `execute()`.
+    batches: std::vec::IntoIter<StoredBatch>,
+    projection: Option<Vec<usize>>,
+    schema: SchemaRef,
+    with_row_id: bool,
+    with_row_address: bool,
+    filter_predicate: Option<PhysicalExprRef>,
+    finished: bool,
+}
+
+impl MemTableScanStream {
+    fn next_batch(&mut self) -> DataFusionResult<Option<RecordBatch>> {
+        let Self {
+            batches,
+            projection,
+            schema,
+            with_row_id,
+            with_row_address,
+            filter_predicate,
+            ..
+        } = self;
+        let schema: &SchemaRef = schema;
+        let projection: &Option<Vec<usize>> = projection;
+        let filter_predicate: &Option<PhysicalExprRef> = filter_predicate;
+        let with_row_id = *with_row_id;
+        let with_row_address = *with_row_address;
+        let need_row_offsets = with_row_id || with_row_address;
+        for stored in batches.by_ref() {
+            let batch = prepared_blob_batch_to_descriptors(&stored.data)
+                .map_err(|error| DataFusionError::External(Box::new(error)))?;
+            // Apply filter first (on unprojected data).
+            let (filtered_batch, filtered_row_offsets) = if let Some(predicate) = filter_predicate {
+                let filter_array = predicate.evaluate(&batch)?.into_array(batch.num_rows())?;
+                let Some(filter_array) = filter_array.as_any().downcast_ref::<BooleanArray>()
+                else {
+                    return Err(DataFusionError::Internal(
+                        "Filter predicate did not evaluate to boolean".to_string(),
+                    ));
+                };
+                let filtered = arrow_select::filter::filter_record_batch(&batch, filter_array)?;
+                let row_offsets = if need_row_offsets {
+                    let mut offsets = Vec::with_capacity(filtered.num_rows());
+                    for (i, valid) in filter_array.iter().enumerate() {
+                        if valid.unwrap_or(false) {
+                            offsets.push(stored.row_offset + i as u64);
+                        }
+                    }
+                    offsets
+                } else {
+                    vec![]
+                };
+                (filtered, row_offsets)
+            } else {
+                let row_offsets = if need_row_offsets {
+                    (0..batch.num_rows() as u64)
+                        .map(|i| stored.row_offset + i)
+                        .collect()
+                } else {
+                    vec![]
+                };
+                (batch, row_offsets)
+            };
+
+            // Skip empty batches after filtering.
+            if filtered_batch.num_rows() == 0 {
+                continue;
+            }
+
+            // Apply projection. `indices` name whole top-level columns; a
+            // projected struct leaf is narrowed against `schema`.
+            let mut columns: Vec<Arc<dyn Array>> = if let Some(indices) = projection {
+                let batch_schema = filtered_batch.schema();
+                take_projected_columns(
+                    filtered_batch.columns(),
+                    batch_schema.fields(),
+                    indices,
+                    schema.as_ref(),
+                    filtered_batch.num_rows(),
+                )?
+            } else {
+                filtered_batch.columns().to_vec()
+            };
+
+            // Add _rowid column if requested.
+            if with_row_id {
+                columns.push(Arc::new(UInt64Array::from(filtered_row_offsets.clone())));
+            }
+
+            // Add _rowaddr column if requested (same value as _rowid, different name).
+            if with_row_address {
+                columns.push(Arc::new(UInt64Array::from(filtered_row_offsets)));
+            }
+
+            return RecordBatch::try_new(schema.clone(), columns)
+                .map(Some)
+                .map_err(DataFusionError::from);
+        }
+        Ok(None)
+    }
+}
+
+impl Stream for MemTableScanStream {
+    type Item = DataFusionResult<RecordBatch>;
+
+    fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.finished {
+            return Poll::Ready(None);
+        }
+        match self.next_batch() {
+            Ok(Some(batch)) => Poll::Ready(Some(Ok(batch))),
+            Ok(None) => {
+                self.finished = true;
+                Poll::Ready(None)
+            }
+            Err(error) => {
+                // End the stream after an error so a later poll cannot keep
+                // scanning batches past the failed one.
+                self.finished = true;
+                Poll::Ready(Some(Err(error)))
+            }
+        }
+    }
+}
+
+impl RecordBatchStream for MemTableScanStream {
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+}
+
 impl DisplayAs for MemTableScanExec {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut Formatter<'_>) -> std::fmt::Result {
         let projection_names: Vec<&str> = self
@@ -226,136 +359,25 @@ impl ExecutionPlan for MemTableScanExec {
         _partition: usize,
         _context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        // Get visible batches with their row offsets
-        let batches_with_offsets = self
+        // Snapshot the visible prefix (batch handles + row offsets) now; all
+        // per-batch work is deferred to the stream.
+        let batches: Vec<StoredBatch> = self
             .batch_store
-            .visible_batches_with_offsets(self.readable_count);
-
-        let projection = self.projection.clone();
-        let schema = self.output_schema.clone();
-        let source_schema = self.source_schema.clone();
-        let with_row_id = self.with_row_id;
-        let with_row_address = self.with_row_address;
-        let filter_predicate = self.filter_predicate.clone();
-
-        // We need row offsets if either _rowid or _rowaddr is requested
-        let need_row_offsets = with_row_id || with_row_address;
-
-        let projected_batches: Vec<DataFusionResult<RecordBatch>> = batches_with_offsets
+            .visible_batches(self.readable_count)
             .into_iter()
-            .filter_map(|(batch, row_offset)| {
-                let batch = match prepared_blob_batch_to_descriptors(&batch) {
-                    Ok(batch) => batch,
-                    Err(error) => {
-                        return Some(Err(datafusion::error::DataFusionError::External(Box::new(
-                            error,
-                        ))));
-                    }
-                };
-                // Apply filter first (on unprojected data)
-                let (filtered_batch, filtered_row_offsets) = if let Some(ref predicate) =
-                    filter_predicate
-                {
-                    // Evaluate filter predicate
-                    let filter_result = predicate.evaluate(&batch);
-                    let filter_array = match filter_result {
-                        Ok(v) => match v.into_array(batch.num_rows()) {
-                            Ok(arr) => arr,
-                            Err(e) => return Some(Err(e)),
-                        },
-                        Err(e) => return Some(Err(e)),
-                    };
-
-                    let Some(filter_array) = filter_array.as_any().downcast_ref::<BooleanArray>()
-                    else {
-                        return Some(Err(datafusion::error::DataFusionError::Internal(
-                            "Filter predicate did not evaluate to boolean".to_string(),
-                        )));
-                    };
-
-                    // Apply filter to batch
-                    let filtered =
-                        match arrow_select::filter::filter_record_batch(&batch, filter_array) {
-                            Ok(b) => b,
-                            Err(e) => return Some(Err(e.into())),
-                        };
-
-                    // Compute filtered row offsets if needed
-                    let row_offsets = if need_row_offsets {
-                        let mut offsets = Vec::with_capacity(filtered.num_rows());
-                        for (i, valid) in filter_array.iter().enumerate() {
-                            if valid.unwrap_or(false) {
-                                offsets.push(row_offset + i as u64);
-                            }
-                        }
-                        offsets
-                    } else {
-                        vec![]
-                    };
-
-                    (filtered, row_offsets)
-                } else {
-                    // No filter - generate sequential row offsets if needed
-                    let row_offsets = if need_row_offsets {
-                        (0..batch.num_rows() as u64)
-                            .map(|i| row_offset + i)
-                            .collect()
-                    } else {
-                        vec![]
-                    };
-                    (batch, row_offsets)
-                };
-
-                // Skip empty batches after filtering
-                if filtered_batch.num_rows() == 0 {
-                    return None;
-                }
-
-                // Apply projection. `indices` name whole top-level columns; a
-                // projected struct leaf is narrowed against `schema`.
-                let mut columns: Vec<Arc<dyn arrow_array::Array>> =
-                    if let Some(ref indices) = projection {
-                        let batch_schema = filtered_batch.schema();
-                        match take_projected_columns(
-                            filtered_batch.columns(),
-                            batch_schema.fields(),
-                            indices,
-                            schema.as_ref(),
-                            filtered_batch.num_rows(),
-                        ) {
-                            Ok(cols) => cols,
-                            Err(e) => return Some(Err(e)),
-                        }
-                    } else {
-                        filtered_batch.columns().to_vec()
-                    };
-
-                // Add _rowid column if requested
-                if with_row_id {
-                    columns.push(Arc::new(UInt64Array::from(filtered_row_offsets.clone())));
-                }
-
-                // Add _rowaddr column if requested (same value as _rowid, different name)
-                if with_row_address {
-                    columns.push(Arc::new(UInt64Array::from(filtered_row_offsets)));
-                }
-
-                Some(
-                    RecordBatch::try_new(schema.clone(), columns)
-                        .map_err(datafusion::error::DataFusionError::from),
-                )
-            })
+            .cloned()
             .collect();
+        let _ = &self.source_schema;
 
-        // Suppress unused variable warning
-        let _ = source_schema;
-
-        let stream = stream::iter(projected_batches).boxed();
-
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            self.output_schema.clone(),
-            stream,
-        )))
+        Ok(Box::pin(MemTableScanStream {
+            batches: batches.into_iter(),
+            projection: self.projection.clone(),
+            schema: self.output_schema.clone(),
+            with_row_id: self.with_row_id,
+            with_row_address: self.with_row_address,
+            filter_predicate: self.filter_predicate.clone(),
+            finished: false,
+        }))
     }
 
     fn partition_statistics(&self, _partition: Option<usize>) -> DataFusionResult<Arc<Statistics>> {
@@ -383,12 +405,16 @@ impl ExecutionPlan for MemTableScanExec {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::CountingPredicate;
     use super::*;
-    use arrow_array::{Int32Array, StringArray};
+    use arrow_array::{BooleanArray, Int32Array, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use datafusion::physical_plan::StatisticsArgs;
     use datafusion::physical_plan::StatisticsContext;
+    use datafusion::prelude::{col, lit};
     use futures::TryStreamExt;
+    use lance_datafusion::planner::Planner;
+    use std::sync::atomic::Ordering;
 
     fn create_test_schema() -> Arc<Schema> {
         Arc::new(Schema::new(vec![
@@ -587,5 +613,224 @@ mod tests {
         assert_eq!(row_ids_2.len(), 3);
         assert_eq!(row_ids_2.value(0), 5);
         assert_eq!(row_ids_2.value(2), 7);
+    }
+
+    #[tokio::test]
+    async fn execute_is_lazy_and_unconsumed_batches_are_not_touched() {
+        let schema = create_test_schema();
+        let batch_store = Arc::new(BatchStore::with_capacity(32));
+        for batch_idx in 0..20 {
+            batch_store
+                .append(create_test_batch(&schema, batch_idx * 2, 2))
+                .unwrap();
+        }
+        let out_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("name", DataType::Utf8, true),
+            Field::new("_rowid", DataType::UInt64, true),
+            Field::new("_rowaddr", DataType::UInt64, true),
+        ]));
+        let (predicate, evaluations) = CountingPredicate::instrumented(true, None);
+        let exec = MemTableScanExec::with_filter(
+            batch_store,
+            20,
+            None,
+            out_schema,
+            schema,
+            true,
+            true,
+            Some(predicate),
+            None,
+        );
+        let ctx = Arc::new(TaskContext::default());
+        let mut stream = exec.execute(0, ctx).unwrap();
+        assert_eq!(
+            evaluations.load(Ordering::SeqCst),
+            0,
+            "execute() must not evaluate any batch"
+        );
+
+        let first = stream.try_next().await.unwrap().unwrap();
+        let ids = first
+            .column_by_name("id")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        let row_ids = first
+            .column_by_name("_rowid")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        assert_eq!(ids.values(), &[0, 1]);
+        assert_eq!(row_ids.values(), &[0, 1]);
+        assert_eq!(evaluations.load(Ordering::SeqCst), 1);
+
+        let second = stream.try_next().await.unwrap().unwrap();
+        let ids = second
+            .column_by_name("id")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        let row_ids = second
+            .column_by_name("_rowid")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        assert_eq!(ids.values(), &[2, 3]);
+        assert_eq!(row_ids.values(), &[2, 3]);
+        assert_eq!(evaluations.load(Ordering::SeqCst), 2);
+
+        drop(stream);
+        assert_eq!(
+            evaluations.load(Ordering::SeqCst),
+            2,
+            "dropping the stream must leave the remaining 18 batches unread"
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_errors_surface_from_the_stream_and_end_it() {
+        let schema = create_test_schema();
+        let batch_store = Arc::new(BatchStore::with_capacity(8));
+        for batch_idx in 0..3 {
+            batch_store
+                .append(create_test_batch(&schema, batch_idx * 2, 2))
+                .unwrap();
+        }
+        let (predicate, evaluations) = CountingPredicate::instrumented(true, Some(1));
+        let exec = MemTableScanExec::with_filter(
+            batch_store,
+            3,
+            None,
+            schema.clone(),
+            schema,
+            false,
+            false,
+            Some(predicate),
+            None,
+        );
+        let ctx = Arc::new(TaskContext::default());
+        let mut stream = exec.execute(0, ctx).unwrap();
+        let error = stream.try_next().await.unwrap_err();
+        assert!(
+            error.to_string().contains("counting predicate failure"),
+            "{error}"
+        );
+        assert_eq!(evaluations.load(Ordering::SeqCst), 1);
+        assert!(
+            stream.try_next().await.unwrap().is_none(),
+            "the stream must stay finished after an error"
+        );
+        assert_eq!(evaluations.load(Ordering::SeqCst), 1);
+    }
+
+    fn filtered_scan_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("value", DataType::Int32, true),
+            Field::new("_tombstone", DataType::Boolean, false),
+        ]))
+    }
+
+    fn filtered_scan_batch(rows: &[(i32, Option<i32>, bool)]) -> RecordBatch {
+        let ids: Vec<i32> = rows.iter().map(|(id, _, _)| *id).collect();
+        let values: Vec<Option<i32>> = rows.iter().map(|(_, value, _)| *value).collect();
+        let tombstones: Vec<bool> = rows.iter().map(|(_, _, tomb)| *tomb).collect();
+        RecordBatch::try_new(
+            filtered_scan_schema(),
+            vec![
+                Arc::new(Int32Array::from(ids)),
+                Arc::new(Int32Array::from(values)),
+                Arc::new(BooleanArray::from(tombstones)),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn full_consume_over_20_batches_matches_forward_order_filter_and_row_ids() {
+        let source_schema = filtered_scan_schema();
+        let out_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("value", DataType::Int32, true),
+            Field::new("_rowid", DataType::UInt64, true),
+            Field::new("_rowaddr", DataType::UInt64, true),
+        ]));
+        let batch_store = Arc::new(BatchStore::with_capacity(32));
+        let mut expected = Vec::new();
+        for b in 0..20i32 {
+            let rows = vec![
+                (b * 4, Some(b), false),
+                (b * 4 + 1, Some(b * 10), false),
+                (b * 4 + 2, Some(999), true),
+                (b * 4 + 3, None, false),
+            ];
+            let (_, offset, _) = batch_store.append(filtered_scan_batch(&rows)).unwrap();
+            for (row, &(id, value, tombstone)) in rows.iter().enumerate() {
+                let position = offset + row as u64;
+                if !tombstone && value.is_some_and(|value| value >= 5) {
+                    expected.push((id, value, position));
+                }
+            }
+        }
+
+        let planner = Planner::new(source_schema);
+        let filter_expr = col("_tombstone")
+            .eq(lit(false))
+            .and(col("value").gt_eq(lit(5)));
+        let optimized = planner.optimize_expr(filter_expr).unwrap();
+        let predicate = planner.create_physical_expr(&optimized).unwrap();
+        let exec = MemTableScanExec::with_filter(
+            batch_store,
+            20,
+            Some(vec![0, 1]),
+            out_schema,
+            filtered_scan_schema(),
+            true,
+            true,
+            Some(predicate),
+            None,
+        );
+        let ctx = Arc::new(TaskContext::default());
+        let stream = exec.execute(0, ctx).unwrap();
+        let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+
+        let mut actual = Vec::new();
+        for batch in &batches {
+            let ids = batch
+                .column_by_name("id")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            let values = batch
+                .column_by_name("value")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            let row_ids = batch
+                .column_by_name("_rowid")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap();
+            let row_addrs = batch
+                .column_by_name("_rowaddr")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                assert_eq!(row_ids.value(row), row_addrs.value(row));
+                let value = (!values.is_null(row)).then(|| values.value(row));
+                actual.push((ids.value(row), value, row_ids.value(row)));
+            }
+        }
+        assert_eq!(actual, expected);
     }
 }
