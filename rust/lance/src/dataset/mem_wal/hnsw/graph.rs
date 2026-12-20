@@ -619,11 +619,11 @@ impl HnswGraph {
     }
 
     /// Search the published visible graph.
-    pub fn search(
+    pub fn search<S: VectorSource>(
         &self,
-        query: &[f32],
+        query: &[<S::Element as arrow_array::types::ArrowPrimitiveType>::Native],
         params: SearchParams,
-        vectors: &impl VectorSource,
+        vectors: &S,
     ) -> Result<Vec<SearchResult>> {
         if params.k == 0 {
             return Ok(Vec::new());
@@ -2107,6 +2107,8 @@ mod tests {
     }
 
     impl VectorSource for OverflowTestSource {
+        type Element = arrow_array::types::Float32Type;
+
         fn len(&self) -> usize {
             self.vectors.len()
         }

@@ -1034,7 +1034,7 @@ fn vector_schema() -> Arc<ArrowSchema> {
 #[case::hnsw_ok(MemIndexSpec::hnsw("idx", 2, "vector", DistanceType::L2), None)]
 #[case::hnsw_not_a_vector(
     MemIndexSpec::hnsw("idx", 0, "id", DistanceType::L2),
-    Some("requires a FixedSizeList<Float32> column")
+    Some("requires a FixedSizeList<Float16> or FixedSizeList<Float32> column")
 )]
 #[case::hnsw_wrong_item_type(
     MemIndexSpec::hnsw("idx", 3, "f64_vector", DistanceType::L2),
