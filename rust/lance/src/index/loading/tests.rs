@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use crate::dataset::DatasetRuntimeConfig;
 use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::transaction::{Operation, Transaction};
 use crate::index::field_dependencies::input_field_ids;
@@ -31,7 +32,10 @@ use lance_index::vector::hnsw::builder::HnswBuildParams;
 use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::pq::PQBuildParams;
 use lance_index::vector::sq::builder::SQBuildParams;
-use lance_io::object_store::{ObjectStore, ObjectStoreParams, StorageOptionsAccessor};
+use lance_io::object_store::{
+    ObjectStore, ObjectStoreParams, StorageOptionsAccessor, WrappingObjectStore,
+};
+use lance_io::utils::tracking_store::IOTracker;
 use lance_linalg::distance::DistanceType;
 use rstest::rstest;
 use tracing::instrument::WithSubscriber;
@@ -2560,5 +2564,102 @@ async fn test_opt_c2_merge_existing_index_segments_persists_both_metadata_size_h
     assert_eq!(
         committed[0].file_metadata_size_map(),
         merged.file_metadata_size_map()
+    );
+}
+
+#[tokio::test]
+async fn test_reconfigure_base_store_params_rebinds_live_vector_index() {
+    let base_dir = TempStrDir::default();
+    let target_dir = TempStrDir::default();
+    let mut source = gen_batch()
+        .col("vector", array::rand_vec::<Float32Type>(32.into()))
+        .into_dataset(
+            base_dir.as_str(),
+            FragmentCount::from(2),
+            FragmentRowCount::from(32),
+        )
+        .await
+        .unwrap();
+    source
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vector_idx".into()),
+            &VectorIndexParams::ivf_flat(2, DistanceType::L2),
+            false,
+        )
+        .await
+        .unwrap();
+    let base_uri = source.uri().to_string();
+    let cloned = source
+        .shallow_clone(target_dir.as_str(), source.version().version, None)
+        .await
+        .unwrap();
+
+    let tracker_a = Arc::new(IOTracker::default());
+    let tracker_b = Arc::new(IOTracker::default());
+    let params_with_wrapper = |tracker: &Arc<IOTracker>| ObjectStoreParams {
+        object_store_wrapper: Some(tracker.clone() as Arc<dyn WrappingObjectStore>),
+        ..Default::default()
+    };
+
+    let original = cloned
+        .reconfigure(DatasetRuntimeConfig {
+            base_store_params: HashMap::from([(base_uri.clone(), params_with_wrapper(&tracker_a))]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let indices = original.load_indices_by_name("vector_idx").await.unwrap();
+    assert_eq!(indices.len(), 1);
+    let meta = &indices[0];
+    assert!(
+        meta.base_id.is_some(),
+        "shallow-cloned vector index must reference the source base"
+    );
+
+    // Open the vector index through tracker_a, populating opened_vector_indices.
+    let h1 = original
+        .open_vector_index_for_query("vector", &meta.uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let _ = tracker_a.incremental_stats();
+    let _ = tracker_b.incremental_stats();
+
+    let reconfigured = original
+        .reconfigure(DatasetRuntimeConfig {
+            base_store_params: HashMap::from([(base_uri, params_with_wrapper(&tracker_b))]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let h2 = reconfigured
+        .open_vector_index_for_query("vector", &meta.uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert!(
+        !Arc::ptr_eq(&h1, &h2),
+        "reconfigure with updated base_store_params must not reuse live vector index bound to old base store"
+    );
+
+    // Verify reads through the reconfigured handle use tracker_b, not tracker_a.
+    let query = arrow_array::Float32Array::from(vec![0.0f32; 32]);
+    let _ = reconfigured
+        .scan()
+        .nearest("vector", &query, 5)
+        .unwrap()
+        .nprobes(2)
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        tracker_a.incremental_stats().read_iops,
+        0,
+        "reconfigured handle must not read vector index through old base store wrapper"
+    );
+    assert!(
+        tracker_b.incremental_stats().read_iops > 0,
+        "reconfigured handle must read vector index through new base store wrapper"
     );
 }
