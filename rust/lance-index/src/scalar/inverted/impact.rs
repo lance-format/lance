@@ -1221,7 +1221,7 @@ mod tests {
                 .map(|(_, freq, doc_len)| query_weight * scorer.doc_weight(*freq, *doc_len))
                 .fold(0.0_f32, f32::max);
             assert!(
-                upper_bound.score + 1e-6 >= exact_max,
+                upper_bound.score >= exact_max,
                 "upper bound {} should cover exact max {} from block {} up to doc {}",
                 upper_bound.score,
                 exact_max,
