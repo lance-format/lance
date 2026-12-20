@@ -364,19 +364,22 @@ message Transaction {
   message DataOverlayRebase {
     // The version the overlay was written against.
     uint64 read_version = 1;
-    // Covered rows whose values moved to a new address because a compaction
-    // rewrote their fragment.
+    /* Covered rows whose values moved to a new address because a compaction
+     * rewrote their fragment.
+     */
     uint64 rows_translated = 2;
     // Bytes of overlay files written in place of the originals.
     uint64 bytes_written = 3;
     // Covered rows deleted since read_version; their values are dropped.
     bytes deleted_rows = 4;
-    // Covered rows replaced by a newer version of the row (a row move or an
-    // upsert) when no input fields are declared; their values are dropped.
+    /* Covered rows replaced by a newer version of the row (a row move or an
+     * upsert) when no input fields are declared; their values are dropped.
+     */
     bytes replaced_rows = 5;
-    // Covered rows whose declared input fields changed since read_version,
-    // including rows a row move or upsert replaced; their values are left out
-    // of the commit.
+    /* Covered rows whose declared input fields changed since read_version,
+     * including rows a row move or upsert replaced; their values are left out
+     * of the commit.
+     */
     bytes conflicting_rows = 6;
   }
 
