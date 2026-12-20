@@ -62,8 +62,6 @@ pub(crate) use runtime::{
     CommitTransactionOptions, ConcurrentVersion, commit_attempt_budget,
     detect_overlapping_fragments, fix_schema,
 };
-#[cfg(test)]
-pub(crate) use runtime::{ReclaimOnLoss, write_transaction_file};
 
 pub mod conflict_resolver;
 
@@ -165,18 +163,3 @@ pub(crate) async fn commit_new_dataset(
 /// Smaller threshold so tests can exercise transaction spill with a small payload.
 #[cfg(any(test, feature = "test-util"))]
 pub const MAX_INLINE_TRANSACTION_BYTES: usize = 64 * 1024;
-
-#[cfg(test)]
-mod conflict_matrix;
-#[cfg(all(feature = "dynamodb_tests", test))]
-mod dynamodb;
-#[cfg(test)]
-mod external_manifest;
-#[cfg(all(feature = "aws", test))]
-mod paginated_s3_test;
-#[cfg(all(feature = "dynamodb", test))]
-mod s3_ddb_profile_test;
-#[cfg(all(feature = "dynamodb_tests", test))]
-mod s3_test;
-#[cfg(test)]
-mod tests;

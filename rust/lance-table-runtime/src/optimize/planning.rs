@@ -5,7 +5,7 @@
 //!
 //! This module owns the serializable [`CompactionOptions`], [`CompactionPlan`],
 //! and [`TaskData`] contracts, but never rewrites data or publishes a manifest.
-//! Tests live in `optimize/tests/planning.rs`.
+//! Tests live in `rust/lance/tests/maintenance_suite/optimize/planning.rs`.
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};

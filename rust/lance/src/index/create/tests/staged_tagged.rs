@@ -17,11 +17,11 @@ mod released_in_place;
 
 use super::*;
 use crate::dataset::index::frag_reuse::cleanup_frag_reuse_index;
-use crate::dataset::optimize::tests::undeferrable_withdrawal::open_with_failing_reads;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::write::CommitBuilder;
 use crate::index::frag_reuse_reader::tests as reader_tests;
 use crate::index::loading::DatasetIndexInternalExt;
+use crate::utils::test::open_with_failing_reads;
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 use lance_core::utils::tempfile::TempStrDir;
 use lance_index::metrics::NoOpMetricsCollector;

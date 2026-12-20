@@ -72,8 +72,9 @@ impl CompactionPlan {
         &self.options
     }
 
-    #[cfg(test)]
-    pub(super) fn tasks(&self) -> &[TaskData] {
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn tasks(&self) -> &[TaskData] {
         &self.tasks
     }
 }

@@ -257,8 +257,8 @@ Tests stay with the contract they protect:
 | --- | --- |
 | Scanner planning and behavior | Module-local tests in `dataset/scanner/` and integration tests in `dataset/tests/dataset_scanner_*.rs` |
 | FTS execution | Inline tests in `io/exec/fts.rs` and its owner submodules; dataset-level plan and segment behavior in `dataset/tests/dataset_scanner_*.rs` |
-| Compaction | `dataset/optimize/tests/` grouped by planning, execution, commit, overlays, lineage, indexes, vectors, and Blob behavior |
-| Blob rewrite | Unit tests in `dataset/blob/rewrite.rs` and compaction-path tests in `dataset/optimize/tests/blob.rs` |
+| Compaction | `rust/lance/tests/maintenance_suite/optimize/` grouped by planning, execution, commit, overlays, lineage, indexes, vectors, and Blob behavior |
+| Blob rewrite | Unit tests in `dataset/blob/rewrite.rs` and compaction-path tests in `rust/lance/tests/maintenance_suite/optimize/blob.rs` |
 | Dataset indexes | Private-state tests beside each index owner module; cross-module behavior in `index/tests/` grouped by create, lifecycle, loading, merge, nested fields, optimize, and statistics |
 | Merge-insert | Job-owned planning, unit-state, indexed, and lineage tests in `dataset/write/merge_insert/job/tests/`; public operation, concurrency, semantics, deferred-condition, subcolumn, and type tests in `dataset/write/merge_insert/tests/` |
 | MemWAL writes | Tests beside owner modules plus `dataset/mem_wal/write/tests/` for end-to-end writes, WAL replay, schema evolution, and integration |
@@ -281,7 +281,7 @@ Start in `rust/lance/src/dataset/optimize/planning.rs`:
    limits, and serializable `CompactionPlan` construction.
 3. Read `optimize/execution.rs` only to understand what the selected task will
    write; publication remains in `optimize/commit.rs`.
-4. Update `dataset/optimize/tests/planning.rs` for selection and grouping
+4. Update `rust/lance/tests/maintenance_suite/optimize/planning.rs` for selection and grouping
    contracts.
 
 ### Change FTS coverage or fallback
@@ -309,5 +309,5 @@ Start in `rust/lance/src/dataset/blob/rewrite.rs`:
    copy.
 3. Preserve nulls, nested struct/list offsets, external references, row count,
    `_rowaddr` handling, and managed descriptor behavior.
-4. Update the module tests and `dataset/optimize/tests/blob.rs` when the
+4. Update the module tests and `rust/lance/tests/maintenance_suite/optimize/blob.rs` when the
    transformation or a compaction integration path changes.
