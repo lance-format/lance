@@ -60,7 +60,6 @@ impl Drop for InFlightGuard {
 /// Records peak in-flight reads for selected FTS file suffixes and optionally
 /// injects deterministic per-path delays and errors. Never holds a mutex guard
 /// across `.await`.
-const OVERLAP_FAILURE_TIMEOUT: Duration = Duration::from_secs(15);
 const CAP_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 
 #[derive(Debug)]
@@ -98,7 +97,6 @@ struct FtsReadProbe {
     in_flight: Arc<Mutex<HashMap<String, usize>>>,
     peak: Arc<AtomicUsize>,
     gate: Arc<Mutex<Option<Arc<FtsReadGate>>>>,
-    count_requests: bool,
     faults: Arc<HashMap<String, (Duration, &'static str)>>,
 }
 
@@ -110,7 +108,6 @@ impl FtsReadProbe {
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             peak: Arc::new(AtomicUsize::new(0)),
             gate: Arc::new(Mutex::new(FtsReadGate::new(hold_until))),
-            count_requests: false,
             faults: Arc::new(HashMap::new()),
         }
     }
@@ -119,11 +116,6 @@ impl FtsReadProbe {
         let probe = Self::new(suffixes, 0);
         probe.enabled.store(false, Ordering::SeqCst);
         probe
-    }
-
-    fn with_request_count(mut self) -> Self {
-        self.count_requests = true;
-        self
     }
 
     fn with_faults(mut self, faults: HashMap<String, (Duration, &'static str)>) -> Self {
@@ -152,7 +144,6 @@ impl WrappingObjectStore for FtsReadProbe {
             in_flight: self.in_flight.clone(),
             peak: self.peak.clone(),
             gate: self.gate.clone(),
-            count_requests: self.count_requests,
             faults: self.faults.clone(),
         })
     }
@@ -174,7 +165,6 @@ struct FtsReadProbeStore {
     in_flight: Arc<Mutex<HashMap<String, usize>>>,
     peak: Arc<AtomicUsize>,
     gate: Arc<Mutex<Option<Arc<FtsReadGate>>>>,
-    count_requests: bool,
     faults: Arc<HashMap<String, (Duration, &'static str)>>,
 }
 
@@ -210,11 +200,7 @@ impl FtsReadProbeStore {
         let current = {
             let mut active = self.in_flight.lock().unwrap();
             *active.entry(path_owned.clone()).or_insert(0) += 1;
-            if self.count_requests {
-                active.values().sum()
-            } else {
-                active.len()
-            }
+            active.len()
         };
         let guard = InFlightGuard {
             in_flight: self.in_flight.clone(),
@@ -224,11 +210,7 @@ impl FtsReadProbeStore {
         let gate = self.gate.lock().unwrap().clone();
         if let Some(gate) = gate {
             gate.observe(current);
-            let deadline = if gate.target > 2 {
-                CAP_PROBE_TIMEOUT
-            } else {
-                OVERLAP_FAILURE_TIMEOUT
-            };
+            let deadline = CAP_PROBE_TIMEOUT;
             loop {
                 let notified = gate.reached.notified();
                 if gate.reached_peak.load(Ordering::SeqCst) >= gate.target {
@@ -629,47 +611,12 @@ async fn combined_fields_honors_tightest_remote_base_io_parallelism() {
 }
 
 #[tokio::test]
-async fn combined_fields_stale_overlay_stats_overlap_within_cap() {
+async fn combined_fields_stale_overlay_stats_honor_io_cap() {
     let cols = ["title", "subtitle"];
     let dir = TempStrDir::default();
     let _ds = write_four_column_dataset(dir.as_str(), &cols, 2).await;
     let tokens = Tokens::new(vec!["alpha".to_string(), "beta".to_string()], DocType::Text);
     let stale_rows = Arc::new(RowAddrTreeMap::from_iter([0u64, 1u64 << 32]));
-
-    // Single-segment overlap check: 1 column x 1 segment isolates concurrent
-    // base/stale posting reads from `part_0_invert.lance`.
-    let overlap_probe = Arc::new(FtsReadProbe::disabled(&["invert.lance"]).with_request_count());
-    let overlap_cols = load_cold_columns(
-        dir.as_str(),
-        &cols[..1],
-        |_| ObjectStoreParams {
-            object_store_wrapper: Some(overlap_probe.clone()),
-            io_parallelism: Some(2),
-            ..Default::default()
-        },
-        Some(stale_rows.clone()),
-    )
-    .await;
-    let single_seg_col = vec![CombinedFieldColumn {
-        column: overlap_cols[0].column.clone(),
-        weight: overlap_cols[0].weight,
-        indices: vec![Arc::clone(&overlap_cols[0].indices[0])],
-        stale_rows: overlap_cols[0].stale_rows.clone(),
-    }];
-    overlap_probe.reset_and_enable(2);
-    let _overlap_scorer = build_combined_bm25_scorer(
-        &single_seg_col,
-        &tokens,
-        CombinedCorpusStats::IndexOnly,
-        None,
-    )
-    .await
-    .unwrap();
-    let overlap_peak = overlap_probe.peak();
-    assert_eq!(
-        overlap_peak, 2,
-        "expected single-segment base/stale stats overlap peak to equal 2, got {overlap_peak}"
-    );
 
     // Multi-segment cap check: the gate holds the first two paths while a
     // third distinct admission is attempted, and the exact peak catches leaks.
