@@ -1615,7 +1615,7 @@ enum FragmentSearchPath {
     Empty,
 }
 
-pub(super) struct FragmentVectorFixture {
+pub struct FragmentVectorFixture {
     pub(super) dataset: Dataset,
     segments: Vec<Uuid>,
     query: Float32Array,

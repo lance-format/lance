@@ -37,6 +37,12 @@ pub struct SerializingCacheBackend {
     l1: MokaCacheBackend,
 }
 
+impl Default for SerializingCacheBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SerializingCacheBackend {
     pub fn new() -> Self {
         Self {

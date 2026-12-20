@@ -37,7 +37,7 @@ use lance_file::version::LanceFileVersion;
 use futures::{StreamExt, TryStreamExt};
 use rstest::rstest;
 
-pub(super) async fn scan_dataset(uri: &str) -> Result<Vec<RecordBatch>> {
+pub async fn scan_dataset(uri: &str) -> Result<Vec<RecordBatch>> {
     let results = Dataset::open(uri)
         .await?
         .scan()

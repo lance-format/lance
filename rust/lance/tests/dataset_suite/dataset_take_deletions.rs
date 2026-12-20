@@ -33,7 +33,7 @@ use lance::{Dataset, Error};
 /// `ThrottledStore` cannot be used instead: it does not support the local file
 /// store's `GetResultPayload::File`.
 #[derive(Clone, Debug)]
-pub(super) struct DelayedDeletionReads {
+pub struct DelayedDeletionReads {
     delay: Duration,
     stats: Arc<DeletionReadStats>,
 }

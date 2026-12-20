@@ -145,14 +145,14 @@ pub trait ScannerInternals {
 
 impl ScannerInternals for Scanner {
     fn execution_options(&self) -> LanceExecutionOptions {
-        Scanner::execution_options(self)
+        Self::execution_options(self)
     }
 
     async fn try_into_dfstream(
         &self,
         options: LanceExecutionOptions,
     ) -> Result<SendableRecordBatchStream> {
-        Scanner::try_into_dfstream(self, options).await
+        Self::try_into_dfstream(self, options).await
     }
 }
 
@@ -179,23 +179,23 @@ pub trait DatasetInternals {
 
 impl DatasetInternals for Dataset {
     fn data_file_dir_for_base(&self, base_id: Option<u32>) -> Result<Path> {
-        Dataset::data_file_dir_for_base(self, base_id)
+        Self::data_file_dir_for_base(self, base_id)
     }
 
     fn table_view(&self) -> TableView<'_> {
-        Dataset::table_view(self)
+        Self::table_view(self)
     }
 
     fn indice_files_dir(&self, index: &IndexMetadata) -> Result<Path> {
-        Dataset::indice_files_dir(self, index)
+        Self::indice_files_dir(self, index)
     }
 
     fn find_fragment(&self, id: u64) -> Option<&Fragment> {
-        Dataset::find_fragment(self, id)
+        Self::find_fragment(self, id)
     }
 
     fn store_params_for_base(&self, base_path: Option<&BasePath>) -> ObjectStoreParams {
-        Dataset::store_params_for_base(self, base_path)
+        Self::store_params_for_base(self, base_path)
     }
 
     async fn apply_commit(
@@ -204,18 +204,18 @@ impl DatasetInternals for Dataset {
         build_config: &ManifestBuildConfig,
         commit_config: &CommitConfig,
     ) -> Result<()> {
-        Dataset::apply_commit(self, transaction, build_config, commit_config).await
+        Self::apply_commit(self, transaction, build_config, commit_config).await
     }
 
     async fn collect_paths(
         &self,
         target_store: &ObjectStore,
     ) -> Result<Vec<(Path, Path, Option<u32>)>> {
-        Dataset::collect_paths(self, target_store).await
+        Self::collect_paths(self, target_store).await
     }
 
     fn assign_stable_row_ids_for_migration(fragments: &mut [Fragment], start: u64) -> Result<u64> {
-        Dataset::assign_stable_row_ids_for_migration(fragments, start)
+        Self::assign_stable_row_ids_for_migration(fragments, start)
     }
 }
 
@@ -225,7 +225,7 @@ pub trait SessionInternals {
 
 impl SessionInternals for Session {
     fn metadata_cache(&self) -> &GlobalMetadataCache {
-        Session::metadata_cache(self)
+        Self::metadata_cache(self)
     }
 }
 
@@ -236,11 +236,11 @@ pub trait CommitBuilderInternals {
 
 impl CommitBuilderInternals for CommitBuilder<'_> {
     fn with_deep_clone_files_copied(self) -> Self {
-        CommitBuilder::with_deep_clone_files_copied(self)
+        Self::with_deep_clone_files_copied(self)
     }
 
     fn with_exact_storage_format(self, storage_format: ConcreteFileVersion) -> Self {
-        CommitBuilder::with_exact_storage_format(self, storage_format)
+        Self::with_exact_storage_format(self, storage_format)
     }
 }
 
@@ -259,7 +259,7 @@ impl FileFragmentInternals for FileFragment {
         projection: &Schema,
         read_config: &FragReadConfig,
     ) -> Result<V1FragmentReader> {
-        FileFragment::open_v1_fragment_reader(self, projection, read_config).await
+        Self::open_v1_fragment_reader(self, projection, read_config).await
     }
 }
 
@@ -269,7 +269,7 @@ pub trait FilteredReadExecInternals: Sized {
 
 impl FilteredReadExecInternals for FilteredReadExec {
     fn with_projection(&self, projection: Projection) -> Result<Self> {
-        FilteredReadExec::with_projection(self, projection)
+        Self::with_projection(self, projection)
     }
 }
 
@@ -279,7 +279,7 @@ pub trait PartitionReservationInternals {
 
 impl PartitionReservationInternals for Reservation {
     fn unpooled() -> Arc<Reservation> {
-        Reservation::unpooled()
+        Self::unpooled()
     }
 }
 
@@ -299,7 +299,7 @@ impl DatasetPreFilterInternals for DatasetPreFilter {
         filter: Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>>,
         force_address_domain: bool,
     ) -> DatasetPreFilter {
-        DatasetPreFilter::new_with_filter_future(dataset, indices, filter, force_address_domain)
+        Self::new_with_filter_future(dataset, indices, filter, force_address_domain)
     }
 }
 
@@ -341,7 +341,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IvfIndexInternals for IVFIndex<S
         file_sizes: HashMap<String, u64>,
         DefaultIvfOpenContext: DefaultIvfOpenContext,
     ) -> Result<Self> {
-        IVFIndex::try_new(
+        Self::try_new(
             object_store,
             index_dir,
             uuid,
@@ -360,6 +360,6 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IvfIndexInternals for IVFIndex<S
         storage_rows: usize,
         io_stats: Option<&IoStats>,
     ) -> Result<Option<Vec<Option<u32>>>> {
-        IVFIndex::dropped_row_positions(self, partition_id, storage_rows, io_stats).await
+        Self::dropped_row_positions(self, partition_id, storage_rows, io_stats).await
     }
 }

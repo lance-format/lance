@@ -1464,7 +1464,7 @@ async fn create_fragmented_fts_index_with_order(
     create_fragmented_fts_index_with_groups(dataset, column, with_position, fragment_groups).await;
 }
 
-pub(super) async fn create_fragmented_fts_index_with_groups(
+pub async fn create_fragmented_fts_index_with_groups(
     dataset: &mut Dataset,
     column: &str,
     with_position: bool,
@@ -4256,7 +4256,7 @@ async fn test_compound_tie_uses_resolved_row_id() {
     assert_eq!(exhaustive.len(), 384);
 }
 
-pub(super) fn nested_fts_batch(
+pub fn nested_fts_batch(
     ids: Vec<u64>,
     a_values: Vec<Option<&str>>,
     b_values: Vec<Option<&str>>,

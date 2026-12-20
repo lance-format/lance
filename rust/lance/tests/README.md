@@ -28,10 +28,25 @@ tests/
   Fixtures next to the code they exercise stay there when their module is
   public (`lance::dataset::scanner::test_dataset`,
   `lance::index::frag_reuse_reader::test_util`).
+- `test-util` builds the library as its unit tests see it: production test
+  hooks (mock clock, small inline-transaction threshold, probes) use
+  `#[cfg(any(test, feature = "test-util"))]`. Never enable it outside tests.
 - To reach a crate-private item from a moved test, in order of preference:
-  use an existing public API; add a narrow `#[doc(hidden)]` accessor behind
-  `#[cfg(feature = "test-util")]` (for example `Dataset::table_state`); or
-  leave that test in `src/` as a unit test. Do not widen the real public API.
+  1. Use an existing public API, or the public origin of a re-export
+     (`lance_table_runtime::...`).
+  2. Use `lance::utils::test::internals`, which collects the crate-private
+     surface tests need: `pub use` for `pub` items in private modules,
+     forwarding functions for `pub(crate)` functions, and `*Internals` traits
+     that forward `pub(crate)` methods under the same name. Rust skips
+     inaccessible inherent methods, so importing the trait keeps the call
+     syntax unchanged.
+  3. For a private field, add a `#[doc(hidden)]` accessor behind
+     `#[cfg(feature = "test-util")]` named after the field (`table_state()`,
+     `table_state_mut()`).
+  4. Leave that test in `src/` as a unit test, keeping its original module
+     path (see `src/dataset/tests`).
+
+  Do not widen the real public API.
 
 ## Memory and IO usage tests
 

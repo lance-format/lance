@@ -23,17 +23,17 @@ use lance::dataset::WriteMode;
 use lance::dataset::write::WriteParams;
 
 // Used to validate that futures returned are Send.
-pub(super) fn require_send<T: Send>(t: T) -> T {
+pub fn require_send<T: Send>(t: T) -> T {
     t
 }
 
 /// Locate the column metadata in a test file independently of the reader.
-pub(super) fn column_metadata_region(file: &[u8]) -> Range<u64> {
+pub fn column_metadata_region(file: &[u8]) -> Range<u64> {
     let footer = &file[file.len() - FOOTER_LEN..];
     LittleEndian::read_u64(footer)..LittleEndian::read_u64(&footer[8..])
 }
 
-pub(super) async fn create_file(
+pub async fn create_file(
     path: &std::path::Path,
     mode: WriteMode,
     data_storage_version: LanceFileVersion,

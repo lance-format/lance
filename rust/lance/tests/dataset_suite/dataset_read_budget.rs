@@ -167,7 +167,7 @@ async fn write(
     rows_per_fragment as u64 * fragments as u64
 }
 
-pub(super) async fn open(dir: &str, limit: Option<u64>) -> Arc<Dataset> {
+pub async fn open(dir: &str, limit: Option<u64>) -> Arc<Dataset> {
     let mut session = Session::default();
     if let Some(limit) = limit {
         session = session.with_read_memory_limit(limit);
@@ -726,7 +726,7 @@ async fn collect(plan: &dyn ExecutionPlan) -> Vec<RecordBatch> {
 }
 
 /// What `read` returns, and the storage requests it makes on `dataset`.
-pub(super) async fn with_io_stats<T>(
+pub async fn with_io_stats<T>(
     dataset: &Dataset,
     read: impl std::future::Future<Output = T>,
 ) -> (T, IoStats) {
@@ -739,7 +739,7 @@ pub(super) async fn with_io_stats<T>(
 }
 
 /// Fails the test if `read` does not finish in `secs` seconds.
-pub(super) async fn within<T>(secs: u64, read: impl std::future::Future<Output = T>) -> T {
+pub async fn within<T>(secs: u64, read: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(secs), read)
         .await
         .expect("a budgeted read hung")
@@ -865,11 +865,7 @@ fn take_exec(input: &Arc<Dataset>, dataset: &Arc<Dataset>, batch_size: usize) ->
         .unwrap()
 }
 
-pub(super) async fn read_all(
-    dataset: &Arc<Dataset>,
-    batch_size: usize,
-    rows: u64,
-) -> Vec<RecordBatch> {
+pub async fn read_all(dataset: &Arc<Dataset>, batch_size: usize, rows: u64) -> Vec<RecordBatch> {
     let mut results = Vec::new();
     for kind in READS {
         results.push(read(dataset, kind, batch_size, rows).await);
@@ -877,7 +873,7 @@ pub(super) async fn read_all(
     results
 }
 
-pub(super) fn assert_released(dataset: &Dataset) {
+pub fn assert_released(dataset: &Dataset) {
     let budget = dataset.session_ref().read_budget().unwrap();
     assert_eq!(budget.reserved_bytes(), 0, "a read kept a reservation");
     assert_eq!(
@@ -898,7 +894,7 @@ async fn wait_for_waiters(budget: &ReadMemoryBudget, count: usize) {
 }
 
 /// Waits for spawned reads of dropped streams to wind down and release.
-pub(super) async fn assert_released_eventually(dataset: &Dataset) {
+pub async fn assert_released_eventually(dataset: &Dataset) {
     let budget = dataset.session_ref().read_budget().unwrap();
     for _ in 0..1000 {
         if budget.reserved_bytes() == 0 && budget.waiting_readers() == 0 {

@@ -547,7 +547,7 @@ async fn test_migrate_v2_manifest_paths(
     assert_eq!(versions, vec![3, 2, 1]);
 }
 
-pub(super) async fn execute_sql(
+pub async fn execute_sql(
     sql: &str,
     table: String,
     dataset: Arc<Dataset>,
@@ -568,10 +568,7 @@ pub(super) async fn execute_sql(
         .await?)
 }
 
-pub(super) fn assert_results<T: Array + PartialEq + 'static>(
-    results: Vec<RecordBatch>,
-    values: &T,
-) {
+pub fn assert_results<T: Array + PartialEq + 'static>(results: Vec<RecordBatch>, values: &T) {
     assert_eq!(results.len(), 1);
     let results = results.into_iter().next().unwrap();
     assert_eq!(results.num_columns(), 1);

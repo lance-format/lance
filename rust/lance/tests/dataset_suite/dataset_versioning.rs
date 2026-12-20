@@ -4840,7 +4840,7 @@ async fn test_create_branch_name_storage_limits(
 }
 
 #[derive(Debug)]
-pub(super) struct FixedMemoryStoreProvider(pub(super) Arc<ObjectStore>);
+pub struct FixedMemoryStoreProvider(pub(super) Arc<ObjectStore>);
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for FixedMemoryStoreProvider {
@@ -7536,7 +7536,7 @@ async fn test_catch_up_pins_index_section(#[case] block_size: usize, #[case] tok
     assert!(
         latest
             .table_state()
-            .index_listing_cache(&latest.manifest, &latest.index_cache())
+            .index_listing_cache(&latest.manifest, latest.index_cache())
             .is_none()
     );
 }

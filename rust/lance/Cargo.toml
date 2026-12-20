@@ -208,6 +208,7 @@ test-util = [
     "dep:geoarrow-schema",
     "dep:geo-types",
     "dep:mock_instant",
+    "lance-io/test-util",
 ]
 # Expose internal update-join controls to the dedicated benchmark target.
 update-join-bench = []
