@@ -420,6 +420,14 @@ fn error_to_response(err: Error) -> Response {
                 (StatusCode::INTERNAL_SERVER_ERROR, Json(resp)).into_response()
             }
         }
+        // An operation the backend does not implement, such as a trait
+        // default, so a client can tell it apart from a failure.
+        Error::NotSupported { source, .. } => error_to_response(
+            NamespaceError::Unsupported {
+                message: source.to_string(),
+            }
+            .into(),
+        ),
         _ => {
             let mut resp = ErrorResponse::new(18);
             resp.error = Some(err.to_string());
@@ -1754,6 +1762,30 @@ mod tests {
         assert_eq!(
             merge_insert_on_params(Some("on=%60a.b%60&on=nested.leaf")),
             Some(vec!["`a.b`".to_string(), "nested.leaf".to_string()])
+        );
+    }
+
+    /// The status and error code a client receives for `err`.
+    async fn status_and_code(err: Error) -> (StatusCode, i64) {
+        let response = error_to_response(err);
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        (status, body["code"].as_i64().unwrap())
+    }
+
+    #[tokio::test]
+    async fn test_not_supported_is_not_an_internal_error() {
+        assert_eq!(
+            status_and_code(Error::not_supported("list_tables not implemented")).await,
+            (StatusCode::NOT_ACCEPTABLE, 0)
+        );
+        // Any other error the backend raises is still an internal one.
+        assert_eq!(
+            status_and_code(Error::io("disk failed")).await,
+            (StatusCode::INTERNAL_SERVER_ERROR, 18)
         );
     }
 

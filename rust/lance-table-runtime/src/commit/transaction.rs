@@ -463,6 +463,10 @@ struct CommitAttemptState {
     /// rebased transaction.
     uuids: HashSet<Uuid>,
     publication: ManifestPublication,
+    #[cfg(feature = "metrics")]
+    manifest_submissions: u32,
+    #[cfg(feature = "metrics")]
+    retry_exhaustion: Option<&'static str>,
 }
 
 /// The index UUIDs whose directories `operation` minted for its caller. Only
@@ -956,6 +960,16 @@ pub async fn commit_transaction(
         && attempt.publication == ManifestPublication::NotPublished
     {
         cleanup_minted_index_dirs(dataset, object_store, &attempt.uuids).await;
+    }
+    #[cfg(feature = "metrics")]
+    if attempt.manifest_submissions > 0 {
+        let outcome = if result.is_ok() {
+            "success"
+        } else {
+            attempt.retry_exhaustion.unwrap_or("error")
+        };
+        metrics::histogram!("lance_manifest_commit_retries", "outcome" => outcome)
+            .record(f64::from(attempt.manifest_submissions - 1));
     }
     result
 }
@@ -1485,6 +1499,11 @@ async fn commit_transaction_inner(
             durability_barrier,
         )
         .await;
+        // A retry can fail before submission, including at the durability barrier.
+        #[cfg(feature = "metrics")]
+        if submitted && !conditional_commit && !strict_overwrite {
+            attempt.manifest_submissions += 1;
+        }
         let error = match result {
             Ok(manifest_location) => {
                 original_dataset.view().ensure_branch_exists().await?;
@@ -1621,8 +1640,13 @@ async fn commit_transaction_inner(
                             .await
                     };
                     if let Err(error) = backoff_result {
+                        let reason = "timeout";
+                        #[cfg(feature = "metrics")]
+                        {
+                            attempt.retry_exhaustion = Some(reason);
+                        }
                         log_manifest_retry_exhausted(
-                            "timeout",
+                            reason,
                             attempts,
                             versions_advanced,
                             retry_start,
@@ -1639,12 +1663,12 @@ async fn commit_transaction_inner(
                     continue;
                 }
                 if !conditional_commit && !strict_overwrite {
-                    log_manifest_retry_exhausted(
-                        "attempt_limit",
-                        attempts,
-                        versions_advanced,
-                        retry_start,
-                    );
+                    let reason = "attempt_limit";
+                    #[cfg(feature = "metrics")]
+                    {
+                        attempt.retry_exhaustion = Some(reason);
+                    }
+                    log_manifest_retry_exhausted(reason, attempts, versions_advanced, retry_start);
                 }
                 break;
             }

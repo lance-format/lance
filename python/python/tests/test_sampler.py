@@ -1263,6 +1263,55 @@ def test_sample_init_skips_nonfinite_rows_without_draining_prefetch(
     _assert_numpy_state(np.random.get_state(), states[2])
 
 
+@pytest.mark.parametrize(
+    "max_takes,filt",
+    [(8, None), (3, None), (3, "id IS NOT NULL")],
+    ids=["uniform", "stratified", "filtered"],
+)
+def test_maybe_sample_preserves_snapshot(
+    write_multifragment_dataset,
+    preserve_numpy_state,
+    preserve_random_state,
+    max_takes,
+    filt,
+):
+    ds = write_multifragment_dataset(
+        pa.table({"id": range(12)}), "sample.lance", max_rows_per_file=4
+    )
+
+    def sample():
+        return maybe_sample(ds, 6, "id", batch_size=2, max_takes=max_takes, filt=filt)
+
+    batches = sample()
+    first = next(batches)
+    ds.update({"id": "id + 100"})
+    current = pa.Table.from_batches([first, *batches])["id"].to_pylist()
+    fresh = pa.Table.from_batches(list(sample()))["id"].to_pylist()
+    assert len(set(current)) == len(set(fresh)) == 6
+    assert max(current) < 12
+    assert min(fresh) >= 100
+
+
+def test_maybe_sample_counts_the_same_snapshot(
+    write_multifragment_dataset, preserve_numpy_state, monkeypatch
+):
+    ds = write_multifragment_dataset(
+        pa.table({"id": range(12)}), "sample.lance", max_rows_per_file=4
+    )
+    original_len = lance.LanceDataset.__len__
+
+    def delete_after_count(dataset):
+        monkeypatch.setattr(lance.LanceDataset, "__len__", original_len)
+        count = original_len(dataset)
+        ds.delete("id >= 2")
+        return count
+
+    monkeypatch.setattr(lance.LanceDataset, "__len__", delete_after_count)
+    batches = list(maybe_sample(ds, 6, "id", batch_size=2, max_takes=3))
+    assert len(ds) == 2
+    assert pa.Table.from_batches(batches).num_rows == 6
+
+
 def test_maybe_sample_preserves_projection_nulls_and_deletions(
     write_multifragment_dataset, preserve_numpy_state
 ):
@@ -1435,3 +1484,37 @@ def test_sample_dataset_returns_n_rows(tmp_path: Path, n: int):
     assert len(set(ids)) == n
     # Samples are spread over the whole dataset, not just its head.
     assert max(ids) >= 10000 - 10000 // 32
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["sampler", "legacy-iterator"])
+@pytest.mark.parametrize("computed", [False, True], ids=["plain", "expression"])
+def test_batch_shard_preserves_snapshot(tmp_path, legacy, computed):
+    ds = lance.write_dataset(pa.table({"id": range(8)}), tmp_path)
+    columns = {"id": "id + 0"} if computed else ["id"]
+    if legacy:
+        from lance._dataset.sharded_batch_iterator import ShardedBatchIterator
+
+        with pytest.warns(UserWarning, match="deprecated"):
+            shard = ShardedBatchIterator(
+                ds, 0, 2, columns=columns, batch_size=2, granularity="batch"
+            )
+
+        def batches():
+            return iter(shard)
+    else:
+        sampler = ShardedBatchSampler(0, 2)
+
+        def batches():
+            return sampler(ds, batch_size=2, columns=columns)
+
+    current = batches()
+    assert next(current)["id"].to_pylist() == [0, 1]
+    ds.update({"id": "id + 100"})
+    assert next(current)["id"].to_pylist() == [4, 5]
+    assert list(current) == []
+    assert pa.Table.from_batches(list(batches()))["id"].to_pylist() == [
+        100,
+        101,
+        104,
+        105,
+    ]

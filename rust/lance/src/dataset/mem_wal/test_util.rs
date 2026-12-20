@@ -76,9 +76,18 @@ pub struct FailControls {
     /// Fail every write whose path contains this substring.
     fail_writes_under: StdMutex<Option<String>>,
     held_put: StdMutex<Option<HeldPut>>,
+    held_blob_put: StdMutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
 }
 
 impl FailControls {
+    /// Pause just the next `.blob` sidecar PUT before it writes to the inner store.
+    pub fn hold_next_blob_put(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, wait_for_put) = oneshot::channel();
+        let (release_put, release) = oneshot::channel();
+        *self.held_blob_put.lock().unwrap() = Some((entered, release));
+        (wait_for_put, release_put)
+    }
+
     /// Pause just the next PUT to a path, so a competing writer can publish first.
     pub fn hold_next_put(&self, path: Path) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (entered, wait_for_put) = oneshot::channel();
@@ -317,6 +326,11 @@ impl OSObjectStore for FailingObjectStore {
             self.controls
                 .blob_put_attempts
                 .fetch_add(1, Ordering::SeqCst);
+            let held_blob = self.controls.held_blob_put.lock().unwrap().take();
+            if let Some((entered, release)) = held_blob {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
             if self.controls.block_blob_puts.load(Ordering::SeqCst) {
                 std::future::pending::<()>().await;
             }

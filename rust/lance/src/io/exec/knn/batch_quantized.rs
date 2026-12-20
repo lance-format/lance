@@ -16,11 +16,12 @@ use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::ROW_ID;
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
 use lance_index::IndexType;
-use lance_index::metrics::{IndexTimer, IndexTiming};
+use lance_index::metrics::{IndexTimer, IndexTiming, MetricsCollector};
 use lance_index::prefilter::PreFilter;
 use lance_index::scalar::minhash_lsh::{MinHashHit, TopHits};
 use lance_index::vector::{ApproxMode, Query, VectorIndex};
 use lance_select::RowAddrMask;
+use lance_table::format::IndexMetadata;
 use tokio::sync::{OnceCell, Semaphore};
 use tracing::{Instrument, trace_span};
 
@@ -33,8 +34,9 @@ use super::{
     capped_cpu_pool_size, check_segment_contract, delta_segment_efs, knn_empty_result_schema,
     normalize_query_for_index, quantized_top_k, restrict_to_segment, segment_ownership_mask,
 };
+use crate::Dataset;
 use crate::dataset::rowids::RowAddrToRowId;
-use crate::index::loading::DatasetIndexInternalExt;
+use crate::index::loading::VectorOpenSchedulers;
 use crate::index::prefilter::DatasetPreFilter;
 use crate::index::vector::ivf::{
     VectorQueryContract,
@@ -53,6 +55,102 @@ const PARTITION_WORK_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SCORERS_PER_PARTITION: usize = 4;
 /// Cap chunk width independently of the size estimate for small queries.
 const MAX_QUERIES_PER_CHUNK: usize = 128;
+/// Cap concurrent vector segment opens to bound transient centroid and
+/// resident-column decode memory on tables with many segments and high store
+/// parallelism.
+const MAX_CONCURRENT_VECTOR_OPENS: usize = 16;
+
+/// Compute the tightest `io_parallelism` across the distinct object stores
+/// backing `indices`, resolving bases in manifest traversal order.
+pub(super) async fn vector_open_concurrency(
+    dataset: &Dataset,
+    indices: &[IndexMetadata],
+) -> DataFusionResult<usize> {
+    if indices.len() <= 1 {
+        return Ok(1);
+    }
+    let mut seen_bases = Vec::<Option<u32>>::new();
+    let mut min_parallelism = usize::MAX;
+    for metadata in indices {
+        if !seen_bases.contains(&metadata.base_id) {
+            seen_bases.push(metadata.base_id);
+            let store = dataset.object_store_for_index(metadata).await?;
+            min_parallelism = min_parallelism.min(store.io_parallelism().max(1));
+        }
+    }
+    Ok(min_parallelism
+        .min(MAX_CONCURRENT_VECTOR_OPENS)
+        .min(indices.len())
+        .max(1))
+}
+
+/// Open a slice of vector index segments using the given concurrency cap,
+/// sharing one `ScanScheduler` per resolved object store when opening
+/// concurrently and preserving manifest order for results and errors.
+pub(super) async fn open_vector_segments_for_batch_with_concurrency(
+    dataset: &Dataset,
+    column: &str,
+    indices: &[IndexMetadata],
+    open_concurrency: usize,
+    index_metrics: &dyn MetricsCollector,
+) -> DataFusionResult<Vec<Arc<dyn VectorIndex>>> {
+    let open_concurrency = open_concurrency.min(indices.len()).max(1);
+    if indices.len() <= 1 || open_concurrency <= 1 {
+        let mut opened = Vec::with_capacity(indices.len());
+        for metadata in indices {
+            let _timer = IndexTimer::new(index_metrics, IndexTiming::IndexOpen);
+            opened.push(
+                dataset
+                    .open_vector_index_from_metadata_for_query(column, metadata, index_metrics)
+                    .await?,
+            );
+        }
+        return Ok(opened);
+    }
+    let shared_schedulers = VectorOpenSchedulers::default();
+    let _timer = IndexTimer::new(index_metrics, IndexTiming::IndexOpen);
+    let opened_result: crate::Result<Vec<Arc<dyn VectorIndex>>> = stream::iter(0..indices.len())
+        .map(|idx| {
+            let metadata = &indices[idx];
+            let shared_schedulers = &shared_schedulers;
+            async move {
+                dataset
+                    .open_vector_index_from_metadata_for_query_with_schedulers(
+                        column,
+                        metadata,
+                        index_metrics,
+                        Some(shared_schedulers),
+                    )
+                    .await
+            }
+        })
+        .buffered(open_concurrency)
+        .try_collect()
+        .await;
+    shared_schedulers.flush_open_io_stats(index_metrics).await;
+    shared_schedulers.publish_live_indices(dataset).await;
+    Ok(opened_result?)
+}
+
+/// Open all vector index segments for a batch query within the tightest
+/// backing-store `io_parallelism` bound, sharing one `ScanScheduler` per
+/// resolved object store and preserving manifest order for results and errors.
+pub(super) async fn open_vector_segments_for_batch(
+    dataset: &Dataset,
+    column: &str,
+    indices: &[IndexMetadata],
+    index_metrics: &dyn MetricsCollector,
+) -> DataFusionResult<Vec<Arc<dyn VectorIndex>>> {
+    let open_concurrency = vector_open_concurrency(dataset, indices).await?;
+    open_vector_segments_for_batch_with_concurrency(
+        dataset,
+        column,
+        indices,
+        open_concurrency,
+        index_metrics,
+    )
+    .await
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct QuantizedBatchOptions {
@@ -195,13 +293,10 @@ impl QuantizedBatchSearch {
         let mut segments = Vec::with_capacity(indices.len());
         let mut contract = None;
         let segment_efs = delta_segment_efs(dataset, indices, query)?;
-        for metadata in indices {
-            let index = {
-                let _timer = IndexTimer::new(&metrics.index_metrics, IndexTiming::IndexOpen);
-                dataset
-                    .open_vector_index(&query.column, &metadata.uuid, &metrics.index_metrics)
-                    .await?
-            };
+        let opened_indices =
+            open_vector_segments_for_batch(dataset, &query.column, indices, &metrics.index_metrics)
+                .await?;
+        for (metadata, index) in indices.iter().zip(opened_indices) {
             check_segment_contract(
                 &mut contract,
                 metadata.uuid,

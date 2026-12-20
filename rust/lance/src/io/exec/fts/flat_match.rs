@@ -1274,33 +1274,28 @@ impl ExecutionPlan for FlatMatchQueryExec {
                     // Candidate selection is deliberately inside this node: even
                     // an empty selection must not remove the corpus producer.
                     let mask = match candidate_filter {
-                        PreFilterSource::FilteredRowIds(input) => {
+                        PreFilterSource::FilteredRowIds(input) => DomainMask::row_ids(
                             Box::new(FilteredRowIdsToPrefilter::new(
                                 input.execute(partition, context)?,
                             ))
                             .load()
-                            .await?
-                        }
+                            .await?,
+                        ),
                         PreFilterSource::ScalarIndexQuery(input) => {
-                            Box::new(SelectionVectorToPrefilter::try_new(
+                            SelectionVectorToPrefilter::try_new(
                                 &input,
                                 partition,
                                 context,
                                 ds.clone(),
-                            )?)
+                            )?
                             .load()
                             .await?
                         }
                         PreFilterSource::None => return Ok(stream),
                     };
-                    // Both sources finalize to the row-id domain every
-                    // `PreFilter` mask is expressed in, while this node emits
-                    // the row addresses the FTS path ranks on -- the same
-                    // translation `build_prefilter` does for the
-                    // indexed sibling's masks.
-                    let mask = DomainMask::row_ids(mask)
-                        .into_domain(&ds, MaskDomain::RowAddress)
-                        .await?;
+                    // This node emits the row addresses the FTS path ranks
+                    // on, so a source that produced row ids is translated.
+                    let mask = mask.into_domain(&ds, MaskDomain::RowAddress).await?;
                     let schema = stream.schema();
                     let stream = stream.map(move |batch| {
                         let _timer = metrics.baseline_metrics.elapsed_compute().timer();

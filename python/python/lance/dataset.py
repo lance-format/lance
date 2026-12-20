@@ -827,6 +827,7 @@ class LanceDataset(pa.dataset.Dataset):
             Literal["all_binary", "blobs_descriptions", "all_descriptions"]
         ] = None,
         use_scalar_index: Optional[bool] = None,
+        scalar_index_policy: Optional[str] = None,
         ignored_scalar_indices: Optional[Iterable[str]] = None,
         ordered_index: Optional[str] = None,
         include_deleted_rows: Optional[bool] = None,
@@ -923,7 +924,8 @@ class LanceDataset(pa.dataset.Dataset):
                 }
 
             ``q`` may also be a 2-D array-like value, a list of vectors, or an Arrow
-            list, large-list, or fixed-size-list array, including chunked arrays.
+            list, large-list, or fixed-size-list array. Arrow arrays of one-dimensional
+            fixed-shape tensors are also accepted. Arrow inputs may be chunked.
             For fixed-size vector columns, Lance runs a batch nearest-neighbor
             query, returns up to ``k`` rows for each query vector, and adds
             an Int32 non-null ``query_index`` as the first output column to identify
@@ -1011,6 +1013,13 @@ class LanceDataset(pa.dataset.Dataset):
             Lance will automatically use scalar indices to optimize a query.  In some
             corner cases this can make query performance worse and this parameter can
             be used to disable scalar indices in these cases.
+        scalar_index_policy: str, default "auto"
+            Set to ``"require_full"`` to raise ``ValueError`` at planning time if
+            scalar indices cannot answer the entire filter on every selected
+            fragment. For example, ``ds.scanner(filter="id = 42",
+            scalar_index_policy="require_full").to_table()`` fails after an
+            unindexed append. See ``ScannerBuilder.scalar_index_policy`` for
+            supported scans.
         ignored_scalar_indices: iterable of str, default None
             Logical scalar index names to ignore during expression-filter planning
             and ordered reads.
@@ -1223,6 +1232,7 @@ class LanceDataset(pa.dataset.Dataset):
         setopt(builder.with_row_address, with_row_address)
         setopt(builder.use_stats, use_stats)
         setopt(builder.use_scalar_index, use_scalar_index)
+        setopt(builder.scalar_index_policy, scalar_index_policy)
         setopt(builder.ignored_scalar_indices, ignored_scalar_indices)
         setopt(builder.ordered_index, ordered_index)
         setopt(builder.fast_search, fast_search)
@@ -1274,8 +1284,10 @@ class LanceDataset(pa.dataset.Dataset):
         """
         if self._default_scan_options is None:
             return self._ds.schema
-        else:
-            return self.scanner().projected_schema
+        if "scalar_index_policy" in self._default_scan_options:
+            # The view schema has no caller predicate to check for index coverage.
+            return self.scanner(scalar_index_policy="auto").projected_schema
+        return self.scanner().projected_schema
 
     @property
     def lance_schema(self) -> "LanceSchema":
@@ -1474,6 +1486,7 @@ class LanceDataset(pa.dataset.Dataset):
         late_materialization: Optional[bool | List[str]] = None,
         blob_handling: Optional[str] = None,
         use_scalar_index: Optional[bool] = None,
+        scalar_index_policy: Optional[str] = None,
         ignored_scalar_indices: Optional[Iterable[str]] = None,
         ordered_index: Optional[str] = None,
         include_deleted_rows: Optional[bool] = None,
@@ -1544,6 +1557,8 @@ class LanceDataset(pa.dataset.Dataset):
         use_scalar_index: bool, default True
             Allows custom control over scalar index usage.  See
             ``ScannerBuilder.use_scalar_index`` for more information.
+        scalar_index_policy: str, default "auto"
+            See ``ScannerBuilder.scalar_index_policy`` for the coverage rules.
         ignored_scalar_indices: iterable of str, default None
             Scalar index names to ignore during expression-filter planning and
             ordered reads. See ``ScannerBuilder.ignored_scalar_indices`` for more
@@ -1628,6 +1643,7 @@ class LanceDataset(pa.dataset.Dataset):
             late_materialization=late_materialization,
             blob_handling=blob_handling,
             use_scalar_index=use_scalar_index,
+            scalar_index_policy=scalar_index_policy,
             ignored_scalar_indices=ignored_scalar_indices,
             ordered_index=ordered_index,
             scan_in_order=scan_in_order,
@@ -1667,6 +1683,7 @@ class LanceDataset(pa.dataset.Dataset):
         blob_mode: str = _BLOB_PANDAS_MODE_LAZY,
         batch_size_bytes: Optional[int] = None,
         use_scalar_index: Optional[bool] = None,
+        scalar_index_policy: Optional[str] = None,
         ignored_scalar_indices: Optional[Iterable[str]] = None,
         ordered_index: Optional[str] = None,
         include_deleted_rows: Optional[bool] = None,
@@ -1710,6 +1727,7 @@ class LanceDataset(pa.dataset.Dataset):
             fragment_readahead=fragment_readahead,
             late_materialization=late_materialization,
             use_scalar_index=use_scalar_index,
+            scalar_index_policy=scalar_index_policy,
             ignored_scalar_indices=ignored_scalar_indices,
             ordered_index=ordered_index,
             scan_in_order=scan_in_order,
@@ -2215,6 +2233,7 @@ class LanceDataset(pa.dataset.Dataset):
         late_materialization: Optional[bool | List[str]] = None,
         blob_handling: Optional[str] = None,
         use_scalar_index: Optional[bool] = None,
+        scalar_index_policy: Optional[str] = None,
         ignored_scalar_indices: Optional[Iterable[str]] = None,
         ordered_index: Optional[str] = None,
         strict_batch_size: Optional[bool] = None,
@@ -2256,6 +2275,7 @@ class LanceDataset(pa.dataset.Dataset):
             late_materialization=late_materialization,
             blob_handling=blob_handling,
             use_scalar_index=use_scalar_index,
+            scalar_index_policy=scalar_index_policy,
             ignored_scalar_indices=ignored_scalar_indices,
             ordered_index=ordered_index,
             scan_in_order=scan_in_order,
@@ -2807,17 +2827,25 @@ class LanceDataset(pa.dataset.Dataset):
         return self.scanner(offset=start, limit=end - start, columns=columns).to_table()
 
     def count_rows(
-        self, filter: Optional[Union[str, Expression]] = None, **kwargs: Any
+        self,
+        filter: Optional[Union[str, Expression]] = None,
+        *,
+        scalar_index_policy: Optional[str] = None,
+        **kwargs: Any,
     ) -> int:
         """Count rows in the dataset matching the filter.
 
-        Arrow-filtered counts on ordinary scans ignore saved ``limit``,
-        ``offset``, and ``order_by``.
+        Ordinary scans with an Arrow filter or a scalar index policy ignore
+        saved ``limit``, ``offset``, and ``order_by``.
 
         Parameters
         ----------
         filter : str or pyarrow.compute.Expression, optional
             Count only rows matching this predicate.
+        scalar_index_policy : str, optional
+            Override the saved policy for this count. For example,
+            ``ds.count_rows(filter="id = 42", scalar_index_policy="require_full")``
+            requires full index coverage. See ``ScannerBuilder.scalar_index_policy``.
         **kwargs : dict, optional
             PyArrow scan tuning arguments are accepted for compatibility.
             To count rows in a selected fragment, use :meth:`LanceFragment.count_rows`.
@@ -2833,9 +2861,19 @@ class LanceDataset(pa.dataset.Dataset):
                 "LanceDataset.count_rows() does not support fragments. "
                 "Call LanceFragment.count_rows() on the selected fragments."
             )
-        if isinstance(filter, pa.compute.Expression):
-            # TODO: consolidate all to use scanner
-            scanner = self.scanner(columns=[], with_row_id=True, filter=filter)
+        # Native SQL counts create a fresh scanner without the saved scan scope.
+        defaults = self._default_scan_options or {}
+        if (
+            isinstance(filter, pa.compute.Expression)
+            or scalar_index_policy is not None
+            or (filter is not None and defaults.get("scalar_index_policy") is not None)
+        ):
+            scanner = self.scanner(
+                columns=[],
+                with_row_id=True,
+                filter=filter,
+                scalar_index_policy=scalar_index_policy,
+            )
             return _without_pagination_and_ordering(scanner).count_rows()
 
         return self._ds.count_rows(filter)
@@ -2926,7 +2964,8 @@ class LanceDataset(pa.dataset.Dataset):
                 Whether the column should be nullable. If not specified, the column
                 nullability is not changed. A non-nullable column can always be made
                 nullable. A nullable column can be made non-nullable only if it
-                contains no NULL values; otherwise an error is raised.
+                contains no NULL values; otherwise an error is raised. A NULL
+                enclosing struct does not count as a NULL in a nested field.
             - "data_type": pyarrow.DataType, optional
                 The new data type to cast the column to. If not specified, the column
                 data type is not changed.
@@ -3809,6 +3848,7 @@ class LanceDataset(pa.dataset.Dataset):
         retain_versions: Optional[int] = None,
         *,
         delete_unverified: bool = False,
+        unverified_min_age: Optional[timedelta] = None,
         error_if_tagged_old_versions: bool = True,
         delete_rate_limit: Optional[int] = None,
         versions: Optional[List[int]] = None,
@@ -3853,10 +3893,8 @@ class LanceDataset(pa.dataset.Dataset):
             Retain the last N versions of the dataset. Must be positive.
 
         delete_unverified: bool, default False
-            Files leftover from a failed transaction may appear to be part of an
-            in-progress operation (e.g. appending new data) and these files will
-            not be deleted unless they are at least 7 days old.  If delete_unverified
-            is True then these files will be deleted regardless of their age.
+            Delete unverified files regardless of age. By default, cleanup protects
+            files that may belong to an in-progress write for seven days.
 
             This should only be set to True if you can guarantee that no other process
             is currently working on this dataset.  Otherwise the dataset could be put
@@ -3865,6 +3903,16 @@ class LanceDataset(pa.dataset.Dataset):
             Exception: on a table with a MemWAL, objects under ``_blobs/`` that may
             belong to data not yet compacted into the table are kept regardless of
             this flag. Compact the MemWAL and run cleanup again to reclaim them.
+
+        unverified_min_age: timedelta, optional
+            Only remove unverified files last modified strictly more than this
+            long before cleanup starts. Defaults to seven days. For example,
+            use ``unverified_min_age=timedelta(days=14)`` if a writer may take
+            more than a week to commit. This does not change version retention.
+
+            Must be non-negative. A shorter window can remove files still being
+            written. Use zero only when no writers are active. Cannot be combined
+            with ``delete_unverified=True``.
 
         error_if_tagged_old_versions: bool, default True
             Some versions may have tags associated with them. Tagged versions will
@@ -3950,6 +3998,7 @@ class LanceDataset(pa.dataset.Dataset):
             if keep_one is not None
             else None,
             _cleanup_policy_to_json(policy) if policy is not None else None,
+            unverified_min_age,
         )
 
     def expire_versions(
@@ -4065,6 +4114,7 @@ class LanceDataset(pa.dataset.Dataset):
         retain_versions: Optional[int] = None,
         *,
         delete_unverified: bool = False,
+        unverified_min_age: Optional[timedelta] = None,
         error_if_tagged_old_versions: bool = True,
         delete_rate_limit: Optional[int] = None,
         versions: Optional[List[int]] = None,
@@ -4089,6 +4139,10 @@ class LanceDataset(pa.dataset.Dataset):
 
         delete_unverified: bool, default False
             Include unverified files that cleanup would remove when this is set.
+
+        unverified_min_age: timedelta, optional
+            Apply the same age threshold as :meth:`cleanup_old_versions`
+            (default seven days), measured from the start of this preview.
 
         error_if_tagged_old_versions: bool, default True
             If set to `True`, an exception will be raised if any tagged versions
@@ -4150,6 +4204,7 @@ class LanceDataset(pa.dataset.Dataset):
             if keep_one is not None
             else None,
             _cleanup_policy_to_json(policy) if policy is not None else None,
+            unverified_min_age,
         )
 
     def _prepare_scalar_index_request(
@@ -4252,8 +4307,10 @@ class LanceDataset(pa.dataset.Dataset):
                     raise TypeError(f"NGRAM index column {column} must be a string")
             elif index_type in ["INVERTED", "FTS"]:
                 value_type = field_type
-                if pa.types.is_list(field_type) or pa.types.is_large_list(field_type):
-                    value_type = field_type.value_type
+                while pa.types.is_list(value_type) or pa.types.is_large_list(
+                    value_type
+                ):
+                    value_type = value_type.value_type
                 if (
                     not pa.types.is_string(value_type)
                     and not pa.types.is_large_string(value_type)
@@ -5099,6 +5156,14 @@ class LanceDataset(pa.dataset.Dataset):
         if skip_transpose:
             kwargs["skip_transpose"] = True
 
+        if "merge_write_pipeline_depth" in kwargs:
+            depth = kwargs["merge_write_pipeline_depth"]
+            if isinstance(depth, bool):
+                raise TypeError("merge_write_pipeline_depth must be an int, not bool")
+            kwargs["merge_write_pipeline_depth"] = operator.index(depth)
+            if kwargs["merge_write_pipeline_depth"] < 0:
+                raise ValueError("merge_write_pipeline_depth must not be negative")
+
         if rabitq_model is not None:
             kwargs["rabitq_model"] = rabitq_model
 
@@ -5387,6 +5452,13 @@ class LanceDataset(pa.dataset.Dataset):
                 Only 4, 8 are supported.
             - index_file_version
                 The version of the index file. Default is "V3".
+            - merge_write_pipeline_depth
+                Number of storage batches whose page writes the merge step may leave
+                pending while the next batches are encoded. The default, 0, writes
+                each batch before starting the next. A deeper pipeline holds roughly
+                this many partitions of encoded pages in memory. It applies to
+                single-node builds of vector indices, not to distributed builds or
+                ``optimize_indices``, and has been tested only with ``IVF_PQ``.
             - cuvs_batch_size
                 Rows per encoding batch with ``accelerator="cuvs"``. The
                 default is 131072 rows. ``sample_rate``, ``max_iters``,
@@ -6999,6 +7071,10 @@ class LanceDataset(pa.dataset.Dataset):
         """Get a ShardWriter for the specified shard.
 
         `initialize_mem_wal` must be called before using this method.
+        Explicit options override the defaults saved at initialization. The
+        built-in defaults below apply to unset options and to tables initialized
+        before writer defaults took effect. HNSW overrides replace the settings
+        for the named index.
         Each shard is an independent write path; use different shard IDs
         to achieve parallel ingestion without writer contention.
 
@@ -7147,7 +7223,31 @@ class LanceDataset(pa.dataset.Dataset):
         return self._ds.all_files()
 
 
-# LanceOperation is a namespace for operations that can be applied to a dataset.
+def _validate_n_jobs(n_jobs: Optional[int]) -> int:
+    if n_jobs is None:
+        return 1
+    if isinstance(n_jobs, bool) or not isinstance(n_jobs, int):
+        raise TypeError(
+            f"n_jobs must be an int or None, got {type(n_jobs).__name__}: {n_jobs!r}"
+        )
+    if n_jobs < 1:
+        raise ValueError(f"n_jobs must be >= 1, got {n_jobs}")
+    return n_jobs
+
+
+def _ensure_parallel_write_supported(
+    mode: str, unsupported: list[tuple[str, bool]]
+) -> None:
+    if mode != "overwrite":
+        raise ValueError(
+            f"n_jobs >= 2 currently only supports mode='overwrite', got {mode!r}."
+        )
+    set_options = sorted(name for name, is_set in unsupported if is_set)
+    if set_options:
+        raise ValueError(
+            "n_jobs >= 2 cannot be combined with the following option(s): "
+            f"{', '.join(set_options)}. Use n_jobs=1 to use them."
+        )
 
 
 def _validate_commit_lock(
@@ -7170,6 +7270,7 @@ def write_dataset(
     max_rows_per_file: int = 1024 * 1024,
     max_rows_per_group: int = 1024,
     max_bytes_per_file: int = 90 * 1024 * 1024 * 1024,
+    n_jobs: Optional[int] = None,
     data_cache_bytes: Optional[int] = None,
     max_page_bytes: Optional[int] = None,
     commit_lock: Optional[CommitLock] = None,
@@ -7235,6 +7336,16 @@ def write_dataset(
         means larger groups may cause this to be overshot meaningfully. This
         defaults to 90 GB, since we have a hard limit of 100 GB per file on
         object stores.
+    n_jobs: int, optional, default None
+        Maximum number of partitions written concurrently. Values greater than
+        one require an in-memory ``pyarrow.Table``, ``mode="overwrite"``, and an
+        effective data storage version of 2.1 or later. These requirements apply
+        to empty and single-row tables as well. The table is split into nonempty
+        contiguous partitions and committed as a single version, using the same
+        conflict detection as a sequential overwrite. A partition failure aborts
+        the write before publication. Lance attempts to remove the staged data
+        files before returning the write error. ``None`` and ``1`` use sequential
+        writing. Unsupported inputs, modes, and option combinations raise an error.
     data_cache_bytes : int, optional
         Total bytes to buffer for column data before writing pages. The budget
         is divided evenly across top-level columns. If not set, the current
@@ -7262,10 +7373,9 @@ def write_dataset(
         shared.
     data_storage_version: optional, str, default None
         The version of the data storage format to use. Newer versions are more
-        efficient but require newer versions of lance to read. For create and
-        overwrite, None uses the latest stable version. For append, None uses
-        the dataset's default write version; an explicit V2 version applies
-        only to new files and does not change that default.
+        efficient but require newer versions of Lance to read. ``None`` inherits
+        the existing dataset's write version or uses the default format for a
+        new dataset. On append, an explicit V2 version applies only to new files.
     use_legacy_format : optional, bool, default None
         Deprecated method for setting the data storage version. Use the
         `data_storage_version` parameter instead.
@@ -7375,6 +7485,17 @@ def write_dataset(
         The table identifier when using a namespace (e.g., ["my_table"]).
         Must be provided together with `namespace_client`. Cannot be used with `uri`.
 
+    Examples
+    --------
+    >>> import tempfile
+    >>> import lance
+    >>> import pyarrow as pa
+    >>> with tempfile.TemporaryDirectory() as directory:
+    ...     table = pa.table({"id": [1, 2, 3, 4]})
+    ...     ds = lance.write_dataset(table, directory, mode="overwrite", n_jobs=2)
+    ...     ds.count_rows()
+    4
+
     Notes
     -----
     When using `namespace_client` and `table_id`:
@@ -7397,6 +7518,49 @@ def write_dataset(
         raise ValueError(
             "Must specify either 'uri' or both 'namespace_client' and 'table_id'."
         )
+
+    n_jobs = _validate_n_jobs(n_jobs)
+    partition_readers: list[pa.RecordBatchReader] = []
+    if n_jobs > 1:
+        if not isinstance(data_obj, pa.Table):
+            raise TypeError(
+                "n_jobs >= 2 is only supported for in-memory pyarrow.Table input, "
+                f"got {type(data_obj).__name__}."
+            )
+        _ensure_parallel_write_supported(
+            mode,
+            unsupported=[
+                ("schema", schema is not None),
+                ("namespace_client", namespace_client is not None),
+                ("table_id", table_id is not None),
+                ("initial_bases", initial_bases is not None),
+                ("target_bases", target_bases is not None),
+                ("target_all_bases", target_all_bases is not None),
+                ("base_store_params", base_store_params is not None),
+                ("commit_lock", commit_lock is not None),
+                ("progress", progress is not None),
+                ("auto_cleanup_options", auto_cleanup_options is not None),
+                ("commit_message", commit_message is not None),
+                ("transaction_properties", transaction_properties is not None),
+                ("enable_stable_row_ids", enable_stable_row_ids),
+                ("external_blob_mode", external_blob_mode != "reference"),
+                (
+                    "allow_external_blob_outside_bases",
+                    allow_external_blob_outside_bases,
+                ),
+                (
+                    "blob_pack_file_size_threshold",
+                    blob_pack_file_size_threshold is not None,
+                ),
+            ],
+        )
+
+        if data_obj.num_rows > 1:
+            partition_size = -(-data_obj.num_rows // n_jobs)
+            partition_readers = [
+                data_obj.slice(offset, partition_size).to_reader()
+                for offset in range(0, data_obj.num_rows, partition_size)
+            ]
 
     # Handle namespace-based dataset writing
     if namespace_client is not None:
@@ -7474,7 +7638,9 @@ def write_dataset(
         else:
             data_storage_version = "stable"
 
-    reader = _coerce_reader(data_obj, schema)
+    reader = (
+        partition_readers[0] if partition_readers else _coerce_reader(data_obj, schema)
+    )
     _validate_schema(reader.schema)
     # TODO add support for passing in LanceDataset and LanceScanner here
     base_store_params = LanceDataset._inherit_base_store_params(uri, base_store_params)
@@ -7531,7 +7697,12 @@ def write_dataset(
     elif not isinstance(uri, str):
         raise TypeError(f"dest must be a str, Path, or LanceDataset. Got {type(uri)}")
 
-    inner_ds = _write_dataset(reader, uri, params)
+    if n_jobs > 1:
+        inner_ds = _write_dataset(
+            reader, uri, params, additional_readers=partition_readers[1:]
+        )
+    else:
+        inner_ds = _write_dataset(reader, uri, params)
 
     ds = LanceDataset.__new__(LanceDataset)
     ds._storage_options = storage_options

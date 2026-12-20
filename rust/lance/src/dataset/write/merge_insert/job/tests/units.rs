@@ -350,6 +350,9 @@ impl TableProvider for RuntimeCheckingSource {
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
         assert!(Arc::ptr_eq(state.runtime_env(), &self.runtime));
+        // A provider planning in the merge's session can resolve Lance's
+        // built-in functions, which Lance registers on top of DataFusion's.
+        assert!(state.scalar_functions().contains_key("json_exists"));
         self.table.scan(state, projection, filters, limit).await
     }
 }

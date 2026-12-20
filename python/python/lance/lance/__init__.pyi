@@ -46,6 +46,7 @@ from .._dataset.transaction import (
     UpdateResult,
 )
 from ..commit import CommitLock
+from ..dataset import LanceDataset
 from ..fragment import (
     DataFile,
     FragmentMetadata,
@@ -528,6 +529,7 @@ class TagSnapshot:
     def update(
         self, reference: int | str | Tuple[Optional[str], Optional[int]]
     ) -> None: ...
+    def publish(self, target: LanceDataset, metadata: Dict[str, str]) -> None: ...
     def close(self) -> None: ...
 
 class _Dataset:
@@ -655,6 +657,7 @@ class _Dataset:
         ordered_results: Optional[bool] = None,
         ordered_index: Optional[str] = None,
         fragment_slices: Optional[List[Tuple[int, int, int]]] = None,
+        scalar_index_policy: Optional[str] = None,
     ) -> _Scanner: ...
     def count_rows(self, filter: Optional[str] = None) -> int: ...
     def take(
@@ -802,6 +805,7 @@ class _Dataset:
         delete_concurrency: Optional[int] = None,
         keep_one_micros: Optional[Tuple[int, int]] = None,
         policy_json: Optional[str] = None,
+        unverified_min_age: Optional[timedelta] = None,
     ) -> CleanupStats: ...
     def explain_cleanup_old_versions(
         self,
@@ -815,6 +819,7 @@ class _Dataset:
         max_files: int = 1000,
         keep_one_micros: Optional[Tuple[int, int]] = None,
         policy_json: Optional[str] = None,
+        unverified_min_age: Optional[timedelta] = None,
     ) -> CleanupExplanation: ...
     def get_version(self, tag: str) -> int: ...
     # Tag operations
@@ -1189,10 +1194,38 @@ class _OverlayWriter:
 
 def iops_counter() -> int: ...
 def bytes_read_counter() -> int: ...
+
+class QueryCancelledError(RuntimeError):
+    """A blocking Lance call was stopped because its CancelToken was cancelled."""
+
+class CancelToken:
+    """Cancels blocking Lance calls made in Python contexts it is bound to.
+
+    ``with token:`` binds it to the current context; ``token.cancel()`` from any
+    thread makes the running call raise :class:`QueryCancelledError` within
+    about 100ms. Bindings follow ``contextvars`` propagation, including
+    ``asyncio.to_thread``. Readers surface cancellation as an Arrow error.
+    Meant for reads: a cancelled write may already have committed.
+    """
+
+    def __init__(self) -> None: ...
+    def cancel(self, reason: Optional[str] = None) -> bool: ...
+    @property
+    def cancelled(self) -> bool: ...
+    @property
+    def reason(self) -> Optional[str]: ...
+    def __enter__(self) -> "CancelToken": ...
+    def __exit__(self, *args: Any) -> bool: ...
+
+def _bound_cancel_tokens() -> int: ...
 def stable_version() -> str: ...
 def _write_dataset(
-    reader: pa.RecordBatchReader, uri: str | Path | _Dataset, params: Dict[str, Any]
-): ...
+    reader: pa.RecordBatchReader,
+    uri: str | Path | _Dataset,
+    params: Dict[str, Any],
+    *,
+    additional_readers: Optional[List[pa.RecordBatchReader]] = None,
+) -> _Dataset: ...
 def _write_fragments(
     dataset_uri: str | Path | _Dataset,
     reader: ReaderLike,
@@ -1360,6 +1393,7 @@ class BFloat16:
     @classmethod
     def from_bytes(cls, bytes: bytes) -> BFloat16: ...
     def as_float(self) -> float: ...
+    def __float__(self) -> float: ...
     def __lt__(self, other: BFloat16) -> bool: ...
     def __le__(self, other: BFloat16) -> bool: ...
     def __eq__(self, other: object) -> bool: ...

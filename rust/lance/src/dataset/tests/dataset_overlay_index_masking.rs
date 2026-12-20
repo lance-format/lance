@@ -544,6 +544,15 @@ async fn test_overlay_visibility_is_snapshot_scoped(#[values(false, true)] stabl
     assert_ids_match_oracle(&updated, "age = 999", &[2]).await;
     assert_ids_match_oracle(&deleted, "age = 999", &[]).await;
     assert_ids_match_oracle(&deleted, "age = 70", &[7]).await;
+    let mut strict = updated.scan();
+    strict
+        .scalar_index_policy(crate::dataset::scanner::ScalarIndexPolicy::RequireFull)
+        .filter("age = 999")
+        .unwrap();
+    let error = strict.create_plan().await.unwrap_err();
+    assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
+    assert!(error.to_string().contains("stale index rows"), "{error}");
+
     // Reusing the same session after newer reads must not cache a snapshot mask.
     assert_ids_match_oracle(&original, "age = 20", &[2]).await;
     assert_eq!(
@@ -1160,6 +1169,13 @@ async fn test_overlay_on_unrelated_field_excludes_nothing() {
         vec![i32_array([Some(777)])],
     )
     .await;
+
+    let mut strict = dataset.scan();
+    strict
+        .scalar_index_policy(crate::dataset::scanner::ScalarIndexPolicy::RequireFull)
+        .filter("age = 10")
+        .unwrap();
+    assert_eq!(strict.count_rows().await.unwrap(), 1);
 
     // The age index is still trusted: age=10 finds the offset-1 row, whose id now reads
     // through the overlay as 777. The fragment was not routed to the flat path on account

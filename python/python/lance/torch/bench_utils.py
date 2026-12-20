@@ -121,7 +121,7 @@ def ground_truth(
     with tqdm(total=total) as progress_bar:
         for batch in tds:
             progress_bar.update(batch.num_rows)
-            # Tensor conversion reads the child values, losing the list validity.
+            # Exclude missing vectors and their row IDs before ranking distances.
             if batch[column].null_count:
                 batch = batch.filter(batch[column].is_valid())
             if not batch.num_rows:

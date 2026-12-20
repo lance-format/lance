@@ -716,17 +716,54 @@ impl Scanner {
         let sequential = matches!(q.query_parallelism, 0 | 1);
         let quantized = self.quantized_refine_factor.is_some();
 
-        // Late probes are sequential and stop at the batch node's k. With
-        // overfetch this is the candidate count, not the original stop budget.
-        if q.minimum_nprobes == 0
-            || (adaptive && (!sequential || q.refine_factor.is_some_and(|factor| factor > 1)))
-        {
+        if q.minimum_nprobes == 0 {
             return Ok(false);
         }
-        // The mixed merge re-scores only the ANN survivors. Visiting partitions
-        // by ID instead of probe rank can change a tied cutoff before filtering.
-        if mixed && (adaptive || q.minimum_nprobes != 1) {
-            return Ok(false);
+        // The batch late-probe stop budget can differ from single-key search
+        // with parallelism or overfetch. Mixed search additionally re-scores
+        // only ANN survivors, so visiting partitions in a different order can
+        // change the cutoff before filtering.
+        let would_fall_back = (adaptive
+            && (!sequential || q.refine_factor.is_some_and(|factor| factor > 1)))
+            || (mixed && (adaptive || q.minimum_nprobes != 1));
+        if would_fall_back {
+            // Exhaustive IVF_FLAT Hamming searches score all rows in their
+            // initial probe phase. With a prefilter (or no filter) they can
+            // safely merge the indexed and flat candidates by exact distance.
+            // An omitted maximum also covers the common default one-partition
+            // case, once the search-visible segments confirm that geometry.
+            if quantized
+                || q.metric_type != Some(MetricType::Hamming)
+                || (!self.prefilter && !self.filter.is_none())
+            {
+                return Ok(false);
+            }
+            let fixed_floor = q
+                .minimum_nprobes
+                .min(q.maximum_nprobes.unwrap_or(usize::MAX));
+            for segment in segments
+                .iter()
+                .filter(|segment| !is_definition_only_segment(segment))
+            {
+                if !segment.index_details.as_ref().is_some_and(|details| {
+                    crate::index::vector::details::derive_vector_index_type(details) == "IVF_FLAT"
+                }) {
+                    return Ok(false);
+                }
+                let index = self
+                    .dataset
+                    .open_vector_index_from_metadata_for_query(
+                        &q.column,
+                        segment,
+                        &NoOpMetricsCollector,
+                    )
+                    .await?;
+                if index.index_type() != IndexType::IvfFlat
+                    || index.total_partitions() > fixed_floor
+                {
+                    return Ok(false);
+                }
+            }
         }
         // Shared quantized refinement requires a complete, fixed-probe search.
         if quantized

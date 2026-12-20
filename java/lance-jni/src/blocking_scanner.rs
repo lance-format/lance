@@ -336,6 +336,7 @@ pub(crate) struct ScannerOptions<'a> {
     pub late_materialization_obj: JObject<'a>,
     pub column_orderings: JObject<'a>,
     pub use_scalar_index: jboolean,
+    pub scalar_index_policy: JString<'a>,
     pub ignored_scalar_indices_obj: JObject<'a>,
     pub ordered_index: JString<'a>,
     pub fast_search: jboolean,
@@ -501,6 +502,8 @@ pub(crate) fn build_scanner_with_options<'a>(
     }
 
     scanner.use_scalar_index(options.use_scalar_index == JNI_TRUE);
+    let policy: String = env.get_string(&options.scalar_index_policy)?.into();
+    scanner.scalar_index_policy(policy.parse()?);
     if let Some(ignored_scalar_indices) =
         env.get_strings_opt(&options.ignored_scalar_indices_obj)?
     {
@@ -746,14 +749,15 @@ pub extern "system" fn Java_org_lance_ipc_LanceScanner_createScanner<'local>(
     late_materialization_obj: JObject<'local>, // Optional<MaterializationStyle>
     column_orderings: JObject<'local>,    // Optional<List<ColumnOrdering>>
     use_scalar_index: jboolean,           // boolean
+    scalar_index_policy: JString<'local>,
     ignored_scalar_indices_obj: JObject<'local>, // Optional<List<String>>
-    ordered_index: JString<'local>,       // String
-    fast_search: jboolean,                // boolean
-    substrait_aggregate_obj: JObject<'local>, // Optional<ByteBuffer>
-    collect_stats: jboolean,              // boolean
-    include_deleted_rows: jboolean,       // boolean
-    strict_batch_size: jboolean,          // boolean
-    disable_scoring_autoprojection: jboolean, // boolean
+    ordered_index: JString<'local>,              // String
+    fast_search: jboolean,                       // boolean
+    substrait_aggregate_obj: JObject<'local>,    // Optional<ByteBuffer>
+    collect_stats: jboolean,                     // boolean
+    include_deleted_rows: jboolean,              // boolean
+    strict_batch_size: jboolean,                 // boolean
+    disable_scoring_autoprojection: jboolean,    // boolean
 ) -> JObject<'local> {
     ok_or_throw!(
         env,
@@ -784,6 +788,7 @@ pub extern "system" fn Java_org_lance_ipc_LanceScanner_createScanner<'local>(
             late_materialization_obj,
             column_orderings,
             use_scalar_index,
+            scalar_index_policy,
             ignored_scalar_indices_obj,
             ordered_index,
             fast_search,
@@ -824,6 +829,7 @@ fn inner_create_scanner<'local>(
     late_materialization_obj: JObject<'local>,
     column_orderings: JObject<'local>,
     use_scalar_index: jboolean,
+    scalar_index_policy: JString<'local>,
     ignored_scalar_indices_obj: JObject<'local>,
     ordered_index: JString<'local>,
     fast_search: jboolean,
@@ -863,6 +869,7 @@ fn inner_create_scanner<'local>(
         late_materialization_obj,
         column_orderings,
         use_scalar_index,
+        scalar_index_policy,
         ignored_scalar_indices_obj,
         ordered_index,
         fast_search,

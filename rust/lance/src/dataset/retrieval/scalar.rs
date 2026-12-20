@@ -147,7 +147,7 @@ async fn plan_exact_scalar_filter(
     }
 
     let info = dataset
-        .scalar_index_info_for_filter(expr, None, &ignored, true)
+        .scalar_index_info_for_filter(expr, None, None, &ignored, true)
         .await?;
     let plan = create_filter_plan(expr.clone(), &info, true)?;
     if !plan.is_exact_index_search() {

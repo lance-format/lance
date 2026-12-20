@@ -1071,6 +1071,16 @@ enum BlobSchemaEvolution {
     Add,
 }
 
+// rstest cases do not inherit a test's lint attributes.
+#[allow(deprecated)] // Exercises the full-config API during migration.
+async fn open_dataset_writer(dataset: &Dataset, config: ShardWriterConfig) -> ShardWriter {
+    use crate::dataset::mem_wal::DatasetMemWalExt;
+    dataset
+        .mem_wal_writer(config.shard_id, config)
+        .await
+        .unwrap()
+}
+
 #[rstest]
 #[case::rename(BlobSchemaEvolution::Rename)]
 #[case::drop(BlobSchemaEvolution::Drop)]
@@ -1148,10 +1158,7 @@ async fn test_blob_v2_takeover_after_schema_evolution_flushes_fresh_generation(
         max_wal_flush_interval: Some(Duration::from_millis(10)),
         ..Default::default()
     };
-    let writer = dataset
-        .mem_wal_writer(shard_id, config.clone())
-        .await
-        .unwrap();
+    let writer = open_dataset_writer(&dataset, config.clone()).await;
     let dir_id = writer.config().dir_id.clone();
     let manifest_store = writer.manifest_store();
     writer
@@ -1203,7 +1210,7 @@ async fn test_blob_v2_takeover_after_schema_evolution_flushes_fresh_generation(
         }
     }
 
-    let successor = dataset.mem_wal_writer(shard_id, config).await.unwrap();
+    let successor = open_dataset_writer(&dataset, config).await;
     successor.close().await.unwrap();
 
     let published = manifest_store.refresh_latest().await.unwrap().unwrap();
@@ -1269,6 +1276,7 @@ async fn test_blob_v2_takeover_after_schema_evolution_flushes_fresh_generation(
 }
 
 #[tokio::test]
+#[allow(deprecated)] // Exercises the full-config API during migration.
 async fn test_blob_v2_nested_btree_uses_v1_index_with_sstable_cache() {
     use crate::dataset::WriteParams;
     use crate::dataset::mem_wal::DatasetMemWalExt;
@@ -2232,6 +2240,7 @@ async fn test_replay_rejects_generation_gap_on_empty_active() {
 ///    manifest.
 /// 6. Deleting all rows from the base table and expiring the old version reclaims the live blob.
 #[tokio::test]
+#[allow(deprecated)] // Exercises the full-config API during migration.
 async fn test_mem_wal_managed_blob_end_to_end_zero_rewrite_compaction_and_gc() {
     use crate::blob::{BlobArrayBuilder, blob_field};
     use crate::dataset::cleanup::{CleanupPolicyBuilder, cleanup_old_versions};
@@ -2758,7 +2767,7 @@ async fn test_delayed_wal_keeps_acknowledged_blob(#[case] replayed: bool) {
         durable_write: true,
         ..Default::default()
     };
-    let writer = base.mem_wal_writer(shard, config.clone()).await.unwrap();
+    let writer = open_dataset_writer(&base, config.clone()).await;
     delay_wal.store(true, Ordering::SeqCst);
     writer.put(vec![batch]).await.unwrap();
     assert!(!delay_wal.load(Ordering::SeqCst), "the WAL PUT must stall");
@@ -2770,7 +2779,7 @@ async fn test_delayed_wal_keeps_acknowledged_blob(#[case] replayed: bool) {
     writer.abort().await.unwrap();
     drop(writer);
     if replayed {
-        let successor = base.mem_wal_writer(shard, config).await.unwrap();
+        let successor = open_dataset_writer(&base, config).await;
         successor.close().await.unwrap();
     }
 

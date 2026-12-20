@@ -88,6 +88,148 @@ fn assert_all_manifests_use_scheme(test_dir: &TempStdDir, scheme: ManifestNaming
     );
 }
 
+#[tokio::test]
+async fn deep_clone_with_resume_matches_a_normal_clone() {
+    let root = TempStdDir::default();
+    let source_path = root.join("source");
+    let target_path = root.join("resume");
+    let clean_path = root.join("clean");
+    let batch = gen_batch()
+        .col("n", array::step::<Int32Type>())
+        .into_batch_rows(RowCount::from(16))
+        .unwrap();
+    let reader = || RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+    let mut source = Dataset::write(reader(), source_path.to_str().unwrap(), None)
+        .await
+        .unwrap();
+    let version = source.version_id();
+    let resumed = source
+        .deep_clone_with_resume(target_path.to_str().unwrap(), version, None, true)
+        .await
+        .unwrap();
+    let clean = source
+        .deep_clone(clean_path.to_str().unwrap(), version, None)
+        .await
+        .unwrap();
+    let resumed_batch = resumed.scan().try_into_batch().await.unwrap();
+    let clean_batch = clean.scan().try_into_batch().await.unwrap();
+    assert_eq!(resumed_batch, clean_batch);
+    assert_eq!(resumed_batch, batch);
+    assert!(
+        source
+            .deep_clone_with_resume(target_path.to_str().unwrap(), version, None, true)
+            .await
+            .is_err()
+    );
+    assert!(
+        !target_path
+            .join("_versions/.tmp-lance-clone/resume-v1")
+            .exists()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resumable_dataset_clone_worker() {
+    let Some(root) = std::env::var_os("LANCE_RESUMABLE_DATASET_TEST_ROOT") else {
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let mut source = Dataset::open(root.join("source").to_str().unwrap())
+        .await
+        .unwrap();
+    let version = source.version_id();
+    source
+        .deep_clone_with_resume(root.join("resume").to_str().unwrap(), version, None, true)
+        .await
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupted_dataset_clone_resumes_without_recopying() {
+    use std::os::unix::fs::MetadataExt;
+
+    let root = TempStdDir::default();
+    let source_path = root.join("source");
+    let destination = root.join("resume");
+    let clean_path = root.join("clean");
+    let marker = root.join("first-file-complete");
+    let batch = gen_batch()
+        .col("n", array::step::<Int32Type>())
+        .into_batch_rows(RowCount::from(16))
+        .unwrap();
+    let reader = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+    let mut source = Dataset::write(
+        reader,
+        source_path.to_str().unwrap(),
+        Some(WriteParams {
+            max_rows_per_file: 4,
+            max_rows_per_group: 4,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(std::fs::read_dir(source_path.join("data")).unwrap().count() > 1);
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "dataset::tests::dataset_versioning::resumable_dataset_clone_worker",
+        ])
+        .env(
+            "LANCE_RESUMABLE_DATASET_TEST_ROOT",
+            source_path.parent().unwrap(),
+        )
+        .env("LANCE_RESUMABLE_DATASET_TEST_MARKER", &marker)
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let copied = loop {
+        if let Ok(path) = std::fs::read_to_string(&marker)
+            && !path.is_empty()
+            && destination.join(&path).is_file()
+        {
+            break Some(destination.join(path));
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("worker exited before its checkpoint: {status}");
+        }
+        if std::time::Instant::now() >= deadline {
+            break None;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success());
+    let copied = copied.expect("worker did not finish its first file");
+    let original_inode = std::fs::metadata(&copied).unwrap().ino();
+    assert!(Dataset::open(destination.to_str().unwrap()).await.is_err());
+    assert_eq!(
+        std::fs::read_dir(destination.join("data")).unwrap().count(),
+        1
+    );
+
+    let version = source.version_id();
+    let resumed = source
+        .deep_clone_with_resume(destination.to_str().unwrap(), version, None, true)
+        .await
+        .unwrap();
+    let clean = source
+        .deep_clone(clean_path.to_str().unwrap(), version, None)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::metadata(copied).unwrap().ino(), original_inode);
+    assert_eq!(
+        std::fs::read_dir(destination.join("data")).unwrap().count(),
+        std::fs::read_dir(clean_path.join("data")).unwrap().count(),
+    );
+    assert_eq!(
+        resumed.scan().try_into_batch().await.unwrap(),
+        clean.scan().try_into_batch().await.unwrap(),
+    );
+}
+
 #[cfg(target_os = "linux")]
 const INITIAL_CLONE_BARRIER: &str = "LANCE_INITIAL_CLONE_TEST_BARRIER";
 
@@ -1970,6 +2112,8 @@ async fn test_concurrent_tag_creation_conflict() {
 #[case::filesystem(false)]
 #[tokio::test]
 async fn test_observed_tag_promotion(#[case] shared_memory: bool) {
+    // Publication needs a nonzero commit timestamp to verify the target.
+    MockClock::set_system_time(Duration::from_secs(1));
     let temp = TempDir::default();
     let uri = if shared_memory {
         format!("shared-memory://release-{}/table", uuid::Uuid::new_v4())
@@ -2027,8 +2171,44 @@ async fn test_observed_tag_promotion(#[case] shared_memory: bool) {
         3
     );
 
+    let pinned = peer.checkout_version(2).await.unwrap();
+    let observed = tags.observe("release").await.unwrap();
+    let created = observed.contents().created_at;
+    let metadata = HashMap::from([("qa".into(), "passed-v2".into())]);
+    observed.publish(&pinned, metadata.clone()).await.unwrap();
+    let published = peer.tags().get("release").await.unwrap();
+    assert_eq!(published.version, 2);
+    assert_eq!(published.created_at, created);
+    assert!(published.updated_at.is_some());
+    assert_eq!(published.metadata, metadata);
+    assert_eq!(
+        peer.checkout_version("release")
+            .await
+            .unwrap()
+            .count_rows(None)
+            .await
+            .unwrap(),
+        2
+    );
+    let first = peer.checkout_version(1).await.unwrap();
+    tags.observe("release")
+        .await
+        .unwrap()
+        .publish(&first, HashMap::new())
+        .await
+        .unwrap();
+    assert!(
+        peer.tags()
+            .get("release")
+            .await
+            .unwrap()
+            .metadata
+            .is_empty()
+    );
+
     for change in ["retarget", "metadata", "delete", "recreate"] {
         let observed = tags.observe("release").await.unwrap();
+        let release = tags.observe("release").await.unwrap();
         match change {
             "retarget" => {
                 peer.tags().update("release", 2).await.unwrap();
@@ -2053,6 +2233,13 @@ async fn test_observed_tag_promotion(#[case] shared_memory: bool) {
         }
         assert!(
             matches!(observed.update(3).await, Err(Error::RefConflict { .. })),
+            "{change}"
+        );
+        assert!(
+            matches!(
+                release.publish(&pinned, metadata.clone()).await,
+                Err(Error::RefConflict { .. })
+            ),
             "{change}"
         );
         if change == "delete" {

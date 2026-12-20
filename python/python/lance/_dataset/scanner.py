@@ -490,6 +490,9 @@ def _coerce_query_vector(
 ) -> tuple[pa.Array, int]:
     if isinstance(query, pa.ChunkedArray):
         query = query.combine_chunks()
+    if isinstance(query, pa.FixedShapeTensorArray) and len(query.type.shape) == 1:
+        query = query.storage
+
     # Int8 vector columns only accept Int8 queries. Their values are cast to Int8
     # from the input's own precision, so that a safe cast rejects a fractional or
     # out-of-range value that rounding to Float32 would hide.
@@ -661,7 +664,8 @@ def _build_vector_search_query(
     q: QueryVectorLike
         The query vector. For fixed-size vector columns, this may be a 2-D
         array-like or an Arrow list, large-list, or fixed-size-list array of query
-        vectors. Arrow inputs may be chunked. Nested Arrow inputs keep their
+        vectors. Arrow arrays of one-dimensional fixed-shape tensors are also
+        accepted. Arrow inputs may be chunked. Nested Arrow inputs keep their
         element type when it matches the search column and use Float32 otherwise.
         Batch queries return up to ``k`` rows per query vector and include a
         non-null Int32 ``query_index`` as the first output column.
@@ -946,6 +950,7 @@ class ScannerBuilder:
         self._fast_search = False
         self._full_text_query = None
         self._use_scalar_index = None
+        self._scalar_index_policy = None
         self._ignored_scalar_indices = None
         self._ordered_index = None
         self._include_deleted_rows = None
@@ -1234,6 +1239,23 @@ class ScannerBuilder:
         parameter allows users to disable scalar indices in these cases.
         """
         self._use_scalar_index = use_scalar_index
+        return self
+
+    def scalar_index_policy(self, policy: str) -> ScannerBuilder:
+        """Set the index coverage required for a filtered scan.
+
+        The default ``"auto"`` allows fallback scans. Use ``"require_full"`` to
+        fail planning with ``ValueError`` if any selected fragment needs a scan,
+        a filter recheck or replay of rows changed by an overlay. Reading the
+        matching rows can still be expensive.
+
+        This requires an ordinary V2 scan with scalar indices enabled. Searches,
+        ordering, pagination, row masks, fragment slices, deleted-row inclusion
+        and ``fast_search`` are incompatible with ``"require_full"``.
+
+        For example, ``builder.filter("id = 42").scalar_index_policy("require_full")``.
+        """
+        self._scalar_index_policy = policy
         return self
 
     def ignored_scalar_indices(self, index_names: Iterable[str]) -> ScannerBuilder:
@@ -1735,6 +1757,7 @@ class ScannerBuilder:
             self._ordered_results,
             self._ordered_index,
             self._fragment_slices,
+            self._scalar_index_policy,
         )
         return LanceScanner(scanner, dataset, _snapshot_scanner_builder(self))
 
@@ -2071,9 +2094,8 @@ class LanceScanner(pa.dataset.Scanner):
         """
         if isinstance(indices, int):
             indices = [indices]
-        elif isinstance(indices, pa.Array):
-            # pyarrow Scanner.take() also accepts pa.Array; list() on one
-            # yields pyarrow Scalars, so normalize to python ints.
+        elif isinstance(indices, (pa.Array, pa.ChunkedArray)):
+            # Iterating over Arrow indices yields Scalar objects.
             indices = indices.to_pylist()
         elif (
             type(indices) is getattr(sys.modules.get("numpy"), "ndarray", None)

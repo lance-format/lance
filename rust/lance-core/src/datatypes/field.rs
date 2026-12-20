@@ -838,8 +838,12 @@ impl Field {
             unenforced_primary_key_position: self.unenforced_primary_key_position,
             unenforced_clustering_key_position: self.unenforced_clustering_key_position,
         };
-        if path_components.is_empty() {
-            // Project stops here, copy all the remaining children.
+        if path_components.is_empty() || self.logical_type.is_map() {
+            // Project stops here, copy all the remaining children. A map is
+            // read as a whole: the rest of a path through it is a key lookup,
+            // such as `m.k` for `m['k']`, and a lookup needs the keys and the
+            // values even when the key spells a child, as `m['entries'].key`
+            // spells `m.entries.key`.
             f.children.clone_from(&self.children)
         } else {
             let first = path_components[0];

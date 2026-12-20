@@ -418,6 +418,31 @@ fn update_observation(env: &mut JNIEnv, snapshot: JObject, target: JObject) -> R
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_TagSnapshot_nativePublish(
+    mut env: JNIEnv,
+    snapshot: JObject,
+    target: JObject,
+    metadata: JObject,
+) {
+    ok_or_throw_without_return!(
+        env,
+        publish_observation(&mut env, snapshot, target, metadata)
+    )
+}
+
+fn publish_observation(
+    env: &mut JNIEnv,
+    snapshot: JObject,
+    target: JObject,
+    metadata: JObject,
+) -> Result<()> {
+    let target = clone_dataset(env, &target)?;
+    let metadata = extract_metadata_map(env, &metadata)?;
+    let snapshot: TagSnapshot = unsafe { env.take_rust_field(snapshot, NATIVE_TAG_SNAPSHOT) }?;
+    Ok(block_on(snapshot.publish(&target.inner, metadata))?)
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_lance_TagSnapshot_nativeClose(mut env: JNIEnv, snapshot: JObject) {
     let result: Result<()> =
         unsafe { env.take_rust_field::<_, _, TagSnapshot>(snapshot, NATIVE_TAG_SNAPSHOT) }
