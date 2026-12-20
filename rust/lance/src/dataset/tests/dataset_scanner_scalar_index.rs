@@ -2722,6 +2722,64 @@ async fn test_zonemap_nan_scan_matches_unindexed_scan() {
     }
 }
 
+/// A negated FM predicate is NULL on NULL text rows, so neither a scan nor a
+/// delete may select those rows.
+#[tokio::test]
+async fn test_fm_negated_contains_skips_null_rows() {
+    let test_uri = TempStrDir::default();
+    let batch = arrow_array::record_batch!(
+        ("t", Utf8, [None, Some("needle"), Some("other")]),
+        ("id", UInt64, [0, 1, 2])
+    )
+    .unwrap();
+    let schema = batch.schema();
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+    let mut dataset = Dataset::write(reader, &test_uri, None).await.unwrap();
+    let params = ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::Fm);
+    dataset
+        .create_index(&["t"], IndexType::Fm, None, &params, true)
+        .await
+        .unwrap();
+
+    for (predicate, expected) in [
+        ("contains(t, 'needle')", vec![1]),
+        ("NOT contains(t, 'needle')", vec![2]),
+        ("contains(t, 'needle') = false", vec![2]),
+        ("NOT (contains(t, 'needle') OR contains(t, 'zzz'))", vec![2]),
+        (
+            "NOT (contains(t, 'needle') AND contains(t, 'eed'))",
+            vec![2],
+        ),
+        ("NOT (NOT contains(t, 'needle'))", vec![1]),
+    ] {
+        for use_scalar_index in [true, false] {
+            let mut scan = dataset.scan();
+            scan.use_scalar_index(use_scalar_index)
+                .filter(predicate)
+                .unwrap()
+                .project(&["id"])
+                .unwrap();
+            let batch = scan.try_into_batch().await.unwrap();
+            let mut ids = batch["id"].as_primitive::<UInt64Type>().values().to_vec();
+            ids.sort_unstable();
+            assert_eq!(
+                ids, expected,
+                "{predicate}, use_scalar_index={use_scalar_index}"
+            );
+        }
+    }
+
+    dataset.delete("NOT contains(t, 'needle')").await.unwrap();
+    let mut scan = dataset.scan();
+    let batch = scan
+        .project(&["id"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(batch["id"].as_primitive::<UInt64Type>().values(), &[0, 1]);
+}
+
 #[tokio::test]
 async fn test_fm_index_contains_empty_needle() {
     // Every non-null string contains the empty string, so no text index can
