@@ -15,7 +15,10 @@ use crate::{
     datafusion::dataframe::SessionContextExt,
     dataset::{fragment::FileFragment, versions},
 };
-use arrow_array::{RecordBatch, RecordBatchIterator, UInt64Array};
+use arrow_array::cast::AsArray;
+use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchIterator, UInt64Array};
+use arrow_buffer::NullBuffer;
+use arrow_schema::{DataType, Field};
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::physical_plan::replace_children_if_necessary;
 use datafusion::{
@@ -37,7 +40,7 @@ use lance_arrow::{RecordBatchExt, SchemaExt, interleave_batches};
 use lance_core::utils::address::RowAddress;
 use lance_core::{
     Error, ROW_ADDR, ROW_ID, Result,
-    datatypes::{OnMissing, OnTypeMismatch, format_field_path_minimal},
+    datatypes::{Field as LanceField, OnMissing, OnTypeMismatch, format_field_path_minimal},
 };
 use lance_datafusion::{
     chunker::chunk_stream,
@@ -118,6 +121,72 @@ where
     }
 }
 
+/// A source struct that supplies only part of the target subtree.
+struct PartialStruct {
+    index: usize,
+    path: String,
+    children: Vec<Self>,
+}
+
+impl PartialStruct {
+    fn from_fields<'a>(
+        index: usize,
+        source: &'a Field,
+        target_fields: &[LanceField],
+        ancestors: &mut Vec<&'a str>,
+    ) -> Option<Self> {
+        let DataType::Struct(source_children) = source.data_type() else {
+            return None;
+        };
+        let target = target_fields
+            .iter()
+            .find(|field| &field.name == source.name())?;
+        if !target.logical_type.is_struct() || target.is_blob() || target.is_blob_v2() {
+            return None;
+        }
+
+        ancestors.push(source.name());
+        let children: Vec<_> = source_children
+            .iter()
+            .enumerate()
+            .filter_map(|(index, child)| {
+                Self::from_fields(index, child, &target.children, ancestors)
+            })
+            .collect();
+        let partial =
+            (source_children.len() < target.children.len() || !children.is_empty()).then(|| Self {
+                index,
+                path: format_field_path_minimal(ancestors),
+                children,
+            });
+        ancestors.pop();
+        partial
+    }
+
+    fn validate(&self, columns: &[ArrayRef], unmatched: Option<&NullBuffer>) -> Result<()> {
+        let array = columns[self.index].as_struct();
+        if let Some(nulls) = array.nulls()
+            && nulls.null_count() > 0
+            && !unmatched.is_some_and(|mask| mask.contains(nulls))
+        {
+            // A column patch only replaces the supplied leaves. An omitted
+            // sibling in another file can keep this struct valid on readback,
+            // silently turning a parent clear into a child clear.
+            return Err(Error::invalid_input(format!(
+                "Cannot update a matched row with null partial struct '{}'; supply the complete struct schema to clear it",
+                self.path
+            )));
+        }
+
+        // Any null ancestor of a matched row has already been rejected, so its
+        // children only need to skip the same unmatched rows.
+        for child in &self.children {
+            child.validate(array.columns(), unmatched)?;
+        }
+        Ok(())
+    }
+}
+
 impl MergeInsertJob {
     /// Patches the columns carried by `source` into the fragments that hold the
     /// rows it names, and writes the rows with no target address as new
@@ -145,6 +214,20 @@ impl MergeInsertJob {
         may_move_rows: bool,
         created_blob_payloads: BlobPayloadInventory,
     ) -> Result<MergeInsertWriteResult> {
+        let source_schema = source.schema();
+        let row_addr_index = source_schema.index_of(ROW_ADDR)?;
+        let partial_structs: Vec<_> = source_schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, field)| {
+                if on.contains(field.name()) {
+                    return None;
+                }
+                PartialStruct::from_fields(index, field, &dataset.schema().fields, &mut Vec::new())
+            })
+            .collect();
+
         // Fully stage the joined updates before starting the fragment sort. An
         // indexed join can keep the merge stream of its target sort live while
         // its output is pulled; draining a disk-backed replay first releases
@@ -156,13 +239,23 @@ impl MergeInsertJob {
         let staged_source = analysis::replay(source, 0, spill_session_context).await?;
         let counts = provider_to_stream(staged_source.clone())
             .await?
-            .try_fold(MatchCounts::default(), |mut counts, batch| async move {
-                if may_move_rows {
-                    counts
-                        .observe(&batch)
-                        .map_err(|error| DataFusionError::External(Box::new(error)))?;
+            .try_fold(MatchCounts::default(), |mut counts, batch| {
+                let partial_structs = &partial_structs;
+                async move {
+                    // These are the joined rows chosen for writing, not the raw
+                    // source. Validate before writing any fragment. A null row
+                    // address means an insert, which has no old siblings to keep.
+                    let unmatched = batch.column(row_addr_index).nulls();
+                    for partial in partial_structs {
+                        partial.validate(batch.columns(), unmatched)?;
+                    }
+                    if may_move_rows {
+                        counts
+                            .observe(&batch)
+                            .map_err(|error| DataFusionError::External(Box::new(error)))?;
+                    }
+                    Ok::<_, DataFusionError>(counts)
                 }
-                Ok::<_, DataFusionError>(counts)
             })
             .await?;
         let source = provider_to_stream(staged_source).await?;
