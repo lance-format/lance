@@ -309,7 +309,14 @@ pub async fn validate_commit_bases(
         {
             continue;
         }
-        let mut batches = managed_batches(&context, fragment, file, column.field_id).await?;
+        let mut batches = managed_batches(
+            &context,
+            fragment,
+            file,
+            column.field_id,
+            &FragReadConfig::default(),
+        )
+        .await?;
         while let Some(batch) = batches.try_next().await? {
             for ((base_id, uri), _) in batch {
                 if let Some(reason) = base_id.and_then(|id| nested.get(&id)) {
@@ -406,6 +413,21 @@ pub async fn managed_column_reference_batches<'a>(
         .boxed())
 }
 
+pub(super) async fn managed_column_references_with_config(
+    fragment: &FileFragment,
+    file: &DataFile,
+    field_id: i32,
+    read_config: &FragReadConfig,
+) -> Result<HashSet<(Option<u32>, String)>> {
+    let mut references = HashSet::new();
+    let mut batches =
+        managed_column_extents_with_config(fragment, file, field_id, None, read_config).await?;
+    while let Some(batch) = batches.try_next().await? {
+        references.extend(batch.into_keys());
+    }
+    Ok(references)
+}
+
 /// Validate both file-local summaries and decoded descriptors against the snapshot.
 /// Each value is the object size or the largest observed exclusive end.
 #[doc(hidden)]
@@ -414,6 +436,23 @@ pub async fn managed_column_extents<'a>(
     file: &DataFile,
     field_id: i32,
     summary: Option<std::collections::BTreeMap<ManagedBlobObject, ManagedBlobExtent>>,
+) -> Result<BoxStream<'a, Result<ReferenceBatch>>> {
+    managed_column_extents_with_config(
+        fragment,
+        file,
+        field_id,
+        summary,
+        &FragReadConfig::default(),
+    )
+    .await
+}
+
+async fn managed_column_extents_with_config<'a>(
+    fragment: &'a FileFragment,
+    file: &DataFile,
+    field_id: i32,
+    summary: Option<std::collections::BTreeMap<ManagedBlobObject, ManagedBlobExtent>>,
+    read_config: &FragReadConfig,
 ) -> Result<BoxStream<'a, Result<ReferenceBatch>>> {
     let ctx = fragment.read_context();
     let batches = if let Some(objects) = summary {
@@ -432,7 +471,7 @@ pub async fn managed_column_extents<'a>(
             })
             .boxed()
     } else {
-        managed_batches(ctx, fragment.metadata(), file, field_id).await?
+        managed_batches(ctx, fragment.metadata(), file, field_id, read_config).await?
     };
     Ok(stream::try_unfold(
         (batches, HashSet::new()),
@@ -467,6 +506,7 @@ async fn open_blob_descriptor_reader(
     fragment: &Fragment,
     file: &DataFile,
     field_id: i32,
+    read_config: &FragReadConfig,
 ) -> Result<Option<(Box<dyn GenericFileReader>, Schema)>> {
     let mut projection = context.schema().project_by_ids(&[field_id], true);
     projection.fields = projection
@@ -478,13 +518,7 @@ async fn open_blob_descriptor_reader(
     // layouts on different stores. Callers deduplicate by store separately.
     let reader = context
         .without_metadata_cache()
-        .open_reader(
-            fragment,
-            file,
-            Some(&projection),
-            &FragReadConfig::default(),
-            None,
-        )
+        .open_reader(fragment, file, Some(&projection), read_config, None)
         .await?
         .ok_or_else(|| {
             Error::invalid_input(format!("Missing Blob field {field_id} in {}", file.path))
@@ -508,8 +542,14 @@ pub async fn column_blob_references(
     file: &DataFile,
     field_id: i32,
 ) -> Result<ColumnBlobReferences> {
-    let Some((reader, projection)) =
-        open_blob_descriptor_reader(context, fragment, file, field_id).await?
+    let Some((reader, projection)) = open_blob_descriptor_reader(
+        context,
+        fragment,
+        file,
+        field_id,
+        &FragReadConfig::default(),
+    )
+    .await?
     else {
         return Ok(ColumnBlobReferences::default());
     };
@@ -559,9 +599,10 @@ async fn managed_batches<'a>(
     fragment: &Fragment,
     file: &DataFile,
     field_id: i32,
+    read_config: &FragReadConfig,
 ) -> Result<BoxStream<'a, Result<ReferenceBatch>>> {
     let Some((reader, projection)) =
-        open_blob_descriptor_reader(context, fragment, file, field_id).await?
+        open_blob_descriptor_reader(context, fragment, file, field_id, read_config).await?
     else {
         return Ok(stream::empty().boxed());
     };
