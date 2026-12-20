@@ -3381,7 +3381,44 @@ def test_count_rows_with_pagination_or_ordering_defaults(tmp_path, options, scan
     assert reopened.to_table()["id"].to_pylist() == scan_ids
 
 
-def test_count_rows_pagination_with_fragment_scope(tmp_path):
+@pytest.mark.parametrize(
+    ("scope", "expected_ids"),
+    [
+        pytest.param("unscoped", [1, 2, 3, 4, 5], id="unscoped"),
+        pytest.param("fragment", [3, 4, 5], id="fragment"),
+        pytest.param("slice", [4], id="slice"),
+        pytest.param("empty-fragments", [], id="empty-fragments"),
+        pytest.param("empty-slices", [], id="empty-slices"),
+    ],
+)
+def test_count_rows_with_saved_fragment_scope(tmp_path, scope, expected_ids):
+    dataset = lance.write_dataset(
+        pa.table({"id": range(6)}), tmp_path, max_rows_per_file=3
+    )
+    last = dataset.get_fragments()[-1]
+    defaults = {
+        "unscoped": {},
+        "fragment": {"fragments": [last]},
+        "slice": {"fragment_slices": [lance.FragmentSlice(last.fragment_id, 1, 1)]},
+        "empty-fragments": {"fragments": []},
+        "empty-slices": {"fragment_slices": []},
+    }[scope]
+    scoped = lance.dataset(tmp_path, default_scan_options=defaults)
+    sql = "id >= 1"
+    expected = len(expected_ids)
+    scanner = scoped.scanner(filter=sql)
+
+    assert scanner.to_table()["id"].to_pylist() == expected_ids
+    assert scanner.count_rows() == expected
+    assert scoped.count_rows(filter=pc.field("id") >= 1) == expected
+    assert scoped.count_rows(filter=sql, scalar_index_policy="auto") == expected
+    assert scoped.count_rows(filter=sql) == expected
+
+
+@pytest.mark.parametrize(
+    "predicate", ["id >= 1", pc.field("id") >= 1], ids=["sql", "arrow"]
+)
+def test_count_rows_pagination_with_fragment_scope(tmp_path, predicate):
     dataset = lance.write_dataset(
         pa.table({"id": range(6)}), tmp_path, max_rows_per_file=3
     )
@@ -3390,7 +3427,6 @@ def test_count_rows_pagination_with_fragment_scope(tmp_path):
     paginated = lance.dataset(
         tmp_path, default_scan_options={**fragment_scope, "limit": 1}
     )
-    predicate = pc.field("id") >= 1
     assert scoped.count_rows(filter=predicate) == 3
     assert paginated.count_rows(filter=predicate) == 3
     assert paginated.to_table()["id"].to_pylist() == [3]

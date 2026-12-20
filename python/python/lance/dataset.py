@@ -2835,8 +2835,9 @@ class LanceDataset(pa.dataset.Dataset):
     ) -> int:
         """Count rows in the dataset matching the filter.
 
-        Ordinary scans with an Arrow filter or a scalar index policy ignore
-        saved ``limit``, ``offset``, and ``order_by``.
+        Filtered counts honor saved fragment and fragment-slice selections.
+        Counts on ordinary scans ignore saved ``limit``, ``offset``, and
+        ``order_by``.
 
         Parameters
         ----------
@@ -2861,12 +2862,22 @@ class LanceDataset(pa.dataset.Dataset):
                 "LanceDataset.count_rows() does not support fragments. "
                 "Call LanceFragment.count_rows() on the selected fragments."
             )
-        # Native SQL counts create a fresh scanner without the saved scan scope.
+        # The native count path cannot carry a saved fragment selection.
         defaults = self._default_scan_options or {}
         if (
             isinstance(filter, pa.compute.Expression)
             or scalar_index_policy is not None
-            or (filter is not None and defaults.get("scalar_index_policy") is not None)
+            or (
+                filter is not None
+                and any(
+                    defaults.get(option) is not None
+                    for option in (
+                        "scalar_index_policy",
+                        "fragments",
+                        "fragment_slices",
+                    )
+                )
+            )
         ):
             scanner = self.scanner(
                 columns=[],
