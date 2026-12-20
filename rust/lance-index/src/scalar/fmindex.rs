@@ -310,6 +310,16 @@ impl FMWorkingSetBudget {
         self
     }
 
+    /// Converts a conservative byte reservation into semaphore permits.
+    ///
+    /// For partitions whose single-partition reservation fits within `FM_WORKING_SET_BUDGET_BYTES`
+    /// (256 MiB), the semaphore enforces the aggregate cap across all concurrent search, prewarm,
+    /// and cold-statistics opens. For an extreme oversized single partition whose metadata alone
+    /// exceeds 256 MiB (e.g., an explicit `LANCE_FMINDEX_PARTITION_ROWS=5000000` override with
+    /// 1-byte strings where the file schema and base projection hold ~305 MiB before doc-map
+    /// decode), clamping to `max_permits` intentionally serializes that open to concurrency 1
+    /// (blocking all other FM opens while it holds the full permit pool) so forward progress is
+    /// guaranteed without deadlock or rejecting already-built v10 partitions.
     fn permits_for_bytes(&self, bytes: usize) -> u32 {
         let needed = bytes.div_ceil(self.unit_bytes).max(1);
         needed.min(self.max_permits as usize) as u32
@@ -3234,6 +3244,13 @@ impl FMIndexScalarIndex {
     }
 
     async fn load_statistics_from_store(store: &dyn IndexStore) -> Result<serde_json::Value> {
+        Self::load_statistics_from_store_with_budget(store, &GLOBAL_FM_BUDGET).await
+    }
+
+    async fn load_statistics_from_store_with_budget(
+        store: &dyn IndexStore,
+        budget: &Arc<FMWorkingSetBudget>,
+    ) -> Result<serde_json::Value> {
         let mut partitions = store
             .list_files_with_sizes()
             .await?
@@ -3252,15 +3269,25 @@ impl FMIndexScalarIndex {
         let concurrency = store.io_parallelism().clamp(1, 16).min(num_partitions);
 
         let (total_bwt_len, total_docs) = futures::stream::iter(partitions)
-            .map(|(_, path, _)| async move {
-                let reader = store.open_index_file(&path).await?;
-                let md = &reader.schema().metadata;
-                let row_addrs = md.get("row_ids").ok_or_else(|| {
-                    Error::invalid_input(format!("FMIndex partition {path} is missing row_ids"))
-                })?;
-                let num_docs = row_addrs.len() / (2 * size_of::<u64>());
-                let bwt_len = partition_metadata_usize(md, "bwt_len")?;
-                Ok::<_, Error>((bwt_len, num_docs))
+            .map(|(_, path, size_bytes)| {
+                let budget = Arc::clone(budget);
+                async move {
+                    // Declared first so `reader` (and its file schema metadata) drops before
+                    // releasing the working-set permit.
+                    let _permit = budget
+                        .acquire(FMWorkingSetBudget::metadata_and_doc_map_bytes(
+                            size_bytes, 0,
+                        ))
+                        .await?;
+                    let reader = store.open_index_file(&path).await?;
+                    let md = &reader.schema().metadata;
+                    let row_addrs = md.get("row_ids").ok_or_else(|| {
+                        Error::invalid_input(format!("FMIndex partition {path} is missing row_ids"))
+                    })?;
+                    let num_docs = row_addrs.len() / (2 * size_of::<u64>());
+                    let bwt_len = partition_metadata_usize(md, "bwt_len")?;
+                    Ok::<_, Error>((bwt_len, num_docs))
+                }
             })
             .buffer_unordered(concurrency)
             .try_fold((0usize, 0usize), |(bwt_acc, doc_acc), (bwt, docs)| async move {
@@ -7343,6 +7370,103 @@ mod tests {
         assert!(
             max_prewarm_1m1 * peak_1m1 <= FM_WORKING_SET_BUDGET_BYTES,
             "1.1M-row 1-byte prewarm concurrency {max_prewarm_1m1} * {peak_1m1} exceeds budget"
+        );
+
+        // 5. Verify oversized single-partition boundary (e.g., LANCE_FMINDEX_PARTITION_ROWS=5_000_000
+        //    with 1-byte strings: ~160 MB hex metadata, ~170 MB file; single partition exceeds 256 MiB):
+        //    clamping to `max_permits` serializes the open to concurrency 1 without deadlocking,
+        //    holding the full permit pool so no concurrent FM open can overlap it.
+        let budget = Arc::new(budget);
+        let file_5m_one_byte: u64 = 170_000_000;
+        let io_res_5m = FMWorkingSetBudget::io_reservation_bytes(file_5m_one_byte, 5_000_000);
+        let prewarm_res_5m = FMWorkingSetBudget::prewarm_reservation_bytes(file_5m_one_byte);
+        let stats_res_5m = FMWorkingSetBudget::metadata_and_doc_map_bytes(file_5m_one_byte, 0);
+        assert!(io_res_5m > FM_WORKING_SET_BUDGET_BYTES);
+        assert!(prewarm_res_5m > FM_WORKING_SET_BUDGET_BYTES);
+        assert!(stats_res_5m > FM_WORKING_SET_BUDGET_BYTES);
+        assert_eq!(budget.permits_for_bytes(io_res_5m), budget.max_permits);
+        assert_eq!(budget.permits_for_bytes(prewarm_res_5m), budget.max_permits);
+        assert_eq!(budget.permits_for_bytes(stats_res_5m), budget.max_permits);
+
+        let oversized_permit = budget.acquire(io_res_5m).await.unwrap();
+        assert_eq!(
+            budget
+                .permits_in_use
+                .load(std::sync::atomic::Ordering::SeqCst),
+            budget.max_permits as usize,
+            "oversized single partition must hold all permits to serialize execution"
+        );
+        let blocked_second = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            budget.acquire(FM_BUDGET_UNIT_BYTES),
+        )
+        .await;
+        assert!(
+            blocked_second.is_err(),
+            "no concurrent FM open may proceed while an oversized partition holds all permits"
+        );
+        drop(oversized_permit);
+        assert_eq!(
+            budget
+                .permits_in_use
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        let next_permit = budget.acquire(FM_BUDGET_UNIT_BYTES).await.unwrap();
+        drop(next_permit);
+    }
+
+    #[tokio::test]
+    async fn test_cold_load_statistics_shares_working_set_budget() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
+        let store = Arc::new(LanceIndexStore::new(
+            Arc::new(ObjectStore::local()),
+            index_dir,
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let docs: Vec<(u64, Vec<u8>)> = (0..128)
+            .map(|i| (i as u64, format!("stats_doc_{i:04} payload").into_bytes()))
+            .collect();
+        write_partitioned_fmindex(&docs, store.as_ref())
+            .await
+            .unwrap();
+
+        let budget = Arc::new(FMWorkingSetBudget::new(FM_WORKING_SET_BUDGET_BYTES));
+        // Hold all permits so cold statistics must wait instead of opening partitions outside the budget.
+        let full_hold = budget.acquire(FM_WORKING_SET_BUDGET_BYTES).await.unwrap();
+        let store_clone = Arc::clone(&store);
+        let budget_clone = Arc::clone(&budget);
+        let stats_task = tokio::spawn(async move {
+            FMIndexScalarIndex::load_statistics_from_store_with_budget(
+                store_clone.as_ref(),
+                &budget_clone,
+            )
+            .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !stats_task.is_finished(),
+            "cold statistics must block while all working-set budget permits are held"
+        );
+        drop(full_hold);
+
+        let stats = stats_task.await.unwrap().unwrap();
+        assert_eq!(stats["total_docs"].as_u64(), Some(128));
+        assert!(stats["total_bwt_len"].as_u64().unwrap_or(0) > 0);
+        assert!(
+            budget
+                .peak_permits_in_use
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > 0
+        );
+        assert_eq!(
+            budget
+                .permits_in_use
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "cold statistics must release all budget permits on completion"
         );
     }
 
