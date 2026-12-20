@@ -1061,6 +1061,75 @@ async fn flat_phrase_code_uses_position_groups(
     );
 }
 
+#[rstest::rstest]
+#[case::stemmed_code_match("getAPIsList", "get api list", true, false, None, &[1, 1, 1])]
+#[case::stemmed_code_phrase("getAPIsList", "get api list", true, false, Some(0), &[1, 1, 1])]
+#[case::unstemmed_code("getAPIsList", "get api list apis", false, false, None, &[1, 1, 1, 1])]
+#[case::repeated_code_phrase("getAPIsList api", "get api list api", true, false, Some(0), &[1, 2, 1, 2])]
+#[case::ngram_match("banana", "banana", false, true, None, &[1, 2, 2, 2, 2])]
+#[case::legacy_ngram_phrase("banana", "banana", false, true, Some(0), &[1, 2, 2])]
+#[tokio::test]
+async fn flat_bm25_scores_each_term_once_per_logical_position(
+    #[case] query: &str,
+    #[case] doc: &str,
+    #[case] stem: bool,
+    #[case] is_ngram: bool,
+    #[case] phrase_slop: Option<u32>,
+    #[case] scoring_frequencies: &[u32],
+) {
+    let params = if is_ngram {
+        InvertedIndexParams::default()
+            .base_tokenizer("ngram".into())
+            .ngram_min_length(2)
+            .ngram_max_length(2)
+            .with_position(phrase_slop.is_some())
+    } else {
+        InvertedIndexParams::code()
+            .split_identifiers(true)
+            .lower_case(true)
+            .stem(stem)
+            .preserve_original(false)
+            .remove_stop_words(false)
+    };
+    let batch =
+        arrow_array::record_batch!(("doc", Utf8, vec![doc]), ("_rowaddr", UInt64, vec![0_u64]))
+            .unwrap();
+    let (result, _) = flat_bm25_search_stream_with_options_and_scorer(
+        Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            stream::iter(vec![Ok(batch)]),
+        )),
+        "doc".into(),
+        query.into(),
+        params.build().unwrap(),
+        None,
+        FlatBm25SearchOptions {
+            target_batch_size: 10,
+            elapsed_compute: None,
+            document_granularity: DocumentGranularity::Row,
+            operator: Operator::And,
+            boost: 1.0,
+            phrase_slop,
+        },
+    )
+    .await
+    .unwrap();
+    let batches: Vec<_> = result.try_collect().await.unwrap();
+    let scored = arrow::compute::concat_batches(&FTS_SCHEMA, &batches).unwrap();
+    assert_eq!(scored[ROW_ADDR].as_primitive::<UInt64Type>().values(), &[0]);
+
+    // There is one document and its length equals the corpus average.
+    let expected: f32 = scoring_frequencies
+        .iter()
+        .map(|freq| {
+            let freq = *freq as f32;
+            idf(1, 1) * freq * (K1 + 1.0) / (freq + K1)
+        })
+        .sum();
+    let actual = scored[SCORE_COL].as_primitive::<Float32Type>().value(0);
+    assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
+}
+
 #[tokio::test]
 async fn flat_bm25_search_code_and_counts_repeated_subwords() {
     let schema = Arc::new(Schema::new(vec![
