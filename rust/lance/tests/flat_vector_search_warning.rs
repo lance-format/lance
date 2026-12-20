@@ -1,22 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! A nearest query that brute-forces a lot of vector data because the column has no
-//! vector index must warn; small or opted-out searches must not (#804).
+//! Warnings for large unindexed searches, both without a vector index (#804)
+//! and with a partially covered scalar index (#4884).
 //!
 //! This lives in its own integration binary because it installs a process-global logger.
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, Once};
 
 use arrow_array::Float32Array;
-use arrow_array::types::Float32Type;
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Float32Type, Int32Type};
 use lance::dataset::Dataset;
 use lance::dataset::scanner::Scanner;
+use lance::index::DatasetIndexExt;
 use lance_datagen::{BatchCount, Dimension, RowCount, array};
+use lance_index::{IndexType, scalar::ScalarIndexParams};
 
 const WARNING: &str = "falling back to brute-force search";
 
-static LOGS: OnceLock<Arc<Mutex<Vec<String>>>> = OnceLock::new();
+static LOGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 struct Capture;
 impl log::Log for Capture {
@@ -25,20 +28,25 @@ impl log::Log for Capture {
     }
     fn log(&self, record: &log::Record) {
         if record.level() == log::Level::Warn {
-            LOGS.get()
-                .unwrap()
-                .lock()
-                .unwrap()
-                .push(record.args().to_string());
+            LOGS.lock().unwrap().push(record.args().to_string());
         }
     }
     fn flush(&self) {}
 }
 
-fn take_warnings() -> Vec<String> {
-    std::mem::take(&mut *LOGS.get().unwrap().lock().unwrap())
-        .into_iter()
-        .filter(|m| m.contains(WARNING))
+fn capture_warnings() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        log::set_logger(&Capture).unwrap();
+        log::set_max_level(log::LevelFilter::Warn);
+    });
+}
+
+fn take_warnings(message: &str) -> Vec<String> {
+    // The scalar and vector cases can run concurrently.
+    LOGS.lock()
+        .unwrap()
+        .extract_if(.., |m| m.contains(message))
         .collect()
 }
 
@@ -55,14 +63,12 @@ async fn plan_knn(
     configure(&mut scanner);
     // The warning is decided while planning, so the search itself never runs.
     scanner.create_plan().await.unwrap();
-    take_warnings()
+    take_warnings(WARNING)
 }
 
 #[tokio::test]
 async fn flat_search_warns_only_on_large_unindexed_searches() {
-    LOGS.set(Arc::new(Mutex::new(Vec::new()))).unwrap();
-    log::set_boxed_logger(Box::new(Capture)).unwrap();
-    log::set_max_level(log::LevelFilter::Warn);
+    capture_warnings();
 
     // 512 bytes per row in "vec" and 16 bytes per row in "small_vec".
     let reader = lance_datagen::gen_batch()
@@ -124,4 +130,56 @@ async fn flat_search_warns_only_on_large_unindexed_searches() {
         warnings.is_empty(),
         "a search over little vector data should not warn, got {warnings:?}"
     );
+}
+
+#[tokio::test]
+async fn scalar_search_warns_only_for_a_large_unindexed_tail() -> lance::Result<()> {
+    capture_warnings();
+    let rows = |start, count| {
+        lance_datagen::gen_batch()
+            .col("id", array::step_custom::<Int32Type>(start, 1))
+            .into_reader_rows(RowCount::from(count), BatchCount::from(1))
+    };
+    let mut dataset = Dataset::write(rows(0, 64), "memory://", None).await?;
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await?;
+    dataset.append(rows(64, 1_000_000), None).await?;
+    let scan = |dataset: &Dataset| {
+        let mut scan = dataset.scan();
+        scan.filter("id = 1000000").unwrap();
+        scan
+    };
+    let warnings = || take_warnings("outside scalar index coverage");
+
+    // Neither scan has to read the unindexed tail.
+    scan(&dataset).fast_search().create_plan().await?;
+    scan(&dataset)
+        .with_fragments(vec![dataset.manifest().fragments[0].clone()])
+        .create_plan()
+        .await?;
+    assert!(warnings().is_empty());
+
+    let result = scan(&dataset).try_into_batch().await?;
+    assert_eq!(
+        result["id"].as_primitive::<Int32Type>().values(),
+        &[1_000_000]
+    );
+    let logged = warnings();
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(logged[0].contains("1000000 rows"), "{logged:?}");
+
+    // A deletion drops the live tail below the threshold without rewriting the file.
+    dataset.delete("id = 64").await?;
+    // The delete plans its own lookup. Check the next scan in isolation.
+    let _ = warnings();
+    scan(&dataset).create_plan().await?;
+    assert!(warnings().is_empty());
+    Ok(())
 }
