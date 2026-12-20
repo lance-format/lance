@@ -1731,8 +1731,8 @@ async fn failed_preparation_reclaims_only_its_transaction_file(#[case] detached:
     };
     let files_before = transaction_files().await;
 
-    // Restoring an unavailable version fails while preparing the manifest,
-    // after the attempt's transaction file has been written.
+    // Restoring an unavailable version fails while preparing the manifest.
+    // A detached commit has written its transaction file by then.
     let restore =
         Transaction::new_from_version(initial.version_id(), Operation::Restore { version: 999 });
     let error = CommitBuilder::new(initial.clone())
