@@ -153,6 +153,8 @@ and compare them without rounding.
   Copy both from the sole pair `[fork, generation]` in the persisted
   [branch metadata](branch_tag.md#branch-metadata-file-format) field
   `identifier.version_mapping`. Require `fork` to equal `parentVersion`.
+  A legacy branch without a persisted `identifier` remains readable.
+  Publishers MUST reject it, even if the reader synthesizes an identifier.
 - `fork <= after < through` and `fork` MUST precede the main version storing
   the record. The source and main advance independently. `source_transaction`
   is the exact `Transaction.uuid` at source version `through`.
