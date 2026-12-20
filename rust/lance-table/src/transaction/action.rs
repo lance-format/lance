@@ -101,6 +101,7 @@ macro_rules! for_each_action {
             ConfigUpdate,
             AssertUniqueKeys,
             AssertCellsUnchanged,
+            AssertIndexAbsent,
         }
     };
 }
@@ -117,6 +118,7 @@ mod alter_field;
 mod append_frag_reuse_transition;
 mod apply;
 mod assert_cells_unchanged;
+mod assert_index_absent;
 mod assert_unique_keys;
 mod config_update;
 mod drop_field;
@@ -152,6 +154,7 @@ pub(crate) use apply::TOMBSTONED_FIELD;
 pub use apply::{ApplyError, StepOutcome, WorkingManifest};
 pub use assert_cells_unchanged::AssertCellsUnchanged;
 pub(crate) use assert_cells_unchanged::is_assertable_field;
+pub use assert_index_absent::AssertIndexAbsent;
 pub use assert_unique_keys::AssertUniqueKeys;
 pub(super) use config_update::refresh_reserved_key_positions;
 pub use config_update::{ConfigUpdate, FieldMetadataUpdate};

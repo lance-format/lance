@@ -40,8 +40,9 @@ use lance_table::system_index::frag_reuse::{
     FragDigest, FragReuseGroup, FragReuseIndexDetails, FragReuseVersion,
 };
 use lance_table::transaction::action::{
-    Action, AddClustering, AddField, AlterField, CompositeOperation, ConfigUpdate, DropField,
-    FieldRef, Ref, ReserveFragmentIds, SetDeletionFile, TombstoneFieldData, UserStep,
+    Action, AddClustering, AddField, AlterField, AssertIndexAbsent, CompositeOperation,
+    ConfigUpdate, DropField, FieldRef, Ref, ReserveFragmentIds, SetDeletionFile,
+    TombstoneFieldData, UserStep,
 };
 use lance_table::transaction::{Operation, Transaction, UpdateMap, translate_config_updates};
 #[cfg(feature = "metrics")]
@@ -3297,4 +3298,269 @@ async fn delete_count_keeps_all_fragment_adjustments() {
         Some(3),
         "the retry must keep the first fragment's overlap too"
     );
+}
+
+#[tokio::test]
+async fn standalone_assert_index_absent_end_to_end() {
+    use lance_table::format::{DataFile, pb};
+    use lance_table::transaction::action::{
+        AddDataFile, AddFragment, AddFragmentParts, AddIndexSegment, AddIndexSegmentParts,
+        RemoveIndexSegment,
+    };
+    use prost::Message;
+
+    fn add_seg(uuid: Uuid, name: &str, covered: Ref) -> Action {
+        Action::AddIndexSegment(
+            AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                uuid,
+                name: name.into(),
+                fields: vec![FieldRef::Committed(0)],
+                covering_fields: Vec::new(),
+                index_details: Some(Arc::new(prost_types::Any {
+                    type_url: "type.googleapis.com/lance.table.BTreeIndexDetails".to_string(),
+                    value: Vec::new(),
+                })),
+                index_version: 1,
+                covered_fragments: Some(vec![covered]),
+                files: vec![IndexFile {
+                    path: "index.idx".into(),
+                    size_bytes: 1,
+                    file_metadata_size_bytes: None,
+                }],
+                base: None,
+                created_at: None,
+                dataset_version: None,
+                data_change: false,
+                minor_version: 0,
+                clustering_id: None,
+                metadata: Default::default(),
+            })
+            .unwrap(),
+        )
+    }
+
+    fn assert_absent(name: &str) -> Action {
+        Action::AssertIndexAbsent(AssertIndexAbsent::try_new(name).unwrap())
+    }
+
+    fn tx(read_version: u64, desc: &str, actions: Vec<Action>) -> Transaction {
+        Transaction::new_from_version(
+            read_version,
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                desc, actions,
+            )])),
+        )
+    }
+
+    fn create_v2(read_version: u64, name: &str, covered: Ref) -> Transaction {
+        tx(
+            read_version,
+            "create_index",
+            vec![assert_absent(name), add_seg(Uuid::new_v4(), name, covered)],
+        )
+    }
+
+    fn create_local_v2(read_version: u64, name: &str) -> Transaction {
+        tx(
+            read_version,
+            "append_and_create",
+            vec![
+                Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+                    id: Ref::Local(0),
+                    physical_rows: 2,
+                    row_id_meta: None,
+                    last_updated_at_version_meta: None,
+                    created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
+                    data_change: true,
+                })),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Local(0),
+                        DataFile::new(
+                            "local.lance",
+                            vec![],
+                            vec![0],
+                            ConcreteFileVersion::V2_1,
+                            std::num::NonZero::new(1),
+                            None,
+                        ),
+                        vec![FieldRef::Committed(0)],
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
+                assert_absent(name),
+                add_seg(Uuid::new_v4(), name, Ref::Local(0)),
+            ],
+        )
+    }
+
+    fn roundtrip(t: &Transaction) -> Transaction {
+        let bytes = pb::Transaction::try_from(t).unwrap().encode_to_vec();
+        Transaction::try_from(pb::Transaction::decode(bytes.as_slice()).unwrap()).unwrap()
+    }
+
+    async fn commit_one(base: &Table, transaction: Transaction) -> lance_core::Result<Table> {
+        CommitBuilder::new(Arc::new(base.clone()))
+            .with_experimental_composite_operations(true)
+            .execute(transaction)
+            .await
+    }
+
+    async fn run_after(
+        base: &Table,
+        intervening: Vec<Transaction>,
+        pending: Transaction,
+    ) -> lance_core::Result<Table> {
+        let mut cur = base.clone();
+        for step in intervening {
+            cur = commit_one(&cur, step).await.unwrap();
+        }
+        commit_one(base, pending).await
+    }
+
+    fn assert_already_exists_conflict(err: Error, name: &str) {
+        assert!(
+            matches!(err, Error::RetryableCommitConflict { .. }),
+            "expected RetryableCommitConflict, got {err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains(&format!("index '{name}' already exists")),
+            "{err}"
+        );
+    }
+
+    // Serialization preserves conflict for concurrent creation over committed and local fragments.
+    let base = test_commit_table(4, 2).await;
+    let rv = base.version_id();
+    assert_already_exists_conflict(
+        run_after(
+            &base,
+            vec![create_v2(rv, "a_idx", Ref::Committed(0))],
+            roundtrip(&create_v2(rv, "a_idx", Ref::Committed(1))),
+        )
+        .await
+        .unwrap_err(),
+        "a_idx",
+    );
+    let base = test_commit_table(4, 2).await;
+    assert_already_exists_conflict(
+        run_after(
+            &base,
+            vec![create_local_v2(rv, "a_idx")],
+            roundtrip(&create_local_v2(rv, "a_idx")),
+        )
+        .await
+        .unwrap_err(),
+        "a_idx",
+    );
+
+    // Compatible disjoint extensions commute; serialized creation rebases over append.
+    let base = test_commit_table(4, 2).await;
+    let extended = run_after(
+        &base,
+        vec![tx(
+            rv,
+            "c1",
+            vec![add_seg(Uuid::new_v4(), "a_idx", Ref::Committed(0))],
+        )],
+        tx(
+            rv,
+            "c2",
+            vec![add_seg(Uuid::new_v4(), "a_idx", Ref::Committed(1))],
+        ),
+    )
+    .await
+    .unwrap();
+    let ext_indices = read_manifest_indexes(
+        extended.state.storage.as_ref(),
+        extended.manifest_location(),
+        &extended.manifest,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ext_indices.len(), 2);
+    let base = test_commit_table(4, 2).await;
+    let append_tx = append_transaction(&base, "append.lance", &[10, 11]).await;
+    assert_eq!(
+        run_after(
+            &base,
+            vec![append_tx],
+            roundtrip(&create_v2(rv, "a_idx", Ref::Committed(0)))
+        )
+        .await
+        .unwrap()
+        .version_id(),
+        rv + 2
+    );
+
+    // One assertion guards multiple initial segments.
+    let multi = tx(
+        rv,
+        "create_multi",
+        vec![
+            assert_absent("a_idx"),
+            add_seg(Uuid::new_v4(), "a_idx", Ref::Committed(0)),
+            add_seg(Uuid::new_v4(), "a_idx", Ref::Committed(1)),
+        ],
+    );
+    let base = test_commit_table(4, 2).await;
+    let ok = run_after(&base, vec![], multi.clone()).await.unwrap();
+    let ok_indices = read_manifest_indexes(
+        ok.state.storage.as_ref(),
+        ok.manifest_location(),
+        &ok.manifest,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_indices.len(), 2);
+    let base = test_commit_table(4, 2).await;
+    assert_already_exists_conflict(
+        run_after(&base, vec![create_local_v2(rv, "a_idx")], multi)
+            .await
+            .unwrap_err(),
+        "a_idx",
+    );
+
+    // Create followed by RemoveIndexSegment leaves the name absent at apply time.
+    let base = test_commit_table(4, 2).await;
+    let u1 = Uuid::new_v4();
+    let landed = run_after(
+        &base,
+        vec![
+            tx(rv, "create", vec![add_seg(u1, "a_idx", Ref::Committed(0))]),
+            tx(
+                rv + 1,
+                "remove",
+                vec![Action::RemoveIndexSegment(
+                    RemoveIndexSegment::try_new(u1, "a_idx").unwrap(),
+                )],
+            ),
+        ],
+        create_v2(rv, "a_idx", Ref::Committed(1)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(landed.version_id(), rv + 3);
+
+    // An index already present at read_version is rejected as InvalidInput, not a conflict.
+    let base = test_commit_table(4, 2).await;
+    let with_idx = commit_one(&base, create_v2(rv, "a_idx", Ref::Committed(0)))
+        .await
+        .unwrap();
+    let err = commit_one(
+        &with_idx,
+        tx(
+            with_idx.version_id(),
+            "assert",
+            vec![assert_absent("a_idx")],
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
 }

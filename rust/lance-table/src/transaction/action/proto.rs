@@ -211,10 +211,10 @@ mod tests {
     use crate::transaction::action::{
         AddBase, AddClustering, AddDataFile, AddField, AddFragment, AddFragmentParts,
         AddIndexSegment, AddIndexSegmentParts, AddOverlays, AdjustIndexCoverage,
-        AdjustIndexCoverageParts, AlterField, AssertCellsUnchanged, AssertUniqueKeys, ConfigUpdate,
-        DropField, DropIndex, RefreshRowVersionMetadata, RemoveFragment, RemoveIndexSegment,
-        ReserveFragmentIds, ReserveRowIds, ResetTable, RowSelection, SelectedRows, SetDeletionFile,
-        TombstoneFieldData, UpdateCompactedSsTables,
+        AdjustIndexCoverageParts, AlterField, AssertCellsUnchanged, AssertIndexAbsent,
+        AssertUniqueKeys, ConfigUpdate, DropField, DropIndex, RefreshRowVersionMetadata,
+        RemoveFragment, RemoveIndexSegment, ReserveFragmentIds, ReserveRowIds, ResetTable,
+        RowSelection, SelectedRows, SetDeletionFile, TombstoneFieldData, UpdateCompactedSsTables,
     };
     use arrow_schema::{DataType, Field as ArrowField};
     use chrono::DateTime;
@@ -404,6 +404,7 @@ mod tests {
                 )
                 .unwrap(),
             ),
+            Action::AssertIndexAbsent(AssertIndexAbsent::try_new("by_d").unwrap()),
             Action::ReserveFragmentIds(ReserveFragmentIds::new(4)),
             Action::ReserveRowIds(ReserveRowIds::new(40)),
             Action::ResetTable(ResetTable),
@@ -605,6 +606,11 @@ mod tests {
             covering_fields: Vec::new(),
         })),
     }, "AdjustIndexCoverage.name")]
+    #[case::assert_absent(pb_actions::Action {
+        action: Some(pb_actions::action::Action::AssertIndexAbsent(pb_actions::AssertIndexAbsent {
+            name: String::new(),
+        })),
+    }, "AssertIndexAbsent.name")]
     fn test_an_index_action_without_a_name_is_rejected(
         #[case] message: pb_actions::Action,
         #[case] expected: &str,
@@ -618,6 +624,34 @@ mod tests {
             error.to_string().contains(expected),
             "unexpected message: {error}"
         );
+    }
+
+    #[test]
+    fn test_assert_index_absent_wire_tag_fails_closed_for_older_decoders() {
+        #[derive(prost::Message)]
+        struct PreTag28Action {
+            #[prost(oneof = "PreTag28Kind", tags = "22")]
+            action: Option<PreTag28Kind>,
+        }
+
+        #[derive(prost::Oneof)]
+        enum PreTag28Kind {
+            #[prost(message, tag = "22")]
+            DropIndex(pb_actions::DropIndex),
+        }
+
+        let wire = pb_actions::Action::from(&Action::AssertIndexAbsent(
+            AssertIndexAbsent::try_new("by_a").unwrap(),
+        ));
+        let bytes = wire.encode_to_vec();
+        let (tag, _) = prost::encoding::decode_key(&mut bytes.as_slice()).unwrap();
+        assert_eq!(tag, 28);
+
+        let older = PreTag28Action::decode(bytes.as_slice()).unwrap();
+        assert!(older.action.is_none());
+
+        let error = Action::try_from(pb_actions::Action { action: None }).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
     }
 
     #[test]

@@ -282,7 +282,7 @@ impl ::prost::Name for UserStep {
 pub struct Action {
     #[prost(
         oneof = "action::Action",
-        tags = "1, 26, 3, 4, 25, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 27, 15, 16, 22, 23, 24, 17, 18, 20, 19, 21"
+        tags = "1, 26, 3, 4, 25, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 27, 15, 16, 22, 23, 24, 17, 18, 20, 19, 21, 28"
     )]
     pub action: ::core::option::Option<action::Action>,
 }
@@ -354,6 +354,8 @@ pub mod action {
         AssertUniqueKeys(super::AssertUniqueKeys),
         #[prost(message, tag = "21")]
         AssertCellsUnchanged(super::AssertCellsUnchanged),
+        #[prost(message, tag = "28")]
+        AssertIndexAbsent(super::AssertIndexAbsent),
     }
 }
 impl ::prost::Name for Action {
@@ -1360,6 +1362,31 @@ impl ::prost::Name for AssertCellsUnchanged {
     }
     fn type_url() -> ::prost::alloc::string::String {
         "/lance.transaction.AssertCellsUnchanged".into()
+    }
+}
+///
+/// An assertion (precondition), not a delta: no segment of the logical index
+/// `name` exists in the manifest state when this action applies.
+///
+/// Absence is checked at apply time, not across intervening history: an index
+/// created and removed before this action applies does not fail the assertion.
+/// `AddIndexSegment` merges segments sharing a name so disjoint extensions can
+/// commit concurrently; creating a new index precedes its initial segment(s)
+/// with this assertion to fail if a concurrent commit already left the name
+/// present. `name` must be non-empty and must not be `__lance_frag_reuse`.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AssertIndexAbsent {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+}
+impl ::prost::Name for AssertIndexAbsent {
+    const NAME: &'static str = "AssertIndexAbsent";
+    const PACKAGE: &'static str = "lance.transaction";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.transaction.AssertIndexAbsent".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.transaction.AssertIndexAbsent".into()
     }
 }
 ///
