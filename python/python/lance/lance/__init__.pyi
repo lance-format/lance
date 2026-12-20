@@ -1100,6 +1100,9 @@ class _Scanner:
     def execute_aggregate_split(
         self, split: list[tuple[int, int, int]]
     ) -> pa.RecordBatchReader: ...
+    def _read_page(
+        self, page_size: int, page_token: str | None = None
+    ) -> tuple[pa.RecordBatchReader, str | None]: ...
     def to_pyarrow(self, output_limit: int | None = None) -> pa.RecordBatchReader: ...
 
 class _Fragment:
