@@ -5366,14 +5366,21 @@ async fn budgeted_fts_compressed_phrase_retains_position_charge_across_blocked_s
         schema,
         stream::once(async move { Ok(batch) }),
     ));
-    InvertedIndexBuilder::new(InvertedIndexParams::default().with_position(true))
-        .update(stream, write_store.as_ref(), None)
-        .await?;
+    InvertedIndexBuilder::new(
+        InvertedIndexParams::default()
+            .with_position(true)
+            .num_workers(1),
+    )
+    .update(stream, write_store.as_ref(), None)
+    .await?;
 
-    // Rewrite `0_invert.lance` so `_compressed_position` uses FullZip + Zstd,
-    // forcing `whole_positions::try_read` to return `None` and exercising the
-    // Arrow fallback (`SharedPositionStream` owned copy).
-    let invert_path = posting_file_path(0);
+    // Rewrite the single partition's `*_invert.lance` so `_compressed_position` uses
+    // FullZip + Zstd, forcing `whole_positions::try_read` to return `None` and
+    // exercising the Arrow fallback (`SharedPositionStream` owned copy).
+    let built_idx = InvertedIndex::load(write_store.clone(), None, &LanceCache::no_cache()).await?;
+    assert_eq!(built_idx.partitions.len(), 1);
+    let invert_path = posting_file_path(built_idx.partitions[0].id());
+    drop(built_idx);
     let orig_reader = write_store.open_index_file(&invert_path).await?;
     let file_meta = orig_reader.schema().metadata.clone();
     let full_batch = orig_reader
