@@ -23,7 +23,7 @@ use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
 use lance_table::transaction::action::{Action, ApplyError, Footprint};
 use lance_table::transaction::{
     FragReuseUpdate, Operation, PreparedIndices, Transaction, canonicalize_non_reusable_field_ids,
-    validate_non_reusable_field_id_transition, validate_operation,
+    seal_manifest_after_migration, validate_operation,
 };
 use prost::Message;
 use uuid::Uuid;
@@ -38,7 +38,7 @@ use super::index::{
     finalize_index_coverage, index_usability, load_attempt_indices, validate_new_segments,
 };
 use super::lineage::load_attempt_lineage;
-use super::migration::{check_fragment_ids, fix_schema, migrate_manifest};
+use super::migration::migrate_manifest;
 use super::publish::{
     CommitOutcome, cleanup_transaction_file, new_transaction_file_name, put_transaction_file,
     verify_commit_outcome, write_manifest_file_for_transaction_with_barrier,
@@ -226,13 +226,7 @@ pub(super) async fn prepare_manifest_for_commit(
     manifest.version = version;
 
     migrate_manifest(dataset, manifest, recompute_stats).await?;
-
-    // Validate before the fragment-id check to preserve legacy migration
-    // diagnostics. Finalization repeats this at the manifest write boundary.
-    fix_schema(manifest)?;
-    validate_non_reusable_field_id_transition(&dataset.manifest, manifest, attempt_operation)?;
-    lance_table::format::storage_contract::check_manifest_storage_version_for_commit(manifest)?;
-    check_fragment_ids(manifest)?;
+    seal_manifest_after_migration(&dataset.manifest, manifest, attempt_operation)?;
 
     // Runs after the coverage derivation and can replace a fragment bitmap
     // while keeping its UUID, so anything it narrowed loses its position.
