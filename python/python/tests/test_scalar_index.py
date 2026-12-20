@@ -3538,6 +3538,276 @@ def test_fts_phrase_query(tmp_path):
     )
 
 
+# An index without positions answers a phrase query by confirming the
+# candidates of its conjunction on their text. These tests check it against an
+# index with positions on the same rows: same rows, same scores.
+PHRASE_FALLBACK_WORDS = (
+    "the a of quick brown fox foxes jumps jumping jumped over lazy dog dogs "
+    "river bank new york city Quick Brown"
+).split()
+PHRASE_FALLBACK_PHRASES = [
+    "quick brown fox",
+    "the quick brown foxes",
+    "jumped over the lazy dog",
+    "new york city",
+    "fox jumps",
+    "Brown Fox",
+]
+PHRASE_FALLBACK_QUERIES = {
+    "exact": ("quick brown fox", 0),
+    "two_terms": ("brown fox", 0),
+    "stemmed_with_stop_words": ("jumping over the lazy dogs", 0),
+    "three_terms": ("new york city", 0),
+    "single_term": ("dog", 0),
+    "only_stop_words": ("of the", 0),
+    "sloppy": ("fox brown", 2),
+    "sloppy_gap": ("quick fox", 1),
+    "sloppy_four_terms": ("quick brown fox jumps", 3),
+}
+PHRASE_FALLBACK_SEARCHES = {
+    "unlimited": {},
+    "limit_10": {"limit": 10},
+    "limit_100": {"limit": 100},
+    "offset": {"limit": 10, "offset": 5},
+    "prefilter": {"limit": 10, "filter": "id % 3 = 0", "prefilter": True},
+    "postfilter": {"limit": 10, "filter": "id % 3 = 0", "prefilter": False},
+}
+PHRASE_FALLBACK_LAYOUTS = {
+    "one_segment": ("one_segment", {}),
+    "unstemmed": (
+        "one_segment",
+        {"stem": False, "remove_stop_words": False, "lower_case": False},
+    ),
+    "two_segments": ("two_segments", {}),
+    "unindexed_fragment": ("unindexed_fragment", {}),
+    "deletions": ("deletions", {}),
+}
+
+
+def phrase_fallback_table(start, num_rows, seed):
+    rng = random.Random(seed)
+    texts = []
+    for _ in range(num_rows):
+        words = rng.choices(PHRASE_FALLBACK_WORDS, k=rng.randint(3, 14))
+        if rng.random() < 0.3:
+            at = rng.randint(0, len(words))
+            phrase = rng.choice(PHRASE_FALLBACK_PHRASES).split()
+            words = [*words[:at], *phrase, *words[at:]]
+        texts.append(" ".join(words))
+    texts[::97] = [None if row % 2 else "" for row in range(len(texts[::97]))]
+    return pa.table({"id": range(start, start + num_rows), "text": texts})
+
+
+def build_phrase_fallback_dataset(path, layout, params, with_position):
+    ds = lance.write_dataset(
+        phrase_fallback_table(0, 1200, 0), path, max_rows_per_file=400
+    )
+    ds.create_scalar_index("text", "INVERTED", with_position=with_position, **params)
+    if layout == "one_segment":
+        return ds
+    ds = lance.write_dataset(phrase_fallback_table(1200, 400, 1), path, mode="append")
+    if layout == "two_segments":
+        ds.optimize.optimize_indices(num_indices_to_merge=0)
+        assert ds.stats.index_stats("text_idx")["num_indices"] == 2
+    if layout == "deletions":
+        ds.delete("id % 5 = 0")
+    return ds
+
+
+@pytest.fixture(scope="module")
+def phrase_fallback_datasets(tmp_path_factory):
+    root = tmp_path_factory.mktemp("phrase_fallback")
+    datasets = {}
+    for name, (layout, params) in PHRASE_FALLBACK_LAYOUTS.items():
+        datasets[name] = tuple(
+            build_phrase_fallback_dataset(
+                root / f"{name}_{with_position}", layout, params, with_position
+            )
+            for with_position in (True, False)
+        )
+    return datasets
+
+
+def scored_rows(ds, query, **search):
+    rows = ds.to_table(columns=["id", "_score"], full_text_query=query, **search)
+    return sorted(zip(rows["id"].to_pylist(), rows["_score"].to_pylist()))
+
+
+def assert_same_phrase_hits(positioned, unpositioned, query, **search):
+    expected = scored_rows(positioned, query, **search)
+    actual = scored_rows(unpositioned, query, **search)
+    if "limit" not in search:
+        assert actual == expected
+        return
+    # Without stable row ids, a bounded search may cut the rows tied at its
+    # boundary scores either way, so those rows only have to be matches.
+    window_search = dict(search)
+    if not search.get("prefilter", True):
+        del window_search["filter"], window_search["prefilter"]
+    window = [score for _, score in scored_rows(positioned, query, **window_search)]
+    edges = {min(window), max(window)} if window else set()
+    assert [hit for hit in actual if hit[1] not in edges] == [
+        hit for hit in expected if hit[1] not in edges
+    ]
+    unbounded = {k: v for k, v in search.items() if k not in ("limit", "offset")}
+    assert set(actual) <= set(scored_rows(positioned, query, **unbounded))
+    if search.get("prefilter", True):
+        assert len(actual) == len(expected)
+
+
+def phrase_text_rechecks(ds, query, **search):
+    plan = ds.scanner(
+        columns=["id", "_score"], full_text_query=query, **search
+    ).analyze_plan()
+    # Counts print as "512" or, from a thousand, as "2.01 K".
+    counts = re.findall(r"phrase_text_rechecks=([\d.]+) ?([KM]?)", plan)
+    scales = {"": 1, "K": 1e3, "M": 1e6}
+    return sum(float(value) * scales[scale] for value, scale in counts)
+
+
+@pytest.mark.parametrize("query_name", PHRASE_FALLBACK_QUERIES)
+@pytest.mark.parametrize("layout", PHRASE_FALLBACK_LAYOUTS)
+def test_phrase_without_positions_matches_positions(
+    phrase_fallback_datasets, layout, query_name
+):
+    positioned, unpositioned = phrase_fallback_datasets[layout]
+    text, slop = PHRASE_FALLBACK_QUERIES[query_name]
+    query = PhraseQuery(text, "text", slop=slop)
+    for search in PHRASE_FALLBACK_SEARCHES.values():
+        assert_same_phrase_hits(positioned, unpositioned, query, **search)
+    if query_name == "exact":
+        assert phrase_text_rechecks(positioned, query) == 0
+        assert phrase_text_rechecks(unpositioned, query) > 0
+
+
+def test_phrase_without_positions_top_k_reads_past_first_batch(tmp_path):
+    # Two thousand short rows hold both terms out of order and outscore every
+    # row with the phrase, so the top 10 are confirmed only after the walk has
+    # widened its search several times. Later phrase rows are shorter and score
+    # higher, so confirming in row order would return the wrong ten.
+    texts = ["fox and brown" if row % 2 else "fox brown" for row in range(2000)]
+    filler = "river bank money city".split()
+    for phrase_row in range(40):
+        texts += [" ".join(filler[: 1 + row % 4]) for row in range(24)]
+        texts.append(" ".join(["brown fox", *filler * (1 + (39 - phrase_row) // 4)]))
+    table = pa.table({"id": range(len(texts)), "text": texts})
+    query = PhraseQuery("brown fox", "text")
+    datasets = []
+    for with_position in (True, False):
+        ds = lance.write_dataset(table, tmp_path / str(with_position))
+        ds.create_scalar_index("text", "INVERTED", with_position=with_position)
+        datasets.append(ds)
+    positioned, unpositioned = datasets
+    for limit in (1, 10, 39, 40, 41):
+        assert_same_phrase_hits(positioned, unpositioned, query, limit=limit)
+    assert_same_phrase_hits(positioned, unpositioned, query)
+    assert len(scored_rows(positioned, query, limit=10)) == 10
+    assert phrase_text_rechecks(unpositioned, query, limit=10) > 2000
+
+
+@pytest.mark.parametrize("stable_row_ids", [False, True])
+@pytest.mark.parametrize("num_tied", [30, 300])
+def test_phrase_without_positions_ties_at_cutoff(tmp_path, stable_row_ids, num_tied):
+    # Every phrase row has the same score, so the cutoff falls inside a tie.
+    texts = []
+    for _ in range(num_tied):
+        texts += ["quick brown fox", "fox quick brown", "brown quick fox"]
+    table = pa.table({"id": range(len(texts)), "text": texts})
+    query = PhraseQuery("quick brown fox", "text")
+    datasets = []
+    for with_position in (True, False):
+        ds = lance.write_dataset(
+            table,
+            tmp_path / str(with_position),
+            max_rows_per_file=100,
+            enable_stable_row_ids=stable_row_ids,
+        )
+        ds.create_scalar_index("text", "INVERTED", with_position=with_position)
+        datasets.append(ds)
+    positioned, unpositioned = datasets
+    for limit in (10, num_tied - 1, None):
+        if stable_row_ids or limit is None:
+            # Stable row ids order a tie at the cutoff by row id.
+            expected = scored_rows(positioned, query, limit=limit)
+            assert scored_rows(unpositioned, query, limit=limit) == expected
+        else:
+            assert_same_phrase_hits(positioned, unpositioned, query, limit=limit)
+
+
+def test_phrase_without_positions_code_analyzer(tmp_path):
+    rng = random.Random(0)
+    names = ["new_value", "new_table", "load_dataset", "make_data", "getUserName"]
+    texts = [" ".join(rng.choices(names, k=4)) for _ in range(1000)]
+    for row in range(0, 1000, 37):
+        texts[row] += " new_dataset get_user_name"
+    table = pa.table({"id": range(1000), "code": texts})
+    datasets = []
+    for with_position in (True, False):
+        ds = lance.write_dataset(table, tmp_path / str(with_position))
+        ds.create_scalar_index(
+            "code",
+            "INVERTED",
+            analyzer="code",
+            split_identifiers=True,
+            preserve_original=True,
+            with_position=with_position,
+        )
+        datasets.append(ds)
+    positioned, unpositioned = datasets
+    for text in ["new_dataset", "user name", "load_dataset make_data", "getUserName"]:
+        query = PhraseQuery(text, "code")
+        assert_same_phrase_hits(positioned, unpositioned, query, limit=10)
+        assert_same_phrase_hits(positioned, unpositioned, query)
+
+
+def test_phrase_without_positions_warns_once(tmp_path, capfd):
+    message = "has no positions: the phrase query is answered"
+    data = phrase_fallback_table(0, 300, 0)
+    query = PhraseQuery("quick brown fox", "text")
+    ds = lance.write_dataset(data, tmp_path / "positions", max_rows_per_file=100)
+    ds.create_scalar_index("text", "INVERTED", with_position=True)
+    ds.to_table(full_text_query=query, limit=10)
+    assert message not in capfd.readouterr().err
+
+    ds = lance.write_dataset(data, tmp_path / "no_positions", max_rows_per_file=100)
+    ds.create_scalar_index("text", "INVERTED", with_position=False)
+    ds = lance.write_dataset(
+        phrase_fallback_table(300, 100, 1), tmp_path / "no_positions", mode="append"
+    )
+    ds.optimize.optimize_indices(num_indices_to_merge=0)
+    ds.to_table(full_text_query=query, limit=10)
+    assert capfd.readouterr().err.count(message) == 1
+
+
+def test_phrase_without_positions_keeps_errors(tmp_path):
+    data = pa.table({"text": ["quick brown fox", "brown fox", "quick fox"]})
+    ds = lance.write_dataset(data, tmp_path / "simple")
+    ds.create_scalar_index("text", "INVERTED", with_position=False)
+    compound = "a phrase query inside a Boolean or Boost query needs positions"
+    for query in [
+        BooleanQuery(
+            [
+                (Occur.MUST, PhraseQuery("brown fox", "text")),
+                (Occur.SHOULD, MatchQuery("quick", "text")),
+            ]
+        ),
+        BoostQuery(
+            PhraseQuery("brown fox", "text"),
+            MatchQuery("quick", "text"),
+            negative_boost=0.5,
+        ),
+    ]:
+        with pytest.raises(ValueError, match=compound):
+            ds.to_table(full_text_query=query)
+
+    ds = lance.write_dataset(data, tmp_path / "ngram")
+    ds.create_scalar_index(
+        "text", "INVERTED", base_tokenizer="ngram", with_position=False
+    )
+    with pytest.raises(ValueError, match="has no positions"):
+        ds.to_table(full_text_query=PhraseQuery("brown fox", "text"))
+
+
 def test_fts_boost_query(tmp_path):
     data = pa.table(
         {

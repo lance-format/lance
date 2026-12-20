@@ -5854,11 +5854,12 @@ async fn test_fts_9058_phrase_corpus(
     #[case] candidate_ids: &[i32],
     #[values(0, 1, 2)] indexed_fragments: usize,
     #[values(false, true)] stable_row_ids: bool,
+    #[values(false, true)] with_position: bool,
 ) {
     let mut dataset = phrase_dataset(
         &phrase_corpus_fragments(),
         indexed_fragments,
-        true,
+        with_position,
         stable_row_ids,
     )
     .await;
@@ -5874,7 +5875,7 @@ async fn test_fts_9058_phrase_corpus(
                 create_fragmented_fts_index_with_groups(
                     &mut dataset,
                     "text",
-                    true,
+                    with_position,
                     vec![fragment_ids],
                 )
                 .await;
@@ -5893,7 +5894,9 @@ async fn test_fts_9058_phrase_corpus(
         }
     }
     assert_restricted_oracle(
-        &format!("9058-phrase-{domain:?}-indexed-{indexed_fragments}.json"),
+        &format!(
+            "9058-phrase-{domain:?}-indexed-{indexed_fragments}-positions-{with_position}.json"
+        ),
         &PHRASE_CORPUS,
         raw_phrase_oracle(&PHRASE_CORPUS, "alpha beta"),
         domain,
@@ -5923,8 +5926,10 @@ async fn test_fts_9058_phrase_deletions_corpus_scores(
     #[case] domain: RestrictedMatchDomain,
     #[case] candidate_ids: &[i32],
     #[values(false, true)] stable_row_ids: bool,
+    #[values(false, true)] with_position: bool,
 ) {
-    let mut dataset = phrase_dataset(&phrase_corpus_fragments(), 1, true, stable_row_ids).await;
+    let mut dataset =
+        phrase_dataset(&phrase_corpus_fragments(), 1, with_position, stable_row_ids).await;
     dataset.delete("id = 1 OR id = 5").await.unwrap();
     let fragments = dataset.get_fragments();
     assert_eq!(fragments.len(), 3);
@@ -5959,7 +5964,9 @@ async fn test_fts_9058_phrase_deletions_corpus_scores(
         .filter(|(id, _)| *id != 5)
         .collect();
     assert_restricted_oracle(
-        &format!("9058-phrase-deletions-{domain:?}-stable-{stable_row_ids}.json"),
+        &format!(
+            "9058-phrase-deletions-{domain:?}-stable-{stable_row_ids}-positions-{with_position}.json"
+        ),
         &corpus,
         raw_phrase_oracle(&corpus, "alpha beta"),
         domain,
@@ -5969,8 +5976,9 @@ async fn test_fts_9058_phrase_deletions_corpus_scores(
 }
 
 #[tokio::test]
-async fn test_fts_9058_phrase_corpus_requires_positions() {
+async fn test_fts_9058_phrase_corpus_without_positions() {
     let dataset = phrase_dataset(&phrase_corpus_fragments(), 1, false, false).await;
+    // The indexed fragment's candidates are confirmed on their text.
     let observation = restricted_fts_observation(
         &dataset,
         RestrictedMatchDomain::Unrestricted,
@@ -5979,12 +5987,11 @@ async fn test_fts_9058_phrase_corpus_requires_positions() {
         phrase_corpus_query(),
     )
     .await;
-    let error = observation.rows.unwrap_err();
-    assert!(
-        error.contains("position is not found but required for phrase queries"),
-        "{error}"
+    assert_restricted_match_membership(
+        "9058-phrase-without-positions-unrestricted",
+        &[0, 1, 5, 8],
+        &[observation],
     );
-    // Only the indexed fragments need positions.
     let observation = restricted_fts_observation(
         &dataset,
         RestrictedMatchDomain::Fragments(&[2]),
@@ -5994,7 +6001,7 @@ async fn test_fts_9058_phrase_corpus_requires_positions() {
     )
     .await;
     assert_restricted_match_membership("9058-phrase-without-positions", &[8], &[observation]);
-    // Like Match, a zero limit returns no rows, before positions are checked.
+    // Like Match, a zero limit returns no rows.
     let observation = restricted_fts_observation(
         &dataset,
         RestrictedMatchDomain::Unrestricted,
@@ -6907,7 +6914,8 @@ async fn test_fts_index<
     // for non-phrasal query, the order of the tokens doesn't matter
     // so there should be 4 documents that contain "database" or "lance"
 
-    // we built the index without position, so the phrase query will not work
+    // we built the index without position, so the phrase query reads the
+    // candidates' text and finds the rows the positional index finds below
     let result = ds
         .scan()
         .project(&["id"])
@@ -6918,9 +6926,11 @@ async fn test_fts_index<
         )
         .unwrap()
         .try_into_batch()
-        .await;
-    let err = result.unwrap_err().to_string();
-    assert!(err.contains("position is not found but required for phrase queries, try recreating the index with position"),"{}",err);
+        .await
+        .unwrap();
+    let mut ids = result["id"].as_primitive::<UInt64Type>().values().to_vec();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![0, 1, 7], "{:?}", result);
 
     // recreate the index with position
     let ds =
@@ -7410,7 +7420,8 @@ async fn test_fts_phrase_query() {
     full_text_count += 1;
     doc_array.push("position for phrase query".to_owned());
 
-    // 1) Build index without positions and assert phrase query errors
+    // 1) Build index without positions; the phrase query confirms its
+    //    candidates on their text
     let params_no_pos = InvertedIndexParams::default().with_position(false);
     let doc_col: Arc<dyn Array> = Arc::new(GenericStringArray::<i32>::from(doc_array.clone()));
     let ids = UInt64Array::from_iter_values(0..doc_col.len() as u64);
@@ -7431,20 +7442,23 @@ async fn test_fts_phrase_query() {
         .await
         .unwrap();
 
-    let err = dataset
-        .scan()
-        .project(&["id"])
-        .unwrap()
-        .full_text_search(FullTextSearchQuery::new_query(
-            PhraseQuery::new("lance search".to_owned()).into(),
-        ))
-        .unwrap()
-        .try_into_batch()
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("position is not found but required for phrase queries, try recreating the index with position"), "{}", err);
-    assert!(err.starts_with("Invalid user input: "), "{}", err);
+    for (phrase, expected) in [
+        ("lance search", lance_search_count),
+        ("full text", full_text_count),
+    ] {
+        let result = dataset
+            .scan()
+            .project(&["id"])
+            .unwrap()
+            .full_text_search(FullTextSearchQuery::new_query(
+                PhraseQuery::new(phrase.to_owned()).into(),
+            ))
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(result.num_rows(), expected, "{phrase}");
+    }
 
     // 2) Recreate index with positions and assert phrase query works
     let params_with_pos = InvertedIndexParams::default().with_position(true);
@@ -7504,6 +7518,121 @@ async fn test_fts_phrase_query() {
         .await
         .unwrap();
     assert_eq!(result.num_rows(), 0);
+}
+
+/// A top-k phrase search without positions confirms candidates in score order
+/// and stops at the k-th match. Here 1,500 short rows hold the phrase's terms
+/// out of order and outscore every phrase row, so the search widens and reads
+/// past its first text batch; later phrase rows are shorter and score higher,
+/// so the first phrase rows in row order are not the top k; and the index keeps
+/// stop words and plurals, which default tokenizer parameters drop or stem.
+#[rstest]
+#[case::top_1(Some(1))]
+#[case::top_10(Some(10))]
+#[case::tied_cutoff(Some(30))]
+#[case::all_matches(Some(40))]
+#[case::unlimited(None)]
+#[tokio::test]
+async fn test_fts_phrase_without_positions_top_k(#[case] limit: Option<i64>) {
+    let filler = ["river", "bank", "money", "city"];
+    let mut texts = (0..1500)
+        .map(|row| {
+            if row % 2 == 0 {
+                "foxes the brown".to_owned()
+            } else {
+                "brown foxes the".to_owned()
+            }
+        })
+        .collect::<Vec<_>>();
+    for phrase_row in 0..40 {
+        texts.extend((0..12).map(|row| filler[..1 + row % 4].join(" ")));
+        let padding = filler.repeat(1 + (39 - phrase_row) / 4).join(" ");
+        texts.push(format!("the brown foxes {padding}"));
+    }
+    let ids = (0..texts.len() as u64).collect::<Vec<_>>();
+    let batch = arrow_array::record_batch!(("id", UInt64, ids), ("text", Utf8, texts)).unwrap();
+    let query =
+        FullTextSearchQuery::new_query(PhraseQuery::new("the brown foxes".to_owned()).into());
+    let mut rows = Vec::with_capacity(2);
+    for with_position in [true, false] {
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            &format!("memory://phrase_positions_{with_position}"),
+            Some(WriteParams {
+                max_rows_per_file: 1000,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let params = InvertedIndexParams::default()
+            .with_position(with_position)
+            .stem(false)
+            .remove_stop_words(false);
+        dataset
+            .create_index(&["text"], IndexType::Inverted, None, &params, true)
+            .await
+            .unwrap();
+        let mut scanner = dataset.scan();
+        scanner
+            .project(&["id"])
+            .unwrap()
+            .full_text_search(query.clone())
+            .unwrap()
+            .limit(limit, None)
+            .unwrap();
+        let result = scanner.try_into_batch().await.unwrap();
+        let ids = result["id"].as_primitive::<UInt64Type>().values();
+        let scores = result[SCORE_COL].as_primitive::<Float32Type>().values();
+        let mut found = ids
+            .iter()
+            .copied()
+            .zip(scores.iter().copied())
+            .collect::<Vec<_>>();
+        found.sort_by_key(|(id, _)| *id);
+        rows.push(found);
+        if !with_position && limit == Some(10) {
+            let plan = scanner.analyze_plan().await.unwrap();
+            // Counts print as "512" or, from a thousand, as "1.51 K".
+            let rechecks = plan
+                .split("phrase_text_rechecks=")
+                .skip(1)
+                .map(|rest| {
+                    let count = rest.split([',', ']']).next().unwrap().trim();
+                    match count.strip_suffix('K') {
+                        Some(thousands) => thousands.trim().parse::<f64>().unwrap() * 1e3,
+                        None => count.parse::<f64>().unwrap(),
+                    }
+                })
+                .sum::<f64>();
+            assert!(rechecks > 1500.0, "{plan}");
+        }
+    }
+    let [positioned, unpositioned] = &rows[..] else {
+        unreachable!()
+    };
+    assert_eq!(positioned.len(), limit.map_or(40, |limit| limit as usize));
+    assert_eq!(unpositioned.len(), positioned.len());
+    // Rows tied at the last score may be cut either way without stable row
+    // ids; every row returned must still be a phrase row with its score.
+    let cut = positioned
+        .iter()
+        .map(|(_, score)| *score)
+        .fold(f32::INFINITY, f32::min);
+    let above_cut = |rows: &[(u64, f32)]| {
+        rows.iter()
+            .filter(|(_, score)| *score > cut)
+            .copied()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(above_cut(unpositioned), above_cut(positioned));
+    let is_phrase_row = |id: u64| id >= 1500 && (id - 1500) % 13 == 12;
+    assert!(
+        unpositioned
+            .iter()
+            .all(|(id, score)| *score > cut || (*score == cut && is_phrase_row(*id))),
+        "{unpositioned:?}"
+    );
 }
 
 async fn open_dataset_with_fresh_session(uri: &str) -> Dataset {

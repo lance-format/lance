@@ -21,6 +21,7 @@ pub(crate) mod matches;
 #[cfg(test)]
 mod partition_scope_tests;
 mod phrase;
+mod phrase_text;
 mod query_tokens;
 pub(crate) use query_tokens::default_text_tokenizer;
 pub(crate) mod search_after;

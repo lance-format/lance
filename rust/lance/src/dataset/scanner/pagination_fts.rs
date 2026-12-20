@@ -405,10 +405,9 @@ impl Scanner {
         if is_phrase {
             let details = load_segment_details(&self.dataset, column, &segments).await?;
             if !details.with_position {
-                return Err(Error::invalid_input(
-                    "position is not found but required for phrase queries, try recreating the index with position"
-                        .to_string(),
-                ));
+                // The indexed search-after cannot confirm a phrase on text; the
+                // general path pages the exact phrase plan in the same order.
+                return Ok(None);
             }
         }
 
@@ -1839,53 +1838,75 @@ mod tests {
         assert_eq!(extract_id_addr_score(&batches), oracle);
     }
 
+    /// Pages of a phrase on an index without positions follow the positional
+    /// index's order, ties included.
     #[tokio::test]
-    async fn test_fts_pagination_phrase_without_positions_fails() {
+    async fn test_fts_pagination_phrase_without_positions() {
         init_mock_clock();
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int32, false),
             Field::new("text", DataType::Utf8, false),
         ]));
-        let batch = RecordBatch::try_new(
-            schema.clone(),
-            vec![
-                Arc::new(Int32Array::from(vec![0, 1, 2])),
-                Arc::new(StringArray::from(vec![
-                    "quick brown fox",
-                    "quick fox",
-                    "brown fox",
-                ])),
-            ],
-        )
-        .unwrap();
-        let mut ds = Dataset::write(
-            RecordBatchIterator::new(vec![Ok(batch)], schema),
-            "memory://fts_pagination_no_pos",
-            None,
-        )
-        .await
-        .unwrap();
-        ds.create_index(
-            &["text"],
-            IndexType::Inverted,
-            None,
-            &InvertedIndexParams::default().with_position(false),
-            false,
-        )
-        .await
-        .unwrap();
-        let ds = Arc::new(ds);
-        let mut scan = ds.scan();
-        scan.full_text_search(FullTextSearchQuery::new_query(FtsQuery::Phrase(
+        let texts = [
+            "quick brown fox",
+            "quick fox",
+            "brown fox",
+            "quick brown",
+            "brown quick fox",
+            "a quick brown dog",
+            "quick brown fox",
+            "the quick brown",
+        ];
+        let mut datasets = Vec::with_capacity(2);
+        for with_position in [true, false] {
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from_iter_values(0..texts.len() as i32)),
+                    Arc::new(StringArray::from(texts.to_vec())),
+                ],
+            )
+            .unwrap();
+            let mut ds = Dataset::write(
+                RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
+                &format!("memory://fts_pagination_positions_{with_position}"),
+                None,
+            )
+            .await
+            .unwrap();
+            ds.create_index(
+                &["text"],
+                IndexType::Inverted,
+                None,
+                &InvertedIndexParams::default().with_position(with_position),
+                false,
+            )
+            .await
+            .unwrap();
+            datasets.push(Arc::new(ds));
+        }
+        let query = FullTextSearchQuery::new_query(FtsQuery::Phrase(
             PhraseQuery::new("quick brown".to_owned()).with_column(Some("text".to_owned())),
-        )))
-        .unwrap()
-        .paginate(PageRequest::new(NonZeroUsize::new(2).unwrap()));
-        assert!(matches!(
-            scan.try_into_stream_with_metadata(MetadataRequest::new())
-                .await,
-            Err(MetadataExecutionError::Execution(_))
         ));
+        let oracle = collect_fts_oracle(&datasets[0], |s| {
+            s.full_text_search(query.clone()).unwrap();
+        })
+        .await;
+        assert_eq!(oracle.len(), 5);
+        let (batches, _, _) = collect_fts_pages(
+            &datasets[1],
+            2,
+            |s| {
+                s.full_text_search(query.clone())
+                    .unwrap()
+                    .with_row_address();
+            },
+            None,
+            None,
+            TrackTotalHits::Off,
+        )
+        .await;
+        assert_eq!(extract_id_addr_score(&batches), oracle);
     }
 
     #[tokio::test]

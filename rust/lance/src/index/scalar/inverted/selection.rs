@@ -4,7 +4,6 @@
 use std::sync::Arc;
 
 use lance_index::IndexCriteria;
-use lance_index::pbold::InvertedIndexDetails;
 use lance_index::scalar::inverted::{
     DocumentGranularity, InvertedIndexParams, is_inverted_details_type,
 };
@@ -27,7 +26,6 @@ use crate::{Dataset, Error, Result};
 pub(crate) struct ResolvedFtsIndex {
     pub field: ResolvedFtsField,
     pub segments: Arc<[IndexMetadata]>,
-    pub details: InvertedIndexDetails,
 }
 
 impl ResolvedFtsIndex {
@@ -123,7 +121,6 @@ pub(crate) async fn resolve_named_fts_index(
     Ok(ResolvedFtsIndex {
         field,
         segments: segments.into(),
-        details,
     })
 }
 
@@ -222,7 +219,7 @@ pub(crate) async fn load_fts_tokenizer_params(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lance_index::pbold::BTreeIndexDetails;
+    use lance_index::pbold::{BTreeIndexDetails, InvertedIndexDetails};
     use lance_index::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION;
     use roaring::RoaringBitmap;
     use uuid::Uuid;

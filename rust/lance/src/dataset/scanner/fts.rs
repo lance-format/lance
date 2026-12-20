@@ -183,6 +183,16 @@ pub(super) async fn load_physical_fts_details(
     normalize_inverted_details(segment, details)
 }
 
+/// The compound scorer confirms phrase positions while it iterates postings,
+/// so a phrase leaf it plans cannot fall back to reading text.
+fn compound_phrase_needs_positions(column: &str) -> Error {
+    Error::invalid_input(format!(
+        "a phrase query inside a Boolean or Boost query needs positions, but the FTS index on \
+         column '{column}' has none; recreate the index with with_position=True, or run the \
+         phrase query on its own"
+    ))
+}
+
 fn supports_compound_scorer(query: &FtsQuery) -> bool {
     fn supports_shape(query: &FtsQuery) -> bool {
         match query {
@@ -1428,7 +1438,8 @@ impl Scanner {
         let segment_groups = futures::future::try_join_all(columns.into_iter().map(|column| {
             let phrase_columns = &phrase_columns;
             async move {
-                let index = self.fts_index_metadata(&column, document_granularity)
+                let index = self
+                    .fts_index_metadata(&column, document_granularity)
                     .await?;
                 let Some(index) = index else {
                     return Ok(None);
@@ -1458,8 +1469,7 @@ impl Scanner {
                     && has_bounded_query_local_residual_rows(&unindexed_fragments);
                 if !unindexed_fragments.is_empty()
                     && (!self.fast_search || unindexed_fragments.len() == target_fragments.len())
-                    && !(has_bounded_residual
-                        && unindexed_fragments.len() < target_fragments.len())
+                    && !(has_bounded_residual && unindexed_fragments.len() < target_fragments.len())
                 {
                     // Flat and posting-backed leaves do not share a document
                     // domain, so preserve the exact fallback for partial index
@@ -1471,15 +1481,14 @@ impl Scanner {
                 }
                 let segments = match overlay_plan {
                     FtsOverlayPlan::Unchanged(Some(segments)) => segments,
-                    FtsOverlayPlan::Unchanged(None) => {
-                        self.fts_segments(&column, document_granularity)
-                            .await?
-                            .ok_or_else(|| {
-                                Error::invalid_input(format!(
-                                    "No Inverted index found for column {column}"
-                                ))
-                            })?
-                    }
+                    FtsOverlayPlan::Unchanged(None) => self
+                        .fts_segments(&column, document_granularity)
+                        .await?
+                        .ok_or_else(|| {
+                            Error::invalid_input(format!(
+                                "No Inverted index found for column {column}"
+                            ))
+                        })?,
                     FtsOverlayPlan::RowLevel { .. } | FtsOverlayPlan::FullScan => return Ok(None),
                 };
                 if has_bounded_residual && !unindexed_fragments.is_empty() {
@@ -1501,19 +1510,15 @@ impl Scanner {
                 }
 
                 if cross_column {
-                    let details = futures::future::try_join_all(
-                        segments.iter().map(|segment| {
+                    let details =
+                        futures::future::try_join_all(segments.iter().map(|segment| {
                             load_physical_fts_details(&self.dataset, &column, segment)
-                        }),
-                    )
-                    .await?;
+                        }))
+                        .await?;
                     if phrase_columns.contains(&column)
                         && details.iter().any(|details| !details.with_position)
                     {
-                        return Err(Error::invalid_input(
-                            "position is not found but required for phrase queries, try recreating the index with position"
-                                .to_string(),
-                        ));
+                        return Err(compound_phrase_needs_positions(&column));
                     }
                     let all_modern = details.iter().all(|details| {
                         matches!(
@@ -1527,10 +1532,7 @@ impl Scanner {
                 } else if phrase_columns.contains(&column) {
                     let details = load_segment_details(&self.dataset, &column, &segments).await?;
                     if !details.with_position {
-                        return Err(Error::invalid_input(
-                            "position is not found but required for phrase queries, try recreating the index with position"
-                                .to_string(),
-                        ));
+                        return Err(compound_phrase_needs_positions(&column));
                     }
                 }
 
@@ -1994,12 +1996,6 @@ impl Scanner {
                             ))
                         })?,
                 };
-                let details = load_segment_details(&self.dataset, &column, &segments).await?;
-                if !details.with_position {
-                    return Err(Error::invalid_input("position is not found but required for phrase queries, try recreating the index with position"
-                        .to_string()));
-                }
-
                 let has_flat_path = !self.fast_search
                     && (!unindexed_fragments.is_empty() || !stale_rows.is_empty());
                 let shared_scorer = (has_flat_path && document_granularity.is_list_element())
@@ -2174,11 +2170,6 @@ impl Scanner {
                     Some(INVERTED_INDEX_VERSION_V2 | INVERTED_INDEX_VERSION_V3)
                 )
             }) {
-                return Ok(None);
-            }
-            // An index without positions cannot run an indexed phrase. Its phrase planner
-            // keeps reporting that, or scans a selection of unindexed fragments only.
-            if phrase.is_some() && details.iter().any(|details| !details.with_position) {
                 return Ok(None);
             }
             (corpus_fragments, Some(segments))

@@ -608,35 +608,19 @@ async fn named_fts_scanner_rejects_name_without_fts() {
     assert!(error.to_string().contains("index_name"), "{error}");
 }
 
-#[rstest]
-#[case::non_fts(false, "not an FTS index")]
-#[case::no_positions(true, "positions")]
 #[tokio::test]
-async fn named_fts_scanner_rejects_incompatible_index(#[case] is_fts: bool, #[case] message: &str) {
+async fn named_fts_scanner_rejects_incompatible_index() {
     let mut dataset = named_fts_dataset(6).await;
-    if is_fts {
-        dataset
-            .create_index(
-                &["text"],
-                IndexType::Inverted,
-                Some("incompatible_idx".into()),
-                &InvertedIndexParams::default().with_position(false),
-                false,
-            )
-            .await
-            .unwrap();
-    } else {
-        dataset
-            .create_index(
-                &["text"],
-                IndexType::NGram,
-                Some("incompatible_idx".into()),
-                &lance_index::scalar::ScalarIndexParams::default(),
-                false,
-            )
-            .await
-            .unwrap();
-    }
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::NGram,
+            Some("incompatible_idx".into()),
+            &lance_index::scalar::ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
     let mut scanner = dataset.scan();
     scanner.with_fts_index_name("incompatible_idx").unwrap();
     scanner
@@ -652,7 +636,54 @@ async fn named_fts_scanner_rejects_incompatible_index(#[case] is_fts: bool, #[ca
         "{error}"
     );
     assert!(error.to_string().contains("incompatible_idx"), "{error}");
-    assert!(error.to_string().contains(message), "{error}");
+    assert!(error.to_string().contains("not an FTS index"), "{error}");
+}
+
+/// A named index without positions answers a phrase query by confirming its
+/// candidates on the text, with the rows of an index that has positions.
+#[tokio::test]
+async fn named_fts_scanner_answers_phrase_without_positions() {
+    let mut dataset = named_fts_dataset(6).await;
+    let params = InvertedIndexParams::default()
+        .with_position(false)
+        .stem(false)
+        .remove_stop_words(false);
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            Some("unpositioned_idx".into()),
+            &params,
+            false,
+        )
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for name in ["simple_idx", "unpositioned_idx"] {
+        let mut scanner = dataset.scan();
+        scanner.with_fts_index_name(name).unwrap();
+        scanner
+            .full_text_search(FullTextSearchQuery::new_query(
+                PhraseQuery::new("hello world".into()).into(),
+            ))
+            .unwrap();
+        scanner.project(&["id"]).unwrap();
+        let batch = scanner.try_into_batch().await.unwrap();
+        let ids = batch["id"].as_primitive::<Int32Type>().values();
+        let scores = batch["_score"].as_primitive::<Float32Type>().values();
+        let mut found = ids
+            .iter()
+            .copied()
+            .zip(scores.iter().copied())
+            .collect::<Vec<_>>();
+        found.sort_by_key(|(id, _)| *id);
+        rows.push(found);
+    }
+    assert_eq!(
+        rows[0].iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![0, 3]
+    );
+    assert_eq!(rows[1], rows[0]);
 }
 
 #[tokio::test]

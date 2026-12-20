@@ -11,7 +11,7 @@ use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
-use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion_physical_expr::{Distribution, EquivalenceProperties, Partitioning, PhysicalExpr};
@@ -25,6 +25,7 @@ use crate::Dataset;
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::utils::{PreFilterMasks, build_prefilter};
 use lance_index::prefilter::PreFilter;
+use lance_index::scalar::inverted::document_tokenizer::DocType;
 use lance_index::scalar::inverted::query::{
     FtsSearchParams, Operator, PhraseQuery, try_collect_query_tokens,
 };
@@ -37,6 +38,7 @@ use uuid::Uuid;
 
 use super::corpus::SharedFtsScorer;
 use super::matches::{PreparedMatch, native_scored_documents_batch, native_search_error};
+use super::phrase_text::PhraseTextSearch;
 use super::query_tokens::{TokenizedQuery, fmt_tokenized_query, record_tokenized_query};
 use super::segments::{
     cutoff_may_be_tied, cutoff_tie_unresolved, fts_completes_cutoff_ties,
@@ -667,6 +669,28 @@ impl ExecutionPlan for PhraseQueryExec {
             let mut tokenizer = first_index.tokenizer();
             let tokens = try_collect_query_tokens(&query.terms, &mut tokenizer)?;
             record_tokenized_query(&tokenized_query, &tokens);
+            // Segments built without positions confirm the phrase on its
+            // candidates' text; see `phrase_text`.
+            let confirms_on_text = indices.iter().any(|index| !index.params().has_positions());
+            if confirms_on_text {
+                if document_granularity.is_list_element()
+                    || tokenizer.query_tokens_are_independent()
+                    || !matches!(tokenizer.doc_type(), DocType::Text)
+                    || params.expands_vocabulary()
+                {
+                    return Err(Error::invalid_input(format!(
+                        "FTS index on column '{column}' has no positions, which this phrase \
+                         query needs (list-element documents, ngram or JSON tokens, or \
+                         vocabulary expansion); recreate the index with with_position=True"
+                    ))
+                    .into());
+                }
+                log::warn!(
+                    "FTS index on column '{column}' has no positions: the phrase query is \
+                     answered by re-reading the text of each candidate row; recreate the index \
+                     with with_position=True for faster phrase queries"
+                );
+            }
             let base_scorer = match (preset_base_scorer, shared_scorer) {
                 (Some(scorer), _) => scorer,
                 (None, Some(shared_scorer)) => shared_scorer.wait().await?,
@@ -720,7 +744,39 @@ impl ExecutionPlan for PhraseQueryExec {
             let memory = (stable_bounded || indices.iter().any(|index| !index.is_legacy()))
                 .then(|| FtsSearchMemory::for_pool(context.memory_pool()))
                 .flatten();
-            let mut documents = if stable_bounded {
+            let text_search = if confirms_on_text {
+                if stable_bounded {
+                    return Err(Error::invalid_input(format!(
+                        "FTS index on column '{column}' has no positions, which a phrase query \
+                         with the stable row id tie-break needs; recreate the index with \
+                         with_position=True"
+                    ))
+                    .into());
+                }
+                Some(PhraseTextSearch {
+                    dataset: ds_for_scope.clone(),
+                    column: column.clone(),
+                    indices: indices.clone(),
+                    tokens: tokens.clone(),
+                    tokenizer: tokenizer.clone(),
+                    params: params.clone(),
+                    pre_filter: pre_filter.clone(),
+                    metrics: metrics.clone(),
+                    base_scorer: base_scorer.clone(),
+                    memory: memory.clone(),
+                    address_domain,
+                    rechecks: MetricBuilder::new(&metrics_set)
+                        .counter("phrase_text_rechecks", partition),
+                })
+            } else {
+                None
+            };
+            let mut documents = if let Some(text_search) = &text_search {
+                text_search
+                    .search(params.limit)
+                    .await
+                    .map_err(native_search_error)?
+            } else if stable_bounded {
                 if params.expands_vocabulary() {
                     return Err(Error::invalid_input("fuzzy BM25 search cannot use an injected scorer without its prepared vocabulary; use bm25_search_prepared or bm25_search_prepared_documents").into());
                 }
@@ -776,7 +832,12 @@ impl ExecutionPlan for PhraseQueryExec {
                 .map_err(native_search_error)?;
                 let unresolved = cutoff_tie_unresolved(&scores, requested_limit, params.limit);
                 drop(scores);
-                if unresolved {
+                if let Some(text_search) = text_search.as_ref().filter(|_| unresolved) {
+                    documents = text_search
+                        .search(None)
+                        .await
+                        .map_err(native_search_error)?;
+                } else if unresolved {
                     let mut exact_params = params.as_ref().clone();
                     exact_params.limit = None;
                     documents = search_segments(

@@ -199,6 +199,8 @@ pub use search_memory::{
     FtsSearchMemory, FtsSearchResultMemory, FtsSearchResults, reserve_bytes, reserve_heap,
 };
 pub use tokenizer::*;
+#[doc(hidden)]
+pub use wand::PhraseTextMatcher;
 
 use crate::scalar::inverted::query::{FtsSearchParams, Operator, Tokens};
 

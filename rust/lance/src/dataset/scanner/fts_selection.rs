@@ -164,12 +164,6 @@ impl Scanner {
                     .document_granularity
                     .unwrap_or(index.field.document_granularity);
                 index.validate_target(&self.dataset, column, granularity)?;
-                if !index.details.with_position {
-                    return Err(Error::invalid_input(format!(
-                        "FTS index '{}' has no positions required by the phrase query on column '{column}'",
-                        index.segments[0].name
-                    )));
-                }
                 query.column = Some(index.field.canonical_path.clone());
                 query.document_granularity = Some(granularity);
             }

@@ -43,6 +43,7 @@ pub(super) use bounds::{
 };
 pub(super) use cursor::{SingleTermCursor, WandCursor};
 pub use doc_source::DocCandidate;
+pub use phrase::PhraseTextMatcher;
 // The pre-split `wand::` paths for these two stay valid (issue #10060) even
 // though only `doc_source` itself and the tests name them, so a plain lib build
 // sees no use for the restricted re-export.
