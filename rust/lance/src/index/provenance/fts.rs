@@ -7,6 +7,7 @@ use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use arrow_schema::DataType;
+use futures::FutureExt;
 use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_table::format::overlay::staleness::remove_overlay_stale_frags;
@@ -413,10 +414,14 @@ async fn unverified_plain_fts_coverage(
         let mut proven = RoaringBitmap::new();
         if index.base_id.is_some() && tagged.is_none() && legacy.is_none() {
             if earliest.is_none() {
-                earliest = Some(earliest_local_snapshot(dataset).await?);
+                // Boxed as a trait object: checking out a version nests deep
+                // enough to overflow `Send` proofs in callers' crates.
+                earliest = Some(earliest_local_snapshot(dataset).boxed().await?);
             }
             if let Some(Some(baseline)) = &earliest {
-                proven = prove_inherited_fts_coverage(baseline, index, candidates).await?;
+                proven = prove_inherited_fts_coverage(baseline, index, candidates)
+                    .boxed()
+                    .await?;
             }
         } else if let Some(version) = local_build_version(dataset, index)
             .filter(|&version| version < dataset.manifest.version)
