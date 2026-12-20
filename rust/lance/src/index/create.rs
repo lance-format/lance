@@ -86,23 +86,27 @@ struct ResolvedSegmentTarget {
 }
 
 /// Shared build configuration for [`CreateIndexBuilder`] and [`IndexSegmentBuilder`].
-struct IndexBuildOptions<'a> {
-    columns: Vec<String>,
-    index_type: IndexType,
-    params: &'a dyn IndexParams,
+pub struct IndexBuildOptions<'a> {
+    pub(crate) columns: Vec<String>,
+    pub(crate) index_type: IndexType,
+    pub(crate) params: &'a dyn IndexParams,
     train: bool,
     fragments: Option<Vec<u32>>,
     index_uuid: Option<Uuid>,
     preprocessed_data: Option<(SendableRecordBatchStream, TrainingCriteria)>,
-    progress: Arc<dyn IndexBuildProgress>,
+    pub(crate) progress: Arc<dyn IndexBuildProgress>,
     /// `None` when the build is part of an operation it would misreport.
     memory_operation: Option<ObservedOperation>,
     /// Skips checks that only new indexes must pass (see [`InvertedIndexParams::validate_for_creation`]).
-    is_copy_of_existing: bool,
+    pub(crate) is_copy_of_existing: bool,
 }
 
 impl<'a> IndexBuildOptions<'a> {
-    fn new(columns: &[&str], index_type: IndexType, params: &'a dyn IndexParams) -> Self {
+    pub(crate) fn new(
+        columns: &[&str],
+        index_type: IndexType,
+        params: &'a dyn IndexParams,
+    ) -> Self {
         lance_index::registry::ensure_table_details_capabilities_registered();
         Self {
             columns: columns.iter().map(|s| s.to_string()).collect(),
@@ -118,7 +122,10 @@ impl<'a> IndexBuildOptions<'a> {
         }
     }
 
-    fn with_preprocessed_data(self, reader: Box<dyn RecordBatchReader + Send + 'static>) -> Self {
+    pub(crate) fn with_preprocessed_data(
+        self,
+        reader: Box<dyn RecordBatchReader + Send + 'static>,
+    ) -> Self {
         self.with_preprocessed_stream(
             reader_to_stream(reader),
             TrainingCriteria::new(TrainingOrdering::Values).with_row_addr(),
@@ -269,6 +276,68 @@ fn resolve_segment_target(
     })
 }
 
+fn resolve_index_name_for_field(
+    indices: &[IndexMetadata],
+    field_id: i32,
+    column_path: &str,
+    requested_name: Option<&str>,
+    index_type: IndexType,
+    params: &dyn IndexParams,
+) -> Result<String> {
+    let index_name = match requested_name {
+        Some(name) => name.to_string(),
+        None => {
+            // A name is free unless an existing index with that name covers a
+            // different field or the same field with a different index kind.
+            let base_name = format!("{column_path}_idx");
+            let mut candidate = base_name.clone();
+            let mut counter = 2;
+            while indices.iter().any(|idx| {
+                let different_field = !indexes_field(idx, field_id);
+                idx.name == candidate
+                    && (different_field || !index_matches_type(idx, index_type, params))
+            }) {
+                candidate = format!("{base_name}_{counter}");
+                counter += 1;
+            }
+            candidate
+        }
+    };
+    if indices
+        .iter()
+        .any(|idx| idx.name == index_name && !indexes_field(idx, field_id))
+    {
+        return Err(Error::index(format!(
+            "Index name '{index_name}' already exists with different fields, \
+            please specify a different name"
+        )));
+    }
+    Ok(index_name)
+}
+
+pub fn resolve_staged_index_name(
+    schema: &lance_core::datatypes::Schema,
+    indices: &[IndexMetadata],
+    options: &IndexBuildOptions<'_>,
+    requested_name: Option<&str>,
+) -> Result<String> {
+    let target = options.resolve_target(schema)?;
+    let index_name = resolve_index_name_for_field(
+        indices,
+        target.field_id,
+        &target.default_name_prefix,
+        requested_name,
+        options.index_type,
+        options.params,
+    )?;
+    if indices.iter().any(|idx| idx.name == index_name) {
+        return Err(Error::index(format!(
+            "Index name '{index_name}' already exists; use optimize_indices to add coverage or specify a different name"
+        )));
+    }
+    Ok(index_name)
+}
+
 /// Read-only builder for constructing a single uncommitted [`IndexSegment`] from
 /// an immutable [`Dataset`].
 ///
@@ -343,28 +412,32 @@ impl<'a> IndexSegmentBuilder<'a> {
     #[instrument(skip_all)]
     pub async fn execute(mut self) -> Result<IndexSegment> {
         let mut artifacts = CommitArtifacts::new();
-        let can_record_build = self.options.can_record_build();
+        self.options
+            .execute_segment_with_artifacts(self.dataset, self.name_hint.as_deref(), &mut artifacts)
+            .await
+    }
+}
+
+impl<'a> IndexBuildOptions<'a> {
+    pub(crate) async fn execute_segment_with_artifacts(
+        &mut self,
+        dataset: &Dataset,
+        name_hint: Option<&str>,
+        artifacts: &mut CommitArtifacts,
+    ) -> Result<IndexSegment> {
+        let can_record_build = self.can_record_build();
         let result = async {
-            let (segment, observed) = execute_segment(
-                &mut self.options,
-                self.dataset,
-                self.name_hint.as_deref(),
-                &mut artifacts,
-                None,
-            )
-            .await?;
+            let (segment, observed) =
+                execute_segment(self, dataset, name_hint, artifacts, None).await?;
             if can_record_build {
-                super::provenance::record_built_segment_coverage(self.dataset, &segment).await?;
+                super::provenance::record_built_segment_coverage(dataset, &segment).await?;
             }
             Ok::<_, Error>((segment, observed))
         }
         .await;
         if result.is_err() {
-            artifacts
-                .reclaim(
-                    &self.dataset.table_state.object_store,
-                    &self.dataset.table_state.base,
-                )
+            std::mem::take(artifacts)
+                .reclaim(&dataset.table_state.object_store, &dataset.table_state.base)
                 .await;
         }
         let (segment, observed) = result?;

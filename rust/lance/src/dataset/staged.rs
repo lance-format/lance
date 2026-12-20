@@ -24,21 +24,26 @@ use super::{CommitBuilder, InsertBuilder, ManifestBuildConfig, Scanner, WriteMod
 use crate::index::loading::load_all_indices;
 use crate::{Dataset, Error, Result};
 
+mod index;
 mod update;
 
+pub use index::StagedCreateIndexBuilder;
 pub use lance_table::format::STAGED_VERSION;
 pub use update::StagedUpdateBuilder;
 
 /// An experimental staged transaction committed as one dataset version.
 ///
-/// Supports appending, deleting, and updating rows against the staged table
-/// view built by preceding steps in the same transaction. Appends that have not
-/// been scanned can rebase over concurrent commits, though a concurrent legacy
-/// `Append` still conflicts until `CompositeOperation` rebases over it.
-/// [`Self::scan`], [`Self::delete`], and [`Self::update`] pin or assert against
-/// read state where needed so concurrent commits cannot invalidate staged reads.
-/// A commit with no staged steps returns the base dataset and does not check for
-/// a newer version.
+/// Each step sees the base version plus the steps staged before it. Appends
+/// stage new fragments, index builds cover the visible fragments, deletions and
+/// updates rewrite existing rows, scans read the staged view, and committing
+/// publishes every step atomically.
+///
+/// Steps that have not been scanned can rebase over concurrent commits, though
+/// a concurrent legacy `Append` still conflicts until `CompositeOperation`
+/// rebases over it. [`Self::scan`], [`Self::delete`], and [`Self::update`] pin
+/// or assert against read state where needed so concurrent commits cannot
+/// invalidate staged reads. A commit with no staged steps returns the base
+/// dataset and does not check for a newer version.
 ///
 /// A failed step leaves the previous staged view in place. Aborting or dropping
 /// the transaction deletes nothing, so an earlier scanner can finish. Nothing
@@ -56,9 +61,12 @@ pub use update::StagedUpdateBuilder;
 /// ```
 /// # use lance::{Dataset, Result};
 /// # use arrow_array::RecordBatch;
+/// # use lance_index::IndexType;
+/// # use lance_index::scalar::ScalarIndexParams;
 /// # async fn example(dataset: &Dataset, batches: Vec<RecordBatch>) -> Result<()> {
 /// let mut tx = dataset.begin_experimental_transaction().await?;
 /// tx.append(batches).await?;
+/// tx.create_index(&["id"], IndexType::BTree, None, &ScalarIndexParams::default()).await?;
 /// let rows = tx.scan()?.try_into_batch().await?;
 /// let committed = tx.commit().await?;
 /// # let _ = (rows, committed);
@@ -138,6 +146,9 @@ impl StagedCommitBuilder {
         if requires_original_version {
             commit = commit.with_expected_latest_version(base.manifest.version);
         }
+        if !state.created_index_names.is_empty() {
+            commit = commit.with_expected_absent_indices(state.created_index_names);
+        }
         if !state.artifacts.is_empty() {
             commit = commit.with_artifacts(state.artifacts);
         }
@@ -153,6 +164,7 @@ struct StagedState {
     /// schema (for example, legacy blob promotion).
     append_base: Arc<Dataset>,
     artifacts: CommitArtifacts,
+    pub(super) created_index_names: Vec<String>,
 }
 
 pub struct StagedIndices {
@@ -178,7 +190,15 @@ impl Dataset {
         indices: Vec<IndexMetadata>,
     ) -> Self {
         manifest.version = STAGED_VERSION;
-        // Not a committed manifest. A fresh location keeps the snapshot out of
+        self.with_private_manifest(manifest, indices)
+    }
+
+    fn with_private_manifest(
+        self: &Arc<Self>,
+        manifest: Manifest,
+        indices: Vec<IndexMetadata>,
+    ) -> Self {
+        // Not a committed manifest. A fresh location keeps this view out of
         // the committed manifest cache.
         let identity = format!("private-{}", Uuid::new_v4());
         let location = ManifestLocation {
@@ -204,7 +224,7 @@ impl Dataset {
         dataset
     }
 
-    /// Begin an experimental append transaction from this committed version.
+    /// Begin an experimental staged transaction from this committed version.
     ///
     /// See [`StagedTransaction`].
     pub async fn begin_experimental_transaction(&self) -> Result<StagedTransaction> {
@@ -229,6 +249,7 @@ impl Dataset {
                 staged_dataset: None,
                 append_base: base.clone(),
                 artifacts: CommitArtifacts::new(),
+                created_index_names: Vec::new(),
             },
             base,
         })

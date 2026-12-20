@@ -2477,7 +2477,7 @@ async fn standalone_composite_local_index_segment_rejects_rebase_without_expecte
         None,
     );
     let add_fragment = Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
-        id: Ref::Local(0),
+        id: Ref::Local(1),
         physical_rows: 2,
         row_id_meta: None,
         last_updated_at_version_meta: None,
@@ -2488,7 +2488,7 @@ async fn standalone_composite_local_index_segment_rejects_rebase_without_expecte
     }));
     let add_file = Action::AddDataFile(
         AddDataFile::try_new_unchecked(
-            Ref::Local(0),
+            Ref::Local(1),
             data_file,
             vec![FieldRef::Committed(0)],
             None,
@@ -2504,7 +2504,7 @@ async fn standalone_composite_local_index_segment_rejects_rebase_without_expecte
             covering_fields: Vec::new(),
             index_details: None,
             index_version: 1,
-            covered_fragments: Some(vec![Ref::Local(0)]),
+            covered_fragments: Some(vec![Ref::Local(1)]),
             files: vec![lance_table::format::IndexFile {
                 path: "index.idx".into(),
                 size_bytes: 1,

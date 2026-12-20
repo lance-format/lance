@@ -243,6 +243,20 @@ impl IndexDetailsType {
         )
     }
 
+    /// Whether this index type supports remapping staged fragments through `local_fragment_aliases`.
+    pub fn supports_local_fragment_aliases(self) -> bool {
+        matches!(
+            self,
+            Self::BTree
+                | Self::Bitmap
+                | Self::LabelList
+                | Self::NGram
+                | Self::ZoneMap
+                | Self::BloomFilter
+                | Self::RTree
+        )
+    }
+
     /// The target version assumed by a legacy JSON wrapper for index types
     /// that migrated from row IDs to physical addresses.
     pub fn legacy_json_target_version(self) -> Option<u32> {
@@ -508,6 +522,14 @@ impl IndexMetadata {
                 IndexDetailsType::from_url(&details.type_url) == Some(IndexDetailsType::Json)
                     && !self.can_follow_stable_row_ids()
             })
+    }
+
+    /// Whether this segment's index type supports remapping staged fragments through `local_fragment_aliases`.
+    pub fn supports_local_fragment_aliases(&self) -> bool {
+        self.index_details
+            .as_ref()
+            .and_then(|details| IndexDetailsType::from_url(&details.type_url))
+            .is_some_and(IndexDetailsType::supports_local_fragment_aliases)
     }
 
     /// True when this index both stores row addresses ([`Self::results_are_row_addrs`])
@@ -2022,6 +2044,45 @@ mod tests {
             IndexMetadata::from_manifest_proto(proto, CoveringContract::Suffix).map(drop),
             suffix_contract_error,
         );
+    }
+
+    #[rstest]
+    #[case::btree(Some("type.googleapis.com/lance.table.BTreeIndexDetails"), true)]
+    #[case::bitmap(Some("type.googleapis.com/lance.table.BitmapIndexDetails"), true)]
+    #[case::label_list(Some("type.googleapis.com/lance.table.LabelListIndexDetails"), true)]
+    #[case::ngram(Some("type.googleapis.com/lance.table.NGramIndexDetails"), true)]
+    #[case::zone_map(Some("type.googleapis.com/lance.table.ZoneMapIndexDetails"), true)]
+    #[case::bloom_filter(
+        Some("type.googleapis.com/lance.index.pb.BloomFilterIndexDetails"),
+        true
+    )]
+    #[case::rtree(Some("type.googleapis.com/lance.index.pb.RTreeIndexDetails"), true)]
+    #[case::inverted(Some("type.googleapis.com/lance.table.InvertedIndexDetails"), false)]
+    #[case::vector(Some("type.googleapis.com/lance.table.VectorIndexDetails"), false)]
+    #[case::json(Some("type.googleapis.com/lance.index.pb.JsonIndexDetails"), false)]
+    #[case::minhash(
+        Some("type.googleapis.com/lance.index.pb.MinHashLshIndexDetails"),
+        false
+    )]
+    #[case::fm(Some("type.googleapis.com/lance.index.pb.FMIndexDetails"), false)]
+    #[case::list_element(
+        Some("type.googleapis.com/lance.index.pb.ListElementIndexDetails"),
+        false
+    )]
+    #[case::unknown(Some("type.googleapis.com/example.CustomIndexDetails"), false)]
+    #[case::missing(None, false)]
+    fn test_supports_local_fragment_aliases(
+        #[case] type_url: Option<&str>,
+        #[case] expected: bool,
+    ) {
+        let mut metadata = index_metadata_with(vec![0], vec![]);
+        metadata.index_details = type_url.map(|url| {
+            Arc::new(prost_types::Any {
+                type_url: url.to_string(),
+                value: Vec::new(),
+            })
+        });
+        assert_eq!(metadata.supports_local_fragment_aliases(), expected);
     }
 
     fn assert_validation(result: Result<()>, expected_error: Option<&str>) {
