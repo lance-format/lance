@@ -6427,6 +6427,67 @@ mod test {
         Ok(())
     }
 
+    /// A byte target can give the two files of a split list column different batches.
+    #[rstest]
+    #[case::automatic(None)]
+    #[case::small(Some(1000))]
+    #[case::medium(Some(100_000))]
+    #[tokio::test]
+    async fn test_cast_list_struct_child_byte_sized_batches(
+        #[case] batch_size_bytes: Option<u64>,
+        #[values(LanceFileVersion::V2_1, LanceFileVersion::Stable)]
+        data_storage_version: LanceFileVersion,
+    ) -> Result<()> {
+        // Row `i` holds `i % 4` items of about 16 KiB, so a scan picks a byte target.
+        let table = |c: DataType| -> Result<RecordBatch> {
+            let values = (0..2000).flat_map(|row| vec![row; row as usize % 4]);
+            let values = Arc::new(Int32Array::from_iter_values(values)) as ArrayRef;
+            let wide = values
+                .as_primitive::<Int32Type>()
+                .values()
+                .iter()
+                .map(|value| value.to_string().repeat(16 * 1024 / 4));
+            let items = Arc::new(StructArray::from(RecordBatch::try_from_iter([
+                ("c", arrow_cast::cast(&values, &c)?),
+                (
+                    "d",
+                    Arc::new(StringArray::from_iter_values(wide)) as ArrayRef,
+                ),
+            ])?));
+            let item = Arc::new(ArrowField::new("item", items.data_type().clone(), true));
+            let offsets = OffsetBuffer::from_lengths((0..2000).map(|row| row % 4));
+            let list = Arc::new(ListArray::new(item, offsets, items, None)) as ArrayRef;
+            Ok(RecordBatch::try_from_iter_with_nullable([(
+                "l", list, true,
+            )])?)
+        };
+        let mut dataset = InsertBuilder::new("memory://")
+            .with_params(&WriteParams {
+                data_storage_version: Some(data_storage_version),
+                ..Default::default()
+            })
+            .execute(vec![table(DataType::Int32)?])
+            .await?;
+        dataset
+            .alter_columns(&[ColumnAlteration::new("l.item.c".into()).cast_to(DataType::Int64)])
+            .await?;
+
+        let mut scan = dataset.scan();
+        if let Some(batch_size_bytes) = batch_size_bytes {
+            scan.batch_size_bytes(batch_size_bytes);
+        }
+        let batches = scan
+            .try_into_stream()
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert!(batches.len() > 1);
+        let schema = batches[0].schema();
+        let batch = arrow::compute::concat_batches(&schema, &batches)?;
+        assert_eq!(batch, table(DataType::Int64)?);
+        Ok(())
+    }
+
     #[rstest]
     #[tokio::test]
     async fn test_cast_columns_reversed_order(
