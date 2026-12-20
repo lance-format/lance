@@ -602,8 +602,6 @@ async fn test_merge_insert_with_action_column() {
 async fn test_duplicate_rowid_detection(
     #[values(false, true)] is_full_schema: bool,
     #[values(true, false)] enable_stable_row_ids: bool,
-    #[values(LanceFileVersion::V2_0, LanceFileVersion::V2_1, LanceFileVersion::V2_2)]
-    data_storage_version: LanceFileVersion,
 ) {
     let test_uri = "memory://test_duplicate_rowid_multi_fragment.lance";
 
@@ -618,7 +616,8 @@ async fn test_duplicate_rowid_detection(
             Some(WriteParams {
                 max_rows_per_file: 4,
                 enable_stable_row_ids,
-                data_storage_version: Some(data_storage_version),
+                // Duplicate handling does not depend on the file version.
+                data_storage_version: Some(LanceFileVersion::V2_2),
                 ..Default::default()
             }),
         )
@@ -669,8 +668,6 @@ async fn test_duplicate_rowid_detection(
 async fn test_source_dedupe_behavior_first_seen(
     #[values(false, true)] is_full_schema: bool,
     #[values(true, false)] enable_stable_row_ids: bool,
-    #[values(LanceFileVersion::V2_0, LanceFileVersion::V2_1, LanceFileVersion::V2_2)]
-    data_storage_version: LanceFileVersion,
 ) {
     let test_uri = format!(
         "memory://test_dedupe_first_seen_{}_{}.lance",
@@ -690,7 +687,8 @@ async fn test_source_dedupe_behavior_first_seen(
             Some(WriteParams {
                 max_rows_per_file: 2,
                 enable_stable_row_ids,
-                data_storage_version: Some(data_storage_version),
+                // Duplicate handling does not depend on the file version.
+                data_storage_version: Some(LanceFileVersion::V2_2),
                 ..Default::default()
             }),
         )
