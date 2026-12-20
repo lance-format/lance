@@ -469,6 +469,12 @@ and namespace-specific options:</p>
 <td>✗</td>
 <td>Delimiter for parent prefix (default: <code>.</code>). See <a href="#note-on-namespace-levels">Note on Namespace Levels</a>.</td>
 </tr>
+<tr>
+<td><code>spark.sql.catalog.{name}.executor_credential_refresh</code></td>
+<td>Boolean</td>
+<td>✗</td>
+<td>Reconstruct namespace clients on executors for scans and <a href="../operations/ddl/optimize/#execution-and-storage-credentials">OPTIMIZE</a>, subject to the namespace implementation's worker policy. Default: <code>true</code>.</td>
+</tr>
 </tbody>
 </table>
 <h2 id="distributed-search">Distributed Search<a class="headerlink" href="#distributed-search" title="Permanent link">&para;</a></h2>
