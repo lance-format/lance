@@ -1113,6 +1113,10 @@ impl WorkingManifest {
         self.read_version
     }
 
+    pub(super) fn is_rebasing(&self) -> bool {
+        self.current_manifest.version != self.read_version
+    }
+
     /// The version this delta produces, for the actions that stamp it into what
     /// they write. Distinct from [`Self::read_version`]: a retry against a newer
     /// manifest re-runs the apply, so anything stamped with this is re-stamped

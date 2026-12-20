@@ -174,6 +174,7 @@ pub struct CommitBuilder<'a> {
     allow_composite_operations: bool,
     expected_latest_version: Option<u64>,
     read_snapshot: Option<ReadSnapshot>,
+    expected_absent_indices: Option<Arc<Vec<String>>>,
     pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
 }
 
@@ -215,6 +216,7 @@ impl<'a> CommitBuilder<'a> {
             allow_composite_operations: false,
             expected_latest_version: None,
             read_snapshot: None,
+            expected_absent_indices: None,
             pending_data_uploads: None,
         }
     }
@@ -660,6 +662,15 @@ impl<'a> CommitBuilder<'a> {
     /// ```
     pub fn with_experimental_composite_operations(mut self, allow: bool) -> Self {
         self.allow_composite_operations = allow;
+        self
+    }
+
+    /// Fail with a retryable conflict if any named index already exists at commit time.
+    ///
+    /// Used by staged `create_index` until composite actions encode index-absence preconditions.
+    #[doc(hidden)]
+    pub fn with_expected_absent_indices(mut self, index_names: Vec<String>) -> Self {
+        self.expected_absent_indices = (!index_names.is_empty()).then(|| Arc::new(index_names));
         self
     }
 
@@ -1361,6 +1372,9 @@ impl<'a> CommitBuilder<'a> {
                 }
                 if let Some(version) = self.expected_latest_version {
                     options = options.with_expected_latest_version(version);
+                }
+                if let Some(index_names) = self.expected_absent_indices.as_deref() {
+                    options = options.with_expected_absent_indices(index_names);
                 }
                 let (manifest, location, stats) = commit_transaction_with_stats(
                     dataset,

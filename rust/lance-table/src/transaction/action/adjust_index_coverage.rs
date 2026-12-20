@@ -153,6 +153,12 @@ impl AdjustIndexCoverage {
         )?;
 
         let segment = state.index_segment_mut(self.parts.uuid, &self.parts.name)?;
+        if !self.parts.add_fragments.is_empty() && !segment.local_fragment_aliases.is_empty() {
+            return Err(ApplyError::Unsupported(Error::not_supported(format!(
+                "AdjustIndexCoverage cannot add coverage to segment {} of index '{}' while it carries local_fragment_aliases",
+                self.parts.uuid, self.parts.name
+            ))));
+        }
         if segment.fields != fields || segment.covering_fields != covering_fields {
             return Err(ApplyError::rejected(format!(
                 "AdjustIndexCoverage for segment {} of index '{}' declares fields {fields:?} \
@@ -171,6 +177,9 @@ impl AdjustIndexCoverage {
         };
         // Removals win. Only coverage the segment actually gives up can
         // justify extending it to a rewrite destination.
+        // Keep `local_fragment_aliases` intact on removals: the index files
+        // still contain entries keyed by stored local ids, so dropping an
+        // alias would remap removed entries onto a different live fragment.
         added -= &removed;
         added -= &*bitmap;
         if added.is_empty() {
@@ -545,17 +554,17 @@ mod tests {
     #[test]
     fn test_widening_onto_a_fragment_a_sibling_segment_covers_is_rejected() {
         let widened = covering("by_a", [0]);
-        let mut actions = compaction(&[0], 0, true, None);
+        let mut actions = compaction(&[0], 1, true, None);
         actions.push(Action::AddIndexSegment(
             AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
                 uuid: Uuid::new_v4(),
-                covered_fragments: Some(vec![Ref::Local(0)]),
+                covered_fragments: Some(vec![Ref::Local(1)]),
                 dataset_version: None,
                 ..AddIndexSegmentParts::try_from(&widened).unwrap()
             })
             .unwrap(),
         ));
-        actions.push(adjust(widened.uuid, "by_a", vec![Ref::Local(0)], vec![0]));
+        actions.push(adjust(widened.uuid, "by_a", vec![Ref::Local(1)], vec![0]));
         let error = apply_with_indices(&table(1, true), actions, vec![widened]).unwrap_err();
 
         assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
@@ -860,5 +869,45 @@ mod tests {
         };
         actions.push(adjust(uuid, "idx", add, vec![0]));
         apply_with_indices(&table(3, stable_row_ids), actions, indices).unwrap();
+    }
+
+    #[test]
+    fn test_remove_only_adjust_on_aliased_segment_keeps_aliases() {
+        let mut segment = covering("by_a", [2, 3]);
+        segment.local_fragment_aliases = std::collections::BTreeMap::from([(1, 2), (2, 3)]);
+        let uuid = segment.uuid;
+
+        let (_, indices) = apply_with_indices(
+            &manifest_with_reserved_ids(),
+            vec![adjust(uuid, "by_a", vec![], vec![3])],
+            vec![segment],
+        )
+        .unwrap();
+
+        assert_eq!(indices[0].fragment_bitmap, Some([2].into_iter().collect()));
+        assert_eq!(
+            indices[0].local_fragment_aliases,
+            std::collections::BTreeMap::from([(1, 2), (2, 3)])
+        );
+    }
+
+    #[test]
+    fn test_add_adjust_on_aliased_segment_is_rejected() {
+        let mut segment = covering("by_a", [8]);
+        segment.local_fragment_aliases = std::collections::BTreeMap::from([(1, 8)]);
+        let uuid = segment.uuid;
+
+        let error = apply_with_indices(
+            &manifest_with_reserved_ids(),
+            vec![adjust(uuid, "by_a", vec![Ref::Committed(2)], vec![8])],
+            vec![segment],
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains("local_fragment_aliases"),
+            "unexpected error: {error}"
+        );
     }
 }
