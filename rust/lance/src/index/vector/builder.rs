@@ -77,6 +77,7 @@ use lance_index::{
     MIN_PARTITION_SIZE_PERCENT, VECTOR_ROW_ADDR_DOMAIN_VERSION, scalar::OldIndexDataFilter,
 };
 use lance_io::local::to_local_path;
+use lance_io::spill::SpillStore;
 use lance_io::stream::{BatchStream, RecordBatchStream};
 use lance_io::{object_store::ObjectStore, stream::RecordBatchStreamAdapter};
 use lance_linalg::distance::{DistanceType, Dot, L2, Normalize};
@@ -2340,6 +2341,7 @@ pub(crate) fn rename_identity_column_to_row_id(
 /// once per sub-index and quantizer combination.
 async fn shuffle_transformed(
     data: BoxStream<'static, Result<RecordBatch>>,
+    spill_store: Option<&dyn SpillStore>,
     transformer: Arc<IvfTransformer>,
     code_column: &'static str,
     ivf_params: Option<&IvfBuildParams>,
@@ -2443,10 +2445,10 @@ async fn shuffle_transformed(
     };
 
     shuffler
-        .shuffle(Box::new(RecordBatchStreamAdapter::new(
-            schema,
-            transformed_stream,
-        )))
+        .shuffle_with_spill_store(
+            Box::new(RecordBatchStreamAdapter::new(schema, transformed_stream)),
+            spill_store,
+        )
         .await
         .map(Some)
 }
