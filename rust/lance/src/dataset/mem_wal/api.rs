@@ -1524,6 +1524,8 @@ mod tests {
     use crate::dataset::builder::DatasetBuilder;
     use crate::session::Session;
 
+    mod clone;
+
     #[tokio::test]
     async fn unversioned_writer_settings_require_opt_in() {
         let dataset = id_v_dataset("memory://", &[1]).await;
@@ -3512,7 +3514,10 @@ mod tests {
     }
 
     async fn read_latest(uri: &str) -> Vec<(i32, i32)> {
-        let reader = Arc::new(Dataset::open(uri).await.unwrap());
+        read_lsm(Arc::new(Dataset::open(uri).await.unwrap())).await
+    }
+
+    async fn read_lsm(reader: Arc<Dataset>) -> Vec<(i32, i32)> {
         let batches: Vec<RecordBatch> = LsmScanner::latest(reader)
             .await
             .unwrap()
