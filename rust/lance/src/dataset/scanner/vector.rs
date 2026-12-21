@@ -580,24 +580,26 @@ impl Scanner {
             Ok(knn_node)
         } else {
             if let Some(factor) = self.quantized_refine_factor {
-                // The chosen index, if still awaiting training, answers by flat
-                // search as long as it could refine once trained.
-                let awaiting_training = chosen_index_segments
+                // The chosen index answers by flat search when it is still awaiting
+                // training or covers none of the searched fragments, as long as it
+                // could refine the rows it does cover.
+                let refining_segments = chosen_index_segments
                     .iter()
                     .filter(|index| {
-                        is_definition_only_segment(index)
-                            && (q.metric_type.is_none()
-                                || q.metric_type
-                                    == crate::index::vector::details::metric_type_from_index_metadata(index))
+                        q.metric_type.is_none()
+                            || q.metric_type
+                                == crate::index::vector::details::metric_type_from_index_metadata(
+                                    index,
+                                )
                     })
                     .cloned()
                     .collect::<Vec<_>>();
-                if awaiting_training.is_empty() {
+                if refining_segments.is_empty() {
                     return Err(Error::not_supported(
                         "quantized refinement requires an IVF_RQ flat, IVF_SQ, or IVF_HNSW_SQ vector index",
                     ));
                 }
-                Self::validate_quantized_refine(&q, &vector_type, &awaiting_training, factor)?;
+                Self::validate_quantized_refine(&q, &vector_type, &refining_segments, factor)?;
             }
             if self.fast_search {
                 return Ok(Arc::new(EmptyExec::new(knn_empty_result_schema(
