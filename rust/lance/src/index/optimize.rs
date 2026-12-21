@@ -3415,11 +3415,13 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::attached(false)]
-    #[case::detached(true)]
+    #[case::attached(false, false)]
+    #[case::rebased(false, true)]
+    #[case::detached(true, false)]
     #[tokio::test]
     async fn test_srid_fri_raw_publication_checks_rewritten_sources(
         #[case] detached: bool,
+        #[case] is_rebased: bool,
         #[values(IndexType::ZoneMap, IndexType::BTree)] index_type: IndexType,
     ) {
         let dir = TempStrDir::default();
@@ -3473,6 +3475,13 @@ mod tests {
         reuse.remap_fragment_bitmap(&mut projected).unwrap();
         assert_eq!(&projected, base.fragment_bitmap().as_ref());
 
+        if is_rebased {
+            let mut concurrent = base.clone();
+            concurrent
+                .update_config([("concurrent", "true")])
+                .await
+                .unwrap();
+        }
         let publish = |index| {
             CommitBuilder::new(Arc::new(base.clone()))
                 .with_detached(detached)
@@ -3500,7 +3509,10 @@ mod tests {
             "{error}"
         );
         let latest = Dataset::open(uri).await.unwrap();
-        assert_eq!(latest.version_id(), base.version_id());
+        assert_eq!(
+            latest.version_id(),
+            base.version_id() + u64::from(is_rebased)
+        );
         assert!(
             latest
                 .load_indices_by_name(SCALAR_INDEX)
