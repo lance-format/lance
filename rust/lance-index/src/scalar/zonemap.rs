@@ -28,6 +28,7 @@ use crate::scalar::{
 };
 use lance_arrow::stats::StatisticsAccumulator;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache, WeakLanceCache};
+use lance_core::utils::address::RowAddress;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_index_core::remapping::RowAddrTranslator;
 use lance_index_core::remapping::{
@@ -459,6 +460,38 @@ impl ZoneMapIndex {
     /// zero. Schema metadata carries this segment's `rows_per_zone`.
     pub fn zones_as_batch(&self) -> lance_core::Result<RecordBatch> {
         self.soa.to_record_batch(self.rows_per_zone)
+    }
+
+    /// Fragment IDs recorded in this segment, before fragment-reuse remapping.
+    ///
+    /// Unlike [`Index::calculate_included_frags`], this includes retired source
+    /// fragments whose zones are still stored in the file. Maintenance that
+    /// replaces zones by their stored IDs must compare against this coverage.
+    ///
+    /// ```
+    /// # use lance_index::scalar::zonemap::ZoneMapIndex;
+    /// # use roaring::RoaringBitmap;
+    /// # fn example(index: &ZoneMapIndex) -> lance_core::Result<()> {
+    /// let refreshed_sources = RoaringBitmap::from_iter([0, 1]);
+    /// let needs_rebuild = !index.stored_fragment_ids()?.is_disjoint(&refreshed_sources);
+    /// # let _ = needs_rebuild;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn stored_fragment_ids(&self) -> Result<RoaringBitmap> {
+        let mut fragments = RoaringBitmap::new();
+        for &fragment_id in self.soa.fragment_ids() {
+            let fragment = u32::try_from(fragment_id).map_err(|_| {
+                Error::index(format!("zone fragment id {fragment_id} exceeds u32::MAX"))
+            })?;
+            if fragment == RowAddress::TOMBSTONE_FRAG {
+                return Err(Error::index(format!(
+                    "zone fragment id {fragment} is reserved"
+                )));
+            }
+            fragments.insert(fragment);
+        }
+        Ok(fragments)
     }
 
     /// The file version this segment was loaded from.
