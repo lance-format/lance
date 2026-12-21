@@ -1035,6 +1035,7 @@ async fn test_cancelled_multipart_replay_releases_spilled_lineage() {
     let options = FilteredReadOptions::new(dataset.empty_projection().with_row_id())
         .with_physical_row_addr_prefilter(Arc::new(selection))
         .with_threading_mode(FilteredReadThreadingMode::MultiplePartitions(2))
+        .with_fragment_readahead(2)
         .with_batch_size(32);
     let plan = FilteredReadExec::try_new(dataset, options, None).unwrap();
     let task = Arc::new(TaskContext::default());
