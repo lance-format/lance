@@ -42,23 +42,23 @@ pub fn default_commit_retry_timeout() -> Duration {
     })
 }
 
-/// Parse `LANCE_COMMIT_RETRY_TIMEOUT_SECS`'s value; `None` means unset. Anything
-/// that is not a finite positive number of seconds warns and falls back to
-/// [`DEFAULT_COMMIT_RETRY_TIMEOUT`].
+/// Parse `LANCE_COMMIT_RETRY_TIMEOUT_SECS`'s value; `None` means unset. Invalid,
+/// non-positive or out-of-range values warn and fall back to [`DEFAULT_COMMIT_RETRY_TIMEOUT`].
 fn parse_commit_retry_timeout(raw: Option<&str>) -> Duration {
     let Some(raw) = raw else {
         return DEFAULT_COMMIT_RETRY_TIMEOUT;
     };
-    match raw.trim().parse::<f64>() {
-        Ok(secs) if secs.is_finite() && secs > 0.0 => Duration::from_secs_f64(secs),
-        _ => {
-            log::warn!(
-                "ignoring invalid {COMMIT_RETRY_TIMEOUT_ENV}={raw:?}; using the {}s default",
-                DEFAULT_COMMIT_RETRY_TIMEOUT.as_secs()
-            );
-            DEFAULT_COMMIT_RETRY_TIMEOUT
-        }
+    if let Ok(secs) = raw.trim().parse::<f64>()
+        && secs > 0.0
+        && let Ok(timeout) = Duration::try_from_secs_f64(secs)
+    {
+        return timeout;
     }
+    log::warn!(
+        "ignoring invalid {COMMIT_RETRY_TIMEOUT_ENV}={raw:?}; using the {}s default",
+        DEFAULT_COMMIT_RETRY_TIMEOUT.as_secs()
+    );
+    DEFAULT_COMMIT_RETRY_TIMEOUT
 }
 
 pub(crate) fn timeout_error(retry_timeout: Duration, attempts: u32) -> Error {
@@ -231,6 +231,9 @@ mod tests {
     #[case::negative(Some("-5"), DEFAULT_COMMIT_RETRY_TIMEOUT)]
     #[case::infinite(Some("inf"), DEFAULT_COMMIT_RETRY_TIMEOUT)]
     #[case::nan(Some("NaN"), DEFAULT_COMMIT_RETRY_TIMEOUT)]
+    #[case::nanosecond(Some("0.000000001"), Duration::from_nanos(1))]
+    #[case::largest_whole_seconds(Some("18446744073709549568"), Duration::from_secs(u64::MAX - 2047))]
+    #[case::out_of_range(Some("18446744073709551616"), DEFAULT_COMMIT_RETRY_TIMEOUT)]
     fn test_parse_commit_retry_timeout(#[case] raw: Option<&str>, #[case] expected: Duration) {
         assert_eq!(parse_commit_retry_timeout(raw), expected);
     }
