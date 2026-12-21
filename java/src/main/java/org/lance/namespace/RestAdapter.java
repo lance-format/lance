@@ -14,6 +14,7 @@
 package org.lance.namespace;
 
 import org.lance.JniLoader;
+import org.lance.LockManager;
 
 import java.io.Closeable;
 import java.util.Map;
@@ -54,6 +55,9 @@ public class RestAdapter implements Closeable, AutoCloseable {
 
   private long nativeRestAdapterHandle;
   private boolean serverStarted = false;
+  // getPort() takes the read lock (&BlockingRestAdapter); start(), stop(), and close()
+  // take the write lock (&mut BlockingRestAdapter / Box::from_raw).
+  private final LockManager lockManager = new LockManager();
 
   /**
    * Creates a new REST adapter with the given backend namespace.
@@ -97,15 +101,17 @@ public class RestAdapter implements Closeable, AutoCloseable {
    * thread until {@link #stop()} is called or the adapter is closed.
    */
   public void start() {
-    if (nativeRestAdapterHandle == 0) {
-      throw new IllegalStateException("RestAdapter not initialized");
-    }
-    if (serverStarted) {
-      throw new IllegalStateException("Server already started");
-    }
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      if (nativeRestAdapterHandle == 0) {
+        throw new IllegalStateException("RestAdapter not initialized");
+      }
+      if (serverStarted) {
+        throw new IllegalStateException("Server already started");
+      }
 
-    start(nativeRestAdapterHandle);
-    serverStarted = true;
+      start(nativeRestAdapterHandle);
+      serverStarted = true;
+    }
   }
 
   /**
@@ -116,10 +122,12 @@ public class RestAdapter implements Closeable, AutoCloseable {
    * @return The actual port, or 0 if the server hasn't been started
    */
   public int getPort() {
-    if (nativeRestAdapterHandle == 0) {
-      return 0;
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      if (nativeRestAdapterHandle == 0) {
+        return 0;
+      }
+      return getPort(nativeRestAdapterHandle);
     }
-    return getPort(nativeRestAdapterHandle);
   }
 
   /**
@@ -128,18 +136,31 @@ public class RestAdapter implements Closeable, AutoCloseable {
    * <p>This method is idempotent - calling it multiple times has no effect.
    */
   public void stop() {
-    if (nativeRestAdapterHandle != 0 && serverStarted) {
-      stop(nativeRestAdapterHandle);
-      serverStarted = false;
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      stopLocked();
     }
   }
 
   @Override
   public void close() {
-    stop();
-    if (nativeRestAdapterHandle != 0) {
-      releaseNative(nativeRestAdapterHandle);
-      nativeRestAdapterHandle = 0;
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      long handle = nativeRestAdapterHandle;
+      if (handle != 0) {
+        try {
+          stopLocked();
+        } finally {
+          releaseNative(handle);
+          nativeRestAdapterHandle = 0;
+          serverStarted = false;
+        }
+      }
+    }
+  }
+
+  private void stopLocked() {
+    if (nativeRestAdapterHandle != 0 && serverStarted) {
+      stop(nativeRestAdapterHandle);
+      serverStarted = false;
     }
   }
 
