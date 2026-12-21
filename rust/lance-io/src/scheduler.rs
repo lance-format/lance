@@ -3554,8 +3554,10 @@ mod tests {
 
         let obj_store = Arc::new(ObjectStore::local());
 
-        // Write 75MiB of data
-        const DATA_SIZE: u64 = 75 * 1024 * 1024;
+        // Splits depend only on the ratio of request to max IOP size, so a
+        // max IOP size 64 times under the default keeps the file small.
+        const MAX_IOP_SIZE: u64 = 256 * 1024;
+        const DATA_SIZE: u64 = 75 * MAX_IOP_SIZE / 16;
         let mut some_data = vec![0; DATA_SIZE as usize];
         rand::rng().fill_bytes(&mut some_data);
         obj_store.put(&tmp_file, &some_data).await.unwrap();
@@ -3564,10 +3566,12 @@ mod tests {
 
         let scheduler = ScanScheduler::new(obj_store, config);
 
-        let file_scheduler = scheduler
+        let mut file_scheduler = scheduler
             .open_file(&tmp_file, &CachedFileSize::unknown())
             .await
             .unwrap();
+        assert_eq!(file_scheduler.max_iop_size(), *DEFAULT_MAX_IOP_SIZE);
+        file_scheduler.max_iop_size = MAX_IOP_SIZE;
 
         // These 3 requests should be coalesced into a single I/O because they are within 4KiB
         // of each other
@@ -3592,7 +3596,7 @@ mod tests {
         // None of these requests are bigger than the max IOP size but they will be coalesced into
         // one IOP that is bigger and then split back into 2 requests that don't quite align with the original
         // ranges.
-        let chunk_size = *DEFAULT_MAX_IOP_SIZE;
+        let chunk_size = MAX_IOP_SIZE;
         let req = file_scheduler.submit_request(
             vec![
                 10..chunk_size,
@@ -3618,14 +3622,17 @@ mod tests {
         );
         assert_eq!(8, scheduler.stats().iops);
 
+        // Touching reads coalesce into one range of 2.6 max IOPs, split into 3.
+        const READ_SIZE: u64 = 1_000_000 * MAX_IOP_SIZE / (16 * 1024 * 1024);
         let reads = (0..44)
-            .map(|i| i * 1_000_000..(i + 1) * 1_000_000)
+            .map(|i| i * READ_SIZE..(i + 1) * READ_SIZE)
             .collect::<Vec<_>>();
         let req = file_scheduler.submit_request(reads, 0);
         let bytes = req.await.unwrap();
+        let read_size = READ_SIZE as usize;
         for (i, bytes) in bytes.iter().enumerate() {
             assert!(
-                bytes == &some_data[i * 1_000_000..(i + 1) * 1_000_000],
+                bytes == &some_data[i * read_size..(i + 1) * read_size],
                 "data is not the same"
             );
         }

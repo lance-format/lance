@@ -2756,6 +2756,177 @@ async fn test_estimate_read(
     );
 }
 
+/// Column shapes whose read estimates are checked against what reads load.
+#[derive(Clone, Copy, Debug)]
+enum EstimatedShape {
+    Int,
+    Utf8,
+    VarBinary,
+    FixedBinary,
+    ListOfBinary,
+    Vector,
+    Struct,
+    /// Values of 256 KiB to 1 MiB, past the per-value compression threshold.
+    LargeBinary,
+    /// Few distinct strings, dictionary encoded.
+    LowCardinality,
+    AllNull,
+}
+
+impl EstimatedShape {
+    /// The column's generator and the rows of a file of a few MB.
+    fn generator(self) -> (Box<dyn lance_datagen::ArrayGenerator>, u64) {
+        match self {
+            Self::Int => (array::step::<Int32Type>(), 64 * 1024),
+            Self::Utf8 => (array::rand_utf8(ByteCount::from(100), false), 16 * 1024),
+            Self::VarBinary => (
+                array::rand_varbin(ByteCount::from(1), ByteCount::from(8192)),
+                2048,
+            ),
+            Self::FixedBinary => (array::rand_fixedbin(ByteCount::from(2048), true), 4096),
+            Self::ListOfBinary => (
+                array::rand_list_any(array::rand_fixedbin(ByteCount::from(4096), true), false),
+                1024,
+            ),
+            Self::Vector => (array::rand_vec::<Float32Type>(128.into()), 8192),
+            Self::Struct => (
+                array::rand_struct(Fields::from(vec![
+                    Field::new("a", DataType::Int32, true),
+                    Field::new("b", DataType::Utf8, true),
+                ])),
+                16 * 1024,
+            ),
+            Self::LowCardinality => (
+                array::cycle_utf8_literals(&["red", "green", "blue", "yellow"]),
+                64 * 1024,
+            ),
+            Self::AllNull => (
+                array::rand_utf8(ByteCount::from(100), false).with_random_nulls(1.0),
+                16 * 1024,
+            ),
+            Self::LargeBinary => (
+                array::rand_varbin(ByteCount::from(256 * 1024), ByteCount::from(1024 * 1024)),
+                64,
+            ),
+        }
+    }
+}
+
+/// The estimate a budgeted read reserves covers what the read loads, for every
+/// file version, column shape and page size, whole files and parts of them.
+#[rstest]
+#[tokio::test]
+async fn test_estimate_covers_bytes_read(
+    #[values(
+        ConcreteFileVersion::V2_0,
+        ConcreteFileVersion::V2_1,
+        ConcreteFileVersion::V2_2,
+        ConcreteFileVersion::V2_3
+    )]
+    version: ConcreteFileVersion,
+    #[values(
+        EstimatedShape::Int,
+        EstimatedShape::Utf8,
+        EstimatedShape::VarBinary,
+        EstimatedShape::FixedBinary,
+        EstimatedShape::ListOfBinary,
+        EstimatedShape::Vector,
+        EstimatedShape::Struct,
+        EstimatedShape::LargeBinary,
+        EstimatedShape::LowCardinality,
+        EstimatedShape::AllNull
+    )]
+    shape: EstimatedShape,
+    #[values(None, Some(64 * 1024))] max_page_bytes: Option<u64>,
+) {
+    let (generator, rows) = shape.generator();
+    let fs = FsFixture::default();
+    let data = gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .col("value", generator)
+        .into_reader_rows(RowCount::from(rows), BatchCount::from(1));
+    let options = FileWriterOptions {
+        max_page_bytes,
+        data_cache_bytes: max_page_bytes,
+        ..Default::default()
+    };
+    let written = write_lance_file(data, &fs, version, options).await;
+    let field_id_mapping = written
+        .field_id_mapping
+        .iter()
+        .copied()
+        .collect::<BTreeMap<_, _>>();
+    let unit = rows / 16;
+    let cases: Vec<(&str, Vec<std::ops::Range<u64>>)> = vec![
+        ("whole", vec![0..rows]),
+        ("first unit", vec![0..unit]),
+        ("middle unit", vec![rows / 2..rows / 2 + unit]),
+        (
+            "scattered",
+            (0..rows - 2)
+                .step_by((rows / 40).max(3) as usize)
+                .map(|row| row..row + 2)
+                .collect(),
+        ),
+    ];
+    for (name, ranges) in cases {
+        // A fresh reader and cache per case, so no case finds pages another
+        // loaded already cached.
+        let reader = open_lance_file(
+            &fs,
+            Arc::<DecoderPlugins>::default(),
+            FileReaderOptions::default(),
+        )
+        .await;
+        let projection = versions::reader_projection_from_field_ids(
+            reader.metadata().version(),
+            &written.schema.project(&["value"]).unwrap(),
+            &field_id_mapping,
+        )
+        .unwrap();
+        fs.object_store.io_stats_incremental();
+        let estimate = reader
+            .estimate_read(&ranges, Some(projection.clone()))
+            .await
+            .unwrap()
+            .bytes as f64;
+        // Estimates come from metadata the reader already holds.
+        assert_eq!(
+            fs.object_store.io_stats_incremental().read_iops,
+            0,
+            "{name}: estimating issued reads"
+        );
+        let _: Vec<RecordBatch> = reader
+            .read_stream_projected(
+                ReadBatchParams::Ranges(ranges.into()),
+                1024,
+                4,
+                projection,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let read = fs.object_store.io_stats_incremental().read_bytes as f64;
+        assert!(
+            read <= 1.5 * estimate,
+            "{name}: reads {read} bytes but estimates {estimate}"
+        );
+        // Stable formats are estimated closely enough not to hold back reads.
+        if matches!(
+            version,
+            ConcreteFileVersion::V2_1 | ConcreteFileVersion::V2_2
+        ) {
+            assert!(
+                estimate <= 1.5 * read + 4096.0,
+                "{name}: estimates {estimate} bytes but reads {read}"
+            );
+        }
+    }
+}
+
 type Transformer = Box<dyn Fn(&RecordBatch) -> RecordBatch>;
 
 pub(super) async fn verify_expected(
