@@ -2219,6 +2219,44 @@ mod tests {
         assert_eq!(dataset.get_fragments().len(), 1);
     }
 
+    /// `||` returns null for a null operand, but the result can still hold the bytes
+    /// of the other operand in that slot.
+    #[rstest]
+    #[tokio::test]
+    async fn test_update_concat_keeps_nulls(
+        #[values(LanceFileVersion::Legacy, LanceFileVersion::V2_0)] version: LanceFileVersion,
+    ) {
+        let batch = arrow_array::record_batch!(
+            ("id", Int32, [0, 1, 2, 3]),
+            ("name", Utf8, [Some("a"), None, Some("b"), None])
+        )
+        .unwrap();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                data_storage_version: Some(version),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let updated = UpdateBuilder::new(Arc::new(dataset))
+            .set("name", "name || '!'")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset;
+
+        let actual = updated.scan().try_into_batch().await.unwrap();
+        let expected = StringArray::from(vec![Some("a!"), None, Some("b!"), None]);
+        assert_eq!(actual["name"].as_string::<i32>(), &expected);
+    }
+
     #[rstest]
     #[tokio::test]
     async fn test_update_conditional(
