@@ -845,3 +845,82 @@ def test_statistics_accumulator_fixed_size_binary_keeps_byte_order():
     assert stats.nan_count is None
     assert _scalar_value(stats.min) == bytes([0x00, 0x40])
     assert _scalar_value(stats.max) == bytes([0x80, 0x3F])
+
+
+def _bfloat16_nested(kind: str, values: list[float | None]):
+    storage = bfloat16_array(values)
+    if kind == "fixed_size_list":
+        return pa.FixedSizeListArray.from_arrays(storage, len(values))
+    offset_type = pa.int32() if kind == "list" else pa.int64()
+    offsets = pa.array([0, len(values)], type=offset_type)
+    if kind == "list":
+        return pa.ListArray.from_arrays(offsets, storage)
+    return pa.LargeListArray.from_arrays(offsets, storage)
+
+
+def _plain_binary_nested(kind: str, values: list[bytes]):
+    storage = pa.array(values, type=pa.binary(2))
+    if kind == "fixed_size_list":
+        return pa.FixedSizeListArray.from_arrays(storage, len(values))
+    offset_type = pa.int32() if kind == "list" else pa.int64()
+    offsets = pa.array([0, len(values)], type=offset_type)
+    if kind == "list":
+        return pa.ListArray.from_arrays(offsets, storage)
+    return pa.LargeListArray.from_arrays(offsets, storage)
+
+
+@pytest.mark.parametrize("kind", ["fixed_size_list", "list", "large_list"])
+def test_statistics_accumulator_nested_bfloat16_numeric_order(kind: str):
+    # 1.0 is bytes 80 3f and 2.0 is bytes 00 40, so byte order reverses them.
+    values = _bfloat16_nested(kind, [1.0, 2.0])
+    acc = StatisticsAccumulator(values.type)
+    acc.update(values)
+    stats = acc.statistics()
+
+    assert stats.min is not None
+    assert stats.max is not None
+    assert stats.min.type == BFloat16Type()
+    assert stats.max.type == BFloat16Type()
+    assert stats.min.as_py() == BFloat16(1.0)
+    assert stats.max.as_py() == BFloat16(2.0)
+    assert stats.nan_count == 0
+    assert stats.negative_nan_count == 0
+
+
+@pytest.mark.parametrize("kind", ["fixed_size_list", "list", "large_list"])
+def test_statistics_accumulator_nested_bfloat16_nan_excluded(kind: str):
+    negative_nan = math.copysign(float("nan"), -1.0)
+    values = _bfloat16_nested(kind, [1.0, float("nan"), negative_nan, 2.0])
+    acc = StatisticsAccumulator(values.type)
+    acc.update(values)
+    stats = acc.statistics()
+
+    assert stats.nan_count == 2
+    assert stats.negative_nan_count == 1
+    assert stats.min is not None
+    assert stats.max is not None
+    assert stats.min.type == BFloat16Type()
+    assert stats.max.type == BFloat16Type()
+    assert stats.min.as_py() == BFloat16(1.0)
+    assert stats.max.as_py() == BFloat16(2.0)
+
+
+@pytest.mark.parametrize("kind", ["fixed_size_list", "list", "large_list"])
+def test_statistics_accumulator_nested_bfloat16_rejects_plain_binary(kind: str):
+    bf16_values = _bfloat16_nested(kind, [1.0, 2.0])
+    plain_values = _plain_binary_nested(
+        kind, [bytes([0x80, 0x3F]), bytes([0x00, 0x40])]
+    )
+
+    bf16_acc = StatisticsAccumulator(bf16_values.type)
+    with pytest.raises(ValueError, match="Type mismatch"):
+        bf16_acc.update(plain_values)
+
+    binary_acc = StatisticsAccumulator(plain_values.type)
+    with pytest.raises(ValueError, match="Type mismatch"):
+        binary_acc.update(bf16_values)
+    binary_acc.update(plain_values)
+    stats = binary_acc.statistics()
+    assert stats.nan_count is None
+    assert _scalar_value(stats.min) == bytes([0x00, 0x40])
+    assert _scalar_value(stats.max) == bytes([0x80, 0x3F])

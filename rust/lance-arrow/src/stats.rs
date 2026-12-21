@@ -44,9 +44,10 @@
 //! Lance `bfloat16` uses `FixedSizeBinary(2)` storage. Arrays do not carry the
 //! extension name, so [`StatisticsAccumulator::new`] treats that storage as
 //! ordinary fixed-size binary. [`StatisticsAccumulator::new_for_field`] keeps
-//! the `lance.bfloat16` identity: min and max compare numeric values, NaNs are
-//! excluded from the extrema and counted with the same sign split as other
-//! floats, and updates must go through [`StatisticsAccumulator::update_for_field`].
+//! the `lance.bfloat16` identity, including when that type is the leaf of a
+//! `List`, `LargeList`, or `FixedSizeList`: min and max compare numeric values,
+//! NaNs are excluded from the extrema and counted with the same sign split as
+//! other floats, and updates must go through [`StatisticsAccumulator::update_for_field`].
 //!
 //! In addition, string view and binary view types are supported.
 //!
@@ -167,11 +168,18 @@ impl StatisticsAccumulator {
 
     /// Create an accumulator for `field`.
     ///
-    /// A Lance `bfloat16` field keeps that extension identity. Every other
-    /// field uses [`Self::new`] on the storage [`DataType`].
+    /// A Lance `bfloat16` field, or a list whose leaf is Lance `bfloat16`,
+    /// keeps that extension identity. Every other field uses [`Self::new`]
+    /// on the storage [`DataType`].
     pub fn new_for_field(field: &Field) -> Self {
         if is_bfloat16_field(field) {
             Self::new_bfloat16()
+        } else if field_has_bfloat16_leaf(field) {
+            let mut acc = Self::new(field.data_type());
+            acc.bfloat16 = true;
+            acc.nan_count = Some(0);
+            acc.negative_nan_count = Some(0);
+            acc
         } else {
             Self::new(field.data_type())
         }
@@ -182,7 +190,8 @@ impl StatisticsAccumulator {
         &self.data_type
     }
 
-    /// Returns true when this accumulator tracks Lance `bfloat16` values.
+    /// Returns true when this accumulator tracks Lance `bfloat16` values,
+    /// including as the leaf of a list.
     pub fn is_bfloat16(&self) -> bool {
         self.bfloat16
     }
@@ -214,7 +223,7 @@ impl StatisticsAccumulator {
                 array.data_type()
             )));
         }
-        let field_is_bfloat16 = is_bfloat16_field(field);
+        let field_is_bfloat16 = field_has_bfloat16_leaf(field);
         if self.bfloat16 != field_is_bfloat16 {
             return Err(ArrowError::InvalidArgumentError(format!(
                 "Type mismatch: expected {}, got {}",
@@ -348,13 +357,21 @@ impl StatisticsAccumulator {
             }
             _ => {
                 if let Some(ref mut nan_count) = self.nan_count {
-                    let counts = count_nans_signed(item_array);
+                    let counts = if self.bfloat16 {
+                        count_bfloat16_nans(item_array)
+                    } else {
+                        count_nans_signed(item_array)
+                    };
                     *nan_count += counts.total;
                     if let Some(ref mut negative) = self.negative_nan_count {
                         *negative += counts.negative;
                     }
                 }
-                let (batch_min, batch_max) = find_min_max(item_array)?;
+                let (batch_min, batch_max) = if self.bfloat16 {
+                    find_bfloat16_min_max(item_array)?
+                } else {
+                    find_min_max(item_array)?
+                };
                 self.update_min(batch_min);
                 self.update_max(batch_max);
             }
@@ -566,8 +583,20 @@ macro_rules! find_extrema_bytes {
     };
 }
 
-fn field_type_label(field: &Field) -> String {
+fn field_has_bfloat16_leaf(field: &Field) -> bool {
     if is_bfloat16_field(field) {
+        return true;
+    }
+    match field.data_type() {
+        DataType::List(child) | DataType::LargeList(child) | DataType::FixedSizeList(child, _) => {
+            field_has_bfloat16_leaf(child)
+        }
+        _ => false,
+    }
+}
+
+fn field_type_label(field: &Field) -> String {
+    if field_has_bfloat16_leaf(field) {
         BFLOAT16_EXT_NAME.to_string()
     } else {
         format!("{:?}", field.data_type())
@@ -1175,6 +1204,117 @@ mod tests {
             bfloat16_scalar_value(stats.max.as_ref().unwrap()),
             bf16::from_f32(2.0)
         );
+    }
+
+    fn bfloat16_item_field() -> Arc<Field> {
+        Arc::new(bfloat16_field().with_name("item"))
+    }
+
+    fn plain_binary2_item_field() -> Arc<Field> {
+        Arc::new(Field::new("item", DataType::FixedSizeBinary(2), true))
+    }
+
+    fn nested_bfloat16_case(kind: &str, values: ArrayRef) -> (Field, ArrayRef) {
+        let item = bfloat16_item_field();
+        match kind {
+            "list" => {
+                let field = Field::new("x", DataType::List(item.clone()), true);
+                let offsets = arrow_buffer::OffsetBuffer::from_lengths([values.len()]);
+                let array = ListArray::new(item, offsets, values, None);
+                (field, Arc::new(array))
+            }
+            "large_list" => {
+                let field = Field::new("x", DataType::LargeList(item.clone()), true);
+                let offsets = arrow_buffer::OffsetBuffer::from_lengths([values.len()]);
+                let array = LargeListArray::new(item, offsets, values, None);
+                (field, Arc::new(array))
+            }
+            "fixed_size_list" => {
+                let size = i32::try_from(values.len()).unwrap();
+                let field = Field::new("x", DataType::FixedSizeList(item.clone(), size), true);
+                let array = FixedSizeListArray::new(item, size, values, None);
+                (field, Arc::new(array))
+            }
+            other => panic!("unknown list kind {other}"),
+        }
+    }
+
+    fn nested_plain_binary2_case(kind: &str, values: ArrayRef) -> (Field, ArrayRef) {
+        let item = plain_binary2_item_field();
+        match kind {
+            "list" => {
+                let field = Field::new("x", DataType::List(item.clone()), true);
+                let offsets = arrow_buffer::OffsetBuffer::from_lengths([values.len()]);
+                (field, Arc::new(ListArray::new(item, offsets, values, None)))
+            }
+            "large_list" => {
+                let field = Field::new("x", DataType::LargeList(item.clone()), true);
+                let offsets = arrow_buffer::OffsetBuffer::from_lengths([values.len()]);
+                (
+                    field,
+                    Arc::new(LargeListArray::new(item, offsets, values, None)),
+                )
+            }
+            "fixed_size_list" => {
+                let size = i32::try_from(values.len()).unwrap();
+                let field = Field::new("x", DataType::FixedSizeList(item.clone(), size), true);
+                (
+                    field,
+                    Arc::new(FixedSizeListArray::new(item, size, values, None)),
+                )
+            }
+            other => panic!("unknown list kind {other}"),
+        }
+    }
+
+    #[rstest]
+    #[case::list("list")]
+    #[case::large_list("large_list")]
+    #[case::fixed_size_list("fixed_size_list")]
+    fn test_nested_bfloat16_numeric_order_nan_and_mix(#[case] kind: &str) {
+        let values = bfloat16_storage(&[
+            Some(bf16::from_f32(1.0)),
+            Some(bf16::NAN),
+            Some(bf16::from_bits(bf16::NAN.to_bits() | 0x8000)),
+            Some(bf16::from_f32(2.0)),
+        ]);
+        let (field, array) = nested_bfloat16_case(kind, values);
+        let mut acc = StatisticsAccumulator::new_for_field(&field);
+        assert!(acc.is_bfloat16());
+        acc.update_for_field(&array, &field).unwrap();
+        let stats = acc.statistics();
+        assert_eq!(
+            bfloat16_scalar_value(stats.min.as_ref().unwrap()),
+            bf16::from_f32(1.0)
+        );
+        assert_eq!(
+            bfloat16_scalar_value(stats.max.as_ref().unwrap()),
+            bf16::from_f32(2.0)
+        );
+        assert_eq!(stats.nan_count, Some(2));
+        assert_eq!(stats.negative_nan_count, Some(1));
+        assert_eq!(stats.item_nulls, Some(0));
+
+        let plain_values = plain_binary2(&[&[0x80, 0x3f], &[0x00, 0x40]]);
+        let (plain_field, plain_array) = nested_plain_binary2_case(kind, plain_values.clone());
+        assert!(acc.update_for_field(&plain_array, &plain_field).is_err());
+
+        let mut binary_acc = StatisticsAccumulator::new_for_field(&plain_field);
+        assert!(!binary_acc.is_bfloat16());
+        assert!(binary_acc.update_for_field(&array, &field).is_err());
+        binary_acc
+            .update_for_field(&plain_array, &plain_field)
+            .unwrap();
+        let binary_stats = binary_acc.finish();
+        assert_eq!(
+            fixed_size_binary_value(binary_stats.min.as_ref().unwrap()),
+            vec![0x00, 0x40]
+        );
+        assert_eq!(
+            fixed_size_binary_value(binary_stats.max.as_ref().unwrap()),
+            vec![0x80, 0x3f]
+        );
+        assert_eq!(binary_stats.nan_count, None);
     }
 
     #[rstest]

@@ -9,7 +9,7 @@
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use arrow_array::{Array, make_array};
 use arrow_data::ArrayData;
-use arrow_schema::{ArrowError, Field};
+use arrow_schema::{ArrowError, DataType, Field};
 use lance_arrow::bfloat16::BFLOAT16_EXT_NAME;
 use lance_arrow::scalar::ArrowScalar;
 use lance_arrow::stats::Statistics as ArrowStatistics;
@@ -138,7 +138,10 @@ impl StatisticsAccumulator {
 
     fn __repr__(&self) -> String {
         match &self.inner {
-            Some(inner) if inner.is_bfloat16() => {
+            Some(inner)
+                if inner.is_bfloat16()
+                    && matches!(inner.data_type(), DataType::FixedSizeBinary(2)) =>
+            {
                 format!("StatisticsAccumulator(data_type={BFLOAT16_EXT_NAME})")
             }
             Some(inner) => format!("StatisticsAccumulator(data_type={})", inner.data_type()),
