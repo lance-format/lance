@@ -19,7 +19,8 @@ use lance_file::blob_ref_summary::{ManagedBlobExtent, ManagedBlobObject};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::providers::BuiltinPhysicalStoreKind;
 use lance_io::object_store::{
-    ObjectStore, ObjectStoreParams, ObjectStoreRegistry, canonical_storage_scheme, uri_to_url,
+    ObjectStore, ObjectStoreParams, ObjectStoreRegistry, canonical_storage_scheme,
+    is_same_registered_base_authority, uri_to_url,
 };
 use lance_io::stream::SendableRecordBatchStream;
 use lance_table::feature_flags::{MANAGED_BLOBS_META_KEY, managed_blobs_enabled};
@@ -799,11 +800,11 @@ async fn visit_managed_references(
 /// returned array only to that base, using the same base registry. Reusing
 /// primary-storage objects in a registered base requires a registered base
 /// whose path is spelled exactly like the dataset URI, or resolves to the same
-/// object store and path with the same effective store params (so a trailing
-/// slash or scheme case is tolerated) and opens a store on the same backend.
-/// With a storage options provider each base gets its own scoped provider,
-/// and each opened `memory://` store is a new backend, so in both cases only
-/// the exact spelling matches.
+/// storage authority, store prefix and path with the same effective store
+/// params (so a trailing slash or scheme case is tolerated). A differently
+/// spelled base also needs its store to share the dataset store's backend, or
+/// both must come from the same built-in local or cloud provider, so such a
+/// `memory://` or custom-provider base usually does not match.
 /// If several match, a base marked `is_dataset_root` wins, then an exact
 /// spelling, then the lowest ID. If none matches, this function returns an
 /// error.
@@ -1468,17 +1469,18 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
 /// Find the registered base ID that refers to `dataset`'s primary root.
 ///
 /// A base matches when its path is spelled exactly like `dataset.uri()`, or
-/// when its provider-extracted path, store prefix and effective store params
-/// equal the dataset's, so spellings the provider normalizes (a trailing slash,
+/// when it is in the dataset's storage authority and its provider-extracted
+/// path, store prefix and effective store params equal the dataset's, so
+/// spellings the provider normalizes (a trailing slash,
 /// scheme case, a local path vs `file://`) still match. Store params are part
 /// of the check because base-scoped options, such as an endpoint, can point a
 /// base with the same bucket and path at another store. Among matches, a base
 /// marked `is_dataset_root` wins, then an exact spelling, then the lowest ID.
 ///
-/// Only an exact spelling reuses the primary store. Any other spelling opens
-/// its own store, so it matches only if that store reaches the primary
-/// store's backend; a `memory://` base never does, because each opened
-/// memory store is a new, empty backend.
+/// An exact spelling is accepted without opening a store, as before. Any
+/// other spelling is accepted only if the store opened for it shares the
+/// primary store's backend or comes from the same built-in local or cloud
+/// provider; `memory://` and custom providers can open a new backend for it.
 async fn find_primary_base_id(dataset: &Table) -> Option<u32> {
     let mut candidates = primary_base_candidates(dataset);
     candidates.sort_unstable_by_key(|&(is_root, exact, id)| (Reverse(is_root), Reverse(exact), id));
@@ -1500,11 +1502,10 @@ async fn find_primary_base_id(dataset: &Table) -> Option<u32> {
 }
 
 /// Whether `store`, opened for a registered base, reads the same objects as
-/// `primary`: it is the same store or backend, or both come from the same
-/// built-in provider. The caller has already matched the store prefix.
-fn reaches_same_backend(store: &Arc<ObjectStore>, primary: &Arc<ObjectStore>) -> bool {
-    Arc::ptr_eq(store, primary)
-        || Arc::ptr_eq(&store.inner, &primary.inner)
+/// `primary`: it shares the primary store's backend, or both come from the
+/// same built-in provider. The caller has already matched the store prefix.
+fn reaches_same_backend(store: &ObjectStore, primary: &ObjectStore) -> bool {
+    Arc::ptr_eq(&store.inner, &primary.inner)
         || store
             .builtin_physical_store_kind()
             .is_some_and(|kind| primary.builtin_physical_store_kind() == Some(kind))
@@ -1534,6 +1535,17 @@ fn primary_base_candidates(dataset: &Table) -> Vec<(bool, bool, u32)> {
             if &extracted_path != primary_path {
                 continue;
             }
+            // A base outside the root's storage authority opens only with
+            // `allow_external_blob_outside_bases`, which a reader need not set.
+            if !is_same_registered_base_authority(
+                dataset.uri(),
+                dataset.initial_storage_options(),
+                &base.path,
+            )
+            .unwrap_or(false)
+            {
+                continue;
+            }
             let store_params = dataset.state.store_params_for_base(Some(base));
             store_params == primary_store_params
                 && matches!(
@@ -1558,7 +1570,10 @@ mod tests {
     use bytes::Bytes;
     use lance_core::utils::tempfile::TempDir;
     use lance_file::version::LanceFileVersion;
-    use lance_io::object_store::{StorageOptionsAccessor, WrappingObjectStore};
+    use lance_io::object_store::providers::shared_memory::SharedMemoryStoreProvider;
+    use lance_io::object_store::{
+        ObjectStoreProvider, StorageOptionsAccessor, WrappingObjectStore,
+    };
     use object_store::ObjectStore as OSObjectStore;
     use rstest::rstest;
     use url::Url;
@@ -1664,17 +1679,21 @@ mod tests {
         BasePath::new(id, path.into(), Some(format!("base{id}")), is_dataset_root)
     }
 
-    /// A differently spelled `memory://` base opens its own, empty backend,
-    /// with or without a wrapper, so it must not be named as the root.
+    /// A differently spelled `memory://` base opens a new, empty backend,
+    /// unless the store registry hands back the primary store itself. That
+    /// happens only when the write and the base share a session and no
+    /// wrapper bypasses the registry cache.
     #[rstest]
-    #[case::trailing_slash("memory:///ds", "memory:///ds/", false)]
-    #[case::scheme_case("memory:///ds", "MEMORY:///ds", false)]
-    #[case::wrapped_trailing_slash("memory:///ds", "memory:///ds/", true)]
+    #[case::trailing_slash("memory:///ds/", false, false)]
+    #[case::scheme_case("MEMORY:///ds", false, false)]
+    #[case::wrapped_trailing_slash("memory:///ds/", true, false)]
+    #[case::wrapped_shared_session("memory:///ds/", true, true)]
+    #[case::shared_session("memory:///ds/", false, true)]
     #[tokio::test]
-    async fn test_primary_base_rejects_unreadable_memory_spelling(
-        #[case] registered_uri: &str,
+    async fn test_primary_base_memory_spelling(
         #[case] open_uri: &str,
         #[case] is_wrapped: bool,
+        #[case] is_shared_session: bool,
     ) {
         let (field, batch) = blob_input();
         let params = WriteParams {
@@ -1683,8 +1702,9 @@ mod tests {
                 object_store_wrapper: Some(Arc::new(PassThroughWrapper)),
                 ..Default::default()
             }),
+            session: is_shared_session.then(|| Arc::new(crate::TableSession::default())),
             initial_bases: Some(vec![
-                base(1, registered_uri, true),
+                base(1, "memory:///ds", true),
                 base(2, "memory:///other", false),
             ]),
             ..Default::default()
@@ -1694,6 +1714,117 @@ mod tests {
             .execute(vec![batch])
             .await
             .unwrap();
+        let result = preserve_row0(&table, &field, 2).await;
+        if is_shared_session && !is_wrapped {
+            let prepared = result.unwrap();
+            let store = table.object_store(Some(1)).await.unwrap();
+            assert!(Arc::ptr_eq(&store, &table.state.object_store));
+            assert_eq!(blob_id(&prepared), 1);
+            assert_eq!(read_prepared_row0(&table, &prepared).await, "hello");
+        } else {
+            let err = result.unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+            assert!(err.to_string().contains("has no registered base"), "{err}");
+        }
+    }
+
+    /// An exact spelling is the root without opening its store, as on main,
+    /// even when its own base-scoped options make its store a separate
+    /// instance with different store params. `shared-memory://` has no
+    /// built-in kind, so a backend check would refuse it although it reads the
+    /// same objects.
+    #[tokio::test]
+    async fn test_primary_base_exact_spelling_skips_backend_check() {
+        let (field, batch) = blob_input();
+        let params = WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            store_params: Some(ObjectStoreParams {
+                storage_options_accessor: Some(Arc::new(
+                    StorageOptionsAccessor::with_static_options(HashMap::from([(
+                        "base_1.aws_endpoint".to_string(),
+                        "http://independent".to_string(),
+                    )])),
+                )),
+                ..Default::default()
+            }),
+            initial_bases: Some(vec![
+                base(1, "shared-memory://exact-spelling/ds", true),
+                base(2, "shared-memory://exact-spelling/other", false),
+            ]),
+            ..Default::default()
+        };
+        let table = InsertBuilder::new("shared-memory://exact-spelling/ds")
+            .with_params(&params)
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        let store = table.object_store(Some(1)).await.unwrap();
+        assert!(!Arc::ptr_eq(&store.inner, &table.state.object_store.inner));
+        let prepared = preserve_row0(&table, &field, 2).await.unwrap();
+        assert_eq!(blob_id(&prepared), 1);
+        assert_eq!(read_prepared_row0(&table, &prepared).await, "hello");
+    }
+
+    /// Resolves every `pathonly://<host>/<path>` to one shared backend, with
+    /// `<path>` as the object path, so bases on different hosts share
+    /// extracted path, store prefix and backend.
+    #[derive(Debug, Default)]
+    struct PathOnlyProvider(SharedMemoryStoreProvider);
+
+    #[lance_derive::async_trait]
+    impl ObjectStoreProvider for PathOnlyProvider {
+        async fn new_store(
+            &self,
+            base_path: Url,
+            params: &ObjectStoreParams,
+        ) -> Result<ObjectStore> {
+            let shared = Url::parse(&format!("shared-memory://pathonly{}", base_path.path()))
+                .map_err(|err| Error::invalid_input(err.to_string()))?;
+            let mut store = self.0.new_store(shared, params).await?;
+            store.store_prefix = "pathonly".to_string();
+            Ok(store)
+        }
+
+        fn extract_path(&self, url: &Url) -> Result<Path> {
+            Ok(Path::from(url.path().trim_start_matches('/')))
+        }
+
+        fn calculate_object_store_prefix(
+            &self,
+            _url: &Url,
+            _storage_options: Option<&HashMap<String, String>>,
+        ) -> Result<String> {
+            Ok("pathonly".to_string())
+        }
+    }
+
+    /// A base in another storage authority opens only while
+    /// `allow_external_blob_outside_bases` is set, so a reader without it
+    /// could not read a descriptor that names it.
+    #[tokio::test]
+    async fn test_primary_base_rejects_base_in_another_authority() {
+        let session = Arc::new(crate::TableSession::default());
+        session
+            .store_registry()
+            .insert("pathonly", Arc::new(PathOnlyProvider::default()));
+        let (field, batch) = blob_input();
+        let params = WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            session: Some(session),
+            allow_external_blob_outside_bases: true,
+            initial_bases: Some(vec![
+                base(1, "pathonly://other-host/ds", true),
+                base(2, "pathonly://host/other", false),
+            ]),
+            ..Default::default()
+        };
+        let mut table = InsertBuilder::new("pathonly://host/ds")
+            .with_params(&params)
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        table.state.allow_external_blob_outside_bases = true;
+        assert!(table.object_store(Some(1)).await.is_ok());
         let err = preserve_row0(&table, &field, 2).await.unwrap_err();
         assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
         assert!(err.to_string().contains("has no registered base"), "{err}");
@@ -1759,6 +1890,7 @@ mod tests {
     #[case::root_flag_over_exact_spelling(vec![(1, "exact", false), (3, "slash", true)], 3)]
     #[case::lowest_id_among_roots(vec![(5, "scheme", true), (3, "slash", true)], 3)]
     #[case::exact_spelling_over_lower_id(vec![(1, "slash", false), (4, "exact", false)], 4)]
+    #[case::exact_spelling_among_roots(vec![(1, "slash", true), (4, "exact", true)], 4)]
     #[tokio::test]
     async fn test_primary_base_tie_break(
         #[case] roots: Vec<(u32, &str, bool)>,
@@ -1793,11 +1925,24 @@ mod tests {
         assert_eq!(read_prepared_row0(&table, &prepared).await, "hello");
     }
 
+    /// Make `<root>/ds` and `<root>/other` and return the `file://` URL of
+    /// each.
+    fn local_dirs(root: &TempDir) -> (String, String) {
+        let ds = root.std_path().join("ds");
+        let other = root.std_path().join("other");
+        std::fs::create_dir_all(&ds).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let url = |path| Url::from_file_path(path).unwrap().to_string();
+        (url(&ds), url(&other))
+    }
+
     /// A base-scoped option such as an endpoint makes a base a different store
-    /// even when its path and store prefix match, so only the exact spelling
-    /// may refer to the root.
+    /// even when its path, store prefix and backend kind match, so only the
+    /// exact spelling may refer to the root.
     #[tokio::test]
     async fn test_primary_base_rejects_normalized_base_with_scoped_options() {
+        let root = TempDir::default();
+        let (ds_url, other_url) = local_dirs(&root);
         let (field, batch) = blob_input();
         let params = WriteParams {
             data_storage_version: Some(LanceFileVersion::V2_2),
@@ -1811,21 +1956,41 @@ mod tests {
                 ..Default::default()
             }),
             initial_bases: Some(vec![
-                base(1, "memory:///ds", false),
-                base(2, "memory:///other", false),
-                base(3, "memory:///ds/", true),
+                base(1, ds_url.clone(), false),
+                base(2, other_url, false),
+                base(3, format!("{ds_url}/"), true),
             ]),
             ..Default::default()
         };
-        let table = InsertBuilder::new("memory:///ds")
+        let table = InsertBuilder::new(ds_url.as_str())
             .with_params(&params)
             .execute(vec![batch])
             .await
             .unwrap();
         let prepared = preserve_row0(&table, &field, 2).await.unwrap();
         assert_eq!(blob_id(&prepared), 1);
+        assert_eq!(read_prepared_row0(&table, &prepared).await, "hello");
     }
 
+    /// `file-object-store` reads the same local files as `file`, but its
+    /// store prefix differs, and a base must have the root's store prefix.
+    #[tokio::test]
+    async fn test_primary_base_requires_same_store_prefix() {
+        let root = TempDir::default();
+        let (ds_url, other_url) = local_dirs(&root);
+        let alias = ds_url.replacen("file://", "file-object-store://", 1);
+        let (table, field) = write_with_bases(
+            &ds_url,
+            vec![base(1, alias, true), base(2, other_url, false)],
+        )
+        .await;
+        let err = preserve_row0(&table, &field, 2).await.unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+        assert!(err.to_string().contains("has no registered base"), "{err}");
+    }
+
+    /// Neither a base on another scheme at the same path nor a root base
+    /// elsewhere is the dataset's root.
     #[tokio::test]
     async fn test_primary_base_rejects_same_path_on_another_store() {
         let root = TempDir::default();
@@ -1833,8 +1998,6 @@ mod tests {
         std::fs::create_dir_all(&ds_path).unwrap();
         let other_path = root.std_path().join("other");
         std::fs::create_dir_all(&other_path).unwrap();
-        // Same extracted path as the root but on `memory://`, plus a root base
-        // at another location: neither is the dataset's own root.
         let ds_url_path = Url::from_file_path(&ds_path).unwrap().path().to_string();
         let (table, field) = write_with_bases(
             ds_path.to_str().unwrap(),

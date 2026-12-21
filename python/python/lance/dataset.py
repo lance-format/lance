@@ -96,6 +96,7 @@ from .lance import (
     ExpireVersionsStats,
     IOStats,
     LanceSchema,
+    ManifestInfo,
     ScanStatistics,
     _Dataset,
     _write_dataset,
@@ -3640,6 +3641,53 @@ class LanceDataset(pa.dataset.Dataset):
         """
         value = self._ds.uuid()
         return UUID(value) if value is not None else None
+
+    def manifest_info(self) -> ManifestInfo:
+        """Return structured fields from the opened manifest.
+
+        The snapshot already in memory supplies these fields. The schema,
+        fragments, and table UUID are not included; use :attr:`uuid` for the
+        UUID.
+
+        ``writer_version`` is ``None`` when the manifest was written before
+        that field existed. Physical row counts from those older writers are
+        not trustworthy.
+
+        ``uses_fragment_tree`` follows reader feature flag bit 12. That bit
+        means fragment records live in the manifest fragment tree and the
+        fragments list is empty. This runtime keeps the flag only. It does
+        not keep the tree, so the other fields still describe the opened
+        snapshot.
+
+        ``index_section`` is the file position of the index metadata, or
+        ``None`` when this snapshot has no index section. ``max_fragment_id``
+        is the highest fragment id allocated so far, or ``None`` when no id
+        has been allocated. ``next_row_id`` is the next stable row id to
+        allocate, and is zero when stable row ids are off.
+
+        Returns
+        -------
+        ManifestInfo
+            Writer version, reader and writer feature flags, fragment and row
+            id high-water marks, index section position, and
+            ``uses_fragment_tree``.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> ds = lance.write_dataset(
+        ...     pa.table({"a": [1, 2]}), "memory://manifest-info"
+        ... )
+        >>> info = ds.manifest_info()
+        >>> info.writer_version.library
+        'lance'
+        >>> info.index_section is None
+        True
+        >>> info.uses_fragment_tree
+        False
+        """
+        return self._ds.manifest_info()
 
     @property
     def version(self) -> int:

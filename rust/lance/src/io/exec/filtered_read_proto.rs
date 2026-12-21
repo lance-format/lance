@@ -815,7 +815,8 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::types::{Float32Type, Int32Type, UInt32Type};
     use arrow_array::{
-        Array, ArrayRef, Int32Array, LargeBinaryArray, ListArray, RecordBatch, RecordBatchIterator,
+        Array, ArrayRef, Int32Array, LargeBinaryArray, ListArray, MapArray, RecordBatch,
+        RecordBatchIterator, StringArray, StructArray,
     };
     use arrow_buffer::{NullBuffer, OffsetBuffer};
     use arrow_schema::{DataType, Field};
@@ -2269,5 +2270,112 @@ mod tests {
             .unwrap();
         assert_eq!(plan.fragment_filter_ids.len(), 2);
         assert_eq!(plan.filter_expressions.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_exec_to_proto_roundtrip_with_map_of_struct() {
+        let value_fields = vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Utf8, true),
+        ];
+        let value_type = DataType::Struct(value_fields.clone().into());
+        let entries_field = Arc::new(Field::new(
+            "entries",
+            DataType::Struct(
+                vec![
+                    Field::new("key", DataType::Utf8, false),
+                    Field::new("value", value_type, true),
+                ]
+                .into(),
+            ),
+            false,
+        ));
+        let item_fields = vec![Field::new("c", DataType::Int32, true)];
+        let item_field = Arc::new(Field::new(
+            "item",
+            DataType::Struct(item_fields.clone().into()),
+            true,
+        ));
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("m", DataType::Map(entries_field.clone(), false), true),
+            Field::new("ls", DataType::List(item_field.clone()), true),
+            Field::new("id", DataType::Int32, false),
+        ]));
+
+        let value_struct = StructArray::new(
+            value_fields.into(),
+            vec![
+                Arc::new(Int32Array::from(vec![Some(10)])) as ArrayRef,
+                Arc::new(StringArray::from(vec![Some("x")])) as ArrayRef,
+            ],
+            None,
+        );
+        let entries = StructArray::new(
+            vec![
+                Field::new("key", DataType::Utf8, false),
+                Field::new("value", value_struct.data_type().clone(), true),
+            ]
+            .into(),
+            vec![
+                Arc::new(StringArray::from(vec!["k0"])) as ArrayRef,
+                Arc::new(value_struct) as ArrayRef,
+            ],
+            None,
+        );
+        let map_array = MapArray::new(
+            entries_field,
+            OffsetBuffer::new(vec![0i32, 1, 1, 1].into()),
+            entries,
+            Some(NullBuffer::from(vec![true, true, false])),
+            false,
+        );
+        let item_struct = StructArray::new(
+            item_fields.into(),
+            vec![Arc::new(Int32Array::from(vec![Some(100)])) as ArrayRef],
+            None,
+        );
+        let list_array = ListArray::new(
+            item_field,
+            OffsetBuffer::new(vec![0i32, 1, 1, 1].into()),
+            Arc::new(item_struct),
+            Some(NullBuffer::from(vec![true, true, false])),
+        );
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(map_array) as ArrayRef,
+                Arc::new(list_array) as ArrayRef,
+                Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+        let dataset = Arc::new(Dataset::write(reader, "memory://", None).await.unwrap());
+
+        let state = SessionContext::new().state();
+        let full_filter = datafusion_expr::col("id").eq(datafusion_expr::lit(2i32));
+        let refine_filter = datafusion_expr::col("id").lt(datafusion_expr::lit(3i32));
+        let options = FilteredReadOptions::basic_full_read(&dataset)
+            .with_filter(Some(refine_filter), Some(full_filter))
+            .unwrap();
+        let exec = FilteredReadExec::try_new(dataset.clone(), options, None).unwrap();
+        exec.get_or_create_plan(Arc::new(TaskContext::default()))
+            .await
+            .unwrap();
+
+        let proto = filtered_read_exec_to_proto(&exec, &state).await.unwrap();
+        assert!(proto.plan.is_some());
+        let back = filtered_read_exec_from_proto(proto, Some(dataset), None, &state)
+            .await
+            .unwrap();
+        let out_schema = back.schema();
+        let batches = collect(Arc::new(back), Arc::new(TaskContext::default()))
+            .await
+            .unwrap();
+        let result = arrow_select::concat::concat_batches(&out_schema, &batches).unwrap();
+        assert_eq!(result.num_rows(), 1);
+        assert_eq!(result["id"].as_primitive::<Int32Type>().values(), &[2]);
+        assert!(result["m"].is_valid(0));
+        assert_eq!(result["m"].as_map().value_length(0), 0);
     }
 }

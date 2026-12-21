@@ -350,14 +350,50 @@ impl LanceNamespace for DirectoryNamespace {
         let table_uri = self.table_full_uri(&table_name);
         let table_path = self.table_path(&table_name);
 
-        self.object_store
-            .remove_dir_all(table_path)
-            .await
-            .map_err(|e| {
-                lance_core::Error::from(NamespaceError::Internal {
-                    message: format!("Failed to drop table {}: {:?}", table_name, e),
-                })
-            })?;
+        let drop_error = |e: lance_core::Error| {
+            lance_core::Error::from(NamespaceError::Internal {
+                message: format!("Failed to drop table {}: {:?}", table_name, e),
+            })
+        };
+        let legacy = self.legacy_marker_dir(&table_name);
+        let missing = match self.object_store.remove_dir_all(table_path).await {
+            Ok(()) => None,
+            // A table declared by an earlier release may have only the markers
+            // under the legacy name below, and no directory here.
+            Err(e)
+                if legacy.is_some()
+                    && super::manifest::ManifestNamespace::is_not_found_load_error(&e) =>
+            {
+                Some(e)
+            }
+            Err(e) => return Err(drop_error(e)),
+        };
+        // Remove the markers an earlier release wrote under the legacy name, but
+        // nothing else there: other files under that name belong to another table.
+        let mut removed_marker = false;
+        if let Some(legacy) = legacy {
+            for marker in [".lance-reserved", ".lance-deregistered"] {
+                let marker = legacy.clone().join(marker);
+                if !self
+                    .object_store
+                    .exists(&marker)
+                    .await
+                    .map_err(drop_error)?
+                {
+                    continue;
+                }
+                self.object_store
+                    .delete(&marker)
+                    .await
+                    .map_err(drop_error)?;
+                removed_marker = true;
+            }
+        }
+        if let Some(e) = missing
+            && !removed_marker
+        {
+            return Err(drop_error(e));
+        }
 
         Ok(DropTableResponse {
             id: request.id,
@@ -560,8 +596,11 @@ impl LanceNamespace for DirectoryNamespace {
         // The atomic put only prevents races between concurrent declare_table calls,
         // not between declare_table and existing data.
         let status = self.check_table_status(&table_name).await?;
-        if status.exists && !status.has_reserved_file {
-            // Table has data but no reserved file - it was created with data
+        // A table with data but no reserved file was created with data. A
+        // reserved file is also checked here because one written by an earlier
+        // release sits in the legacy marker directory, which the atomic put
+        // below does not see.
+        if status.exists {
             return Err(NamespaceError::TableAlreadyExists {
                 message: table_name.to_string(),
             }
