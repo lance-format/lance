@@ -10288,6 +10288,75 @@ async fn test_json_inverted_flat_match_query() {
     assert_eq!(2, batch.num_rows());
 }
 
+/// An index created with no rows to train on must still tokenize the column as
+/// JSON, for the rows it has not indexed yet and for those `optimize_indices` adds.
+#[rstest]
+#[case::empty_table(true)]
+#[case::untrained(false)]
+#[tokio::test]
+async fn test_json_inverted_created_without_training_rows(#[case] empty_table: bool) {
+    let batch = json_batch(vec![
+        r#"{"title":"red fox"}"#,
+        r#"{"title":"blue bird"}"#,
+        r#"{"title":"grey fox"}"#,
+        r#"{"body":"fox"}"#,
+    ]);
+    let schema = batch.schema();
+    let initial = if empty_table {
+        batch.slice(0, 0)
+    } else {
+        batch.clone()
+    };
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(initial)], schema.clone()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    dataset
+        .create_index_builder(
+            &["json"],
+            IndexType::Inverted,
+            &InvertedIndexParams::default(),
+        )
+        .name("json_idx".into())
+        .train(empty_table)
+        .await
+        .unwrap();
+    if empty_table {
+        dataset
+            .append(RecordBatchIterator::new([Ok(batch)], schema), None)
+            .await
+            .unwrap();
+    }
+
+    for is_optimized in [false, true] {
+        if is_optimized {
+            dataset
+                .optimize_indices(&OptimizeOptions::default())
+                .await
+                .unwrap();
+        }
+        let unindexed = dataset.unindexed_fragments("json_idx").await.unwrap();
+        assert_eq!(unindexed.is_empty(), is_optimized);
+
+        let query = MatchQuery::new("title,str,fox".into()).with_column(Some("json".into()));
+        let hits = dataset
+            .scan()
+            .with_row_id()
+            .full_text_search(FullTextSearchQuery::new_query(FtsQuery::Match(query)))
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let mut ids = hits[ROW_ID].as_primitive::<UInt64Type>().values().to_vec();
+        ids.sort_unstable();
+        assert_eq!(ids, [0, 2], "is_optimized={is_optimized}");
+    }
+}
+
 #[tokio::test]
 async fn test_json_inverted_segment_merge() {
     let batch = json_batch(vec![
