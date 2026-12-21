@@ -22,7 +22,7 @@ use async_recursion::async_recursion;
 use futures::{Future, FutureExt, StreamExt, TryStreamExt, stream};
 use lance_arrow::*;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache};
-use lance_core::datatypes::{Field, Schema};
+use lance_core::datatypes::{Field, Schema, first_decimal32_or_decimal64_field};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 use lance_io::stream::{RecordBatchStream, RecordBatchStreamAdapter};
@@ -122,6 +122,23 @@ impl<T: StableStringCacheValue> CacheKey for StringCacheKey<'_, T> {
     }
 }
 
+/// The legacy file format predates `decimal:32` / `decimal:64`, so a file whose schema
+/// holds one must be rejected.
+fn reject_decimal32_and_decimal64(path: &Path, schema: &Schema) -> Result<()> {
+    if let Some(field) = first_decimal32_or_decimal64_field(schema) {
+        return Err(Error::corrupt_file(
+            path.clone(),
+            format!(
+                "File version V1 has field '{}' of logical type '{}', which requires \
+                 file version 2.3 or later",
+                field.name,
+                field.logical_type.as_str()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 impl FileReader {
     /// Open file reader
     ///
@@ -173,6 +190,9 @@ impl FileReader {
         max_field_id: i32,
         session: Option<&LanceCache>,
     ) -> Result<Self> {
+        // The legacy format predates `decimal:32` / `decimal:64`; a file whose schema
+        // holds one is invalid regardless of which implementation wrote it.
+        reject_decimal32_and_decimal64(path, &schema)?;
         let metadata = match metadata {
             Some(metadata) => metadata,
             None => Self::read_metadata(object_reader.as_ref(), session).await?,
@@ -207,6 +227,7 @@ impl FileReader {
         })
     }
 
+    #[expect(deprecated, reason = "V1 metadata uses pointer-sized file positions")]
     pub async fn read_metadata(
         object_reader: &dyn Reader,
         cache: Option<&LanceCache>,
@@ -321,6 +342,33 @@ impl FileReader {
         self.metadata.is_empty()
     }
 
+    /// Estimate the decoded Arrow byte size of legacy V1 row group `batch_id` for
+    /// `projection` without reading any variable-width payload bytes.
+    ///
+    /// For `VarBinary` columns, reads only the first and terminal 8-byte `i64` offsets
+    /// (16 bytes total I/O per column) to compute exact payload bytes.
+    #[doc(hidden)]
+    pub async fn estimate_row_group_decoded_bytes(
+        &self,
+        batch_id: i32,
+        projection: &Schema,
+    ) -> Result<V1RowGroupEstimate> {
+        let field_ests = futures::future::try_join_all(
+            projection
+                .fields
+                .iter()
+                .map(|field| estimate_v1_field_bytes(self, field, batch_id, &self.page_table)),
+        )
+        .await?;
+        let mut total = V1RowGroupEstimate::default();
+        for field_est in field_ests {
+            total.decoded_bytes = total.decoded_bytes.saturating_add(field_est.decoded_bytes);
+            total.max_32bit_col_bytes =
+                total.max_32bit_col_bytes.max(field_est.max_32bit_col_bytes);
+        }
+        Ok(total)
+    }
+
     /// Read a batch of data from the file.
     ///
     /// The schema of the returned [RecordBatch] is set by [`FileReader::schema()`].
@@ -347,7 +395,16 @@ impl FileReader {
         if range.is_empty() {
             return Ok(RecordBatch::new_empty(Arc::new(projection.into())));
         }
-        let range_in_batches = self.metadata.range_to_batches(range)?;
+        let range_in_batches = self.metadata.range_to_batches(range.clone())?;
+        if range_in_batches.is_empty() {
+            // `range_to_batches` returns an empty mapping when the request starts
+            // before the first batch offset, which happens with corrupt metadata.
+            // Indexing `batches[0]` below would then panic.
+            return Err(Error::invalid_input(format!(
+                "Range {range:?} does not overlap any batch in a file with {} rows",
+                self.len()
+            )));
+        }
         let batches =
             stream::iter(range_in_batches)
                 .map(|(batch_id, range)| async move {
@@ -506,6 +563,168 @@ pub async fn read_batch(
     }
 }
 
+/// Pre-decode byte size estimate for one legacy V1 row group.
+#[doc(hidden)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct V1RowGroupEstimate {
+    /// Total decoded Arrow byte size across all projected columns in the row group.
+    pub decoded_bytes: u64,
+    /// Largest single 32-bit offset (`Utf8`/`Binary`) payload byte size in the row group.
+    pub max_32bit_col_bytes: u64,
+}
+
+#[async_recursion]
+async fn estimate_v1_field_bytes(
+    reader: &FileReader,
+    field: &Field,
+    batch_id: i32,
+    page_table: &PageTable,
+) -> Result<V1RowGroupEstimate> {
+    let data_type = field.data_type();
+    if data_type.is_fixed_stride() {
+        let page_info = get_page_info(page_table, field, batch_id)?;
+        let len = page_info.length as u64;
+        let data_bytes = v1_fixed_stride_bytes(&data_type, len);
+        let validity = if field.nullable { len.div_ceil(8) } else { 0 };
+        return Ok(V1RowGroupEstimate {
+            decoded_bytes: data_bytes.saturating_add(validity),
+            max_32bit_col_bytes: 0,
+        });
+    }
+
+    match data_type {
+        DataType::Null => Ok(V1RowGroupEstimate::default()),
+        DataType::Utf8 | DataType::Binary | DataType::LargeUtf8 | DataType::LargeBinary => {
+            let page_info = get_page_info(page_table, field, batch_id)?;
+            let len = page_info.length;
+            if len == 0 {
+                return Ok(V1RowGroupEstimate::default());
+            }
+            // V1 BinaryEncoder stores `length + 1` little-endian `i64` byte positions
+            // starting at `page_info.position`. Read only offset 0 and offset `length`
+            // (16 bytes total, zero payload I/O) to obtain the exact payload size.
+            let first_start = page_info.position as u64;
+            let last_start = first_start
+                .checked_add((len as u64).checked_mul(8).ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        "v1 binary page",
+                        format!("binary offset position overflow for length {len}"),
+                    )
+                })?)
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        "v1 binary page",
+                        format!("binary offset position overflow at {}", page_info.position),
+                    )
+                })?;
+            let (first_bytes, last_bytes) = futures::try_join!(
+                reader
+                    .object_reader
+                    .get_range_u64(first_start..first_start + 8),
+                reader
+                    .object_reader
+                    .get_range_u64(last_start..last_start + 8),
+            )?;
+            let first_pos =
+                i64::from_le_bytes(first_bytes.as_ref().try_into().map_err(|_| {
+                    Error::corrupt_file_named("v1 binary page", "short first offset")
+                })?);
+            let last_pos =
+                i64::from_le_bytes(last_bytes.as_ref().try_into().map_err(|_| {
+                    Error::corrupt_file_named("v1 binary page", "short last offset")
+                })?);
+            let payload_bytes = u64::try_from(last_pos.saturating_sub(first_pos)).unwrap_or(0);
+            let offset_width: u64 = match data_type {
+                DataType::Utf8 | DataType::Binary => 4,
+                DataType::LargeUtf8 | DataType::LargeBinary => 8,
+                _ => unreachable!(),
+            };
+            let len_u64 = len as u64;
+            let overhead =
+                (len_u64 + 1)
+                    .saturating_mul(offset_width)
+                    .saturating_add(if field.nullable {
+                        len_u64.div_ceil(8)
+                    } else {
+                        0
+                    });
+            let max_32bit_col_bytes = if matches!(data_type, DataType::Utf8 | DataType::Binary) {
+                payload_bytes
+            } else {
+                0
+            };
+            Ok(V1RowGroupEstimate {
+                decoded_bytes: payload_bytes.saturating_add(overhead),
+                max_32bit_col_bytes,
+            })
+        }
+        DataType::Dictionary(key_type, _) => {
+            let page_info = get_page_info(page_table, field, batch_id)?;
+            let len = page_info.length as u64;
+            let key_bytes = v1_fixed_stride_bytes(&key_type, len);
+            let dict_bytes = field
+                .dictionary
+                .as_ref()
+                .and_then(|d| d.values.as_ref())
+                .map(|arr| arr.get_buffer_memory_size() as u64)
+                .unwrap_or(0);
+            let validity = if field.nullable { len.div_ceil(8) } else { 0 };
+            Ok(V1RowGroupEstimate {
+                decoded_bytes: key_bytes
+                    .saturating_add(dict_bytes)
+                    .saturating_add(validity),
+                max_32bit_col_bytes: 0,
+            })
+        }
+        DataType::Struct(_) => {
+            let mut total = V1RowGroupEstimate::default();
+            for child in &field.children {
+                let child_est =
+                    estimate_v1_field_bytes(reader, child, batch_id, page_table).await?;
+                total.decoded_bytes = total.decoded_bytes.saturating_add(child_est.decoded_bytes);
+                total.max_32bit_col_bytes =
+                    total.max_32bit_col_bytes.max(child_est.max_32bit_col_bytes);
+            }
+            if field.nullable {
+                let rows = reader.num_rows_in_batch(batch_id) as u64;
+                total.decoded_bytes = total.decoded_bytes.saturating_add(rows.div_ceil(8));
+            }
+            Ok(total)
+        }
+        DataType::List(_) | DataType::LargeList(_) => {
+            let page_info = get_page_info(page_table, field, batch_id)?;
+            let len = page_info.length as u64;
+            let offset_width: u64 = if matches!(data_type, DataType::List(_)) {
+                4
+            } else {
+                8
+            };
+            let own_overhead = len
+                .saturating_mul(offset_width)
+                .saturating_add(if field.nullable { len.div_ceil(8) } else { 0 });
+            let child_est =
+                estimate_v1_field_bytes(reader, &field.children[0], batch_id, page_table).await?;
+            Ok(V1RowGroupEstimate {
+                decoded_bytes: own_overhead.saturating_add(child_est.decoded_bytes),
+                max_32bit_col_bytes: child_est.max_32bit_col_bytes,
+            })
+        }
+        _ => Ok(V1RowGroupEstimate::default()),
+    }
+}
+
+fn v1_fixed_stride_bytes(data_type: &DataType, len: u64) -> u64 {
+    match data_type {
+        DataType::Boolean => len.div_ceil(8),
+        DataType::FixedSizeBinary(w) => len.saturating_mul((*w).max(0) as u64),
+        DataType::FixedSizeList(child, dim) => {
+            let count = len.saturating_mul((*dim).max(0) as u64);
+            v1_fixed_stride_bytes(child.data_type(), count)
+        }
+        _ => len.saturating_mul(data_type.byte_width() as u64),
+    }
+}
+
 #[async_recursion]
 async fn read_array(
     reader: &FileReader,
@@ -606,13 +825,13 @@ fn read_null_array(
                 ReadBatchParams::RangeFrom(r) => (r.start, page_info.length),
                 _ => unreachable!(),
             };
-            if idx_end > page_info.length {
+            // Reject reversed ranges and ranges starting past the page as well:
+            // either would otherwise underflow `idx_end - idx_start` (panicking
+            // in debug and wrapping into an enormous allocation in release).
+            if idx_start > idx_end || idx_end > page_info.length {
                 return Err(Error::invalid_input(format!(
                     "NullArray Reader: request([{}..{}]) out of range: [0..{}]",
-                    // and wrap it in here.
-                    idx_start,
-                    idx_end,
-                    page_info.length
+                    idx_start, idx_end, page_info.length
                 )));
             }
             idx_end - idx_start
@@ -822,6 +1041,28 @@ mod tests {
     };
     use arrow_array::{BooleanArray, Int32Array};
     use arrow_schema::{Field as ArrowField, Fields as ArrowFields, Schema as ArrowSchema};
+
+    #[test]
+    fn rejects_decimal32_and_decimal64_schemas() {
+        for data_type in [DataType::Decimal32(9, 2), DataType::Decimal64(18, 2)] {
+            let arrow_schema =
+                ArrowSchema::new(vec![ArrowField::new("d", data_type.clone(), true)]);
+            let schema = Schema::try_from(&arrow_schema).unwrap();
+            let error =
+                reject_decimal32_and_decimal64(&Path::from("/legacy"), &schema).unwrap_err();
+            assert!(
+                error.to_string().contains("requires file version 2.3"),
+                "{data_type}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_legacy_schemas_without_narrow_decimals() {
+        let arrow_schema = ArrowSchema::new(vec![ArrowField::new("i", DataType::Int32, true)]);
+        let schema = Schema::try_from(&arrow_schema).unwrap();
+        reject_decimal32_and_decimal64(&Path::from("/legacy"), &schema).unwrap();
+    }
     use lance_io::object_store::ObjectStoreParams;
 
     #[test]
@@ -1237,6 +1478,28 @@ mod tests {
             &params,
         );
         assert!(arr.await.is_err());
+
+        // A reversed range and a range starting past the page must error instead
+        // of underflowing the requested length.
+        let (start, end) = (25, 10);
+        for params in [
+            ReadBatchParams::Range(start..end),
+            ReadBatchParams::RangeFrom(200..),
+        ] {
+            let result = read_array(
+                &reader,
+                &schema.fields[1],
+                0,
+                reader.page_table.as_ref(),
+                &params,
+            )
+            .await;
+            let Err(error) = result else {
+                panic!("expected an out-of-range error for {params:?}");
+            };
+            assert!(matches!(error, Error::InvalidInput { .. }));
+            assert!(error.to_string().contains("out of range"), "{error}");
+        }
     }
 
     #[tokio::test]
@@ -1408,6 +1671,20 @@ mod tests {
             actual_batch.column_by_name("i").unwrap().as_ref(),
             &Int64Array::from_iter_values(7..25)
         );
+
+        // Corrupt metadata whose first batch starts past the requested range maps
+        // the range to no batches; `read_range` must report an error, not panic.
+        let mut corrupt_reader = reader.clone();
+        corrupt_reader.metadata = Arc::new(Metadata {
+            batch_offsets: vec![10, 100],
+            ..Default::default()
+        });
+        let error = corrupt_reader
+            .read_range(0..5, corrupt_reader.schema())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(error.to_string().contains("does not overlap"), "{error}");
     }
 
     #[tokio::test]

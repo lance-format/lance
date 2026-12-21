@@ -16,9 +16,10 @@ use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use lance_core::ROW_ADDR;
 use lance_index::metrics::NoOpMetricsCollector;
+use lance_index::scalar::json::JsonIndex;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::VALUE_COLUMN_NAME;
-use lance_index::scalar::{CreatedIndex, OldIndexDataFilter, ScalarIndex, index_files_to_table};
+use lance_index::scalar::{OldIndexDataFilter, ScalarIndex};
 use lance_table::format::IndexMetadata;
 use roaring::RoaringBitmap;
 use uuid::Uuid;
@@ -150,25 +151,6 @@ impl<'a> SegmentMerge<'a> {
         Ok(coverage)
     }
 
-    /// Union of the sources' live and retired coverage.
-    pub(in crate::index) fn coverage_union(
-        &self,
-        dataset: &Dataset,
-    ) -> Result<(RoaringBitmap, RoaringBitmap)> {
-        for segment in &self.segments {
-            if segment.fragment_bitmap.is_none() {
-                return Err(Error::invalid_input(format!(
-                    "CreateIndex: segment {} is missing fragment coverage",
-                    segment.uuid
-                )));
-            }
-        }
-        Ok(crate::index::append::split_segment_coverage(
-            dataset,
-            self.segments.iter().copied(),
-        ))
-    }
-
     pub(in crate::index) fn new_store(&self, dataset: &Dataset) -> Result<(Uuid, LanceIndexStore)> {
         let uuid = Uuid::new_v4();
         let store = LanceIndexStore::from_dataset_for_new(dataset, &uuid)?;
@@ -182,7 +164,7 @@ impl<'a> SegmentMerge<'a> {
         uuid: Uuid,
         dataset_version: u64,
         fragment_bitmap: RoaringBitmap,
-        created_index: CreatedIndex,
+        created_index: super::BuiltScalarIndex,
     ) -> IndexMetadata {
         let template = self.segments[0];
         IndexMetadata {
@@ -196,11 +178,34 @@ impl<'a> SegmentMerge<'a> {
             index_version: created_index.index_version as i32,
             created_at: Some(chrono::Utc::now()),
             base_id: None,
-            files: Some(index_files_to_table(created_index.files)),
+            files: Some(created_index.files),
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         }
     }
+}
+
+/// The live fragments of each segment's coverage, the zones a merge keeps.
+pub(in crate::index) fn effective_coverage(
+    dataset: &Dataset,
+    segments: &[&IndexMetadata],
+) -> Result<Vec<RoaringBitmap>> {
+    let dataset_fragments = dataset.table_state.fragment_bitmap.as_ref();
+    segments
+        .iter()
+        .map(|segment| {
+            segment
+                .effective_fragment_bitmap(dataset_fragments)
+                .ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "CreateIndex: segment {} is missing fragment coverage",
+                        segment.uuid
+                    ))
+                })
+        })
+        .collect()
 }
 
 /// Open one source segment of a merge, without assuming a concrete type.
@@ -243,7 +248,7 @@ pub(in crate::index) async fn open_dyn_sources(
     Ok(sources)
 }
 
-/// One opened source as its concrete type.
+/// An opened source, or its JSON target, as the concrete index type.
 pub(in crate::index) fn downcast_source<'a, T>(
     source: &'a Arc<dyn ScalarIndex>,
     segment: &IndexMetadata,
@@ -252,14 +257,23 @@ pub(in crate::index) fn downcast_source<'a, T>(
 where
     T: ScalarIndex + 'static,
 {
-    source.as_any().downcast_ref::<T>().ok_or_else(|| {
-        Error::index(format!(
-            "merge_existing_index_segments: expected {} segment {}, got {:?}",
-            index_type,
-            segment.uuid,
-            source.index_type()
-        ))
-    })
+    source
+        .as_any()
+        .downcast_ref::<T>()
+        .or_else(|| {
+            source
+                .as_any()
+                .downcast_ref::<JsonIndex>()
+                .and_then(|json| json.target_index().as_any().downcast_ref::<T>())
+        })
+        .ok_or_else(|| {
+            Error::index(format!(
+                "merge_existing_index_segments: expected {} segment {}, got {:?}",
+                index_type,
+                segment.uuid,
+                source.index_type()
+            ))
+        })
 }
 
 /// The opened sources as their concrete type.
@@ -332,12 +346,19 @@ pub(in crate::index) fn empty_value_row_id_stream(
             field_id
         ))
     })?;
+    Ok(empty_value_row_addr_stream(field.data_type()))
+}
+
+/// The empty input for a merge whose sources already establish the value type.
+pub(in crate::index) fn empty_value_row_addr_stream(
+    value_type: DataType,
+) -> SendableRecordBatchStream {
     let schema = Arc::new(ArrowSchema::new(vec![
-        ArrowField::new(VALUE_COLUMN_NAME, field.data_type(), true),
+        ArrowField::new(VALUE_COLUMN_NAME, value_type, true),
         ArrowField::new(ROW_ADDR, DataType::UInt64, false),
     ]));
-    Ok(Box::pin(RecordBatchStreamAdapter::new(
+    Box::pin(RecordBatchStreamAdapter::new(
         schema,
         futures::stream::empty(),
-    )))
+    ))
 }

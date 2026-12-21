@@ -35,10 +35,6 @@ def test_index_progress_memory_dataclasses():
         ("test_scalar_index", "test_create_inverted_index_progress_callback"),
         (
             "test_scalar_index",
-            "test_merge_index_metadata_inverted_index_progress_callback",
-        ),
-        (
-            "test_scalar_index",
             "test_create_inverted_index_progress_callback_error_after_completion_is_ignored",
         ),
         ("test_vector_index", "test_create_index_progress_callback_vector"),
@@ -174,6 +170,8 @@ def test_instrument_lance_metrics_exports_object_store_metrics(tmp_path):
     assert catalog["lance_spill_write_bytes_total"].unit == "B"
     assert catalog["lance_spill_charged_bytes"].kind == "gauge"
     assert catalog["lance_spill_io_duration_seconds"].kind == "histogram"
+    commit_retries = "lance_manifest_commit_retries"
+    assert catalog[commit_retries].kind == "histogram"
 
     # Generate object store activity on the local filesystem (scheme "file").
     table = pa.table({"id": pa.array(range(256))})
@@ -181,6 +179,7 @@ def test_instrument_lance_metrics_exports_object_store_metrics(tmp_path):
     assert dataset.to_table().num_rows == 256
 
     metrics = _metrics_by_name(reader)
+    assert f"{commit_retries}_count" not in metrics
 
     requests = metrics["lance_object_store_requests_total"]
     points = list(requests.data.data_points)
@@ -214,6 +213,24 @@ def test_instrument_lance_metrics_exports_object_store_metrics(tmp_path):
         points = list(metrics[name].data.data_points)
         assert sum(p.value for p in points) > 0
         assert all(dict(p.attributes) == {"base": "file"} for p in points)
+
+    appended = lance.write_dataset(table, dataset.uri, mode="append")
+    assert appended.version == 2
+    assert appended.count_rows() == 512
+    metrics = _metrics_by_name(reader)
+    (count,) = metrics[f"{commit_retries}_count"].data.data_points
+    assert count.value == 1
+    assert dict(count.attributes) == {"outcome": "success"}
+    (total,) = metrics[f"{commit_retries}_sum"].data.data_points
+    assert total.value == 0
+    assert dict(total.attributes) == {"outcome": "success"}
+    (zero_bucket,) = [
+        p
+        for p in metrics[f"{commit_retries}_bucket"].data.data_points
+        if p.attributes["le"] == "0"
+    ]
+    assert zero_bucket.value == 1
+    assert dict(zero_bucket.attributes) == {"le": "0", "outcome": "success"}
 
 
 _OBSERVED_BUILD = """

@@ -1,7 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+//! The fragment reuse index (FRI): the record of how deferred compactions
+//! moved row addresses, so indices built before a compaction keep answering
+//! with current addresses until they are remapped or rebuilt.
+//!
+//! Where to start:
+//!
+//! - [`history`]: [`FragReuseHistory`](history::FragReuseHistory), an FRI
+//!   entry's records together with the rules of their format. Decide which
+//!   records an index still needs, and trim the rest, through it.
+//! - [`ledger`]: the lineage view used to translate addresses, validated so
+//!   every fragment has at most one producer and one consumer.
+//! - [`retention`]: the lineage predicates the formats' retention rules
+//!   share.
+//! - [`gate`] and [`metadata`]: which commits a table carrying a tagged
+//!   history admits, and its feature-flag guards.
+//! - [`lineage`], [`row_map`] and [`stable_partition`]: lineage walks for
+//!   in-place rewrites, and the row-map files a stable partition stores.
+
+#[cfg(test)]
+mod contract_tests;
 pub mod gate;
+pub mod history;
+mod impls;
 pub mod ledger;
 pub mod lineage;
 pub mod metadata;
@@ -500,11 +522,15 @@ fn remap_row_ids_record_batch(
                 row_id_column.data_type()
             ))
         })?;
-    let mut remapped_row_ids = row_ids
-        .values()
-        .iter()
-        .copied()
-        .map(Some)
+    let has_nulls = row_ids.null_count() > 0;
+    let mut remapped_row_ids = (0..row_ids.len())
+        .map(|idx| {
+            if has_nulls && row_ids.is_null(idx) {
+                None
+            } else {
+                Some(row_ids.value(idx))
+            }
+        })
         .collect::<Vec<_>>();
     remap(&mut remapped_row_ids);
     let (val_indices, new_row_ids): (Vec<u64>, Vec<u64>) = remapped_row_ids

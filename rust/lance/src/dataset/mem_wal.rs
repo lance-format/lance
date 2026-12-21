@@ -48,6 +48,9 @@ mod hnsw;
 pub mod index;
 mod manifest;
 pub mod memtable;
+mod nested_btree;
+#[cfg(test)]
+mod nested_btree_tests;
 pub mod observer;
 pub(crate) mod reconcile;
 pub mod scanner;
@@ -89,10 +92,9 @@ pub const TOMBSTONE: &str = "_tombstone";
 ///
 /// Managed Blob v2 payloads are written beneath `data_file_name` before the
 /// corresponding Lance data file exists, so this identity follows the
-/// MemTable through WAL persistence, recovery, and SSTable flush. A successor
-/// writer may continue a recovered target after reserving its persisted Blob
-/// IDs; `creator_epoch` identifies the writer that originally created the
-/// target, not necessarily the writer currently appending to it.
+/// MemTable through WAL persistence, recovery, and SSTable flush. The
+/// `creator_epoch` tells a successor to flush recovered rows with their
+/// original target before appending new rows to the next generation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MemTableDataTarget {
     pub generation: u64,
@@ -284,7 +286,7 @@ pub fn reconcile_batches(
 }
 
 pub use api::{
-    DatasetMemWalExt, InitializeMemWalBuilder, validate_maintained_indexes,
+    DatasetMemWalExt, InitializeMemWalBuilder, MemWalWriterBuilder, validate_maintained_indexes,
     validate_maintained_indexes_with,
 };
 pub use index::{MemIndexRegistry, MemIndexSpec, MemTableVisibility};
@@ -293,16 +295,17 @@ pub use memtable::scanner::MemTableScanner;
 pub use scanner::{LsmDataSource, LsmGeneration, LsmScanner, ShardSnapshot};
 pub use sharding::{
     evaluate_sharding_spec, evaluate_sharding_spec_with_embedded_columns,
-    evaluate_sharding_spec_with_source_columns,
+    evaluate_sharding_spec_with_source_columns, evaluate_sharding_spec_with_source_paths,
 };
 pub use wal::{
     BatchDurableWatcher, WalAppendResult, WalAppender, WalEntry, WalEntryData, WalFlushFailure,
     WalFlushResult, WalFlusher, WalReadEntry, WalTailer, fence_shard,
 };
 pub use write::FreezeFence;
+pub use write::MAX_WAL_FLUSH_INTERVAL;
 pub use write::ShardWriter;
-pub use write::ShardWriterConfig;
 pub use write::WriteResult;
+pub use write::{ShardWriterConfig, WriterOptions};
 
 #[cfg(test)]
 mod tests {
@@ -319,11 +322,10 @@ mod tests {
     }
 
     fn stamped(name: &str, data_type: DataType, id: i32) -> ArrowField {
-        ArrowField::new(name, data_type, true).with_metadata(
-            [(LANCE_FIELD_ID_KEY.to_string(), id.to_string())]
-                .into_iter()
-                .collect(),
-        )
+        ArrowField::new(name, data_type, true).with_metadata(std::collections::HashMap::from([(
+            LANCE_FIELD_ID_KEY.to_string(),
+            id.to_string(),
+        )]))
     }
 
     /// A generation numbers `_tombstone` in its own schema, so its id is
@@ -760,11 +762,12 @@ mod tests {
     fn relax_preserves_schema_and_field_metadata() {
         // The `lance-schema:unenforced-primary-key` marker rides on field
         // metadata, so losing it here would silently drop the shard's PK.
-        let marked = ArrowField::new("count", DataType::Int64, false)
-            .with_metadata([("k".to_string(), "v".to_string())].into());
+        let marked = ArrowField::new("count", DataType::Int64, false).with_metadata(
+            std::collections::HashMap::from([("k".to_string(), "v".to_string())]),
+        );
         let schema = ArrowSchema::new_with_metadata(
             vec![ArrowField::new("id", DataType::Int32, false), marked],
-            [("s".to_string(), "m".to_string())].into(),
+            std::collections::HashMap::from([("s".to_string(), "m".to_string())]),
         );
 
         let relaxed = relax_non_pk_nullability(&schema, &["id".to_string()]);

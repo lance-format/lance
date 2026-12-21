@@ -10,10 +10,9 @@
 //! Reading is fail-closed: an action this build does not recognize is an error,
 //! never a silently skipped element. The commit path collects concurrent
 //! transactions with `try_collect`, so a transaction carrying an unknown action
-//! must abort the commit rather than be treated as a no-op. Every specified action
-//! is implemented, so an unrecognized one can only come from a newer Lance --
-//! which protobuf decodes as no variant at all, since it drops the field it does
-//! not know.
+//! must abort the commit rather than be treated as a no-op. A specified action
+//! without runtime support is also rejected. Protobuf drops unknown fields, so
+//! an action from a newer vocabulary decodes as no variant.
 
 use super::{Action, CompositeOperation, FieldRef, Ref, UserStep};
 use crate::format::pb_actions;
@@ -135,6 +134,21 @@ macro_rules! define_action_proto {
                 let action = match value {
                     $(Action::$variant(action) => pb_actions::action::Action::$variant(action.into()),)*
                 };
+                // The mutation itself must be unknown to older decoders;
+                // extra fields on their recognized variants are silently lost.
+                let action = match action {
+                    pb_actions::action::Action::AddFragment(message)
+                        if message.clustering_id.is_some() || !message.metadata.is_empty() =>
+                    {
+                        pb_actions::action::Action::AddFragmentWithMetadata(message)
+                    }
+                    pb_actions::action::Action::AddIndexSegment(message)
+                        if message.clustering_id.is_some() || !message.metadata.is_empty() =>
+                    {
+                        pb_actions::action::Action::AddIndexSegmentWithMetadata(message)
+                    }
+                    action => action,
+                };
                 Self {
                     action: Some(action),
                 }
@@ -146,6 +160,26 @@ macro_rules! define_action_proto {
 
             fn try_from(message: pb_actions::Action) -> Result<Self> {
                 match message.action {
+                    Some(pb_actions::action::Action::AddFragment(message))
+                        if message.clustering_id.is_some() || !message.metadata.is_empty() =>
+                    {
+                        Err(Error::invalid_input(
+                            "AddFragment with clustering_id or metadata must use the AddFragmentWithMetadata action variant",
+                        ))
+                    }
+                    Some(pb_actions::action::Action::AddIndexSegment(message))
+                        if message.clustering_id.is_some() || !message.metadata.is_empty() =>
+                    {
+                        Err(Error::invalid_input(
+                            "AddIndexSegment with clustering_id or metadata must use the AddIndexSegmentWithMetadata action variant",
+                        ))
+                    }
+                    Some(pb_actions::action::Action::AddFragmentWithMetadata(message)) => {
+                        Ok(Self::AddFragment(message.try_into()?))
+                    }
+                    Some(pb_actions::action::Action::AddIndexSegmentWithMetadata(message)) => {
+                        Ok(Self::AddIndexSegment(message.try_into()?))
+                    }
                     $(Some(pb_actions::action::Action::$variant(action)) => {
                         Ok(Self::$variant(action.try_into()?))
                     })*
@@ -175,18 +209,21 @@ mod tests {
     use crate::system_index::mem_wal::CompactedSsTable;
     use crate::transaction::UpdateMap;
     use crate::transaction::action::{
-        AddBase, AddDataFile, AddField, AddFragment, AddIndexSegment, AddOverlays,
-        AdjustIndexCoverage, AlterField, AssertCellsUnchanged, AssertUniqueKeys, ConfigUpdate,
-        DropField, DropIndex, FieldMetadataUpdate, RefreshRowVersionMetadata, RemoveFragment,
-        RemoveIndexSegment, ReserveFragmentIds, ReserveRowIds, ResetTable, RowSelection,
-        SelectedRows, SetDeletionFile, TombstoneFieldData, UpdateCompactedSsTables,
+        AddBase, AddClustering, AddDataFile, AddField, AddFragment, AddFragmentParts,
+        AddIndexSegment, AddIndexSegmentParts, AddOverlays, AdjustIndexCoverage,
+        AdjustIndexCoverageParts, AlterField, AssertCellsUnchanged, AssertUniqueKeys, ConfigUpdate,
+        DropField, DropIndex, RefreshRowVersionMetadata, RemoveFragment, RemoveIndexSegment,
+        ReserveFragmentIds, ReserveRowIds, ResetTable, RowSelection, SelectedRows, SetDeletionFile,
+        TombstoneFieldData, UpdateCompactedSsTables,
     };
     use arrow_schema::{DataType, Field as ArrowField};
     use chrono::DateTime;
     use lance_core::datatypes::Field;
     use lance_file::version::ConcreteFileVersion;
+    use prost::Message;
     use roaring::RoaringBitmap;
     use rstest::rstest;
+    use std::collections::HashMap;
     use std::sync::Arc;
     use uuid::Uuid;
 
@@ -194,9 +231,21 @@ mod tests {
         DataFile::new_unstarted("data/1.lance", ConcreteFileVersion::V2_0)
     }
 
-    fn all_actions() -> Vec<Action> {
+    fn all_actions(
+        clustering_id: Option<Ref>,
+        metadata: Arc<HashMap<String, String>>,
+    ) -> Vec<Action> {
         vec![
-            Action::AddFragment(AddFragment {
+            Action::AddClustering(
+                AddClustering::try_new(
+                    0,
+                    vec![FieldRef::Committed(0), FieldRef::Local(0)],
+                    "org.example.cluster".into(),
+                    1,
+                )
+                .unwrap(),
+            ),
+            Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
                 id: Ref::Local(0),
                 physical_rows: 10,
                 row_id_meta: Some(RowIdMeta::Inline(vec![1, 2, 3].into())),
@@ -204,60 +253,65 @@ mod tests {
                     [4u8, 5].as_slice(),
                 ))),
                 created_at_version_meta: None,
+                clustering_id,
+                metadata: metadata.clone(),
                 data_change: true,
-            }),
-            Action::AddDataFile(AddDataFile {
-                fragment: Ref::Local(0),
-                file: sample_data_file(),
-                field_ids: vec![FieldRef::Committed(1), FieldRef::Local(3)],
-                data_change: false,
-                base: Some(Ref::Local(1)),
-            }),
-            Action::AddField(AddField {
-                local: 3,
-                parent: Some(FieldRef::Committed(1)),
-                def: Field::try_from(ArrowField::new("added", DataType::Int32, true)).unwrap(),
-            }),
-            Action::AddBase(AddBase {
-                local: 1,
-                base: BasePath::new(0, "s3://bucket/x".into(), Some("other".into()), false),
-            }),
-            Action::TombstoneFieldData(TombstoneFieldData {
-                fragment: Ref::Committed(4),
-                field_ids: vec![FieldRef::Committed(7), FieldRef::Committed(8)],
-                data_change: true,
-            }),
-            Action::RemoveFragment(RemoveFragment {
-                fragment: Ref::Committed(5),
-                data_change: true,
-            }),
-            Action::SetDeletionFile(SetDeletionFile {
-                fragment: Ref::Committed(6),
-                deletion_file: DeletionFile {
-                    read_version: 3,
-                    id: 9,
-                    file_type: DeletionFileType::Bitmap,
-                    num_deleted_rows: Some(4),
-                    base_id: None,
-                    path: Some("_deletions/9.bin".into()),
-                    inline: None,
-                },
-                data_change: true,
-                base: Some(Ref::Committed(2)),
-            }),
-            Action::AddOverlays(AddOverlays {
-                fragment: Ref::Committed(6),
-                overlays: vec![DataOverlayFile {
+            })),
+            Action::AddDataFile(
+                AddDataFile::try_new_unchecked(
+                    Ref::Local(0),
+                    sample_data_file(),
+                    vec![FieldRef::Committed(1), FieldRef::Local(3)],
+                    Some(Ref::Local(1)),
+                    false,
+                )
+                .unwrap(),
+            ),
+            Action::AddField(
+                AddField::new(
+                    3,
+                    Field::try_from(ArrowField::new("added", DataType::Int32, true)).unwrap(),
+                )
+                .with_parent(FieldRef::Committed(1)),
+            ),
+            Action::AddBase(AddBase::new(
+                1,
+                BasePath::new(0, "s3://bucket/x".into(), Some("other".into()), false),
+            )),
+            Action::TombstoneFieldData(TombstoneFieldData::new(
+                Ref::Committed(4),
+                vec![FieldRef::Committed(7), FieldRef::Committed(8)],
+            )),
+            Action::RemoveFragment(RemoveFragment::new(Ref::Committed(5))),
+            Action::SetDeletionFile(
+                SetDeletionFile::try_new_unchecked(
+                    Ref::Committed(6),
+                    DeletionFile {
+                        read_version: 3,
+                        id: 9,
+                        file_type: DeletionFileType::Bitmap,
+                        num_deleted_rows: Some(4),
+                        base_id: None,
+                        path: Some("_deletions/9.bin".into()),
+                        inline: None,
+                    },
+                    Some(Ref::Committed(2)),
+                    true,
+                )
+                .unwrap(),
+            ),
+            Action::AddOverlays(AddOverlays::new_unchecked(
+                Ref::Committed(6),
+                vec![DataOverlayFile {
                     data_file: sample_data_file(),
                     coverage: OverlayCoverage::PerField(vec![Arc::new(
                         [1u32, 4].into_iter().collect::<RoaringBitmap>(),
                     )]),
                     committed_version: 11,
                 }],
-                data_change: true,
-            }),
-            Action::RefreshRowVersionMetadata(RefreshRowVersionMetadata {
-                rows: vec![
+            )),
+            Action::RefreshRowVersionMetadata(
+                RefreshRowVersionMetadata::try_new(vec![
                     RowSelection {
                         fragment_id: 4,
                         rows: SelectedRows::Full,
@@ -266,111 +320,184 @@ mod tests {
                         fragment_id: 6,
                         rows: SelectedRows::Offsets(RoaringBitmap::from_iter([0u32, 2])),
                     },
-                ],
-            }),
-            Action::AlterField(AlterField {
-                field: FieldRef::Committed(2),
-                name: Some("renamed".into()),
-                nullable: Some(false),
-            }),
-            Action::DropField(DropField {
-                field: FieldRef::Committed(3),
-            }),
-            Action::AddIndexSegment(AddIndexSegment {
-                uuid: Uuid::from_u128(7),
-                name: "by_a".into(),
-                fields: vec![FieldRef::Committed(1), FieldRef::Local(3)],
-                covering_fields: vec![FieldRef::Local(3)],
-                index_details: Some(Arc::new(prost_types::Any {
-                    type_url: "type.googleapis.com/lance.table.MemWalIndexDetails".into(),
-                    value: vec![1, 2, 3],
-                })),
-                index_version: 2,
-                covered_fragments: Some(vec![Ref::Committed(4), Ref::Local(0)]),
-                files: vec![IndexFile {
-                    path: "index.idx".into(),
-                    size_bytes: 512,
-                    file_metadata_size_bytes: std::num::NonZero::new(128),
-                }],
-                base: Some(Ref::Local(1)),
-                created_at: DateTime::from_timestamp_millis(1_700_000_000_000),
-                dataset_version: Some(3),
-                data_change: false,
-            }),
-            Action::RemoveIndexSegment(RemoveIndexSegment {
-                uuid: Uuid::from_u128(8),
-                name: "by_a".into(),
-                data_change: true,
-            }),
-            Action::DropIndex(DropIndex {
-                name: "by_c".into(),
-            }),
-            Action::AdjustIndexCoverage(AdjustIndexCoverage {
-                uuid: Uuid::from_u128(9),
-                name: "by_b".into(),
-                add_fragments: vec![Ref::Committed(1), Ref::Local(0)],
-                remove_fragments: vec![2, 3],
-                fields: vec![FieldRef::Committed(0)],
-                covering_fields: vec![FieldRef::Committed(1)],
-            }),
-            Action::UpdateCompactedSsTables(UpdateCompactedSsTables {
-                compacted_sstables: vec![
+                ])
+                .unwrap(),
+            ),
+            Action::AlterField(
+                AlterField::new(FieldRef::Committed(2))
+                    .with_name("renamed")
+                    .with_nullable(false),
+            ),
+            Action::DropField(DropField::new(FieldRef::Committed(3))),
+            Action::AddIndexSegment(
+                AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                    uuid: Uuid::from_u128(7),
+                    name: "by_a".into(),
+                    fields: vec![FieldRef::Committed(1), FieldRef::Local(3)],
+                    covering_fields: vec![FieldRef::Local(3)],
+                    index_details: Some(Arc::new(prost_types::Any {
+                        type_url: "type.googleapis.com/lance.table.MemWalIndexDetails".into(),
+                        value: vec![1, 2, 3],
+                    })),
+                    index_version: 2,
+                    covered_fragments: Some(vec![Ref::Committed(4), Ref::Local(0)]),
+                    files: vec![IndexFile {
+                        path: "index.idx".into(),
+                        size_bytes: 512,
+                        file_metadata_size_bytes: std::num::NonZero::new(128),
+                    }],
+                    base: Some(Ref::Local(1)),
+                    created_at: DateTime::from_timestamp_millis(1_700_000_000_000),
+                    dataset_version: Some(3),
+                    clustering_id,
+                    metadata,
+                    data_change: false,
+                    minor_version: 2,
+                })
+                .unwrap(),
+            ),
+            Action::RemoveIndexSegment(
+                RemoveIndexSegment::try_new(Uuid::from_u128(8), "by_a").unwrap(),
+            ),
+            Action::DropIndex(DropIndex::try_new("by_c").unwrap()),
+            Action::AdjustIndexCoverage(
+                AdjustIndexCoverage::try_new_unchecked(AdjustIndexCoverageParts {
+                    uuid: Uuid::from_u128(9),
+                    name: "by_b".into(),
+                    add_fragments: vec![Ref::Committed(1), Ref::Local(0)],
+                    remove_fragments: vec![2, 3],
+                    fields: vec![FieldRef::Committed(0)],
+                    covering_fields: vec![FieldRef::Committed(1)],
+                })
+                .unwrap(),
+            ),
+            Action::UpdateCompactedSsTables(
+                UpdateCompactedSsTables::try_new_unchecked(vec![
                     CompactedSsTable::new(Uuid::from_u128(10), 2),
                     CompactedSsTable::new(Uuid::from_u128(11), 5),
-                ],
-            }),
-            Action::AssertUniqueKeys(AssertUniqueKeys {
-                key_fields: vec![FieldRef::Committed(1), FieldRef::Local(3)],
-                filter: KeyExistenceFilter {
-                    field_ids: Vec::new(),
-                    filter: FilterType::ExactSet([7u64, 9].into_iter().collect()),
-                },
-            }),
-            Action::AssertCellsUnchanged(AssertCellsUnchanged {
-                fields: vec![FieldRef::Committed(1)],
-                rows: vec![
-                    RowSelection {
-                        fragment_id: 4,
-                        rows: SelectedRows::Full,
+                ])
+                .unwrap(),
+            ),
+            Action::AssertUniqueKeys(
+                AssertUniqueKeys::try_new_unchecked(
+                    vec![FieldRef::Committed(1), FieldRef::Local(3)],
+                    KeyExistenceFilter {
+                        field_ids: Vec::new(),
+                        filter: FilterType::ExactSet([7u64, 9].into_iter().collect()),
                     },
-                    RowSelection {
-                        fragment_id: 5,
-                        rows: SelectedRows::Offsets(RoaringBitmap::from_iter([1u32, 3])),
-                    },
-                ],
-            }),
-            Action::ReserveFragmentIds(ReserveFragmentIds { count: 4 }),
-            Action::ReserveRowIds(ReserveRowIds { count: 40 }),
+                )
+                .unwrap(),
+            ),
+            Action::AssertCellsUnchanged(
+                AssertCellsUnchanged::try_new(
+                    vec![FieldRef::Committed(1)],
+                    vec![
+                        RowSelection {
+                            fragment_id: 4,
+                            rows: SelectedRows::Full,
+                        },
+                        RowSelection {
+                            fragment_id: 5,
+                            rows: SelectedRows::Offsets(RoaringBitmap::from_iter([1u32, 3])),
+                        },
+                    ],
+                )
+                .unwrap(),
+            ),
+            Action::ReserveFragmentIds(ReserveFragmentIds::new(4)),
+            Action::ReserveRowIds(ReserveRowIds::new(40)),
             Action::ResetTable(ResetTable),
-            Action::ConfigUpdate(ConfigUpdate {
-                config: Some(UpdateMap {
-                    update_entries: vec![("a", "1").into(), ("b", None).into()],
-                    replace: false,
-                }),
-                table_metadata: None,
-                schema_metadata: Some(UpdateMap {
-                    update_entries: vec![("c", "2").into()],
-                    replace: true,
-                }),
-                field_metadata: vec![FieldMetadataUpdate {
-                    field: FieldRef::Local(3),
-                    updates: UpdateMap {
-                        update_entries: vec![("d", "3").into()],
+            Action::ConfigUpdate(
+                ConfigUpdate::default()
+                    .with_config(UpdateMap {
+                        update_entries: vec![("a", "1").into(), ("b", None).into()],
                         replace: false,
-                    },
-                }],
-            }),
+                    })
+                    .with_schema_metadata(UpdateMap {
+                        update_entries: vec![("c", "2").into()],
+                        replace: true,
+                    })
+                    .with_field_metadata(
+                        FieldRef::Local(3),
+                        UpdateMap {
+                            update_entries: vec![("d", "3").into()],
+                            replace: false,
+                        },
+                    ),
+            ),
         ]
     }
 
-    #[test]
-    fn test_composite_operation_round_trips() {
+    #[rstest]
+    #[case::plain(None, false)]
+    #[case::clustering(Some(Ref::Committed(7)), false)]
+    #[case::metadata(None, true)]
+    #[case::both(Some(Ref::Committed(7)), true)]
+    #[case::zero(Some(Ref::Committed(0)), true)]
+    #[case::local(Some(Ref::Local(0)), true)]
+    #[case::maximum(Some(Ref::Committed(u64::from(u32::MAX))), true)]
+    fn test_composite_operation_round_trips(
+        #[case] clustering_id: Option<Ref>,
+        #[case] has_metadata: bool,
+    ) {
+        let metadata = if has_metadata {
+            HashMap::from([
+                ("org.example.unknown".into(), "layout 🦀\0v1".into()),
+                ("".into(), "".into()),
+            ])
+        } else {
+            HashMap::new()
+        };
         let operation = CompositeOperation::new(vec![
-            UserStep::new("everything", all_actions()),
+            UserStep::new("everything", all_actions(clustering_id, Arc::new(metadata))),
             UserStep::new("nothing", vec![]),
         ]);
 
         let message = pb_actions::CompositeOperation::from(&operation);
+        for wire in &message.steps[0].actions {
+            let (expected_tag, old_variant) = match wire.action.clone().unwrap() {
+                pb_actions::action::Action::AddFragmentWithMetadata(message) => {
+                    assert!(clustering_id.is_some() || has_metadata);
+                    (26, Some(pb_actions::action::Action::AddFragment(message)))
+                }
+                pb_actions::action::Action::AddIndexSegmentWithMetadata(message) => {
+                    assert!(clustering_id.is_some() || has_metadata);
+                    (
+                        27,
+                        Some(pb_actions::action::Action::AddIndexSegment(message)),
+                    )
+                }
+                pb_actions::action::Action::AddFragment(_) => {
+                    assert!(clustering_id.is_none() && !has_metadata);
+                    (1, None)
+                }
+                pb_actions::action::Action::AddIndexSegment(_) => {
+                    assert!(clustering_id.is_none() && !has_metadata);
+                    (14, None)
+                }
+                _ => continue,
+            };
+            // These tags are the compatibility boundary: v15 must encounter
+            // an unknown action even without an AddClustering beside it.
+            let bytes = wire.encode_to_vec();
+            let (tag, _) = prost::encoding::decode_key(&mut bytes.as_slice()).unwrap();
+            assert_eq!(tag, expected_tag);
+            let decoded = pb_actions::Action::decode(bytes.as_slice()).unwrap();
+            assert_eq!(
+                Action::try_from(decoded).unwrap(),
+                Action::try_from(wire.clone()).unwrap()
+            );
+            if let Some(action) = old_variant {
+                let error = Action::try_from(pb_actions::Action {
+                    action: Some(action),
+                })
+                .unwrap_err();
+                assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+                assert!(error.to_string().contains("must use"), "{error}");
+            }
+        }
+        let encoded = message.encode_to_vec();
+        let message = pb_actions::CompositeOperation::decode(encoded.as_slice()).unwrap();
         let round_tripped = CompositeOperation::try_from(message).unwrap();
 
         assert_eq!(round_tripped, operation);
@@ -380,19 +507,62 @@ mod tests {
     fn test_omitted_data_unchanged_reads_as_a_data_change() {
         // The wire default is the conservative reading: a writer that omits the
         // flag claims a data change, and the common case costs no bytes.
-        let message = pb_actions::RemoveFragment::from(&RemoveFragment {
-            fragment: Ref::Committed(1),
-            data_change: true,
-        });
+        let message = pb_actions::RemoveFragment::from(&RemoveFragment::new(Ref::Committed(1)));
         assert!(!message.data_unchanged);
-        assert!(RemoveFragment::try_from(message).unwrap().data_change);
+        assert!(RemoveFragment::try_from(message).unwrap().is_data_change());
 
-        let rearrangement = pb_actions::RemoveFragment::from(&RemoveFragment {
-            fragment: Ref::Committed(1),
-            data_change: false,
-        });
+        let rearrangement = pb_actions::RemoveFragment::from(&RemoveFragment::new_unchecked(
+            Ref::Committed(1),
+            false,
+        ));
         assert!(rearrangement.data_unchanged);
-        assert!(!RemoveFragment::try_from(rearrangement).unwrap().data_change);
+        assert!(
+            !RemoveFragment::try_from(rearrangement)
+                .unwrap()
+                .is_data_change()
+        );
+    }
+
+    #[rstest]
+    #[case::fragment(false)]
+    #[case::index_segment(true)]
+    fn test_empty_clustering_ref_is_rejected(#[case] is_index_segment: bool) {
+        let clustering_id = Some(pb_actions::Ref { kind: None });
+        let fragment = pb_actions::AddFragment {
+            id: Some(Ref::Local(0).into()),
+            clustering_id,
+            ..Default::default()
+        };
+        let segment = pb_actions::AddIndexSegment {
+            uuid: Some((&Uuid::from_u128(1)).into()),
+            name: "by_a".into(),
+            fields: vec![FieldRef::Committed(0).into()],
+            covered_fragments: Some(pb_actions::FragmentCoverage {
+                fragments: vec![Ref::Committed(0).into()],
+            }),
+            clustering_id,
+            ..Default::default()
+        };
+        let (action, name) = if is_index_segment {
+            (
+                pb_actions::action::Action::AddIndexSegmentWithMetadata(segment),
+                "AddIndexSegment",
+            )
+        } else {
+            (
+                pb_actions::action::Action::AddFragmentWithMetadata(fragment),
+                "AddFragment",
+            )
+        };
+        let message = pb_actions::Action {
+            action: Some(action),
+        };
+        let error = Action::try_from(message).unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidInput { .. }),
+            "{name}: {error:?}"
+        );
+        assert!(error.to_string().contains("committed or local"), "{error}");
     }
 
     #[test]

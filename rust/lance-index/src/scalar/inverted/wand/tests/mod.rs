@@ -23,6 +23,7 @@ use crate::scalar::inverted::index::PositionStreamCodec;
 use crate::scalar::inverted::query::{FtsSearchParams, Operator};
 use crate::scalar::inverted::scorer::{
     BM25_DOC_WEIGHT_UPPER_BOUND, IndexBM25Scorer, MemBM25Scorer, Scorer, bm25_doc_weight_with_norm,
+    bm25_impact_doc_weight_upper_bound,
 };
 use crate::scalar::inverted::{
     CompressedPositionStorage, CompressedPostingList, DocInfo, DocSet, PlainPostingList,
@@ -52,6 +53,7 @@ mod maxscore;
 mod phrase;
 mod posting;
 mod search;
+mod search_after;
 
 struct CostOnlyDocuments {
     total_docs: usize,
@@ -112,6 +114,10 @@ impl Scorer for UnitScorer {
     fn doc_weight(&self, freq: u32, _doc_tokens: u32) -> f32 {
         freq as f32
     }
+
+    fn impact_doc_weight_upper_bound(&self, max_freq: u32, min_doc_tokens: u32) -> f32 {
+        self.doc_weight(max_freq, min_doc_tokens)
+    }
 }
 
 struct InverseDocLengthScorer;
@@ -123,6 +129,10 @@ impl Scorer for InverseDocLengthScorer {
 
     fn doc_weight(&self, freq: u32, doc_tokens: u32) -> f32 {
         freq as f32 / doc_tokens as f32
+    }
+
+    fn impact_doc_weight_upper_bound(&self, max_freq: u32, min_doc_tokens: u32) -> f32 {
+        self.doc_weight(max_freq, min_doc_tokens)
     }
 }
 
@@ -141,6 +151,10 @@ impl Scorer for CountingScorer {
         self.scored.fetch_add(1, Ordering::Relaxed);
         freq as f32 / doc_tokens as f32
     }
+
+    fn impact_doc_weight_upper_bound(&self, max_freq: u32, min_doc_tokens: u32) -> f32 {
+        self.doc_weight(max_freq, min_doc_tokens)
+    }
 }
 
 struct CountingBm25ShapeScorer {
@@ -155,6 +169,10 @@ impl Scorer for CountingBm25ShapeScorer {
     fn doc_weight(&self, freq: u32, _doc_tokens: u32) -> f32 {
         self.scored.fetch_add(1, Ordering::Relaxed);
         bm25_doc_weight_with_norm(freq, 1.2)
+    }
+
+    fn impact_doc_weight_upper_bound(&self, max_freq: u32, _min_doc_tokens: u32) -> f32 {
+        bm25_impact_doc_weight_upper_bound(max_freq, 1.2)
     }
 
     fn doc_weight_upper_bound(&self) -> Option<f32> {
@@ -175,6 +193,10 @@ impl Scorer for VariedBm25ShapeScorer {
 
     fn doc_weight(&self, freq: u32, doc_tokens: u32) -> f32 {
         bm25_doc_weight_with_norm(freq, self.doc_norm(doc_tokens).unwrap())
+    }
+
+    fn impact_doc_weight_upper_bound(&self, max_freq: u32, min_doc_tokens: u32) -> f32 {
+        bm25_impact_doc_weight_upper_bound(max_freq, self.doc_norm(min_doc_tokens).unwrap())
     }
 
     fn doc_weight_upper_bound(&self) -> Option<f32> {
@@ -245,7 +267,7 @@ fn generate_impact_posting_list_with_freqs(
     )
 }
 
-fn generate_impact_posting_list_with_freqs_and_block_size(
+pub(super) fn generate_impact_posting_list_with_freqs_and_block_size(
     doc_ids: Vec<u32>,
     freqs: Vec<u32>,
     doc_lengths: Vec<u32>,

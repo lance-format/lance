@@ -2,8 +2,9 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use crate::dataset::transaction::{Operation, Transaction, UpdateMap, UpdateMapEntry};
+use crate::dataset::transaction::{Operation, TransactionBuilder, UpdateMap, UpdateMapEntry};
 
 use super::Dataset;
 use crate::Result;
@@ -14,7 +15,17 @@ use lance_core::datatypes::Schema;
 /// Execute a metadata update operation on a dataset.
 /// This is moved from Dataset::update_op to keep metadata logic in this module.
 pub async fn execute_metadata_update(dataset: &mut Dataset, operation: Operation) -> Result<()> {
-    let transaction = Transaction::new(dataset.manifest.version, operation, None);
+    execute_metadata_update_with_properties(dataset, operation, None).await
+}
+
+async fn execute_metadata_update_with_properties(
+    dataset: &mut Dataset,
+    operation: Operation,
+    transaction_properties: Option<Arc<HashMap<String, String>>>,
+) -> Result<()> {
+    let transaction = TransactionBuilder::new(dataset.manifest.version, operation)
+        .transaction_properties(transaction_properties)
+        .build();
     dataset
         .apply_commit(transaction, &Default::default(), &Default::default())
         .await?;
@@ -28,6 +39,7 @@ pub struct UpdateMetadataBuilder<'a> {
     values: Vec<UpdateMapEntry>,
     replace: bool,
     metadata_type: MetadataType,
+    transaction_properties: Option<Arc<HashMap<String, String>>>,
 }
 
 /// Type of metadata being updated
@@ -48,6 +60,7 @@ impl<'a> UpdateMetadataBuilder<'a> {
             values: values.into_iter().map(Into::into).collect(),
             replace: false,
             metadata_type,
+            transaction_properties: None,
         }
     }
 
@@ -55,6 +68,12 @@ impl<'a> UpdateMetadataBuilder<'a> {
     /// instead of merged.
     pub fn replace(mut self) -> Self {
         self.replace = true;
+        self
+    }
+
+    /// Attach transaction properties to the metadata update commit.
+    pub fn with_transaction_properties(mut self, properties: HashMap<String, String>) -> Self {
+        self.transaction_properties = Some(Arc::new(properties));
         self
     }
 
@@ -95,7 +114,12 @@ impl<'a> std::future::IntoFuture for UpdateMetadataBuilder<'a> {
                 },
             };
 
-            execute_metadata_update(self.dataset, operation).await?;
+            execute_metadata_update_with_properties(
+                self.dataset,
+                operation,
+                self.transaction_properties,
+            )
+            .await?;
 
             // Get result after the update
             let result = match self.metadata_type {
@@ -138,6 +162,7 @@ pub struct UpdateFieldMetadataBuilder<'a> {
     dataset: &'a mut Dataset,
     field_metadata_updates: HashMap<i32, UpdateMap>,
     expected_latest_version: Option<u64>,
+    transaction_properties: Option<Arc<HashMap<String, String>>>,
 }
 
 impl<'a> UpdateFieldMetadataBuilder<'a> {
@@ -146,6 +171,7 @@ impl<'a> UpdateFieldMetadataBuilder<'a> {
             dataset,
             field_metadata_updates: HashMap::new(),
             expected_latest_version: None,
+            transaction_properties: None,
         }
     }
 
@@ -218,6 +244,12 @@ impl<'a> UpdateFieldMetadataBuilder<'a> {
         self.expected_latest_version = Some(expected_latest_version);
         self
     }
+
+    /// Attach transaction properties to the field metadata update commit.
+    pub fn with_transaction_properties(mut self, properties: HashMap<String, String>) -> Self {
+        self.transaction_properties = Some(Arc::new(properties));
+        self
+    }
 }
 
 impl<'a> std::future::IntoFuture for UpdateFieldMetadataBuilder<'a> {
@@ -233,16 +265,24 @@ impl<'a> std::future::IntoFuture for UpdateFieldMetadataBuilder<'a> {
                 field_metadata_updates: self.field_metadata_updates,
             };
             if let Some(expected_latest_version) = self.expected_latest_version {
+                let transaction = TransactionBuilder::new(self.dataset.manifest.version, operation)
+                    .transaction_properties(self.transaction_properties)
+                    .build();
                 self.dataset
                     .apply_commit_with_expected_latest_version(
-                        Transaction::new(self.dataset.manifest.version, operation, None),
+                        transaction,
                         &Default::default(),
                         &Default::default(),
                         Some(expected_latest_version),
                     )
                     .await?;
             } else {
-                execute_metadata_update(self.dataset, operation).await?;
+                execute_metadata_update_with_properties(
+                    self.dataset,
+                    operation,
+                    self.transaction_properties,
+                )
+                .await?;
             }
             Ok(self.dataset.schema())
         })
@@ -254,9 +294,9 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use async_trait::async_trait;
     use lance_core::Error;
     use lance_datagen::{BatchCount, RowCount, array, gen_batch};
+    use lance_derive::async_trait;
     use lance_io::object_store::ObjectStore;
     use lance_table::format::{IndexMetadata, Manifest, Transaction as ManifestTransaction};
     use lance_table::io::commit::{
@@ -275,6 +315,7 @@ mod tests {
         ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, UInt32Array, types::Int32Type,
     };
     use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
+    use lance_arrow::RecordBatchExt;
     use lance_file::version::LanceFileVersion;
 
     struct AppendBeforeCommit {
@@ -291,6 +332,10 @@ mod tests {
 
     #[async_trait]
     impl CommitHandler for AppendBeforeCommit {
+        fn is_manifest_write_once(&self) -> bool {
+            self.inner.is_manifest_write_once()
+        }
+
         async fn commit(
             &self,
             manifest: &mut Manifest,
@@ -695,6 +740,87 @@ mod tests {
         );
     }
 
+    /// Concurrent field metadata updates on the same field conflict only when
+    /// they write the same key or either replaces the field's metadata, the
+    /// same per-key rule schema and table metadata follow.
+    #[rstest]
+    #[case::different_keys("key_b", Some("value_b"), false, false, false)]
+    #[case::delete_different_key("key_b", None, false, false, false)]
+    #[case::same_key("key_a", Some("value_b"), false, false, true)]
+    #[case::delete_same_key("key_a", None, false, false, true)]
+    #[case::first_replaces("key_b", Some("value_b"), true, false, true)]
+    #[case::second_replaces("key_b", Some("value_b"), false, true, true)]
+    #[tokio::test]
+    async fn test_concurrent_field_metadata_updates(
+        #[case] second_key: &str,
+        #[case] second_value: Option<&str>,
+        #[case] first_replaces: bool,
+        #[case] second_replaces: bool,
+        #[case] expected_conflict: bool,
+    ) {
+        let data = gen_batch()
+            .col("i", array::step::<Int32Type>())
+            .into_reader_rows(RowCount::from(2), BatchCount::from(1));
+        let mut first = Dataset::write(data, "memory://", None).await.unwrap();
+        let initial_metadata = [("untouched", "preserved"), ("key_b", "old_value")];
+        first
+            .update_field_metadata()
+            .update("i", initial_metadata)
+            .unwrap()
+            .await
+            .unwrap();
+        let mut second = first.clone();
+        let read_version = first.version_id();
+
+        let builder = first.update_field_metadata();
+        let builder = if first_replaces {
+            builder.replace("i", [("key_a", "value_a")])
+        } else {
+            builder.update("i", [("key_a", "value_a")])
+        };
+        builder.unwrap().await.unwrap();
+
+        let builder = second.update_field_metadata();
+        let builder = if second_replaces {
+            builder.replace("i", [(second_key, second_value)])
+        } else {
+            builder.update("i", [(second_key, second_value)])
+        };
+        let result = builder.unwrap().await.map(|_| ());
+
+        let mut expected_metadata = if first_replaces {
+            HashMap::new()
+        } else {
+            HashMap::from(initial_metadata.map(|(key, value)| (key.to_string(), value.to_string())))
+        };
+        expected_metadata.insert("key_a".to_string(), "value_a".to_string());
+        if expected_conflict {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error, Error::IncompatibleTransaction { .. }),
+                "{error}"
+            );
+        } else {
+            assert!(result.is_ok(), "{result:?}");
+            if let Some(value) = second_value {
+                expected_metadata.insert(second_key.to_string(), value.to_string());
+            } else {
+                expected_metadata.remove(second_key);
+            }
+            assert_eq!(second.version_id(), read_version + 2);
+        }
+
+        first.checkout_latest().await.unwrap();
+        assert_eq!(
+            first.schema().field("i").unwrap().metadata,
+            expected_metadata
+        );
+        assert_eq!(
+            first.version_id(),
+            read_version + if expected_conflict { 1 } else { 2 }
+        );
+    }
+
     #[rstest]
     #[tokio::test]
     async fn test_replace_schema_metadata_preserves_fragments() {
@@ -772,7 +898,7 @@ mod tests {
                     true,
                 ),
             ],
-            Default::default(),
+            std::collections::HashMap::new(),
         ));
 
         let batch = RecordBatch::try_new(
@@ -1647,7 +1773,7 @@ mod tests {
             metadata
                 .iter()
                 .map(|(key, value)| (key.to_string(), value.to_string()))
-                .collect(),
+                .collect::<std::collections::HashMap<_, _>>(),
         );
         let schema = Arc::new(ArrowSchema::new(vec![
             ArrowField::new("id", DataType::Int32, false),
@@ -1673,10 +1799,8 @@ mod tests {
 
     /// Edits that keep a packed struct's packed key keep how appends lay it
     /// out, so rows appended after them read back with the rows written before
-    /// them, from a reopened dataset. Switching to the other spelling of the
-    /// key, or setting `packed` to `false`, is refused: beside
-    /// `lance-encoding:packed` the 2.0 struct writer lets `packed` decide, and
-    /// would append the struct unpacked.
+    /// them, from a reopened dataset. Changes to the raw encoding metadata
+    /// are still refused, even when the parsed configuration is equivalent.
     #[rstest]
     #[tokio::test]
     async fn test_packed_struct_edits_keep_appends_readable(
@@ -1758,5 +1882,134 @@ mod tests {
             .unwrap();
         let expected = struct_batch(&[], 0..8);
         assert_eq!(batch["s"].as_ref(), expected["s"].as_ref());
+    }
+
+    #[rstest]
+    #[case::unpacked(&[], false)]
+    #[case::legacy_one(&[("packed", "1")], true)]
+    #[case::legacy_yes(&[("packed", "yes")], true)]
+    #[case::namespaced_one(&[("lance-encoding:packed", "1")], true)]
+    #[case::namespaced_yes(&[("lance-encoding:packed", "YES")], true)]
+    #[case::legacy_false(&[("packed", "false")], false)]
+    #[case::namespaced_false(&[("lance-encoding:packed", "false")], false)]
+    #[case::namespaced_unknown(&[("lance-encoding:packed", "unknown")], false)]
+    #[case::legacy_truthy(&[("packed", "yes"), ("lance-encoding:packed", "false")], true)]
+    #[case::namespaced_truthy(&[("packed", "false"), ("lance-encoding:packed", "true")], true)]
+    #[case::both_false(&[("packed", "false"), ("lance-encoding:packed", "false")], false)]
+    #[tokio::test]
+    async fn test_struct_encoding_metadata_round_trip(
+        #[case] metadata: &[(&str, &str)],
+        #[case] is_packed: bool,
+        #[values(
+            LanceFileVersion::V2_0,
+            LanceFileVersion::V2_1,
+            LanceFileVersion::V2_2,
+            LanceFileVersion::V2_3
+        )]
+        version: LanceFileVersion,
+    ) {
+        let tmp_dir = lance_core::utils::tempfile::TempStrDir::default();
+        let uri = tmp_dir.as_str();
+        let input = struct_batch(metadata, 0..4);
+        let schema = input.schema();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(input.clone())], schema),
+            uri,
+            Some(WriteParams {
+                data_storage_version: Some(version),
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.get_fragments().len(), 2);
+        let dataset = DatasetBuilder::from_uri(uri).load().await.unwrap();
+        assert_eq!(
+            dataset.schema().field("s").unwrap().is_packed_struct(),
+            is_packed
+        );
+        let actual = dataset.scan().try_into_batch().await.unwrap();
+        assert_eq!(actual["id"].as_ref(), input["id"].as_ref());
+        assert_eq!(actual["s"].as_ref(), input["s"].as_ref());
+
+        let projection = Arc::new(dataset.schema().project(&["s.b"]).unwrap());
+        let expected = input
+            .project_by_schema(&ArrowSchema::from(projection.as_ref()))
+            .unwrap();
+        let actual = dataset
+            .scan()
+            .project_with_schema(&projection)
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(actual, expected);
+
+        let actual = dataset.take(&[3, 0, 1], projection).await.unwrap();
+        let expected = expected.take(&UInt32Array::from(vec![3, 0, 1])).unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
+    async fn test_metadata_updates_with_transaction_properties() {
+        let input = gen_batch()
+            .col("id", array::step::<Int32Type>())
+            .into_reader_rows(RowCount::from(4), BatchCount::from(1));
+        let mut dataset = Dataset::write(input, "memory://metadata_txn_props", None)
+            .await
+            .unwrap();
+
+        let cfg_props = HashMap::from([("reason".to_string(), "set-config".to_string())]);
+        dataset
+            .update_config([("k1", "v1")])
+            .with_transaction_properties(cfg_props.clone())
+            .await
+            .unwrap();
+        let txn = dataset.read_transaction().await.unwrap().unwrap();
+        assert_eq!(txn.transaction_properties.as_deref(), Some(&cfg_props));
+
+        let table_props = HashMap::from([("reason".to_string(), "replace-meta".to_string())]);
+        dataset
+            .update_metadata([("author", "lance")])
+            .replace()
+            .with_transaction_properties(table_props.clone())
+            .await
+            .unwrap();
+        let txn = dataset.read_transaction().await.unwrap().unwrap();
+        assert_eq!(txn.transaction_properties.as_deref(), Some(&table_props));
+
+        let schema_props = HashMap::from([("reason".to_string(), "schema-meta".to_string())]);
+        dataset
+            .update_schema_metadata([("owner", "team")])
+            .with_transaction_properties(schema_props.clone())
+            .await
+            .unwrap();
+        let txn = dataset.read_transaction().await.unwrap().unwrap();
+        assert_eq!(txn.transaction_properties.as_deref(), Some(&schema_props));
+
+        let field_props = HashMap::from([("reason".to_string(), "field-meta".to_string())]);
+        dataset
+            .update_field_metadata()
+            .update("id", [("desc", "row id")])
+            .unwrap()
+            .with_transaction_properties(field_props.clone())
+            .await
+            .unwrap();
+        let txn = dataset.read_transaction().await.unwrap().unwrap();
+        assert_eq!(txn.transaction_properties.as_deref(), Some(&field_props));
+
+        let expected_version = dataset.version().version;
+        let fenced_props = HashMap::from([("reason".to_string(), "fenced-field-meta".to_string())]);
+        dataset
+            .update_field_metadata()
+            .update("id", [("desc", "fenced")])
+            .unwrap()
+            .with_expected_latest_version(expected_version)
+            .with_transaction_properties(fenced_props.clone())
+            .await
+            .unwrap();
+        let txn = dataset.read_transaction().await.unwrap().unwrap();
+        assert_eq!(txn.transaction_properties.as_deref(), Some(&fenced_props));
     }
 }

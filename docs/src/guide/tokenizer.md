@@ -45,6 +45,11 @@ the code analyzer disables stemming and stop-word removal unless explicitly
 overridden. The exception is `max_token_length`: omitting it keeps the default
 length limit of 40 UTF-8 bytes, while `max_token_length=None` disables the limit.
 
+The `simple` and `code` tokenizers keep combining marks attached to the preceding
+word. For example, each treats `नमस्ते` as one word. With ASCII folding enabled,
+both `"naïve"` and `"nai\u0308ve"` (an `i` followed by a combining diaeresis) produce
+the search term `naive`. The length limit applies to the original UTF-8 spelling.
+
 ### Token length limit
 
 `max_token_length` is an exclusive limit in UTF-8 bytes, not characters. Tokens
@@ -81,18 +86,29 @@ ds.create_scalar_index("source", "INVERTED", analyzer="code")
 
 Indexes built with the code analyzer require FTS format v3.
 
-Identifiers are Unicode alphanumeric characters plus `_`. Everything else is a
-lexical boundary, and punctuation that is not an indexed operator (for example
-`.` `@` `#` `$`) is dropped.
+Identifiers start with a Unicode letter, number or `_` and may also contain
+combining marks. Other characters delimit identifiers. Punctuation such as
+`@`, `#`, `$`, and the single period in `object.field` is dropped.
 
 The code profile changes the defaults and adds four flags:
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `split_identifiers` | `False` | Split identifiers such as `getUserName` into subwords (`get`, `User`, `Name`). |
-| `split_on_numerics` | `True` | Split subwords at letter/number boundaries (for example `value42` into `value` and `42`). |
+| `split_identifiers` | `False` | Split identifiers at underscores, case transitions, and boundaries between cased and uncased letters (for example `日本語Variable` into `日本語` and `Variable`). |
+| `split_on_numerics` | `True` | Split subwords at Unicode letter/number boundaries (for example `value42` into `value` and `42`, or `x²` into `x` and `²` before ASCII folding). |
 | `preserve_original` | `True` | Index the complete identifier in addition to its subwords. |
 | `index_operators` | `False` | Index operators such as `::`, `->`, and `!=`. |
+
+With `index_operators=True`, a leading `<` or `>` forms its own token.
+In `Vec<Vec<i32>>`, the closing brackets occupy consecutive positions, so a
+phrase query for `Vec<i32>` finds the inner type. The same rule applies to
+shifts and comparisons. Both `a<-1` and `a < -1` produce the tokens `a`,
+`<`, `-`, and `1`, even in languages that use `<-` for assignment. The
+tokenizer also recognizes `?.`, `..`, `..=`, and `...` as distinct operators.
+
+To search for an operator sequence, use a phrase query with `with_position=True`
+on the index. A phrase query for `>>` matches two consecutive `>` tokens,
+including `> >`. A match query for `>>` can also find a single `>`.
 
 `split_on_numerics` and `preserve_original` only take effect when
 `split_identifiers=True`. The code profile also disables stemming and stop-word
@@ -172,7 +188,13 @@ Create a file named config.json in the root directory of the current model.
 python -m lance.download lindera -l [ipadic|ko-dic|unidic]
 ```
 
-Note that the language models of Lindera need to be compiled. Please install lindera-cli first. For detailed steps, please refer to https://github.com/lindera/lindera/tree/main/lindera-cli.
+Note that the language models of Lindera need to be compiled. Please install lindera-cli first, at the version of the lindera crate that Lance uses, because other major versions write a dictionary format Lance cannot read:
+
+```bash
+cargo install lindera-cli --version 3.0.7 --locked
+```
+
+The command also writes a `config.yml` next to the compiled dictionary, so `base_tokenizer="lindera/<model>"` works without further setup.
 
 The language model is stored by default in ${LANCE_LANGUAGE_MODEL_HOME}/lindera/[ipadic|ko-dic|unidic]
 

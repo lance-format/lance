@@ -1,33 +1,44 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+mod partition_artifact;
+
 use std::collections::BTreeMap;
 use std::fmt::Write;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use arrow::buffer::NullBuffer;
+use arrow::datatypes::{DataType, UInt64Type};
 use arrow::pyarrow::{PyArrowType, ToPyArrow};
-use arrow_array::{Array, FixedSizeListArray};
+use arrow_array::{Array, ArrayRef, FixedSizeListArray, cast::AsArray, make_array};
 use arrow_data::ArrayData;
 use chrono::{DateTime, Utc};
+use futures::TryStreamExt;
 use lance::dataset::Dataset as LanceDataset;
+use lance::dataset::rowids::load_row_id_sequence;
 use lance::index::vector::ivf::builder::write_vector_storage;
 use lance::index::vector::pq::build_pq_model_in_fragments;
 use lance::index::{
-    DatasetIndexExt, IndexScanCoverage, IndexScanEntryCount, IndexScanEntryUnit,
-    IndexScanFtsStatistics, IndexScanHnswStatistics, IndexScanIvfStatistics,
-    IndexScanScalarStatistics, IndexScanSegmentStatistics, IndexScanStatistics, IndexSegment,
-    IndexTermStatistics, IntoIndexSegment,
+    DatasetIndexExt, IndexLabelStatistics, IndexNGramStatistics, IndexScanCoverage,
+    IndexScanEntryCount, IndexScanEntryUnit, IndexScanFtsStatistics, IndexScanHnswStatistics,
+    IndexScanIvfStatistics, IndexScanScalarStatistics, IndexScanSegmentStatistics,
+    IndexScanStatistics, IndexSegment, IndexTermStatistics, IntoIndexSegment,
 };
 use lance::io::ObjectStore;
+use lance_arrow::list::ListArrayExt;
+use lance_core::ROW_ID;
+use lance_core::datatypes::Schema;
 use lance_index::progress::NoopIndexBuildProgress;
 use lance_index::scalar::inverted::DocumentGranularity;
 use lance_index::vector::ivf::shuffler::{IvfShuffler, shuffle_vectors};
+use lance_index::vector::utils::is_finite;
 use lance_index::vector::{
     ivf::{IvfBuildParams, storage::IvfModel},
     pq::{PQBuildParams, ProductQuantizer},
     quantizer::QuantizerBuildParams,
 };
 use lance_linalg::distance::DistanceType;
+use lance_linalg::kernels::normalize_fsl;
 use lance_table::format::{IndexMetadata, list_index_files_with_sizes};
 use pyo3::Bound;
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -38,6 +49,7 @@ use pyo3::{
     types::{PyList, PyModule},
     wrap_pyfunction,
 };
+use roaring::{RoaringBitmap, RoaringTreemap};
 
 use lance::index::DatasetIndexInternalExt;
 
@@ -187,16 +199,17 @@ async fn do_get_ivf_model(dataset: &Dataset, index_name: &str) -> PyResult<IvfMo
         return Err(PyValueError::new_err("Index has no fields"));
     }
 
-    let schema = dataset.ds.schema();
-    let field = schema
-        .field_by_id(idx_meta.fields[0])
-        .ok_or_else(|| PyValueError::new_err("Failed to resolve index field"))?;
-    let column_name = &field.name;
+    // A nested column is only found by its full path, not its leaf name.
+    let column = dataset
+        .ds
+        .schema()
+        .field_path(idx_meta.fields[0])
+        .map_err(|_| PyValueError::new_err("Failed to resolve index field"))?;
 
     // Open the vector index
     let vindex = dataset
         .ds
-        .open_vector_index(column_name, &idx_meta.uuid, &NoOpMetricsCollector)
+        .open_vector_index(&column, &idx_meta.uuid, &NoOpMetricsCollector)
         .await
         .infer_error()?;
 
@@ -482,18 +495,16 @@ pub fn transform_vectors(
     lance_index::vector::pq::validate_codebook_value_type(&codebook.value_type(), &value_type)
         .infer_error()?;
     let distance_type = parse_distance_type(distance_type)?;
-    // The IVF transform normalizes the vectors for Cosine, so the codes are
-    // computed with L2, as every other PQ build does.
-    let pq_distance_type = match distance_type {
-        DistanceType::Cosine => DistanceType::L2,
-        other => other,
-    };
+    // Codes go to the nearest codeword by L2 for every metric, as every other
+    // PQ build does (the IVF transform has already normalized the vectors for
+    // Cosine). The metric itself is what `load_shuffled_vectors` writes into
+    // the index and what search uses.
     let pq = ProductQuantizer::new(
         num_subvectors as usize,
         num_bits,
         dimension,
         codebook,
-        pq_distance_type,
+        DistanceType::L2,
     );
     rt().block_on(
         Some(py),
@@ -562,6 +573,112 @@ pub fn shuffle_transformed_vectors(
     }
 }
 
+/// The fragments of `dataset` whose every live row is in `row_ids` or has a
+/// vector the index build leaves out.
+///
+/// Rows written after the vectors were transformed, or in fragments that were
+/// not transformed, are missing from the shuffled files. Marking their
+/// fragments as indexed would hide those rows from every vector search. With
+/// stable row IDs, compaction can merge shuffled and unshuffled rows into one
+/// fragment, so one shuffled row does not show that the whole fragment is.
+/// The transform drops vectors that are null or not finite after cosine
+/// normalization, and null or empty multivectors, which no indexed search
+/// returns, so those rows do not leave their fragment unindexed.
+async fn fragments_of_row_ids(
+    dataset: &LanceDataset,
+    column: &str,
+    distance_type: DistanceType,
+    row_ids: &RoaringTreemap,
+) -> lance::Result<RoaringBitmap> {
+    let projection = dataset.schema().project(&[column])?;
+    let mut fragments = RoaringBitmap::new();
+    for fragment in dataset.get_fragments() {
+        let deletions = fragment.get_deletion_vector().await?;
+        let physical_row_ids: Vec<u64> = if dataset.manifest.uses_stable_row_ids() {
+            load_row_id_sequence(dataset, fragment.metadata())
+                .await?
+                .iter()
+                .collect()
+        } else {
+            let base = (fragment.id() as u64) << 32;
+            (0..fragment.physical_rows().await? as u64)
+                .map(|offset| base + offset)
+                .collect()
+        };
+        let missing: Vec<u32> = physical_row_ids
+            .into_iter()
+            .enumerate()
+            .filter(|(offset, _)| {
+                deletions
+                    .as_ref()
+                    .is_none_or(|deleted| !deleted.contains(*offset as u32))
+            })
+            .enumerate()
+            .filter(|(_, (_, row_id))| !row_ids.contains(*row_id))
+            .map(|(position, _)| position as u32)
+            .collect();
+        if !has_indexable_vector(&fragment, &missing, &projection, distance_type).await? {
+            fragments.insert(fragment.id() as u32);
+        }
+    }
+    Ok(fragments)
+}
+
+/// Rows read at a time, so the check does not decode a whole fragment's vectors.
+const COVERAGE_CHECK_BATCH_ROWS: usize = 1024;
+
+/// Whether any of the rows at `positions` has a vector the index build keeps.
+async fn has_indexable_vector(
+    fragment: &lance::dataset::fragment::FileFragment,
+    positions: &[u32],
+    projection: &Schema,
+    distance_type: DistanceType,
+) -> lance::Result<bool> {
+    for chunk in positions.chunks(COVERAGE_CHECK_BATCH_ROWS) {
+        let batch = fragment.take(chunk, projection).await?;
+        if keeps_any_vector(&projected_vectors(batch.column(0).clone())?, distance_type)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The vector column of a projected nested column such as `item.vector`,
+/// which the projection returns inside its parent structs. A vector whose
+/// parent is null is null too, so the parents' nulls are carried down.
+fn projected_vectors(mut array: ArrayRef) -> lance::Result<ArrayRef> {
+    while let Some(parent) = array.as_struct_opt() {
+        // The projection keeps only the field on the path to the vector.
+        let child = parent.column(0);
+        let nulls = NullBuffer::union(parent.nulls(), child.nulls());
+        let data = child.to_data().into_builder().nulls(nulls).build()?;
+        array = make_array(data);
+    }
+    Ok(array)
+}
+
+/// Applies the eligibility rule of the IVF transform: flatten multivectors,
+/// normalize for cosine, then keep finite vectors.
+fn keeps_any_vector(vectors: &ArrayRef, distance_type: DistanceType) -> lance::Result<bool> {
+    let vectors = match vectors.data_type() {
+        DataType::FixedSizeList(_, _) => vectors.as_fixed_size_list().clone(),
+        DataType::List(_) => vectors
+            .as_list::<i32>()
+            .filter_garbage_nulls()
+            .trimmed_values()
+            .as_fixed_size_list()
+            .clone(),
+        // Not a shape the transform reads; keep the fragment searchable.
+        _ => return Ok(true),
+    };
+    let vectors = if distance_type == DistanceType::Cosine {
+        normalize_fsl(&vectors)?
+    } else {
+        vectors
+    };
+    Ok(is_finite(&vectors).true_count() > 0)
+}
+
 async fn do_load_shuffled_vectors(
     filenames: Vec<String>,
     dir_path: &str,
@@ -575,8 +692,24 @@ async fn do_load_shuffled_vectors(
     let streams = IvfShuffler::load_partitioned_shuffles(&path, filenames)
         .await
         .infer_error()?;
+    // Record which rows the shuffled files hold: the index covers only their
+    // fragments, which need not be every fragment of the dataset now.
+    let row_ids = Arc::new(Mutex::new(RoaringTreemap::new()));
+    let streams = streams
+        .into_iter()
+        .map(|stream| {
+            let row_ids = row_ids.clone();
+            stream.inspect_ok(move |batch| {
+                if let Some(ids) = batch.column_by_name(ROW_ID) {
+                    let ids = ids.as_primitive::<UInt64Type>().values().iter().copied();
+                    row_ids.lock().unwrap().extend(ids);
+                }
+            })
+        })
+        .collect::<Vec<_>>();
 
     let index_id = Uuid::new_v4();
+    let distance_type = pq_model.distance_type;
 
     write_ivf_pq_file_from_existing_index(
         &dataset.ds,
@@ -596,23 +729,35 @@ async fn do_load_shuffled_vectors(
     let files = list_index_files_with_sizes(object_store.as_ref(), &index_dir)
         .await
         .infer_error()?;
-    let metadata = IndexMetadata {
+    let row_ids = std::mem::take(&mut *row_ids.lock().unwrap());
+    let fragment_bitmap = fragments_of_row_ids(&ds, column, distance_type, &row_ids)
+        .await
+        .infer_error()?;
+    let mut metadata = IndexMetadata {
         uuid: index_id,
         name: index_name.to_string(),
         fields: vec![ds.schema().field(column).unwrap().id],
         covering_fields: vec![],
         dataset_version: ds.manifest.version,
-        fragment_bitmap: Some(ds.fragments().iter().map(|f| f.id as u32).collect()),
+        fragment_bitmap: Some(fragment_bitmap),
         index_details: Some(Arc::new(
             prost_types::Any::from_msg(&lance_index::pb::VectorIndexDetails::default()).unwrap(),
         )),
-        index_version: IndexType::IvfPq.version(),
+        // The shuffled vectors this commits were written by
+        // `compute_partitions`/`compute_pq_codes`, which name each row by its
+        // logical row id, through a v1 writer that stores them unchanged. The
+        // segment is labelled for that domain, not for the row addresses a
+        // current build would store.
+        index_version: IndexType::IvfPq.row_id_domain_version(),
         created_at: Some(Utc::now()),
         base_id: None,
         files: Some(files),
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
+    metadata.minor_version = lance::index::current_minor_version(&metadata).unwrap_or_default();
     ds.commit_existing_index_segments(index_name, column, vec![metadata])
         .await
         .infer_error()?;
@@ -1058,6 +1203,10 @@ impl From<IndexScanEntryCount> for PyIndexScanEntryCount {
                 IndexScanEntryUnit::BTreeRow => "btree_row",
                 IndexScanEntryUnit::BitmapRowMembership => "bitmap_row_membership",
                 IndexScanEntryUnit::FtsDocument => "fts_document",
+                IndexScanEntryUnit::LabelListMembership => "label_list_membership",
+                IndexScanEntryUnit::NGramPosting => "ngram_posting",
+                IndexScanEntryUnit::RTreeItem => "rtree_item",
+                IndexScanEntryUnit::MinHashSignature => "minhash_signature",
                 _ => "unknown",
             },
         }
@@ -1138,6 +1287,66 @@ impl PyIndexScanScalarStatistics {
     fn distinct_value_count(&self) -> Option<u64> {
         self.0.distinct_value_count
     }
+
+    #[getter]
+    fn num_labels(&self) -> Option<u64> {
+        self.0.num_labels
+    }
+
+    #[getter]
+    fn has_null_element_bitmap(&self) -> Option<bool> {
+        self.0.has_null_element_bitmap
+    }
+
+    #[getter]
+    fn has_null_list_bitmap(&self) -> Option<bool> {
+        self.0.has_null_list_bitmap
+    }
+
+    #[getter]
+    fn num_ngrams(&self) -> Option<u64> {
+        self.0.num_ngrams
+    }
+
+    #[getter]
+    fn num_items(&self) -> Option<u64> {
+        self.0.num_items
+    }
+
+    #[getter]
+    fn page_size(&self) -> Option<u64> {
+        self.0.page_size
+    }
+
+    #[getter]
+    fn bbox_min(&self) -> Option<[f64; 2]> {
+        self.0.bbox_min
+    }
+
+    #[getter]
+    fn bbox_max(&self) -> Option<[f64; 2]> {
+        self.0.bbox_max
+    }
+
+    #[getter]
+    fn num_hashes(&self) -> Option<u64> {
+        self.0.num_hashes
+    }
+
+    #[getter]
+    fn num_bands(&self) -> Option<u64> {
+        self.0.num_bands
+    }
+
+    #[getter]
+    fn shingle_size(&self) -> Option<u64> {
+        self.0.shingle_size
+    }
+
+    #[getter]
+    fn num_signatures(&self) -> Option<u64> {
+        self.0.num_signatures
+    }
 }
 
 /// Stored full-text corpus measurements, including entries pending maintenance.
@@ -1197,6 +1406,49 @@ impl From<IndexTermStatistics> for PyIndexTermStatistics {
     }
 }
 
+#[pyclass(name = "IndexLabelStatistics", module = "lance.indices", frozen)]
+pub struct PyIndexLabelStatistics(pub IndexLabelStatistics);
+
+#[pymethods]
+impl PyIndexLabelStatistics {
+    #[getter]
+    fn label(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        scalar_value_to_py(py, self.0.label.clone())
+    }
+
+    #[getter]
+    fn row_count(&self) -> Option<u64> {
+        self.0.row_count
+    }
+
+    #[getter]
+    fn serialized_bitmap_bytes(&self) -> Option<u64> {
+        self.0.serialized_bitmap_bytes
+    }
+}
+
+#[pyclass(
+    name = "IndexNGramStatistics",
+    module = "lance.indices",
+    frozen,
+    get_all
+)]
+pub struct PyIndexNGramStatistics {
+    ngram: String,
+    document_frequency: Option<u64>,
+    serialized_posting_bytes: Option<u64>,
+}
+
+impl From<IndexNGramStatistics> for PyIndexNGramStatistics {
+    fn from(stats: IndexNGramStatistics) -> Self {
+        Self {
+            ngram: stats.ngram,
+            document_frequency: stats.document_frequency,
+            serialized_posting_bytes: stats.serialized_posting_bytes,
+        }
+    }
+}
+
 pub fn register_indices(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     let indices = PyModule::new(py, "indices")?;
     indices.add_wrapped(wrap_pyfunction!(train_ivf_model))?;
@@ -1217,9 +1469,12 @@ pub fn register_indices(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     indices.add_class::<PyIndexScanScalarStatistics>()?;
     indices.add_class::<PyIndexScanFtsStatistics>()?;
     indices.add_class::<PyIndexTermStatistics>()?;
+    indices.add_class::<PyIndexLabelStatistics>()?;
+    indices.add_class::<PyIndexNGramStatistics>()?;
     indices.add_class::<PyIndexScanHnswStatistics>()?;
     indices.add_class::<PyIndexScanHnswPartitionStatistics>()?;
     indices.add_class::<PyIndexSegmentDescription>()?;
+    indices.add_class::<partition_artifact::PyPartitionArtifactBuilder>()?;
     indices.add_wrapped(wrap_pyfunction!(get_ivf_model))?;
     m.add_submodule(&indices)?;
     Ok(())

@@ -189,39 +189,49 @@ public class LanceField {
       return Collections.emptyList();
     }
 
-    String[] parts = logicalType.split(":");
+    return Collections.singletonList(fixedSizeListItemField(logicalType));
+  }
+
+  /**
+   * The Arrow item field for a {@code fixed_size_list:<inner>:<size>} logical type, recursing when
+   * the inner type is another fixed-size list.
+   */
+  private Field fixedSizeListItemField(String fixedSizeListLogicalType) {
+    String[] parts = fixedSizeListLogicalType.split(":");
     if (parts.length < 3) {
-      throw new IllegalArgumentException("Unsupported logical type: " + logicalType);
+      throw new IllegalArgumentException("Unsupported logical type: " + fixedSizeListLogicalType);
     }
 
     String innerLogicalType =
-        Arrays.asList(parts).subList(1, parts.length - 1).stream().collect(Collectors.joining(":"));
+        Arrays.stream(parts, 1, parts.length - 1).collect(Collectors.joining(":"));
 
-    Field itemField;
-    switch (innerLogicalType) {
-      case "lance.bfloat16":
-        itemField =
-            new Field(
-                "item",
-                new FieldType(
-                    true,
-                    new ArrowType.FixedSizeBinary(2),
-                    null,
-                    ImmutableMap.of(
-                        "ARROW:extension:name", "lance.bfloat16",
-                        "ARROW:extension:metadata", "")),
-                Collections.emptyList());
-        return Collections.singletonList(itemField);
-
-      default:
-        ArrowType elementType = arrowTypeFromLogicalType(innerLogicalType);
-        itemField =
-            new Field(
-                "item",
-                new FieldType(true, elementType, null, Collections.emptyMap()),
-                Collections.emptyList());
-        return Collections.singletonList(itemField);
+    ArrowType elementType;
+    List<Field> elementChildren;
+    Map<String, String> elementMetadata;
+    if (innerLogicalType.startsWith("fixed_size_list:")) {
+      String[] innerParts = innerLogicalType.split(":");
+      int size;
+      try {
+        size = Integer.parseInt(innerParts[innerParts.length - 1]);
+      } catch (NumberFormatException e) {
+        throw new IllegalArgumentException(
+            "Unsupported logical type: " + fixedSizeListLogicalType, e);
+      }
+      elementType = new ArrowType.FixedSizeList(size);
+      elementChildren = Collections.singletonList(fixedSizeListItemField(innerLogicalType));
+      elementMetadata = Collections.emptyMap();
+    } else if ("lance.bfloat16".equals(innerLogicalType)) {
+      elementType = new ArrowType.FixedSizeBinary(2);
+      elementChildren = Collections.emptyList();
+      elementMetadata =
+          ImmutableMap.of("ARROW:extension:name", "lance.bfloat16", "ARROW:extension:metadata", "");
+    } else {
+      elementType = arrowTypeFromLogicalType(innerLogicalType);
+      elementChildren = Collections.emptyList();
+      elementMetadata = Collections.emptyMap();
     }
+    return new Field(
+        "item", new FieldType(true, elementType, null, elementMetadata), elementChildren);
   }
 
   private ArrowType arrowTypeFromLogicalType(String logicalType) {
@@ -283,7 +293,24 @@ public class LanceField {
       case "duration:ns":
         return new ArrowType.Duration(TimeUnit.NANOSECOND);
       default:
+        if (logicalType.startsWith("decimal:")) {
+          return decimalTypeFromLogicalType(logicalType);
+        }
         throw new IllegalArgumentException("Unsupported logical type: " + logicalType);
+    }
+  }
+
+  /** Parses {@code decimal:<bit width>:<precision>:<scale>}. */
+  private static ArrowType decimalTypeFromLogicalType(String logicalType) {
+    String[] parts = logicalType.split(":");
+    if (parts.length != 4) {
+      throw new IllegalArgumentException("Unsupported logical type: " + logicalType);
+    }
+    try {
+      return new ArrowType.Decimal(
+          Integer.parseInt(parts[2]), Integer.parseInt(parts[3]), Integer.parseInt(parts[1]));
+    } catch (NumberFormatException e) {
+      throw new IllegalArgumentException("Unsupported logical type: " + logicalType, e);
     }
   }
 

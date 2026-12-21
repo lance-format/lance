@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ctypes
 import io
+import operator
 from dataclasses import dataclass
 from typing import IO, Any, Iterator, List, Optional, Sequence, Tuple, Union
 
@@ -231,7 +232,9 @@ class BlobArray(pa.ExtensionArray):
                 null_mask.append(False)
                 continue
 
-            if isinstance(v, (bytes, bytearray, memoryview)):
+            if isinstance(v, (bytes, bytearray, memoryview)) or (
+                isinstance(v, pa.Buffer) and v.is_cpu
+            ):
                 data_values.append(bytes(v))
                 uri_values.append(None)
                 position_values.append(None)
@@ -262,7 +265,7 @@ def blob_array(values: list[Any]) -> BlobArray:
     Construct a blob array from Python values.
 
     Each value must be one of:
-    - bytes-like: inline bytes
+    - bytes-like, including a CPU-accessible :class:`pyarrow.Buffer`: inline bytes
     - str: an external URI
     - Blob: explicit inline/uri/empty
     - None: null
@@ -356,11 +359,14 @@ class BlobIterator:
     def __init__(self, binary_iter: Iterator[pa.BinaryScalar]):
         self.binary_iter = binary_iter
 
+    def __iter__(self) -> BlobIterator:
+        return self
+
     def __next__(self) -> Optional[IO[bytes]]:
-        value = next(self.binary_iter)
+        value = next(self.binary_iter).as_py()
         if value is None:
             return None
-        return io.BytesIO(value.as_py())
+        return io.BytesIO(value)
 
 
 class BlobColumn:
@@ -585,18 +591,28 @@ class BlobFile(io.BufferedIOBase):
             return self._raw.readall()
         if size == 0:
             return b""
-        buf = bytearray(size)
-        n = self.readinto(buf)
-        if n == size:
-            return bytes(buf)
-        return bytes(buf[:n])
+
+        size = operator.index(size)
+        first = self.inner._read_up_to(size)
+        if len(first) == size or not first:
+            return first
+
+        chunks = [first]
+        remaining = size - len(first)
+        while remaining:
+            chunk = self.inner._read_up_to(remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
 
     def read1(self, size: int = -1) -> bytes:
         if self.closed:
             raise ValueError("read of closed file")
         if size is None or size < 0:
             size = io.DEFAULT_BUFFER_SIZE
-        return self._raw.read(size)
+        return self.inner._read_up_to(size)
 
     def readall(self) -> bytes:
         if self.closed:

@@ -100,7 +100,7 @@ Memory events are emitted while memory observation is on, which works on Linux o
 | `lance::memory` | `event`              | The event type (operation_start, operation_complete, stage_start, stage_complete)                  |
 | `lance::memory` | `pid`                | The id of the process that emitted the event                                                       |
 | `lance::memory` | `operation_id`       | An id unique within the process, shared by every event of one operation                            |
-| `lance::memory` | `operation`          | The observed operation (create_index, merge_index_metadata, compaction, optimize_indices, mem_wal_flush, write, merge_insert, update, delete) |
+| `lance::memory` | `operation`          | The observed operation (create_index, compaction, optimize_indices, mem_wal_flush, write, merge_insert, update, delete) |
 | `lance::memory` | `index_type`         | The lowercase type of the index being built (btree, inverted, ivf_pq, ...), on index builds only   |
 | `lance::memory` | `stage`              | The stage of the operation, on stage events                                                        |
 | `lance::memory` | `peak_bytes`         | The peak resident set size of the process while the stage or operation ran, on completion events   |
@@ -115,17 +115,12 @@ explicitly stated otherwise. Users may create multiple tables and share tables b
 Operations may run in parallel on the same table, but some operations may lead to conflicts. For
 details see [conflict resolution](../format/table/transaction.md/#conflict-resolution).
 
-Most Lance operations will use multiple threads to perform work in parallel. There are two thread
-pools in lance: the IO thread pool and the compute thread pool. The IO thread pool is used for
-reading and writing data from disk. The compute thread pool is used for performing computations
-on data. The number of threads in each pool can be configured by the user.
-
-The IO thread pool is used for reading and writing data from disk. The number of threads in the IO
-thread pool is determined by the object store that the operation is working with. Local object stores
-will use 8 threads by default. Cloud object stores will use 64 threads by default. This is a fairly
-conservative default and you may need 128 or 256 threads to saturate network bandwidth on some cloud
-providers. The `LANCE_IO_THREADS` environment variable can be used to override the number of IO
-threads. If you increase this variable you may also want to increase the `io_buffer_size`.
+Tune storage request concurrency separately from the compute thread pool. An object store's default
+I/O parallelism is 8 for local storage and 64 for cloud storage. To change it, set
+`LANCE_IO_THREADS` to a positive integer before opening the dataset. Each store reads the
+environment at construction; an explicit Rust `ObjectStoreParams::io_parallelism` takes precedence.
+This setting controls how many I/O requests operations can issue in parallel, not how many OS
+threads Lance creates. When increasing concurrency, you may also need to increase `io_buffer_size`.
 
 The compute thread pool is used for performing computations on data. The number of threads in the
 compute thread pool is determined by the number of cores on the machine: it is the number of logical
@@ -364,9 +359,9 @@ the scan:
   Scans with unknown row counts or variable-width fields use the budget-based fallback. An explicit
   `fragment_readahead` takes precedence over `LANCE_DEFAULT_FRAGMENT_READAHEAD`; either overrides automatic
   window selection.
-* `LANCE_IO_THREADS` limits concurrent storage requests for the process. Cloud stores default to 64, which is
-  intended for high-bandwidth, in-region access and can be too aggressive across regions or over the public
-  internet.
+* `LANCE_IO_THREADS` sets the storage parallelism used by a scan. Separate scans do not share a
+  process-wide request budget through this setting. The cloud default of 64 can be too aggressive
+  across regions or over the public internet.
 * `io_buffer_size` limits buffered I/O bytes and applies backpressure when decoding falls behind.
 * `batch_readahead` limits concurrent batch decoding. It does not control the size of storage range requests.
 
@@ -415,18 +410,18 @@ uppercase environment variable. The categories are `read` (GET and HEAD), `write
 
 | Controller setting | Generic storage option          | Generic environment variable    | Default |
 | ------------------ | ------------------------------- | ------------------------------- | ------- |
-| Initial rate       | `lance_aimd_initial_rate`       | `LANCE_AIMD_INITIAL_RATE`       | 2000    |
+| Initial rate       | `lance_aimd_initial_rate`       | `LANCE_AIMD_INITIAL_RATE`       | 2000 (5000 for native S3 Express reads) |
 | Min rate           | `lance_aimd_min_rate`           | `LANCE_AIMD_MIN_RATE`           | 1       |
-| Max rate           | `lance_aimd_max_rate`           | `LANCE_AIMD_MAX_RATE`           | 10000 (20000 for native S3 reads) |
+| Max rate           | `lance_aimd_max_rate`           | `LANCE_AIMD_MAX_RATE`           | 10000 (20000 for native S3 and S3 Express reads) |
 | Decrease factor    | `lance_aimd_decrease_factor`    | `LANCE_AIMD_DECREASE_FACTOR`    | 0.5     |
-| Additive increment | `lance_aimd_additive_increment` | `LANCE_AIMD_ADDITIVE_INCREMENT` | 300 (600 for native S3 reads) |
+| Additive increment | `lance_aimd_additive_increment` | `LANCE_AIMD_ADDITIVE_INCREMENT` | 300 (600 for native S3 reads; 2000 for native S3 Express reads) |
 
 Burst capacity and retry settings are shared across categories. Each takes its
 generic storage option first, then its uppercase environment variable, then its default.
 
 | Shared setting       | Storage option              | Environment variable       | Default |
 | -------------------- | --------------------------- | -------------------------- | ------- |
-| Burst capacity       | `lance_aimd_burst_capacity` | `LANCE_AIMD_BURST_CAPACITY` | 100     |
+| Burst capacity       | `lance_aimd_burst_capacity` | `LANCE_AIMD_BURST_CAPACITY` | 100 (250 for native S3 Express reads) |
 | Max retries          | `lance_aimd_max_retries`    | `LANCE_AIMD_MAX_RETRIES`    | 3       |
 | Min backoff (ms)     | `lance_aimd_min_backoff_ms` | `LANCE_AIMD_MIN_BACKOFF_MS` | 100     |
 | Max backoff (ms)     | `lance_aimd_max_backoff_ms` | `LANCE_AIMD_MAX_BACKOFF_MS` | 300     |
@@ -458,16 +453,31 @@ and store parameters share each category's budget within a process.
 
 For GET and HEAD on general purpose buckets using the built-in S3 client and
 the default AWS endpoint, the read rate grows by 600 requests/s per successful
-window, up to 20,000 requests/s. S3 Express, custom endpoints, OpenDAL, GCS,
-and Azure use the general defaults of 300 and 10,000 requests/s.
+window, up to 20,000 requests/s.
 
-AWS reports at least 11,000 GET/HEAD requests/s per partitioned prefix.
-Each process has its own controller for a given bucket and store configuration.
-Several processes reading the same prefix can therefore exceed a single
-controller's ceiling. To use the previous read settings, set
-`lance_aimd_read_additive_increment=300` and `lance_aimd_read_max_rate=11000`
-in the storage options. SDK retries can issue additional HTTP attempts under
-the same READ permit.
+For GET and HEAD on S3 Express One Zone directory buckets using the built-in S3
+client and the default AWS endpoint, the read burst capacity defaults to 250
+and the read rate starts at 5,000 requests/s, growing by 2,000 requests/s per
+successful one-second window up to 20,000 requests/s. Write, delete, and list
+operations keep the conservative defaults (burst capacity 100, initial rate
+2,000, increment 300, max rate 10,000). Setting `lance_aimd_burst_capacity` (or
+`LANCE_AIMD_BURST_CAPACITY`) overrides burst capacity for all four categories.
+To restore the previous S3 Express read settings, set
+`lance_aimd_burst_capacity=100`, `lance_aimd_read_initial_rate=2000`,
+`lance_aimd_read_additive_increment=300`, and `lance_aimd_read_max_rate=10000`.
+Custom endpoints, OpenDAL, GCS, and Azure use the general defaults of 100
+burst, 2,000 initial, 300 increment, and 10,000 requests/s max rate.
+
+AWS reports at least 11,000 GET/HEAD requests/s per partitioned prefix on
+general purpose buckets and up to 200,000 GET/HEAD requests/s per S3 Express
+One Zone directory bucket. Each process has its own controller for a given
+bucket and store configuration (and distinct store options create separate
+controllers), so multiple processes or store configurations sharing a bucket
+can exceed a single controller's ceiling. To use the previous general-purpose
+S3 read settings, set `lance_aimd_read_additive_increment=300` and
+`lance_aimd_read_max_rate=11000` in the storage options. Read AIMD observes
+outcomes after native SDK retries at one-second window boundaries, so SDK
+retries can issue additional HTTP attempts under the same READ permit.
 See [the AWS S3 announcement](https://aws.amazon.com/about-aws/whats-new/2026/11/amazon-s3-increases-read-request-rate/).
 
 ## Fragment Sizing

@@ -46,6 +46,7 @@ use futures::TryStreamExt;
 use lance_core::cache::{
     CacheKey, CacheKeySchema, InternalCacheKey, KeyBuilder, LanceCache, WeakLanceCache,
 };
+use lance_core::datatypes::Schema as LanceSchema;
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::{Error, Result};
 use lance_encoding::decoder::{FilterExpression, PageInfo};
@@ -170,11 +171,14 @@ impl ResidentSlot {
     async fn get_or_load(
         &self,
         reader: &FileReader,
+        schema: &LanceSchema,
         io_stats: Option<&IoStats>,
         trigger: ResidentLoadTrigger,
     ) -> Result<&ResidentColumnStore> {
         self.store
-            .get_or_try_init(|| Box::pin(ResidentColumnStore::load(reader, io_stats, trigger)))
+            .get_or_try_init(|| {
+                Box::pin(ResidentColumnStore::load(reader, schema, io_stats, trigger))
+            })
             .await
     }
 
@@ -365,20 +369,46 @@ impl CacheKey for ResidentColumnsKey<'_> {
 }
 
 /// The index cache's entry of a loaded resident store: RAM only, charged
-/// what the store's arrays allocate. Eviction releases only this reference;
-/// live index handles continue to own the store.
+/// what the store's arrays allocate. Eviction releases this reference along
+/// with any live query handles pinned to this entry's lifetime.
 pub struct ResidentColumnsEntry {
     slot: Arc<ResidentSlot>,
+    live_handles: Mutex<std::collections::VecDeque<(usize, Arc<dyn std::any::Any + Send + Sync>)>>,
 }
+
+const MAX_PINNED_RESIDENT_HANDLES: usize = 4;
 
 impl ResidentColumnsEntry {
     fn new(slot: Arc<ResidentSlot>) -> Self {
-        Self { slot }
+        Self {
+            slot,
+            live_handles: Mutex::new(std::collections::VecDeque::new()),
+        }
     }
 
     /// Bytes of values the store holds; see [`resident_columns_bytes`].
     pub fn loaded_bytes(&self) -> Option<u64> {
         self.slot.store.get().map(|store| store.bytes)
+    }
+
+    /// Pin a reconstructed query handle to this cache entry's lifetime so it
+    /// drops immediately when this entry is evicted from the index cache.
+    pub fn pin_live_handle(&self, id: usize, handle: Arc<dyn std::any::Any + Send + Sync>) {
+        let mut guard = self.live_handles.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.iter().any(|(existing_id, _)| *existing_id == id) {
+            return;
+        }
+        if guard.len() >= MAX_PINNED_RESIDENT_HANDLES {
+            guard.pop_front();
+        }
+        guard.push_back((id, handle));
+    }
+
+    /// Remove a previously pinned handle (e.g. when its companion IVF state
+    /// entry is evicted from `LanceCache` first).
+    pub fn unpin_live_handle(&self, id: usize) {
+        let mut guard = self.live_handles.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(existing_id, _)| *existing_id != id);
     }
 }
 
@@ -526,7 +556,7 @@ impl ResidentColumns {
         self.slot.store.get().map(|store| store.bytes)
     }
 
-    pub(crate) fn loaded_store(&self) -> Option<&ResidentColumnStore> {
+    pub fn loaded_store(&self) -> Option<&ResidentColumnStore> {
         self.slot.store.get()
     }
 
@@ -540,13 +570,21 @@ impl ResidentColumns {
     /// The store of `reader`'s file, loaded on first use: see
     /// [`ResidentSlot::get_or_load`]. Cache the loaded allocation without
     /// making subsequent reads depend on whether it stays in the cache.
+    /// `schema` names the file's columns the way its caller does, which is
+    /// the file's own schema with its identity column renamed (see
+    /// `IvfQuantizationStorage::file_schema`). The store is keyed by those
+    /// names, so a caller looks a column up under the name it asked for.
     pub(crate) async fn get_or_load(
         &self,
         reader: &FileReader,
+        schema: &LanceSchema,
         io_stats: Option<&IoStats>,
         trigger: ResidentLoadTrigger,
     ) -> Result<&ResidentColumnStore> {
-        let store = self.slot.get_or_load(reader, io_stats, trigger).await?;
+        let store = self
+            .slot
+            .get_or_load(reader, schema, io_stats, trigger)
+            .await?;
         self.cache_loaded().await;
         Ok(store)
     }
@@ -578,18 +616,22 @@ impl std::fmt::Debug for ResidentColumnStore {
 impl ResidentColumnStore {
     async fn load(
         reader: &FileReader,
+        schema: &LanceSchema,
         io_stats: Option<&IoStats>,
         trigger: ResidentLoadTrigger,
     ) -> Result<Self> {
         let started = Instant::now();
-        let schema = Schema::from(reader.schema().as_ref());
-        let fields: Vec<(&Field, usize)> = schema
+        let arrow_schema = Schema::from(schema);
+        let fields: Vec<(&Field, usize)> = arrow_schema
             .fields()
             .iter()
             .filter_map(|field| Some((field.as_ref(), resident_width(field)?)))
             .collect();
         let num_rows = reader.num_rows();
-        let load_stats = IoStats::new();
+        let load_stats = match io_stats {
+            Some(stats) => IoStats::with_recorder(stats.recorder()),
+            None => IoStats::new(),
+        };
         let batch = if fields.is_empty() || num_rows == 0 {
             None
         } else {
@@ -599,7 +641,7 @@ impl ResidentColumnStore {
                 .collect();
             let projection = lance_file::versions::reader_projection_from_column_names(
                 reader.metadata().version(),
-                reader.schema(),
+                schema,
                 &names,
             )?;
             let projected = Arc::new(Schema::from(projection.schema.as_ref()));
@@ -640,7 +682,7 @@ impl ResidentColumnStore {
             }
             bytes += width as u64 * num_rows;
             alloc_bytes += values.get_buffer_memory_size() as u64;
-            let page_ends = column_page_ends(reader, name)?;
+            let page_ends = column_page_ends(reader, schema, name)?;
             columns.insert(name.clone(), ResidentColumn { values, page_ends });
         }
         let loaded = load_stats.snapshot();
@@ -654,9 +696,6 @@ impl ResidentColumnStore {
         stats.resident_columns_load_requests.add(loaded.iops);
         stats.resident_columns_load_bytes.add(loaded.bytes_read);
         stats.resident_columns_load_ns.add_elapsed(started);
-        if let Some(io_stats) = io_stats {
-            io_stats.add_scan_stats(&loaded);
-        }
         Ok(Self {
             columns,
             num_rows,
@@ -668,6 +707,11 @@ impl ResidentColumnStore {
     /// Resident column `name`, `None` for a column reads fetch from the file.
     pub(crate) fn column(&self, name: &str) -> Option<&ResidentColumn> {
         self.columns.get(name)
+    }
+
+    /// Borrow the underlying Arrow array for resident column `name`.
+    pub fn column_values(&self, name: &str) -> Option<&ArrayRef> {
+        self.columns.get(name).map(|col| &col.values)
     }
 
     /// Rows of the file.
@@ -804,11 +848,15 @@ impl ResidentColumnStore {
 }
 
 /// The pages of column `name` of `reader`'s file.
-fn column_pages<'a>(reader: &'a FileReader, name: &str) -> Result<&'a [PageInfo]> {
+fn column_pages<'a>(
+    reader: &'a FileReader,
+    schema: &LanceSchema,
+    name: &str,
+) -> Result<&'a [PageInfo]> {
     let metadata = reader.metadata();
     let projection = lance_file::versions::reader_projection_from_column_names(
         metadata.version(),
-        reader.schema(),
+        schema,
         &[name],
     )?;
     match projection.column_indices.as_slice() {
@@ -827,8 +875,8 @@ fn column_pages<'a>(reader: &'a FileReader, name: &str) -> Result<&'a [PageInfo]
 /// The row at which each page of column `name` of `reader`'s file ends, one
 /// per page in a vector of exactly that capacity, as
 /// [`resident_store_charge`] counts them.
-fn column_page_ends(reader: &FileReader, name: &str) -> Result<Vec<u64>> {
-    let pages = column_pages(reader, name)?;
+fn column_page_ends(reader: &FileReader, schema: &LanceSchema, name: &str) -> Result<Vec<u64>> {
+    let pages = column_pages(reader, schema, name)?;
     let mut page_ends = Vec::with_capacity(pages.len());
     let mut end = 0u64;
     for page in pages {
@@ -846,12 +894,18 @@ fn column_page_ends(reader: &FileReader, name: &str) -> Result<Vec<u64>> {
 /// backend adds for the entry's key. An open compares it with the cache's
 /// largest admissible entry before automatically keeping a store resident.
 pub fn resident_store_charge(reader: &FileReader) -> Result<u64> {
-    let schema = Schema::from(reader.schema().as_ref());
-    let columns = schema
+    let arrow_schema = Schema::from(reader.schema().as_ref());
+    let columns = arrow_schema
         .fields()
         .iter()
         .filter_map(|field| Some((field.name(), resident_width(field)?)))
-        .map(|(name, width)| Ok((name.as_str(), width, column_pages(reader, name)?.len())))
+        .map(|(name, width)| {
+            Ok((
+                name.as_str(),
+                width,
+                column_pages(reader, reader.schema(), name)?.len(),
+            ))
+        })
         .collect::<Result<Vec<_>>>()?;
     Ok(store_charge(&columns, reader.num_rows()))
 }
@@ -1486,9 +1540,10 @@ mod tests {
         let key = ResidentColumnsKey::new(&file);
         let values: Vec<_> = (0..64).map(|row| row as f32).collect();
         let reader = factor_file(values.len()).await;
-        let mut store = ResidentColumnStore::load(&reader, None, ResidentLoadTrigger::Read)
-            .await
-            .unwrap();
+        let mut store =
+            ResidentColumnStore::load(&reader, reader.schema(), None, ResidentLoadTrigger::Read)
+                .await
+                .unwrap();
         let column = store.columns.get_mut("factor").unwrap();
         let allocation = Arc::new(
             column
@@ -1790,7 +1845,7 @@ mod tests {
         );
         let handle = ResidentColumns::default();
         let store = handle
-            .get_or_load(&reader, None, ResidentLoadTrigger::Read)
+            .get_or_load(&reader, reader.schema(), None, ResidentLoadTrigger::Read)
             .await
             .unwrap();
         assert_eq!(store.num_rows(), ROWS as u64);

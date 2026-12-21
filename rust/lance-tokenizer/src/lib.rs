@@ -18,6 +18,7 @@ mod stop_word_filter;
 mod tokenizer_api;
 mod whitespace_tokenizer;
 mod word_delimiter_filter;
+mod word_marks;
 
 #[cfg(feature = "tokenizer-lindera")]
 mod lindera;
@@ -28,7 +29,7 @@ pub use ascii_folding_filter::AsciiFoldingFilter;
 pub use code_tokenizer::CodeLexTokenizer;
 pub use icu::{IcuStreamingTokenizer, IcuTokenizer};
 #[cfg(feature = "tokenizer-jieba")]
-pub use jieba::JiebaTokenizer;
+pub use jieba::{JiebaStreamingTokenizer, JiebaTokenizer};
 #[cfg(feature = "tokenizer-lindera")]
 pub use lindera::LinderaTokenizer;
 pub use lower_caser::LowerCaser;
@@ -41,3 +42,4 @@ pub use stop_word_filter::StopWordFilter;
 pub use tokenizer_api::{BoxTokenStream, Token, TokenFilter, TokenStream, Tokenizer};
 pub use whitespace_tokenizer::WhitespaceTokenizer;
 pub use word_delimiter_filter::WordDelimiterFilter;
+pub use word_marks::ComposeWordMarks;

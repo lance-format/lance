@@ -117,6 +117,66 @@ def test_mark_sstables_as_compacted(tmp_path):
     assert dataset.count_rows() == 4
 
 
+def test_lsm_scanner_latest_reads_every_flushed_shard(tmp_path):
+    """A reader that has only the URI sees the rows every shard flushed."""
+    uri = str(tmp_path / "base")
+    dataset = lance.write_dataset(
+        _lookup_table([1, 2, 3], "base"), uri, schema=_LOOKUP_SCHEMA
+    )
+    assert dataset.mem_wal_shard_snapshots() == []
+    assert LsmScanner.latest(dataset).to_table().num_rows == 3
+
+    dataset.initialize_mem_wal()
+    dir_id = dataset.mem_wal_index_details()["dir_id"]
+    shard_a, shard_b = sorted(str(uuid.uuid4()) for _ in range(2))
+    for shard_id, ids, prefix in (
+        (shard_a, [2, 4], "a1"),
+        (shard_a, [4, 5], "a2"),
+        (shard_b, [6], "b1"),
+    ):
+        with dataset.mem_wal_writer(shard_id) as writer:
+            writer.put(_lookup_table(ids, prefix))
+
+    reader = lance.dataset(uri)
+    assert reader.count_rows() == 3
+    snapshots = reader.mem_wal_shard_snapshots()
+    assert [s.shard_id for s in snapshots] == [shard_a, shard_b]
+    assert [g for g, _ in snapshots[0].sstables] == [1, 2]
+    assert [g for g, _ in snapshots[1].sstables] == [1]
+    assert snapshots[0].current_generation == 3
+
+    expected = {1: "base_1", 2: "a1_2", 3: "base_3", 4: "a2_4", 5: "a2_5", 6: "b1_6"}
+    table = LsmScanner.latest(reader).to_table()
+    assert dict(zip(table["id"].to_pylist(), table["name"].to_pylist())) == expected
+    table = LsmScanner.from_snapshots(reader, snapshots).to_table()
+    assert dict(zip(table["id"].to_pylist(), table["name"].to_pylist())) == expected
+
+    # Compacting generation 1 of shard A drops it from the snapshot, so a
+    # later base-table delete of one of its keys is not undone.
+    (
+        reader.merge_insert("id")
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .mark_sstables_as_compacted([CompactedSsTable(shard_a, 1)], dir_id)
+        .execute(_lookup_table([2, 4], "a1"))
+    )
+    reader = lance.dataset(uri)
+    reader.delete("id = 2")
+    reader = lance.dataset(uri)
+    assert [g for g, _ in reader.mem_wal_shard_snapshots()[0].sstables] == [2]
+    table = LsmScanner.latest(reader).to_table()
+    del expected[2]
+    assert dict(zip(table["id"].to_pylist(), table["name"].to_pylist())) == expected
+
+
+def test_lsm_scanner_latest_requires_primary_key(tmp_path):
+    dataset = lance.write_dataset(
+        _append_only_table([1], "base"), str(tmp_path / "base")
+    )
+    with pytest.raises(ValueError, match="no primary key"):
+        LsmScanner.latest(dataset)
+
+
 def test_point_lookup_with_memtables(tmp_path):
     """
     Lookup against a base table that has one SSTable containing an
@@ -547,6 +607,42 @@ def test_lsm_scanner_json_column(tmp_path):
     assert scanner().count_rows() == 2
 
 
+def test_shard_writer_flush_publishes_pending_writes(tmp_path):
+    ds = _mem_wal_dataset(tmp_path)
+    ds.initialize_mem_wal()
+
+    def read_latest():
+        return LsmScanner.latest(lance.dataset(ds.uri)).to_table().sort_by("id")
+
+    with ds.mem_wal_writer(
+        str(uuid.uuid4()), durable_write=True, max_wal_buffer_size=1
+    ) as writer:
+        base = _lookup_table([1, 2, 3], "base")
+        batch = _lookup_table([4, 5], "first")
+        writer.put(batch)
+        expected = pa.concat_tables([base, batch])
+        assert writer.lsm_scanner().to_table().sort_by("id") == expected
+        assert read_latest() == base
+
+        writer.flush()
+        assert read_latest() == expected
+        assert len(ds.mem_wal_shard_snapshots()[0].sstables) == 1
+        writer.flush()
+        assert len(ds.mem_wal_shard_snapshots()[0].sstables) == 1
+
+        writer.delete(pa.table({"id": [4]}))
+        writer.put(_lookup_table([5, 6], "second"))
+        assert read_latest() == expected
+        writer.flush()
+        assert read_latest() == pa.concat_tables(
+            [base, _lookup_table([5, 6], "second")]
+        )
+        assert ds.count_rows() == len(base)
+
+    with pytest.raises(OSError, match="already closed"):
+        writer.flush()
+
+
 def test_shard_writer_lsm_scanner_includes_own_sstables(tmp_path):
     ds_path = str(tmp_path / "base")
     shard_id = str(uuid.uuid4())
@@ -571,6 +667,35 @@ def test_shard_writer_lsm_scanner_includes_own_sstables(tmp_path):
             if time.time() >= deadline:
                 assert False, "writer.lsm_scanner() did not include SSTable writer rows"
             time.sleep(0.05)
+
+
+def test_shard_writer_lsm_scanner_skips_compacted_sstables(tmp_path):
+    # Two writers upsert the same key, and a compactor merges both SSTables
+    # into the base table. A writer reopened on that base must read the newer
+    # base value, not its own SSTable, which its manifest still lists.
+    ds_path = str(tmp_path / "base")
+    ds = lance.write_dataset(_lookup_table([0], "base"), ds_path, schema=_LOOKUP_SCHEMA)
+    ds.initialize_mem_wal()
+    dir_id = ds.mem_wal_index_details()["dir_id"]
+    shard_a, shard_b = str(uuid.uuid4()), str(uuid.uuid4())
+    with ds.mem_wal_writer(shard_a) as writer:
+        writer.put(_lookup_table([1], "a"))
+    with lance.dataset(ds_path).mem_wal_writer(shard_b) as writer:
+        writer.put(_lookup_table([1], "b"))
+
+    for shard_id, prefix in ((shard_a, "a"), (shard_b, "b")):
+        (
+            lance.dataset(ds_path)
+            .merge_insert("id")
+            .when_matched_update_all()
+            .when_not_matched_insert_all()
+            .mark_sstables_as_compacted([CompactedSsTable(shard_id, 1)], dir_id)
+            .execute(_lookup_table([1], prefix))
+        )
+
+    with lance.dataset(ds_path).mem_wal_writer(shard_a) as writer:
+        rows = writer.lsm_scanner().to_table().sort_by("id").to_pylist()
+    assert rows == [{"id": 0, "name": "base_0"}, {"id": 1, "name": "b_1"}]
 
 
 def test_shard_writer_lsm_scanner_reads_frozen_memtables(tmp_path):
@@ -660,7 +785,9 @@ def test_shard_writer_reader_byte_limit(tmp_path, operation, max_bytes):
 
 
 @pytest.mark.parametrize("operation", ["put", "delete"])
-@pytest.mark.parametrize("slice_kind", ["array", "buffer", "dictionary", "nested"])
+@pytest.mark.parametrize(
+    "slice_kind", ["array", "buffer", "dictionary", "nested", "list", "large_list"]
+)
 def test_shard_writer_reader_retained_parent_limit(tmp_path, operation, slice_kind):
     max_bytes = 64 * 1024
     dictionary_type = pa.dictionary(pa.int8(), pa.string())
@@ -669,9 +796,13 @@ def test_shard_writer_reader_retained_parent_limit(tmp_path, operation, slice_ki
         "buffer": pa.string(),
         "dictionary": dictionary_type,
         "nested": pa.struct([("value", dictionary_type)]),
+        "list": pa.list_(pa.string()),
+        "large_list": pa.large_list(pa.string()),
     }[slice_kind]
     schema = pa.schema([_LOOKUP_SCHEMA.field("id"), pa.field("name", name_type)])
     base_name = {"value": "base"} if slice_kind == "nested" else "base"
+    if slice_kind in ("list", "large_list"):
+        base_name = ["base"]
     base = pa.table({"id": [0], "name": [base_name]}, schema=schema)
     ds = lance.write_dataset(base, tmp_path / "base")
     ds.initialize_mem_wal()
@@ -696,8 +827,13 @@ def test_shard_writer_reader_retained_parent_limit(tmp_path, operation, slice_ki
                     ],
                 )
                 del parent
+            elif slice_kind in ("list", "large_list"):
+                names = pa.array(
+                    [["x" * parent_bytes], ["small"], ["unused"]], type=name_type
+                ).slice(1, 1)
             else:
-                names = pa.array(["small", "x" * parent_bytes]).slice(0, 1)
+                # A nonzero offset must not copy or charge the discarded prefix.
+                names = pa.array(["x" * parent_bytes, "small"]).slice(1, 1)
                 if slice_kind in ("dictionary", "nested"):
                     names = pa.DictionaryArray.from_arrays(
                         pa.array([0], pa.int8()), names
@@ -804,7 +940,8 @@ def test_shard_writer_reader_foreign_owners(tmp_path, operation, layout, reader_
 
 
 @pytest.mark.parametrize("operation", ["put", "delete"])
-def test_shard_writer_reader_row_limit(tmp_path, operation):
+@pytest.mark.parametrize("limit", ["max_memtable_rows", "max_memtable_batches"])
+def test_shard_writer_reader_memtable_limit(tmp_path, operation, limit):
     ds = lance.write_dataset(_lookup_table([0], "base"), tmp_path / "base")
     ds.initialize_mem_wal()
     generated = 0
@@ -816,8 +953,8 @@ def test_shard_writer_reader_row_limit(tmp_path, operation):
             yield _lookup_table([i], "input").to_batches()[0]
 
     reader = pa.RecordBatchReader.from_batches(_LOOKUP_SCHEMA, batches())
-    with ds.mem_wal_writer(str(uuid.uuid4()), max_memtable_rows=2) as writer:
-        with pytest.raises(OSError, match="exceeds max_memtable_rows=2"):
+    with ds.mem_wal_writer(str(uuid.uuid4()), **{limit: 2}) as writer:
+        with pytest.raises(OSError, match=f"exceeds {limit}=2"):
             getattr(writer, operation)(reader)
         assert generated == 3
         assert writer.stats()["put_count"] == 0
@@ -902,11 +1039,17 @@ def _vector_search_table(ids):
     )
 
 
-def test_lsm_vector_search_filter_binding(tmp_path):
+@pytest.mark.parametrize("pk_columns", [None, ["id"]])
+@pytest.mark.parametrize("distance_type", [None, "l2"])
+def test_lsm_vector_search_filter_binding(tmp_path, pk_columns, distance_type):
     ds_path = str(tmp_path / "vec")
     ds = lance.write_dataset(
-        _vector_search_table(range(400)), ds_path, schema=_vector_search_schema()
+        _vector_search_table(range(400)),
+        ds_path,
+        schema=_vector_search_schema(),
+        max_rows_per_file=200,
     )
+    assert len(ds.get_fragments()) == 2
     ds.create_index(
         "vector",
         index_type="IVF_PQ",
@@ -916,7 +1059,14 @@ def test_lsm_vector_search_filter_binding(tmp_path):
     )
     ds.initialize_mem_wal(maintained_indexes=["vector_idx"])
 
-    planner = LsmVectorSearchPlanner(ds, [], "vector", filter="id >= 200")
+    planner = LsmVectorSearchPlanner(
+        ds,
+        [],
+        "vector",
+        pk_columns=pk_columns,
+        distance_type=distance_type,
+        filter="id >= 200",
+    )
     query_id = 250
     query = pa.array([25.0, 25.1, 25.2, 25.3], type=pa.float32())
     table = planner.plan_search(query, k=20, nprobes=2, columns=["id"]).to_table()
@@ -925,6 +1075,17 @@ def test_lsm_vector_search_filter_binding(tmp_path):
     assert ids, "filtered vector search should return at least one row"
     assert min(ids) >= 200
     assert query_id in ids, f"filtered vector search recall missed id={query_id}: {ids}"
+    expected_ids = set(
+        ds.to_table(
+            nearest={"column": "vector", "q": query, "k": 20, "use_index": False},
+            filter="id >= 200",
+            columns=["id"],
+        )
+        .column("id")
+        .to_pylist()
+    )
+    recall = len(expected_ids.intersection(ids)) / len(expected_ids)
+    assert recall >= 0.5
 
     with pytest.raises(ValueError, match="k must be positive"):
         planner.plan_search(query, k=0, nprobes=2, columns=["id"])
@@ -1237,6 +1398,7 @@ def test_initialize_mem_wal_writer_config_defaults(tmp_path):
     ds = _mem_wal_dataset(tmp_path)
     ds.initialize_mem_wal(
         durable_write=False,
+        max_memtable_rows=1,
         max_memtable_size=8 * 1024 * 1024,
         max_wal_flush_interval_ms=250,
     )
@@ -1248,6 +1410,21 @@ def test_initialize_mem_wal_writer_config_defaults(tmp_path):
     assert defaults["max_wal_flush_interval_ms"] == "250"
     # Every ShardWriterConfig tunable is recorded once any default is set.
     assert "enable_memtable" in defaults
+
+    reopened = lance.dataset(tmp_path / "ds")
+    shard_id = str(uuid.uuid4())
+    batch = _lookup_table([4, 5], "new").to_batches()[0]
+    with reopened.mem_wal_writer(shard_id, durable_write=True) as writer:
+        with pytest.raises(OSError, match="exceeds max_memtable_rows=1"):
+            writer.put(batch)
+        with pytest.raises(
+            OSError, match="max_memtable_batches must be greater than zero"
+        ):
+            reopened.mem_wal_writer(shard_id, max_memtable_batches=0)
+        writer.put(_lookup_table([6], "incumbent").to_batches()[0])
+        writer.flush()
+    with reopened.mem_wal_writer(shard_id, max_memtable_rows=100_000) as writer:
+        writer.put(batch)
 
 
 def test_initialize_mem_wal_no_writer_config_defaults_when_unset(tmp_path):
@@ -1331,6 +1508,15 @@ def _fenced_writer(tmp_path):
     fenced.put(_lookup_table([1], "input"))
     # A second writer on the same shard fences the first one.
     return fenced, ds.mem_wal_writer(shard_id)
+
+
+def test_shard_writer_flush_reports_fencing(tmp_path):
+    fenced, successor = _fenced_writer(tmp_path)
+    with successor:
+        with pytest.raises(OSError, match="Writer fenced"):
+            fenced.flush()
+        with pytest.raises(OSError, match="Writer fenced"):
+            fenced.close()
 
 
 @pytest.mark.parametrize(

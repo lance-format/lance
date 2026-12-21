@@ -13,6 +13,13 @@
  */
 package org.lance.namespace;
 
+import org.lance.Dataset;
+import org.lance.Fragment;
+import org.lance.namespace.model.AddColumnsEntry;
+import org.lance.namespace.model.AlterColumnsEntry;
+import org.lance.namespace.model.AlterTableAddColumnsRequest;
+import org.lance.namespace.model.AlterTableAlterColumnsRequest;
+import org.lance.namespace.model.CreateMaterializedViewRequest;
 import org.lance.namespace.model.CreateNamespaceRequest;
 import org.lance.namespace.model.CreateNamespaceResponse;
 import org.lance.namespace.model.CreateTableRequest;
@@ -25,18 +32,26 @@ import org.lance.namespace.model.DropNamespaceRequest;
 import org.lance.namespace.model.DropNamespaceResponse;
 import org.lance.namespace.model.DropTableRequest;
 import org.lance.namespace.model.DropTableResponse;
+import org.lance.namespace.model.JsonArrowField;
 import org.lance.namespace.model.ListNamespacesRequest;
 import org.lance.namespace.model.ListNamespacesResponse;
 import org.lance.namespace.model.ListTablesRequest;
 import org.lance.namespace.model.ListTablesResponse;
+import org.lance.namespace.model.MaterializedViewUdtfEntry;
 import org.lance.namespace.model.NamespaceExistsRequest;
+import org.lance.namespace.model.RenameTableRequest;
+import org.lance.namespace.model.RenameTableResponse;
 import org.lance.namespace.model.TableExistsRequest;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.HttpServer;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.apache.arrow.vector.ipc.ArrowStreamWriter;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
@@ -46,12 +61,29 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -151,6 +183,35 @@ public class RestNamespaceTest {
     String namespaceId = namespace.namespaceId();
     assertNotNull(namespaceId);
     assertTrue(namespaceId.contains("RestNamespace"));
+  }
+
+  @Test
+  void testConcurrentInitialize() throws Exception {
+    Map<String, String> clientConfig = Map.of("uri", "http://127.0.0.1:" + port);
+    CyclicBarrier start = new CyclicBarrier(2);
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+    try (RestNamespace client = new RestNamespace()) {
+      Callable<Boolean> initialize =
+          () -> {
+            start.await(5, TimeUnit.SECONDS);
+            try {
+              client.initialize(clientConfig, allocator);
+              return true;
+            } catch (IllegalStateException e) {
+              assertEquals("RestNamespace already initialized", e.getMessage());
+              return false;
+            }
+          };
+      Future<Boolean> first = executor.submit(initialize);
+      Future<Boolean> second = executor.submit(initialize);
+      assertNotEquals(
+          first.get(10, TimeUnit.SECONDS),
+          second.get(10, TimeUnit.SECONDS),
+          "Exactly one initialize call must succeed");
+      assertNotNull(client.namespaceId());
+    } finally {
+      executor.shutdownNow();
+    }
   }
 
   @Test
@@ -326,6 +387,105 @@ public class RestNamespaceTest {
     assertThrows(RuntimeException.class, () -> namespace.tableExists(existsReq));
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"dir", "rest"})
+  void testAddAndAlterColumns(String impl) throws Exception {
+    List<String> tableId = Arrays.asList("test_table");
+    namespace.createTable(new CreateTableRequest().id(tableId), createTestTableData());
+
+    // "dir" opens the directory the adapter serves; "rest" goes through HTTP.
+    try (DirectoryNamespace directory = new DirectoryNamespace()) {
+      directory.initialize(Map.of("root", tempDir.toString()), allocator);
+      LanceNamespace client = impl.equals("dir") ? directory : namespace;
+
+      client.alterTableAddColumns(
+          new AlterTableAddColumnsRequest()
+              .id(tableId)
+              .addNewColumnsItem(new AddColumnsEntry().name("doubled").expression("id * 2")));
+      // Each entry leaves the other nullable fields unset, so both states are covered.
+      client.alterTableAlterColumns(
+          new AlterTableAlterColumnsRequest()
+              .id(tableId)
+              .addAlterationsItem(new AlterColumnsEntry().path("name").rename("full_name"))
+              .addAlterationsItem(new AlterColumnsEntry().path("doubled").nullable(false)));
+
+      Map<String, Boolean> nullableByName = new HashMap<>();
+      for (JsonArrowField field :
+          client
+              .describeTable(new DescribeTableRequest().id(tableId).loadDetailedMetadata(true))
+              .getSchema()
+              .getFields()) {
+        nullableByName.put(field.getName(), field.getNullable());
+      }
+      assertEquals(
+          Map.of("id", true, "full_name", true, "age", true, "doubled", false), nullableByName);
+    }
+  }
+
+  @Test
+  void testCreateMaterializedViewNullableFields() throws Exception {
+    // No Lance backend implements materialized views, so a stub server answers the request.
+    byte[] answer = "{\"version\":1,\"job_id\":\"job-1\"}".getBytes(StandardCharsets.UTF_8);
+    List<JsonNode> received = new CopyOnWriteArrayList<>();
+    ObjectMapper mapper = new ObjectMapper();
+    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext(
+        "/v1/materialized_view/",
+        exchange -> {
+          try {
+            received.add(mapper.readTree(exchange.getRequestBody()));
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, answer.length);
+            exchange.getResponseBody().write(answer);
+          } finally {
+            exchange.close();
+          }
+        });
+    server.start();
+
+    CreateMaterializedViewRequest request =
+        new CreateMaterializedViewRequest()
+            .id(Arrays.asList("view"))
+            .kind(CreateMaterializedViewRequest.KindEnum.QUERY)
+            .sourceQuery("query")
+            .outputSchema("schema")
+            .autoRefresh(true);
+    try (RestNamespace client = new RestNamespace();
+        DirectoryNamespace directory = new DirectoryNamespace()) {
+      client.initialize(
+          Map.of("uri", "http://127.0.0.1:" + server.getAddress().getPort()), allocator);
+      assertEquals("job-1", client.createMaterializedView(request).getJobId());
+      assertFalse(received.get(0).has("udtf_spec"));
+      assertTrue(received.get(0).get("auto_refresh").asBoolean());
+
+      // A set value, an explicit null and an unset field must stay distinct on the wire.
+      client.createMaterializedView(
+          request
+              .kind(CreateMaterializedViewRequest.KindEnum.UDTF)
+              .udtfSpec(
+                  new MaterializedViewUdtfEntry()
+                      .kind(MaterializedViewUdtfEntry.KindEnum.UDTF)
+                      .udtf("udtf")
+                      .udtfSha("sha")
+                      .udtfName("name")
+                      .udtfVersion("1")
+                      .partitionBy("region")
+                      .manifest(null)));
+      JsonNode spec = received.get(1).get("udtf_spec");
+      assertEquals("region", spec.get("partition_by").asText());
+      assertTrue(spec.get("manifest").isNull());
+      assertFalse(spec.has("num_cpus"));
+
+      // The directory backend has no materialized views, but the request must still parse.
+      directory.initialize(Map.of("root", tempDir.toString()), allocator);
+      RuntimeException e =
+          assertThrows(RuntimeException.class, () -> directory.createMaterializedView(request));
+      assertTrue(e.getMessage().contains("create_materialized_view not implemented"));
+    } finally {
+      server.stop(0);
+    }
+  }
+
   @Test
   void testRenameTable() throws Exception {
     // Create parent namespace
@@ -339,26 +499,232 @@ public class RestNamespaceTest {
         new CreateTableRequest().id(Arrays.asList("workspace", "test_table"));
     namespace.createTable(createReq, tableData);
 
-    // TODO: underlying dir namespace doesn't support rename yet...
+    // Rename the table
+    RenameTableRequest renameReq =
+        new RenameTableRequest()
+            .id(Arrays.asList("workspace", "test_table"))
+            .newNamespaceId(Arrays.asList("workspace"))
+            .newTableName("test_table_renamed");
 
-    // // Rename the table
-    // RenameTableRequest renameReq =
-    //     new RenameTableRequest()
-    //         .id(Arrays.asList("workspace", "test_table"))
-    //         .newNamespaceId(Arrays.asList("workspace"))
-    //         .newTableName("test_table_renamed");
+    RenameTableResponse renameRes = namespace.renameTable(renameReq);
+    assertNotNull(renameRes);
 
-    // RenameTableResponse renameRes = namespace.renameTable(renameReq);
-    // assertNotNull(renameRes);
+    // Verify table with old name no longer exists
+    TableExistsRequest oldExistsReq =
+        new TableExistsRequest().id(Arrays.asList("workspace", "test_table"));
+    assertThrows(RuntimeException.class, () -> namespace.tableExists(oldExistsReq));
 
-    // // Verify table with old name no longer exists
-    // TableExistsRequest oldExistsReq =
-    //     new TableExistsRequest().id(Arrays.asList("workspace", "test_table"));
-    // assertThrows(RuntimeException.class, () -> namespace.tableExists(oldExistsReq));
+    // Verify table with new name exists
+    TableExistsRequest existsReq =
+        new TableExistsRequest().id(Arrays.asList("workspace", "test_table_renamed"));
+    assertDoesNotThrow(() -> namespace.tableExists(existsReq));
+  }
 
-    // // Verify table with new name exists
-    // TableExistsRequest existsReq =
-    //     new TableExistsRequest().id(Arrays.asList("workspace", "test_table_renamed"));
-    // assertDoesNotThrow(() -> namespace.tableExists(existsReq));
+  @Test
+  void testCloseWaitsForInFlightDescribeTable() throws Exception {
+    byte[] responseBody =
+        "{\"location\":\"memory://workspace/test_table\",\"version\":1}"
+            .getBytes(StandardCharsets.UTF_8);
+    CountDownLatch requestInFlight = new CountDownLatch(1);
+    CountDownLatch releaseResponse = new CountDownLatch(1);
+    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext(
+        "/v1/table/",
+        exchange -> {
+          try {
+            exchange.getRequestBody().transferTo(OutputStream.nullOutputStream());
+            requestInFlight.countDown();
+            if (!releaseResponse.await(15, TimeUnit.SECONDS)) {
+              exchange.sendResponseHeaders(504, -1);
+              return;
+            }
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, responseBody.length);
+            exchange.getResponseBody().write(responseBody);
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          } finally {
+            exchange.close();
+          }
+        });
+
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    try (RestNamespace client = new RestNamespace()) {
+      server.start();
+      client.initialize(
+          Map.of("uri", "http://127.0.0.1:" + server.getAddress().getPort()), allocator);
+      DescribeTableRequest request =
+          new DescribeTableRequest().id(Arrays.asList("workspace", "test_table"));
+      Future<DescribeTableResponse> describe = executor.submit(() -> client.describeTable(request));
+      FutureTask<Void> close = new FutureTask<>(client::close, null);
+      Thread closer = new Thread(close);
+      closer.setDaemon(true);
+      try {
+        assertTrue(
+            requestInFlight.await(10, TimeUnit.SECONDS), "Server did not receive describeTable");
+        closer.start();
+        // Observe the closer waiting for the in-flight call before releasing the response.
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!close.isDone() && closer.getState() != Thread.State.WAITING) {
+          assertTrue(System.nanoTime() < deadline, "close did not wait for describeTable");
+          Thread.yield();
+        }
+        assertFalse(close.isDone(), "close completed while the response was pending");
+      } finally {
+        releaseResponse.countDown();
+      }
+
+      DescribeTableResponse response = describe.get(10, TimeUnit.SECONDS);
+      close.get(10, TimeUnit.SECONDS);
+      assertEquals("memory://workspace/test_table", response.getLocation());
+      assertEquals(Long.valueOf(1), response.getVersion());
+      assertThrows(IllegalStateException.class, () -> client.describeTable(request));
+    } finally {
+      server.stop(0);
+      executor.shutdownNow();
+      assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
+  void testConcurrentCloseAndUse() throws Exception {
+    // Racing close() against in-flight native calls used to free the native namespace underneath
+    // them and abort the JVM. Callers must either finish or see a closed namespace.
+    Map<String, String> clientConfig = new HashMap<>();
+    clientConfig.put("uri", "http://127.0.0.1:" + port);
+    ExecutorService pool = Executors.newFixedThreadPool(3);
+    try {
+      for (int round = 0; round < 20; round++) {
+        RestNamespace client = new RestNamespace();
+        client.initialize(clientConfig, allocator);
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<?>> futures = new ArrayList<>();
+        futures.add(
+            pool.submit(
+                () -> {
+                  start.await();
+                  try {
+                    for (int i = 0; i < 20; i++) {
+                      assertNotNull(client.listNamespaces(new ListNamespacesRequest()));
+                    }
+                  } catch (IllegalStateException e) {
+                    assertTrue(e.getMessage().contains("RestNamespace not initialized"));
+                  }
+                  return null;
+                }));
+        for (int closer = 0; closer < 2; closer++) {
+          futures.add(
+              pool.submit(
+                  () -> {
+                    start.await();
+                    client.close();
+                    return null;
+                  }));
+        }
+        start.countDown();
+        for (Future<?> future : futures) {
+          future.get(30, TimeUnit.SECONDS);
+        }
+        assertThrows(IllegalStateException.class, client::namespaceId);
+      }
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  @Test
+  void testCloseBeforeNativeHandoff() throws Exception {
+    namespace.createNamespace(new CreateNamespaceRequest().id(Arrays.asList("workspace")));
+    namespace.createTable(
+        new CreateTableRequest().id(Arrays.asList("workspace", "test_table")),
+        createTestTableData());
+
+    // Dataset.open describes the table and then hands the namespace to native code. Closing in
+    // between used to leave native code with a dangling handle and abort the JVM.
+    RestNamespace client =
+        new RestNamespace() {
+          @Override
+          public DescribeTableResponse describeTable(DescribeTableRequest request) {
+            DescribeTableResponse response = super.describeTable(request);
+            close();
+            return response;
+          }
+        };
+    Map<String, String> clientConfig = new HashMap<>();
+    clientConfig.put("uri", "http://127.0.0.1:" + port);
+    client.initialize(clientConfig, allocator);
+
+    IllegalStateException e =
+        assertThrows(
+            IllegalStateException.class,
+            () ->
+                Dataset.open()
+                    .allocator(allocator)
+                    .namespaceClient(client)
+                    .tableId(Arrays.asList("workspace", "test_table"))
+                    .build());
+    assertTrue(e.getMessage().contains("RestNamespace not initialized"));
+
+    // Fragment writes release their Arrow inputs on the error path, which must not swallow the
+    // error for a closed namespace.
+    try (ArrowStreamReader reader =
+        new ArrowStreamReader(new ByteArrayInputStream(createTestTableData()), allocator)) {
+      reader.loadNextBatch();
+      assertThrows(
+          IllegalStateException.class,
+          () ->
+              Fragment.write()
+                  .datasetUri(tempDir.resolve("unused").toString())
+                  .allocator(allocator)
+                  .data(reader.getVectorSchemaRoot())
+                  .namespaceClient(client)
+                  .tableId(Arrays.asList("workspace", "test_table"))
+                  .execute());
+    }
+
+    // An open namespace still hands over a working client.
+    try (Dataset dataset =
+        Dataset.open()
+            .allocator(allocator)
+            .namespaceClient(namespace)
+            .tableId(Arrays.asList("workspace", "test_table"))
+            .build()) {
+      assertEquals(3, dataset.countRows());
+    }
+  }
+
+  @Test
+  void testLifecycleCallsFromContextProviderFailFast() {
+    // A context provider runs inside a namespace operation, which holds the read lock. Lifecycle
+    // calls from it must be rejected instead of waiting forever for the write lock.
+    Map<String, String> clientConfig = new HashMap<>();
+    clientConfig.put("uri", "http://127.0.0.1:" + port);
+    RestNamespace client = new RestNamespace();
+    List<String> rejections = new CopyOnWriteArrayList<>();
+    client.initialize(
+        clientConfig,
+        allocator,
+        (operation, objectId) -> {
+          try {
+            client.close();
+          } catch (IllegalStateException e) {
+            rejections.add(e.getMessage());
+          }
+          try {
+            client.initialize(clientConfig, allocator);
+          } catch (IllegalStateException e) {
+            rejections.add(e.getMessage());
+          }
+          return new HashMap<>();
+        });
+
+    assertNotNull(client.listNamespaces(new ListNamespacesRequest()));
+    assertEquals(2, rejections.size());
+    assertTrue(rejections.get(0).contains("cannot be closed from a callback"));
+    assertTrue(rejections.get(1).contains("cannot be initialized from a callback"));
+
+    // Outside the callback the namespace closes normally.
+    client.close();
+    assertThrows(IllegalStateException.class, client::namespaceId);
   }
 }

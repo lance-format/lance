@@ -12,8 +12,8 @@ use std::fmt::Formatter;
 use crate::Error;
 use crate::error::Result;
 
-use ethnum::U256;
 use ethnum::i256;
+use ethnum::{AsU256, U256};
 use num_traits::AsPrimitive;
 use num_traits::Bounded;
 use ordered_float::OrderedFloat;
@@ -66,53 +66,6 @@ const I128_POWERS_OF_10: [i128; 39] = [
     10000000000000000000000000000000000000,
     100000000000000000000000000000000000000,
 ];
-
-// Pre-calculate leading zeros to avoid repeated computation
-const LEADING_ZEROS: [&str; 38] = [
-    "",
-    "0",
-    "00",
-    "000",
-    "0000",
-    "00000",
-    "000000",
-    "0000000",
-    "00000000",
-    "000000000",
-    "0000000000",
-    "00000000000",
-    "000000000000",
-    "0000000000000",
-    "00000000000000",
-    "000000000000000",
-    "0000000000000000",
-    "00000000000000000",
-    "000000000000000000",
-    "0000000000000000000",
-    "00000000000000000000",
-    "000000000000000000000",
-    "0000000000000000000000",
-    "00000000000000000000000",
-    "000000000000000000000000",
-    "0000000000000000000000000",
-    "00000000000000000000000000",
-    "000000000000000000000000000",
-    "0000000000000000000000000000",
-    "00000000000000000000000000000",
-    "000000000000000000000000000000",
-    "0000000000000000000000000000000",
-    "00000000000000000000000000000000",
-    "000000000000000000000000000000000",
-    "0000000000000000000000000000000000",
-    "00000000000000000000000000000000000",
-    "000000000000000000000000000000000000",
-    "0000000000000000000000000000000000000",
-];
-
-const I128_SCALE: usize = 38;
-
-static I256_DIVIDE_SCALE: std::sync::LazyLock<i256> =
-    std::sync::LazyLock::new(|| i256::from(100000000000000000000000000000000000000_i128));
 
 /// Represents a decimal number with 64-bit precision.
 ///
@@ -827,309 +780,328 @@ impl PartialOrd<Number> for &Number {
     }
 }
 
-impl Ord for Number {
-    /// Returns the ordering of the number compared to another number.
+/// How far `as_f64` may fall from a decimal's exact value, relative to its
+/// magnitude. Rounding the coefficient, the power of ten and the division
+/// each cost about one ulp, and a power of ten computed by repeated
+/// multiplication adds a few more. `1e-12` is roughly four thousand ulps —
+/// far more than that bound, and still below any difference a caller
+/// distinguishes.
+const AS_F64_RELATIVE_ERROR: f64 = 1e-12;
+
+impl Number {
+    /// Returns an integer or a decimal narrower than `Decimal256` as
+    /// `(value, scale)`, its value being `value / 10^scale`.
+    fn as_scaled_i128(&self) -> Option<(i128, u8)> {
+        match self {
+            Self::Int64(v) => Some((i128::from(*v), 0)),
+            Self::UInt64(v) => Some((i128::from(*v), 0)),
+            Self::Decimal64(d) => Some((i128::from(d.value), d.scale)),
+            Self::Decimal128(d) => Some((d.value, d.scale)),
+            Self::Float64(_) | Self::Decimal256(_) => None,
+        }
+    }
+
+    /// Returns an integer or a decimal as `(value, scale)`, its value being
+    /// `value / 10^scale`.
+    fn as_scaled_i256(&self) -> Option<(i256, u8)> {
+        match self {
+            Self::Decimal256(d) => Some((d.value, d.scale)),
+            Self::Float64(_) => None,
+            _ => self
+                .as_scaled_i128()
+                .map(|(value, scale)| (i256::from(value), scale)),
+        }
+    }
+
+    /// Compares this integer or decimal with `float`.
     ///
-    /// This method implements precise comparison between different number types:
-    /// - When comparing decimal types with other types, it converts the non-decimal type
-    ///   to a decimal representation to preserve precision
-    /// - When comparing between decimal types of different precision, it upgrades the lower
-    ///   precision decimal to match the higher precision one
-    /// - Only falls back to floating-point comparison as a last resort
-    #[inline]
-    fn cmp(&self, other: &Self) -> Ordering {
-        match (self, other) {
-            // Same type comparisons - use native comparison
-            (Self::Int64(l), Self::Int64(r)) => l.cmp(r),
-            (Self::UInt64(l), Self::UInt64(r)) => l.cmp(r),
-            (Self::Float64(l), Self::Float64(r)) => OrderedFloat(*l).cmp(&OrderedFloat(*r)),
-            (Self::Decimal64(l), Self::Decimal64(r)) => {
-                // Compare decimal values with the same scale
-                if l.scale == r.scale {
-                    l.value.cmp(&r.value)
-                } else {
-                    // Adjust scales to match for proper comparison
-                    if let Some((l_val, r_val)) =
-                        adjust_decimal_scales(l.value as i128, l.scale, r.value as i128, r.scale)
-                    {
-                        l_val.cmp(&r_val)
-                    } else {
-                        let l = OrderedFloat(self.as_f64());
-                        let r = OrderedFloat(other.as_f64());
-                        l.cmp(&r)
-                    }
-                }
-            }
-            (Self::Decimal128(l), Self::Decimal128(r)) => {
-                // Compare decimal values with the same scale
-                if l.scale == r.scale {
-                    l.value.cmp(&r.value)
-                } else {
-                    // Adjust scales to match for proper comparison
-                    if let Some((l_val, r_val)) =
-                        adjust_decimal_scales(l.value, l.scale, r.value, r.scale)
-                    {
-                        l_val.cmp(&r_val)
-                    } else {
-                        let l = OrderedFloat(self.as_f64());
-                        let r = OrderedFloat(other.as_f64());
-                        l.cmp(&r)
-                    }
-                }
-            }
-            (Self::Decimal256(l), Self::Decimal256(r)) => {
-                // Compare decimal values with the same scale
-                if l.scale == r.scale {
-                    l.value.cmp(&r.value)
-                } else {
-                    // For i256 comparison with different scales, we need to adjust manually
-                    let scale_diff = l.scale as i32 - r.scale as i32;
-                    if scale_diff > 0 {
-                        // l has more decimal places, scale up r
-                        let scale_factor = i256::from(10).pow(scale_diff as u32);
-                        if let Some(r_val) = r.value.checked_mul(scale_factor) {
-                            return l.value.cmp(&r_val);
-                        }
-                    } else {
-                        // r has more decimal places, scale up l
-                        let scale_factor = i256::from(10).pow((-scale_diff) as u32);
-                        if let Some(l_val) = l.value.checked_mul(scale_factor) {
-                            return l_val.cmp(&r.value);
-                        }
-                    }
-                    // multiply overflow, fallback to used float compare
-                    let l = OrderedFloat(self.as_f64());
-                    let r = OrderedFloat(other.as_f64());
-                    l.cmp(&r)
-                }
-            }
+    /// `as_f64` rounds the coefficient and the division separately, so it can
+    /// miss the exact value by a few ulps: `9_007_199_254_740_995 / 10` comes
+    /// out as `900_719_925_474_099.6`, although the exact value is
+    /// `900_719_925_474_099.5`. The order it reports is therefore only taken
+    /// when the two floats are farther apart than that error; near-equal
+    /// values, and anything that rounds to `float` itself, take the exact
+    /// comparison.
+    fn cmp_with_float(&self, float: f64) -> Ordering {
+        if float.is_nan() {
+            return Ordering::Less;
+        }
+        if float.is_infinite() {
+            return self.as_f64().partial_cmp(&float).unwrap_or(Ordering::Less);
+        }
+        let approx = self.as_f64();
+        let margin = AS_F64_RELATIVE_ERROR * approx.abs().max(float.abs());
+        match approx.partial_cmp(&float) {
+            Some(order) if (approx - float).abs() > margin => order,
+            _ => self.cmp_exact(&Self::Float64(float)),
+        }
+    }
 
-            // Integer to integer comparisons
-            (Self::Int64(l), Self::UInt64(r)) => {
-                if *l < 0 {
-                    Ordering::Less
-                } else {
-                    (*l as u64).cmp(r)
-                }
-            }
-            (Self::UInt64(l), Self::Int64(r)) => {
-                if *r < 0 {
-                    Ordering::Greater
-                } else {
-                    l.cmp(&(*r as u64))
-                }
-            }
-
-            // Decimal64 comparisons with other types
-            (Self::Decimal64(_), Self::Int64(r)) => {
-                // Convert Int64 to Decimal64 with scale 0
-                let r_decimal = Decimal64 {
-                    scale: 0,
-                    value: *r,
-                };
-                self.cmp(&Self::Decimal64(r_decimal))
-            }
-            (Self::Int64(l), Self::Decimal64(_)) => {
-                // Convert Int64 to Decimal64 with scale 0
-                let l_decimal = Decimal64 {
-                    scale: 0,
-                    value: *l,
-                };
-                Self::Decimal64(l_decimal).cmp(other)
-            }
-            (Self::Decimal64(_), Self::UInt64(r)) => {
-                // Check if the value fits in i64
-                if *r <= i64::MAX as u64 {
-                    // Convert UInt64 to Decimal64 with scale 0
-                    let r_decimal = Decimal64 {
-                        scale: 0,
-                        value: *r as i64,
-                    };
-                    self.cmp(&Self::Decimal64(r_decimal))
-                } else {
-                    // If it doesn't fit, Convert UInt64 to Decimal128 with scale 0
-                    let r_decimal = Decimal128 {
-                        scale: 0,
-                        value: *r as i128,
-                    };
-                    self.cmp(&Self::Decimal128(r_decimal))
-                }
-            }
-            (Self::UInt64(l), Self::Decimal64(_)) => {
-                // Check if the value fits in i64
-                if *l <= i64::MAX as u64 {
-                    // Convert UInt64 to Decimal64 with scale 0
-                    let l_decimal = Decimal64 {
-                        scale: 0,
-                        value: *l as i64,
-                    };
-                    Self::Decimal64(l_decimal).cmp(other)
-                } else {
-                    // If it doesn't fit, Convert UInt64 to Decimal128 with scale 0
-                    let l_decimal = Decimal128 {
-                        scale: 0,
-                        value: *l as i128,
-                    };
-                    Self::Decimal128(l_decimal).cmp(other)
-                }
-            }
-
-            // Decimal128 comparisons with other types
-            (Self::Decimal128(_), Self::Int64(r)) => {
-                // Convert Int64 to Decimal128 with scale 0
-                let r_decimal = Decimal128 {
-                    scale: 0,
-                    value: *r as i128,
-                };
-                self.cmp(&Self::Decimal128(r_decimal))
-            }
-            (Self::Int64(l), Self::Decimal128(_)) => {
-                // Convert Int64 to Decimal128 with scale 0
-                let l_decimal = Decimal128 {
-                    scale: 0,
-                    value: *l as i128,
-                };
-                Self::Decimal128(l_decimal).cmp(other)
-            }
-            (Self::Decimal128(_), Self::UInt64(r)) => {
-                // Convert UInt64 to Decimal128 with scale 0
-                let r_decimal = Decimal128 {
-                    scale: 0,
-                    value: *r as i128,
-                };
-                self.cmp(&Self::Decimal128(r_decimal))
-            }
-            (Self::UInt64(l), Self::Decimal128(_)) => {
-                // Convert UInt64 to Decimal128 with scale 0
-                let l_decimal = Decimal128 {
-                    scale: 0,
-                    value: *l as i128,
-                };
-                Self::Decimal128(l_decimal).cmp(other)
-            }
-
-            // Decimal256 comparisons with other types
-            (Self::Decimal256(_), Self::Int64(r)) => {
-                // Convert Int64 to Decimal256 with scale 0
-                let r_decimal = Decimal256 {
-                    scale: 0,
-                    value: i256::from(*r),
-                };
-                self.cmp(&Self::Decimal256(r_decimal))
-            }
-            (Self::Int64(l), Self::Decimal256(_)) => {
-                // Convert Int64 to Decimal256 with scale 0
-                let l_decimal = Decimal256 {
-                    scale: 0,
-                    value: i256::from(*l),
-                };
-                Self::Decimal256(l_decimal).cmp(other)
-            }
-            (Self::Decimal256(_), Self::UInt64(r)) => {
-                // Convert UInt64 to Decimal256 with scale 0
-                let r_decimal = Decimal256 {
-                    scale: 0,
-                    value: i256::from(*r),
-                };
-                self.cmp(&Self::Decimal256(r_decimal))
-            }
-            (Self::UInt64(l), Self::Decimal256(_)) => {
-                // Convert UInt64 to Decimal256 with scale 0
-                let l_decimal = Decimal256 {
-                    scale: 0,
-                    value: i256::from(*l),
-                };
-                Self::Decimal256(l_decimal).cmp(other)
-            }
-
-            // Cross-decimal comparisons - upgrade to the higher precision
-            (Self::Decimal64(l), Self::Decimal128(_)) => {
-                // Upgrade Decimal64 to Decimal128
-                let l_decimal = Decimal128 {
-                    scale: l.scale,
-                    value: l.value as i128,
-                };
-                Self::Decimal128(l_decimal).cmp(other)
-            }
-            (Self::Decimal128(_), Self::Decimal64(r)) => {
-                // Upgrade Decimal64 to Decimal128
-                let r_decimal = Decimal128 {
-                    scale: r.scale,
-                    value: r.value as i128,
-                };
-                self.cmp(&Self::Decimal128(r_decimal))
-            }
-            (Self::Decimal64(l), Self::Decimal256(_)) => {
-                // Upgrade Decimal64 to Decimal256
-                let l_decimal = Decimal256 {
-                    scale: l.scale,
-                    value: i256::from(l.value),
-                };
-                Self::Decimal256(l_decimal).cmp(other)
-            }
-            (Self::Decimal256(_), Self::Decimal64(r)) => {
-                // Upgrade Decimal64 to Decimal256
-                let r_decimal = Decimal256 {
-                    scale: r.scale,
-                    value: i256::from(r.value),
-                };
-                self.cmp(&Self::Decimal256(r_decimal))
-            }
-            (Self::Decimal128(l), Self::Decimal256(_)) => {
-                // Upgrade Decimal128 to Decimal256
-                let l_decimal = Decimal256 {
-                    scale: l.scale,
-                    value: i256::from(l.value),
-                };
-                Self::Decimal256(l_decimal).cmp(other)
-            }
-            (Self::Decimal256(_), Self::Decimal128(r)) => {
-                // Upgrade Decimal128 to Decimal256
-                let r_decimal = Decimal256 {
-                    scale: r.scale,
-                    value: i256::from(r.value),
-                };
-                self.cmp(&Self::Decimal256(r_decimal))
-            }
-
-            // Fall back to float comparison for any other combinations
-            (_, _) => {
-                let l = OrderedFloat(self.as_f64());
-                let r = OrderedFloat(other.as_f64());
-                l.cmp(&r)
-            }
+    /// Compares two numbers without rounding their coefficients to floats.
+    ///
+    /// This is slower than the comparisons in `cmp`, which use it only where
+    /// they cannot decide: decimals whose rescaled values overflow, and
+    /// numbers too close to the float they are compared with for `as_f64` to
+    /// tell which side of it they fall on. Two floats compare as floats,
+    /// which orders them the same way.
+    fn cmp_exact(&self, other: &Self) -> Ordering {
+        if let (Self::Float64(l), Self::Float64(r)) = (self, other) {
+            return OrderedFloat(*l).cmp(&OrderedFloat(*r));
+        }
+        match (ExactDecimal::new(self), ExactDecimal::new(other)) {
+            (Some(l), Some(r)) => l.cmp(&r),
+            // Only non-finite floats have no decimal, and `cmp_with_float`
+            // orders those without coming here.
+            _ => OrderedFloat(self.as_f64()).cmp(&OrderedFloat(other.as_f64())),
         }
     }
 }
 
-/// Helper function to adjust decimal scales for comparison
-///
-/// Given two decimal values with potentially different scales,
-/// this function adjusts them to have the same scale for accurate comparison.
+impl Ord for Number {
+    /// Returns the ordering of the number compared to another number.
+    ///
+    /// Integers, decimals and integral floats compare by exact value. A
+    /// fractional float compares as the shortest decimal that parses back to
+    /// it, so the float `0.1` equals the decimal `0.1`. `NaN` is greater
+    /// than every other number and equal to itself, as in `OrderedFloat`.
+    ///
+    /// Each number thus orders by one exact value, which keeps the order
+    /// transitive. Converting integers and decimals to `f64` to compare them
+    /// with floats did not: `2^53 + 1` equaled the float `2^53`, which equals
+    /// `2^53`, though `2^53 + 1 > 2^53`.
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Int64(l), Self::Int64(r)) => l.cmp(r),
+            (Self::UInt64(l), Self::UInt64(r)) => l.cmp(r),
+            (Self::Int64(l), Self::UInt64(r)) => match u64::try_from(*l) {
+                Ok(l) => l.cmp(r),
+                Err(_) => Ordering::Less,
+            },
+            (Self::UInt64(l), Self::Int64(r)) => match u64::try_from(*r) {
+                Ok(r) => l.cmp(&r),
+                Err(_) => Ordering::Greater,
+            },
+            (Self::Decimal64(l), Self::Decimal64(r)) if l.scale == r.scale => l.value.cmp(&r.value),
+            (Self::Decimal128(l), Self::Decimal128(r)) if l.scale == r.scale => {
+                l.value.cmp(&r.value)
+            }
+            (Self::Decimal256(l), Self::Decimal256(r)) if l.scale == r.scale => {
+                l.value.cmp(&r.value)
+            }
+            (Self::Float64(l), Self::Float64(r)) => OrderedFloat(*l).cmp(&OrderedFloat(*r)),
+            (Self::Float64(l), _) => other.cmp_with_float(*l).reverse(),
+            (_, Self::Float64(r)) => self.cmp_with_float(*r),
+            // Integers and decimals compare as `value / 10^scale` in the
+            // narrowest type that holds both, or exactly if rescaling
+            // overflows.
+            _ => match (self.as_scaled_i128(), other.as_scaled_i128()) {
+                (Some((l, l_scale)), Some((r, r_scale))) => {
+                    match adjust_decimal_scales(l, l_scale, r, r_scale) {
+                        Some((l, r)) => l.cmp(&r),
+                        None => self.cmp_exact(other),
+                    }
+                }
+                _ => match (self.as_scaled_i256(), other.as_scaled_i256()) {
+                    (Some((l, l_scale)), Some((r, r_scale))) => {
+                        match adjust_decimal256_scales(l, l_scale, r, r_scale) {
+                            Some((l, r)) => l.cmp(&r),
+                            None => self.cmp_exact(other),
+                        }
+                    }
+                    // A float is matched above, so this arm sees two of
+                    // `i256` scale; it is kept total rather than `unreachable!`.
+                    _ => self.cmp_exact(other),
+                },
+            },
+        }
+    }
+}
+
+/// A finite number as its exact value `(-1)^negative * magnitude / 10^scale`.
+struct ExactDecimal {
+    negative: bool,
+    magnitude: U256,
+    /// 0 to 255 for decimals. Floats range from -292, for
+    /// `1.7976931348623157e308`, to under 340, for the smallest floats.
+    scale: i32,
+}
+
+impl ExactDecimal {
+    /// Returns the exact value of `number`, or `None` for `NaN` and the
+    /// infinities.
+    fn new(number: &Number) -> Option<Self> {
+        let (negative, magnitude, scale) = match number {
+            Number::Int64(v) => (*v < 0, U256::from(v.unsigned_abs()), 0),
+            Number::UInt64(v) => (false, U256::from(*v), 0),
+            Number::Decimal64(d) => (d.value < 0, U256::from(d.value.unsigned_abs()), d.scale),
+            Number::Decimal128(d) => (d.value < 0, U256::from(d.value.unsigned_abs()), d.scale),
+            Number::Decimal256(d) => (d.value < i256::ZERO, d.value.unsigned_abs(), d.scale),
+            Number::Float64(v) => return Self::from_f64(*v),
+        };
+        Some(Self {
+            negative,
+            magnitude,
+            scale: i32::from(scale),
+        })
+    }
+
+    /// Returns an integral float's exact coefficient when it fits, or the
+    /// shortest decimal that parses back to the float. Non-finite values have
+    /// no decimal representation.
+    fn from_f64(value: f64) -> Option<Self> {
+        if !value.is_finite() {
+            return None;
+        }
+        let magnitude = value.abs();
+        // U256::MAX rounds up to 2^256 in f64. Above that range a float
+        // already exceeds every stored decimal magnitude.
+        if value.fract() == 0.0 && magnitude < U256::MAX.as_f64() {
+            return Some(Self {
+                negative: value.is_sign_negative(),
+                magnitude: magnitude.as_u256(),
+                scale: 0,
+            });
+        }
+        let mut buf = zmij::Buffer::new();
+        // An optional `-`, digits with an optional `.` fraction, and an
+        // optional exponent: `0.1`, `123.0`, `1e+300`, `-5e-324`. There are
+        // at most 17 significant digits, so the mantissa fits a `u128`.
+        let text = buf.format_finite(value).as_bytes();
+        let (negative, text) = match text.split_first() {
+            Some((b'-', rest)) => (true, rest),
+            _ => (false, text),
+        };
+        let (digits, exponent) = match text.iter().position(|&b| b == b'e') {
+            Some(e) => (&text[..e], &text[e + 1..]),
+            None => (text, &[][..]),
+        };
+        let mut mantissa = 0u128;
+        let mut scale = 0i32;
+        let mut in_fraction = false;
+        for &b in digits {
+            if b == b'.' {
+                in_fraction = true;
+            } else {
+                mantissa = mantissa * 10 + u128::from(b - b'0');
+                scale += i32::from(in_fraction);
+            }
+        }
+        let (exponent_negative, exponent_digits) = match exponent.split_first() {
+            Some((b'-', rest)) => (true, rest),
+            Some((b'+', rest)) => (false, rest),
+            _ => (false, exponent),
+        };
+        let exponent = exponent_digits
+            .iter()
+            .fold(0i32, |e, &b| e * 10 + i32::from(b - b'0'));
+        if exponent_negative {
+            scale += exponent;
+        } else {
+            scale -= exponent;
+        }
+        Some(Self {
+            negative,
+            magnitude: U256::from(mantissa),
+            scale,
+        })
+    }
+
+    /// Compares nonzero magnitudes at the finer scale. An overflowing
+    /// coefficient is larger than every coefficient that can be stored.
+    fn cmp_magnitude(&self, other: &Self) -> Ordering {
+        match self.scale.cmp(&other.scale) {
+            Ordering::Equal => self.magnitude.cmp(&other.magnitude),
+            Ordering::Greater => other.cmp_magnitude(self).reverse(),
+            Ordering::Less => U256::new(10)
+                .checked_pow(self.scale.abs_diff(other.scale))
+                .and_then(|factor| self.magnitude.checked_mul(factor))
+                .map_or(Ordering::Greater, |scaled| scaled.cmp(&other.magnitude)),
+        }
+    }
+}
+
+impl PartialOrd for ExactDecimal {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ExactDecimal {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // -1, 0 or 1; zero has either sign, as for `-0.0`.
+        let sign = |d: &Self| match (d.magnitude == U256::ZERO, d.negative) {
+            (true, _) => 0,
+            (false, true) => -1,
+            (false, false) => 1,
+        };
+        let (l, r) = (sign(self), sign(other));
+        if l != r || l == 0 {
+            return l.cmp(&r);
+        }
+        let order = self.cmp_magnitude(other);
+        if l < 0 { order.reverse() } else { order }
+    }
+}
+
+impl PartialEq for ExactDecimal {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for ExactDecimal {}
+
+/// Brings two `i128` decimals to the larger scale, or returns `None` if that
+/// overflows.
 fn adjust_decimal_scales(
     l_val: i128,
     l_scale: u8,
     r_val: i128,
     r_scale: u8,
 ) -> Option<(i128, i128)> {
-    let scale_diff = l_scale as i32 - r_scale as i32;
+    // `10^diff` fits an `i128` up to 38, the end of the table.
+    let rescale = |value: i128, diff: u8| {
+        I128_POWERS_OF_10
+            .get(usize::from(diff))
+            .and_then(|factor| value.checked_mul(*factor))
+    };
+    match l_scale.cmp(&r_scale) {
+        Ordering::Greater => Some((l_val, rescale(r_val, l_scale - r_scale)?)),
+        Ordering::Less => Some((rescale(l_val, r_scale - l_scale)?, r_val)),
+        Ordering::Equal => Some((l_val, r_val)),
+    }
+}
 
-    match scale_diff.cmp(&0) {
-        Ordering::Greater => {
-            // l has more decimal places, scale up r
-            let scale_factor = 10_i128.pow(scale_diff as u32);
-            let r_val = r_val.checked_mul(scale_factor)?;
-            Some((l_val, r_val))
-        }
-        Ordering::Less => {
-            // r has more decimal places, scale up l
-            let scale_factor = 10_i128.pow((-scale_diff) as u32);
-            let l_val = l_val.checked_mul(scale_factor)?;
-            Some((l_val, r_val))
-        }
-        Ordering::Equal => {
-            // Same scale, no adjustment needed
-            Some((l_val, r_val))
+/// Brings two `i256` decimals to the larger scale, or returns `None` if that
+/// overflows.
+fn adjust_decimal256_scales(
+    l_val: i256,
+    l_scale: u8,
+    r_val: i256,
+    r_scale: u8,
+) -> Option<(i256, i256)> {
+    let rescale = |value: i256, diff: u8| value.checked_mul(pow10_i256(diff)?);
+    match l_scale.cmp(&r_scale) {
+        Ordering::Greater => Some((l_val, rescale(r_val, l_scale - r_scale)?)),
+        Ordering::Less => Some((rescale(l_val, r_scale - l_scale)?, r_val)),
+        Ordering::Equal => Some((l_val, r_val)),
+    }
+}
+
+/// Returns `10^exponent` if it fits an `i256`, which holds up to `10^76`.
+///
+/// Powers up to `10^38` come from `I128_POWERS_OF_10`, and larger ones take a
+/// single multiplication by `10^38`; `checked_pow` multiplies once per bit of
+/// the exponent.
+fn pow10_i256(exponent: u8) -> Option<i256> {
+    let exponent = usize::from(exponent);
+    let max = I128_POWERS_OF_10.len() - 1;
+    match exponent.checked_sub(max) {
+        None | Some(0) => Some(i256::from(I128_POWERS_OF_10[exponent])),
+        Some(rest) => {
+            let rest = *I128_POWERS_OF_10.get(rest)?;
+            Some(i256::from(I128_POWERS_OF_10[max]) * i256::from(rest))
         }
     }
 }
@@ -1155,166 +1127,115 @@ impl Display for Number {
                 let s = buffer.format(*v);
                 write!(f, "{}", s)
             }
-            Self::Decimal64(v) => format_decimal_i128(f, v.value as i128, v.scale as usize),
-            Self::Decimal128(v) => format_decimal_i128(f, v.value, v.scale as usize),
-            Self::Decimal256(v) => format_decimal_i256(f, v.value, v.scale as usize),
+            Self::Decimal64(v) => {
+                let mut digits = itoa::Buffer::new();
+                write_decimal(
+                    f,
+                    v.value < 0,
+                    digits.format(v.value.unsigned_abs()),
+                    v.scale,
+                )
+            }
+            Self::Decimal128(v) => {
+                let mut digits = itoa::Buffer::new();
+                write_decimal(
+                    f,
+                    v.value < 0,
+                    digits.format(v.value.unsigned_abs()),
+                    v.scale,
+                )
+            }
+            Self::Decimal256(v) => {
+                let mut digits = [0u8; U256_DIGITS];
+                write_decimal(
+                    f,
+                    v.value < i256::ZERO,
+                    u256_digits(&mut digits, v.value.unsigned_abs())?,
+                    v.scale,
+                )
+            }
         }
     }
 }
 
-/// Helper function to format a decimal i128 value to a formatter without string allocations
+/// The decimal digits of a 256-bit magnitude: at most 77.
+const U256_DIGITS: usize = 80;
+
+/// Writes `±digits / 10^scale` as plain decimal text: a `-` for a negative
+/// value, the integer digits and, for a nonzero scale, a `.` and exactly
+/// `scale` fractional digits, so a value of `-5` at scale 3 writes `-0.005`.
 ///
-/// This function efficiently formats a decimal number with the following optimizations:
-/// 1. Uses stack-allocated buffers instead of heap allocations
-/// 2. Handles the sign separately to simplify the formatting logic
-/// 3. Uses the fast itoa library for integer-to-string conversion
-/// 4. Pre-computed zero strings for padding fractional parts
-fn format_decimal_i128(
+/// Any scale is written, even one beyond the precision of the type: stored
+/// bytes carry the scale as a plain byte.
+fn write_decimal(
     f: &mut impl std::fmt::Write,
-    value: i128,
-    scale: usize,
+    negative: bool,
+    digits: &str,
+    scale: u8,
 ) -> std::fmt::Result {
-    let mut itoa_buf = itoa::Buffer::new();
-    if scale == 0 {
-        f.write_str(itoa_buf.format(value))
-    } else {
-        // Handle negative numbers by writing the minus sign and working with absolute value
-        let value = if value < 0 {
-            f.write_str("-")?;
-            -value
-        } else {
-            value
-        };
-        let pow_scale = I128_POWERS_OF_10[scale];
-        // Split the value into integer and fractional parts
-        let integer_part = value / pow_scale;
-        f.write_str(itoa_buf.format(integer_part))?;
-        f.write_str(".")?;
-
-        // Format the fractional part with leading zeros if needed
-        let fractional_part = (value % pow_scale).abs();
-        let fractional_str = itoa_buf.format(fractional_part);
-
-        let leading_zeros_count = scale - fractional_str.len();
-        if leading_zeros_count > 0 {
-            let zeros = LEADING_ZEROS[leading_zeros_count];
-            f.write_str(zeros)?;
-        }
-        f.write_str(fractional_str)
+    const ZEROS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+    let scale = usize::from(scale);
+    if negative {
+        f.write_char('-')?;
     }
+    if scale == 0 {
+        return f.write_str(digits);
+    }
+    if digits.len() > scale {
+        let (integer, fraction) = digits.split_at(digits.len() - scale);
+        f.write_str(integer)?;
+        f.write_char('.')?;
+        return f.write_str(fraction);
+    }
+    f.write_str("0.")?;
+    let mut zeros = scale - digits.len();
+    while zeros > 0 {
+        let n = zeros.min(ZEROS.len());
+        f.write_str(&ZEROS[..n])?;
+        zeros -= n;
+    }
+    f.write_str(digits)
 }
 
-/// Formats a decimal i256 value to a formatter without heap allocations.
+/// Writes the decimal digits of `magnitude` into `buf`, on the stack, and
+/// returns them.
 ///
-/// This function efficiently formats a 256-bit decimal number with the specified scale
-/// (number of decimal places) by splitting it into high and low 128-bit parts.
-fn format_decimal_i256(
-    f: &mut impl std::fmt::Write,
-    value: i256,
-    scale: usize,
-) -> std::fmt::Result {
-    // Handle negative values by writing the minus sign and negating the value
-    let value = if value < i256::ZERO {
-        f.write_str("-")?;
-        -value
-    } else {
-        value
-    };
-
-    // Split the i256 value into high and low parts for easier formatting
-    let high_part = (value / *I256_DIVIDE_SCALE).as_i128();
-    let low_part = (value % *I256_DIVIDE_SCALE).as_i128();
+/// The magnitude is taken apart in remainders of 10^19, five of which cover
+/// 10^95: a 256-bit value has at most 77 digits. Cutting the high part off
+/// with a division by 10^38 and narrowing it to 128 bits instead lost the
+/// leading digits of every value above about 1.7 * 10^76.
+fn u256_digits(
+    buf: &mut [u8; U256_DIGITS],
+    magnitude: U256,
+) -> std::result::Result<&str, std::fmt::Error> {
+    let base = U256::from(10_000_000_000_000_000_000u64);
+    let mut chunks = [0u64; 5];
+    let mut rest = magnitude;
+    for chunk in &mut chunks {
+        let (quotient, remainder) = rest.div_rem(base);
+        *chunk = remainder.as_u128() as u64;
+        rest = quotient;
+    }
     let mut itoa_buf = itoa::Buffer::new();
-
-    // Case 1: Integer-only formatting (no decimal places)
-    if scale == 0 {
-        if high_part > 0 {
-            // Format high part first (most significant digits)
-            f.write_str(itoa_buf.format(high_part))?;
-
-            // Format low part with proper zero padding to maintain place value
-            let low_str = itoa_buf.format(low_part);
-            let zeros_count = I128_SCALE - low_str.len();
-            if zeros_count > 0 {
-                let zeros = LEADING_ZEROS[zeros_count];
-                f.write_str(zeros)?;
-            }
-            f.write_str(low_str)
-        } else {
-            // Only low part has non-zero value
-            f.write_str(itoa_buf.format(low_part))
+    let mut pos = 0;
+    // The most significant nonzero chunk is written without padding; an all
+    // zero magnitude is written by its last chunk alone, one `0` rather than
+    // a chunk padded out to 19 digits.
+    let chunks = &chunks[..chunks
+        .iter()
+        .rposition(|chunk| *chunk != 0)
+        .map_or(1, |first| first + 1)];
+    for (i, chunk) in chunks.iter().rev().enumerate() {
+        let text = itoa_buf.format(*chunk);
+        let padding = if i == 0 { 0 } else { 19 - text.len() };
+        for _ in 0..padding {
+            buf[pos] = b'0';
+            pos += 1;
         }
+        buf[pos..pos + text.len()].copy_from_slice(text.as_bytes());
+        pos += text.len();
     }
-    // Case 2: Decimal point falls within the high part (large scale)
-    else if scale >= I128_SCALE {
-        // Calculate how many decimal places are in the high part
-        let high_scale = scale - I128_SCALE;
-        let pow_scale = I128_POWERS_OF_10[high_scale];
-
-        // Format the integer portion from the high part
-        let int_part = high_part / pow_scale;
-        f.write_str(itoa_buf.format(int_part))?;
-        f.write_str(".")?;
-
-        // Format the fractional portion from the high part
-        if high_scale > 0 {
-            let high_frac_part = high_part % pow_scale;
-            let high_frac_str = itoa_buf.format(high_frac_part);
-
-            // Add leading zeros if needed
-            let high_zeros_count = high_scale - high_frac_str.len();
-            if high_zeros_count > 0 {
-                let zeros = LEADING_ZEROS[high_zeros_count];
-                f.write_str(zeros)?;
-            }
-            f.write_str(high_frac_str)?;
-        }
-
-        // Format the low part with proper zero padding
-        let mut low_buf = itoa::Buffer::new();
-        let low_frac_str = low_buf.format(low_part);
-        let low_zeros_count = I128_SCALE - low_frac_str.len();
-        if low_zeros_count > 0 {
-            let low_zeros = LEADING_ZEROS[low_zeros_count];
-            f.write_str(low_zeros)?;
-        }
-        f.write_str(low_frac_str)
-    }
-    // Case 3: Decimal point falls within the low part
-    else {
-        // Format high part if it exists (integer portion)
-        if high_part > 0 {
-            f.write_str(itoa_buf.format(high_part))?;
-        }
-        let pow_scale = I128_POWERS_OF_10[scale];
-
-        // Calculate integer part from low component
-        let int_part = low_part / pow_scale;
-        let int_str = itoa_buf.format(int_part);
-
-        // If high part exists, we need to ensure proper place value with padding
-        if high_part > 0 {
-            let int_zeros_count = I128_SCALE - scale - int_str.len();
-            if int_zeros_count > 0 {
-                let int_zeros = LEADING_ZEROS[int_zeros_count];
-                f.write_str(int_zeros)?;
-            }
-        }
-        f.write_str(int_str)?;
-        f.write_str(".")?;
-
-        // Format fractional part from low component with proper zero padding
-        let frac_part = low_part % pow_scale;
-        let mut frac_buf = itoa::Buffer::new();
-        let frac_str = frac_buf.format(frac_part);
-
-        let frac_zeros_count = scale - frac_str.len();
-        if frac_zeros_count > 0 {
-            let frac_zeros = LEADING_ZEROS[frac_zeros_count];
-            f.write_str(frac_zeros)?;
-        }
-        f.write_str(frac_str)
-    }
+    std::str::from_utf8(&buf[..pos]).map_err(|_| std::fmt::Error)
 }
 
 #[cfg(test)]
@@ -1867,6 +1788,183 @@ mod tests {
             Number::Int64(i64::MIN).rem(Number::UInt64(9223372036854775808)),
             Ok(Number::Int64(0))
         ));
+    }
+
+    #[test]
+    fn test_decimal_display_at_the_bounds() {
+        let d64 = |value: i64, scale: u8| Number::Decimal64(Decimal64 { scale, value });
+        let d128 = |value: i128, scale: u8| Number::Decimal128(Decimal128 { scale, value });
+        let d256 = |value: i256, scale: u8| Number::Decimal256(Decimal256 { scale, value });
+
+        assert_eq!(d64(1234, 2).to_string(), "12.34");
+        assert_eq!(d64(-5, 5).to_string(), "-0.00005");
+        assert_eq!(d64(0, 3).to_string(), "0.000");
+        assert_eq!(d64(0, 0).to_string(), "0");
+        assert_eq!(d64(-100, 0).to_string(), "-100");
+
+        assert_eq!(
+            d128(i128::MIN, 1).to_string(),
+            "-17014118346046923173168730371588410572.8"
+        );
+        assert_eq!(d128(1, 38).to_string(), format!("0.{}1", "0".repeat(37)));
+        assert_eq!(d128(1, 39).to_string(), format!("0.{}1", "0".repeat(38)));
+        assert_eq!(d64(1, 255).to_string(), format!("0.{}1", "0".repeat(254)));
+
+        let wide = i256::from(1i128) << 127;
+        let huge = wide * i256::from(10u8).pow(38u32);
+        assert_eq!(
+            d256(huge, 0).to_string(),
+            format!("170141183460469231731687303715884105728{}", "0".repeat(38))
+        );
+        assert_eq!(
+            d256(-huge, 38).to_string(),
+            format!(
+                "-170141183460469231731687303715884105728.{}",
+                "0".repeat(38)
+            )
+        );
+        assert_eq!(
+            d256(i256::MIN, 0).to_string(),
+            "-57896044618658097711785492504343953926634992332820282019728792003956564819968"
+        );
+        assert_eq!(
+            d256(i256::from(1), 77).to_string(),
+            format!("0.{}1", "0".repeat(76))
+        );
+        assert_eq!(
+            d256(i256::from(1), 200).to_string(),
+            format!("0.{}1", "0".repeat(199))
+        );
+
+        // A zero coefficient writes one `0` before the fraction rather than a
+        // chunk padded out to 19 digits, so the text stays a valid JSON
+        // number instead of carrying leading zeros.
+        assert_eq!(d256(i256::ZERO, 0).to_string(), "0");
+        assert_eq!(d256(i256::ZERO, 3).to_string(), "0.000");
+        assert_eq!(
+            d256(i256::ZERO, 77).to_string(),
+            format!("0.{}", "0".repeat(77))
+        );
+    }
+
+    /// Every number orders by one exact value. Comparing through `f64` made
+    /// integers and decimals past 53 bits of precision equal to the float
+    /// they round to, which broke the order: `2^53 + 1` equaled the float
+    /// `2^53`, which equals `2^53`, though `2^53 + 1 > 2^53`.
+    #[test]
+    fn test_number_comparison_is_exact() {
+        use Ordering::*;
+        let float = Number::Float64;
+        let d64 = |value: i64, scale: u8| Number::Decimal64(Decimal64 { scale, value });
+        let d128 = |value: i128, scale: u8| Number::Decimal128(Decimal128 { scale, value });
+        let d256 = |value: i256, scale: u8| Number::Decimal256(Decimal256 { scale, value });
+        // Each case is checked in both directions.
+        let cases = [
+            // Integers a float cannot represent.
+            (
+                Number::Int64(9_007_199_254_740_993),
+                float(9_007_199_254_740_992.0),
+                Greater,
+            ),
+            (
+                Number::Int64(9_007_199_254_740_992),
+                float(9_007_199_254_740_992.0),
+                Equal,
+            ),
+            (
+                Number::UInt64(u64::MAX),
+                float(18_446_744_073_709_551_616.0),
+                Less,
+            ),
+            (
+                Number::UInt64(u64::MAX - 1023),
+                float(u64::MAX as f64),
+                Less,
+            ),
+            (Number::UInt64(1 << 53), float((1u64 << 53) as f64), Equal),
+            (Number::Int64(i64::MIN), float(i64::MIN as f64), Equal),
+            (
+                Number::UInt64(1_000_000_000_000_000_128),
+                float(1_000_000_000_000_000_128.0),
+                Equal,
+            ),
+            (
+                Number::UInt64(1_000_000_000_000_000_100),
+                float(1_000_000_000_000_000_128.0),
+                Less,
+            ),
+            // Decimals a float cannot represent.
+            (
+                d64(9_007_199_254_740_993, 0),
+                float(9_007_199_254_740_992.0),
+                Greater,
+            ),
+            // A float compares as its shortest decimal.
+            (float(12.34), d64(1234, 2), Equal),
+            (float(0.1), d64(1, 1), Equal),
+            (float(12.34), d64(1235, 2), Less),
+            (float(1e20), d256(i256::from(10u8).pow(20), 0), Equal),
+            (float(1e40), d256(i256::from(10u8).pow(40), 0), Greater),
+            (float(-2.0_f64.powi(255)), d256(i256::MIN, 0), Equal),
+            // Non-finite floats order as `OrderedFloat` orders them.
+            (float(f64::NAN), Number::Int64(5), Greater),
+            (float(f64::NAN), float(f64::NAN), Equal),
+            (float(f64::INFINITY), Number::UInt64(u64::MAX), Greater),
+            (float(f64::NEG_INFINITY), Number::Int64(i64::MIN), Less),
+            (float(f64::NAN), d256(i256::MAX, 0), Greater),
+            // Decimals of one type with scales too far apart to rescale, and
+            // values too large to rescale without overflowing.
+            (d256(i256::from(1), 77), d256(i256::from(1), 0), Less),
+            (d256(i256::from(1), 200), d256(i256::from(1), 0), Less),
+            (d256(i256::from(-1), 77), d256(i256::from(-1), 0), Greater),
+            (d128(i128::MAX / 10 + 1, 0), d128(i128::MAX, 1), Greater),
+            (d128(i128::MAX / 10 + 2, 0), d128(i128::MAX, 1), Greater),
+            (d128(1, 39), d128(1, 0), Less),
+            (d64(1, 39), d64(1, 0), Less),
+            (d256(i256::MAX / 10 + 1, 0), d256(i256::MAX - 7, 1), Greater),
+        ];
+        for (l, r, order) in &cases {
+            assert_eq!(l.cmp(r), *order, "{l:?} vs {r:?}");
+            assert_eq!(r.cmp(l), order.reverse(), "{r:?} vs {l:?}");
+        }
+
+        // `as_f64` rounds the coefficient and then divides, so a decimal can
+        // miss the exact value by more than the float it is compared with:
+        // this one converts to `900719925474099.6`, though its exact value is
+        // the float `900719925474099.5`.
+        let decimal64 = d64(9_007_199_254_740_995, 1);
+        let decimal128 = d128(90_071_992_547_409_950, 2);
+        let near_float = float(900_719_925_474_099.5);
+        assert_eq!(decimal64.cmp(&decimal128), Equal);
+        assert_eq!(decimal128.cmp(&near_float), Equal);
+        assert_eq!(decimal64.cmp(&near_float), Equal);
+        assert_eq!(near_float.cmp(&decimal64), Equal);
+
+        // The transitivity that the `f64` comparisons broke.
+        let a = Number::Int64(9_007_199_254_740_993);
+        let b = float(9_007_199_254_740_992.0);
+        let c = Number::Int64(9_007_199_254_740_992);
+        assert_eq!(a.cmp(&b), Greater);
+        assert_eq!(b.cmp(&c), Equal);
+        assert_eq!(a.cmp(&c), Greater);
+        assert!(a > b && b == c && a > c);
+
+        let mut sorted = [float(0.1), d64(1, 1), Number::Int64(3), float(2.5), a, b, c];
+        sorted.sort();
+        let texts: Vec<String> = sorted.iter().map(|n| n.to_string()).collect();
+        // A float keeps its `.0` however it compared.
+        assert_eq!(
+            texts,
+            [
+                "0.1",
+                "0.1",
+                "2.5",
+                "3",
+                "9007199254740992.0",
+                "9007199254740992",
+                "9007199254740993"
+            ]
+        );
     }
 
     /// A decimal is written as plain text for any scale and coefficient the

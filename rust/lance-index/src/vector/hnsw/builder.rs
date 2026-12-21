@@ -4,7 +4,6 @@
 //! Builder of Hnsw Graph.
 
 use arrow::array::{AsArray, ListBuilder, UInt32Builder};
-use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, UInt32Type};
 use arrow_array::{Array, ArrayRef, Float32Array, ListArray, RecordBatch, UInt64Array};
 use crossbeam_queue::ArrayQueue;
@@ -451,6 +450,52 @@ impl HNSW {
         self.inner.entry_point
     }
 
+    /// A top-level node for a merge to descend from, or `None` if the graph must
+    /// be rebuilt: older versions wrote level offsets short of the rows (#5156)
+    /// or left the entry point below the top level.
+    pub fn top_level_node(&self) -> Option<u32> {
+        if self.is_empty() {
+            return None;
+        }
+        if let HnswGraph::Loaded(graph) = &self.inner.graph
+            && graph.level_count.iter().sum::<usize>() != graph.batch.num_rows()
+        {
+            return None;
+        }
+        let top = self.max_level() as usize;
+        std::iter::once(self.entry_point())
+            .chain(0..self.len() as u32)
+            .find(|id| self.node_num_levels(*id) == top)
+    }
+
+    /// This graph serialized the way versions before #5156 was fixed wrote it:
+    /// every upper level's count omits the entry point.
+    #[cfg(any(test, feature = "test-oracle"))]
+    pub fn to_legacy_batch(&self) -> Result<RecordBatch> {
+        let batch = self.to_batch()?;
+        let mut metadata = self.metadata();
+        let mut legacy_offsets = vec![0];
+        for level in 0..self.max_level() as usize {
+            let level_count = metadata.level_offsets[level + 1] - metadata.level_offsets[level];
+            legacy_offsets.push(legacy_offsets[level] + level_count - usize::from(level > 0));
+        }
+        metadata.level_offsets = legacy_offsets;
+        let mut schema_metadata = batch.schema_ref().metadata().clone();
+        schema_metadata.insert(
+            HNSW_METADATA_KEY.to_string(),
+            serde_json::to_string(&metadata)?,
+        );
+        let schema = batch
+            .schema()
+            .as_ref()
+            .clone()
+            .with_metadata(schema_metadata);
+        Ok(RecordBatch::try_new(
+            Arc::new(schema),
+            batch.columns().to_vec(),
+        )?)
+    }
+
     /// Number of levels node `id` is a member of, level 0 included.
     pub(crate) fn node_num_levels(&self, id: u32) -> usize {
         match &self.inner.graph {
@@ -617,6 +662,7 @@ impl HNSW {
         // into level 0 first collapses the entry point into a deep local
         // minimum, which costs extra distance computations and measurably
         // hurts recall at low ef (https://github.com/lance-format/lance/issues/5208).
+        let entry = ep.clone();
         let mut ep = ep;
         let mut comparisons = 0;
         for level in (1..self.max_level()).rev() {
@@ -631,7 +677,7 @@ impl HNSW {
             comparisons += level_comparisons;
         }
         let mut visited = visited_generator.generate(storage_len);
-        let (results, beam_comparisons) = beam_search_borrowed(
+        let (mut results, beam_comparisons) = beam_search_borrowed(
             &bottom,
             &ep,
             params,
@@ -641,6 +687,25 @@ impl HNSW {
             &mut visited,
         );
         comparisons += beam_comparisons;
+        // A beam that stops short of `ef` has expanded everything reachable
+        // from `ep`. Level 0 is directed, so that can be a closed cluster; the
+        // build only guarantees that the entry point reaches every node (see
+        // `connect_stranded_level0`). If it was not visited, continue from it
+        // with the same visited set, which scores each remaining node once.
+        if results.len() < params.ef && !visited.contains(entry.id) {
+            let (rest, rest_comparisons) = beam_search_borrowed(
+                &bottom,
+                &entry,
+                params,
+                dist_calc,
+                bitset,
+                prefetch_distance,
+                &mut visited,
+            );
+            comparisons += rest_comparisons;
+            results.extend(rest);
+            results.sort_unstable();
+        }
         (
             results.into_iter().take(k).collect::<Vec<OrderedNode>>(),
             comparisons,
@@ -1808,6 +1873,10 @@ impl IvfSubIndex for HNSW {
     type BuildParams = HnswBuildParams;
     type QueryParams = HnswQueryParams;
 
+    fn clone_for_query(&self) -> Result<Self> {
+        Ok(self.clone())
+    }
+
     fn query_params(query: &Query, _query_key: &ArrayRef, dist_q_c: f32) -> Self::QueryParams {
         Self::QueryParams::from_query(query, dist_q_c, DEFAULT_MIN_EF)
     }
@@ -2183,35 +2252,42 @@ impl IvfSubIndex for HNSW {
             }
         };
 
-        let mut vector_id_builder = UInt32Builder::with_capacity(self.len());
-        let mut neighbors_builder = ListBuilder::with_capacity(UInt32Builder::new(), self.len());
-        let mut distances_builder =
-            ListBuilder::with_capacity(arrow_array::builder::Float32Builder::new(), self.len());
-        let mut batches = Vec::with_capacity(self.max_level() as usize);
-        for level in 0..self.max_level() {
-            let level = level as usize;
+        let max_level = self.max_level() as usize;
+        let total_rows: usize = self.inner.level_count.iter().take(max_level).sum();
+        let (total_neighbors, total_distances) =
+            nodes.iter().fold((0usize, 0usize), |(n_acc, d_acc), node| {
+                let levels = node.level_neighbors.len().min(max_level);
+                let n: usize = node.level_neighbors[..levels].iter().map(|v| v.len()).sum();
+                let d: usize = node.level_neighbors_ranked[..levels]
+                    .iter()
+                    .map(|v| v.len())
+                    .sum();
+                (n_acc + n, d_acc + d)
+            });
+
+        let mut vector_id_builder = UInt32Builder::with_capacity(total_rows);
+        let mut neighbors_builder =
+            ListBuilder::with_capacity(UInt32Builder::with_capacity(total_neighbors), total_rows);
+        let mut distances_builder = ListBuilder::with_capacity(
+            arrow_array::builder::Float32Builder::with_capacity(total_distances),
+            total_rows,
+        );
+        for level in 0..max_level {
             for (id, node) in nodes.iter().enumerate() {
                 if level >= node.level_neighbors.len() {
                     continue;
                 }
-                let neighbors = node.level_neighbors[level].iter().map(|n| Some(*n));
-                let distances = node.level_neighbors_ranked[level]
-                    .iter()
-                    .map(|n| Some(n.dist.0));
                 vector_id_builder.append_value(id as u32);
-                neighbors_builder.append_value(neighbors);
-                distances_builder.append_value(distances);
+                neighbors_builder
+                    .values()
+                    .append_slice(&node.level_neighbors[level]);
+                neighbors_builder.append(true);
+                let dist_values = distances_builder.values();
+                for neighbor in &node.level_neighbors_ranked[level] {
+                    dist_values.append_value(neighbor.dist.0);
+                }
+                distances_builder.append(true);
             }
-
-            let batch = RecordBatch::try_new(
-                Self::schema(),
-                vec![
-                    Arc::new(vector_id_builder.finish()),
-                    Arc::new(neighbors_builder.finish()),
-                    Arc::new(distances_builder.finish()),
-                ],
-            )?;
-            batches.push(batch);
         }
 
         let metadata = self.metadata();
@@ -2223,8 +2299,14 @@ impl IvfSubIndex for HNSW {
                 HNSW_METADATA_KEY.to_string(),
                 metadata,
             )]));
-        let batch = concat_batches(&Self::schema(), batches.iter())?;
-        let batch = batch.with_schema(Arc::new(schema))?;
+        let batch = RecordBatch::try_new(
+            Arc::new(schema),
+            vec![
+                Arc::new(vector_id_builder.finish()),
+                Arc::new(neighbors_builder.finish()),
+                Arc::new(distances_builder.finish()),
+            ],
+        )?;
         Ok(batch)
     }
 }
@@ -2241,10 +2323,10 @@ mod tests {
         UInt64Array,
     };
     use arrow_schema::{Schema, SchemaRef};
-    use async_trait::async_trait;
     use lance_arrow::FixedSizeListArrayExt;
     use lance_core::utils::address::RowAddress;
     use lance_core::{Error, Result, deepsize::DeepSizeOf};
+    use lance_derive::async_trait;
     use lance_file::versions::v1::{
         reader::FileReader as V1FileReader,
         writer::{FileWriter as V1FileWriter, FileWriterOptions as V1FileWriterOptions},
@@ -4548,21 +4630,9 @@ mod tests {
         .unwrap();
         assert!(builder.max_level() >= 2);
 
-        let batch = builder.to_batch().unwrap();
-        let mut metadata = builder.metadata();
-        let mut legacy_offsets = Vec::with_capacity(metadata.level_offsets.len());
-        legacy_offsets.push(0);
-        for level in 0..builder.max_level() as usize {
-            let level_count = metadata.level_offsets[level + 1] - metadata.level_offsets[level];
-            let legacy_level_count = level_count - usize::from(level > 0);
-            legacy_offsets.push(legacy_offsets.last().unwrap() + legacy_level_count);
-        }
-        metadata.level_offsets = legacy_offsets;
-        assert!(*metadata.level_offsets.last().unwrap() < batch.num_rows());
-
-        let legacy_batch = with_hnsw_metadata(&batch, metadata);
-        let loaded = HNSW::load(legacy_batch).unwrap();
+        let loaded = HNSW::load(builder.to_legacy_batch().unwrap()).unwrap();
         assert!(matches!(loaded.inner.graph, HnswGraph::Loaded(_)));
+        assert!(loaded.top_level_node().is_none());
         let params = HnswQueryParams {
             ef: 50,
             lower_bound: None,
@@ -5242,5 +5312,268 @@ mod tests {
                 "results changed with prefetch_distance={prefetch_distance:?}"
             );
         }
+    }
+
+    /// Single-pass `HNSW::to_batch()` must produce byte-for-byte identical
+    /// columns and metadata to per-level `RecordBatch` construction +
+    /// `concat_batches` across empty, single-level, and multi-level graphs,
+    /// and must round-trip cleanly through `HNSW::load`.
+    #[test]
+    fn test_hnsw_to_batch_single_pass_matches_per_level_and_roundtrips() {
+        use std::collections::HashMap;
+
+        use arrow::array::{ListBuilder, UInt32Builder};
+        use arrow::compute::concat_batches;
+
+        fn reference_per_level_to_batch(hnsw: &HNSW) -> RecordBatch {
+            let HnswGraph::Built(nodes) = &hnsw.inner.graph else {
+                panic!("expected freshly built HNSW graph");
+            };
+            let mut vector_id_builder = UInt32Builder::with_capacity(hnsw.len());
+            let mut neighbors_builder =
+                ListBuilder::with_capacity(UInt32Builder::new(), hnsw.len());
+            let mut distances_builder =
+                ListBuilder::with_capacity(arrow_array::builder::Float32Builder::new(), hnsw.len());
+            let mut batches = Vec::with_capacity(hnsw.max_level() as usize);
+            for level in 0..hnsw.max_level() {
+                let level = level as usize;
+                for (id, node) in nodes.iter().enumerate() {
+                    if level >= node.level_neighbors.len() {
+                        continue;
+                    }
+                    let neighbors = node.level_neighbors[level].iter().map(|n| Some(*n));
+                    let distances = node.level_neighbors_ranked[level]
+                        .iter()
+                        .map(|n| Some(n.dist.0));
+                    vector_id_builder.append_value(id as u32);
+                    neighbors_builder.append_value(neighbors);
+                    distances_builder.append_value(distances);
+                }
+                batches.push(
+                    RecordBatch::try_new(
+                        HNSW::schema(),
+                        vec![
+                            Arc::new(vector_id_builder.finish()),
+                            Arc::new(neighbors_builder.finish()),
+                            Arc::new(distances_builder.finish()),
+                        ],
+                    )
+                    .unwrap(),
+                );
+            }
+            let metadata = hnsw.metadata();
+            let metadata = serde_json::to_string(&metadata).unwrap();
+            let schema = HNSW::schema()
+                .as_ref()
+                .clone()
+                .with_metadata(HashMap::from([(HNSW_METADATA_KEY.to_string(), metadata)]));
+            let batch = concat_batches(&HNSW::schema(), batches.iter()).unwrap();
+            batch.with_schema(Arc::new(schema)).unwrap()
+        }
+
+        const DIM: usize = 16;
+        for (label, total, max_level) in [
+            ("empty", 0usize, 1u16),
+            ("single_level", 64usize, 1u16),
+            ("multi_level", 256usize, 7u16),
+        ] {
+            let fsl = FixedSizeListArray::try_new_from_values(
+                generate_random_array(total * DIM),
+                DIM as i32,
+            )
+            .unwrap();
+            let storage = FlatFloatStorage::new(fsl.clone(), DistanceType::L2);
+            let hnsw = HNSW::index_vectors(
+                &storage,
+                HnswBuildParams {
+                    max_level,
+                    ..HnswBuildParams::default()
+                },
+            )
+            .unwrap();
+
+            let actual = hnsw.to_batch().unwrap();
+            let expected = reference_per_level_to_batch(&hnsw);
+
+            assert_eq!(
+                actual.schema(),
+                expected.schema(),
+                "{label}: schema mismatch"
+            );
+            assert_eq!(
+                actual.num_rows(),
+                expected.num_rows(),
+                "{label}: row count mismatch"
+            );
+            for col in 0..expected.num_columns() {
+                assert_eq!(
+                    actual.column(col).as_ref(),
+                    expected.column(col).as_ref(),
+                    "{label}: column {col} mismatch"
+                );
+            }
+
+            let loaded = HNSW::load(actual).unwrap();
+            assert_eq!(loaded.len(), hnsw.len(), "{label}: loaded len mismatch");
+            if total > 0 {
+                let query_params = HnswQueryParams {
+                    ef: 32,
+                    lower_bound: None,
+                    upper_bound: None,
+                    dist_q_c: 0.0,
+                    use_acorn: false,
+                    rq_graph_scoring: Default::default(),
+                };
+                let (built_res, _) = hnsw
+                    .search_basic(fsl.value(0), 5, &query_params, None, &storage)
+                    .unwrap();
+                let (loaded_res, _) = loaded
+                    .search_basic(fsl.value(0), 5, &query_params, None, &storage)
+                    .unwrap();
+                assert_eq!(built_res, loaded_res, "{label}: loaded search mismatch");
+            }
+        }
+    }
+
+    /// A graph in which every node is reachable from the entry point (the
+    /// guarantee of [`connect_stranded_level0`]) but the level-1 descent ends
+    /// inside a closed cluster with no level-0 edge leading out of it.
+    ///
+    /// Node 0 is the entry point at x = 100, nodes 1..=5 form the closed
+    /// cluster at x = 0..=4, and nodes 6..20 are a chain at x = 10..=23.
+    fn closed_cluster_graph() -> (HNSW, FlatFloatStorage) {
+        const N: u32 = 20;
+        let xs = (0..N).flat_map(|id| {
+            let x = match id {
+                0 => 100.0,
+                1..=5 => (id - 1) as f32,
+                _ => (id + 4) as f32,
+            };
+            [x, 0.0]
+        });
+        let values = Float32Array::from(xs.collect::<Vec<_>>());
+        let fsl = FixedSizeListArray::try_new_from_values(values, 2).unwrap();
+        let store = FlatFloatStorage::new(fsl, DistanceType::L2);
+
+        let nodes = (0..N)
+            .map(|id| {
+                let mut node = GraphBuilderNode::new(id, 2);
+                let bottom: Vec<u32> = match id {
+                    0 => vec![1, 6],
+                    1..=5 => (1..=5).filter(|other| *other != id).collect(),
+                    6 => vec![7],
+                    19 => vec![18],
+                    _ => vec![id - 1, id + 1],
+                };
+                node.bottom_neighbors = Arc::new(bottom);
+                node.level_neighbors[0] = node.bottom_neighbors.clone();
+                node.level_neighbors[1] = Arc::new(match id {
+                    0 => vec![1],
+                    1 => vec![0],
+                    _ => vec![],
+                });
+                node
+            })
+            .collect();
+        let params = HnswBuildParams {
+            max_level: 2,
+            m: 4,
+            ef_construction: 10,
+            prefetch_distance: None,
+        };
+        let hnsw = HNSW::from_parts(params, nodes, vec![N as usize, 2], 0);
+        (hnsw, store)
+    }
+
+    fn closed_cluster_search(
+        k: usize,
+        ef: usize,
+        lower_bound: Option<f32>,
+        upper_bound: Option<f32>,
+        prefilter: Arc<dyn PreFilter>,
+    ) -> Vec<u64> {
+        let (hnsw, store) = closed_cluster_graph();
+        let query: ArrayRef = Arc::new(Float32Array::from(vec![0.0, 0.0]));
+        let params = HnswQueryParams {
+            ef,
+            lower_bound,
+            upper_bound,
+            dist_q_c: 0.0,
+            use_acorn: false,
+            rq_graph_scoring: Default::default(),
+        };
+        let row_ids = |hnsw: &HNSW| {
+            let batch = hnsw
+                .search(
+                    query.clone(),
+                    k,
+                    params,
+                    &store,
+                    prefilter.clone(),
+                    &NoOpMetricsCollector,
+                )
+                .unwrap();
+            batch[lance_core::ROW_ID]
+                .as_primitive::<UInt64Type>()
+                .values()
+                .to_vec()
+        };
+        // Queries run against the graph as read back from disk.
+        let loaded = HNSW::load(hnsw.to_batch().unwrap()).unwrap();
+        let results = row_ids(&loaded);
+        assert_eq!(results, row_ids(&hnsw), "built and loaded graphs differ");
+        results
+    }
+
+    #[rstest]
+    // The cluster holds fewer than k rows.
+    #[case::underfilled_k(8, 8, (1..=8).collect())]
+    // The cluster holds k rows but cannot fill the beam.
+    #[case::underfilled_beam(3, 16, vec![1, 2, 3])]
+    // Fewer rows exist than were asked for: return each of them once.
+    #[case::fewer_rows_than_k(50, 50, (1..20).chain([0]).collect())]
+    fn test_search_leaves_closed_cluster(
+        #[case] k: usize,
+        #[case] ef: usize,
+        #[case] expected: Vec<u64>,
+    ) {
+        let results = closed_cluster_search(k, ef, None, None, Arc::new(NoFilter));
+        assert_eq!(results, expected);
+    }
+
+    #[rstest]
+    // Squared distances: [9, 169) admits x = 3, 4, 10, 11 and 12.
+    #[case::range(Some(9.0), Some(169.0), vec![4, 5, 6, 7, 8])]
+    // Only rows of the closed cluster are in range: nothing is padded.
+    #[case::range_inside_cluster(None, Some(5.0), vec![1, 2, 3])]
+    fn test_search_leaves_closed_cluster_within_distance_range(
+        #[case] lower_bound: Option<f32>,
+        #[case] upper_bound: Option<f32>,
+        #[case] expected: Vec<u64>,
+    ) {
+        let results = closed_cluster_search(8, 8, lower_bound, upper_bound, Arc::new(NoFilter));
+        assert_eq!(results, expected);
+    }
+
+    #[rstest]
+    // Deletions of rows on both sides of the cluster boundary.
+    #[case::deletions(true, vec![2, 7], vec![1, 3, 4, 5, 6, 8, 9, 10])]
+    // A filter leaving fewer than k rows returns exactly those.
+    #[case::filter_shortage(false, (0..20).filter(|id| ![2, 4, 9, 15].contains(id)).collect(), vec![2, 4, 9, 15])]
+    // A filter dense enough to traverse the graph instead of scanning it.
+    #[case::filter(false, vec![1, 6], vec![2, 3, 4, 5, 7, 8, 9, 10])]
+    fn test_search_leaves_closed_cluster_with_prefilter(
+        #[case] deletions_only: bool,
+        #[case] blocked: Vec<u64>,
+        #[case] expected: Vec<u64>,
+    ) {
+        let prefilter = MaskPreFilter {
+            mask: Arc::new(RowAddrMask::from_block(RowAddrTreeMap::from_iter(blocked))),
+            deletions_only,
+            row_id_scans: AtomicUsize::new(0),
+            prepared: None,
+        };
+        let results = closed_cluster_search(8, 8, None, None, Arc::new(prefilter));
+        assert_eq!(results, expected);
     }
 }

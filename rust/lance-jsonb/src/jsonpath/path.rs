@@ -521,6 +521,44 @@ impl Display for UnaryOperator {
     }
 }
 
+/// How tightly `op` binds, higher first: `||` yields to `&&`, which yields to
+/// the comparisons and arithmetic.
+fn precedence(op: &BinaryOperator) -> u8 {
+    match op {
+        BinaryOperator::Or => 1,
+        BinaryOperator::And => 2,
+        BinaryOperator::Eq
+        | BinaryOperator::NotEq
+        | BinaryOperator::Lt
+        | BinaryOperator::Lte
+        | BinaryOperator::Gt
+        | BinaryOperator::Gte
+        | BinaryOperator::StartsWith
+        | BinaryOperator::Add
+        | BinaryOperator::Subtract
+        | BinaryOperator::Multiply
+        | BinaryOperator::Divide
+        | BinaryOperator::Modulo => 3,
+    }
+}
+
+/// Whether `child`, an operand of `parent`, needs parentheses to be read back
+/// as the same subtree. The operators are left-associative, so an
+/// equal-precedence operand needs them on the right only.
+fn needs_parens(parent: &BinaryOperator, child: &Expr<'_>, is_right: bool) -> bool {
+    match child {
+        Expr::BinaryOp { op, .. } => {
+            let (child, parent) = (precedence(op), precedence(parent));
+            if is_right {
+                child <= parent
+            } else {
+                child < parent
+            }
+        }
+        _ => false,
+    }
+}
+
 impl Display for Expr<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -533,22 +571,17 @@ impl Display for Expr<'_> {
                 write!(f, "{v}")?;
             }
             Expr::BinaryOp { op, left, right } => {
-                if let Expr::BinaryOp { op: left_op, .. } = &**left {
-                    if left_op == &BinaryOperator::And || left_op == &BinaryOperator::Or {
-                        write!(f, "({left})")?;
-                    } else {
-                        write!(f, "{left}")?;
-                    }
+                // Parenthesize an operand only where the grammar would
+                // otherwise regroup it. A flat chain then renders flat, which
+                // keeps a large conjunction inside the parser's nesting limit.
+                if needs_parens(op, left, false) {
+                    write!(f, "({left})")?;
                 } else {
                     write!(f, "{left}")?;
                 }
                 write!(f, " {op} ")?;
-                if let Expr::BinaryOp { op: right_op, .. } = &**right {
-                    if right_op == &BinaryOperator::And || right_op == &BinaryOperator::Or {
-                        write!(f, "({right})")?;
-                    } else {
-                        write!(f, "{right}")?;
-                    }
+                if needs_parens(op, right, true) {
+                    write!(f, "({right})")?;
                 } else {
                     write!(f, "{right}")?;
                 }

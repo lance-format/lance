@@ -6,9 +6,13 @@ use crate::index::tests::support::*;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
+use crate::dataset::DatasetRuntimeConfig;
+use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::transaction::{Operation, Transaction};
 use crate::index::field_dependencies::input_field_ids;
+use crate::session::Session;
 use crate::utils::test::serializing_cache::SerializingCacheBackend;
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount, copy_test_data_to_tmp};
 use all_asserts::assert_ge;
@@ -20,11 +24,18 @@ use lance_core::cache::CacheNamespace;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_datagen::{BatchCount, RowCount, array, gen_batch};
 use lance_index::IndexType;
+use lance_index::metrics::LocalMetricsCollector;
 use lance_index::scalar::BuiltinIndexType;
 use lance_index::scalar::ScalarIndexParams;
+use lance_index::vector::bq::RQBuildParams;
+use lance_index::vector::hnsw::builder::HnswBuildParams;
 use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::pq::PQBuildParams;
-use lance_io::object_store::{ObjectStore, ObjectStoreParams, StorageOptionsAccessor};
+use lance_index::vector::sq::builder::SQBuildParams;
+use lance_io::object_store::{
+    ObjectStore, ObjectStoreParams, StorageOptionsAccessor, WrappingObjectStore,
+};
+use lance_io::utils::tracking_store::IOTracker;
 use lance_linalg::distance::DistanceType;
 use rstest::rstest;
 use tracing::instrument::WithSubscriber;
@@ -85,6 +96,176 @@ async fn test_cold_ivf_initialization_trace() {
     }
     assert!(opens.next().is_none(), "warm open repeated initialization");
     assert!(output.lines().any(|line| line.contains("prepare_us=")));
+}
+
+#[tokio::test]
+async fn test_vector_index_open_ticket_cleanup() {
+    let opens = VectorIndexOpens::default();
+    let key = InternalCacheKey::from_bytes([1; 16]);
+    let other_key = InternalCacheKey::from_bytes([2; 16]);
+    let owner = opens.ticket(key);
+    let guard = owner.state.lock().await;
+    let waiting = opens.ticket(key);
+    let other = opens.ticket(other_key);
+    assert!(other.state.try_lock().is_ok());
+    assert!(waiting.state.try_lock().is_err());
+
+    // Cancelling a waiting open leaves the owner's ticket active.
+    {
+        let mut blocked = Box::pin(waiting.state.lock());
+        assert!(futures::poll!(&mut blocked).is_pending());
+    }
+    drop(waiting);
+    assert_eq!(opens.0.lock().unwrap()[&key].callers, 1);
+
+    drop(guard);
+    drop(owner);
+    assert!(!opens.0.lock().unwrap().contains_key(&key));
+    drop(other);
+    assert!(opens.0.lock().unwrap().is_empty());
+}
+
+#[rstest]
+#[case::ivf_rq(VectorIndexParams::ivf_rq(2, 5, DistanceType::Cosine))]
+#[case::ivf_flat(VectorIndexParams::with_ivf_flat_params(
+    DistanceType::L2,
+    IvfBuildParams::new(2),
+))]
+#[case::ivf_pq(VectorIndexParams::with_ivf_pq_params(
+    DistanceType::L2,
+    IvfBuildParams::new(2),
+    PQBuildParams {
+        num_sub_vectors: 4,
+        num_bits: 4,
+        max_iters: 2,
+        ..Default::default()
+    },
+))]
+#[case::ivf_sq(VectorIndexParams::with_ivf_sq_params(
+    DistanceType::L2,
+    IvfBuildParams::new(2),
+    SQBuildParams::default(),
+))]
+#[case::ivf_hnsw_flat(VectorIndexParams::ivf_hnsw(
+    DistanceType::L2,
+    IvfBuildParams::new(2),
+    HnswBuildParams::default().max_level(1).num_edges(4).ef_construction(16),
+))]
+#[case::ivf_hnsw_pq(VectorIndexParams::with_ivf_hnsw_pq_params(
+    DistanceType::L2,
+    IvfBuildParams::new(2),
+    HnswBuildParams::default().max_level(1).num_edges(4).ef_construction(16),
+    PQBuildParams {
+        num_sub_vectors: 4,
+        num_bits: 4,
+        max_iters: 2,
+        ..Default::default()
+    },
+))]
+#[case::ivf_hnsw_rq(VectorIndexParams::with_ivf_hnsw_rq_params(
+    DistanceType::Cosine,
+    IvfBuildParams::new(2),
+    HnswBuildParams::default().max_level(1).num_edges(4).ef_construction(16),
+    RQBuildParams::new(5),
+))]
+#[case::ivf_hnsw_sq(VectorIndexParams::with_ivf_hnsw_sq_params(
+    DistanceType::L2,
+    IvfBuildParams::new(2),
+    HnswBuildParams::default().max_level(1).num_edges(4).ef_construction(16),
+    SQBuildParams::default(),
+))]
+#[tokio::test]
+async fn test_concurrent_cold_ivf_open_reads_one_index_state(#[case] params: VectorIndexParams) {
+    async fn open_index_from_shared_session(
+        uri: &str,
+        version: u64,
+        index: &IndexMetadata,
+        metric_type: DistanceType,
+        num_opens: usize,
+    ) -> (usize, usize, u64, Vec<usize>) {
+        let session = Arc::new(Session::default());
+        let mut datasets = Vec::with_capacity(num_opens);
+        for _ in 0..num_opens {
+            let dataset = DatasetBuilder::from_uri(uri)
+                .with_version(version)
+                .with_session(session.clone())
+                .load()
+                .await
+                .unwrap();
+            datasets.push(dataset);
+        }
+        let store = &datasets[0].table_state.object_store;
+        assert!(
+            datasets
+                .iter()
+                .all(|dataset| Arc::ptr_eq(store, &dataset.table_state.object_store))
+        );
+        // Count index opens after the per-task dataset handles are ready.
+        store.io_stats_incremental();
+        let barrier = tokio::sync::Barrier::new(num_opens);
+        let metrics = LocalMetricsCollector::default();
+        let partitions = futures::future::join_all(datasets.iter().map(|dataset| {
+            let barrier = &barrier;
+            let metrics = &metrics;
+            async move {
+                barrier.wait().await;
+                let index = dataset
+                    .open_vector_index_from_metadata_for_query("vector", index, metrics)
+                    .await
+                    .unwrap();
+                assert_eq!(index.metric_type(), metric_type);
+                index.total_partitions()
+            }
+        }))
+        .await;
+
+        let stats = store.io_stats_incremental();
+        let dir = datasets[0]
+            .indice_files_dir(index)
+            .unwrap()
+            .join(index.uuid.to_string());
+        let pread_sizes: Vec<_> = stats
+            .requests
+            .iter()
+            .filter(|request| request.path.prefix_matches(&dir))
+            .filter_map(|request| request.range.as_ref())
+            .map(|range| range.end - range.start)
+            .collect();
+        (
+            metrics.index_loads.load(Ordering::Relaxed),
+            pread_sizes.len(),
+            pread_sizes.into_iter().sum(),
+            partitions,
+        )
+    }
+
+    let tmp_dir = TempStrDir::default();
+    let uri = tmp_dir.as_str();
+    let mut dataset = gen_batch()
+        .col("vector", array::rand_vec::<Float32Type>(64.into()))
+        .into_dataset(uri, FragmentCount::from(2), FragmentRowCount::from(128))
+        .await
+        .unwrap();
+    dataset
+        .create_index(&["vector"], IndexType::Vector, None, &params, true)
+        .await
+        .unwrap();
+    let version = dataset.version().version;
+    let index = dataset.load_indices().await.unwrap()[0].clone();
+
+    let cold = open_index_from_shared_session(uri, version, &index, params.metric_type, 1).await;
+    assert_eq!(cold.0, 1);
+    assert!(cold.1 > 0 && cold.2 > 0);
+
+    let concurrent =
+        open_index_from_shared_session(uri, version, &index, params.metric_type, 9).await;
+    assert_eq!(
+        (concurrent.0, concurrent.1, concurrent.2),
+        (cold.0, cold.1, cold.2),
+        "(physical index loads, index preads, index bytes) must match one cold open"
+    );
+    assert_ne!(cold.3[0], 0);
+    assert_eq!(concurrent.3, vec![cold.3[0]; 9]);
 }
 
 #[tokio::test]
@@ -1150,6 +1331,14 @@ mod multi_column_planner {
             true
         }
 
+        fn current_minor_version(
+            &self,
+            _index_version: u32,
+            _index_details: &prost_types::Any,
+        ) -> Option<u32> {
+            Some(0)
+        }
+
         fn version(&self) -> u32 {
             0
         }
@@ -1657,5 +1846,909 @@ async fn portable_state_schema_change_does_not_promote_unqualified_state() {
             .index_loads
             .load(std::sync::atomic::Ordering::Relaxed),
         0
+    );
+}
+
+#[tokio::test]
+async fn live_query_index_handle_drops_on_cache_eviction_and_manifest_refresh() {
+    let mut dataset = gen_batch()
+        .col("vector", array::rand_vec::<Float32Type>(4.into()))
+        .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(8))
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vector_idx".into()),
+            &VectorIndexParams::ivf_flat(1, DistanceType::L2),
+            true,
+        )
+        .await
+        .unwrap();
+    let meta1 = dataset
+        .load_indices_by_name("vector_idx")
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+
+    // Repeated query opens reuse the same live handle.
+    let h1 = dataset
+        .open_vector_index_for_query("vector", &meta1.uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let h1_again = dataset
+        .open_vector_index_for_query("vector", &meta1.uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&h1, &h1_again));
+    let weak_h1 = Arc::downgrade(&h1);
+    drop(h1_again);
+    drop(h1);
+    // Still alive while IvfStateEntryBox remains cached.
+    assert!(weak_h1.upgrade().is_some());
+
+    // Evicting the index cache drops the live handle immediately even without
+    // another lookup of `meta1.uuid`.
+    dataset.index_cache.clear().await;
+    assert!(
+        weak_h1.upgrade().is_none(),
+        "live handle must not outlive index cache eviction"
+    );
+
+    // Reopen, then rebuild the index with a new UUID and checkout_latest() on a
+    // second reader handle; the reader's per-snapshot cache resets cleanly.
+    let mut reader = dataset.clone();
+    let r1 = reader
+        .open_vector_index_for_query("vector", &meta1.uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let weak_r1 = Arc::downgrade(&r1);
+    drop(r1);
+    assert!(weak_r1.upgrade().is_some());
+
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vector_idx".into()),
+            &VectorIndexParams::ivf_flat(1, DistanceType::L2),
+            true,
+        )
+        .await
+        .unwrap();
+    reader.checkout_latest().await.unwrap();
+    assert!(
+        reader
+            .opened_vector_indices
+            .read()
+            .unwrap()
+            .by_key
+            .is_empty(),
+        "checkout_latest must reset per-snapshot opened_vector_indices"
+    );
+    reader.index_cache.clear().await;
+    assert!(
+        weak_r1.upgrade().is_none(),
+        "old index handle must drop after manifest refresh and cache eviction"
+    );
+}
+
+#[tokio::test]
+async fn ivf_rq_live_handle_drops_when_only_resident_entry_is_evicted() {
+    use lance_index::vector::bq::RQBuildParams;
+    use lance_index::vector::ivf::IvfBuildParams;
+    use lance_index::vector::storage::{ResidentColumnsKey, resident_store_is_live};
+
+    let mut dataset = gen_batch()
+        .col("vector", array::rand_vec::<Float32Type>(32.into()))
+        .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(64))
+        .await
+        .unwrap();
+    let params = VectorIndexParams::with_ivf_rq_params(
+        DistanceType::L2,
+        IvfBuildParams::new(4),
+        RQBuildParams::new(5),
+    );
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("rq_idx".into()),
+            &params,
+            true,
+        )
+        .await
+        .unwrap();
+    let meta = dataset
+        .load_indices_by_name("rq_idx")
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+
+    // Give `dataset.index_cache` its own cache instance so clearing
+    // `dataset.session.index_cache` evicts ONLY `ResidentColumnsEntry` while
+    // leaving `IvfStateEntryBox` intact and strongly cached.
+    dataset.index_cache = Arc::new(
+        crate::session::Session::new(1024 * 1024, 1024 * 1024, Arc::default())
+            .index_cache
+            .for_dataset(dataset.uri()),
+    );
+
+    let h1 = dataset
+        .open_vector_index_for_query("vector", &meta.uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let h2 = dataset
+        .open_vector_index_for_query("vector", &meta.uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&h1, &h2));
+
+    let object_store = dataset.object_store_for_index(&meta).await.unwrap();
+    let index_dir = dataset.indice_files_dir(&meta).unwrap();
+    let aux_key = aux_file_key(&object_store, &index_dir, &meta.uuid);
+    let file_cache = dataset.session.index_cache.with_key_prefix("ivf-file");
+    let res_key = ResidentColumnsKey::new(&aux_key);
+    assert!(
+        file_cache.get_with_key(&res_key).await.is_some(),
+        "expected IVF_RQ resident columns entry in file cache"
+    );
+
+    let index_file = index_dir.join(meta.uuid.to_string()).join(INDEX_FILE_NAME);
+    let state_key =
+        IvfIndexStateCacheKey::new(&meta.uuid, &object_store.store_prefix, index_file.as_ref());
+    assert!(
+        dataset.index_cache.get_with_key(&state_key).await.is_some(),
+        "expected IvfStateEntryBox in dataset.index_cache"
+    );
+
+    let weak_h1 = Arc::downgrade(&h1);
+    drop(h2);
+    drop(h1);
+    assert!(weak_h1.upgrade().is_some());
+    assert!(resident_store_is_live(&aux_key));
+
+    // Evict ONLY `ResidentColumnsEntry` (by clearing `session.index_cache`)
+    // while `IvfStateEntryBox` remains strongly cached in `dataset.index_cache`.
+    dataset.session.index_cache.clear().await;
+    assert!(
+        dataset.index_cache.get_with_key(&state_key).await.is_some(),
+        "IvfStateEntryBox must still be cached"
+    );
+    assert!(
+        weak_h1.upgrade().is_none(),
+        "IVF_RQ live handle must drop immediately when ResidentColumnsEntry is evicted"
+    );
+    assert!(
+        !resident_store_is_live(&aux_key),
+        "IVF_RQ resident column store must be freed when ResidentColumnsEntry is evicted"
+    );
+
+    // Reverse eviction order: reopen so BOTH entries are cached again, then
+    // evict ONLY `IvfStateEntryBox` (leaving `ResidentColumnsEntry` cached).
+    // The drop hook on `IvfStateEntryBox` must unpin and drop the live handle
+    // immediately so IVF centroids / `rq_search_cache` do not outlive eviction.
+    let h3 = dataset
+        .open_vector_index_for_query("vector", &meta.uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert!(file_cache.get_with_key(&res_key).await.is_some());
+    assert!(dataset.index_cache.get_with_key(&state_key).await.is_some());
+    let weak_h3 = Arc::downgrade(&h3);
+    drop(h3);
+    assert!(weak_h3.upgrade().is_some());
+
+    dataset.index_cache.clear().await;
+    assert!(
+        file_cache.get_with_key(&res_key).await.is_some(),
+        "ResidentColumnsEntry must still be cached"
+    );
+    assert!(
+        weak_h3.upgrade().is_none(),
+        "IVF_RQ live handle must drop immediately when IvfStateEntryBox is evicted first"
+    );
+}
+
+#[tokio::test]
+async fn test_opt_c_persists_metadata_size_cold_open_io_and_clears_retained_buffers() {
+    use crate::dataset::builder::DatasetBuilder;
+    use crate::index::vector::ivf::v2::{FileMetadataCacheKey, IVFIndex};
+    use crate::session::Session;
+    use lance_index::vector::bq::RQBuildParams;
+    use lance_index::vector::bq::builder::RabitQuantizer;
+    use lance_index::vector::flat::index::FlatIndex;
+    use lance_io::object_store::ObjectStoreRegistry;
+    use std::num::NonZero;
+
+    let tmp_dir = TempStrDir::default();
+    let uri = tmp_dir.as_str();
+    let mut dataset = gen_batch()
+        .col("vector", array::rand_vec::<Float32Type>(64.into()))
+        .into_dataset(uri, FragmentCount::from(2), FragmentRowCount::from(128))
+        .await
+        .unwrap();
+
+    let params = VectorIndexParams::with_ivf_rq_params(
+        DistanceType::Cosine,
+        IvfBuildParams::new(8),
+        RQBuildParams::new(5),
+    );
+    dataset
+        .create_index(&["vector"], IndexType::Vector, None, &params, true)
+        .await
+        .unwrap();
+    let version = dataset.manifest.version;
+
+    // 1. Persisted `file_metadata_size_bytes` must be present on both index.idx and auxiliary.idx.
+    let indices = dataset.load_indices().await.unwrap();
+    let meta = indices.iter().find(|i| i.name == "vector_idx").unwrap();
+    let meta_sizes = meta.file_metadata_size_map();
+    let file_sizes = meta.file_size_map();
+    assert!(
+        meta_sizes.contains_key(INDEX_FILE_NAME),
+        "index.idx must persist file_metadata_size_bytes"
+    );
+    assert!(
+        meta_sizes.contains_key(INDEX_AUXILIARY_FILE_NAME),
+        "auxiliary.idx must persist file_metadata_size_bytes"
+    );
+    assert!(meta_sizes[INDEX_FILE_NAME] <= file_sizes[INDEX_FILE_NAME]);
+    assert!(meta_sizes[INDEX_AUXILIARY_FILE_NAME] <= file_sizes[INDEX_AUXILIARY_FILE_NAME]);
+
+    // 2. Strict-cold (cache=0) explicit open + index listing + vector index open I/O check.
+    let zero_session = Arc::new(Session::new(0, 0, Arc::new(ObjectStoreRegistry::default())));
+    let cold_ds = DatasetBuilder::from_uri(uri)
+        .with_version(version)
+        .with_session(zero_session)
+        .load()
+        .await
+        .unwrap();
+    // Reset stats after open; load_indices() must do 0 storage reads on cache=0.
+    cold_ds.table_state.object_store.io_stats_incremental();
+    let cold_indices = cold_ds.load_indices().await.unwrap();
+    let plan_stats = cold_ds.table_state.object_store.io_stats_incremental();
+    assert_eq!(
+        plan_stats.read_iops, 0,
+        "Opt B should serve load_indices with 0 IOPS on cache=0"
+    );
+
+    let cold_meta = cold_indices
+        .iter()
+        .find(|i| i.name == "vector_idx")
+        .unwrap();
+    let opened = cold_ds
+        .open_vector_index_for_query("vector", &cold_meta.uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let open_stats = cold_ds.table_state.object_store.io_stats_incremental();
+    // On this small index (<=16 MiB index.idx, <=512 KiB auxiliary.idx), cold open
+    // reads index.idx once and auxiliary.idx once (plus at most resident store if enabled).
+    assert!(
+        open_stats.read_iops <= 4,
+        "expected minimal cold open IOPS, got {}",
+        open_stats.read_iops
+    );
+    let ivf = opened
+        .as_any()
+        .downcast_ref::<IVFIndex<FlatIndex, RabitQuantizer>>()
+        .expect("expected IVF_RQ index");
+    assert_eq!(
+        ivf.index_reader_retained_global_buffers_len(),
+        0,
+        "live index_reader must have empty retained_global_buffers after open"
+    );
+    assert_eq!(
+        ivf.storage_reader_retained_global_buffers_len(),
+        0,
+        "live storage_reader must have empty retained_global_buffers after open"
+    );
+    assert!(
+        !ivf.has_rq_search_cache(),
+        "Cosine IVF_RQ must skip centroid rotation and have no RabitSearchCache"
+    );
+
+    // 3. Prod-cold (cache=64 MiB) + state-hit / metadata-miss `open_reader_cached` buffer release check.
+    let prod_session = Arc::new(Session::new(
+        64 << 20,
+        64 << 20,
+        Arc::new(ObjectStoreRegistry::default()),
+    ));
+    let prod_ds = DatasetBuilder::from_uri(uri)
+        .with_version(version)
+        .with_session(prod_session.clone())
+        .load()
+        .await
+        .unwrap();
+    let prod_meta = prod_ds
+        .load_indices()
+        .await
+        .unwrap()
+        .iter()
+        .find(|i| i.name == "vector_idx")
+        .unwrap()
+        .clone();
+    let _first = prod_ds
+        .open_vector_index_for_query("vector", &prod_meta.uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+
+    // Check cached FileMetadata in metadata_cache has empty retained_global_buffers.
+    let idx_path = prod_ds
+        .indice_files_dir(&prod_meta)
+        .unwrap()
+        .join(prod_meta.uuid.to_string())
+        .join(INDEX_FILE_NAME);
+    let aux_path = prod_ds
+        .indice_files_dir(&prod_meta)
+        .unwrap()
+        .join(prod_meta.uuid.to_string())
+        .join(INDEX_AUXILIARY_FILE_NAME);
+    let cached_idx_meta = prod_ds
+        .table_state
+        .metadata_cache
+        .with_key_prefix(idx_path.as_ref())
+        .get_with_key(&FileMetadataCacheKey)
+        .await
+        .expect("index.idx metadata should be cached");
+    assert!(cached_idx_meta.retained_global_buffers.is_empty());
+    let cached_aux_meta = prod_ds
+        .table_state
+        .metadata_cache
+        .with_key_prefix(aux_path.as_ref())
+        .get_with_key(&FileMetadataCacheKey)
+        .await
+        .expect("auxiliary.idx metadata should be cached");
+    assert!(cached_aux_meta.retained_global_buffers.is_empty());
+
+    // Clear ONLY metadata_cache (forcing open_reader_cached miss during state-hit reconstruction).
+    prod_session.metadata_cache().cache().clear().await;
+    // Open via a fresh Dataset handle sharing the same index_cache so live handle cache misses
+    // but IvfIndexState hits and runs `open_reader_cached`!
+    let prod_ds2 = DatasetBuilder::from_uri(uri)
+        .with_version(version)
+        .with_session(prod_session)
+        .load()
+        .await
+        .unwrap();
+    let reconstructed = prod_ds2
+        .open_vector_index_from_metadata("vector", &prod_meta, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let ivf_rec = reconstructed
+        .as_any()
+        .downcast_ref::<IVFIndex<FlatIndex, RabitQuantizer>>()
+        .unwrap();
+    assert_eq!(ivf_rec.index_reader_retained_global_buffers_len(), 0);
+    assert_eq!(ivf_rec.storage_reader_retained_global_buffers_len(), 0);
+    let rec_idx_meta = prod_ds2
+        .table_state
+        .metadata_cache
+        .with_key_prefix(idx_path.as_ref())
+        .get_with_key(&FileMetadataCacheKey)
+        .await
+        .expect("reconstructed index.idx metadata should be cached");
+    assert!(rec_idx_meta.retained_global_buffers.is_empty());
+    let rec_aux_meta = prod_ds2
+        .table_state
+        .metadata_cache
+        .with_key_prefix(aux_path.as_ref())
+        .get_with_key(&FileMetadataCacheKey)
+        .await
+        .expect("reconstructed auxiliary.idx metadata should be cached");
+    assert!(rec_aux_meta.retained_global_buffers.is_empty());
+
+    // 4. Invalid oversize file_metadata_size_bytes (> file_size) must be ignored cleanly.
+    let mut bad_hint_meta = cold_meta.clone();
+    if let Some(files) = bad_hint_meta.files.as_mut() {
+        for f in files {
+            f.file_metadata_size_bytes = Some(NonZero::new(f.size_bytes + 1_000_000).unwrap());
+        }
+    }
+    let opened_bad_hint = cold_ds
+        .open_vector_index_from_metadata("vector", &bad_hint_meta, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert!(
+        opened_bad_hint
+            .as_any()
+            .downcast_ref::<IVFIndex<FlatIndex, RabitQuantizer>>()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn test_opt_c3_dot_lazy_oncelock_and_cosine_l2_zero_rotation() {
+    use crate::dataset::builder::DatasetBuilder;
+    use crate::index::vector::ivf::v2::IVFIndex;
+    use crate::session::{CacheSpec, Session};
+    use arrow_array::Float32Array;
+    use lance_core::deepsize::DeepSizeOf;
+    use lance_index::vector::bq::RQBuildParams;
+    use lance_index::vector::bq::builder::RabitQuantizer;
+    use lance_index::vector::flat::index::FlatIndex;
+    use lance_io::object_store::ObjectStoreRegistry;
+
+    for (metric, expect_cache) in [
+        (DistanceType::Cosine, false),
+        (DistanceType::L2, false),
+        (DistanceType::Dot, true),
+    ] {
+        let tmp_dir = TempStrDir::default();
+        let uri = tmp_dir.as_str();
+        let mut dataset = gen_batch()
+            .col("vector", array::rand_vec::<Float32Type>(64.into()))
+            .into_dataset(uri, FragmentCount::from(2), FragmentRowCount::from(128))
+            .await
+            .unwrap();
+        let params = VectorIndexParams::with_ivf_rq_params(
+            metric,
+            IvfBuildParams::new(8),
+            RQBuildParams::new(5),
+        );
+        dataset
+            .create_index(&["vector"], IndexType::Vector, None, &params, true)
+            .await
+            .unwrap();
+
+        // 1. In-memory session shares the live Arc<IVFIndex> handle between
+        // open_vector_index_for_query and concurrent scan() calls, so we can
+        // observe lazy per-partition OnceLock initialization directly.
+        let mem_session = Arc::new(Session::new(
+            64 << 20,
+            64 << 20,
+            Arc::new(ObjectStoreRegistry::default()),
+        ));
+        let mem_ds = DatasetBuilder::from_uri(uri)
+            .with_session(mem_session)
+            .load()
+            .await
+            .unwrap();
+        let meta = mem_ds
+            .load_indices()
+            .await
+            .unwrap()
+            .iter()
+            .find(|i| i.name == "vector_idx")
+            .unwrap()
+            .clone();
+
+        let opened = mem_ds
+            .open_vector_index_for_query("vector", &meta.uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        let ivf = opened
+            .as_any()
+            .downcast_ref::<IVFIndex<FlatIndex, RabitQuantizer>>()
+            .unwrap();
+        assert_eq!(ivf.has_rq_search_cache(), expect_cache);
+        assert_eq!(
+            ivf.rq_search_cache_initialized_slots(),
+            0,
+            "no centroid rotations should run eagerly at open for {metric:?}"
+        );
+
+        let query = Arc::new(Float32Array::from(vec![0.25f32; 64]));
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let ds_c = mem_ds.clone();
+            let q = query.clone();
+            tasks.push(tokio::spawn(async move {
+                ds_c.scan()
+                    .nearest("vector", q.as_ref(), 5)
+                    .unwrap()
+                    .nprobes(2)
+                    .try_into_batch()
+                    .await
+                    .unwrap()
+            }));
+        }
+        let mut first_batch = None;
+        for t in tasks {
+            let batch = t.await.unwrap();
+            assert_eq!(batch.num_rows(), 5);
+            if let Some(ref expected) = first_batch {
+                assert_eq!(&batch, expected);
+            } else {
+                first_batch = Some(batch);
+            }
+        }
+
+        if expect_cache {
+            // Only the probed partitions were lazily rotated (<= 8, > 0).
+            let initialized = ivf.rq_search_cache_initialized_slots();
+            assert!(
+                initialized > 0 && initialized <= 8,
+                "expected lazy Dot rotation of probed partitions only, got {initialized}"
+            );
+        } else {
+            assert_eq!(ivf.rq_search_cache_initialized_slots(), 0);
+        }
+
+        // 2. Disk-backed SerializingCacheBackend round-trips IvfStateEntryBox cleanly
+        // and returns identical results across concurrent queries.
+        let disk_backend = Arc::new(SerializingCacheBackend::new());
+        let disk_session = Arc::new(Session::with_cache_backends(
+            CacheSpec::Backend(disk_backend),
+            CacheSpec::Default,
+            Arc::new(ObjectStoreRegistry::default()),
+        ));
+        let disk_ds = DatasetBuilder::from_uri(uri)
+            .with_session(disk_session)
+            .load()
+            .await
+            .unwrap();
+        let disk_batch = disk_ds
+            .scan()
+            .nearest("vector", query.as_ref(), 5)
+            .unwrap()
+            .nprobes(2)
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(&disk_batch, first_batch.as_ref().unwrap());
+
+        // Verify DeepSizeOf on IvfStateEntryBox is positive and deterministic.
+        let state_entry = ivf.to_state_entry();
+        assert!(state_entry.deep_size_of() > 0);
+    }
+}
+
+#[tokio::test]
+async fn test_opt_c_legacy_v0_11_v0_16_with_files_and_block_size_16_open_cleanly() {
+    use crate::dataset::builder::DatasetBuilder;
+    use lance_table::format::IndexFile;
+
+    for (fixture, col, expect_pre_025_unsupported) in [
+        ("v0.11.0/legacy_hnsw_sq", "vector", false),
+        ("v0.16.1/legacy_ivf_hnsw_pq", "vector", true),
+        (
+            "v0.30.0_pre_created_at/index_without_created_at",
+            "vec",
+            false,
+        ),
+    ] {
+        let test_dir = copy_test_data_to_tmp(fixture).unwrap();
+        let ds = Dataset::open(&test_dir.path_str()).await.unwrap();
+        let mut meta = ds.load_indices().await.unwrap().first().unwrap().clone();
+        // Populate `files` sizes including `auxiliary.idx` to exercise parallel
+        // `tokio::join!` where v2 `FileReader::try_open(auxiliary.idx)` fails with
+        // VersionConflict and must be safely dropped on the V1 dispatch arm.
+        let idx_dir = ds
+            .indice_files_dir(&meta)
+            .unwrap()
+            .join(meta.uuid.to_string());
+        let mut files = Vec::new();
+        for name in [INDEX_FILE_NAME, INDEX_AUXILIARY_FILE_NAME] {
+            let p = idx_dir.clone().join(name);
+            if let Ok(stat) = ds.table_state.object_store.stat(&p).await {
+                files.push(IndexFile {
+                    path: name.to_string(),
+                    size_bytes: stat.size,
+                    file_metadata_size_bytes: None,
+                });
+            }
+        }
+        meta.files = Some(files);
+        let opened = ds
+            .open_vector_index_from_metadata(col, &meta, &NoOpMetricsCollector)
+            .await;
+        if expect_pre_025_unsupported {
+            assert!(
+                matches!(opened, Err(crate::Error::NotSupported { .. })),
+                "pre-0.25 fixture {fixture} must reach NotSupported (not VersionConflict), got {:?}",
+                opened.err()
+            );
+        } else {
+            assert!(
+                opened.is_ok(),
+                "legacy fixture {fixture} failed to open: {:?}",
+                opened.err()
+            );
+        }
+
+        // Also open with block_size = 16 (< FOOTER_LEN = 40) to verify footer-length clamping.
+        let ds_small_block = DatasetBuilder::from_uri(test_dir.path_str())
+            .with_block_size(16)
+            .load()
+            .await
+            .unwrap();
+        let opened_small = ds_small_block
+            .open_vector_index_from_metadata(col, &meta, &NoOpMetricsCollector)
+            .await;
+        if expect_pre_025_unsupported {
+            assert!(
+                matches!(opened_small, Err(crate::Error::NotSupported { .. })),
+                "pre-0.25 fixture {fixture} with block_size=16 must reach NotSupported, got {:?}",
+                opened_small.err()
+            );
+        } else {
+            assert!(
+                opened_small.is_ok(),
+                "legacy fixture {fixture} with block_size=16 failed: {:?}",
+                opened_small.err()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_opt_b_named_branch_recreation_checks_branch_existence() {
+    let test_dir = TempStrDir::default();
+    let test_uri = test_dir.as_str();
+    let (mut main_ds, _) = generate_test_dataset::<Float32Type>(test_uri, 0.0..1.0).await;
+    let branch_ds = main_ds.create_branch("feature", 1u64, None).await.unwrap();
+    let branch_uri = branch_ds.uri().to_string();
+
+    let session = Arc::new(crate::session::Session::new(0, 0, Default::default()));
+    let opened = crate::DatasetBuilder::from_uri(&branch_uri)
+        .with_session(session)
+        .load()
+        .await
+        .unwrap();
+
+    // Delete and recreate branch "feature" -> incarnation changes.
+    main_ds.delete_branch("feature").await.unwrap();
+    let _recreated = main_ds.create_branch("feature", 1u64, None).await.unwrap();
+
+    let err = opened.load_indices().await.unwrap_err();
+    assert!(
+        matches!(err, crate::Error::RefNotFound { .. }),
+        "deleted+recreated branch must fail ensure_branch_exists, got {err:?}"
+    );
+}
+
+#[rstest]
+#[case::retained_cache_hit(true)]
+#[case::listing_cache_hit(false)]
+#[tokio::test]
+async fn test_named_branch_recreation_rejects_warm_index_metadata_cache(
+    #[case] keep_retained: bool,
+) {
+    let test_dir = TempStrDir::default();
+    let mut main_ds = gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .into_dataset(
+            test_dir.as_str(),
+            FragmentCount::from(1),
+            FragmentRowCount::from(16),
+        )
+        .await
+        .unwrap();
+    main_ds
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            Some("id_idx".into()),
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let version = main_ds.version().version;
+    let branch_ds = main_ds
+        .create_branch("feature", version, None)
+        .await
+        .unwrap();
+    let branch_uri = branch_ds.uri().to_string();
+
+    let session = Arc::new(Session::default());
+    let mut opened = DatasetBuilder::from_uri(&branch_uri)
+        .with_session(session)
+        .load()
+        .await
+        .unwrap();
+
+    // Warm both the snapshot-retained listing and the shared index metadata cache.
+    let warmed = opened
+        .table_view()
+        .to_table()
+        .load_index_metadata()
+        .await
+        .unwrap();
+    assert!(warmed.iter().any(|idx| idx.name == "id_idx"));
+
+    if !keep_retained {
+        opened.table_state.clear_loaded_index_metadata();
+    }
+
+    // Delete and recreate branch "feature" -> incarnation changes.
+    main_ds.delete_branch("feature").await.unwrap();
+    let _recreated = main_ds
+        .create_branch("feature", version, None)
+        .await
+        .unwrap();
+
+    let err = opened
+        .table_view()
+        .to_table()
+        .load_index_metadata()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::Error::RefNotFound { .. }),
+        "deleted+recreated branch must fail ensure_branch_exists on warm cache, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("branch feature"),
+        "unexpected error message: {err}"
+    );
+
+    let err = opened
+        .index_scan_statistics_many(
+            &["id_idx".to_string()],
+            IndexScanStatisticsOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::Error::RefNotFound { .. }),
+        "index_scan_statistics_many must fail ensure_branch_exists on warm cache, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_opt_c2_merge_existing_index_segments_persists_both_metadata_size_hints() {
+    use arrow_array::FixedSizeListArray;
+    use lance_arrow::FixedSizeListArrayExt;
+
+    let tmp_dir = TempStrDir::default();
+    let uri = tmp_dir.as_str();
+    let mut dataset = gen_batch()
+        .col("vector", array::rand_vec::<Float32Type>(16.into()))
+        .into_dataset(uri, FragmentCount::from(2), FragmentRowCount::from(64))
+        .await
+        .unwrap();
+
+    let centroids = FixedSizeListArray::try_new_from_values(
+        arrow_array::Float32Array::from(vec![0.0f32; 32]),
+        16,
+    )
+    .unwrap();
+    let params = VectorIndexParams::with_ivf_flat_params(
+        DistanceType::L2,
+        IvfBuildParams::try_with_centroids(2, Arc::new(centroids)).unwrap(),
+    );
+    let seg0 = dataset
+        .create_index_builder(&["vector"], IndexType::Vector, &params)
+        .name("vector_idx".to_string())
+        .fragments(vec![0])
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    let seg1 = dataset
+        .create_index_builder(&["vector"], IndexType::Vector, &params)
+        .name("vector_idx".to_string())
+        .fragments(vec![1])
+        .execute_uncommitted()
+        .await
+        .unwrap();
+
+    let merged = dataset
+        .merge_existing_index_segments(vec![seg0, seg1])
+        .await
+        .unwrap();
+    let meta_sizes = merged.file_metadata_size_map();
+    let file_sizes = merged.file_size_map();
+    assert!(
+        meta_sizes.contains_key(INDEX_FILE_NAME),
+        "merged index.idx must persist file_metadata_size_bytes"
+    );
+    assert!(
+        meta_sizes.contains_key(INDEX_AUXILIARY_FILE_NAME),
+        "merged auxiliary.idx must persist file_metadata_size_bytes"
+    );
+    assert!(meta_sizes[INDEX_FILE_NAME] <= file_sizes[INDEX_FILE_NAME]);
+    assert!(meta_sizes[INDEX_AUXILIARY_FILE_NAME] <= file_sizes[INDEX_AUXILIARY_FILE_NAME]);
+
+    dataset
+        .commit_existing_index_segments("vector_idx", "vector", vec![merged.clone()])
+        .await
+        .unwrap();
+    let committed = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    assert_eq!(committed.len(), 1);
+    assert_eq!(committed[0].file_size_map(), merged.file_size_map());
+    assert_eq!(
+        committed[0].file_metadata_size_map(),
+        merged.file_metadata_size_map()
+    );
+}
+
+#[tokio::test]
+async fn test_reconfigure_base_store_params_rebinds_live_vector_index() {
+    let base_dir = TempStrDir::default();
+    let target_dir = TempStrDir::default();
+    let mut source = gen_batch()
+        .col("vector", array::rand_vec::<Float32Type>(32.into()))
+        .into_dataset(
+            base_dir.as_str(),
+            FragmentCount::from(2),
+            FragmentRowCount::from(32),
+        )
+        .await
+        .unwrap();
+    source
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vector_idx".into()),
+            &VectorIndexParams::ivf_flat(2, DistanceType::L2),
+            false,
+        )
+        .await
+        .unwrap();
+    let base_uri = source.uri().to_string();
+    let cloned = source
+        .shallow_clone(target_dir.as_str(), source.version().version, None)
+        .await
+        .unwrap();
+
+    let tracker_a = Arc::new(IOTracker::default());
+    let tracker_b = Arc::new(IOTracker::default());
+    let params_with_wrapper = |tracker: &Arc<IOTracker>| ObjectStoreParams {
+        object_store_wrapper: Some(tracker.clone() as Arc<dyn WrappingObjectStore>),
+        ..Default::default()
+    };
+
+    let original = cloned
+        .reconfigure(DatasetRuntimeConfig {
+            base_store_params: HashMap::from([(base_uri.clone(), params_with_wrapper(&tracker_a))]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let indices = original.load_indices_by_name("vector_idx").await.unwrap();
+    assert_eq!(indices.len(), 1);
+    let meta = &indices[0];
+    assert!(
+        meta.base_id.is_some(),
+        "shallow-cloned vector index must reference the source base"
+    );
+
+    // Open the vector index through tracker_a, populating opened_vector_indices.
+    let h1 = original
+        .open_vector_index_for_query("vector", &meta.uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let _ = tracker_a.incremental_stats();
+    let _ = tracker_b.incremental_stats();
+
+    let reconfigured = original
+        .reconfigure(DatasetRuntimeConfig {
+            base_store_params: HashMap::from([(base_uri, params_with_wrapper(&tracker_b))]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let h2 = reconfigured
+        .open_vector_index_for_query("vector", &meta.uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert!(
+        !Arc::ptr_eq(&h1, &h2),
+        "reconfigure with updated base_store_params must not reuse live vector index bound to old base store"
+    );
+
+    // Verify reads through the reconfigured handle use tracker_b, not tracker_a.
+    let query = arrow_array::Float32Array::from(vec![0.0f32; 32]);
+    let _ = reconfigured
+        .scan()
+        .nearest("vector", &query, 5)
+        .unwrap()
+        .nprobes(2)
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        tracker_a.incremental_stats().read_iops,
+        0,
+        "reconfigured handle must not read vector index through old base store wrapper"
+    );
+    assert!(
+        tracker_b.incremental_stats().read_iops > 0,
+        "reconfigured handle must read vector index through new base store wrapper"
     );
 }

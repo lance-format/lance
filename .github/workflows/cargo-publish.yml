@@ -32,8 +32,8 @@ jobs:
     timeout-minutes: 60
     env:
       # Need up-to-date compilers for kernels
-      CC: clang-18
-      CXX: clang++-18
+      CC: clang
+      CXX: clang++
     defaults:
       run:
         working-directory: .

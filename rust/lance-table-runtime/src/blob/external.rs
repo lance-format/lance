@@ -4,9 +4,9 @@
 use std::{collections::HashSet, sync::Arc};
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::UInt64Type;
-use arrow_array::{Array, ArrayRef, RecordBatch};
-use arrow_buffer::ArrowNativeType;
+use arrow_array::types::{UInt8Type, UInt32Type, UInt64Type};
+use arrow_array::{Array, ArrayRef, GenericListArray, OffsetSizeTrait, RecordBatch};
+use arrow_buffer::{BooleanBufferBuilder, NullBuffer};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField};
 use lance_arrow::FieldExt;
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry, uri_to_url};
@@ -16,7 +16,7 @@ use url::Url;
 
 use crate::blob::{blob_v2_shape_error, validate_prepared_blob_array};
 use crate::session::UnregisteredExternalBlobPolicy;
-use lance_core::datatypes::BlobV2Layout;
+use lance_core::datatypes::{BlobKind, BlobV2Layout};
 use lance_core::{Error, Result};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +38,7 @@ pub struct ExternalBaseCandidate {
 pub struct ExternalBaseResolver {
     candidates: Vec<ExternalBaseCandidate>,
     pub(crate) registered_base_ids: RoaringBitmap,
+    pub(crate) nested_managed_bases: std::collections::HashMap<u32, String>,
     pub(crate) unregistered_external_blob_policy: UnregisteredExternalBlobPolicy,
     store_registry: Arc<ObjectStoreRegistry>,
 }
@@ -48,11 +49,16 @@ impl ExternalBaseResolver {
         store_registry: Arc<ObjectStoreRegistry>,
     ) -> Self {
         Self {
+            nested_managed_bases: Default::default(),
             registered_base_ids: candidates.iter().map(|base| base.base_id).collect(),
             candidates,
             store_registry,
             unregistered_external_blob_policy: UnregisteredExternalBlobPolicy::Allow,
         }
+    }
+
+    pub(super) fn is_dataset_root(&self, id: u32) -> bool {
+        !self.candidates.iter().any(|base| base.base_id == id)
     }
 
     pub(super) async fn resolve_external_uri(
@@ -127,12 +133,41 @@ pub(super) fn arrow_field_contains_blob_v2(field: &ArrowField) -> bool {
     }
 }
 
+/// The items of `list` that belong to a live, non-null row; items outside
+/// every such row's offsets are dead. `None` means every item is live.
+#[doc(hidden)]
+pub fn live_list_items<O: OffsetSizeTrait>(
+    list: &GenericListArray<O>,
+    live: Option<&NullBuffer>,
+) -> Option<NullBuffer> {
+    let rows = NullBuffer::union(live, list.nulls());
+    let offsets = list.offsets();
+    let items = list.values().len();
+    let first = offsets[0].as_usize();
+    let last = offsets[offsets.len() - 1].as_usize();
+    if rows.is_none() && first == 0 && last == items {
+        return None;
+    }
+    let mut builder = BooleanBufferBuilder::new(items);
+    builder.append_n(first, false);
+    for (row, bounds) in offsets.windows(2).enumerate() {
+        let row_live = match &rows {
+            Some(rows) => rows.is_valid(row),
+            None => true,
+        };
+        builder.append_n(bounds[1].as_usize() - bounds[0].as_usize(), row_live);
+    }
+    builder.append_n(items - last, false);
+    Some(NullBuffer::new(builder.finish()))
+}
+
 pub(super) fn collect_external_blob_uris(
     field: &ArrowField,
     array: &ArrayRef,
     selected_rows: &[bool],
     field_path: &str,
     external_uris: &mut Vec<(String, String)>,
+    mut unregistered_prepared: Option<&mut Vec<(String, String)>>,
 ) -> Result<()> {
     if !arrow_field_contains_blob_v2(field) {
         return Ok(());
@@ -151,6 +186,31 @@ pub(super) fn collect_external_blob_uris(
         match BlobV2Layout::classify(struct_array.fields()) {
             Some(BlobV2Layout::Prepared) => {
                 validate_prepared_blob_array(field, array)?;
+                if let Some(unregistered) = unregistered_prepared.as_deref_mut() {
+                    let kinds = struct_array
+                        .column_by_name("kind")
+                        .expect("validated prepared Blob has kind")
+                        .as_primitive::<UInt8Type>();
+                    let blob_ids = struct_array
+                        .column_by_name("blob_id")
+                        .expect("validated prepared Blob has blob_id")
+                        .as_primitive::<UInt32Type>();
+                    let uris = struct_array
+                        .column_by_name("uri")
+                        .expect("validated prepared Blob has uri")
+                        .as_string::<i32>();
+                    for (row_idx, is_selected) in selected_rows.iter().copied().enumerate() {
+                        if !is_selected || struct_array.is_null(row_idx) {
+                            continue;
+                        }
+                        if kinds.value(row_idx) == BlobKind::External as u8
+                            && blob_ids.value(row_idx) == 0
+                        {
+                            unregistered
+                                .push((field_path.to_string(), uris.value(row_idx).to_string()));
+                        }
+                    }
+                }
                 return Ok(());
             }
             Some(BlobV2Layout::Logical) => {}
@@ -181,19 +241,19 @@ pub(super) fn collect_external_blob_uris(
             }
             let has_data = data_column.is_valid(row_idx);
             let has_uri = uri_column.is_valid(row_idx);
-            let has_position = position_column
-                .as_ref()
-                .is_some_and(|column| column.is_valid(row_idx));
-            let has_size = size_column
-                .as_ref()
-                .is_some_and(|column| column.is_valid(row_idx));
-            if has_position != has_size {
+            let position = position_column
+                .filter(|column| column.is_valid(row_idx))
+                .map(|column| column.value(row_idx));
+            let size = size_column
+                .filter(|column| column.is_valid(row_idx))
+                .map(|column| column.value(row_idx));
+            if position.is_some() != size.is_some() {
                 return Err(Error::invalid_input(format!(
                     "Blob v2 field '{}' row {row_idx} must set both `position` and `size`, or neither",
                     field_path
                 )));
             }
-            if has_position && !has_uri {
+            if position.is_some() && !has_uri {
                 return Err(Error::invalid_input(format!(
                     "Blob v2 field '{}' row {row_idx} sets `position` and `size` but `uri` is null",
                     field_path
@@ -205,15 +265,17 @@ pub(super) fn collect_external_blob_uris(
                     field_path
                 )));
             }
-            if has_size
-                && size_column
-                    .as_ref()
-                    .is_some_and(|column| column.value(row_idx) == 0)
-            {
-                return Err(Error::invalid_input(format!(
-                    "Blob v2 field '{}' row {row_idx} external range `size` must be greater than zero",
-                    field_path
-                )));
+            if let (Some(position), Some(size)) = (position, size) {
+                if size == 0 {
+                    return Err(Error::invalid_input(format!(
+                        "Blob v2 field '{field_path}' row {row_idx} external range `size` must be greater than zero"
+                    )));
+                }
+                if position.checked_add(size).is_none() {
+                    return Err(Error::invalid_input(format!(
+                        "Blob v2 field '{field_path}' row {row_idx} external range overflows u64: position={position}, size={size}"
+                    )));
+                }
             }
             if has_uri {
                 external_uris.push((
@@ -242,19 +304,16 @@ pub(super) fn collect_external_blob_uris(
                     &child_selection,
                     &child_path,
                     external_uris,
+                    unregistered_prepared.as_deref_mut(),
                 )?;
             }
         }
         ArrowDataType::List(child) => {
             let list_array = array.as_list::<i32>();
-            let mut child_selection = vec![false; list_array.values().len()];
-            for (row_idx, is_selected) in selected_rows.iter().copied().enumerate() {
-                if is_selected && list_array.is_valid(row_idx) {
-                    let start = list_array.value_offsets()[row_idx].as_usize();
-                    let end = list_array.value_offsets()[row_idx + 1].as_usize();
-                    child_selection[start..end].fill(true);
-                }
-            }
+            let child_selection =
+                live_list_items(list_array, Some(&NullBuffer::from(selected_rows)))
+                    .map(|live| live.iter().collect::<Vec<_>>())
+                    .unwrap_or_else(|| vec![true; list_array.values().len()]);
             let child_path = format!("{}.{}", field_path, child.name());
             collect_external_blob_uris(
                 child,
@@ -262,18 +321,15 @@ pub(super) fn collect_external_blob_uris(
                 &child_selection,
                 &child_path,
                 external_uris,
+                unregistered_prepared,
             )?;
         }
         ArrowDataType::LargeList(child) => {
             let list_array = array.as_list::<i64>();
-            let mut child_selection = vec![false; list_array.values().len()];
-            for (row_idx, is_selected) in selected_rows.iter().copied().enumerate() {
-                if is_selected && list_array.is_valid(row_idx) {
-                    let start = list_array.value_offsets()[row_idx].as_usize();
-                    let end = list_array.value_offsets()[row_idx + 1].as_usize();
-                    child_selection[start..end].fill(true);
-                }
-            }
+            let child_selection =
+                live_list_items(list_array, Some(&NullBuffer::from(selected_rows)))
+                    .map(|live| live.iter().collect::<Vec<_>>())
+                    .unwrap_or_else(|| vec![true; list_array.values().len()]);
             let child_path = format!("{}.{}", field_path, child.name());
             collect_external_blob_uris(
                 child,
@@ -281,6 +337,7 @@ pub(super) fn collect_external_blob_uris(
                 &child_selection,
                 &child_path,
                 external_uris,
+                unregistered_prepared,
             )?;
         }
         _ => {}
@@ -299,22 +356,71 @@ pub async fn validate_external_blob_references(
     batch: &RecordBatch,
     selected_rows: &[bool],
 ) -> Result<()> {
+    let updated_rows = vec![selected_rows; batch.num_columns()];
+    validate_updated_external_blob_references(resolver, batch, &updated_rows).await
+}
+
+/// Like [`validate_external_blob_references`], but selects the rows to validate per column.
+///
+/// `updated_rows` holds one row selection per column of `batch`. Update paths use it to skip the
+/// rows that keep an existing reference because the incoming value is null: that reference was
+/// admitted by an earlier write and must not be validated as a replacement.
+#[doc(hidden)]
+pub async fn validate_updated_external_blob_references(
+    resolver: &ExternalBaseResolver,
+    batch: &RecordBatch,
+    updated_rows: &[&[bool]],
+) -> Result<()> {
+    if updated_rows.len() != batch.num_columns() {
+        return Err(Error::internal(format!(
+            "Blob validation got {} column row selections for {} columns",
+            updated_rows.len(),
+            batch.num_columns()
+        )));
+    }
     let mut external_uris = Vec::new();
-    for (field, array) in batch.schema().fields().iter().zip(batch.columns()) {
+    let mut unregistered_prepared = Vec::new();
+    for ((field, array), selected_rows) in batch
+        .schema()
+        .fields()
+        .iter()
+        .zip(batch.columns())
+        .zip(updated_rows)
+    {
         collect_external_blob_uris(
             field,
             array,
             selected_rows,
             field.name(),
             &mut external_uris,
+            Some(&mut unregistered_prepared),
         )?;
+    }
+
+    if let Some((field_path, uri)) = unregistered_prepared.into_iter().next() {
+        return Err(Error::invalid_input(format!(
+            "External blob URI '{}' in field '{}' has base_id=0 (outside registered external bases)",
+            uri, field_path
+        )));
     }
 
     let mut validated_uris = HashSet::new();
     for (field_path, uri) in external_uris {
-        if validated_uris.insert(uri.clone())
-            && resolver.resolve_external_uri(&uri).await?.is_none()
-        {
+        if !validated_uris.insert(uri.clone()) {
+            continue;
+        }
+        let resolved = resolver
+            .resolve_external_uri(&uri)
+            .await
+            .map_err(|error| match error {
+                // Resolver input errors, such as an unknown scheme, do not name the URI.
+                Error::InvalidInput { .. } => Error::invalid_input(format!(
+                    "External blob URI '{}' in field '{}' cannot be resolved: {}",
+                    uri, field_path, error
+                )),
+                error => error,
+            })?;
+        if resolved.is_none() {
             return Err(Error::invalid_input(format!(
                 "External blob URI '{}' in field '{}' is outside registered external bases (dataset root is not allowed)",
                 uri, field_path
@@ -343,25 +449,28 @@ mod tests {
     use lance_table::format::BasePath;
 
     use super::*;
+    use arrow_array::Int32Array;
     use arrow_array::types::{UInt8Type, UInt32Type};
+    use arrow_buffer::{OffsetBuffer, ScalarBuffer};
     use arrow_schema::Schema;
-    use async_trait::async_trait;
     use lance_core::{
         ROW_ADDR,
         datatypes::{BlobHandling, BlobKind, OnMissing, Projection},
         utils::tempfile::TempDir,
     };
+    use lance_derive::async_trait;
     use lance_file::version::LanceFileVersion;
     use lance_io::object_store::ObjectStoreProvider;
     #[cfg(feature = "azure")]
     use lance_io::object_store::StorageOptionsAccessor;
+    use lance_io::read_budget::{QueryId, ReadMemoryBudget};
     use rstest::rstest;
 
     use crate::blob::{
         BlobArrayBuilder, BlobMaterializationContext, blob_field,
         materialize_blob_v2_binary_batch_with_admission,
     };
-    use crate::{InsertBuilder, WriteParams};
+    use crate::{InsertBuilder, TableBuilder, WriteParams};
 
     #[derive(Debug)]
     struct ReferenceProbeProvider;
@@ -573,6 +682,11 @@ mod tests {
             assert_eq!(desc.column(4).as_string::<i32>().value(0), expected_uri);
         }
 
+        let table = TableBuilder::from_uri(table.uri())
+            .with_allow_external_blob_outside_bases(true)
+            .load()
+            .await
+            .unwrap();
         let output_schema = Projection::empty(Arc::new(table.schema().clone()))
             .union_columns(["blob"], OnMissing::Error)
             .unwrap()
@@ -581,15 +695,20 @@ mod tests {
         let descriptor_bytes =
             u64::try_from(descriptor_batch.get_array_memory_size()).unwrap_or(u64::MAX);
         let context = BlobMaterializationContext::new(None, Some(1));
+        let read_budget = Arc::new(ReadMemoryBudget::new(1 << 30));
+        let payloads = read_budget.reader(QueryId::unique()).admission();
         let materialized = materialize_blob_v2_binary_batch_with_admission(
             &table,
             &output_schema,
             descriptor_batch,
             &context,
-            context.admission(),
+            context.admission(Some(payloads)),
         )
         .await
         .unwrap();
+        let payload_bytes = b"outside".len() as u64 + 2 * std::mem::size_of::<i64>() as u64;
+        // The caller charges the input batch; the read budget takes only payloads.
+        assert_eq!(read_budget.reserved_bytes(), payload_bytes);
         let reserved = context
             .budget
             .as_ref()
@@ -598,10 +717,7 @@ mod tests {
             .lock()
             .unwrap()
             .reserved;
-        assert_eq!(
-            reserved,
-            descriptor_bytes + b"outside".len() as u64 + 2 * std::mem::size_of::<i64>() as u64
-        );
+        assert_eq!(reserved, descriptor_bytes + payload_bytes);
         assert_eq!(
             materialized
                 .batch()
@@ -623,6 +739,7 @@ mod tests {
                 .reserved,
             0
         );
+        assert_eq!(read_budget.reserved_bytes(), 0);
 
         let blobs = table.take_blobs_by_indices(&[0], "blob").await.unwrap();
         assert_eq!(blobs.len(), 1);
@@ -630,5 +747,42 @@ mod tests {
             blobs[0].as_ref().unwrap().read().await.unwrap().as_ref(),
             b"outside"
         );
+    }
+
+    fn assert_live_list_items<O: OffsetSizeTrait>() {
+        let item = Arc::new(ArrowField::new("item", ArrowDataType::Int32, true));
+        let offsets = [0, 2, 4, 5, 7].map(O::usize_as).to_vec();
+        // Row 1 is null but keeps the non-empty range [2, 4).
+        let list = GenericListArray::<O>::new(
+            item,
+            OffsetBuffer::new(ScalarBuffer::from(offsets)),
+            Arc::new(Int32Array::from_iter_values(0..7)),
+            Some(NullBuffer::from(vec![true, false, true, true])),
+        );
+        let live = |nulls: Option<NullBuffer>| nulls.map(|nulls| nulls.iter().collect::<Vec<_>>());
+
+        assert_eq!(
+            live(live_list_items(&list, None)),
+            Some(vec![true, true, false, false, true, true, true])
+        );
+
+        // The slice keeps rows 1 and 2, so only the items of row 2 stay live.
+        let sliced = list.slice(1, 2);
+        assert_eq!(
+            live(live_list_items(&sliced, None)),
+            Some(vec![false, false, false, false, true, false, false])
+        );
+
+        let parent = NullBuffer::from(vec![true, true, false, true]);
+        assert_eq!(
+            live(live_list_items(&list, Some(&parent))),
+            Some(vec![true, true, false, false, false, true, true])
+        );
+    }
+
+    #[test]
+    fn test_live_list_items_marks_only_items_of_live_rows() {
+        assert_live_list_items::<i32>();
+        assert_live_list_items::<i64>();
     }
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow::array::as_struct_array;
@@ -12,8 +13,9 @@ use arrow_array::{
 use arrow_ord::sort::sort_to_indices;
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use arrow_select::take::take;
+use byteorder::{ByteOrder, LittleEndian};
 use futures::TryStreamExt;
-use lance_file::version::LanceFileVersion;
+use lance_file::{reader::FOOTER_LEN, version::LanceFileVersion};
 use lance_table::format::WriterVersion;
 
 use crate::Dataset;
@@ -23,6 +25,12 @@ use crate::dataset::write::WriteParams;
 // Used to validate that futures returned are Send.
 pub(super) fn require_send<T: Send>(t: T) -> T {
     t
+}
+
+/// Locate the column metadata in a test file independently of the reader.
+pub(super) fn column_metadata_region(file: &[u8]) -> Range<u64> {
+    let footer = &file[file.len() - FOOTER_LEN..];
+    LittleEndian::read_u64(footer)..LittleEndian::read_u64(&footer[8..])
 }
 
 pub(super) async fn create_file(

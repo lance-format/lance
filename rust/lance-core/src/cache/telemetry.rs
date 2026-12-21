@@ -706,6 +706,7 @@ struct BackendMetricKeys {
     size_removed_bytes: Key,
     rejection_disabled: Key,
     rejection_lost_placeholder: Key,
+    rejection_oversized: Key,
     bypass_disabled: Key,
 }
 
@@ -731,6 +732,13 @@ impl BackendMetricKeys {
                 vec![
                     Label::new("backend", kind.as_str()),
                     Label::new("reason", "lost_placeholder"),
+                ],
+            ),
+            rejection_oversized: Key::from_parts(
+                METRIC_WRITE_REJECTIONS,
+                vec![
+                    Label::new("backend", kind.as_str()),
+                    Label::new("reason", "oversized"),
                 ],
             ),
             bypass_disabled: Key::from_parts(
@@ -809,6 +817,7 @@ pub(crate) fn rejection(kind: CacheBackendKind, reason: &'static str) {
     let key = match reason {
         "disabled" => &keys.rejection_disabled,
         "lost_placeholder" => &keys.rejection_lost_placeholder,
+        "oversized" => &keys.rejection_oversized,
         _ => unreachable!("cache backend rejection reason"),
     };
     metrics::with_recorder(|recorder| recorder.register_counter(key, &METADATA).increment(1));
@@ -840,8 +849,8 @@ mod tests {
     use std::pin::Pin;
     use std::sync::Arc;
 
-    use async_trait::async_trait;
     use futures::Future;
+    use lance_derive::async_trait;
     use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 
     use super::*;

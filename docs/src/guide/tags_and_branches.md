@@ -105,6 +105,34 @@ On Linux, a restricted process may be unable to identify the filesystem of an op
     To remove a version that has been tagged, you must first `LanceDataset.tags.delete()`
     the associated tag. 
 
+### Publish a validated snapshot
+
+`update` retains the old metadata. A later `replace_metadata` by name could
+apply the validation result to a different release. Use `publish` to replace the
+target and all metadata together if the observed tag is still current.
+
+```python
+release = ds.tags.observe("prod")
+try:
+    target = ds.checkout_version(("candidate", 2))
+    if validate(target):
+        release.publish(target, metadata={"qa": "passed", "run": "r17"})
+finally:
+    release.close()
+```
+
+Keep the checkout unchanged throughout validation and publication. An empty
+map clears all metadata. Lance rereads the committed manifest and checks the
+branch generation before writing the tag. After a conflict, observe the tag
+again and reconsider the release. If the response is lost, first read the tag
+to see whether publication succeeded.
+
+This requires a native write-once manifest with a transaction and timestamp.
+The same storage limits as `observe` apply. Use native memory, supported local
+Unix filesystems with Lance coordination, or native GCS or Azure with the
+default HTTP transport. Cloud writes must fit a single PUT. Coordinate cleanup
+and table deletion separately while validating and publishing a version.
+
 ## Branches
 
 Branches manage parallel lines of dataset evolution. You can create a branch from an existing version or tag, read and write to it independently, and checkout different branches. You can `create`, `delete`, `list`, and `checkout` branches.
@@ -220,6 +248,23 @@ The `reference` parameter works the same as for Tags (see above).
     List<Branch> branches = ds.branches().list();
     ```
 
+### Replace branch metadata
+
+Use `ds.branches.replace_metadata(branch, metadata)` in Python or
+`ds.branches().replaceMetadata(branch, metadata)` in Java to replace the branch's
+metadata map.
+
+With the native GCS or Azure backend and the default HTTP transport, Lance uses
+a conditional single PUT to replace the branch reference. The entire serialized
+reference, including its metadata, must fit within 5 MiB by default. Set
+`LANCE_INITIAL_UPLOAD_SIZE` in bytes before starting the process to configure the
+threshold.
+
+If the reference exceeds the threshold, Python raises `NotImplementedError` and
+Java throws `UnsupportedOperationException`. The message includes the threshold
+in bytes. Retry with smaller metadata, or store large values separately and keep
+references to them in the metadata map.
+
 ### Delete a branch
 
 === "Python"
@@ -253,8 +298,77 @@ The `reference` parameter works the same as for Tags (see above).
 
 If a local branch deletion reports a path conflict and the branch is still listed, resolve the conflicting path and retry the delete. If cleanup failed after Lance removed the branch reference, ordinary deletion reports that the branch does not exist. To finish cleanup from Rust, resolve the conflict, coordinate with other writers to keep the name unused, verify that the branch is still absent, then call `Dataset::force_delete_branch`.
 
+When a tag write and branch deletion overlap, one or both operations can report a
+conflict. Read the branch and tags again before retrying. This also applies to
+forced deletion, reserving a child from the source branch, completing a
+reservation, and creating branches under a shared top-level directory during
+recursive cleanup. A conflict during cleanup can occur after the branch
+reference was removed. After resolving the conflict, check whether the branch
+still exists before retrying cleanup.
+
+Writers coordinate through temporary objects under `_refs/intents/`. They need
+permission to write, list and delete these objects. This requires strongly
+consistent reads and listings and clients that all follow the protocol. Coordinate
+writers externally when using older clients, storage with delayed visibility,
+or different names for the same physical branch.
+
+An interrupted request or a failed cleanup can leave an operation record behind.
+The conflict reports its path. Records do not expire because a delayed request
+could still complete. Before removing a record manually, stop writers, confirm
+that no requests can still take effect, and check the branch reference, tags and
+version files to determine what completed. Remove only the confirmed abandoned
+record. If you cannot establish the outcome, keep the record and investigate.
+
 !!! note
 
-    Branches hold references to data files. Lance ensures that cleanup does not delete files still referenced by any branch.
+    When cleaning a parent branch, Lance retains files needed by descendant
+    branches in the same dataset root. This protection does not discover shallow
+    clones at separate dataset URIs.
 
     Delete unused branches to allow their referenced files to be cleaned up by `cleanup_old_versions()`.
+
+## Shallow clones and cleanup
+
+!!! warning
+
+    A shallow clone shares its source's data files. The source does not track
+    external clones, so running `cleanup_old_versions()` on the source can delete
+    files the clone still needs. The clone's next read of those files then fails
+    with a not-found error. The same limitation applies to automatic cleanup.
+
+Prefer a [branch](#branches) when both lines of work can share a dataset root.
+For a shallow clone at a separate URI, create a tag on the source **before**
+cloning and retain that tag for as long as the clone needs the shared files:
+
+```python
+import lance
+
+source = lance.dataset("./source.lance")
+source.tags.create("clone-snapshot", (None, source.version))
+clone = source.shallow_clone("./clone.lance", "clone-snapshot")
+
+# Keep tagged snapshots while cleaning other old versions on the source.
+source.cleanup_old_versions(error_if_tagged_old_versions=False)
+```
+
+Coordinate tag creation and cloning with source cleanup: a tag cannot recover
+files that cleanup has already removed or selected for deletion. For a named
+source branch, tag its explicit `(branch_name, version)` reference instead.
+`error_if_tagged_old_versions=False` skips tagged versions; it does not authorize
+deleting them. Its default, `True`, stops cleanup if a tagged version would
+otherwise qualify for removal.
+
+Do not move or delete the source tag while the clone still depends on it. A tag
+in the clone protects only the clone's own history; it does not protect files
+on the source. If the source itself shares files with another dataset, retain
+the corresponding tags on every dataset that owns shared files as well.
+The source data must remain available: tags do not protect against deleting
+the source storage or forcibly deleting a source branch.
+
+After deleting the clone, or replacing it with an independent copy made with
+`deep_clone()`, release the tag so source cleanup can reclaim the files:
+
+```python
+# Only after no clone needs this snapshot's shared files.
+source.tags.delete("clone-snapshot")
+```

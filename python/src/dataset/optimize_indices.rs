@@ -10,7 +10,11 @@ use lance::index::optimize::{
     commit_optimize_indices, plan_optimize_indices,
 };
 use lance_index::optimize::OptimizeOptions;
+use pyo3::exceptions::PyTypeError;
+use pyo3::types::PyString;
 use serde::{Serialize, de::DeserializeOwned};
+
+use crate::indices::parse_index_segment_ids;
 
 use super::optimize::unwrap_dataset;
 use super::*;
@@ -23,6 +27,8 @@ pub(crate) fn optimize_options(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<O
     let Some(kwargs) = kwargs else {
         return Ok(options);
     };
+    let mut transaction_properties: Option<HashMap<String, String>> = None;
+    let mut commit_message: Option<String> = None;
     for (key, value) in kwargs.iter() {
         let key: String = key.extract()?;
         match key.as_str() {
@@ -50,6 +56,18 @@ pub(crate) fn optimize_options(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<O
             "max_rows_to_consolidate" => {
                 options.max_rows_to_consolidate = value.extract()?;
             }
+            "max_rows_to_upgrade" => {
+                options.max_rows_to_upgrade = value.extract()?;
+            }
+            "segments_to_consolidate" => {
+                options.segments_to_consolidate = parse_segments_to_consolidate(&value)?;
+            }
+            "transaction_properties" => {
+                transaction_properties = value.extract()?;
+            }
+            "commit_message" => {
+                commit_message = value.extract()?;
+            }
             _ => {
                 return Err(PyValueError::new_err(format!(
                     "Invalid optimize_indices option: {key}"
@@ -57,7 +75,51 @@ pub(crate) fn optimize_options(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<O
             }
         }
     }
+    if transaction_properties.is_some() || commit_message.is_some() {
+        let mut props = transaction_properties.unwrap_or_default();
+        if let Some(message) = commit_message {
+            props.insert(LANCE_COMMIT_MESSAGE_KEY.to_string(), message);
+        }
+        options.transaction_properties = Some(Arc::new(props));
+    }
     Ok(options)
+}
+
+/// `None` leaves the selection unset. A lone id is refused: a string iterates
+/// as characters, and the scan APIs take an iterable of `str` or `uuid.UUID`.
+fn parse_segments_to_consolidate(segments: &Bound<'_, PyAny>) -> PyResult<Option<Vec<Uuid>>> {
+    if segments.is_none() {
+        return Ok(None);
+    }
+    let not_iterable = || {
+        PyTypeError::new_err(
+            "segments_to_consolidate must be an iterable of str or uuid.UUID, \
+             not a single value",
+        )
+    };
+    if segments.is_instance_of::<PyString>() {
+        return Err(not_iterable());
+    }
+    let ids = segments
+        .try_iter()
+        .map_err(|_| not_iterable())?
+        .map(|item| {
+            let item = item?;
+            // The scan APIs take str or uuid.UUID; refuse anything else
+            // rather than stringify it into an invalid uuid.
+            if !item.is_instance_of::<PyString>()
+                && !item.is_instance(&item.py().import("uuid")?.getattr("UUID")?)?
+            {
+                return Err(PyTypeError::new_err(format!(
+                    "segments_to_consolidate must be an iterable of str or uuid.UUID. \
+                     Got {} instead.",
+                    item.get_type().name()?
+                )));
+            }
+            Ok(item.str()?.to_string())
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    parse_index_segment_ids(Some(ids))
 }
 
 fn to_json<T: Serialize>(value: &T) -> PyResult<String> {
@@ -299,8 +361,9 @@ impl PyOptimizeIndices {
     /// ``options`` are the keyword options of
     /// :py:meth:`lance.dataset.DatasetOptimizer.optimize_indices` the plan was
     /// made with, for the ones that decide how the results are checked: a
-    /// consolidation (``max_rows_to_consolidate``) is checked against the
-    /// segments the dataset has now, so pass those options here as well.
+    /// consolidation (``max_rows_to_consolidate`` or
+    /// ``segments_to_consolidate``) is checked against the segments the
+    /// dataset has now, so pass those options here as well.
     /// Omitted, the commit uses the defaults, as it always has.
     #[staticmethod]
     #[pyo3(signature = (dataset, results, options = None))]

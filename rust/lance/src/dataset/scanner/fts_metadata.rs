@@ -27,7 +27,7 @@ use roaring::RoaringBitmap;
 use super::{MetadataExecutionError, Scanner, TotalHits, TrackTotalHits};
 use crate::index::frag_reuse::resolve_query_segment_coverages;
 use crate::index::prefilter::DatasetPreFilter;
-use crate::index::scalar::inverted::{load_segment_details, load_segments};
+use crate::index::scalar::inverted::{load_fts_tokenizer_params, load_segment_details};
 use crate::io::exec::fts::{default_text_tokenizer, segments::open_fts_segments_without_coverage};
 use crate::{Error, Result};
 use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
@@ -40,7 +40,9 @@ fn positive_leaves(
     query: &FtsQuery,
 ) -> std::result::Result<Vec<&MatchQuery>, MetadataExecutionError> {
     match query {
-        FtsQuery::Match(m) if m.operator == Operator::Or && m.fuzziness == Some(0) => Ok(vec![m]),
+        // The counter looks up the analyzed terms as they are, so a leaf that
+        // expands its vocabulary would be undercounted.
+        FtsQuery::Match(m) if m.operator == Operator::Or && !m.expands_vocabulary() => Ok(vec![m]),
         FtsQuery::Boolean(b)
             if b.must.is_empty() && b.must_not.is_empty() && !b.should.is_empty() =>
         {
@@ -93,11 +95,22 @@ impl Scanner {
                 "total_hits requires one scalar text column at row granularity",
             ));
         }
-        let segments = load_segments(&self.dataset, column, DocumentGranularity::Row)
+        let segments = self
+            .fts_segments(column, DocumentGranularity::Row)
             .await?
             .unwrap_or_default();
         let mut tokenizer = if segments.is_empty() {
-            default_text_tokenizer()
+            match load_fts_tokenizer_params(
+                &self.dataset,
+                column,
+                DocumentGranularity::Row,
+                self.fts_index_name(),
+            )
+            .await?
+            {
+                Some(params) => params.build()?,
+                None => default_text_tokenizer(),
+            }
         } else {
             let details = load_segment_details(&self.dataset, column, &segments).await?;
             InvertedIndexParams::try_from(&details)?.build()?
@@ -115,6 +128,7 @@ impl Scanner {
         let terms = Arc::new(terms);
         let mut scope = self.clone();
         scope.full_text_query = None;
+        scope.fts_index_selection = None;
         scope.ordering = None;
         scope.limit = None;
         scope.offset = None;
@@ -217,6 +231,10 @@ impl Scanner {
                     match DatasetPreFilter::create_restricted_deletion_mask(
                         self.dataset.clone(),
                         owned.clone(),
+                        // This arm only runs without stable row ids, where a
+                        // row id and a row address are the same number.
+                        /*address_domain=*/
+                        false,
                     ) {
                         Some(mask) => mask.await?,
                         None => Arc::new(RowAddrMask::default()),

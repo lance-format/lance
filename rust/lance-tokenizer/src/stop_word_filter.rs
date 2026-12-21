@@ -30,9 +30,93 @@ mod arabic;
 mod korean;
 
 use std::collections::HashSet;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
 
 use crate::{Language, Token, TokenFilter, TokenStream, Tokenizer};
+
+#[derive(Clone, Default)]
+struct FxBuildHasher;
+
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517cc1b727220a95;
+        let mut h = self.0;
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            let word = u64::from_ne_bytes(chunk);
+            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+        }
+        if rem.len() >= 4 {
+            let word = u32::from_ne_bytes(rem[..4].try_into().expect("4-byte slice")) as u64;
+            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+            for &b in &rem[4..] {
+                h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(K);
+            }
+        } else {
+            for &b in rem {
+                h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(K);
+            }
+        }
+        self.0 = h;
+    }
+}
+
+impl BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FxHasher(0)
+    }
+}
+
+struct StopWordSet {
+    words: HashSet<String, FxBuildHasher>,
+    max_len: usize,
+    // Bit `n` (for n < 64) is set iff the set contains a stop word of byte length `n`.
+    len_mask: u64,
+}
+
+impl StopWordSet {
+    fn from_iter<W: IntoIterator<Item = String>>(words: W) -> Self {
+        let mut set = HashSet::with_hasher(FxBuildHasher);
+        let mut max_len = 0usize;
+        let mut len_mask = 0u64;
+        for w in words {
+            let len = w.len();
+            if len > max_len {
+                max_len = len;
+            }
+            if len < 64 {
+                len_mask |= 1u64 << len;
+            }
+            set.insert(w);
+        }
+        Self {
+            words: set,
+            max_len,
+            len_mask,
+        }
+    }
+
+    #[inline]
+    fn contains(&self, word: &str) -> bool {
+        let len = word.len();
+        if len > self.max_len || (len < 64 && (self.len_mask & (1u64 << len)) == 0) {
+            return false;
+        }
+        self.words.contains(word)
+    }
+}
 
 fn all_stop_words() -> impl Iterator<Item = &'static str> {
     [
@@ -69,7 +153,7 @@ fn all_stop_words() -> impl Iterator<Item = &'static str> {
 
 #[derive(Clone)]
 pub struct StopWordFilter {
-    words: Arc<HashSet<String>>,
+    words: Arc<StopWordSet>,
 }
 
 impl StopWordFilter {
@@ -104,7 +188,7 @@ impl StopWordFilter {
 
     pub fn remove<W: IntoIterator<Item = String>>(words: W) -> Self {
         Self {
-            words: Arc::new(words.into_iter().collect()),
+            words: Arc::new(StopWordSet::from_iter(words)),
         }
     }
 }
@@ -158,33 +242,34 @@ impl TokenFilter for StopWordFilter {
 
 #[derive(Clone)]
 pub struct StopWordFilterWrapper<T> {
-    words: Arc<HashSet<String>>,
+    words: Arc<StopWordSet>,
     inner: T,
 }
 
 impl<T: Tokenizer> Tokenizer for StopWordFilterWrapper<T> {
-    type TokenStream<'a> = StopWordFilterStream<T::TokenStream<'a>>;
+    type TokenStream<'a> = StopWordFilterStream<'a, T::TokenStream<'a>>;
 
     fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
         StopWordFilterStream {
-            words: self.words.clone(),
+            words: self.words.as_ref(),
             tail: self.inner.token_stream(text),
         }
     }
 }
 
-pub struct StopWordFilterStream<T> {
-    words: Arc<HashSet<String>>,
+pub struct StopWordFilterStream<'a, T> {
+    words: &'a StopWordSet,
     tail: T,
 }
 
-impl<T> StopWordFilterStream<T> {
+impl<T> StopWordFilterStream<'_, T> {
+    #[inline]
     fn predicate(&self, token: &Token) -> bool {
-        !self.words.contains(&token.text)
+        !self.words.contains(token.text.as_str())
     }
 }
 
-impl<T: TokenStream> TokenStream for StopWordFilterStream<T> {
+impl<T: TokenStream> TokenStream for StopWordFilterStream<'_, T> {
     fn advance(&mut self) -> bool {
         while self.tail.advance() {
             if self.predicate(self.tail.token()) {

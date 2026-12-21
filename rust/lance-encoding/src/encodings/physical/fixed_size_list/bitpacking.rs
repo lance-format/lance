@@ -7,26 +7,20 @@ use arrow_buffer::{ArrowNativeType, BooleanBuffer};
 use bytemuck::Pod;
 use lance_bitpacking::BitPackingUninit;
 use lance_core::{Error, Result};
-use num_traits::PrimInt;
+use num_traits::{PrimInt, Unsigned};
 
-use super::{FixedSizeListLayer, FixedSizeListShape};
+use super::FixedSizeListValues;
 use crate::buffer::LanceBuffer;
-use crate::data::{BlockInfo, DataBlock, FixedWidthDataBlock};
+use crate::data::{BlockInfo, FixedWidthDataBlock};
 use crate::encodings::logical::primitive::miniblock::{
     MAX_MINIBLOCK_VALUES, MiniBlockChunk, MiniBlockCompressed, MiniBlockCompressionContext,
 };
 use crate::encodings::physical::bitpacking::{
     ELEMS_PER_CHUNK, InlineBitpacking, OutOfLineBitpacking, bitpack_out_of_line_slice_into,
 };
+use crate::encodings::physical::shifted_bitpacking::ShiftedBitpacking;
 use crate::format::{EncodingUtils, metadata::CompressiveEncoding};
-use crate::statistics::{ComputeStat, GetStat, Stat};
-
-pub struct IntegerListValues<'a> {
-    shape: FixedSizeListShape,
-    validity: Vec<&'a LanceBuffer>,
-    leaf: FixedWidthDataBlock,
-    num_rows: u64,
-}
+use crate::statistics::{GetStat, Stat};
 
 pub struct InlineListPlan {
     pub(crate) chunks: Vec<MiniBlockChunk>,
@@ -39,112 +33,71 @@ pub struct InlineListPlan {
 pub struct ZippedListPlan {
     pub(crate) row_bytes: u64,
     pub(crate) encoding: CompressiveEncoding,
-    width: u64,
+    pub(super) leaf: ZippedListLeaf,
 }
 
-impl<'a> IntegerListValues<'a> {
-    pub(crate) fn try_new(
-        data: &'a DataBlock,
+/// The codec that packs the leaf items of each fixed zipped row.
+pub(super) enum ZippedListLeaf {
+    OutOfLine { width: u64 },
+    Shifted(ShiftedBitpacking),
+}
+
+impl FixedSizeListValues<'_> {
+    pub(super) fn bitpacking_masks(
+        &self,
         row_validity: Option<&BooleanBuffer>,
-    ) -> Result<Option<Self>> {
-        let mut shape = FixedSizeListShape::default();
-        let mut validity = Vec::new();
-        let mut child = data;
-        let mut dimension = 1_u64;
-        while let DataBlock::FixedSizeList(list) = child {
-            if list.dimension == 0 {
-                return Ok(None);
+    ) -> Result<Vec<(usize, BooleanBuffer)>> {
+        let dimension = self.shape.dimension();
+        let mut masks =
+            Vec::with_capacity(self.validity.len() + usize::from(row_validity.is_some()));
+        if let Some(validity) = row_validity {
+            if validity.len() as u64 != self.num_rows {
+                return Err(Error::internal(format!(
+                    "FSL row mask length {} does not match {} rows",
+                    validity.len(),
+                    self.num_rows,
+                )));
             }
-            dimension = dimension
-                .checked_mul(list.dimension)
-                .ok_or_else(|| Error::invalid_input("FSL dimension product overflows"))?;
-            child = list.child.as_ref();
-            let has_validity = if let DataBlock::Nullable(nullable) = child {
-                validity.push(&nullable.nulls);
-                child = nullable.data.as_ref();
-                true
-            } else {
-                false
-            };
-            shape.layers.push(FixedSizeListLayer {
-                dimension: list.dimension,
-                cumulative_dimension: dimension,
-                has_validity,
-            });
+            if validity.count_set_bits() != validity.len() {
+                masks.push((dimension as usize, validity.clone()));
+            }
         }
-        // The regular Flat/Constant writers handle payload-free all-null children.
-        let DataBlock::FixedWidth(leaf) = child else {
-            return Ok(None);
-        };
-        if shape.layers.is_empty() || !matches!(leaf.bits_per_value, 8 | 16 | 32 | 64) {
-            return Ok(None);
+        for (layer, bitmap) in self.shape.validity_layers().zip(&self.validity) {
+            let children = self.num_rows * layer.cumulative_dimension;
+            let validity =
+                BooleanBuffer::new((*bitmap).clone().into_buffer(), 0, children as usize);
+            masks.push(((dimension / layer.cumulative_dimension) as usize, validity));
         }
-        let num_rows = leaf.num_values / dimension;
-        if num_rows == 0 {
-            return Ok(None);
+        Ok(masks)
+    }
+
+    /// Clears masked leaf items to zero so that packed payloads depend only on
+    /// valid items. Later calls on the same values have no effect.
+    pub(crate) fn clear_masked_values(
+        &mut self,
+        row_validity: Option<&BooleanBuffer>,
+    ) -> Result<()> {
+        if self.is_normalized {
+            return Ok(());
         }
-        if !leaf.num_values.is_multiple_of(dimension)
-            || row_validity.is_some_and(|validity| validity.len() as u64 != num_rows)
-        {
-            return Err(Error::internal(format!(
-                "FSL leaf count {} or row mask length {:?} does not match row dimension {dimension}",
-                leaf.num_values,
-                row_validity.map(BooleanBuffer::len),
-            )));
-        }
-        let bytes_per_item = (leaf.bits_per_value / 8) as usize;
-        let mut leaf = leaf.clone();
-        if !validity.is_empty()
-            || row_validity.is_some_and(|bits| bits.count_set_bits() != bits.len())
-        {
+        self.is_normalized = true;
+        let masks = self.bitpacking_masks(row_validity)?;
+        if !masks.is_empty() {
             // Only the input to the bitpacker is normalized. The original validity
             // buffers still describe the Arrow values, including nested child masks.
+            let leaf = &mut self.leaf;
+            let bytes_per_item = (leaf.bits_per_value / 8) as usize;
             let mut values = leaf.data.to_vec();
-            if let Some(row_validity) = row_validity {
-                clear_masked_items(
-                    &mut values,
-                    row_validity,
-                    dimension as usize * bytes_per_item,
-                );
-            }
-            for (layer, bitmap) in shape.validity_layers().zip(&validity) {
-                let children = num_rows * layer.cumulative_dimension;
-                let validity =
-                    BooleanBuffer::new((*bitmap).clone().into_buffer(), 0, children as usize);
-                let items_per_child = dimension / layer.cumulative_dimension;
-                clear_masked_items(
-                    &mut values,
-                    &validity,
-                    items_per_child as usize * bytes_per_item,
-                );
+            for (items_per_bit, validity) in masks {
+                clear_masked_items(&mut values, &validity, items_per_bit * bytes_per_item);
             }
             leaf.data = LanceBuffer::from(values);
-            // The cloned leaf shares the source block's statistics.
+            // The cloned leaf shares the source block's statistics. Recompute
+            // segment widths on demand if the Inline candidate needs them.
             leaf.block_info = BlockInfo::new();
-            leaf.compute_stat();
+            leaf.compute_stat_with_deferred_bit_width();
         }
-        Ok(Some(Self {
-            shape,
-            validity,
-            leaf,
-            num_rows,
-        }))
-    }
-
-    fn encoding(&self, leaf: CompressiveEncoding) -> CompressiveEncoding {
-        self.shape
-            .layers
-            .iter()
-            .rev()
-            .fold(leaf, |encoding, layer| {
-                EncodingUtils::fsl(layer.dimension, layer.has_validity, encoding)
-            })
-    }
-
-    fn validity_bytes(&self, rows: u64) -> impl Iterator<Item = u64> + '_ {
-        self.shape
-            .validity_layers()
-            .map(move |layer| rows.saturating_mul(layer.cumulative_dimension).div_ceil(8))
+        Ok(())
     }
 
     fn segment_widths(&self, items_per_chunk: usize) -> Vec<u8> {
@@ -250,10 +203,7 @@ impl<'a> IntegerListValues<'a> {
             .collect::<Option<Vec<_>>>()?;
         Some(InlineListPlan {
             chunks,
-            encoding: self.encoding(EncodingUtils::inline_bitpacking(
-                self.leaf.bits_per_value,
-                None,
-            )),
+            encoding: self.encoding(EncodingUtils::inline_bitpacking(self.leaf.bits_per_value)),
             widths,
             leaf_bytes,
             rows_per_chunk,
@@ -264,29 +214,7 @@ impl<'a> IntegerListValues<'a> {
         &self,
         plan: InlineListPlan,
     ) -> (MiniBlockCompressed, CompressiveEncoding) {
-        let mut validity: Vec<_> = self
-            .validity
-            .iter()
-            .map(|bitmap| Vec::with_capacity(bitmap.len()))
-            .collect();
-        let mut row_offset = 0;
-        for chunk in &plan.chunks {
-            let rows = chunk.num_values(row_offset, self.num_rows);
-            for ((layer, bitmap), output) in self
-                .shape
-                .validity_layers()
-                .zip(&self.validity)
-                .zip(&mut validity)
-            {
-                let dimension = layer.cumulative_dimension;
-                let bitmap = bitmap.bit_slice_le_with_length(
-                    (row_offset * dimension) as usize,
-                    (rows * dimension) as usize,
-                );
-                output.extend_from_slice(&bitmap);
-            }
-            row_offset += rows;
-        }
+        let mut data = self.compress_validity(&plan.chunks);
         let items_per_chunk = (plan.rows_per_chunk * self.shape.dimension()) as usize;
         let payload = match self.leaf.bits_per_value {
             8 => self.pack_inline::<u8>(&plan, items_per_chunk),
@@ -295,12 +223,9 @@ impl<'a> IntegerListValues<'a> {
             64 => self.pack_inline::<u64>(&plan, items_per_chunk),
             _ => unreachable!("Integer FSL word width was checked on construction"),
         };
+        data.push(payload);
         let compressed = MiniBlockCompressed {
-            data: validity
-                .into_iter()
-                .map(LanceBuffer::from)
-                .chain([payload])
-                .collect(),
+            data,
             chunks: plan.chunks,
             num_values: self.num_rows,
         };
@@ -334,12 +259,47 @@ impl<'a> IntegerListValues<'a> {
         LanceBuffer::reinterpret_vec(packed)
     }
 
-    pub(crate) fn zipped_plan(&self) -> Result<Option<ZippedListPlan>> {
-        let mut width = self
-            .segment_widths(self.leaf.num_values as usize)
-            .into_iter()
-            .max()
-            .map_or(0, u64::from);
+    pub(crate) fn zipped_plan(
+        &self,
+        row_validity: Option<&BooleanBuffer>,
+    ) -> Result<Option<ZippedListPlan>> {
+        let masks = if self.is_normalized {
+            Vec::new()
+        } else {
+            self.bitpacking_masks(row_validity)?
+        };
+        self.zipped_plan_for_width(self.zipped_bit_width(&masks))
+    }
+
+    fn zipped_bit_width(&self, masks: &[(usize, BooleanBuffer)]) -> u64 {
+        let full_width = self.leaf.bits_per_value;
+        // Raw segment widths include masked garbage. They are usable only when
+        // there are no masks or the leaf has already been normalized for Inline.
+        if masks.is_empty()
+            && let Some(widths) = self.leaf.cached_stat(Stat::BitWidth)
+        {
+            let mut max_width = 0;
+            for &width in widths.as_primitive::<UInt64Type>().values() {
+                if width == full_width {
+                    return full_width;
+                }
+                max_width = max_width.max(width);
+            }
+            return max_width;
+        }
+        match full_width {
+            8 => scan_zipped_bit_width::<u8>(&self.leaf.data, masks),
+            16 => scan_zipped_bit_width::<u16>(&self.leaf.data, masks),
+            32 => scan_zipped_bit_width::<u32>(&self.leaf.data, masks),
+            64 => scan_zipped_bit_width::<u64>(&self.leaf.data, masks),
+            _ => unreachable!("Integer FSL word width was checked on construction"),
+        }
+    }
+
+    fn zipped_plan_for_width(&self, mut width: u64) -> Result<Option<ZippedListPlan>> {
+        if width == self.leaf.bits_per_value {
+            return Ok(None);
+        }
         let validity_bytes = self.shape.row_validity_bytes()?;
         // Fixed zip requires a positive row width even when every item is zero.
         if validity_bytes == 0 {
@@ -359,38 +319,41 @@ impl<'a> IntegerListValues<'a> {
         }
         let encoding = self.encoding(EncodingUtils::out_of_line_bitpacking(
             self.leaf.bits_per_value,
-            EncodingUtils::flat(width, None),
+            width,
         ));
         Ok(Some(ZippedListPlan {
             row_bytes,
             encoding,
-            width,
+            leaf: ZippedListLeaf::OutOfLine { width },
         }))
     }
 
-    pub(crate) fn compress_zipped(&self, plan: &ZippedListPlan) -> FixedWidthDataBlock {
-        let data = match self.leaf.bits_per_value {
-            8 => self.pack_zipped::<u8>(plan),
-            16 => self.pack_zipped::<u16>(plan),
-            32 => self.pack_zipped::<u32>(plan),
-            64 => self.pack_zipped::<u64>(plan),
+    /// Packs fixed zipped rows. Masked items must be cleared first.
+    pub(crate) fn compress_zipped(&self, plan: &ZippedListPlan) -> Result<FixedWidthDataBlock> {
+        let data = match (&plan.leaf, self.leaf.bits_per_value) {
+            (ZippedListLeaf::OutOfLine { width }, 8) => self.pack_zipped::<u8>(plan, *width),
+            (ZippedListLeaf::OutOfLine { width }, 16) => self.pack_zipped::<u16>(plan, *width),
+            (ZippedListLeaf::OutOfLine { width }, 32) => self.pack_zipped::<u32>(plan, *width),
+            (ZippedListLeaf::OutOfLine { width }, 64) => self.pack_zipped::<u64>(plan, *width),
+            (ZippedListLeaf::Shifted(codec), _) => self.pack_shifted_zipped(plan, codec)?,
             _ => unreachable!("Integer FSL word width was checked on construction"),
         };
-        FixedWidthDataBlock {
+        Ok(FixedWidthDataBlock {
             data,
             num_values: self.num_rows,
             bits_per_value: plan.row_bytes * 8,
             block_info: BlockInfo::new(),
-        }
+        })
     }
 
     fn pack_zipped<T: ArrowNativeType + BitPackingUninit + Pod>(
         &self,
         plan: &ZippedListPlan,
+        width: u64,
     ) -> LanceBuffer {
         let values = self.leaf.data.borrow_to_typed_slice::<T>();
         let rows = values.chunks_exact(self.shape.dimension() as usize);
-        let width = plan.width as usize;
+        let width = width as usize;
         let page_bytes = (self.num_rows * plan.row_bytes) as usize;
         if self.validity.is_empty() {
             let mut packed = Vec::with_capacity(page_bytes / size_of::<T>());
@@ -403,11 +366,7 @@ impl<'a> IntegerListValues<'a> {
         let mut output = Vec::with_capacity(page_bytes);
         let mut packed = Vec::with_capacity(plan.row_bytes as usize / size_of::<T>());
         for (row_index, row) in rows.enumerate() {
-            for (layer, validity) in self.shape.validity_layers().zip(&self.validity) {
-                let dimension = layer.cumulative_dimension as usize;
-                let bitmap = validity.bit_slice_le_with_length(row_index * dimension, dimension);
-                output.extend_from_slice(&bitmap);
-            }
+            self.append_row_validity(row_index, &mut output);
             packed.clear();
             bitpack_out_of_line_slice_into(row, width, &mut packed);
             output.extend_from_slice(bytemuck::cast_slice(&packed));
@@ -417,6 +376,59 @@ impl<'a> IntegerListValues<'a> {
     }
 }
 
+impl FixedSizeListValues<'_> {
+    /// Appends the child validity bitmaps of one fixed zipped row.
+    pub(super) fn append_row_validity(&self, row_index: usize, output: &mut Vec<u8>) {
+        for (layer, validity) in self.shape.validity_layers().zip(&self.validity) {
+            let dimension = layer.cumulative_dimension as usize;
+            let bitmap = validity.bit_slice_le_with_length(row_index * dimension, dimension);
+            output.extend_from_slice(&bitmap);
+        }
+    }
+}
+
+fn scan_zipped_bit_width<T: ArrowNativeType + PrimInt + Unsigned>(
+    data: &LanceBuffer,
+    masks: &[(usize, BooleanBuffer)],
+) -> u64 {
+    let words = data.borrow_to_typed_slice::<T>();
+    if masks.is_empty() {
+        // High-entropy pages usually need full width within a few words. Keep
+        // the longer reduction vectorizable for pages that can be bitpacked.
+        let (prefix, tail) = words.split_at(words.len().min(32));
+        let segments = tail
+            .chunks(ELEMS_PER_CHUNK as usize)
+            .map(|segment| segment.iter().fold(T::zero(), |bits, &word| bits | word));
+        bit_width_until_full(prefix.iter().copied().chain(segments), |_| true)
+    } else {
+        bit_width_until_full(words.iter().copied(), |index| {
+            masks
+                .iter()
+                .all(|(items_per_bit, validity)| validity.value(index / items_per_bit))
+        })
+    }
+}
+
+fn bit_width_until_full<T: PrimInt + Unsigned>(
+    words: impl IntoIterator<Item = T>,
+    is_valid: impl Fn(usize) -> bool,
+) -> u64 {
+    // The bitpacker stores raw unsigned patterns. A negative signed word has
+    // its high bit set and therefore needs the full physical width as well.
+    let full_width = (size_of::<T>() * 8) as u64;
+    let high_bit = T::one() << (full_width - 1) as usize;
+    let mut max_word = T::zero();
+    for (index, word) in words.into_iter().enumerate() {
+        if word > max_word && is_valid(index) {
+            if word >= high_bit {
+                return full_width;
+            }
+            max_word = word;
+        }
+    }
+    full_width - u64::from(max_word.leading_zeros())
+}
+
 fn clear_masked_items(values: &mut [u8], validity: &BooleanBuffer, bytes_per_item: usize) {
     let mut previous_end = 0;
     for (start, end) in validity.set_slices() {
@@ -424,4 +436,46 @@ fn clear_masked_items(values: &mut [u8], validity: &BooleanBuffer, bytes_per_ite
         previous_end = end;
     }
     values[previous_end * bytes_per_item..].fill(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::{ArrayRef, FixedSizeListArray, UInt16Array};
+    use arrow_schema::{DataType, Field};
+
+    use super::*;
+    use crate::data::DataBlock;
+
+    #[test]
+    fn zipped_width_does_not_materialize_segment_statistics() {
+        let array: ArrayRef = Arc::new(FixedSizeListArray::new(
+            Arc::new(Field::new("item", DataType::UInt16, false)),
+            1024,
+            Arc::new(UInt16Array::from(vec![0x8000; 2048])),
+            None,
+        ));
+        let block = DataBlock::from_arrays_with_deferred_bit_width(&[array], 2);
+        let values = FixedSizeListValues::try_new(&block).unwrap().unwrap();
+        assert!(values.zipped_plan(None).unwrap().is_none());
+        assert!(values.leaf.cached_stat(Stat::BitWidth).is_none());
+
+        // Inline still gets exact, cached segment widths when it requests them.
+        assert_eq!(values.segment_widths(1024), vec![16, 16]);
+        assert!(values.leaf.cached_stat(Stat::BitWidth).is_some());
+    }
+
+    #[test]
+    fn zipped_width_stops_at_first_valid_full_width_word() {
+        let words = [0xff_u8, 0x7f, 0x80];
+        assert_eq!(
+            bit_width_until_full(words[..2].iter().copied(), |i| i != 0),
+            7
+        );
+        let with_unread_tail = words.into_iter().chain(std::iter::from_fn(|| {
+            panic!("full width is already established by the third word")
+        }));
+        assert_eq!(bit_width_until_full(with_unread_tail, |i| i != 0), 8);
+    }
 }

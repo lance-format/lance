@@ -8,7 +8,7 @@ use std::sync::Arc;
 use arrow_schema::DataType;
 
 use crate::expr::safe_coerce_scalar;
-use crate::numeric_coercion::rewrite as rewrite_numeric;
+use crate::numeric_coercion::{extract_literal, rewrite as rewrite_numeric};
 use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::logical_expr::expr::Case;
@@ -21,8 +21,75 @@ use datafusion_functions::core::expr_ext::FieldAccessor;
 use datafusion_functions::core::getfield::GetFieldFunc;
 use lance_arrow::DataTypeExt;
 
-use lance_core::datatypes::Schema;
+use arrow_schema::Schema as ArrowSchema;
+use lance_core::datatypes::{Schema, parse_field_path};
 use lance_core::{Error, Result};
+
+/// Column type lookup for resolving filter expressions.
+pub trait ColumnTypes {
+    /// The type of the field at `path`: a column name, which may itself be a
+    /// field path, then the names of nested struct fields.
+    fn column_type(&self, path: &[&str]) -> Option<DataType>;
+}
+
+impl ColumnTypes for Schema {
+    fn column_type(&self, path: &[&str]) -> Option<DataType> {
+        let (first, rest) = path.split_first()?;
+        let mut field = self.field(first)?;
+        for name in rest {
+            if field.data_type().is_struct() {
+                field = field.children.iter().find(|f| &f.name == name)?;
+            } else {
+                return None;
+            }
+        }
+        Some(field.data_type())
+    }
+}
+
+impl ColumnTypes for ArrowSchema {
+    /// Resolves like the Lance [`Schema`] converted to it.
+    fn column_type(&self, path: &[&str]) -> Option<DataType> {
+        fn children(data_type: &DataType) -> &[arrow_schema::FieldRef] {
+            match data_type {
+                DataType::Struct(fields) => fields,
+                DataType::List(item) | DataType::LargeList(item) | DataType::Map(item, _) => {
+                    std::slice::from_ref(item)
+                }
+                // Lance keeps a fixed-size list's item only when it is a struct.
+                DataType::FixedSizeList(item, _) if item.data_type().is_struct() => {
+                    std::slice::from_ref(item)
+                }
+                _ => &[],
+            }
+        }
+        let (first, rest) = path.split_first()?;
+        let segments = parse_field_path(first).ok()?;
+        let (top, nested) = segments.split_first()?;
+        let mut field = self.fields().iter().find(|f| f.name() == top)?;
+        for name in nested {
+            field = children(field.data_type())
+                .iter()
+                .find(|f| f.name() == name)?;
+        }
+        for name in rest {
+            match field.data_type() {
+                DataType::Struct(fields) => {
+                    field = fields.iter().find(|f| f.name() == name)?;
+                }
+                _ => return None,
+            }
+        }
+        Some(field.data_type().clone())
+    }
+}
+
+impl<T: ColumnTypes + ?Sized> ColumnTypes for Arc<T> {
+    fn column_type(&self, path: &[&str]) -> Option<DataType> {
+        self.as_ref().column_type(path)
+    }
+}
+
 /// Resolve a Value
 fn resolve_value(expr: &Expr, data_type: &DataType) -> Result<Expr> {
     match expr {
@@ -47,7 +114,7 @@ pub fn get_as_string_scalar_opt(expr: &Expr) -> Option<&str> {
 ///
 /// If the column is not found in the schema, return None. If the expression is
 /// not a field reference, also returns None.
-pub fn resolve_column_type(expr: &Expr, schema: &Schema) -> Option<DataType> {
+pub fn resolve_column_type(expr: &Expr, schema: &dyn ColumnTypes) -> Option<DataType> {
     let mut field_path = Vec::new();
     let mut current_expr = expr;
     // We are looping from outer-most reference to inner-most.
@@ -66,19 +133,11 @@ pub fn resolve_column_type(expr: &Expr, schema: &Schema) -> Option<DataType> {
         }
     }
 
-    let mut path_iter = field_path.iter().rev();
-    let mut field = schema.field(path_iter.next()?)?;
-    for name in path_iter {
-        if field.data_type().is_struct() {
-            field = field.children.iter().find(|f| &f.name == name)?;
-        } else {
-            return None;
-        }
-    }
-    Some(field.data_type())
+    field_path.reverse();
+    schema.column_type(&field_path)
 }
 
-fn is_literal_only_same_type_expr(expr: &Expr) -> bool {
+fn is_literal_expression(expr: &Expr, allow_casts: bool) -> bool {
     match expr {
         Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
             (op.is_numerical_operators()
@@ -88,17 +147,33 @@ fn is_literal_only_same_type_expr(expr: &Expr) -> bool {
                         | Operator::BitwiseShiftRight
                         | Operator::StringConcat
                 ))
-                && is_literal_only_same_type_expr(left)
-                && is_literal_only_same_type_expr(right)
+                && is_literal_expression(left, allow_casts)
+                && is_literal_expression(right, allow_casts)
+        }
+        Expr::Cast(cast) if allow_casts && cast.field.data_type().is_numeric() => {
+            is_literal_expression(&cast.expr, allow_casts)
+        }
+        Expr::TryCast(cast) if allow_casts && cast.field.data_type().is_numeric() => {
+            is_literal_expression(&cast.expr, allow_casts)
         }
         Expr::Literal(..) => true,
         _ => false,
     }
 }
 
-/// Whether `expr` is arithmetic on literals only, such as `100 + 100`.
-fn is_constant_expr(expr: &Expr) -> bool {
-    matches!(expr, Expr::BinaryExpr(_)) && is_literal_only_same_type_expr(expr)
+/// Look through numeric casts for arithmetic, leaving casts of bare literals
+/// to the existing comparison rules. Folding evaluates the casts as written.
+fn is_constant_expr(expr: &Expr, allow_casts: bool) -> bool {
+    match expr {
+        Expr::BinaryExpr(_) => is_literal_expression(expr, allow_casts),
+        Expr::Cast(cast) if allow_casts && cast.field.data_type().is_numeric() => {
+            is_constant_expr(&cast.expr, allow_casts)
+        }
+        Expr::TryCast(cast) if allow_casts && cast.field.data_type().is_numeric() => {
+            is_constant_expr(&cast.expr, allow_casts)
+        }
+        _ => false,
+    }
 }
 
 /// Folds a constant expression to a literal, or returns `None` when it does not fold.
@@ -176,7 +251,9 @@ fn integer_scalar(value: i128, data_type: &DataType) -> Option<ScalarValue> {
 /// column's integer type holds folds to that result, so `u = (1 << 63)` matches
 /// 2^63 on a `UInt64` column although `Int64` wraps it.
 fn fold_constant(expr: &Expr, data_type: Option<&DataType>) -> Option<Expr> {
-    if !is_constant_expr(expr) {
+    // A Float32 column must still widen for an explicit DOUBLE.
+    let allow_casts = data_type.is_some_and(|ty| ty.is_integer() || ty.is_decimal());
+    if !is_constant_expr(expr, allow_casts) {
         return None;
     }
     if let Some(value) =
@@ -193,7 +270,7 @@ fn fold_constant(expr: &Expr, data_type: Option<&DataType>) -> Option<Expr> {
     Some(lit(value))
 }
 
-/// Whether `op` is one of the comparisons `numeric_coercion::rewrite` resolves.
+/// Whether `op` compares values, including NULL-safe equality.
 /// Only these narrow a constant operand to the other side's column type;
 /// arithmetic keeps DataFusion's promotion, so a projection such as
 /// `(25 * 2) + i` is not narrowed.
@@ -206,19 +283,22 @@ fn is_comparison(op: &Operator) -> bool {
             | Operator::LtEq
             | Operator::Gt
             | Operator::GtEq
+            | Operator::IsDistinctFrom
+            | Operator::IsNotDistinctFrom
     )
 }
 
 /// Folds the constant operands of a comparison, `BETWEEN` or `IN` list, which
 /// are then resolved like any other literal. Returns `None` when no operand folds.
-fn fold_constant_operands(expr: &Expr, schema: &Schema) -> Option<Expr> {
+fn fold_constant_operands(expr: &Expr, schema: &dyn ColumnTypes) -> Option<Expr> {
+    let candidate = |expr: &Expr| is_constant_expr(expr, true);
     let fold = |operand: &Expr, column: &Expr| {
         fold_constant(operand, resolve_column_type(column, schema).as_ref())
             .unwrap_or_else(|| operand.clone())
     };
     let folded = match expr {
         Expr::BinaryExpr(BinaryExpr { left, op, right })
-            if is_comparison(op) && (is_constant_expr(left) || is_constant_expr(right)) =>
+            if is_comparison(op) && (candidate(left) || candidate(right)) =>
         {
             Expr::BinaryExpr(BinaryExpr::new(
                 Box::new(fold(left, right)),
@@ -226,16 +306,14 @@ fn fold_constant_operands(expr: &Expr, schema: &Schema) -> Option<Expr> {
                 Box::new(fold(right, left)),
             ))
         }
-        Expr::Between(between)
-            if is_constant_expr(&between.low) || is_constant_expr(&between.high) =>
-        {
+        Expr::Between(between) if candidate(&between.low) || candidate(&between.high) => {
             Expr::Between(Between {
                 low: Box::new(fold(&between.low, &between.expr)),
                 high: Box::new(fold(&between.high, &between.expr)),
                 ..between.clone()
             })
         }
-        Expr::InList(in_list) if in_list.list.iter().any(is_constant_expr) => Expr::in_list(
+        Expr::InList(in_list) if in_list.list.iter().any(candidate) => Expr::in_list(
             in_list.expr.as_ref().clone(),
             in_list
                 .list
@@ -255,7 +333,7 @@ fn fold_constant_operands(expr: &Expr, schema: &Schema) -> Option<Expr> {
 ///
 /// - *expr*: a datafusion logical expression
 /// - *schema*: lance schema.
-pub fn resolve_expr(expr: &Expr, schema: &Schema) -> Result<Expr> {
+pub fn resolve_expr(expr: &Expr, schema: &dyn ColumnTypes) -> Result<Expr> {
     if let Some(folded) = fold_constant_operands(expr, schema) {
         return resolve_expr(&folded, schema);
     }
@@ -263,6 +341,14 @@ pub fn resolve_expr(expr: &Expr, schema: &Schema) -> Result<Expr> {
         // On a decimal column the rewrite keeps non-literal `IN` items and
         // `BETWEEN` bounds, which may hold a CASE.
         return resolve_nested(&rewritten, schema);
+    }
+    if let Some((equal, distinct)) = distinct_from_equality(expr, schema) {
+        let equal = resolve_nested(&equal, schema)?;
+        return Ok(if distinct {
+            equal.is_not_true()
+        } else {
+            equal.is_true()
+        });
     }
     match expr {
         // A predicate wrapped in NOT or IS [NOT] TRUE/FALSE compares the same
@@ -281,8 +367,8 @@ pub fn resolve_expr(expr: &Expr, schema: &Schema) -> Result<Expr> {
             if let Some(inner_expr_type) = resolve_column_type(inner_expr.as_ref(), schema) {
                 Ok(Expr::Between(Between {
                     expr: inner_expr.clone(),
-                    low: Box::new(coerce_operand(low, &inner_expr_type, schema)?),
-                    high: Box::new(coerce_operand(high, &inner_expr_type, schema)?),
+                    low: Box::new(coerce_compared_operand(low, &inner_expr_type, schema)?),
+                    high: Box::new(coerce_compared_operand(high, &inner_expr_type, schema)?),
                     negated: *negated,
                 }))
             } else {
@@ -290,6 +376,11 @@ pub fn resolve_expr(expr: &Expr, schema: &Schema) -> Result<Expr> {
             }
         }
         Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+            let coerce = if is_comparison_expr(expr) {
+                coerce_compared_operand
+            } else {
+                coerce_operand
+            };
             if matches!(op, Operator::And | Operator::Or) {
                 Ok(Expr::BinaryExpr(BinaryExpr {
                     left: Box::new(resolve_expr(left.as_ref(), schema)?),
@@ -298,11 +389,15 @@ pub fn resolve_expr(expr: &Expr, schema: &Schema) -> Result<Expr> {
                 }))
             } else if let Some(left_type) = resolve_column_type(left.as_ref(), schema) {
                 match right.as_ref() {
-                    Expr::Literal(..) | Expr::Cast(_) => Ok(Expr::BinaryExpr(BinaryExpr {
-                        left: left.clone(),
-                        op: *op,
-                        right: Box::new(coerce_operand(right, &left_type, schema)?),
-                    })),
+                    Expr::Literal(..) | Expr::Cast(_) => match coerce(right, &left_type, schema) {
+                        Ok(right) => Ok(Expr::BinaryExpr(BinaryExpr {
+                            left: left.clone(),
+                            op: *op,
+                            right: Box::new(right),
+                        })),
+                        Err(_) if is_arithmetic(op) => resolve_nested(expr, schema),
+                        Err(error) => Err(error),
+                    },
                     // Let DataFusion coerce other expressions. Recursively resolving them
                     // can narrow literals to an inner column's type before arithmetic promotes
                     // its operands, for example the 0.5 in `float_col = int_col + 0.5`.
@@ -310,11 +405,15 @@ pub fn resolve_expr(expr: &Expr, schema: &Schema) -> Result<Expr> {
                 }
             } else if let Some(right_type) = resolve_column_type(right.as_ref(), schema) {
                 match left.as_ref() {
-                    Expr::Literal(..) | Expr::Cast(_) => Ok(Expr::BinaryExpr(BinaryExpr {
-                        left: Box::new(coerce_operand(left, &right_type, schema)?),
-                        op: *op,
-                        right: right.clone(),
-                    })),
+                    Expr::Literal(..) | Expr::Cast(_) => match coerce(left, &right_type, schema) {
+                        Ok(left) => Ok(Expr::BinaryExpr(BinaryExpr {
+                            left: Box::new(left),
+                            op: *op,
+                            right: right.clone(),
+                        })),
+                        Err(_) if is_arithmetic(op) => resolve_nested(expr, schema),
+                        Err(error) => Err(error),
+                    },
                     _ => resolve_nested(expr, schema),
                 }
             } else {
@@ -322,21 +421,25 @@ pub fn resolve_expr(expr: &Expr, schema: &Schema) -> Result<Expr> {
             }
         }
         Expr::InList(in_list) => {
-            if matches!(in_list.expr.as_ref(), Expr::Column(_)) {
-                if let Some(resolved_type) = resolve_column_type(in_list.expr.as_ref(), schema) {
-                    let resolved_values = in_list
-                        .list
-                        .iter()
-                        .map(|val| coerce_operand(val, &resolved_type, schema))
-                        .collect::<Result<Vec<_>>>()?;
-                    Ok(Expr::in_list(
-                        in_list.expr.as_ref().clone(),
-                        resolved_values,
-                        in_list.negated,
-                    ))
-                } else {
-                    resolve_nested(expr, schema)
-                }
+            if let Some(resolved_type) = resolve_column_type(in_list.expr.as_ref(), schema) {
+                // Like a comparison operand, only a literal is narrowed to the
+                // column type. Narrowing the literals of a compound item can
+                // overflow before DataFusion promotes it, such as the 128 in `x + 128`.
+                let resolved_values = in_list
+                    .list
+                    .iter()
+                    .map(|item| match item {
+                        Expr::Literal(..) | Expr::Cast(_) => {
+                            coerce_compared_operand(item, &resolved_type, schema)
+                        }
+                        _ => resolve_operand(item, schema),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Expr::in_list(
+                    in_list.expr.as_ref().clone(),
+                    resolved_values,
+                    in_list.negated,
+                ))
             } else {
                 resolve_nested(expr, schema)
             }
@@ -347,6 +450,29 @@ pub fn resolve_expr(expr: &Expr, schema: &Schema) -> Result<Expr> {
         },
         _ => resolve_nested(expr, schema),
     }
+}
+
+/// `x IS NOT DISTINCT FROM v` with a non-NULL literal `v` is `(x = v) IS TRUE`,
+/// and `IS DISTINCT FROM` is `(x = v) IS NOT TRUE`. Returns that equality, as
+/// `numeric_coercion::rewrite` resolves it, and whether the operator is `IS
+/// DISTINCT FROM`, when the equality needs that rewrite: the literal is one the
+/// column type cannot hold, such as 200 on an `Int8` column or 1.255 on a
+/// `Decimal(10, 2)` column, which the plain literal coercion rejects.
+fn distinct_from_equality(expr: &Expr, schema: &dyn ColumnTypes) -> Option<(Expr, bool)> {
+    let Expr::BinaryExpr(BinaryExpr { left, op, right }) = expr else {
+        return None;
+    };
+    let distinct = match op {
+        Operator::IsDistinctFrom => true,
+        Operator::IsNotDistinctFrom => false,
+        _ => return None,
+    };
+    let is_value = |expr: &Expr| extract_literal(expr).is_some_and(|value| !value.is_null());
+    if !is_value(left) && !is_value(right) {
+        return None;
+    }
+    let equal = Expr::BinaryExpr(BinaryExpr::new(left.clone(), Operator::Eq, right.clone()));
+    Some((rewrite_numeric(&equal, schema)?, distinct))
 }
 
 /// Lowers a simple `CASE operand WHEN value ...` to `CASE WHEN operand = value
@@ -379,8 +505,39 @@ fn lower_simple_case(case: &Case) -> Option<Expr> {
 /// Coerces an operand compared with a column to the column's type, then
 /// resolves what is inside it, such as a CASE under a CAST, which
 /// `coerce_expr` leaves as it is.
-fn coerce_operand(expr: &Expr, dtype: &DataType, schema: &Schema) -> Result<Expr> {
+fn coerce_operand(expr: &Expr, dtype: &DataType, schema: &dyn ColumnTypes) -> Result<Expr> {
     resolve_operand(&coerce_expr(expr, dtype)?, schema)
+}
+
+/// Like `coerce_operand`, but leaves a string compared with a date, time or
+/// timestamp column for DataFusion to parse as a date, a time in the column's
+/// unit or a nanosecond timestamp, as it does in a comparison nested in
+/// another expression.
+fn coerce_compared_operand(
+    expr: &Expr,
+    dtype: &DataType,
+    schema: &dyn ColumnTypes,
+) -> Result<Expr> {
+    let is_string = matches!(
+        expr,
+        Expr::Literal(
+            ScalarValue::Utf8(_) | ScalarValue::LargeUtf8(_) | ScalarValue::Utf8View(_),
+            _
+        )
+    );
+    let is_temporal = matches!(
+        dtype,
+        DataType::Timestamp(..)
+            | DataType::Date32
+            | DataType::Date64
+            | DataType::Time32(_)
+            | DataType::Time64(_)
+    );
+    if is_string && is_temporal {
+        Ok(expr.clone())
+    } else {
+        coerce_operand(expr, dtype, schema)
+    }
 }
 
 /// Resolves every comparison nested in `expr` as a standalone filter would be
@@ -391,10 +548,10 @@ fn coerce_operand(expr: &Expr, dtype: &DataType, schema: &Schema) -> Result<Expr
 /// `uint8_col + 300`. `expr` itself is left to the caller.
 ///
 /// Narrowing a nested comparison is best effort. DataFusion parses function
-/// arguments itself, so `0.06` there is a double and `'2024-01-02'` a plain
-/// string, which may not convert to the column type the way Lance's own
-/// literals do. Such a comparison is left for DataFusion to coerce.
-fn resolve_nested(expr: &Expr, schema: &Schema) -> Result<Expr> {
+/// arguments itself, so `0.06` there is a double, which may not convert to the
+/// column type the way Lance's own literals do. Such a comparison is left for
+/// DataFusion to coerce.
+fn resolve_nested(expr: &Expr, schema: &dyn ColumnTypes) -> Result<Expr> {
     Ok(expr
         .clone()
         .map_children(|child| Ok(Transformed::yes(resolve_operand(&child, schema)?)))?
@@ -405,7 +562,7 @@ fn resolve_nested(expr: &Expr, schema: &Schema) -> Result<Expr> {
 /// CASE, otherwise only the comparisons nested in it. A comparison whose
 /// literal does not convert to the column type is kept as it is, with only
 /// the comparisons nested in it resolved.
-fn resolve_operand(expr: &Expr, schema: &Schema) -> Result<Expr> {
+fn resolve_operand(expr: &Expr, schema: &dyn ColumnTypes) -> Result<Expr> {
     match expr {
         Expr::Case(Case { expr: Some(_), .. }) => resolve_expr(expr, schema),
         _ if is_comparison_expr(expr) => {
@@ -415,15 +572,29 @@ fn resolve_operand(expr: &Expr, schema: &Schema) -> Result<Expr> {
     }
 }
 
+/// Whether `op` is arithmetic on its operands. A literal operand of
+/// arithmetic on a column is narrowed to the column's type when it converts,
+/// so `int32_col * 2` stays `Int32`. One that does not, such as the `1.5` in
+/// `int32_col * 1.5` or the `300` in `uint8_col + 300`, is left for DataFusion
+/// to promote, as it is in arithmetic nested in another expression.
+fn is_arithmetic(op: &Operator) -> bool {
+    op.is_numerical_operators()
+        || matches!(
+            op,
+            Operator::BitwiseAnd
+                | Operator::BitwiseOr
+                | Operator::BitwiseXor
+                | Operator::BitwiseShiftLeft
+                | Operator::BitwiseShiftRight
+        )
+}
+
 /// Whether `expr` is a comparison `resolve_expr` narrows a literal operand of.
 /// Arithmetic is not, so `uint8_col + 300` still promotes; a comparison on it,
 /// such as `uint8_col + 300 > 400`, leaves the arithmetic to DataFusion.
 fn is_comparison_expr(expr: &Expr) -> bool {
     match expr {
-        Expr::BinaryExpr(BinaryExpr { op, .. }) => {
-            is_comparison(op)
-                || matches!(op, Operator::IsDistinctFrom | Operator::IsNotDistinctFrom)
-        }
+        Expr::BinaryExpr(BinaryExpr { op, .. }) => is_comparison(op),
         Expr::Between(_) | Expr::InList(_) => true,
         _ => false,
     }
@@ -564,8 +735,97 @@ mod tests {
 
     use super::*;
 
+    use arrow_array::cast::AsArray;
+    use arrow_array::{Array, RecordBatch};
     use arrow_schema::{Field, Schema as ArrowSchema};
     use datafusion::common::Column;
+
+    #[test]
+    fn test_arrow_column_types_match_lance() {
+        let leaf = |name: &str| Arc::new(Field::new(name, DataType::Int32, true));
+        let inner = DataType::Struct(vec![leaf("x"), leaf("y.z")].into());
+        let arrow = ArrowSchema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new(
+                "s",
+                DataType::Struct(
+                    vec![leaf("x"), Arc::new(Field::new("t", inner.clone(), true))].into(),
+                ),
+                true,
+            ),
+            Field::new(
+                "l",
+                DataType::List(Arc::new(Field::new("item", inner.clone(), true))),
+                true,
+            ),
+            Field::new("fl", DataType::FixedSizeList(leaf("item"), 2), true),
+            Field::new(
+                "fs",
+                DataType::FixedSizeList(Arc::new(Field::new("item", inner, true)), 2),
+                true,
+            ),
+            Field::new("ll", DataType::LargeList(leaf("item")), true),
+            Field::new(
+                "m",
+                DataType::Map(
+                    Arc::new(Field::new(
+                        "entries",
+                        DataType::Struct(
+                            vec![
+                                Arc::new(Field::new("key", DataType::Utf8, false)),
+                                leaf("value"),
+                            ]
+                            .into(),
+                        ),
+                        false,
+                    )),
+                    false,
+                ),
+                true,
+            ),
+            Field::new(
+                "d",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                true,
+            ),
+        ]);
+        let lance = Schema::try_from(&arrow).unwrap();
+        let paths: &[&[&str]] = &[
+            &["a"],
+            &["missing"],
+            &["dotted.name"],
+            &["`dotted.name`"],
+            &["s"],
+            &["s", "x"],
+            &["s", "t", "y.z"],
+            &["s.x"],
+            &["s.t.x"],
+            &["s.t.`y.z`"],
+            &["s", "missing"],
+            &["s.missing"],
+            &["a", "x"],
+            &["l"],
+            &["l.item"],
+            &["l.item.x"],
+            &["l", "item"],
+            &["fl.item"],
+            &["fs.item"],
+            &["fs.item.x"],
+            &["fs", "item"],
+            &["ll.item"],
+            &["m.entries.key"],
+            &["m.entries"],
+            &["m.entries.value"],
+            &["m", "entries"],
+            &["d"],
+            &["`s`.x"],
+            &[""],
+            &[],
+        ];
+        for path in paths {
+            assert_eq!(arrow.column_type(path), lance.column_type(path), "{path:?}");
+        }
+    }
 
     #[test]
     fn test_field_path_to_expr_preserves_case_sensitive_root_column() {
@@ -641,6 +901,21 @@ mod tests {
     }
 
     #[test]
+    fn test_resolve_expr_accepts_arc_schemas() {
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "a",
+            DataType::Float32,
+            false,
+        )]));
+        let lance_schema = Arc::new(Schema::try_from(arrow_schema.as_ref()).unwrap());
+        let expr = col("a").eq(lit(1_i64));
+
+        let expected = col("a").eq(lit(1.0_f32));
+        assert_eq!(resolve_expr(&expr, &lance_schema).unwrap(), expected);
+        assert_eq!(resolve_expr(&expr, &arrow_schema).unwrap(), expected);
+    }
+
+    #[test]
     fn test_resolve_in_expr() {
         // Type coercion should apply for `A IN (0)` or `A NOT IN (0)`
         let arrow_schema = ArrowSchema::new(vec![Field::new("a", DataType::Float32, false)]);
@@ -671,6 +946,85 @@ mod tests {
         assert_eq!(resolved, expected);
     }
 
+    /// An `IN` list on a `Float32` field of a struct is coerced to the field
+    /// type, as on a top-level column, so 0.3 matches the stored 0.3f32.
+    #[rstest::rstest]
+    #[case::in_list("s.x IN (0.3, 0.4)", vec![Some(true), Some(false), None])]
+    #[case::not_in_list("s.x NOT IN (0.3, 0.4)", vec![Some(false), Some(true), None])]
+    #[case::with_null("s.x IN (0.3, NULL)", vec![Some(true), None, None])]
+    #[case::top_level("x IN (0.3, 0.4)", vec![Some(true), Some(false), None])]
+    fn test_resolve_in_list_on_nested_float32(
+        #[case] sql: &str,
+        #[case] expected: Vec<Option<bool>>,
+    ) {
+        use arrow_array::{
+            Array, ArrayRef, BooleanArray, Float32Array, RecordBatch, StructArray, cast::AsArray,
+        };
+        let values: ArrayRef = Arc::new(Float32Array::from(vec![Some(0.3), Some(0.5), None]));
+        let nested = StructArray::from(vec![(
+            Arc::new(Field::new("x", DataType::Float32, true)),
+            values.clone(),
+        )]);
+        let batch =
+            RecordBatch::try_from_iter([("s", Arc::new(nested) as ArrayRef), ("x", values)])
+                .unwrap();
+        let planner = crate::planner::Planner::new(batch.schema());
+        let expr = planner.parse_filter(sql).unwrap();
+        let result = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        assert_eq!(result.len(), 3);
+        assert_eq!(result.as_boolean(), &BooleanArray::from(expected), "{sql}");
+    }
+
+    /// A compound item of an `IN` list on an `Int8` field keeps numeric
+    /// promotion: `100 + 100` is 200 rather than the -56 it wraps to as `Int8`,
+    /// and `x + 128` adds as `Int64` rather than failing to narrow 128.
+    #[rstest::rstest]
+    #[case::nested_constant_sum("s.q IN (100 + 100, 44)", [Some(false), Some(true), Some(false), None])]
+    #[case::nested_column_sum("s.q IN (x + 128)", [Some(false), Some(false), Some(true), None])]
+    #[case::nested_not_in_column_sum("s.q NOT IN (x + 128)", [Some(true), Some(true), Some(false), None])]
+    #[case::constant_sum("q IN (100 + 100, 44)", [Some(false), Some(true), Some(false), None])]
+    #[case::column_sum("q IN (x + 128)", [Some(false), Some(false), Some(true), None])]
+    fn test_resolve_in_list_compound_items_on_int8(
+        #[case] sql: &str,
+        #[case] expected: [Option<bool>; 4],
+    ) {
+        use arrow_array::{
+            ArrayRef, BooleanArray, Int8Array, Int64Array, RecordBatch, StructArray, cast::AsArray,
+        };
+        let q: ArrayRef = Arc::new(Int8Array::from(vec![Some(-56), Some(44), Some(1), None]));
+        let nested = StructArray::from(vec![(
+            Arc::new(Field::new("q", DataType::Int8, true)),
+            q.clone(),
+        )]);
+        let x: ArrayRef = Arc::new(Int64Array::from(vec![0, 0, -127, 0]));
+        let batch =
+            RecordBatch::try_from_iter([("s", Arc::new(nested) as ArrayRef), ("q", q), ("x", x)])
+                .unwrap();
+        let planner = crate::planner::Planner::new(batch.schema());
+        let expr = planner
+            .parse_filter(sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let expr = planner.optimize_expr(expr).unwrap();
+        let result = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        assert_eq!(
+            result.as_boolean(),
+            &BooleanArray::from(expected.to_vec()),
+            "{sql}"
+        );
+    }
+
     #[rstest::rstest]
     #[case::half("x > CAST(0.5 AS DOUBLE)", col("x").gt(lit(0.5_f32)))]
     #[case::reversed("CAST(0.5 AS DOUBLE) < x", lit(0.5_f32).lt(col("x")))]
@@ -684,6 +1038,10 @@ mod tests {
     #[case::inexact(
         "x = CAST(0.1 AS DOUBLE)",
         col("x").eq(cast(lit(0.1), DataType::Float64))
+    )]
+    #[case::inexact_sum(
+        "x = CAST(1.0 + 0.2 AS DOUBLE)",
+        col("x").eq(cast(lit(1.0) + lit(0.2), DataType::Float64))
     )]
     #[case::overflow(
         "x > CAST(1e300 AS DOUBLE)",
@@ -1075,5 +1433,77 @@ mod tests {
             .unwrap();
         let value = ScalarValue::try_from_array(result.as_ref(), 0).unwrap();
         assert_eq!(value.to_string(), expected, "{sql}: {value:?}");
+    }
+
+    /// `IS [NOT] DISTINCT FROM` a value the column type cannot hold compares
+    /// exactly, as `=` does, rather than failing to convert the literal.
+    #[rstest::rstest]
+    #[case::above_type("i IS DISTINCT FROM 200", [true, true, true, true])]
+    #[case::above_type_not("i IS NOT DISTINCT FROM 200", [false, false, false, false])]
+    #[case::literal_first("200 IS DISTINCT FROM i", [true, true, true, true])]
+    #[case::below_type("i IS NOT DISTINCT FROM -129", [false, false, false, false])]
+    #[case::float_zero("i IS NOT DISTINCT FROM 0.0", [false, true, false, false])]
+    #[case::float_zero_distinct("i IS DISTINCT FROM 0.0", [true, false, true, true])]
+    #[case::fraction("i IS NOT DISTINCT FROM 1.5", [false, false, false, false])]
+    #[case::unsigned_negative("u IS NOT DISTINCT FROM -1", [false, false, false, false])]
+    #[case::unsigned_negative_distinct("u IS DISTINCT FROM -1", [true, true, true, true])]
+    #[case::decimal("d IS NOT DISTINCT FROM 3.5", [true, false, false, false])]
+    #[case::decimal_distinct("d IS DISTINCT FROM 3.5", [false, true, true, true])]
+    #[case::decimal_finer_scale("d IS DISTINCT FROM 1.255", [true, true, true, true])]
+    #[case::decimal_finer_scale_not("d IS NOT DISTINCT FROM 1.255", [false, false, false, false])]
+    #[case::in_range("i IS NOT DISTINCT FROM 1", [true, false, false, false])]
+    #[case::null("i IS DISTINCT FROM NULL", [true, true, true, false])]
+    #[case::null_cast("i IS NOT DISTINCT FROM TRY_CAST('bad' AS DOUBLE)", [false, false, false, true])]
+    #[case::null_sum("i IS DISTINCT FROM 1 + NULL", [true, true, true, false])]
+    fn test_distinct_from_value_outside_column_type(
+        #[case] sql: &str,
+        #[case] expected: [bool; 4],
+    ) {
+        let batch = RecordBatch::try_from_iter(vec![
+            (
+                "i",
+                Arc::new(arrow_array::Int8Array::from(vec![
+                    Some(1),
+                    Some(0),
+                    Some(-128),
+                    None,
+                ])) as arrow_array::ArrayRef,
+            ),
+            (
+                "u",
+                Arc::new(arrow_array::UInt8Array::from(vec![
+                    Some(0),
+                    Some(255),
+                    Some(7),
+                    None,
+                ])),
+            ),
+            (
+                "d",
+                Arc::new(
+                    arrow_array::Decimal128Array::from(vec![Some(350), Some(125), Some(0), None])
+                        .with_precision_and_scale(10, 2)
+                        .unwrap(),
+                ),
+            ),
+        ])
+        .unwrap();
+        let planner = crate::planner::Planner::new(batch.schema());
+        let expr = planner.parse_filter(sql).unwrap();
+        let expr = planner.optimize_expr(expr).unwrap();
+        let result = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        let result = result.as_boolean();
+        assert_eq!(result.null_count(), 0, "{sql}");
+        assert_eq!(
+            result.values().iter().collect::<Vec<_>>(),
+            expected,
+            "{sql}"
+        );
     }
 }

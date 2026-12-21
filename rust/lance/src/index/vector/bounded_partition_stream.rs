@@ -573,6 +573,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shared_results_keep_their_window_entry_until_the_last_drop() {
+        use futures::FutureExt;
+
+        let jobs = (0..3).map(|i| Ok(WeightedJob::new(1, async move { Ok(i) })));
+        let mut output = BoundedPartitionStream::try_new(stream::iter(jobs), 2, 64, 2).unwrap();
+        let first = output.try_next().await.unwrap().unwrap();
+        let second = output.try_next().await.unwrap().unwrap();
+        // Simulate another partition result that retains a backing slice and
+        // the same admission permit as the first result.
+        let last_sibling = first.permit.clone().unwrap();
+        drop(first);
+        assert!(output.try_next().now_or_never().is_none());
+        assert_eq!(output.stats(), (2, 2, 2, 2));
+        drop(last_sibling);
+        let third = output.try_next().await.unwrap().unwrap();
+        assert_eq!(third.value, 2);
+        drop((second, third));
+        assert!(output.try_next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn dropping_a_held_result_wakes_budget_blocked_stream() {
         let jobs = vec![
             Ok(WeightedJob::new(1, async { Ok(0) })),

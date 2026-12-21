@@ -93,6 +93,7 @@ All `IVF_*` indexes first partition vectors with an inverted-file (IVF) coarse q
 | `IVF_HNSW_FLAT` | Original vectors plus HNSW graph | Graph navigation within IVF partitions; exact candidate distances | Larger graph and storage overhead |
 | `IVF_HNSW_SQ` | Scalar-quantized vectors plus HNSW graph | Graph search with compressed candidate storage | More build parameters and graph overhead |
 | `IVF_HNSW_PQ` | Product-quantized vectors plus HNSW graph | Graph search with small candidate storage | Quantization and graph tuning both affect recall |
+| `IVF_HNSW_RQ` | RaBitQ-quantized vectors plus HNSW graph | Graph search with compact multi-bit candidate storage | Quantization and graph tuning both affect recall |
 
 **Start with `IVF_RQ` for most vector-search workloads.** It provides compact storage and multi-bit distance estimates without requiring PQ sub-vector configuration. Use `IVF_PQ` when its smaller index footprint or GPU-accelerated training is important, and `IVF_HNSW_*` when graph-based search fits your latency and recall requirements. Validate the choice against measured recall and latency on representative data rather than selecting by index size alone.
 
@@ -238,6 +239,41 @@ Important creation parameters:
 - `accelerator="cuda"` or `"mps"`: optional GPU acceleration for IVF_PQ training when the corresponding support is installed.
 
 The default index name is `<column>_idx`. Vector index creation uses `replace=False` by default, so pass `replace=True` explicitly to replace an existing index with the same name.
+
+### Save IVF centroids for a later build in Python
+
+Before a long index build, use the experimental `IndicesBuilder` API to train the IVF model separately. Save it outside the dataset directory so you can retry the build with the same centroids and distance metric.
+
+This example uses a local `vectors.lance` dataset with at least 128 `float32` vectors in the `vector` column. Training samples 32 rows per partition for four partitions.
+
+```python
+import lance
+from lance.indices import IndicesBuilder
+
+dataset = lance.dataset("vectors.lance")
+model = IndicesBuilder(dataset, "vector").train_ivf(
+    num_partitions=4, distance_type="l2", sample_rate=32
+)
+model.save("ivf.lance")
+```
+
+In a new Python process, reopen the dataset and load the model from the same directory. Lance infers the partition count from the centroids, skips k-means, and still assigns vectors to partitions and writes the index.
+
+```python
+import lance
+from lance.indices import IvfModel
+
+dataset = lance.dataset("vectors.lance")
+model = IvfModel.load("ivf.lance")
+dataset.create_index(
+    "vector",
+    "IVF_FLAT",
+    metric=model.distance_type,
+    ivf_centroids=model.centroids,
+)
+```
+
+`model.save()` writes a Lance file. Pass the loaded centroids to `ivf_centroids` as shown above. The separate `ivf_centroids_file` parameter expects a NumPy `.npy` file of shape `(num_partitions, dimension)`.
 
 ## Tune Search Parameters
 

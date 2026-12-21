@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use async_trait::async_trait;
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use log::{info, warn};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -16,7 +16,7 @@ use tracing::instrument;
 
 use super::backpressure::DurabilityResult;
 use super::stats::SharedWriteStats;
-use super::tasks::{MessageFactory, MessageHandler};
+use super::tasks::MessageHandler;
 use super::writer::{ResidentMemTables, WriterState, now_millis, publish_memory};
 use crate::dataset::mem_wal::index::MemIndexSpec;
 use crate::dataset::mem_wal::memtable::MemTable;
@@ -24,8 +24,7 @@ use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
 use crate::dataset::mem_wal::memtable::flush::{MemTableFlusher, TriggerMemTableFlush};
 use crate::dataset::mem_wal::observer::WalObserver;
 use crate::dataset::mem_wal::wal::{
-    TriggerIndexApply, TriggerWalFlush, WalFlushFailure, WalFlushResult, WalFlushSource,
-    WalFlusher, WalOnlyState, WriterCursors, apply_index_range, empty_flush_result,
+    TriggerIndexApply, WalFlusher, WriterCursors, apply_index_range,
 };
 
 /// The oldest store that still owes the WAL an append, or `None` when everything
@@ -40,7 +39,7 @@ use crate::dataset::mem_wal::wal::{
 /// enqueued before a freeze is handled after it and would resolve to the incoming
 /// memtable. Selecting by cursor instead makes the target a function of what is
 /// actually durable, not of when the timer happened to fire.
-fn next_pending_store(
+pub(in crate::dataset::mem_wal) fn next_pending_store(
     frozen: impl Iterator<Item = Arc<BatchStore>>,
     active: Arc<BatchStore>,
     durable: usize,
@@ -86,239 +85,6 @@ impl MessageHandler<TriggerIndexApply> for IndexApplyHandler {
                 Err(e)
             }
         }
-    }
-}
-
-pub(super) struct WalFlushHandler {
-    wal_flusher: Arc<WalFlusher>,
-    /// MemTable-mode writer state, used to detect "frozen vs active" flushes
-    /// via Arc::ptr_eq on the active batch_store. `None` when running in
-    /// WAL-only mode (no MemTable, no frozen-vs-active distinction).
-    memtable_state: Option<Arc<RwLock<WriterState>>>,
-    /// WAL-only-mode pending queue, so a background tick can resolve to the
-    /// batches still owed an append. `None` in MemTable mode. Exactly one of
-    /// `memtable_state` / `wal_only_state` is `Some`.
-    wal_only_state: Option<Arc<WalOnlyState>>,
-    /// How often to append in the background. `None` disables the ticker, leaving
-    /// the append size-triggered (and freeze/close-triggered) only.
-    flush_interval: Option<Duration>,
-    stats: SharedWriteStats,
-    observer: Option<Arc<dyn WalObserver>>,
-}
-
-impl WalFlushHandler {
-    pub(super) fn new(
-        wal_flusher: Arc<WalFlusher>,
-        memtable_state: Option<Arc<RwLock<WriterState>>>,
-        wal_only_state: Option<Arc<WalOnlyState>>,
-        flush_interval: Option<Duration>,
-        stats: SharedWriteStats,
-        observer: Option<Arc<dyn WalObserver>>,
-    ) -> Self {
-        Self {
-            wal_flusher,
-            memtable_state,
-            wal_only_state,
-            flush_interval,
-            stats,
-            observer,
-        }
-    }
-}
-
-#[async_trait]
-impl MessageHandler<TriggerWalFlush> for WalFlushHandler {
-    /// Append periodically in the background.
-    ///
-    /// This is what the flush interval was always supposed to mean. It routed to
-    /// a timer that was only ever *evaluated on the write path*, so it could add
-    /// a redundant trigger but never delay or batch one — with every durable put
-    /// triggering its own append, tuning the knob did nothing at all.
-    ///
-    /// The ticker exists to bound S3 API cost: an append is a PUT, billed per
-    /// call, and it is the only thing on this schedule. The index apply is not —
-    /// it is in-memory and free to batch, so it runs per-put on its own task.
-    fn tickers(&mut self) -> Vec<(Duration, MessageFactory<TriggerWalFlush>)> {
-        // No interval => no ticker. A zero interval would panic in tokio.
-        let Some(interval) = self.flush_interval.filter(|d| !d.is_zero()) else {
-            return vec![];
-        };
-        // The tick names no store: `MessageFactory` is synchronous and cannot take
-        // the async state lock. `handle()` resolves it against the cursor.
-        vec![(
-            interval,
-            Box::new(|| TriggerWalFlush {
-                source: WalFlushSource::NextPending,
-                end_batch_position: 0,
-                done: None,
-            }),
-        )]
-    }
-
-    async fn handle(&mut self, message: TriggerWalFlush) -> Result<()> {
-        let TriggerWalFlush {
-            source,
-            end_batch_position,
-            done,
-        } = message;
-
-        // A timer tick names no store — resolve it now, at handle time.
-        let (source, end_batch_position) = match source {
-            WalFlushSource::NextPending => match self.resolve_next_pending().await {
-                Some(resolved) => resolved,
-                // Everything is already durable; the tick has nothing to do.
-                None => return Ok(()),
-            },
-            other => (other, end_batch_position),
-        };
-
-        let result = self.do_flush(source, end_batch_position).await;
-
-        // Propagate the just-appended WAL entry position back into the
-        // writer state so a subsequent MemTable freeze can stamp the
-        // correct `covered_wal_entry_position` into the manifest. Without
-        // this, `replay_after_wal_entry_position` stays at 0 and replay
-        // re-reads already-flushed entries after restart.
-        //
-        // Always update state before signalling the completion cell so any
-        // waiter that reads state immediately after the cell fires sees
-        // the new position.
-        if let (Ok(flush_result), Some(state_lock)) = (&result, &self.memtable_state)
-            && let Some(entry) = &flush_result.entry
-        {
-            let mut state = state_lock.write().await;
-            state.last_flushed_wal_entry_position =
-                state.last_flushed_wal_entry_position.max(entry.position);
-        }
-
-        // Notify completion if requested. Carry the typed fence reason through
-        // the cell (not just a string) so a waiter rebuilds the right error.
-        if let Some(cell) = done {
-            cell.write(result.map_err(|e| WalFlushFailure::from_error(&e)));
-        }
-
-        Ok(())
-    }
-}
-
-impl WalFlushHandler {
-    /// Pick the store the WAL still owes an append, oldest first.
-    ///
-    /// **WAL entries must be appended in global batch-position order for the
-    /// writer's lifetime.** `WalAppender::append` assigns each entry's position
-    /// from its own counter, in call order; replay walks those positions
-    /// ascending and assigns row positions in that order; and primary-key recency
-    /// is "newest visible row position wins". So append order fixes dedup order.
-    /// Append two memtables out of order and replay silently hands the dedup to
-    /// the *stale* row — corruption that survives the crash that caused it, and
-    /// that a full scan cannot see.
-    ///
-    /// Resolving to "the active memtable" would break exactly that: a tick
-    /// enqueued before a freeze is handled after it, resolves to the incoming
-    /// memtable, and appends its batches ahead of the outgoing memtable's tail.
-    /// So the target is a function of `durable`, not of when the timer fired.
-    ///
-    /// Safe to walk the frozen list because a store that still owes an append
-    /// cannot be swept: its SSTable flush is blocked on the completion cell that only
-    /// that append fires.
-    ///
-    /// In WAL-only mode there is a single FIFO pending queue and no memtable
-    /// rotation, so the ordering hazard above cannot arise: the tick resolves to
-    /// the queue whenever it holds un-appended batches.
-    async fn resolve_next_pending(&self) -> Option<(WalFlushSource, usize)> {
-        if let Some(state_lock) = self.memtable_state.as_ref() {
-            let state = state_lock.read().await;
-            let durable = self.wal_flusher.durable();
-
-            return next_pending_store(
-                state
-                    .frozen_memtables
-                    .iter()
-                    .map(|frozen| frozen.memtable.batch_store()),
-                state.memtable.batch_store(),
-                durable,
-            )
-            .map(|store| {
-                let end = store.len();
-                (WalFlushSource::BatchStore { batch_store: store }, end)
-            });
-        }
-
-        let state = self.wal_only_state.as_ref()?;
-        if state.batch_count() == 0 {
-            // Everything already appended; the tick has nothing to do.
-            return None;
-        }
-        // `flush_from_wal_only` snapshots the whole queue, so the end position
-        // is informational here; carry the next position for symmetry.
-        let end = state.next_batch_position();
-        Some((
-            WalFlushSource::WalOnly {
-                state: Arc::clone(state),
-            },
-            end,
-        ))
-    }
-
-    /// Unified flush method for both active and frozen memtables and for
-    /// WAL-only mode.
-    ///
-    /// For BatchStore sources, detects frozen vs active flush by comparing
-    /// the passed batch_store with the current active memtable's
-    /// batch_store. If different, it's a frozen memtable flush.
-    #[instrument(
-        name = "wal_do_flush",
-        level = "debug",
-        skip_all,
-        fields(end_batch_position)
-    )]
-    async fn do_flush(
-        &self,
-        source: WalFlushSource,
-        end_batch_position: usize,
-    ) -> Result<WalFlushResult> {
-        let start = Instant::now();
-
-        // Early-out for BatchStore sources where the watermark already
-        // covers the requested end position. Detection of "frozen flush"
-        // requires the active memtable's batch_store; WAL-only handlers
-        // don't have one (`memtable_state` is `None`) and never receive a
-        // BatchStore source, so the early-out simplifies to the watermark
-        // comparison.
-        if let WalFlushSource::BatchStore { batch_store, .. } = &source {
-            let flushed_up_to = batch_store.local_end(self.wal_flusher.durable());
-            let is_frozen_flush = if let Some(state_lock) = &self.memtable_state {
-                let state = state_lock.read().await;
-                !Arc::ptr_eq(batch_store, &state.memtable.batch_store())
-            } else {
-                false
-            };
-            if !is_frozen_flush && flushed_up_to >= end_batch_position {
-                return Ok(empty_flush_result());
-            }
-        }
-
-        // Delegate the actual flush to the WalFlusher.
-        let flush_result = self.wal_flusher.flush(&source, end_batch_position).await?;
-
-        let batches_flushed = flush_result
-            .entry
-            .as_ref()
-            .map(|e| e.num_batches)
-            .unwrap_or(0);
-
-        if batches_flushed > 0 {
-            // One reading for both sinks, so the cumulative total and the
-            // per-flush observation cannot disagree.
-            let elapsed = start.elapsed();
-            self.stats.record_wal_flush(elapsed, flush_result.wal_bytes);
-            self.stats.record_wal_io(flush_result.wal_io_duration);
-            if let Some(observer) = &self.observer {
-                observer.on_wal_flush(elapsed, flush_result.wal_bytes);
-            }
-        }
-
-        Ok(flush_result)
     }
 }
 
@@ -398,16 +164,11 @@ pub(super) async fn sweep_expired_frozen(
     let now = now_millis();
     let grace_ms = grace.as_millis() as u64;
     let mut state = state.write().await;
-    let before = state.frozen_memtables.len();
-    state
-        .frozen_memtables
-        .retain(|frozen| match frozen.flushed_at_ms {
-            Some(flushed_at) => now.saturating_sub(flushed_at) < grace_ms,
-            None => true,
-        });
-    // Eviction is the only thing that reclaims a grace-retained generation,
-    // so this is where its bytes leave the memory view.
-    if state.frozen_memtables.len() != before {
+    if state.retire_frozen(|frozen| {
+        frozen
+            .flushed_at_ms
+            .is_some_and(|flushed_at| now.saturating_sub(flushed_at) >= grace_ms)
+    }) {
         publish_memory(memory, &state);
     }
 }
@@ -614,9 +375,7 @@ impl MemTableFlushHandler {
             if flush_result.is_ok() {
                 let sstable = memtable.generation();
                 if self.grace.is_zero() {
-                    state
-                        .frozen_memtables
-                        .retain(|frozen| frozen.memtable.generation() != sstable);
+                    state.retire_frozen(|frozen| frozen.memtable.generation() == sstable);
                 } else {
                     let now = now_millis();
                     for frozen in state.frozen_memtables.iter_mut() {

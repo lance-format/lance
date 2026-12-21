@@ -34,6 +34,7 @@ use lance_linalg::distance::dot_f16::{
     PackedCentroidsF16, amx_fp16_available, amx_fp16_supported, dot_f16_batch_16,
 };
 use lance_linalg::distance::hamming::{hamming, hamming_distance_batch_into};
+use lance_linalg::distance::l2::F32L2Kernel;
 use lance_linalg::distance::{DistanceType, Normalize, dot_distance_batch_into};
 use lance_linalg::kernels::{
     Normalizable, argmin_value_float, argmin_value_float_with_bias, normalize,
@@ -58,7 +59,7 @@ mod membership_owner_index;
 pub mod profile;
 
 use emeans::assign::{CenteredCentroids, DotCentroids, NearestCentroid, assign_rows_dot};
-use emeans::{EMeansParams, train_emeans};
+use emeans::{BatchSize, EMeansParams, train_emeans_with_l2};
 use membership_owner_index::MembershipOwnerIndex;
 use profile::{Phase, Work};
 
@@ -414,6 +415,9 @@ fn kmeans_has_converged(previous_loss: f64, loss: f64, tolerance: f64) -> bool {
 }
 
 pub trait KMeansAlgo<T: Num> {
+    /// Pair scoring for temporary centroid graphs and exact winner distances.
+    const F32_L2: F32L2Kernel = F32L2Kernel::Standard;
+
     /// Recompute the membership of each vector.
     ///
     /// Parameters:
@@ -548,8 +552,9 @@ fn gemm_membership_and_dist(
     centroids: &[f32],
     data: &[f32],
     dimension: usize,
+    f32_l2: F32L2Kernel,
 ) -> (Vec<Option<u32>>, Vec<Option<f32>>) {
-    let prepared = f32::prepare_centroids(centroids, dimension);
+    let prepared = f32::prepare_centroids(centroids, dimension, f32_l2);
     let num_rows = data.len() / dimension;
     let chunk_rows = membership_task_rows(num_rows, dimension);
     data[..num_rows * dimension]
@@ -623,6 +628,7 @@ fn gemm_membership_of_rows(
     dimension: usize,
     indices: &[usize],
     is_dot: bool,
+    f32_l2: F32L2Kernel,
 ) -> Vec<Option<u32>> {
     enum Prepared {
         L2(CenteredCentroids),
@@ -631,7 +637,7 @@ fn gemm_membership_of_rows(
     let prepared = if is_dot {
         Prepared::Dot(DotCentroids::new(centroids, dimension, None))
     } else {
-        Prepared::L2(f32::prepare_centroids(centroids, dimension))
+        Prepared::L2(f32::prepare_centroids(centroids, dimension, f32_l2))
     };
     let chunk_rows = membership_task_rows(indices.len(), dimension);
     indices
@@ -949,18 +955,25 @@ fn dot_membership_amx_f16(
     )
 }
 
-pub struct KMeansAlgoFloat<T: ArrowNumericType>
+pub struct KMeansAlgoFloat<T: ArrowNumericType, const FOUR_ACCUMULATORS: bool = false>
 where
     T::Native: Float + Num,
 {
     phantom_data: std::marker::PhantomData<T>,
 }
 
-impl<T: ArrowNumericType + MaybeF16 + MaybeF32> KMeansAlgo<T::Native> for KMeansAlgoFloat<T>
+impl<T: ArrowNumericType + MaybeF16 + MaybeF32, const FOUR_ACCUMULATORS: bool> KMeansAlgo<T::Native>
+    for KMeansAlgoFloat<T, FOUR_ACCUMULATORS>
 where
     T::Native: Float + Dot + L2 + MulAssign + DivAssign + AddAssign + FromPrimitive + Sync,
     PrimitiveArray<T>: From<Vec<T::Native>>,
 {
+    const F32_L2: F32L2Kernel = if FOUR_ACCUMULATORS {
+        F32L2Kernel::FourAccumulators
+    } else {
+        F32L2Kernel::Standard
+    };
+
     fn compute_membership_and_dist(
         centroids: &[T::Native],
         data: &[T::Native],
@@ -985,7 +998,7 @@ where
                 (T::as_f32_slice(centroids), T::as_f32_slice(data))
             && !fits_l2_prepared(centroids.len(), dimension)
         {
-            return gemm_membership_and_dist(centroids, data, dimension);
+            return gemm_membership_and_dist(centroids, data, dimension, Self::F32_L2);
         }
         // Dot assignment of `f32` vectors, balanced or not, as in Lloyd
         // training and the IVF shuffle. PQ-sized tables keep the per-vector
@@ -1117,6 +1130,7 @@ where
                     dimension,
                     indices,
                     distance_type == DistanceType::Dot,
+                    Self::F32_L2,
                 )
             }
             _ => gathered_membership_of_rows::<T::Native, Self>(
@@ -1492,6 +1506,15 @@ impl KMeans {
         &self,
         data: &FixedSizeListArray,
     ) -> arrow::error::Result<KMeansMembershipAndDistances> {
+        self.compute_membership_and_distances_with_l2(data, F32L2Kernel::Standard)
+    }
+
+    /// Assign with the pairwise reduction selected by the enclosing index build.
+    pub fn compute_membership_and_distances_with_l2(
+        &self,
+        data: &FixedSizeListArray,
+        f32_l2: F32L2Kernel,
+    ) -> arrow::error::Result<KMeansMembershipAndDistances> {
         if data.value_length() as usize != self.dimension {
             return Err(ArrowError::InvalidArgumentError(format!(
                 "KMeans: data dimension {} does not match centroid dimension {}",
@@ -1522,10 +1545,11 @@ impl KMeans {
             }
         }
 
-        let index = SimpleIndex::may_train_index(
+        let index = SimpleIndex::may_train_index_with_l2(
             self.centroids.clone(),
             self.dimension,
             self.distance_type,
+            f32_l2,
         )
         .map_err(|e| ArrowError::ExternalError(Box::new(e)))?;
         match combination {
@@ -1545,7 +1569,15 @@ impl KMeans {
             (DataType::Float32, DataType::Float32, DistanceType::L2 | DistanceType::Dot) => {
                 let data_values = data.values().as_primitive::<Float32Type>().values();
                 let centroids = self.centroids.as_primitive::<Float32Type>().values();
-                Ok(KMeansAlgoFloat::<Float32Type>::compute_membership_and_dist(
+                let assign = match f32_l2 {
+                    F32L2Kernel::Standard => {
+                        KMeansAlgoFloat::<Float32Type>::compute_membership_and_dist
+                    }
+                    F32L2Kernel::FourAccumulators => {
+                        KMeansAlgoFloat::<Float32Type, true>::compute_membership_and_dist
+                    }
+                };
+                Ok(assign(
                     centroids,
                     data_values,
                     self.dimension,
@@ -1665,10 +1697,11 @@ impl KMeans {
                     );
                 };
 
-                let index = SimpleIndex::may_train_index(
+                let index = SimpleIndex::may_train_index_with_l2(
                     kmeans.centroids.clone(),
                     kmeans.dimension,
                     kmeans.distance_type,
+                    Algo::F32_L2,
                 )?;
 
                 let assign_phase = profile::phase(Phase::LloydAssign);
@@ -1902,11 +1935,19 @@ impl KMeans {
         let train = || match &params.hierarchical_node_algorithm {
             KMeansAlgorithm::Lloyd => Self::train_kmeans::<T, Algo>(&training, k, &node_params),
             KMeansAlgorithm::EMeans(emeans_params) => {
+                // Nodes shrink down the hierarchy, so a fixed batch larger
+                // than a node's training rows uses all of them, as documented
+                // on `BatchSize::Fixed`.
+                let batch_size = match emeans_params.batch_size {
+                    BatchSize::Fixed(rows) => BatchSize::Fixed(rows.min(training_indices.len())),
+                    law => law,
+                };
                 let emeans_params = EMeansParams {
                     seed: node_params.seed,
+                    batch_size,
                     ..emeans_params.clone()
                 };
-                train_emeans(&training, k, &emeans_params)
+                train_emeans_with_l2(&training, k, &emeans_params, Algo::F32_L2)
                     .map_err(|e| ArrowError::ExternalError(Box::new(e)))
             }
         };
@@ -2165,6 +2206,27 @@ impl KMeans {
         k: usize,
         params: &KMeansParams,
     ) -> arrow::error::Result<Self> {
+        Self::new_with_kernel::<false>(data, k, params)
+    }
+
+    fn new_with_kernel<const FOUR_ACCUMULATORS: bool>(
+        data: &FixedSizeListArray,
+        k: usize,
+        params: &KMeansParams,
+    ) -> arrow::error::Result<Self> {
+        // Without a centroid, an iteration or a run, training has nothing to
+        // return, so reject these before they panic or yield an empty model.
+        if k == 0 {
+            return Err(ArrowError::InvalidArgumentError(
+                "KMeans: k must be greater than 0".to_string(),
+            ));
+        }
+        if params.max_iters == 0 || params.redos == 0 {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "KMeans: max_iters and redos must be greater than 0, got max_iters={} and redos={}",
+                params.max_iters, params.redos
+            )));
+        }
         let n = data.len();
         if n < k {
             return Err(ArrowError::InvalidArgumentError(format!(
@@ -2199,9 +2261,10 @@ impl KMeans {
                     )
                 }
                 (DataType::Float32, DistanceType::L2 | DistanceType::Dot) => {
-                    Self::train_hierarchical_kmeans::<Float32Type, KMeansAlgoFloat<Float32Type>>(
-                        data, k, params,
-                    )
+                    Self::train_hierarchical_kmeans::<
+                        Float32Type,
+                        KMeansAlgoFloat<Float32Type, FOUR_ACCUMULATORS>,
+                    >(data, k, params)
                 }
                 (DataType::Float64, DistanceType::L2 | DistanceType::Dot) => {
                     Self::train_hierarchical_kmeans::<Float64Type, KMeansAlgoFloat<Float64Type>>(
@@ -2225,7 +2288,9 @@ impl KMeans {
             }
 
             (DataType::Float32, DistanceType::L2 | DistanceType::Dot) => {
-                Self::train_kmeans::<Float32Type, KMeansAlgoFloat<Float32Type>>(data, k, params)
+                Self::train_kmeans::<Float32Type, KMeansAlgoFloat<Float32Type, FOUR_ACCUMULATORS>>(
+                    data, k, params,
+                )
             }
             (DataType::Float64, DistanceType::L2 | DistanceType::Dot) => {
                 Self::train_kmeans::<Float64Type, KMeansAlgoFloat<Float64Type>>(data, k, params)
@@ -2299,6 +2364,26 @@ pub fn kmeans_find_partitions_arrow_array(
     }
 }
 
+#[inline]
+fn f32_to_total_order_u32(v: f32) -> u32 {
+    let bits = v.to_bits();
+    if bits & 0x8000_0000 != 0 {
+        !bits
+    } else {
+        bits ^ 0x8000_0000
+    }
+}
+
+#[inline]
+fn total_order_u32_to_f32(bits: u32) -> f32 {
+    let raw = if bits & 0x8000_0000 != 0 {
+        bits ^ 0x8000_0000
+    } else {
+        !bits
+    };
+    f32::from_bits(raw)
+}
+
 /// KMeans finds N nearest partitions.
 ///
 /// Parameters:
@@ -2307,13 +2392,63 @@ fn smallest_nprobes(
     dists: Vec<f32>,
     nprobes: usize,
 ) -> arrow::error::Result<(UInt32Array, Float32Array)> {
-    // TODO: use heap to just keep nprobes smallest values.
-    let dists_arr = Float32Array::from(dists);
-    let indices = sort_to_indices(&dists_arr, None, Some(nprobes))?;
-    let dists = arrow::compute::take(&dists_arr, &indices, None)?
-        .as_primitive::<Float32Type>()
-        .clone();
-    Ok((indices, dists))
+    let n = dists.len();
+    let k = nprobes.min(n);
+    if k == 0 {
+        return Ok((
+            UInt32Array::from(Vec::<u32>::new()),
+            Float32Array::from(Vec::<f32>::new()),
+        ));
+    }
+    let pack = |d: f32, idx: usize| -> u64 {
+        ((f32_to_total_order_u32(d) as u64) << 32) | (idx as u32 as u64)
+    };
+    let sorted_keys: Vec<u64> = if k <= 64 && k.saturating_mul(8) < n {
+        // Bounded max-heap scan: avoids allocating an O(n) pair buffer and
+        // rejects ~98% of centroids with a single raw f32 comparison before
+        // packing or touching the heap.
+        let mut heap = std::collections::BinaryHeap::with_capacity(k);
+        for (idx, &d) in dists[..k].iter().enumerate() {
+            heap.push(pack(d, idx));
+        }
+        let mut worst = *heap.peek().expect("k > 0");
+        let mut worst_f32 = total_order_u32_to_f32((worst >> 32) as u32);
+        let mut worst_is_nan = worst_f32.is_nan();
+        for (offset, &d) in dists[k..].iter().enumerate() {
+            if d <= worst_f32 || worst_is_nan || d.is_nan() {
+                let key = pack(d, k + offset);
+                if key < worst {
+                    if let Some(mut top) = heap.peek_mut() {
+                        *top = key;
+                    }
+                    worst = *heap.peek().expect("k > 0");
+                    worst_f32 = total_order_u32_to_f32((worst >> 32) as u32);
+                    worst_is_nan = worst_f32.is_nan();
+                }
+            }
+        }
+        heap.into_sorted_vec()
+    } else {
+        let mut keys: Vec<u64> = dists
+            .into_iter()
+            .enumerate()
+            .map(|(idx, d)| pack(d, idx))
+            .collect();
+        if k < n {
+            keys.select_nth_unstable(k - 1);
+            keys.truncate(k);
+        }
+        keys.sort_unstable();
+        keys
+    };
+
+    let mut indices = Vec::with_capacity(k);
+    let mut sorted_dists = Vec::with_capacity(k);
+    for key in sorted_keys {
+        indices.push(key as u32);
+        sorted_dists.push(total_order_u32_to_f32((key >> 32) as u32));
+    }
+    Ok((UInt32Array::from(indices), Float32Array::from(sorted_dists)))
 }
 
 /// `Dot` distances from `query` to every centroid, through the AMX-FP16 kernel,
@@ -2437,12 +2572,21 @@ pub fn kmeans_find_partitions_binary(
 }
 
 /// Compute partitions from Arrow FixedSizeListArray.
-#[allow(clippy::type_complexity)]
 pub fn compute_partitions_arrow_array(
     centroids: &FixedSizeListArray,
     vectors: &FixedSizeListArray,
     distance_type: DistanceType,
-) -> arrow::error::Result<(Vec<Option<u32>>, Vec<Option<f32>>)> {
+) -> arrow::error::Result<KMeansMembershipAndDistances> {
+    compute_partitions_arrow_array_with_l2(centroids, vectors, distance_type, F32L2Kernel::Standard)
+}
+
+/// Assign rows using the enclosing build's pairwise f32 L2 reduction.
+pub fn compute_partitions_arrow_array_with_l2(
+    centroids: &FixedSizeListArray,
+    vectors: &FixedSizeListArray,
+    distance_type: DistanceType,
+    f32_l2: F32L2Kernel,
+) -> arrow::error::Result<KMeansMembershipAndDistances> {
     if centroids.value_length() != vectors.value_length() {
         return Err(ArrowError::InvalidArgumentError(
             "Centroids and vectors have different dimensions".to_string(),
@@ -2458,15 +2602,22 @@ pub fn compute_partitions_arrow_array(
             centroids.value_length(),
             distance_type,
         )),
-        (DataType::Float32, DataType::Float32) => Ok(compute_partitions_with_dists::<
-            Float32Type,
-            KMeansAlgoFloat<Float32Type>,
-        >(
-            centroids.values().as_primitive(),
-            vectors.values().as_primitive(),
-            centroids.value_length(),
-            distance_type,
-        )),
+        (DataType::Float32, DataType::Float32) => {
+            let assign = match f32_l2 {
+                F32L2Kernel::Standard => {
+                    compute_partitions_with_dists::<Float32Type, KMeansAlgoFloat<Float32Type>>
+                }
+                F32L2Kernel::FourAccumulators => {
+                    compute_partitions_with_dists::<Float32Type, KMeansAlgoFloat<Float32Type, true>>
+                }
+            };
+            Ok(assign(
+                centroids.values().as_primitive(),
+                vectors.values().as_primitive(),
+                centroids.value_length(),
+                distance_type,
+            ))
+        }
         (DataType::Float32, DataType::Int8) => Ok(compute_partitions_with_dists::<
             Float32Type,
             KMeansAlgoFloat<Float32Type>,
@@ -2562,10 +2713,33 @@ where
 #[allow(clippy::too_many_arguments)]
 pub fn train_kmeans<T: ArrowPrimitiveType>(
     array: &PrimitiveArray<T>,
+    params: KMeansParams,
+    dimension: usize,
+    k: usize,
+    sample_rate: usize,
+) -> Result<KMeans>
+where
+    T::Native: Dot + L2 + Normalize,
+    PrimitiveArray<T>: From<Vec<T::Native>>,
+{
+    train_kmeans_with_l2(
+        array,
+        params,
+        dimension,
+        k,
+        sample_rate,
+        F32L2Kernel::Standard,
+    )
+}
+
+/// Train with a build-local reduction for pairwise f32 L2 comparisons.
+pub fn train_kmeans_with_l2<T: ArrowPrimitiveType>(
+    array: &PrimitiveArray<T>,
     mut params: KMeansParams,
     dimension: usize,
     k: usize,
     sample_rate: usize,
+    f32_l2: F32L2Kernel,
 ) -> Result<KMeans>
 where
     T::Native: Dot + L2 + Normalize,
@@ -2596,7 +2770,10 @@ where
     let data = FixedSizeListArray::try_new_from_values(data, dimension as i32)?;
 
     params.balance_factor /= data.len() as f32;
-    let model = KMeans::new_with_params(&data, k, &params)?;
+    let model = match f32_l2 {
+        F32L2Kernel::Standard => KMeans::new_with_params(&data, k, &params),
+        F32L2Kernel::FourAccumulators => KMeans::new_with_kernel::<true>(&data, k, &params),
+    }?;
     Ok(model)
 }
 
@@ -2898,6 +3075,27 @@ mod tests {
                 assert!(e.to_string().contains("smaller than"));
             }
         }
+    }
+
+    #[rstest]
+    #[case::zero_k(0, 10, 1, "k must be greater than 0")]
+    #[case::zero_max_iters(2, 0, 1, "max_iters=0")]
+    #[case::zero_redos(2, 10, 0, "redos=0")]
+    fn test_kmeans_rejects_zero_k_iters_or_redos(
+        #[case] k: usize,
+        #[case] max_iters: u32,
+        #[case] redos: usize,
+        #[case] message: &str,
+    ) {
+        let data = FixedSizeListArray::try_new_from_values(
+            Float32Array::from((0..16).map(|v| v as f32).collect::<Vec<_>>()),
+            2,
+        )
+        .unwrap();
+        let params = KMeansParams::new(None, max_iters, redos, DistanceType::L2);
+        let error = KMeans::new_with_params(&data, k, &params).unwrap_err();
+        assert!(matches!(error, ArrowError::InvalidArgumentError(_)));
+        assert!(error.to_string().contains(message), "{error}");
     }
 
     #[test]
@@ -3269,7 +3467,7 @@ mod tests {
                     seed: Some(5),
                     ..params.clone()
                 };
-                train_emeans(&data, 16, &params).unwrap()
+                emeans::train_emeans(&data, 16, &params).unwrap()
             }
         };
 
@@ -4473,6 +4671,24 @@ mod tests {
         );
     }
 
+    /// A fixed batch larger than the deepest nodes' training rows must not
+    /// abort hierarchical training.
+    #[test]
+    fn test_hierarchical_emeans_fixed_batch_larger_than_node() {
+        const K: usize = 300;
+        let data = skewed_training_data(K * 32, 8);
+        let params = KMeansParams {
+            hierarchical_node_algorithm: KMeansAlgorithm::EMeans(EMeansParams {
+                batch_size: BatchSize::Fixed(K * 32),
+                ..Default::default()
+            }),
+            seed: Some(42),
+            ..Default::default()
+        };
+        let kmeans = KMeans::new_with_params(&data, K, &params).unwrap();
+        assert_eq!(kmeans.centroids.len(), K * 8);
+    }
+
     #[test]
     fn test_hierarchical_emeans_rejects_dot() {
         let data = skewed_training_data(300 * 4, 4);
@@ -4504,5 +4720,38 @@ mod tests {
             first.centroids.as_primitive::<Float32Type>().values(),
             second.centroids.as_primitive::<Float32Type>().values()
         );
+    }
+
+    #[test]
+    fn test_smallest_nprobes_matches_total_cmp_across_paths() {
+        let mut dists: Vec<f32> = (0..1024)
+            .map(|i| ((i * 7919) % 1024) as f32 * 0.25 - 50.0)
+            .collect();
+        dists[10] = -0.0;
+        dists[11] = 0.0;
+        dists[12] = -0.0;
+        dists[13] = f32::NEG_INFINITY;
+        dists[14] = f32::INFINITY;
+        dists[15] = f32::NAN;
+        dists[16] = dists[100]; // tie
+
+        let mut expected: Vec<(f32, u32)> = dists
+            .iter()
+            .enumerate()
+            .map(|(i, &d)| (d, i as u32))
+            .collect();
+        expected.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        // Exercises bounded max-heap (k=1, 20, 64), select_nth (k=200), and full sort (k=1024).
+        for k in [0, 1, 20, 64, 200, 1024, 2000] {
+            let (ids, vals) = smallest_nprobes(dists.clone(), k).unwrap();
+            let want = k.min(dists.len());
+            assert_eq!(ids.len(), want);
+            assert_eq!(vals.len(), want);
+            for (i, &(exp_dist, exp_id)) in expected.iter().enumerate().take(want) {
+                assert_eq!(ids.value(i), exp_id, "k={k} pos={i}");
+                assert_eq!(vals.value(i).to_bits(), exp_dist.to_bits(), "k={k} pos={i}");
+            }
+        }
     }
 }

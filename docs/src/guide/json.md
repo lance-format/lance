@@ -30,7 +30,7 @@ When you read JSON data back from Lance, it's automatically converted to Arrow's
 
 ## JSON Functions
 
-Lance provides a comprehensive set of JSON functions for querying and filtering JSON data. These functions can be used in filter expressions with methods like `to_table()`, `scanner()`, and SQL queries through DataFusion integration.
+Lance provides a comprehensive set of JSON functions for querying and filtering JSON data. These functions can be used in both filter and projection expressions with methods like `to_table()`, `scanner()`, and SQL queries through DataFusion integration.
 
 ### Data Access Functions
 
@@ -171,6 +171,31 @@ result = dataset.to_table(
     filter="json_get_bool(data, 'active') = true"
 )
 ```
+
+### Typed JSONPath Extraction
+
+`json_extract_string`, `json_extract_int`, `json_extract_float` and `json_extract_bool` evaluate a
+JSONPath, like `json_extract`, and return a typed value instead of serialized JSON text. They
+convert the value with the same rules as the matching `json_get_*` function.
+
+**Syntax:** `json_extract_int(json_column, json_path)`
+
+**Returns:** String, 64-bit integer, 64-bit float or boolean. The result is null if the path is
+not found, the value is JSON `null`, the value cannot be converted, or the path matches several
+values (which are selected as one array).
+
+**Example:**
+```python
+# Sample data: {"user": {"profile": {"name": "Alice"}, "age": 30}}
+result = dataset.to_table(
+    filter="json_extract_string(data, '$.user.profile.name') = 'Alice' "
+           "AND json_extract_int(data, '$.user.age') > 25"
+)
+```
+
+Use `json_get_*` for one literal key or array index; a key that contains `.` is only
+unambiguous there. Use `json_extract` when you need the JSON text of a nested value. These functions
+do not use a JSON index.
 
 ### Existence and Array Functions
 
@@ -417,6 +442,53 @@ complex_projects = dataset.to_table(
 )
 ```
 
+### Projecting JSON Fields
+
+You can use JSON functions in the `columns` dictionary of `to_table()` or `scanner()` to project extracted fields as output columns, optionally combined with a `filter`:
+
+```python
+import json
+import lance
+import pyarrow as pa
+
+records = pa.table({
+    "id": [1, 2, 3],
+    "data": pa.array([
+        json.dumps({"name": "Alice", "age": 30, "user": {"city": "New York"}}),
+        json.dumps({"name": "Bob", "age": 25, "user": {"city": "London"}}),
+        json.dumps({"name": "Carol", "age": 35, "user": {"city": "Tokyo"}}),
+    ], type=pa.json_()),
+})
+
+lance.write_dataset(records, "people.lance")
+dataset = lance.dataset("people.lance")
+
+# Project typed fields using json_get_* and json_extract_*
+result = dataset.to_table(
+    columns={
+        "id": "id",
+        "name": "json_get_string(data, 'name')",
+        "age": "json_get_int(data, 'age')",
+        "city": "json_extract_string(data, '$.user.city')",
+    },
+    filter="json_get_int(data, 'age') >= 30",
+)
+# result columns: id (int64), name (string), age (int64), city (string)
+# rows: Alice (30, "New York"), Carol (35, "Tokyo")
+
+# Project serialized JSON text with json_extract
+json_text = dataset.to_table(
+    columns={"city_json": "json_extract(data, '$.user.city')"}
+)
+# city_json: ['"New York"', '"London"', '"Tokyo"']
+```
+
+!!! note
+    Use `json_get_*` or `json_extract_*` in projections when you want native typed columns
+    (`string`, `int64`, `double`, or `bool`). `json_extract` returns serialized JSON text
+    (including surrounding quotes for strings), while `json_get` returns raw JSONB binary
+    bytes intended for chaining into nested lookups.
+
 ## Performance Considerations
 
 1. **Choose the right function**: Use `json_get_*` functions for direct field access and type conversion; use `json_extract` for complex JSONPath queries.
@@ -433,4 +505,3 @@ All JSON functions are available when using Lance with Apache DataFusion for SQL
 
 - JSONPath support follows standard JSONPath syntax but may not support all advanced features
 - Large JSON documents may impact query performance
-- JSON functions are currently only available for filtering, not for projection in query results

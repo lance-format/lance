@@ -9,6 +9,7 @@ from typing import Union
 import lance
 import pyarrow as pa
 import pytest
+from lance.file import LanceFileReader
 
 
 def check_json_type(ds: Union[lance.LanceDataset, pa.Table], col_name: str):
@@ -389,6 +390,167 @@ def test_json_get_functions():
         sql_result = pa.Table.from_batches(sql)
         assert result == sql_result
         assert result.num_rows == 2  # Alice (95.5) and Charlie ("92" -> 92.0)
+
+
+def test_json_extract_typed_functions():
+    """Test json_extract_* functions for typed JSONPath extraction."""
+    json_data = [
+        {
+            "user": {
+                "profile": {"name": "Alice"},
+                "age": 30,
+                "active": True,
+                "score": 95.5,
+            }
+        },
+        {
+            "user": {
+                "profile": {"name": "Bob"},
+                "age": 25,
+                "active": False,
+                "score": 87.3,
+            }
+        },
+        {"user": {"profile": {"name": "Charlie"}, "age": "35", "tags": ["a", "b"]}},
+        {"user": None},
+    ]
+    table = pa.table(
+        {
+            "id": [1, 2, 3, 4],
+            "data": pa.array([json.dumps(d) for d in json_data], type=pa.json_()),
+        }
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ds_path = Path(tmpdir) / "json_extract_typed_test.lance"
+        lance.write_dataset(table, ds_path)
+        dataset = lance.dataset(ds_path)
+
+        cases = [
+            ("json_extract_string(data, '$.user.profile.name') = 'Bob'", [2]),
+            ("json_extract_int(data, '$.user.age') > 28", [1, 3]),
+            ("json_extract_bool(data, '$.user.active')", [1]),
+            ("json_extract_float(data, '$.user.score') > 90", [1]),
+            # A path matching a container converts to null.
+            ("json_extract_string(data, '$.user.tags') IS NULL", [1, 2, 3, 4]),
+            ("json_extract_string(data, '$.user.tags[1]') = 'b'", [3]),
+        ]
+        for predicate, expected in cases:
+            result = dataset.to_table(filter=predicate)
+            sql = (
+                dataset.sql(f"SELECT * FROM dataset WHERE {predicate}")
+                .build()
+                .to_batch_records()
+            )
+            assert result == pa.Table.from_batches(sql), predicate
+            assert result["id"].to_pylist() == expected, predicate
+
+
+@pytest.mark.parametrize("large", [False, True], ids=["list", "large"])
+@pytest.mark.parametrize("data_storage_version", ["2.1", "2.2"])
+def test_update_json_list_literal_validates_and_encodes_items(
+    tmp_path, large, data_storage_version
+):
+    item = pa.field("item", pa.json_(), metadata={b"source": b"catalog"})
+    dtype = pa.large_list(item) if large else pa.list_(item)
+    array_type = pa.LargeListArray if large else pa.ListArray
+    offsets = pa.array([0, 1, 2], type=pa.int64() if large else pa.int32())
+    values = pa.array(['{"n":1}', '{"n":2}'], type=pa.json_())
+    documents = array_type.from_arrays(offsets, values, type=dtype)
+    other_item = item.with_metadata({b"source": b"archive"})
+    other_type = pa.large_list(other_item) if large else pa.list_(other_item)
+    copied = array_type.from_arrays(offsets, values, type=other_type)
+    data = pa.table(
+        {
+            "id": [1, 2],
+            "docs": documents,
+            "copy_from": copied,
+            "text": [['{"n":31}'], ["not-json in a different row"]],
+        }
+    )
+    dataset = lance.write_dataset(
+        data, tmp_path, data_storage_version=data_storage_version, max_rows_per_file=1
+    )
+
+    initial_version = dataset.version
+    assert dataset.update({"docs": """['{"n":17}', NULL]"""}, where="id = 1") == {
+        "num_rows_updated": 1
+    }
+    reopened = lance.dataset(tmp_path)
+    assert reopened.version == initial_version + 1
+    assert reopened.schema.equals(data.schema, check_metadata=True)
+    assert reopened.to_table().sort_by("id")["docs"].to_pylist() == [
+        ['{"n":17}', None],
+        ['{"n":2}'],
+    ]
+    assert reopened.to_table(filter="json_extract(docs[1], '$.n') = '17'")[
+        "id"
+    ].to_pylist() == [1]
+
+    # Check the physical bytes against a direct write through the normal JSON
+    # ingestion path; a reader can also accept legacy JSON text stored as bytes.
+    def stored_docs(path, fragment):
+        file_path = path / "data" / fragment.data_files()[0].path
+        return (
+            LanceFileReader(file_path, columns=["docs"]).read_all().to_table()["docs"]
+        )
+
+    new_fragment = next(
+        fragment
+        for fragment in reopened.get_fragments()
+        if fragment.to_table(columns=["id"])["id"].to_pylist() == [1]
+    )
+    expected = array_type.from_arrays(
+        pa.array([0, 1], type=offsets.type),
+        pa.array(['{"n":17}'], type=pa.json_()),
+        type=dtype,
+    )
+    expected_path = tmp_path / "direct-json"
+    direct = lance.write_dataset(
+        pa.table({"docs": expected}),
+        expected_path,
+        data_storage_version=data_storage_version,
+    )
+    updated_bytes = stored_docs(tmp_path, new_fragment).to_pylist()[0]
+    direct_bytes = stored_docs(expected_path, direct.get_fragments()[0]).to_pylist()[0]
+    assert updated_bytes == [direct_bytes[0], None]
+    assert isinstance(direct_bytes[0], bytes)
+
+    for literal, error in [
+        ("['not-json']", "Failed to encode JSON"),
+        ("[X'7B7D']", "expected JSON text or a typed JSON value"),
+    ]:
+        with pytest.raises((ValueError, OSError), match=error):
+            reopened.update({"docs": literal}, where="id = 1")
+        assert lance.dataset(tmp_path).version == initial_version + 1
+    # A later batch with invalid JSON must not commit the earlier valid row.
+    with pytest.raises((ValueError, OSError), match="Failed to encode JSON"):
+        reopened.update({"docs": "text"})
+    disk = lance.dataset(tmp_path)
+    assert disk.version == initial_version + 1
+    assert disk.to_table().sort_by("id")["docs"].to_pylist() == [
+        ['{"n":17}', None],
+        ['{"n":2}'],
+    ]
+
+    # Already-encoded JSON must not take the text-encoding path.
+    assert reopened.update({"docs": "copy_from"}, where="id = 1") == {
+        "num_rows_updated": 1
+    }
+    assert reopened.update({"docs": "[]"}, where="id = 2") == {"num_rows_updated": 1}
+    assert reopened.to_table().sort_by("id")["docs"].to_pylist() == [['{"n":1}'], []]
+    assert reopened.update({"docs": "text"}, where="id = 1") == {"num_rows_updated": 1}
+    assert reopened.to_table().sort_by("id")["docs"].to_pylist() == [['{"n":31}'], []]
+    assert reopened.update({"docs": "[NULL]"}, where="id = 2") == {
+        "num_rows_updated": 1
+    }
+    assert reopened.to_table().sort_by("id")["docs"].to_pylist() == [
+        ['{"n":31}'],
+        [None],
+    ]
+    assert reopened.update({"docs": "NULL"}, where="id = 2") == {"num_rows_updated": 1}
+    assert reopened.to_table().sort_by("id")["docs"].to_pylist() == [['{"n":31}'], None]
+    assert reopened.schema.equals(data.schema, check_metadata=True)
 
 
 def test_nested_json_access():

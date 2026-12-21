@@ -959,14 +959,9 @@ impl Operation {
                 ) {
                     return true;
                 }
-                if !field_metadata_updates.is_empty() && !other_field_metadata.is_empty() {
-                    for field in field_metadata_updates.keys() {
-                        if other_field_metadata.contains_key(field) {
-                            return true;
-                        }
-                    }
-                }
-                false
+                field_metadata_updates.iter().any(|(field, update)| {
+                    Self::update_maps_conflict(Some(update), other_field_metadata.get(field))
+                })
             }
             _ => false,
         }
