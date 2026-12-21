@@ -285,7 +285,7 @@ impl UserDefinedLogicalNodeCore for MergeInsertWriteNode {
                 // Include unqualified columns like "__action" - tells us what operation to perform
                 None if field.name() == MERGE_ACTION_COLUMN => true,
 
-                // Partial-schema upsert: the `create_plan` builder adds
+                // Partial-schema upsert: `merge_logical_plan` adds
                 // unqualified columns (named after dataset fields) for every
                 // column missing from the source, filled from the target
                 // side of the join or with NULL. Those columns carry the

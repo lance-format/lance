@@ -2040,7 +2040,7 @@ impl MergeInsertJob {
             return Err(Error::not_supported_source("This merge insert configuration does not support explain_plan: either the source schema is not one the plan path accepts, or the join takes the scalar-index execution path.".into()));
         };
 
-        // Create an empty batch with the provided schema to pass to create_plan
+        // Stand in for the source with an empty batch of its schema.
         let empty_batch = RecordBatch::new_empty(Arc::new(schema.clone()));
         let stream = RecordBatchStreamAdapter::new(
             Arc::new(schema.clone()),
@@ -2226,6 +2226,7 @@ impl MergeInsertJob {
         let (route, indexed_keys) = job.resolve_route(provider.schema().as_ref()).await?;
         let indexed = matches!(route.engine, EngineRoute::Legacy(_));
         if let EngineRoute::Legacy(legacy_route) = route.engine {
+            // Report an invalid source as such, not as an unsupported configuration.
             route::classify_legacy_source(
                 provider.schema().as_ref(),
                 job.dataset.schema(),

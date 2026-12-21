@@ -53,18 +53,23 @@ pub(super) enum SourceShape {
         /// Top-level dataset columns the source does not carry.
         missing: Vec<String>,
     },
-    /// Neither full nor a subset, but carrying every join key, for a merge that
-    /// only deletes and so reads nothing else from the source.
-    KeysOnly,
+    /// Carries every join key, but other columns do not match the dataset.
+    /// Enough for a merge that neither updates nor inserts, which reads only
+    /// the keys.
+    KeysUsable,
     /// None of the above, e.g. a partially supplied struct. Only the legacy
     /// engine takes it, which validates it on its own terms.
     Unplannable,
 }
 
-/// A merge the legacy engine cannot express.
+/// A merge the legacy engine cannot express. Only reachable for a
+/// [`SourceShape::Unplannable`] source; the plan engine runs these merges for
+/// the other shapes.
 ///
-/// Kept as a value because the reporting entry points reject a legacy route
-/// with errors of their own before any of these would be raised.
+/// Kept as a value, not an error from [`resolve_route`], so each entry point
+/// keeps its own error: `explain_plan` and `analyze_plan` reject any legacy
+/// route themselves, and the structured report records this one as a failed
+/// execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Rejection {
     /// `when_matched(Delete)` with inserts from a partial-schema source.
@@ -151,10 +156,11 @@ pub(super) fn may_probe_index(params: &MergeInsertParams) -> bool {
 
 /// Resolve the engine, join and write strategy of a merge.
 ///
-/// Errors only for a merge that neither engine can run: an insert from a
-/// partial-schema source that leaves a non-nullable column unset, or a
-/// `RewriteColumns` write mode the plan engine cannot honor. What the legacy
-/// engine cannot express is reported in [`LegacyRoute::rejection`] instead.
+/// Errors for an insert from a partial-schema source that leaves a non-nullable
+/// column unset, for a source schema that cannot be compared, and, on the plan
+/// engine, for a `RewriteColumns` write mode that cannot express the merge. A
+/// legacy route does not check the write mode: callers must also run
+/// [`validate_source`]. Its other limits are in [`LegacyRoute::rejection`].
 pub(super) fn resolve_route(
     params: &MergeInsertParams,
     source: &Schema,
@@ -192,13 +198,14 @@ pub(super) fn resolve_route(
     let is_partial_delete_with_insert = is_subset
         && params.insert_not_matched
         && matches!(params.when_matched, WhenMatched::Delete);
-    // For a partial-schema update the indexed path only patches columns, so
-    // an explicit `RewriteRows` can only be honored by the plan, giving up the
-    // index probe: the write sink decides how many bytes are written, the probe
-    // only how the matched rows are found. Merges that write nothing (no
+    // For a partial-schema update the indexed path patches columns, rewriting
+    // rows only where `Auto` prices that as cheaper. So an explicit
+    // `RewriteRows` can only be honored by the plan, giving up the index probe:
+    // the write strategy decides how many bytes are written, the probe only how
+    // the matched rows are found. Merges that write nothing (no
     // matched update) or write whole rows either way (a full-schema source)
     // keep the index. A source carrying a blob column needs whole rows too:
-    // patching cannot write blobs (see `write_sink_blockers`).
+    // patching cannot write blobs (see `rewrite_columns_blockers`).
     let write_mode_needs_plan = (params.write_mode == MergeInsertWriteMode::RewriteRows
         || source_carries_blob(source, target.schema))
         && is_subset
@@ -227,10 +234,13 @@ pub(super) fn resolve_route(
     // The legacy writer follows what the merge does to matched rows: a pure
     // matched delete writes only deletion files, whatever the source width; a
     // partial-schema source patches columns in place; a full one rewrites rows.
+    // Unlike `plan_write`, a matched delete here ignores
+    // `delete_not_matched_by_source`: it is only ever not `Keep` when the source
+    // lacks a join key, and such a merge fails anyway.
     let is_full = shape == SourceShape::Full;
-    let deletes_only =
+    let deletes_matched_only =
         matches!(params.when_matched, WhenMatched::Delete) && !params.insert_not_matched;
-    let write = if deletes_only {
+    let write = if deletes_matched_only {
         MergeInsertWriteStrategy::DeleteOnly
     } else if is_full {
         MergeInsertWriteStrategy::RewriteRows
@@ -348,7 +358,7 @@ fn classify_source(
         .iter()
         .all(|key| source.fields().iter().any(|field| field.name() == key));
     Ok(if no_upsert && has_keys {
-        SourceShape::KeysOnly
+        SourceShape::KeysUsable
     } else {
         SourceShape::Unplannable
     })
@@ -374,13 +384,15 @@ fn plan_join_type(params: &MergeInsertParams) -> JoinType {
 
 /// The write strategy the plan engine uses for this merge.
 ///
-/// A merge that writes no rows gets the delete-only sink: one that deletes
-/// only unmatched target rows, or one that deletes matched rows and keeps the
-/// unmatched ones. Otherwise the caller's [`MergeInsertWriteMode`] decides,
-/// and `Auto` still rewrites rows, as every merge did before column patching.
+/// `DeleteOnly` covers the two merges its exec supports: deleting every
+/// unmatched target row and nothing else, or deleting matched rows and keeping
+/// the unmatched ones. Other merges that only delete, such as doing both or a
+/// `DeleteIf`, go through `RewriteRows`. Otherwise the caller's
+/// [`MergeInsertWriteMode`] decides, and `Auto` still rewrites rows, as every
+/// merge did before column patching.
 ///
 /// Errors if `RewriteColumns` is asked for and cannot express the merge
-/// (see [`write_sink_blockers`]).
+/// (see [`rewrite_columns_blockers`]).
 fn plan_write(
     params: &MergeInsertParams,
     source: &Schema,
@@ -403,9 +415,10 @@ fn plan_write(
     })
 }
 
-/// Validate the source before either engine writes anything: any supplied
-/// list must be complete when rows are written from the source, and an
-/// explicit `RewriteColumns` must be expressible. The legacy engine patches
+/// Validate the source before either engine writes anything. When rows are
+/// written from it, every column must match a target column and any list it
+/// supplies must be complete. An explicit `RewriteColumns` must be
+/// expressible. The legacy engine patches
 /// partial-schema sources whatever the mode says, so this is what rejects an
 /// unexpressible `RewriteColumns` there.
 pub(super) fn validate_source(
@@ -434,7 +447,7 @@ fn check_write_mode(
     if params.write_mode != MergeInsertWriteMode::RewriteColumns {
         return Ok(());
     }
-    let blockers = write_sink_blockers(params, source, target_schema);
+    let blockers = rewrite_columns_blockers(params, source, target_schema);
     if blockers.is_empty() {
         Ok(())
     } else {
@@ -454,7 +467,7 @@ fn check_write_mode(
 /// source all need whole rows. Nor is it worth using when there is nothing to
 /// save, which is why a source covering every dataset column or carrying
 /// nothing but the join key is left to row rewrites.
-fn write_sink_blockers(
+fn rewrite_columns_blockers(
     params: &MergeInsertParams,
     source: &Schema,
     target_schema: &lance_core::datatypes::Schema,
@@ -716,8 +729,9 @@ mod tests {
     }
 
     /// Every when_matched x when_not_matched x when_not_matched_by_source
-    /// combination with a full source and no index runs on the plan, and
-    /// writes nothing but deletions exactly when it writes no rows.
+    /// combination with a full source and no index runs on the plan. Not every
+    /// merge that only deletes is `DeleteOnly`: see `delete_delete` and
+    /// `nothing_delete_if`.
     #[rstest]
     #[case::update_insert_keep(
         WhenMatched::UpdateAll,
@@ -853,9 +867,9 @@ mod tests {
     #[case::full(update(), full_source(), SourceShape::Full)]
     #[case::reordered(update(), source(&["s", "a", "key2", "key"]), SourceShape::Full)]
     #[case::subset(update(), source(&["key", "a"]), SourceShape::Subset { missing: vec!["key2".into(), "s".into()] })]
-    #[case::keys_of_subset(params(WhenMatched::Delete, false, WhenNotMatchedBySource::Keep), source(&["key"]), SourceShape::Subset { missing: vec!["key2".into(), "a".into(), "s".into()] })]
-    #[case::keys_only(params(WhenMatched::Delete, false, WhenNotMatchedBySource::Keep), Schema::new(vec![Field::new("key", DataType::UInt32, false), Field::new("unknown", DataType::Utf8, true)]), SourceShape::KeysOnly)]
-    #[case::keys_only_without_key(params(WhenMatched::Delete, false, WhenNotMatchedBySource::Keep), Schema::new(vec![Field::new("unknown", DataType::Utf8, true)]), SourceShape::Unplannable)]
+    #[case::only_keys(params(WhenMatched::Delete, false, WhenNotMatchedBySource::Keep), source(&["key"]), SourceShape::Subset { missing: vec!["key2".into(), "a".into(), "s".into()] })]
+    #[case::keys_and_unknown_column(params(WhenMatched::Delete, false, WhenNotMatchedBySource::Keep), Schema::new(vec![Field::new("key", DataType::UInt32, false), Field::new("unknown", DataType::Utf8, true)]), SourceShape::KeysUsable)]
+    #[case::unknown_column_without_key(params(WhenMatched::Delete, false, WhenNotMatchedBySource::Keep), Schema::new(vec![Field::new("unknown", DataType::Utf8, true)]), SourceShape::Unplannable)]
     #[case::extra_column_update(update(), Schema::new(vec![Field::new("key", DataType::UInt32, false), Field::new("unknown", DataType::Utf8, true)]), SourceShape::Unplannable)]
     #[case::retyped_column(update(), Schema::new(vec![Field::new("key", DataType::UInt32, false), Field::new("a", DataType::Utf8, true)]), SourceShape::Unplannable)]
     #[case::partial_struct(update(), Schema::new(vec![Field::new("key", DataType::UInt32, false), Field::new("s", DataType::Struct(struct_fields(&["x"])), true)]), SourceShape::Unplannable)]
@@ -907,7 +921,8 @@ mod tests {
     #[case::indexed_matched_delete(params(WhenMatched::Delete, false, WhenNotMatchedBySource::Keep), source(&["key"]), &["key"], legacy(LegacyJoin::IndexProbe, MergeInsertWriteStrategy::DeleteOnly))]
     #[case::indexed_partial_update(update(), source(&["key", "a"]), &["key"], legacy(LegacyJoin::IndexProbe, MergeInsertWriteStrategy::RewriteColumns))]
     #[case::indexed_partial_upsert(upsert(), source(&["key", "a"]), &["key"], legacy(LegacyJoin::IndexProbe, MergeInsertWriteStrategy::RewriteColumns))]
-    // Naming RewriteRows gives up the probe, which only patches partial sources.
+    // An explicit RewriteRows gives up the probe: the indexed path cannot be told
+    // to rewrite a partial source's rows.
     #[case::indexed_partial_update_rewrite_rows(with_write_mode(update(), MergeInsertWriteMode::RewriteRows), source(&["key", "a"]), &["key"], plan(JoinType::Inner, MergeInsertWriteStrategy::RewriteRows))]
     #[case::indexed_full_update_rewrite_rows(with_write_mode(update(), MergeInsertWriteMode::RewriteRows), full_source(), &["key"], legacy(LegacyJoin::IndexProbe, MergeInsertWriteStrategy::RewriteRows))]
     #[case::indexed_partial_delete_with_insert(params(WhenMatched::Delete, true, WhenNotMatchedBySource::Keep), source(&["key", "a"]), &["key"], plan(JoinType::Left, MergeInsertWriteStrategy::RewriteRows))]

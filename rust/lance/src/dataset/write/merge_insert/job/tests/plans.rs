@@ -960,10 +960,8 @@ async fn test_fast_path_conditional_update() {
 
 /// Verifies that a default find-or-create merge insert
 /// (`WhenMatched::DoNothing` + `WhenNotMatched::InsertAll`) is routed
-/// through the v2 `FullSchemaMergeInsertExec` path. Prior to this
-/// change, `can_use_create_plan` rejected `DoNothing` outright and the
-/// operation fell back to the legacy v1 `Merger`; the assertion below
-/// would fail on `main`. See lance-format/lance#6441.
+/// through the v2 `FullSchemaMergeInsertExec` path rather than the legacy
+/// `Merger`. See lance-format/lance#6441.
 #[tokio::test]
 async fn test_fast_path_find_or_create() {
     let data = lance_datagen::gen_batch()
