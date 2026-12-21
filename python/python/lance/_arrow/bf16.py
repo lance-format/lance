@@ -258,8 +258,21 @@ if _PANDAS_AVAILABLE:
             if data.null_count > 0:
                 if na_value is no_default:
                     na_value = self.dtype.na_value
+                mask = storage.is_null().to_numpy(zero_copy_only=False)
+                if (
+                    na_value is None
+                    and dtype is not None
+                    and np.dtype(dtype) in (np.float32, np.float64)
+                ):
+                    # Keep NumPy's object-cast behavior for signaling NaNs.
+                    with np.errstate(invalid="ignore"):
+                        has_nan = np.isnan(values).any()
+                    if not has_nan:
+                        result = values.astype(dtype)
+                        result[mask] = np.nan
+                        return result
                 values = values.astype(object)
-                values[storage.is_null().to_numpy(zero_copy_only=False)] = na_value
+                values[mask] = na_value
                 if dtype is None:
                     # A NaN fill fits in bfloat16; anything else (None, pd.NA)
                     # needs an object array, as before.

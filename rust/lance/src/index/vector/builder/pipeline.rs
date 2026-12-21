@@ -1448,8 +1448,10 @@ pub(super) async fn shuffle_and_quantize<S: IvfSubIndex + 'static, Q: Quantizati
         )?
     });
 
+    let session = options.dataset.as_ref().map(Dataset::session);
     let shuffle_reader = shuffle_transformed(
         data,
+        session.as_ref().map(|session| session.spill_store()),
         transformer,
         code_column,
         options.ivf_params.as_ref(),
@@ -3677,6 +3679,7 @@ pub(in crate::index::vector) mod tests {
         {
             let shuffle_fut = shuffle_transformed(
                 gated_stream,
+                None,
                 transformer.clone(),
                 quantizer_col,
                 None,

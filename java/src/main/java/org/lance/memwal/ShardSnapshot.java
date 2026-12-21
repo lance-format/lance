@@ -13,6 +13,10 @@
  */
 package org.lance.memwal;
 
+import org.lance.Dataset;
+import org.lance.JniLoader;
+import org.lance.LockManager;
+
 import com.google.common.base.MoreObjects;
 import com.google.common.base.Preconditions;
 
@@ -31,6 +35,34 @@ public class ShardSnapshot {
   private int specId = 0;
   private long currentGeneration = 0;
   private final List<SsTable> sstables = new ArrayList<>();
+
+  /**
+   * Discover flushed MemWAL shard snapshots from each shard's latest manifest.
+   *
+   * <p>Returns an empty list before MemWAL is initialized. Directories without a manifest are
+   * skipped, and SSTables recorded as compacted in {@code dataset}'s version are excluded. Shards
+   * are returned in UUID order, including manifest-backed shards with no remaining SSTables. This
+   * call does not require a primary key and returns detached snapshot objects.
+   *
+   * <pre>{@code
+   * List<ShardSnapshot> snapshots = ShardSnapshot.discover(dataset);
+   * try (LsmScanner scanner = LsmScanner.fromSnapshots(dataset, snapshots)) {
+   *   // scan flushed SSTables
+   * }
+   * }</pre>
+   *
+   * @param dataset the dataset whose MemWAL shards to discover
+   * @return an unmodifiable list of discovered shard snapshots
+   */
+  public static List<ShardSnapshot> discover(Dataset dataset) {
+    Preconditions.checkNotNull(dataset, "dataset must not be null");
+    JniLoader.ensureLoaded();
+    try (LockManager.ReadLock readLock = dataset.acquireReadLock()) {
+      return Collections.unmodifiableList(nativeDiscover(dataset));
+    }
+  }
+
+  private static native List<ShardSnapshot> nativeDiscover(Dataset dataset);
 
   /**
    * @param shardId UUID string for the write shard

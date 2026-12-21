@@ -5872,4 +5872,155 @@ public class DatasetTest {
       }
     }
   }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"schema", "reader", "stream"})
+  void testWriteDatasetBuilderOwnsAutoCreatedAllocator(String source, @TempDir Path tempDir)
+      throws Exception {
+    String path = tempDir.resolve("auto-alloc-" + source).toString();
+    Schema schema =
+        new Schema(Collections.singletonList(Field.nullable("id", new ArrowType.Int(32, true))));
+
+    try (BufferAllocator inputAllocator = new RootAllocator()) {
+      Dataset created;
+      long expectedRows;
+      if ("schema".equals(source)) {
+        created =
+            Dataset.write().schema(schema).uri(path).mode(WriteParams.WriteMode.CREATE).execute();
+        expectedRows = 0;
+      } else {
+        expectedRows = 1;
+        try (VectorSchemaRoot root = VectorSchemaRoot.create(schema, inputAllocator)) {
+          IntVector idVector = (IntVector) root.getVector("id");
+          idVector.allocateNew(1);
+          idVector.set(0, 42);
+          idVector.setValueCount(1);
+          root.setRowCount(1);
+          ArrowReader reader = singleBatchReader(inputAllocator, root);
+          if ("reader".equals(source)) {
+            created =
+                Dataset.write()
+                    .reader(reader)
+                    .uri(path)
+                    .mode(WriteParams.WriteMode.CREATE)
+                    .execute();
+          } else {
+            try (ArrowArrayStream stream = ArrowArrayStream.allocateNew(inputAllocator)) {
+              Data.exportArrayStream(inputAllocator, reader, stream);
+              created =
+                  Dataset.write().stream(stream)
+                      .uri(path)
+                      .mode(WriteParams.WriteMode.CREATE)
+                      .execute();
+            }
+          }
+        }
+      }
+
+      try (Dataset owned = created) {
+        BufferAllocator ownedAllocator = owned.allocator();
+        assertNotNull(ownedAllocator);
+        assertNotSame(inputAllocator, ownedAllocator);
+        ownedAllocator.assertOpen();
+
+        try (Dataset checkout = owned.checkoutVersion(1)) {
+          BufferAllocator checkoutAllocator = checkout.allocator();
+          assertNotSame(ownedAllocator, checkoutAllocator);
+          owned.close();
+          assertThrows(IllegalStateException.class, ownedAllocator::assertOpen);
+          assertEquals(expectedRows, checkout.countRows());
+          checkout.close();
+          assertThrows(IllegalStateException.class, checkoutAllocator::assertOpen);
+        }
+      }
+      inputAllocator.assertOpen();
+    }
+  }
+
+  @Test
+  void testWriteDatasetBuilderBorrowsCallerAllocator(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("borrowed-alloc").toString();
+    Schema schema =
+        new Schema(Collections.singletonList(Field.nullable("id", new ArrowType.Int(32, true))));
+
+    try (BufferAllocator callerAllocator = new RootAllocator()) {
+      try (Dataset ds =
+          Dataset.write()
+              .allocator(callerAllocator)
+              .schema(schema)
+              .uri(path)
+              .mode(WriteParams.WriteMode.CREATE)
+              .execute()) {
+        assertSame(callerAllocator, ds.allocator());
+        assertEquals(0, ds.countRows());
+      }
+      callerAllocator.assertOpen();
+    }
+  }
+
+  @Test
+  void testWriteDatasetBuilderFailureDoesNotLeakOrCorruptBuilder(@TempDir Path tempDir)
+      throws Exception {
+    String path1 = tempDir.resolve("fail-reused").toString();
+    String path2 = tempDir.resolve("fail-second").toString();
+    Schema schema =
+        new Schema(Collections.singletonList(Field.nullable("id", new ArrowType.Int(32, true))));
+
+    WriteDatasetBuilder builder = Dataset.write().schema(schema).mode(WriteParams.WriteMode.CREATE);
+    assertThrows(IllegalArgumentException.class, builder::execute);
+
+    BufferAllocator firstAllocator;
+    try (Dataset first = builder.uri(path1).execute()) {
+      firstAllocator = first.allocator();
+      firstAllocator.assertOpen();
+    }
+    assertThrows(IllegalStateException.class, firstAllocator::assertOpen);
+
+    // Repeating CREATE on the existing path fails natively; its auto-created allocator must close
+    // cleanly without suppressed leak errors and leave the builder reusable.
+    DatasetAlreadyExistsException existsError =
+        assertThrows(DatasetAlreadyExistsException.class, builder::execute);
+    assertEquals(0, existsError.getSuppressed().length);
+
+    BufferAllocator secondAllocator;
+    try (Dataset second = builder.uri(path2).execute()) {
+      secondAllocator = second.allocator();
+      assertNotSame(firstAllocator, secondAllocator);
+      secondAllocator.assertOpen();
+    }
+    assertThrows(IllegalStateException.class, secondAllocator::assertOpen);
+  }
+
+  private static ArrowReader singleBatchReader(BufferAllocator allocator, VectorSchemaRoot root) {
+    return new ArrowReader(allocator) {
+      private boolean hasNext = true;
+
+      @Override
+      public boolean loadNextBatch() {
+        if (hasNext) {
+          hasNext = false;
+          return true;
+        }
+        return false;
+      }
+
+      @Override
+      public long bytesRead() {
+        return 0;
+      }
+
+      @Override
+      protected void closeReadSource() {}
+
+      @Override
+      protected Schema readSchema() {
+        return root.getSchema();
+      }
+
+      @Override
+      public VectorSchemaRoot getVectorSchemaRoot() {
+        return root;
+      }
+    };
+  }
 }

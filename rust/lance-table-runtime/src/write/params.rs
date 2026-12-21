@@ -226,10 +226,11 @@ pub struct WriteParams<S> {
     /// Default is false.
     pub disable_transaction_file: bool,
 
-    /// If true, eligible small single-PUT `Append` writes overlap background
-    /// data-file uploads with pre-commit `_versions/` catch-up, rebase, and
-    /// manifest staging, strictly gating final manifest publication on a
-    /// durability barrier so readers never observe an uncommitted data file.
+    /// If true, eligible small single-PUT `Append` and committed `MergeInsert`
+    /// writes overlap background data-file uploads with pre-commit `_versions/`
+    /// catch-up, rebase, and manifest staging, strictly gating final manifest
+    /// publication on a durability barrier so readers never observe an
+    /// uncommitted data file.
     ///
     /// Default is false.
     pub overlap_data_manifest_write: bool,

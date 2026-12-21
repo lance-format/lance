@@ -96,6 +96,7 @@ from .lance import (
     ExpireVersionsStats,
     IOStats,
     LanceSchema,
+    ManifestInfo,
     ScanStatistics,
     _Dataset,
     _write_dataset,
@@ -103,7 +104,7 @@ from .lance import (
 )
 from .lance import __version__ as __version__
 from .lance import _Session as Session
-from .query import DocumentGranularity, FullTextQuery, MinHashQuery
+from .query import CheckedIndexedBm25, DocumentGranularity, FullTextQuery, MinHashQuery
 from .types import _coerce_merge_reader, _coerce_reader, _coerce_source, _WriteSource
 from .udf import BatchUDF, normalize_transform
 from .udf import BatchUDFCheckpoint as BatchUDFCheckpoint
@@ -1095,7 +1096,9 @@ class LanceDataset(pa.dataset.Dataset):
             If True, then rows that have been deleted, but are still present in the
             fragment, will be returned.  These rows will have the _rowid column set
             to null.  All other columns will reflect the value stored on disk and may
-            not be null.
+            not be null.  A cast that rewrites part of a list of structs stores no
+            items for rows that were already deleted, so those rows have an empty
+            list in that column.
 
             Note: if this is a search operation, or a take operation (including scalar
             indexed scans) then deleted rows cannot be returned.
@@ -1408,6 +1411,93 @@ class LanceDataset(pa.dataset.Dataset):
             raise TypeError("query must be a FullTextQuery")
         return self._ds.fts_global_statistics(query.inner, index_name=index_name)
 
+    def checked_indexed_bm25(
+        self,
+        query: FullTextQuery,
+        *,
+        index_name: str,
+        statistics: bytes,
+        expected_snapshot_identity: str,
+        max_import_bytes: int = 64 * 1024 * 1024,
+    ) -> CheckedIndexedBm25:
+        """Import trusted global statistics for assigned indexed FTS retrieval.
+
+        Parameters
+        ----------
+        query : FullTextQuery
+            Original exact, unboosted row-level MatchQuery over a top-level
+            UTF8 text field. Phrase, fuzzy, prefix and compound queries are
+            unsupported; query settings are never silently rewritten.
+        index_name : str
+            Explicit logical inverted index used by the producer.
+        statistics : bytes
+            Opaque bytes from ``fts_global_statistics`` for the same query and
+            pinned committed index corpus, excluding unindexed rows.
+        expected_snapshot_identity : str
+            Trusted immutable snapshot identity. Must match this handle;
+            historical snapshots without an identity are rejected.
+        max_import_bytes : int, default 67108864
+            Positive native import budget. Encoded size is checked before
+            copying bytes. This is not a bound on total heap or candidate size.
+
+        Returns
+        -------
+        lance.query.CheckedIndexedBm25
+            Immutable, process-local context retaining the pinned native Dataset
+            and prepared scorer. Later checkout of this handle cannot retarget it.
+
+        Notes
+        -----
+        V1 checks structure, supported profile and committed corpus metadata.
+        It does not authenticate the producer query, analyzer, immutable producer
+        snapshot or numerical truth of statistics. The expected identity binds
+        the worker handle to trusted caller context; it does not authenticate
+        the bytes. Retain the original query, URI, version, identity and payload
+        together and distribute them through trusted transport. The protobuf
+        encoding is not a stable public Python contract.
+
+        Statistics export requires access to the whole named committed corpus.
+        This API provides local retrieval, without scheduling or unindexed-tail
+        completion. See the context's search method for ranking/limit semantics.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> import tempfile
+        >>> from lance.query import MatchQuery
+        >>> with tempfile.TemporaryDirectory() as tmp:
+        ...     ds = lance.write_dataset(
+        ...         pa.table({"text": ["apple banana", "banana"]}), tmp
+        ...     )
+        ...     ds.create_scalar_index("text", "INVERTED", name="text_idx")
+        ...     pinned = lance.dataset(tmp, version=ds.version)
+        ...     query = MatchQuery("banana", "text")
+        ...     identity = pinned.snapshot_identity
+        ...     assert identity is not None
+        ...     payload = pinned.fts_global_statistics(query, index_name="text_idx")
+        ...     context = pinned.checked_indexed_bm25(
+        ...         query, index_name="text_idx", statistics=payload,
+        ...         expected_snapshot_identity=identity,
+        ...     )
+        ...     batch = context.search_indexed_segments(context.segment_order)
+        ...     rows = pinned.take_row_ids(
+        ...         batch["row_id"], columns=["text"], missing_row_policy="error"
+        ...     )
+        ...     assert rows.num_rows == batch.num_rows == 2
+        """
+        if not isinstance(query, FullTextQuery):
+            raise TypeError("query must be a FullTextQuery")
+        return CheckedIndexedBm25._from_native(
+            self._ds.checked_indexed_bm25(
+                query.inner,
+                index_name=index_name,
+                statistics=statistics,
+                expected_snapshot_identity=expected_snapshot_identity,
+                max_import_bytes=max_import_bytes,
+            )
+        )
+
     def get_row_addresses(
         self, row_ids: Union[List[int], pa.Array, pa.ChunkedArray]
     ) -> pa.UInt64Array:
@@ -1595,7 +1685,9 @@ class LanceDataset(pa.dataset.Dataset):
             If True, then rows that have been deleted, but are still present in the
             fragment, will be returned.  These rows will have the _rowid column set
             to null.  All other columns will reflect the value stored on disk and may
-            not be null.
+            not be null.  A cast that rewrites part of a list of structs stores no
+            items for rows that were already deleted, so those rows have an empty
+            list in that column.
 
             Note: if this is a search operation, or a take operation (including scalar
             indexed scans) then deleted rows cannot be returned.
@@ -2248,12 +2340,15 @@ class LanceDataset(pa.dataset.Dataset):
         row_addr_allowlist: Optional[bytes] = None,
         row_addr_blocklist: Optional[bytes] = None,
         fragment_slices: Optional[Iterable[FragmentSlice]] = None,
+        substrait_aggregate: Optional[bytes] = None,
         **kwargs,
     ) -> Iterator[pa.RecordBatch]:
         """Read the dataset as materialized record batches.
 
         Parameters
         ----------
+        substrait_aggregate : bytes, optional
+            Serialized aggregate plan to pass to :py:meth:`~LanceDataset.scanner`.
         **kwargs : dict, optional
             Arguments for :py:meth:`~LanceDataset.scanner`.
 
@@ -2296,6 +2391,7 @@ class LanceDataset(pa.dataset.Dataset):
             row_addr_allowlist=row_addr_allowlist,
             row_addr_blocklist=row_addr_blocklist,
             fragment_slices=fragment_slices,
+            substrait_aggregate=substrait_aggregate,
         ).to_batches()
 
     def sample(
@@ -3014,14 +3110,14 @@ class LanceDataset(pa.dataset.Dataset):
         schema=None,
         *,
         commit_message: Optional[str] = None,
+        ignore_overlapping_columns: bool = False,
     ):
         """
         Merge another dataset into this one.
 
-        Performs a left join, where the dataset is the left side and data_obj
-        is the right side. Rows existing in the dataset but not on the left will
-        be filled with null values, unless Lance doesn't support null values for
-        some types, in which case an error will be raised.
+        Performs a left join with the dataset on the left and ``data_obj`` on
+        the right. For rows without a match, new columns are filled with nulls.
+        If a new column cannot contain nulls, the merge raises an error.
         The right-side join column must contain unique keys; null counts as a
         key, so at most one null value is allowed. Duplicate right-side keys
         raise an error.
@@ -3040,6 +3136,11 @@ class LanceDataset(pa.dataset.Dataset):
         commit_message : str, optional
             Message to store on the merge transaction. It is available in the
             transaction properties returned by :meth:`read_transaction`.
+        ignore_overlapping_columns : bool, default False
+            By default, a non-key column in ``data_obj`` with the same name as
+            a dataset column raises an error. Set this to True to keep the
+            dataset's values and add only new columns from ``data_obj``.
+            At least one new column is required.
 
         Examples
         --------
@@ -3061,15 +3162,38 @@ class LanceDataset(pa.dataset.Dataset):
         1  2  b  e
         2  3  c  f
 
+        >>> extra = pa.table({"x": [2], "y": ["other"], "score": [5]})
+        >>> dataset.merge(extra, "x", ignore_overlapping_columns=True)
+        >>> dataset.to_table(columns=["y", "score"]).to_pydict()
+        {'y': ['a', 'b', 'c'], 'score': [None, 5, None]}
+
         See Also
         --------
         LanceDataset.add_columns :
             Add new columns by computing batch-by-batch.
         """
+        if not isinstance(ignore_overlapping_columns, bool):
+            raise TypeError("ignore_overlapping_columns must be a bool")
         if right_on is None:
             right_on = left_on
 
         reader = _coerce_merge_reader(data_obj, schema)
+        if ignore_overlapping_columns:
+            left_names = set(self.schema.names)
+            right_schema = reader.schema
+            keep = [
+                i
+                for i, name in enumerate(right_schema.names)
+                if name == right_on or name not in left_names
+            ]
+            if len(keep) < len(right_schema):
+                # Project each batch before the join sizes or spills its input.
+                projected = pa.schema(
+                    [right_schema[i] for i in keep], metadata=right_schema.metadata
+                )
+                reader = pa.RecordBatchReader.from_batches(
+                    projected, (batch.select(keep) for batch in reader)
+                )
 
         self._ds.merge(reader, left_on, right_on, commit_message=commit_message)
 
@@ -3604,6 +3728,53 @@ class LanceDataset(pa.dataset.Dataset):
         """
         value = self._ds.uuid()
         return UUID(value) if value is not None else None
+
+    def manifest_info(self) -> ManifestInfo:
+        """Return structured fields from the opened manifest.
+
+        The snapshot already in memory supplies these fields. The schema,
+        fragments, and table UUID are not included; use :attr:`uuid` for the
+        UUID.
+
+        ``writer_version`` is ``None`` when the manifest was written before
+        that field existed. Physical row counts from those older writers are
+        not trustworthy.
+
+        ``uses_fragment_tree`` follows reader feature flag bit 12. That bit
+        means fragment records live in the manifest fragment tree and the
+        fragments list is empty. This runtime keeps the flag only. It does
+        not keep the tree, so the other fields still describe the opened
+        snapshot.
+
+        ``index_section`` is the file position of the index metadata, or
+        ``None`` when this snapshot has no index section. ``max_fragment_id``
+        is the highest fragment id allocated so far, or ``None`` when no id
+        has been allocated. ``next_row_id`` is the next stable row id to
+        allocate, and is zero when stable row ids are off.
+
+        Returns
+        -------
+        ManifestInfo
+            Writer version, reader and writer feature flags, fragment and row
+            id high-water marks, index section position, and
+            ``uses_fragment_tree``.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> ds = lance.write_dataset(
+        ...     pa.table({"a": [1, 2]}), "memory://manifest-info"
+        ... )
+        >>> info = ds.manifest_info()
+        >>> info.writer_version.library
+        'lance'
+        >>> info.index_section is None
+        True
+        >>> info.uses_fragment_tree
+        False
+        """
+        return self._ds.manifest_info()
 
     @property
     def version(self) -> int:
@@ -5441,12 +5612,13 @@ class LanceDataset(pa.dataset.Dataset):
         kwargs :
             Parameters passed to the index building process.
 
-
-
-        The SQ (Scalar Quantization) is available for only ``IVF_HNSW_SQ`` index type,
-        this quantization method is used to reduce the memory usage of the index,
-        it maps the float vectors to integer vectors, each integer is of ``num_bits``,
-        now only 8 bits are supported.
+        ``IVF_SQ`` and ``IVF_HNSW_SQ`` use 8-bit scalar quantization (SQ).
+        The ``sample_rate`` option (default 256) controls both IVF and SQ
+        training. Set ``sq_sample_rate`` to a positive integer to override
+        the SQ rate only. If omitted or ``None``, it follows ``sample_rate``.
+        For example, ``sample_rate=32, sq_sample_rate=4``
+        requests up to ``32 * num_partitions`` vectors for IVF clustering
+        and ``4 * 256`` vectors for SQ training.
 
         If ``index_type`` is "IVF_*", then the following parameters are required:
             num_partitions

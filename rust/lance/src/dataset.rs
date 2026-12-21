@@ -2255,6 +2255,7 @@ impl Dataset {
         cloned
             .table_state
             .set_object_store(object_store, store_params);
+        cloned.opened_vector_indices = Arc::default();
         cloned.refs.rebind(
             cloned.table_state.object_store.clone(),
             cloned.table_state.commit_handler.clone(),
@@ -2303,6 +2304,7 @@ impl Dataset {
                 .reconfigure_session(&ds.manifest, session.table_session.clone())
                 .await;
             ds.session = session;
+            ds.opened_vector_indices = Arc::default();
         }
 
         let mut store_params = ds.table_state.store_params.as_deref().cloned();
@@ -2365,6 +2367,7 @@ impl Dataset {
             base_store_params.extend(config.base_store_params);
             ds.table_state.base_store_params = Some(Arc::new(base_store_params));
             ds.table_state.clear_base_object_stores();
+            ds.opened_vector_indices = Arc::default();
         }
         if let Some(allow) = config.allow_external_blob_outside_bases {
             ds.table_state.allow_external_blob_outside_bases = allow;

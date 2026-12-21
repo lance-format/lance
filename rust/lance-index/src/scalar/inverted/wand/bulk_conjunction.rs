@@ -16,7 +16,9 @@ use crate::scalar::inverted::scorer::{Scorer, bm25_doc_weight_with_norm};
 use crate::scalar::inverted::search_memory::{reserve_bytes, reserve_vec};
 use crate::scalar::inverted::{DocInfo, FtsSearchMemory, PostingList, RawDocInfo};
 
-use super::bounds::{exclusive_partial_score_limit, score_sum_upper_bound_factor};
+use super::bounds::{
+    exclusive_partial_score_limit, score_sum_upper_bound_factor, widened_score_sum,
+};
 use super::collector::TopKCollector;
 use super::doc_source::{DocCandidate, WandDocuments};
 #[cfg(target_arch = "x86_64")]
@@ -55,6 +57,37 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         {
             Some(clause) => self.and_bulk_search_with::<true>(params, metrics, Some(clause)),
             None => self.and_bulk_search_with::<false>(params, metrics, None),
+        }
+    }
+
+    /// Prepare a fresh, ungrouped narrow window. On a low bound, leave the
+    /// narrow or wide skip window for the caller's `and_advance_target`.
+    #[inline]
+    pub(super) fn prepare_bulk_narrow_window(&mut self, target: u32) -> Option<(u64, f64)> {
+        let (first, followers) = self.lead.split_first_mut()?;
+        let mut end = position_block(first, target);
+        // Accumulate in clause order, starting at +0.0 as in conservative_score_sum.
+        let mut full = 0.0 + f64::from(first.block_max_score(&self.scorer));
+        // The followers' f64::sum starts at -0.0.
+        let mut others = -0.0;
+        for posting in followers {
+            end = end.min(position_block(posting, target));
+            let bound = f64::from(posting.block_max_score(&self.scorer));
+            full += bound;
+            others += bound;
+        }
+        let max_score = widened_score_sum(self.lead.len(), full);
+        if max_score >= self.threshold {
+            self.up_to = Some(end);
+            self.and_max_score = max_score;
+            #[cfg(test)]
+            {
+                self.and_window_stats.windows_narrow += 1;
+            }
+            Some((end, others))
+        } else {
+            self.prepare_and_skip_window(u64::from(target), end, max_score);
+            None
         }
     }
 
@@ -681,6 +714,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             }
             self.raise_to_shared_floor(params.wand_factor);
             let window_started_with_floor = self.threshold > 0.0;
+            let mut prepared = None;
             if window_started_with_floor {
                 if num_lists >= 2 && has_lead_frequencies && freq_bound_lut.is_none() {
                     let mut lut = [f32::INFINITY; FREQ_LUT_BUCKETS];
@@ -691,28 +725,39 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         self.lead[0].frequency_clamp_upper_bound(&self.scorer);
                     freq_bound_lut = Some(lut);
                 }
-                let advanced = self.and_advance_target(target);
-                if advanced == TERMINATED_DOC_ID {
-                    break;
+                if !HAS_GROUP && self.up_to.is_none_or(|up_to| target > up_to) {
+                    debug_assert!(target <= u32::MAX as u64);
+                    prepared = self.prepare_bulk_narrow_window(target as u32);
                 }
-                target = advanced;
+                if prepared.is_none() {
+                    let advanced = self.and_advance_target(target);
+                    if advanced == TERMINATED_DOC_ID {
+                        break;
+                    }
+                    target = advanced;
+                }
             }
             debug_assert!(target <= u32::MAX as u64);
             let target32 = target as u32;
 
             // Position every clause's block cursor at the block that can hold
             // `target`, and end the window at the nearest next-block boundary.
-            let mut win_end = TERMINATED_DOC_ID;
-            for j in 0..num_lists {
-                if HAS_GROUP && group_clause == Some(j) {
-                    // No window spans two blocks of either member.
-                    for member in self.lead[j].group_members_mut() {
-                        win_end = win_end.min(position_block(member, target32));
+            let mut win_end = if let Some((end, _)) = prepared {
+                end
+            } else {
+                let mut end = TERMINATED_DOC_ID;
+                for j in 0..num_lists {
+                    if HAS_GROUP && group_clause == Some(j) {
+                        // No window spans two blocks of either member.
+                        for member in self.lead[j].group_members_mut() {
+                            end = end.min(position_block(member, target32));
+                        }
+                        continue;
                     }
-                    continue;
+                    end = end.min(position_block(&mut self.lead[j], target32));
                 }
-                win_end = win_end.min(position_block(&mut self.lead[j], target32));
-            }
+                end
+            };
 
             // Decompress each clause's block and slice it to [target, win_end].
             wins.clear();
@@ -793,7 +838,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 // Constant within the window (block-anchored); mirrors
                 // `and_candidate_cannot_beat_threshold`'s remaining-clause
                 // bound of first-clause-exact + rest-block-max.
-                let mut others_block_max = if window_started_with_floor {
+                let mut others_block_max = if let Some((_, others)) = prepared {
+                    Some(others)
+                } else if window_started_with_floor {
                     Some(if HAS_GROUP && let Some(group) = group.as_ref() {
                         group.others_block_max()
                     } else {
@@ -1273,14 +1320,25 @@ fn position_block(posting: &mut PostingIterator, target: u32) -> u64 {
     let PostingList::Compressed(ref list) = posting.list else {
         unreachable!("bulk AND requires compressed postings");
     };
-    let block_idx = posting.block_idx_for_doc(list, posting.block_idx, target);
-    let block_up_to = if block_idx + 1 < list.blocks.len() {
-        u64::from(list.block_least_doc_id(block_idx + 1)).saturating_sub(1)
-    } else {
-        TERMINATED_DOC_ID
-    };
-    posting.block_idx = block_idx;
-    block_up_to.max(u64::from(target))
+    let next_block_idx = posting.block_idx + 1;
+    if next_block_idx >= list.blocks.len() {
+        return TERMINATED_DOC_ID;
+    }
+
+    // Most windows stay in the same block. Its next boundary answers both
+    // the positioning check and the inclusive window-end calculation.
+    let first_docs = list.block_first_docs();
+    let mut next_first_doc = first_docs[next_block_idx];
+    if next_first_doc <= target {
+        posting.block_idx = posting.block_idx_for_doc(list, next_block_idx, target);
+        let Some(&first_doc) = first_docs.get(posting.block_idx + 1) else {
+            return TERMINATED_DOC_ID;
+        };
+        next_first_doc = first_doc;
+    }
+    u64::from(next_first_doc)
+        .saturating_sub(1)
+        .max(u64::from(target))
 }
 
 /// A clause's or member's decoded doc-ID block in a window: `len` documents
@@ -1293,6 +1351,24 @@ struct BlockSlice {
     hi: usize,
     /// Absolute posting index of the block's first entry.
     block_start: usize,
+}
+
+// Compare the last doc of each group independently, then count in a single
+// contiguous group. The caller has already checked the last doc of group eight.
+#[inline(always)]
+fn grouped_upper_bound<const GROUP_SIZE: usize>(docs: &[u32], win_end: u32) -> usize {
+    debug_assert_eq!(docs.len(), GROUP_SIZE * 8);
+    let (groups, _) = docs.as_chunks::<GROUP_SIZE>();
+    let group = groups[..7]
+        .iter()
+        .map(|docs| usize::from(docs[GROUP_SIZE - 1] <= win_end))
+        .sum::<usize>();
+
+    group * GROUP_SIZE
+        + groups[group]
+            .iter()
+            .map(|&doc| u32::from(doc <= win_end))
+            .sum::<u32>() as usize
 }
 
 /// Decode `posting`'s current block of doc IDs and cut it to
@@ -1331,7 +1407,23 @@ fn slice_block(
     let hi = if win_end == u32::MAX || len == 0 || doc_ids[len - 1] <= win_end {
         len
     } else {
-        lo + doc_ids[lo..].partition_point(|&doc| doc <= win_end)
+        // Docs before lo are below target, which is <= win_end. The upper
+        // bound over the entire sorted block is therefore also valid here.
+        debug_assert!(target <= win_end);
+        match len {
+            // When the lower bound is near the end, the last eight docs
+            // contain the boundary. Avoid probing the rest of the block.
+            _ if len - lo <= 8 && len >= 8 => {
+                len - 8
+                    + doc_ids[len - 8..]
+                        .iter()
+                        .map(|&doc| u32::from(doc <= win_end))
+                        .sum::<u32>() as usize
+            }
+            128 => grouped_upper_bound::<16>(doc_ids, win_end),
+            256 => grouped_upper_bound::<32>(doc_ids, win_end),
+            _ => lo + doc_ids[lo..].partition_point(|&doc| doc <= win_end),
+        }
     };
     *prev = (block_idx, hi);
     BlockSlice {
@@ -1355,4 +1447,92 @@ fn first_doc_from(posting: &PostingIterator, slice: &BlockSlice, at: usize) -> O
     };
     (posting.block_idx + 1 < list.blocks.len())
         .then(|| list.block_least_doc_id(posting.block_idx + 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::super::tests::generate_impact_posting_list_with_freqs_and_block_size;
+    use super::*;
+    use crate::scalar::inverted::LEGACY_BLOCK_SIZE;
+    use crate::scalar::inverted::impact::IMPACT_LEVEL1_BLOCKS;
+
+    #[rstest]
+    fn position_block_tracks_the_next_boundary(
+        #[values(LEGACY_BLOCK_SIZE, MAX_POSTING_BLOCK_SIZE)] block_size: usize,
+        #[values(false, true)] with_impacts: bool,
+    ) {
+        let group = IMPACT_LEVEL1_BLOCKS * block_size;
+        let len = 3 * group + 1;
+        let ids: Vec<_> = (0..len as u32).map(|i| 3 * i).collect();
+        let mut list = generate_impact_posting_list_with_freqs_and_block_size(
+            ids.clone(),
+            vec![1; len],
+            vec![1; len],
+            block_size,
+        );
+        if !with_impacts && let PostingList::Compressed(posting) = &mut list {
+            posting.impacts = None;
+        }
+        let mut posting = PostingIterator::new("term".into(), 0, 0, list, len);
+
+        // Stay in a block, land on its successor, jump across impact groups,
+        // and finally reach the one-document tail.
+        for target in [
+            0,
+            ids[block_size] - 1,
+            ids[block_size],
+            ids[9 * block_size],
+            ids[18 * block_size],
+            ids[2 * group - 1],
+            ids[2 * group] - 1,
+            ids[2 * group],
+            ids[len - 1],
+            u32::MAX,
+        ] {
+            let expected = (ids.partition_point(|&id| id <= target) - 1) / block_size;
+            let end = ids
+                .get((expected + 1) * block_size)
+                .map_or(TERMINATED_DOC_ID, |&id| u64::from(id - 1));
+            assert_eq!(position_block(&mut posting, target), end);
+            assert_eq!(posting.block_idx, expected);
+        }
+    }
+
+    #[rstest]
+    #[case::short_tail(LEGACY_BLOCK_SIZE, 7)]
+    #[case::eight_docs(LEGACY_BLOCK_SIZE, 8)]
+    #[case::legacy(LEGACY_BLOCK_SIZE, 9)]
+    #[case::modern(MAX_POSTING_BLOCK_SIZE, LEGACY_BLOCK_SIZE)]
+    fn slice_block_inclusive_bounds(#[case] block_size: usize, #[case] tail: usize) {
+        // Cross the signed boundary and leave a gap before each document.
+        let len = block_size + tail;
+        let ids: Vec<_> = (0..len as u32)
+            .map(|i| (1_u32 << 31) - block_size as u32 + 3 * i)
+            .collect();
+        let list = generate_impact_posting_list_with_freqs_and_block_size(
+            ids.clone(),
+            vec![1; len],
+            vec![1; len],
+            block_size,
+        );
+        let mut posting = PostingIterator::new("term".into(), 0, 0, list, len);
+        let mut prev = (usize::MAX, 0);
+        for (block, docs) in ids.chunks(block_size).enumerate() {
+            posting.block_idx = block;
+            for (i, &doc) in docs.iter().enumerate() {
+                // Check both a fresh search and a cursor resumed from the previous cut.
+                let wide = slice_block(&posting, &mut (usize::MAX, 0), docs[0], doc);
+                assert_eq!((wide.lo, wide.hi), (0, i + 1));
+                let gap = slice_block(&posting, &mut prev, doc - 1, doc - 1);
+                assert_eq!((gap.lo, gap.hi), (i, i));
+                let hit = slice_block(&posting, &mut prev, doc, doc);
+                assert_eq!((hit.lo, hit.hi), (i, i + 1));
+                assert_eq!(prev, (block, i + 1));
+            }
+        }
+        let empty = slice_block(&posting, &mut prev, ids[len - 1] + 1, u32::MAX);
+        assert_eq!((empty.lo, empty.hi), (tail, tail));
+    }
 }

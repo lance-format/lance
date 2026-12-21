@@ -619,6 +619,9 @@ impl Scanner {
             if let Some(refine_expr) = filter_plan.refine_expr.as_ref() {
                 columns.extend(Planner::column_names_in_expr(refine_expr));
             }
+            if let Some(prefilter) = &self.flat_knn_prefilter {
+                columns.extend(prefilter.columns.iter().cloned());
+            }
             let mut vector_scan_projection = self
                 .dataset
                 .empty_projection()
@@ -648,6 +651,9 @@ impl Scanner {
             // the external row-address mask here against the scanned _rowid.
             if let Some(mask) = self.external_row_mask.clone() {
                 plan = Arc::new(RowAddrMaskFilterExec::new(plan, mask));
+            }
+            if let Some(prefilter) = &self.flat_knn_prefilter {
+                plan = (prefilter.filter)(plan);
             }
             self.flat_knn(plan, &q).await
         }

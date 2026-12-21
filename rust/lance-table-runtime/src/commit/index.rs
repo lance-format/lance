@@ -133,9 +133,13 @@ impl Table {
                 Ok(indices)
             };
             return if let Some(cache) = self.index_listing_cache() {
-                cache
-                    .get_or_insert_with_key(self.index_metadata_key(), load)
-                    .await
+                let (indices, loader_skipped) = cache
+                    .get_or_insert_with_key_hit(self.index_metadata_key(), load)
+                    .await?;
+                if loader_skipped && self.manifest.branch.is_some() {
+                    self.view().ensure_branch_exists().await?;
+                }
+                Ok(indices)
             } else {
                 Ok(Arc::new(load().await?))
             };
@@ -175,11 +179,13 @@ impl Table {
         };
 
         if let Some(indices) = retained {
-            if let Some(cache) = &listing_cache
+            let indices = if let Some(cache) = &listing_cache
                 && let Some(cached) = cache.get_with_key(&key).await
             {
-                return Ok(cached);
-            }
+                cached
+            } else {
+                indices
+            };
             if self.manifest.branch.is_some() {
                 self.view().ensure_branch_exists().await?;
             }
@@ -217,7 +223,11 @@ impl Table {
                     .observe_index_metadata(&self.manifest, &indices);
                 Ok(indices)
             };
-            cache.get_or_insert_with_key(key, load).await
+            let (indices, loader_skipped) = cache.get_or_insert_with_key_hit(key, load).await?;
+            if loader_skipped && self.manifest.branch.is_some() {
+                self.view().ensure_branch_exists().await?;
+            }
+            Ok(indices)
         } else {
             let indices = self.state.read_index_metadata(&self.manifest).await?;
             self.view().ensure_branch_exists().await?;

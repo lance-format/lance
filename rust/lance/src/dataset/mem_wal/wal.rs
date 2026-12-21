@@ -118,6 +118,12 @@ impl WalFlushFailure {
     }
 }
 
+#[derive(Debug)]
+enum WriterLifecycle {
+    Open,
+    Stopped,
+}
+
 /// The writer's cursors, shared by the WAL-append task, the index-apply task,
 /// every memtable's `IndexStore`, and every `put` waiting to become visible.
 ///
@@ -137,15 +143,14 @@ impl WalFlushFailure {
 /// *pre-store* value, so both compute a minimum below the true one, and a
 /// max-clamped publish then leaves the cached value permanently short. A `put`
 /// blocked on it would hang until some unrelated write happened to move a cursor
-/// again. With nothing cached there is nothing to leave stale — `notify` is a
-/// bare wake-up and every waiter recomputes from the cursors themselves.
+/// again. Every waiter recomputes visibility from the cursors when woken.
 #[derive(Debug)]
 pub struct WriterCursors {
     durable: AtomicUsize,
-    /// Bumped whenever a cursor advances or the writer poisons. Carries no
-    /// value; it exists only to wake waiters, which then recompute.
-    notify_tx: watch::Sender<u64>,
-    notify_rx: watch::Receiver<u64>,
+    /// Wakes waiters when cursors advance, the writer poisons, or the writer
+    /// stops. The value records whether the writer is still alive.
+    notify_tx: watch::Sender<WriterLifecycle>,
+    notify_rx: watch::Receiver<WriterLifecycle>,
     /// First terminal failure. Shared so a poisoned writer wakes every waiter
     /// with the typed error, instead of leaving it blocked on a cursor that can
     /// never advance again.
@@ -158,7 +163,7 @@ pub struct WriterCursors {
 
 impl WriterCursors {
     pub fn new(durable_write: bool) -> Self {
-        let (notify_tx, notify_rx) = watch::channel(0);
+        let (notify_tx, notify_rx) = watch::channel(WriterLifecycle::Open);
         Self {
             durable: AtomicUsize::new(0),
             notify_tx,
@@ -187,7 +192,11 @@ impl WriterCursors {
     /// Wake every waiter so it recomputes. Called after any cursor advances, and
     /// after the writer poisons.
     pub(crate) fn wake(&self) {
-        self.notify_tx.send_modify(|version| *version += 1);
+        self.notify_tx.send_modify(|_| {});
+    }
+
+    pub(super) fn stop(&self) {
+        self.notify_tx.send_replace(WriterLifecycle::Stopped);
     }
 
     /// The visible prefix of one memtable, given its indexed prefix and its
@@ -253,10 +262,10 @@ impl WriterCursors {
 /// — WAL-durable too.
 ///
 /// Recomputes the condition on every wake instead of comparing against a cached
-/// watermark. `notify` only says "something moved"; this decides what that means.
+/// watermark. The notification also carries the lifetime of the writer.
 pub struct BatchDurableWatcher {
     cursors: Arc<WriterCursors>,
-    rx: watch::Receiver<u64>,
+    rx: watch::Receiver<WriterLifecycle>,
     /// The memtable the batches landed in; its `indexed_count` is the apply
     /// cursor being waited on. `None` in WAL-only mode, which has no indexes.
     indexes: Option<Arc<IndexStore>>,
@@ -302,9 +311,8 @@ impl BatchDurableWatcher {
             && (!self.cursors.durable_write() || self.cursors.durable() >= self.target_durable)
     }
 
-    /// Wait until the write is visible, or until the writer poisons — in which
-    /// case no cursor will ever reach the target, so surface the typed error
-    /// rather than blocking forever.
+    /// Wait until the write is visible. Returns the terminal failure of a
+    /// poisoned writer or an error if the writer stops before the target is met.
     pub async fn wait(&mut self) -> Result<()> {
         self.wait_until(Self::is_visible).await
     }
@@ -323,10 +331,13 @@ impl BatchDurableWatcher {
         loop {
             // Mark the current version seen *before* testing, so a wake-up landing
             // between the test and `changed()` below is not lost.
-            self.rx.borrow_and_update();
+            let stopped = matches!(*self.rx.borrow_and_update(), WriterLifecycle::Stopped);
             self.cursors.check_poisoned()?;
             if reached(self) {
                 return Ok(());
+            }
+            if stopped {
+                return Err(Error::io("ShardWriter stopped before the write completed"));
             }
             self.rx
                 .changed()

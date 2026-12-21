@@ -124,6 +124,14 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    pub(crate) fn with_pending_data_uploads(
+        mut self,
+        pending: Option<lance_io::object_writer::PendingSinglePutCollector>,
+    ) -> Self {
+        self.inner = self.inner.with_pending_data_uploads(pending);
+        self
+    }
+
     /// Pass an object store to use.
     pub fn with_object_store(mut self, object_store: Arc<ObjectStore>) -> Self {
         self.inner = self.inner.with_object_store(object_store);
@@ -589,13 +597,12 @@ impl<'a> CommitBuilder<'a> {
         read_version: Option<u64>,
         lock: Option<InitialHistoryLock>,
     ) -> (RuntimeCommitBuilder<'a>, Arc<LanceCommitHook>, Arc<Session>) {
-        let destination_session = self.dataset.as_ref().map(|dataset| dataset.session.clone());
         let session = self
             .session
-            .or_else(|| destination_session.clone())
+            .or_else(|| self.dataset.as_ref().map(|dataset| dataset.session.clone()))
             .unwrap_or_default();
         let hook = Arc::new(
-            LanceCommitHook::new(destination_session.unwrap_or_else(|| session.clone()))
+            LanceCommitHook::new(session.clone())
                 .with_read_dataset(self.dataset, read_version)
                 .with_initial_history_lock(lock)
                 .with_local_built_indices(self.local_built_indices),
@@ -1801,5 +1808,100 @@ mod tests {
             .unwrap();
         assert_eq!(indexed, plain);
         assert_eq!(indexed.num_rows(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_commit_with_session_rebinds_caches() {
+        let old_session = Arc::new(Session::default());
+        let batch = record_batch!(("a", Int32, [1, 2, 3])).unwrap();
+        let dataset = InsertBuilder::new("memory://commit_session_rebind")
+            .with_params(&WriteParams {
+                session: Some(old_session.clone()),
+                ..Default::default()
+            })
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        let old_metadata_size_before = old_session.metadata_cache().cache().size().await;
+        let old_index_size_before = old_session.index_cache.size().await;
+
+        let new_session = Arc::new(Session::new(
+            1024 * 1024,
+            1024 * 1024,
+            old_session.store_registry(),
+        ));
+        let transaction = Transaction::new(
+            dataset.manifest.version,
+            Operation::UpdateConfig {
+                config_updates: Some(UpdateMap {
+                    update_entries: vec![("k", "v").into()],
+                    replace: false,
+                }),
+                table_metadata_updates: None,
+                schema_metadata_updates: None,
+                field_metadata_updates: HashMap::new(),
+            },
+            None,
+        );
+        let committed = CommitBuilder::new(Arc::new(dataset.clone()))
+            .with_session(new_session.clone())
+            .execute(transaction)
+            .await
+            .unwrap();
+        let committed_table = committed.table_view().to_table();
+
+        assert!(Arc::ptr_eq(&committed.session(), &new_session));
+        assert!(Arc::ptr_eq(
+            &committed_table.session(),
+            &new_session.table_session
+        ));
+
+        let tx_key = lance_table_runtime::caches::ManifestTransactionKey::new(
+            &committed.table_state.object_store,
+            &committed.table_state.manifest_location,
+        )
+        .unwrap();
+        assert!(
+            new_session
+                .metadata_cache()
+                .for_dataset(committed.uri())
+                .get_with_key(&tx_key)
+                .await
+                .is_some(),
+            "committed transaction must be cached in the override session's metadata_cache"
+        );
+        assert!(
+            committed
+                .table_state
+                .metadata_cache
+                .get_with_key(&tx_key)
+                .await
+                .is_some(),
+            "committed transaction must be readable from committed.table_state.metadata_cache"
+        );
+        assert_eq!(
+            old_session.metadata_cache().cache().size().await,
+            old_metadata_size_before,
+            "commit with override session must not populate old session's metadata_cache"
+        );
+        assert_eq!(
+            old_session.index_cache.size().await,
+            old_index_size_before,
+            "commit with override session must not populate old session's index_cache"
+        );
+
+        let table_index_epoch_before = committed_table.index_cache().backend_clear_epoch();
+        let ds_index_epoch_before = committed.index_cache.backend_clear_epoch();
+        new_session.index_cache.clear().await;
+        assert_ne!(
+            committed_table.index_cache().backend_clear_epoch(),
+            table_index_epoch_before,
+            "committed_table.index_cache() must be backed by the override session's index_cache"
+        );
+        assert_ne!(
+            committed.index_cache.backend_clear_epoch(),
+            ds_index_epoch_before,
+            "committed.index_cache must be backed by the override session's index_cache"
+        );
     }
 }

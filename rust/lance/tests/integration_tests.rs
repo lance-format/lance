@@ -24,6 +24,8 @@ mod fts_append;
 mod fts_combined_fields_concurrency;
 mod fts_compound_stats_batching;
 mod fts_plan_reconstruction;
+mod fts_total_hits_concurrency;
+mod ivf_shuffle;
 mod json_write;
 mod label_list_optimize;
 mod mem_wal;

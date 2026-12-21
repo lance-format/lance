@@ -136,6 +136,8 @@ pub struct LanceIndexStore {
     admitted_file_roster: Option<Arc<MemoryReservation>>,
     /// None preserves the normal file-writer default; Some caps its configured column cache.
     write_buffer_size: Option<u64>,
+    /// Optional decoded batch target for local scratch readers.
+    read_batch_size_bytes: Option<u64>,
     fts_document_columns: Option<Arc<dyn FtsDocumentColumns>>,
     /// Target per covering read, independent of the file writer's buffer.
     pub(crate) fts_document_batch_bytes: Option<u64>,
@@ -259,6 +261,11 @@ impl LanceIndexStore {
         self
     }
 
+    pub(super) fn with_read_batch_size_bytes(mut self, bytes: u64) -> Self {
+        self.read_batch_size_bytes = Some(bytes);
+        self
+    }
+
     pub(crate) fn fts_document_columns(&self) -> Option<(&dyn FtsDocumentColumns, Option<u64>)> {
         Some((
             self.fts_document_columns.as_deref()?,
@@ -314,6 +321,7 @@ impl LanceIndexStore {
             payload_read_budget: None,
             admitted_file_roster: None,
             write_buffer_size: None,
+            read_batch_size_bytes: None,
             fts_document_columns: None,
             fts_document_batch_bytes: None,
             prefetch_permits,
@@ -1059,11 +1067,28 @@ impl CurrentIndexReader {
 
     fn resolve_projection(&self, columns: Option<&[&str]>) -> Result<ReaderProjection> {
         match columns {
-            Some(columns) => versions::reader_projection_from_column_names(
-                self.0.version(),
-                self.0.schema(),
-                columns,
-            ),
+            Some(columns) => {
+                // Build a metadata-free Lance schema *before* invoking the projection
+                // helper so neither `Schema::project` nor `projection_from_field_ids`
+                // transiently deep-clones large file-level metadata (e.g. FM-Index hex
+                // doc maps) or retains it in `FileReader`'s cached projection plans.
+                // File-level metadata remains intact on `IndexReader::schema()` and
+                // whole-schema (`None`) reads.
+                let schema = self.0.schema();
+                if schema.metadata.is_empty() {
+                    versions::reader_projection_from_column_names(self.0.version(), schema, columns)
+                } else {
+                    let metadata_free = lance_core::datatypes::Schema {
+                        fields: schema.fields.clone(),
+                        metadata: HashMap::new(),
+                    };
+                    versions::reader_projection_from_column_names(
+                        self.0.version(),
+                        &metadata_free,
+                        columns,
+                    )
+                }
+            }
             None => Ok(versions::reader_projection_from_whole_schema(
                 self.0.schema(),
                 self.0.version(),
@@ -1237,11 +1262,7 @@ impl IndexReader for CurrentIndexReader {
         if !matches!(field.data_type(), DataType::Binary | DataType::LargeBinary) {
             return Ok(None);
         }
-        let projection = versions::reader_projection_from_column_names(
-            self.0.metadata().version(),
-            schema,
-            &[column],
-        )?;
+        let projection = self.resolve_projection(Some(&[column]))?;
         let [column_index] = projection.column_indices.as_slice() else {
             return Ok(None);
         };
@@ -1726,7 +1747,10 @@ impl LanceIndexStore {
             Some(stats) => base_file_scheduler.with_io_stats(stats.clone()),
             None => base_file_scheduler.clone(),
         };
-        let options = FileReaderOptions::default();
+        let options = FileReaderOptions {
+            batch_size_bytes: self.read_batch_size_bytes,
+            ..Default::default()
+        };
         let metadata_key = IndexFileMetadataKey { path: &path };
 
         // Fast path: the file's metadata was decoded by an earlier open of this

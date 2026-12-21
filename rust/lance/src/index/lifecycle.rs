@@ -26,8 +26,11 @@ use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::{
     FtsPrewarmResult, IndexCriteria, IndexDescription, IndexParams, IndexType, PrewarmOptions,
-    frag_reuse::FRAG_REUSE_INDEX_NAME, is_system_index, mem_wal::MEM_WAL_INDEX_NAME,
-    metrics::NoOpMetricsCollector, optimize::OptimizeOptions,
+    frag_reuse::{CompactFragReuseIndex, FRAG_REUSE_INDEX_NAME},
+    is_system_index,
+    mem_wal::MEM_WAL_INDEX_NAME,
+    metrics::NoOpMetricsCollector,
+    optimize::OptimizeOptions,
 };
 use lance_table::format::{
     IndexDetailsType, IndexMetadata, is_detached_version, list_index_files_with_sizes,
@@ -1461,6 +1464,41 @@ pub async fn validate_tagged_repair_coverage(
     Ok(())
 }
 
+/// A vector merge keeps its sources' row addresses. Only publication knows
+/// which of those sources could be restored through the reuse history.
+fn dropped_vector_sources(
+    segments: &[IndexMetadata],
+    retired_by_segment: &HashMap<Uuid, RoaringBitmap>,
+    reuse: &CompactFragReuseIndex,
+) -> usize {
+    let mut dropped = RoaringBitmap::new();
+    for segment in segments {
+        if segment_has_vector_details(segment)
+            && let Some(retired) = retired_by_segment.get(&segment.uuid)
+            && let Some(kept) = &segment.fragment_bitmap
+        {
+            dropped |= retired - kept;
+        }
+    }
+    if dropped.is_empty() {
+        return 0;
+    }
+
+    // A whole-fragment deletion can retire a source too. Count only sources
+    // with surviving rows in a deferred rewrite.
+    reuse
+        .details
+        .versions
+        .iter()
+        .flat_map(|version| &version.groups)
+        .filter(|group| !group.changed_row_addrs.is_empty() && !group.new_frags.is_empty())
+        .flat_map(|group| &group.old_frags)
+        .filter(|source| {
+            source.physical_rows > source.num_deleted_rows && dropped.contains(source.id as u32)
+        })
+        .count()
+}
+
 /// Decides, on `dataset`'s snapshot, the CreateIndex transaction committing
 /// `segments` as `index_name` on `column`, and whether it has to land on that
 /// snapshot unchanged: true when which segments stay rests on coverage
@@ -1538,16 +1576,22 @@ pub(in crate::index) async fn decide_segment_commit(
     let mut new_indices =
         build_index_metadata_from_segments(dataset, index_name, field.id, segments).await?;
     let mut recovered_v0 = normalize_staged_publication(dataset, &mut new_indices).await?;
+    let mut lost_sources = 0;
     if !retired_by_segment.is_empty() {
         let reuse = match &recovered_v0 {
             Some(reuse) => Some(reuse.clone()),
             None => dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?,
         };
-        if let Some(reuse) = reuse
-            && restore_staged_v0_sources(dataset, &reuse, &retired_by_segment, &mut new_indices)
-                .await?
-        {
-            recovered_v0 = Some(reuse);
+        if let Some(reuse) = reuse {
+            let restored =
+                restore_staged_v0_sources(dataset, &reuse, &retired_by_segment, &mut new_indices)
+                    .await?;
+            if log::log_enabled!(log::Level::Warn) {
+                lost_sources = dropped_vector_sources(&new_indices, &retired_by_segment, &reuse);
+            }
+            if restored {
+                recovered_v0 = Some(reuse);
+            }
         }
     }
     validate_segment_metadata(index_name, &new_indices)?;
@@ -1825,6 +1869,20 @@ pub(in crate::index) async fn decide_segment_commit(
             &format!("CreateIndex: index '{index_name}'"),
         )
         .map_err(|error| Error::invalid_input(error.to_string()))?;
+    }
+
+    if lost_sources > 0 {
+        let unit = if lost_sources == 1 {
+            "fragment"
+        } else {
+            "fragments"
+        };
+        log::warn!(
+            "Publishing vector index '{index_name}' on dataset version {} would drop coverage \
+             for {lost_sources} source {unit} after deferred compaction. Rebuild the index \
+             on the current snapshot to avoid flat scans over the affected rows.",
+            dataset.manifest.version
+        );
     }
 
     let transaction = Transaction::new(

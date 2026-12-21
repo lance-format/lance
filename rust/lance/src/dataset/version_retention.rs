@@ -223,15 +223,23 @@ impl ProtectedVersions {
     }
 
     pub(super) async fn from_tags(dataset: &Dataset, tags: &RetentionTags) -> Result<Self> {
+        let branches = dataset.branches().list().await?;
+        Self::from_tags_and_branches(dataset, tags, &branches).await
+    }
+
+    pub(super) async fn from_tags_and_branches(
+        dataset: &Dataset,
+        tags: &RetentionTags,
+        branches: &HashMap<String, lance_table_runtime::refs::BranchContents>,
+    ) -> Result<Self> {
         let tagged = tags
             .on_branch(dataset.manifest.branch.as_deref())
             .map(|(&version, _)| version)
             .collect();
 
         let branch_identifier = dataset.branch_identifier().await?;
-        let branches = dataset.branches().list().await?;
         let branch_referenced = branch_identifier
-            .collect_referenced_versions(&branches)
+            .collect_referenced_versions(branches)
             .into_iter()
             .map(|(_name, version)| version)
             .collect();

@@ -442,6 +442,16 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             return;
         }
 
+        self.prepare_and_skip_window(target, narrow_up_to, narrow_max_score);
+    }
+
+    /// Set the window to skip after positioning the clauses and bounding the narrow window.
+    pub(super) fn prepare_and_skip_window(
+        &mut self,
+        target: u64,
+        narrow_up_to: u64,
+        narrow_max_score: f32,
+    ) {
         let lead_up_to = self
             .lead
             .first()

@@ -768,6 +768,44 @@ fn flat_full_text_search_supports_phrase_queries() {
     assert!(!is_phrase_query("\""));
 }
 
+#[rstest::rstest]
+#[case::list(DataType::new_list(DataType::Utf8, true))]
+#[case::large_list(DataType::new_large_list(DataType::Utf8, true))]
+fn flat_full_text_search_supports_phrases_across_list_elements(#[case] data_type: DataType) {
+    let docs = [
+        Some(vec![Some("alpha"), None, Some("beta")]),
+        Some(vec![Some("alpha"), Some("gap beta")]),
+        None,
+        Some(vec![Some("alpha alpha"), Some("beta")]),
+        Some(vec![None]),
+        Some(vec![]),
+    ];
+    let mut builder = GenericListBuilder::<i32, _>::new(GenericStringBuilder::<i32>::new());
+    builder.extend(docs);
+    let docs = arrow::compute::cast(&builder.finish(), &data_type).unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        ROW_ADDR_FIELD.clone(),
+        Field::new("text", data_type, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![Arc::new(UInt64Array::from_iter_values(0..6)), docs],
+    )
+    .unwrap();
+    let first = batch.slice(0, 3);
+    let second = batch.slice(3, 3);
+    let batches = [&first, &second];
+
+    assert_eq!(
+        flat_full_text_search(&batches, "text", "\"alpha beta\"", None).unwrap(),
+        vec![0, 3]
+    );
+    assert_eq!(
+        flat_full_text_search(&batches, "text", "alpha beta", None).unwrap(),
+        vec![0, 1, 3]
+    );
+}
+
 #[tokio::test]
 async fn flat_bm25_skips_zero_token_documents_from_corpus_stats() {
     let schema = Arc::new(Schema::new(vec![
@@ -1092,21 +1130,17 @@ async fn flat_phrase_code_uses_position_groups(
         ("code", Utf8, docs.to_vec())
     )
     .unwrap();
-    let mut tokenizer = InvertedIndexParams::code()
-        .split_identifiers(true)
-        .build()
-        .unwrap();
-    let query_tokens = try_collect_query_tokens(query, &mut tokenizer).unwrap();
-    let direct_matches = docs
-        .iter()
-        .enumerate()
-        .filter_map(|(row, doc)| {
-            doc.filter(|doc| {
-                document_matches_flat_query(doc, &mut tokenizer, &query_tokens, Some(slop)).unwrap()
-            })
-            .map(|_| row as u64)
-        })
-        .collect::<Vec<_>>();
+    let params = InvertedIndexParams::code().split_identifiers(true);
+    let first = batch.slice(0, 4);
+    let second = batch.slice(4, batch.num_rows() - 4);
+    let direct_matches = do_flat_full_text_search(
+        &[&first, &second],
+        "code",
+        query,
+        Some(params.build().unwrap()),
+        Some(slop),
+    )
+    .unwrap();
     assert_eq!(direct_matches, expected);
 
     let input: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
@@ -1117,7 +1151,7 @@ async fn flat_phrase_code_uses_position_groups(
         input,
         "code".to_string(),
         query.to_string(),
-        tokenizer,
+        params.build().unwrap(),
         None,
         FlatBm25SearchOptions {
             target_batch_size: 100,

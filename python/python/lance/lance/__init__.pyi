@@ -22,6 +22,7 @@ from typing import (
     Iterator,
     List,
     Literal,
+    NoReturn,
     Optional,
     Self,
     Sequence,
@@ -100,6 +101,9 @@ from .optimize import (
 )
 from .optimize import (
     OptimizeIndicesPlan as OptimizeIndicesPlan,
+)
+from .optimize import (
+    PackEvacuationMetrics as PackEvacuationMetrics,
 )
 from .optimize import (
     RewriteResult as RewriteResult,
@@ -508,6 +512,15 @@ def read_blob_file_ranges(
     io_buffer_size: Optional[int] = None,
     preserve_order: Optional[bool] = None,
 ) -> List[Tuple[int, Optional[bytes]]]: ...
+def _evacuate_blob_packs(
+    dataset: Any,
+    *,
+    columns: Optional[Iterable[str]] = None,
+    min_dead_bytes_ratio: Optional[float] = None,
+    min_reclaim_to_rewrite_ratio: Optional[float] = None,
+    max_bytes_to_rewrite: Optional[int] = None,
+    force: Optional[bool] = None,
+) -> PackEvacuationMetrics: ...
 
 class LanceBlobFile:
     def close(self): ...
@@ -531,6 +544,16 @@ class TagSnapshot:
     ) -> None: ...
     def publish(self, target: LanceDataset, metadata: Dict[str, str]) -> None: ...
     def close(self) -> None: ...
+
+class _CheckedIndexedBm25:
+    def __reduce__(self) -> NoReturn: ...
+    @property
+    def snapshot_identity(self) -> str: ...
+    @property
+    def segment_order(self) -> List[str]: ...
+    def search_indexed_segments(
+        self, segment_uuids: Sequence[str], *, segment_limit: int | None = None
+    ) -> pa.RecordBatch: ...
 
 class _Dataset:
     @property
@@ -581,6 +604,15 @@ class _Dataset:
         self, query: PyFullTextQuery, *, index_name: Optional[str] = None
     ) -> bytes: ...
     def index_statistics(self, index_name: str) -> str: ...
+    def checked_indexed_bm25(
+        self,
+        query: PyFullTextQuery,
+        *,
+        index_name: str,
+        statistics: bytes,
+        expected_snapshot_identity: str,
+        max_import_bytes: int,
+    ) -> _CheckedIndexedBm25: ...
     def index_scan_statistics(
         self,
         index_name: str,
@@ -777,6 +809,7 @@ class _Dataset:
     def count_versions(self) -> int: ...
     def version_refs(self) -> List[VersionRef]: ...
     def uuid(self) -> Optional[str]: ...
+    def manifest_info(self) -> ManifestInfo: ...
     def version(self) -> int: ...
     def current_version(self) -> Version: ...
     def latest_version(self) -> int: ...
@@ -1092,14 +1125,31 @@ class _Scanner:
     ) -> tuple[list[pa.RecordBatch], int]: ...
     def _with_fragment_id(self) -> tuple[_Scanner, str]: ...
     def plan_splits(
-        self, max_rows: int | None = None, max_bytes: int | None = None
+        self,
+        max_rows: int | None = None,
+        max_bytes: int | None = None,
+        *,
+        indexed_max_fragments: int | None = None,
+        unindexed_max_fragments: int | None = None,
+        unindexed_max_rows: int | None = None,
+        unindexed_max_bytes: int | None = None,
     ) -> list[list[tuple[int, int, int]]]: ...
     def plan_aggregate_splits(
-        self, max_rows: int | None = None, max_bytes: int | None = None
+        self,
+        max_rows: int | None = None,
+        max_bytes: int | None = None,
+        *,
+        indexed_max_fragments: int | None = None,
+        unindexed_max_fragments: int | None = None,
+        unindexed_max_rows: int | None = None,
+        unindexed_max_bytes: int | None = None,
     ) -> _AggregateSplitPlan: ...
     def execute_aggregate_split(
         self, split: list[tuple[int, int, int]]
     ) -> pa.RecordBatchReader: ...
+    def _read_page(
+        self, page_size: int, page_token: str | None = None
+    ) -> tuple[pa.RecordBatchReader, str | None]: ...
     def to_pyarrow(self, output_limit: int | None = None) -> pa.RecordBatchReader: ...
 
 class _Fragment:
@@ -1403,6 +1453,36 @@ class BFloat16:
 
 def bfloat16_array(values: Sequence[float | None]) -> BFloat16Array: ...
 
+class Statistics:
+    """Snapshot from :class:`StatisticsAccumulator`.
+
+    ``min`` and ``max`` are PyArrow scalars, or ``None`` when no value
+    contributes to the extrema. ``nan_count`` and ``negative_nan_count`` are
+    ``None`` when a NaN sign split is not tracked. ``item_nulls`` is ``None``
+    for non-list types.
+    """
+
+    min: Optional[pa.Scalar]
+    max: Optional[pa.Scalar]
+    null_count: int
+    nan_count: Optional[int]
+    negative_nan_count: Optional[int]
+    item_nulls: Optional[int]
+    buffer_memory: int
+
+class StatisticsAccumulator:
+    """Accumulate min, max, null, and NaN statistics for one Arrow type.
+
+    Lance ``BFloat16Type`` keeps bfloat16 identity: min and max compare numeric
+    values, and plain ``fixed_size_binary[2]`` is a different type.
+    ``statistics`` does not consume the accumulator. ``finish`` does.
+    """
+
+    def __init__(self, data_type: pa.DataType) -> None: ...
+    def update(self, array: pa.Array) -> None: ...
+    def statistics(self) -> Statistics: ...
+    def finish(self) -> Statistics: ...
+
 class PyFullTextQuery:
     @staticmethod
     def match_query(
@@ -1499,6 +1579,32 @@ class ScanStatistics:
 
     Nested and concurrent stages overlap; summing these values does not
     reconstruct query wall time."""
+
+class ManifestWriterVersion:
+    @property
+    def library(self) -> str: ...
+    @property
+    def version(self) -> str: ...
+    @property
+    def prerelease(self) -> Optional[str]: ...
+    @property
+    def build_metadata(self) -> Optional[str]: ...
+
+class ManifestInfo:
+    @property
+    def writer_version(self) -> Optional[ManifestWriterVersion]: ...
+    @property
+    def reader_feature_flags(self) -> int: ...
+    @property
+    def writer_feature_flags(self) -> int: ...
+    @property
+    def max_fragment_id(self) -> Optional[int]: ...
+    @property
+    def next_row_id(self) -> int: ...
+    @property
+    def index_section(self) -> Optional[int]: ...
+    @property
+    def uses_fragment_tree(self) -> bool: ...
 
 class DatasetBasePath:
     def __init__(

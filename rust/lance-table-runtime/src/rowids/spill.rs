@@ -82,7 +82,7 @@ pub async fn read_spilled_row_ids_from_context(
     ctx: &FragmentReadContext,
     fragment: &Fragment,
 ) -> Result<RowIdSequence> {
-    read_spilled_column(ctx, fragment, ROW_ID_FIELD_ID)
+    read_spilled_column(ctx, fragment, ROW_ID_FIELD_ID, None)
         .boxed()
         .await
         .map(DecodedLineage::into_row_ids)
@@ -96,7 +96,9 @@ pub async fn read_spilled_versions_from_context(
     fragment: &Fragment,
     field_id: i32,
 ) -> Result<RowDatasetVersionSequence> {
-    let versions = read_spilled_column(ctx, fragment, field_id).boxed().await?;
+    let versions = read_spilled_column(ctx, fragment, field_id, None)
+        .boxed()
+        .await?;
     Ok(RowDatasetVersionSequence::from_versions(
         &versions.into_raw(),
     ))
@@ -117,20 +119,20 @@ pub async fn read_spilled_versions(
     read_spilled_versions_from_context(&table.read_context(), fragment, field_id).await
 }
 
-enum DecodedLineage {
+pub(super) enum DecodedLineage {
     Raw(Vec<u64>),
     RowIds(RowIdSequence),
 }
 
 impl DecodedLineage {
-    fn into_row_ids(self) -> RowIdSequence {
+    pub(super) fn into_row_ids(self) -> RowIdSequence {
         match self {
             Self::Raw(values) => RowIdSequence::from(values.as_slice()),
             Self::RowIds(sequence) => sequence,
         }
     }
 
-    fn into_raw(self) -> Vec<u64> {
+    pub(super) fn into_raw(self) -> Vec<u64> {
         match self {
             Self::Raw(values) => values,
             Self::RowIds(sequence) => sequence.iter().collect(),
@@ -145,10 +147,11 @@ impl DecodedLineage {
 /// into the row id index build (reached from `take`, and from there from index
 /// builds and `optimize_indices`) it makes those futures too deep for the trait
 /// solver to prove `Send`/`Sync` (E0275).
-async fn read_spilled_column(
+pub(super) async fn read_spilled_column(
     ctx: &FragmentReadContext,
     fragment: &Fragment,
     field_id: i32,
+    scheduler: Option<Arc<ScanScheduler>>,
 ) -> Result<DecodedLineage> {
     let data_file = fragment.row_lineage_file(field_id)?.ok_or_else(|| {
         Error::corrupt_file(
@@ -197,10 +200,12 @@ async fn read_spilled_column(
         .storage()
         .resolve_data_file_location(data_file, ctx.base_paths())
         .await?;
-    let scheduler = ScanScheduler::new(
-        object_store.clone(),
-        SchedulerConfig::max_bandwidth(&object_store),
-    );
+    let scheduler = scheduler.unwrap_or_else(|| {
+        ScanScheduler::new(
+            object_store.clone(),
+            SchedulerConfig::max_bandwidth(&object_store),
+        )
+    });
     let file = scheduler
         .open_file(&path, &data_file.file_size_bytes)
         .await?;

@@ -17,6 +17,8 @@ import org.lance.cleanup.CleanupExplanation;
 import org.lance.cleanup.CleanupPolicy;
 import org.lance.cleanup.RemovalStats;
 import org.lance.compaction.CompactionOptions;
+import org.lance.compaction.PackEvacuationMetrics;
+import org.lance.compaction.PackEvacuationOptions;
 import org.lance.delta.DatasetDelta;
 import org.lance.expire.ExpireVersionsPlan;
 import org.lance.expire.ExpireVersionsPolicy;
@@ -192,6 +194,40 @@ public class Dataset implements Closeable {
   @Deprecated
   public static Dataset create(
       BufferAllocator allocator, String path, Schema schema, WriteParams params) {
+    return create(allocator, path, schema, params, null, null, false, false);
+  }
+
+  /**
+   * Creates an empty dataset with optional namespace client support for managed versioning and
+   * credential refresh.
+   *
+   * <p>When namespaceClient and tableId are provided and enableNamespaceStorageOptions is true, the
+   * Rust side creates a storage options provider for credential refresh. When
+   * namespaceClientManagedVersioning is true, the commit handler uses the namespace client's
+   * create_table_version method for version tracking.
+   *
+   * @param allocator the buffer allocator
+   * @param path dataset uri
+   * @param schema dataset schema
+   * @param params write params
+   * @param namespaceClient optional namespace client for managed versioning and credential refresh
+   *     (can be null)
+   * @param tableId optional table identifier within the namespace client (can be null)
+   * @param namespaceClientManagedVersioning whether namespace manages versioning (commits go
+   *     through namespace API)
+   * @param enableNamespaceStorageOptions whether to install a storage options provider backed by
+   *     the namespace client
+   * @return Dataset
+   */
+  static Dataset create(
+      BufferAllocator allocator,
+      String path,
+      Schema schema,
+      WriteParams params,
+      LanceNamespace namespaceClient,
+      List<String> tableId,
+      boolean namespaceClientManagedVersioning,
+      boolean enableNamespaceStorageOptions) {
     Preconditions.checkNotNull(allocator);
     Preconditions.checkNotNull(path);
     Preconditions.checkNotNull(schema);
@@ -215,7 +251,11 @@ public class Dataset implements Closeable {
               params.getTargetBases(),
               params.getAllowExternalBlobOutsideBases(),
               params.getBlobPackFileSizeThreshold(),
-              params.getFileWriteOptions());
+              params.getFileWriteOptions(),
+              namespaceClient,
+              tableId,
+              namespaceClientManagedVersioning,
+              enableNamespaceStorageOptions);
       dataset.allocator = allocator;
       return dataset;
     }
@@ -234,7 +274,7 @@ public class Dataset implements Closeable {
   @Deprecated
   public static Dataset create(
       BufferAllocator allocator, ArrowArrayStream stream, String path, WriteParams params) {
-    return create(allocator, stream, path, params, null, null, false);
+    return create(allocator, stream, path, params, null, null, false, false);
   }
 
   private static native Dataset createWithFfiSchema(
@@ -254,7 +294,11 @@ public class Dataset implements Closeable {
       Optional<List<String>> targetBases,
       Optional<Boolean> allowExternalBlobOutsideBases,
       Optional<Long> blobPackFileSizeThreshold,
-      FileWriteOptions fileWriteOptions);
+      FileWriteOptions fileWriteOptions,
+      LanceNamespace namespaceClient,
+      List<String> tableId,
+      boolean namespaceClientManagedVersioning,
+      boolean enableNamespaceStorageOptions);
 
   /**
    * Creates a dataset from an FFI arrow stream.
@@ -276,6 +320,10 @@ public class Dataset implements Closeable {
    * @param namespaceClient optional namespace client for managed versioning and credential refresh
    *     (can be null)
    * @param tableId optional table identifier within the namespace client (can be null)
+   * @param namespaceClientManagedVersioning whether namespace manages versioning (commits go
+   *     through namespace API)
+   * @param enableNamespaceStorageOptions whether to install a storage options provider backed by
+   *     the namespace client
    * @return Dataset
    */
   private static native Dataset createWithFfiStream(
@@ -298,15 +346,16 @@ public class Dataset implements Closeable {
       FileWriteOptions fileWriteOptions,
       LanceNamespace namespaceClient,
       List<String> tableId,
-      boolean namespaceClientManagedVersioning);
+      boolean namespaceClientManagedVersioning,
+      boolean enableNamespaceStorageOptions);
 
   /**
    * Creates a dataset with optional namespace client support for managed versioning.
    *
-   * <p>When namespaceClient and tableId are provided, the Rust side will automatically create a
-   * storage options provider for credential refresh. When namespaceClientManagedVersioning is true,
-   * the commit handler will use the namespace client's create_table_version method for version
-   * tracking.
+   * <p>When namespaceClient and tableId are provided and enableNamespaceStorageOptions is true, the
+   * Rust side will automatically create a storage options provider for credential refresh. When
+   * namespaceClientManagedVersioning is true, the commit handler will use the namespace client's
+   * create_table_version method for version tracking.
    *
    * @param allocator buffer allocator
    * @param stream arrow stream
@@ -317,6 +366,8 @@ public class Dataset implements Closeable {
    * @param tableId optional table identifier within the namespace client (can be null)
    * @param namespaceClientManagedVersioning whether namespace manages versioning (commits go
    *     through namespace API)
+   * @param enableNamespaceStorageOptions whether to install a storage options provider backed by
+   *     the namespace client
    * @return Dataset
    */
   static Dataset create(
@@ -326,7 +377,8 @@ public class Dataset implements Closeable {
       WriteParams params,
       LanceNamespace namespaceClient,
       List<String> tableId,
-      boolean namespaceClientManagedVersioning) {
+      boolean namespaceClientManagedVersioning,
+      boolean enableNamespaceStorageOptions) {
     Preconditions.checkNotNull(allocator);
     Preconditions.checkNotNull(stream);
     Preconditions.checkNotNull(path);
@@ -352,7 +404,8 @@ public class Dataset implements Closeable {
             params.getFileWriteOptions(),
             namespaceClient,
             tableId,
-            namespaceClientManagedVersioning);
+            namespaceClientManagedVersioning,
+            enableNamespaceStorageOptions);
     dataset.allocator = allocator;
     return dataset;
   }
@@ -729,6 +782,11 @@ public class Dataset implements Closeable {
   private void ownAllocator(BufferAllocator allocator) {
     this.allocator = allocator;
     ownedAllocator = new OwnedAllocator(allocator);
+  }
+
+  void ownAllocator(BufferAllocator allocator, boolean separateDerivedAllocators) {
+    this.separateDerivedAllocators = separateDerivedAllocators;
+    ownAllocator(allocator);
   }
 
   void shareAllocator(Dataset source) {
@@ -2691,6 +2749,41 @@ public class Dataset implements Closeable {
   }
 
   private native void nativeCompact(CompactionOptions options);
+
+  /**
+   * Repack sparse Managed Blob payloads at the current branch head without moving rows.
+   *
+   * <p>Routine mode skips objects protected by tags, branch heads or fork points, detached
+   * snapshots, and version hints. Ordinary unpinned history can expire normally.
+   *
+   * <p>When {@link PackEvacuationOptions#getForce()} is {@code true}, targeted Managed or Packed
+   * payloads are moved and deleted slots are cleared at the current branch head only, ignoring cost
+   * thresholds, {@code maxBytesToRewrite}, and snapshot pins. This may temporarily increase
+   * storage. Physical deletion still requires removing any remaining references, expiring old
+   * snapshots, and running cleanup.
+   *
+   * <p>On Lance file format 2.2, a rewrite that would separate a nested Blob column from its
+   * siblings is rejected before staging to preserve compatibility with older readers (format 2.3
+   * supports nested sibling splits). A concurrent commit rejects evacuation so a retry can reassess
+   * liveness.
+   *
+   * @param options pack evacuation options to control selection and purge mode
+   * @return payload accounting metrics for the committed evacuation
+   */
+  public PackEvacuationMetrics evacuateBlobPacks(PackEvacuationOptions options) {
+    Preconditions.checkNotNull(options, "options cannot be null");
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeEvacuateBlobPacks(options);
+    }
+  }
+
+  /** Repack sparse Managed Blob payloads with default options. */
+  public PackEvacuationMetrics evacuateBlobPacks() {
+    return evacuateBlobPacks(PackEvacuationOptions.builder().build());
+  }
+
+  private native PackEvacuationMetrics nativeEvacuateBlobPacks(PackEvacuationOptions options);
 
   /**
    * Update the config of the dataset. This operation will only overwrite and NOT delete the

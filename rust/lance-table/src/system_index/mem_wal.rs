@@ -14,6 +14,7 @@
 //! - Update compacted SSTables (called during merge-insert commits)
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use lance_core::datatypes::{Field, Schema};
@@ -60,6 +61,23 @@ pub fn mem_wal_dir_name(dir_id: &str) -> String {
     } else {
         format!("_{dir_id}{LEGACY_MEM_WAL_DIR}")
     }
+}
+
+/// Generate an eight-digit hexadecimal ID for a [MemWAL directory](mem_wal_dir_name).
+/// Callers must check for collisions and retry if the directory is already in use.
+///
+/// ```
+/// # use lance_table::system_index::mem_wal::generate_mem_wal_dir_id;
+/// let id = generate_mem_wal_dir_id("memory://table");
+/// assert_eq!(id.len(), 8);
+/// assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+/// ```
+pub fn generate_mem_wal_dir_id(base_uri: &str) -> String {
+    let random: u64 = rand::random();
+    let mut hasher = DefaultHasher::new();
+    random.hash(&mut hasher);
+    base_uri.hash(&mut hasher);
+    format!("{:08x}", hasher.finish() as u32)
 }
 
 /// Type alias for shard identifier (UUID v4).
@@ -527,6 +545,32 @@ impl MemWalIndexDetails {
     pub fn tracks_coverage(&self) -> bool {
         !self.compacted_sstables.is_empty() || !self.index_catchup.is_empty()
     }
+
+    /// Keep configuration for a fresh MemWAL incarnation on a branch or clone,
+    /// clearing compaction progress, index catch-up, and snapshot fields.
+    ///
+    /// ```
+    /// # use lance_table::system_index::mem_wal::MemWalIndexDetails;
+    /// let source = MemWalIndexDetails {
+    ///     num_shards: 4,
+    ///     snapshot_ts_millis: 100,
+    ///     ..Default::default()
+    /// };
+    /// let branch = source.for_new_incarnation("a1b2c3d4".into());
+    /// assert_eq!(branch.num_shards, 4);
+    /// assert_eq!(branch.snapshot_ts_millis, 0);
+    /// ```
+    pub fn for_new_incarnation(self, dir_id: String) -> Self {
+        Self {
+            num_shards: self.num_shards,
+            sharding_specs: self.sharding_specs,
+            maintained_indexes: self.maintained_indexes,
+            maintain_all_indexes: self.maintain_all_indexes,
+            writer_config_defaults: self.writer_config_defaults,
+            dir_id,
+            ..Default::default()
+        }
+    }
 }
 
 impl From<&MemWalIndexDetails> for pb::MemWalIndexDetails {
@@ -981,5 +1025,58 @@ mod tests {
         };
         let decoded = MemWalIndexDetails::try_from(pb::MemWalIndexDetails::from(&details)).unwrap();
         assert_eq!(decoded.dir_id, "a1b2c3d4");
+    }
+
+    /// A new incarnation on a branch or clone keeps configuration and swaps in
+    /// the new `dir_id`, while clearing compaction, catch-up, and snapshot state.
+    #[test]
+    fn for_new_incarnation_keeps_config_and_clears_progress() {
+        let shard = Uuid::new_v4();
+        let spec = ShardingSpec {
+            spec_id: 1,
+            fields: vec![ShardingField {
+                field_id: "f1".to_string(),
+                source_ids: vec![0],
+                transform: Some("identity".to_string()),
+                expression: None,
+                result_type: "int32".to_string(),
+                parameters: HashMap::new(),
+            }],
+        };
+        let mut defaults = HashMap::new();
+        defaults.insert("custom_knob".to_string(), "custom_value".to_string());
+
+        let source = MemWalIndexDetails {
+            snapshot_ts_millis: 1_700_000_000_000,
+            num_shards: 4,
+            inline_snapshots: Some(vec![1, 2, 3]),
+            sharding_specs: vec![spec.clone()],
+            maintained_indexes: vec!["vec_idx".to_string()],
+            maintain_all_indexes: true,
+            compacted_sstables: vec![CompactedSsTable::new(shard, 5)],
+            index_catchup: vec![IndexCatchupProgress::new(
+                "vec_idx".to_string(),
+                vec![CompactedSsTable::new(shard, 3)],
+            )],
+            writer_config_defaults: defaults.clone(),
+            dir_id: "aaaaaaaa".to_string(),
+        };
+
+        let cloned = source.for_new_incarnation("bbbbbbbb".to_string());
+        assert_eq!(
+            cloned,
+            MemWalIndexDetails {
+                snapshot_ts_millis: 0,
+                num_shards: 4,
+                inline_snapshots: None,
+                sharding_specs: vec![spec],
+                maintained_indexes: vec!["vec_idx".to_string()],
+                maintain_all_indexes: true,
+                compacted_sstables: Vec::new(),
+                index_catchup: Vec::new(),
+                writer_config_defaults: defaults,
+                dir_id: "bbbbbbbb".to_string(),
+            }
+        );
     }
 }

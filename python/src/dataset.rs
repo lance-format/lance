@@ -123,6 +123,7 @@ use self::cleanup::{
 use self::commit::PyCommitLock;
 use self::delta::DatasetDeltaBuilder;
 use self::io_stats::IoStats;
+use self::manifest_info::ManifestInfo;
 use self::sql::SqlQueryBuilder;
 use self::write::{PyWriteDest, transforms_from_python};
 
@@ -132,6 +133,7 @@ pub mod cleanup;
 pub mod commit;
 pub(crate) mod delta;
 pub mod io_stats;
+pub(crate) mod manifest_info;
 pub(crate) mod merge_insert;
 pub mod optimize;
 pub mod optimize_indices;
@@ -1289,6 +1291,28 @@ impl Dataset {
             })?
             .infer_error()?;
         Ok(PyBytes::new(py, &statistics))
+    }
+
+    #[pyo3(signature = (query, *, index_name, statistics, expected_snapshot_identity, max_import_bytes))]
+    #[allow(clippy::too_many_arguments)]
+    fn checked_indexed_bm25(
+        &self,
+        py: Python<'_>,
+        query: PyFullTextQuery,
+        index_name: String,
+        statistics: &Bound<'_, PyBytes>,
+        expected_snapshot_identity: &str,
+        max_import_bytes: &Bound<'_, PyAny>,
+    ) -> PyResult<crate::fts::PyCheckedIndexedBm25> {
+        crate::fts::PyCheckedIndexedBm25::import(
+            py,
+            self.ds.clone(),
+            query,
+            index_name,
+            statistics,
+            expected_snapshot_identity,
+            max_import_bytes,
+        )
     }
 
     /// Remap row addresses across compactions still recorded in the
@@ -2514,6 +2538,14 @@ impl Dataset {
 
     fn uuid(&self) -> Option<String> {
         self.ds.uuid().map(|id| id.to_string())
+    }
+
+    /// Structured fields from the opened manifest.
+    ///
+    /// Reads the snapshot already in memory. Does not parse
+    /// [`Self::serialized_manifest`].
+    fn manifest_info(&self) -> ManifestInfo {
+        ManifestInfo::from(self.ds.manifest())
     }
 
     /// Fetches the currently checked out version of the dataset.
@@ -5520,6 +5552,22 @@ fn prepare_vector_index_params(
             ivf_params.sample_rate = sample_rate;
             pq_params.sample_rate = sample_rate;
             sq_params.sample_rate = sample_rate;
+        }
+        if let Some(rate) = kwargs.get_item("sq_sample_rate")?
+            && !rate.is_none()
+        {
+            if !matches!(index_type, "IVF_SQ" | "IVF_HNSW_SQ") {
+                return Err(PyValueError::new_err(
+                    "sq_sample_rate requires an IVF_SQ or IVF_HNSW_SQ index",
+                ));
+            }
+            if rate.is_instance_of::<PyBool>() {
+                return Err(PyTypeError::new_err("sq_sample_rate must be an integer"));
+            }
+            sq_params.sample_rate = extract_in_range("sq_sample_rate", &rate)?;
+            if sq_params.sample_rate == 0 {
+                return Err(PyValueError::new_err("sq_sample_rate must be positive"));
+            }
         }
 
         if let Some(max_iters) = kwargs.get_item("max_iters")? {

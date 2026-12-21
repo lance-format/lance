@@ -34,8 +34,7 @@ use super::{
     search_memory::reserve_bytes,
     wand::{
         FLAT_SEARCH_PERCENT_THRESHOLD, LegacyWandDocuments, ModernWandDocuments, PostingIterator,
-        SingleTermCursor, WandCursor, WandDocuments, score_sum_upper_bound,
-        score_sum_upper_bound_factor,
+        SingleTermCursor, WandCursor, WandDocuments, score_sum_upper_bound_factor,
     },
 };
 use crate::{metrics::MetricsCollector, prefilter::PreFilter};
@@ -241,10 +240,10 @@ pub fn exclusive_scaled_score_floor(scaled_score_floor: f32, factor: f32) -> Opt
     Some(f32::from_bits(lower_bits))
 }
 
-/// Find the smallest non-negative `f32` child floor `child_floor` such that
-/// every child score strictly below `child_floor` is guaranteed to sum with
-/// `other_upper_f64` (across `num_terms` non-negative terms) strictly below
-/// `total_floor`.
+/// Find the first non-negative `f32` child score whose conservative sum
+/// with `other_upper_f64` reaches `total_floor`. A score equal to the floor
+/// remains competitive. Return `None` if zero already meets the bound or
+/// the inputs are invalid.
 ///
 /// Uses `score_sum_upper_bound_factor(num_terms)` so any `f32` summation order
 /// of the `num_terms` non-negative values remains conservatively bounded.
@@ -262,11 +261,26 @@ pub(super) fn residual_competitive_score_floor(
         return None;
     }
     let factor = score_sum_upper_bound_factor(num_terms);
-    let strictly_below =
-        |score: f32| score_sum_upper_bound(score, other_upper_f64, factor) < total_floor;
+    // The outward-rounded upper bound is the least f32 at least as large
+    // as the wide sum. It is below total_floor exactly when the wide sum
+    // is at most the f32 predecessor of total_floor.
+    let upper_limit = f64::from(next_down(total_floor));
+    let strictly_below = |score: f32| (f64::from(score) + other_upper_f64) * factor <= upper_limit;
     if !strictly_below(0.0) {
         return None;
     }
+
+    // Invert the bound for an estimate, then verify both adjacent values.
+    let estimate = (((upper_limit / factor) - other_upper_f64) as f32).clamp(0.0, total_floor);
+    if strictly_below(estimate) {
+        let successor = next_up(estimate);
+        if !strictly_below(successor) {
+            return Some(successor);
+        }
+    } else if strictly_below(next_down(estimate)) {
+        return Some(estimate);
+    }
+
     // Binary search over non-negative finite `f32` bit patterns for the
     // greatest `limit` whose conservative sum with `other_upper_f64` stays
     // strictly below `total_floor`. Every score `< next_up(limit)` is `<= limit`
@@ -5388,6 +5402,7 @@ mod tests {
     };
     use super::super::scorer::Scorer;
     use super::super::tokenizer::LEGACY_BLOCK_SIZE;
+    use super::super::wand::score_sum_upper_bound;
     use super::*;
     use crate::metrics::NoOpMetricsCollector;
     use crate::scalar::inverted::query::MultiMatchQuery;
@@ -8042,6 +8057,87 @@ mod tests {
         let sum_small_first = others.iter().rev().fold(below, |acc, &u| acc + u);
         assert!(sum_left_to_right < total);
         assert!(sum_small_first < total);
+    }
+
+    #[test]
+    fn residual_competitive_score_floor_matches_binary_search() {
+        let check = |total: f32, other: f64, num_terms: usize| {
+            let factor = score_sum_upper_bound_factor(num_terms);
+            let strictly_below = |score| score_sum_upper_bound(score, other, factor) < total;
+            let actual = residual_competitive_score_floor(total, other, num_terms);
+            if let Some(floor) = actual {
+                assert!(
+                    floor > 0.0 && floor <= total,
+                    "out-of-range floor={floor} for total={total} other={other} num_terms={num_terms}"
+                );
+                let predecessor = f32::from_bits(floor.to_bits() - 1);
+                assert!(
+                    strictly_below(predecessor) && !strictly_below(floor),
+                    "boundary must be between predecessor={predecessor} and floor={floor} \
+                     for total={total} other={other} num_terms={num_terms}"
+                );
+            } else {
+                assert!(
+                    !strictly_below(0.0),
+                    "missing floor for total={total} other={other} num_terms={num_terms}"
+                );
+            }
+
+            let expected = if strictly_below(0.0) {
+                let mut low = 1;
+                let mut high = total.to_bits();
+                while low < high {
+                    let mid = low + (high - low) / 2;
+                    if strictly_below(f32::from_bits(mid)) {
+                        low = mid + 1;
+                    } else {
+                        high = mid;
+                    }
+                }
+                Some(low)
+            } else {
+                None
+            };
+            assert_eq!(
+                actual.map(f32::to_bits),
+                expected,
+                "total={total} other={other} num_terms={num_terms}"
+            );
+        };
+
+        // The inverse estimate rounds up here and down for other=0.3 below.
+        check(1.0, 0.2, 2);
+
+        // The inverse estimate cancels to zero here. The first competitive
+        // child score is just above half a f64 ULP at the sibling bound.
+        let other = f64::from(next_down(1.0));
+        assert_eq!(
+            residual_competitive_score_floor(1.0, other, 2).map(f32::to_bits),
+            Some(0x2480_0001)
+        );
+
+        for total in [
+            f32::from_bits(1),
+            f32::MIN_POSITIVE,
+            1.0,
+            next_up(1.0),
+            f32::MAX,
+        ] {
+            for num_terms in [2, 3, 5, 64, usize::MAX] {
+                let factor = score_sum_upper_bound_factor(num_terms);
+                let previous = f64::from(next_down(total));
+                for other in [0.0, f64::from(total) * 0.3, previous / factor, f64::MAX] {
+                    check(total, other, num_terms);
+                }
+            }
+        }
+
+        let mut rng = SmallRng::seed_from_u64(613);
+        for _ in 0..4096 {
+            let total = f32::from_bits(rng.random_range(1..=f32::MAX.to_bits()));
+            let other = f64::from(total) * rng.random::<f64>();
+            check(total, other, rng.random_range(2..=32));
+        }
     }
 
     #[test]

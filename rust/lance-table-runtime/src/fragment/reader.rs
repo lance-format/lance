@@ -951,7 +951,11 @@ impl FragmentReader {
                 .map(|(reader, projection)| read_fn(reader.as_ref(), projection));
             let read_streams = futures::future::try_join_all(read_futs).await?;
             // Merge the streams, this merges the generated batches
-            lance_table::utils::stream::merge_streams(read_streams)
+            lance_table::utils::stream::merge_streams_with_deletions(
+                read_streams,
+                params.clone(),
+                self.deletion_vec.clone(),
+            )
         };
 
         let merged = self.merge_overlays(merged, overlay_read).await?;
@@ -1153,7 +1157,11 @@ impl FragmentReader {
             });
             let read_streams = futures::future::try_join_all(read_futs).await?;
             // Merge the streams, this merges the generated batches
-            lance_table::utils::stream::merge_streams(read_streams)
+            lance_table::utils::stream::merge_streams_with_deletions(
+                read_streams,
+                params.clone(),
+                self.deletion_vec.clone(),
+            )
         };
 
         let merged_stream = self.merge_overlays(merged_stream, overlay_read).await?;

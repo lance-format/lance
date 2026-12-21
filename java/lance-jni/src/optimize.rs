@@ -22,7 +22,7 @@ use lance::table::format::Fragment;
 use crate::{
     block_on,
     blocking_dataset::{BlockingDataset, NATIVE_DATASET},
-    fragment::{extract_clustering_id, extract_metadata_map},
+    fragment::{extract_clustering_id, extract_metadata_map, import_source_fragment},
     traits::{
         FromJObjectWithEnv, IntoJava, export_vec, import_vec_from_method, import_vec_to_rust,
     },
@@ -701,9 +701,7 @@ impl FromJObjectWithEnv<CompactionMetrics> for JObject<'_> {
 
 impl FromJObjectWithEnv<TaskData> for JObject<'_> {
     fn extract_object(&self, env: &mut JNIEnv<'_>) -> Result<TaskData> {
-        let task_data = import_vec_from_method(env, self, "getFragments", |env, fragment| {
-            fragment.extract_object(env)
-        })?;
+        let task_data = import_vec_from_method(env, self, "getFragments", import_source_fragment)?;
         let repack_files = env
             .call_method(self, "getRepackFiles", "()Ljava/util/List;", &[])?
             .l()?;
@@ -740,9 +738,7 @@ impl FromJObjectWithEnv<RewriteResult> for JObject<'_> {
             })?;
         let read_version = env.call_method(self, "getReadVersion", "()J", &[])?.j()? as u64;
         let original_fragments =
-            import_vec_from_method(env, self, "getOriginalFragments", |env, fragment| {
-                fragment.extract_object(env)
-            })?;
+            import_vec_from_method(env, self, "getOriginalFragments", import_source_fragment)?;
         let row_addrs_obj: JByteArray<'_> = env
             .call_method(self, "getRowAddrs", "()[B", &[])?
             .l()?
