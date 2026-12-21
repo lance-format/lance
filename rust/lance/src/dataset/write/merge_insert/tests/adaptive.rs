@@ -183,7 +183,18 @@ async fn test_auto_picks_cheaper_strategy(
     let ds = indexed_dataset(WriteParams::default(), deleted_below).await;
     let batch = source(&updated, view);
     let schema = batch.schema();
-    let (merged, stats) = merge_job(&ds, false, MergeInsertWriteMode::Auto)
+    let job = merge_job(&ds, false, MergeInsertWriteMode::Auto);
+    let report = job
+        .analyze_plan_report_batches(vec![batch.clone()])
+        .await
+        .unwrap();
+    let expected_report = match expected {
+        Some(UpdateMode::RewriteRows) => MergeInsertWriteStrategy::RewriteRows,
+        _ => MergeInsertWriteStrategy::RewriteColumns,
+    };
+    assert_eq!(report.write_mode, expected_report);
+
+    let (merged, stats) = job
         .execute_reader(RecordBatchIterator::new([Ok(batch)], schema))
         .await
         .unwrap();
