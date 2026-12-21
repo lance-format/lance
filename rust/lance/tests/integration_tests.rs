@@ -17,6 +17,7 @@ use lance::{
 use lance_file::version::LanceFileVersion;
 
 mod batch_vector_concurrent_opens;
+mod cleanup_fri_distributed_concurrency;
 mod clone_commit;
 mod count_pushdown;
 mod deep_clone_managed_blobs;
