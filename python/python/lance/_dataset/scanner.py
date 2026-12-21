@@ -2448,12 +2448,22 @@ class VectorSearchQuery:
 
     def _inner_for_dataset(self, dataset: LanceDataset) -> dict:
         """Return the query with its vector in the column's element type."""
-        inner = _build_vector_search_query(dataset=dataset, **self._params)
-        lance_field = dataset._ds.lance_schema.field_case_insensitive(inner["column"])
-        vector_type = lance_field.to_arrow().type
+        column = self._params["column"]
+        lance_field = dataset._ds.lance_schema.field_case_insensitive(column)
+        vector_type = lance_field.to_arrow().type if lance_field is not None else None
         if hasattr(vector_type, "storage_type"):
             vector_type = vector_type.storage_type
-        if pa.types.is_list(vector_type):
+        is_multivector = (
+            vector_type is not None
+            and pa.types.is_list(vector_type)
+            and pa.types.is_fixed_size_list(vector_type.value_type)
+        )
+        # A flat multivector query may hold several vectors, so the single-vector
+        # width check that comes with the dataset only applies to single-vector columns.
+        inner = _build_vector_search_query(
+            dataset=None if is_multivector else dataset, **self._params
+        )
+        if is_multivector:
             vector_type = vector_type.value_type
         inner["q"] = _cast_query_to_element_type(inner["q"], vector_type.value_type)
         return inner

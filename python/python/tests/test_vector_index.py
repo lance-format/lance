@@ -5064,6 +5064,51 @@ def test_vector_search_filter_matches_column_element_type(tmp_path, dtype, prefi
     assert sorted(result["id"].to_pylist()) == sorted(expected)
 
 
+@pytest.mark.parametrize("prefilter", [True, False])
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_vector_search_filter_flat_multivector_query(tmp_path, dtype, prefilter):
+    # A flat query holding two vectors is valid for a multivector column.
+    rng = np.random.default_rng(11)
+    docs = [rng.standard_normal((1 + i % 3, 2)).astype(dtype) for i in range(30)]
+    query = np.array([[1.0, 0.0], [0.0, 1.0]])
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": pa.array(range(30), pa.int64()),
+                "vector": pa.array(
+                    [doc.tolist() for doc in docs],
+                    pa.list_(pa.list_(pa.from_numpy_dtype(np.dtype(dtype)), 2)),
+                ),
+                "text": ["match" if i % 2 == 0 else "other" for i in range(30)],
+            }
+        ),
+        tmp_path / "ds",
+    )
+    ds.create_scalar_index("text", "INVERTED")
+
+    # Sum over the query vectors of the best cosine similarity in each row.
+    def score(doc):
+        doc = doc.astype(np.float64)
+        doc = doc / np.linalg.norm(doc, axis=1, keepdims=True)
+        return (query @ doc.T).max(axis=1).sum()
+
+    scores = np.array([score(doc) for doc in docs])
+    assert len(set(scores)) == 30
+    nearest = np.argsort(-scores)
+    if prefilter:
+        expected = [i for i in nearest[:5] if i % 2 == 0]
+    else:
+        expected = [i for i in nearest if i % 2 == 0][:5]
+
+    result = ds.to_table(
+        columns=["id"],
+        filter=VectorSearchQuery("vector", query.reshape(-1), k=5, metric="cosine"),
+        full_text_query=MatchQuery("match", column="text"),
+        prefilter=prefilter,
+    )
+    assert sorted(result["id"].to_pylist()) == sorted(expected)
+
+
 def test_scanner_rejects_unknown_index_segments(tmp_path):
     tbl = create_table()
     dataset = lance.write_dataset(tbl, tmp_path)
