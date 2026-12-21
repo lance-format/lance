@@ -445,6 +445,19 @@ def _needs_substrait_placeholder(t: pa.DataType, nested: bool = False) -> bool:
     return False
 
 
+def _bind_nanoseconds_as_microseconds(t: pa.DataType) -> pa.DataType:
+    """Replace ``timestamp("ns")`` in *t* with ``timestamp("us")``, also inside
+    structs."""
+    if pa.types.is_timestamp(t) and t.unit == "ns":
+        return pa.timestamp("us", t.tz)
+    if pa.types.is_struct(t):
+        fields = [t.field(i) for i in range(t.num_fields)]
+        return pa.struct(
+            [f.with_type(_bind_nanoseconds_as_microseconds(f.type)) for f in fields]
+        )
+    return t
+
+
 def _serialize_expression(
     expression: pa.compute.Expression, schema: pa.Schema
 ) -> bytes:
@@ -462,7 +475,24 @@ def _serialize_expression(
             for i, field in enumerate(schema)
         ]
     )
-    serialized = serialize_expressions([expression], ["my_filter"], scalar_schema)
+    try:
+        serialized = serialize_expressions([expression], ["my_filter"], scalar_schema)
+    except pa.ArrowNotImplementedError as err:
+        # PyArrow converts a literal compared with a timestamp("ns") column to
+        # nanoseconds, which it cannot write to Substrait. Bind these columns in
+        # microseconds so the literal stays in microseconds. Lance evaluates the
+        # filter with the stored column types, so no column value is rounded, and
+        # PyArrow still rejects a literal that microseconds cannot hold.
+        us_schema = pa.schema(
+            [
+                field.with_type(_bind_nanoseconds_as_microseconds(field.type))
+                for field in scalar_schema
+            ]
+        )
+        try:
+            serialized = serialize_expressions([expression], ["my_filter"], us_schema)
+        except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
+            raise err
     if isinstance(serialized, memoryview):
         return serialized.tobytes()
     try:

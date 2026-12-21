@@ -539,6 +539,83 @@ def test_filter_on_column_beside_unsupported_substrait_type(tmp_path, column):
     assert ds.to_table()["id"].to_pylist() == [12]
 
 
+_NS_FILTER_TIME = datetime(2024, 1, 2, 3, 4, 5, 678901)
+
+
+@pytest.mark.parametrize("tz", [None, "UTC", "America/New_York"])
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize(
+    "make_expr",
+    [
+        pytest.param(lambda ts, t: ts == t, id="eq"),
+        pytest.param(lambda ts, t: ts != t, id="ne"),
+        pytest.param(lambda ts, t: ts < t, id="lt"),
+        pytest.param(lambda ts, t: ts <= t, id="le"),
+        pytest.param(lambda ts, t: ts > t, id="gt"),
+        pytest.param(lambda ts, t: ts >= t, id="ge"),
+        pytest.param(lambda ts, t: ~(ts >= t), id="not"),
+        pytest.param(lambda ts, t: ts >= t.replace(microsecond=0), id="seconds"),
+        pytest.param(lambda ts, t: (ts > t) & (pc.field("id") < 5), id="two_columns"),
+        pytest.param(lambda ts, t: ts > pd.Timestamp(t).as_unit("ns"), id="pandas_ns"),
+        pytest.param(
+            lambda ts, t: (
+                ts > pa.scalar(t).cast(pa.timestamp("ns", t.tzinfo and str(t.tzinfo)))
+            ),
+            id="arrow_ns",
+        ),
+        pytest.param(lambda ts, t: pc.field("s", "ts") <= t, id="struct_field"),
+    ],
+)
+def test_pyarrow_filter_on_nanosecond_timestamp(tmp_path: Path, make_expr, indexed, tz):
+    """PyArrow cannot write nanosecond literals to Substrait. The PyArrow table
+    filter is the expected result."""
+    time = (
+        _NS_FILTER_TIME if tz is None else _NS_FILTER_TIME.replace(tzinfo=ZoneInfo(tz))
+    )
+    base = pa.scalar(time).cast(pa.timestamp("ns", tz)).value
+    # Neighbors less than a microsecond away must not compare as equal.
+    values = [None, base - 1000, base - 1, base, base + 1, base + 999, base + 1000, -1]
+    ts = pa.array(values, pa.timestamp("ns", tz))
+    table = pa.table(
+        {
+            "id": range(len(values)),
+            "ts": ts,
+            "s": pa.StructArray.from_arrays([ts], ["ts"]),
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=5)
+    if indexed:
+        ds.create_scalar_index("ts", "BTREE")
+
+    expr = make_expr(pc.field("ts"), time)
+    expected = table.filter(expr)["id"].to_pylist()
+    assert 0 < len(expected) < len(values)
+    assert sorted(ds.to_table(filter=expr)["id"].to_pylist()) == expected
+    assert ds.count_rows(filter=expr) == len(expected)
+
+    ds.delete(expr)
+    kept = [i for i in range(len(values)) if i not in expected]
+    assert sorted(ds.to_table()["id"].to_pylist()) == kept
+
+
+def test_duckdb_filter_on_nanosecond_timestamp(tmp_path: Path):
+    duckdb = pytest.importorskip("duckdb")
+
+    times = [datetime(2024, 1, 1), datetime(2024, 1, 2), None]
+    table = pa.table({"id": [1, 2, 3], "ts": pa.array(times).cast(pa.timestamp("ns"))})
+    ds = lance.write_dataset(table, tmp_path)  # noqa: F841
+    query = "SELECT id FROM ds WHERE ts >= '2024-01-02'"
+    assert duckdb.sql(query).fetchall() == [(2,)]
+
+
+def test_pyarrow_filter_rejects_sub_microsecond_literal(tmp_path: Path):
+    """A literal that microseconds cannot hold must fail, not be rounded."""
+    table = pa.table({"ts": pa.array([0, 1, 2], pa.timestamp("ns"))})
+    ds = lance.write_dataset(table, tmp_path)
+    with pytest.raises(pa.ArrowNotImplementedError):
+        ds.to_table(filter=pc.field("ts") >= pa.scalar(1, pa.timestamp("ns")))
+
+
 @pytest.mark.skip(
     reason="requires a release build; see "
     "https://github.com/lance-format/lance/pull/4190"
