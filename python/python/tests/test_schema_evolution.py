@@ -417,6 +417,54 @@ def test_add_many_columns(tmp_path: Path):
     assert dataset.to_table().num_rows == 3
 
 
+def test_add_columns_udf_pandas_uses_output_schema(tmp_path):
+    # The second batch holds only nulls and the third a null after a number.
+    values = [1, 2, None, None, 5, None]
+    dataset = lance.write_dataset(
+        pa.table({"a": pa.array(values, pa.int64())}), tmp_path
+    )
+    schema = pa.schema(
+        [
+            pa.field("text", pa.string()),
+            pa.field("number", pa.int32()),
+            pa.field("items", pa.list_(pa.int64())),
+        ]
+    )
+
+    @lance.batch_udf(output_schema=schema)
+    def func(batch):
+        rows = batch["a"].to_pylist()
+        return pd.DataFrame(
+            {
+                "text": [None if v is None else f"v{v}" for v in rows],
+                "number": [None if v is None else v * 2 for v in rows],
+                "items": [None if v is None else [v] for v in rows],
+            }
+        )
+
+    dataset.add_columns(func, batch_size=2)
+
+    result = dataset.to_table(columns=["text", "number", "items"])
+    assert result.schema == schema
+    assert result.to_pydict() == {
+        "text": ["v1", "v2", None, None, "v5", None],
+        "number": [2, 4, None, None, 10, None],
+        "items": [[1], [2], None, None, [5], None],
+    }
+
+
+def test_add_columns_udf_pandas_rejects_other_columns(tmp_path):
+    dataset = lance.write_dataset(pa.table({"a": [1, 2]}), tmp_path)
+
+    @lance.batch_udf(output_schema=pa.schema([pa.field("b", pa.int64())]))
+    def func(batch):
+        return pd.DataFrame({"b": [1, 2], "extra": [3, 4]})
+
+    with pytest.raises(Exception, match="does not match the expected schema"):
+        dataset.add_columns(func)
+    assert dataset.schema.names == ["a"]
+
+
 @pytest.mark.parametrize("use_fragments", [False, True])
 def test_add_columns_callable(tmp_path: Path, use_fragments):
     table = pa.table({"a": range(100)})

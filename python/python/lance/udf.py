@@ -59,7 +59,15 @@ class BatchUDF:
 
         if _check_for_pandas(result):
             if isinstance(result, pd.DataFrame):
-                result = pa.RecordBatch.from_pandas(result)
+                if list(result.columns) == self.output_schema.names:
+                    # Types inferred from one batch differ from the schema when
+                    # the batch holds nulls, or when pandas stores strings as
+                    # large_string.
+                    result = pa.RecordBatch.from_pandas(
+                        result, schema=self.output_schema, preserve_index=False
+                    )
+                else:
+                    result = pa.RecordBatch.from_pandas(result)
         assert result.schema == self.output_schema, (
             f"Output schema of function does not match the expected schema. "
             f"Expected:\n{self.output_schema}\nGot:\n{result.schema}"
@@ -85,7 +93,8 @@ def batch_udf(
     output_schema : Schema, optional
         The schema of the output RecordBatch. This is used to validate the
         output of the function. If not provided, the schema of the first output
-        RecordBatch will be used.
+        RecordBatch will be used. The columns of a returned pandas DataFrame are
+        converted to the types in this schema.
     checkpoint_file : str or Path, optional
         If specified, this file will be used as a cache for unsaved results of
         this UDF. If the process fails, and you call add_columns again with this
