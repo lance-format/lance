@@ -16,6 +16,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field};
 use lance_arrow::FixedSizeListArrayExt;
+use lance_core::utils::cpu::{Candidate, Kernel};
 use lance_core::{Error, Result};
 use lance_linalg::distance::DistanceType;
 
@@ -38,10 +39,10 @@ pub struct PQPairScorer {
     /// partition centroid that residual codes are relative to.
     squared_norms: Vec<f64>,
     /// Resolved once per scorer; it also fixes the table layout.
-    backend: LookupBackend,
+    lookup: Lookup,
 }
 
-/// The codeword distance table in the layout its lookup backend reads.
+/// The codeword distance table in the layout its lookup kernel reads.
 enum CodewordTable {
     /// `[sub][code_a][code_b]` f32 entries.
     Rows(Vec<f32>),
@@ -52,10 +53,11 @@ enum CodewordTable {
 }
 
 impl CodewordTable {
-    fn new(rows: Vec<f32>, backend: LookupBackend) -> Self {
-        match backend {
+    fn new(rows: Vec<f32>, layout: TableLayout) -> Self {
+        match layout {
+            TableLayout::Rows => Self::Rows(rows),
             #[cfg(target_arch = "x86_64")]
-            LookupBackend::Avx512Vbmi => Self::BytePlanes(
+            TableLayout::BytePlanes => Self::BytePlanes(
                 rows.as_chunks::<256>()
                     .0
                     .iter()
@@ -64,7 +66,6 @@ impl CodewordTable {
                     })
                     .collect(),
             ),
-            _ => Self::Rows(rows),
         }
     }
 
@@ -72,7 +73,7 @@ impl CodewordTable {
         match self {
             Self::Rows(rows) => rows,
             #[cfg(target_arch = "x86_64")]
-            Self::BytePlanes(_) => unreachable!("the lookup backend reads byte planes"),
+            Self::BytePlanes(_) => unreachable!("the lookup kernel reads byte planes"),
         }
     }
 
@@ -80,7 +81,7 @@ impl CodewordTable {
     fn byte_planes(&self) -> &[u8] {
         match self {
             Self::BytePlanes(planes) => planes,
-            Self::Rows(_) => unreachable!("the lookup backend reads f32 rows"),
+            Self::Rows(_) => unreachable!("the lookup kernel reads f32 rows"),
         }
     }
 }
@@ -91,16 +92,15 @@ impl PQPairScorer {
         centroid: &ArrayRef,
         metric: DistanceType,
     ) -> Result<Self> {
-        Self::with_backend(pq, centroid, metric, LookupBackend::best(pq.num_bits))
+        Self::with_lookup(pq, centroid, metric, best_lookup(pq.num_bits))
     }
 
-    fn with_backend(
+    fn with_lookup(
         pq: &ProductQuantizer,
         centroid: &ArrayRef,
         metric: DistanceType,
-        backend: LookupBackend,
+        lookup: Lookup,
     ) -> Result<Self> {
-        debug_assert!(LookupBackend::supported(pq.num_bits).contains(&backend));
         let num_sub_vectors = pq.num_sub_vectors;
         let code_bytes = match pq.num_bits {
             8 => num_sub_vectors,
@@ -158,9 +158,9 @@ impl PQPairScorer {
             num_sub_vectors,
             code_bytes,
             metric,
-            table: CodewordTable::new(table, backend),
+            table: CodewordTable::new(table, lookup.layout),
             squared_norms,
-            backend,
+            lookup,
         })
     }
 
@@ -324,43 +324,125 @@ impl<'a> PQKernel<'a> {
     }
 }
 
-// The scalar backends apply one code byte per pass: the compiler vectorizes
+// The scalar kernels apply one code byte per pass: the compiler vectorizes
 // each pass over the candidates, which is faster than grouping bytes per
 // candidate on both x86 and aarch64.
 
-fn lookup8_scalar(
-    kernel: &PQKernel<'_>,
-    anchor_row: usize,
-    candidates: Range<usize>,
-    out: &mut [f32],
-) {
-    out.fill(0.0);
-    for byte in 0..kernel.scorer.code_bytes {
-        let row: &[f32; 256] = kernel.table_row(byte, kernel.anchor_code(byte, anchor_row));
-        for (out, &code) in out
-            .iter_mut()
-            .zip(kernel.candidate_codes(byte, &candidates))
-        {
-            *out += row[usize::from(code)];
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(LOOKUP8_SCALAR: LookupFn)]
+    fn lookup8_scalar(
+        kernel: &PQKernel<'_>,
+        anchor_row: usize,
+        candidates: Range<usize>,
+        out: &mut [f32],
+    ) {
+        out.fill(0.0);
+        for byte in 0..kernel.scorer.code_bytes {
+            let row: &[f32; 256] = kernel.table_row(byte, kernel.anchor_code(byte, anchor_row));
+            for (out, &code) in out
+                .iter_mut()
+                .zip(kernel.candidate_codes(byte, &candidates))
+            {
+                *out += row[usize::from(code)];
+            }
         }
     }
 }
 
-fn lookup4_scalar(
-    kernel: &PQKernel<'_>,
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(LOOKUP4_SCALAR: LookupFn)]
+    fn lookup4_scalar(
+        kernel: &PQKernel<'_>,
+        anchor_row: usize,
+        candidates: Range<usize>,
+        out: &mut [f32],
+    ) {
+        out.fill(0.0);
+        for byte in 0..kernel.scorer.code_bytes {
+            let code = kernel.anchor_code(byte, anchor_row);
+            let low: &[f32; 16] = kernel.table_row(2 * byte, code & 0x0f);
+            let high: &[f32; 16] = kernel.table_row(2 * byte + 1, code >> 4);
+            for (out, &code) in out
+                .iter_mut()
+                .zip(kernel.candidate_codes(byte, &candidates))
+            {
+                *out += low[usize::from(code & 0x0f)];
+                *out += high[usize::from(code >> 4)];
+            }
+        }
+    }
+}
+
+/// Runs `$body` with the const `$group` = `$max_group` for each full group of
+/// code bytes starting at `$first`, then with `$group` = 1 per remaining byte.
+/// Each candidate's sum still adds sub-vectors in order starting from zero, so
+/// every distance is independent of the grouping, the SIMD width and the
+/// candidate range.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
+macro_rules! for_byte_groups {
+    ($code_bytes:expr, $max_group:path, |$first:ident, $group:ident| $body:block) => {{
+        let code_bytes: usize = $code_bytes;
+        let mut $first = 0;
+        while $first + $max_group <= code_bytes {
+            const $group: usize = $max_group;
+            $body
+            $first += $max_group;
+        }
+        while $first < code_bytes {
+            const $group: usize = 1;
+            $body
+            $first += 1;
+        }
+    }};
+}
+
+/// 4-bit `(low nibble, high nibble)` table rows and candidate codes of the
+/// `G` code bytes from `first`.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
+#[allow(clippy::type_complexity)]
+fn rows4<'a, const G: usize>(
+    kernel: &PQKernel<'a>,
+    first: usize,
     anchor_row: usize,
-    candidates: Range<usize>,
+    candidates: &Range<usize>,
+) -> ([(&'a [f32; 16], &'a [f32; 16]); G], [&'a [u8]; G]) {
+    (
+        std::array::from_fn(|g| {
+            let byte = first + g;
+            let code = kernel.anchor_code(byte, anchor_row);
+            (
+                kernel.table_row(2 * byte, code & 0x0f),
+                kernel.table_row(2 * byte + 1, code >> 4),
+            )
+        }),
+        std::array::from_fn(|g| kernel.candidate_codes(first + g, candidates)),
+    )
+}
+
+/// Adds the entries of one 4-bit byte group, low nibble first, in byte order,
+/// to `out[start..]`.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
+fn add_entries4<const G: usize>(
+    rows: &[(&[f32; 16], &[f32; 16]); G],
+    codes: &[&[u8]; G],
     out: &mut [f32],
+    start: usize,
 ) {
-    out.fill(0.0);
-    for byte in 0..kernel.scorer.code_bytes {
-        let code = kernel.anchor_code(byte, anchor_row);
-        let low: &[f32; 16] = kernel.table_row(2 * byte, code & 0x0f);
-        let high: &[f32; 16] = kernel.table_row(2 * byte + 1, code >> 4);
-        for (out, &code) in out
-            .iter_mut()
-            .zip(kernel.candidate_codes(byte, &candidates))
-        {
+    let codes = codes.map(|codes| &codes[..out.len()]);
+    for (c, out) in out.iter_mut().enumerate().skip(start) {
+        for ((low, high), codes) in rows.iter().zip(&codes) {
+            let code = codes[c];
             *out += low[usize::from(code & 0x0f)];
             *out += high[usize::from(code >> 4)];
         }
@@ -372,7 +454,7 @@ mod x86 {
     use std::arch::x86_64::*;
     use std::ops::Range;
 
-    use super::PQKernel;
+    use super::{LookupFn, PQKernel, add_entries4, rows4};
 
     const LANES: usize = 16;
 
@@ -380,68 +462,6 @@ mod x86 {
     /// candidates: their 16 rows stay in registers, and each partial sum is
     /// loaded and stored once per group rather than once per sub-vector.
     const LOOKUP_GROUP: usize = 8;
-
-    /// Runs `$body` with the const `$group` = [`LOOKUP_GROUP`] for each full
-    /// group of code bytes starting at `$first`, then with `$group` = 1 per
-    /// remaining byte. Each candidate's sum still adds sub-vectors in order
-    /// starting from zero, so every distance is independent of the grouping,
-    /// the SIMD width and the candidate range.
-    macro_rules! for_byte_groups {
-        ($code_bytes:expr, |$first:ident, $group:ident| $body:block) => {{
-            let code_bytes: usize = $code_bytes;
-            let mut $first = 0;
-            while $first + LOOKUP_GROUP <= code_bytes {
-                const $group: usize = LOOKUP_GROUP;
-                $body
-                $first += LOOKUP_GROUP;
-            }
-            while $first < code_bytes {
-                const $group: usize = 1;
-                $body
-                $first += 1;
-            }
-        }};
-    }
-
-    /// 4-bit `(low nibble, high nibble)` table rows and candidate codes of the
-    /// `G` code bytes from `first`.
-    #[allow(clippy::type_complexity)]
-    fn rows4<'a, const G: usize>(
-        kernel: &PQKernel<'a>,
-        first: usize,
-        anchor_row: usize,
-        candidates: &Range<usize>,
-    ) -> ([(&'a [f32; 16], &'a [f32; 16]); G], [&'a [u8]; G]) {
-        (
-            std::array::from_fn(|g| {
-                let byte = first + g;
-                let code = kernel.anchor_code(byte, anchor_row);
-                (
-                    kernel.table_row(2 * byte, code & 0x0f),
-                    kernel.table_row(2 * byte + 1, code >> 4),
-                )
-            }),
-            std::array::from_fn(|g| kernel.candidate_codes(first + g, candidates)),
-        )
-    }
-
-    /// Adds the entries of one 4-bit byte group, low nibble first, in byte order,
-    /// to `out[start..]`.
-    fn add_entries4<const G: usize>(
-        rows: &[(&[f32; 16], &[f32; 16]); G],
-        codes: &[&[u8]; G],
-        out: &mut [f32],
-        start: usize,
-    ) {
-        let codes = codes.map(|codes| &codes[..out.len()]);
-        for (c, out) in out.iter_mut().enumerate().skip(start) {
-            for ((low, high), codes) in rows.iter().zip(&codes) {
-                let code = codes[c];
-                *out += low[usize::from(code & 0x0f)];
-                *out += high[usize::from(code >> 4)];
-            }
-        }
-    }
 
     /// Codes of candidates `c..c + 16`, widened to u32 lanes.
     #[target_feature(enable = "avx512f")]
@@ -451,46 +471,49 @@ mod x86 {
         _mm512_cvtepu8_epi32(unsafe { _mm_loadu_si128(codes.as_ptr().cast()) })
     }
 
-    /// Looks 16 candidates' nibbles up per instruction in 16-float rows held
-    /// in registers.
-    #[target_feature(enable = "avx512f")]
-    pub(super) fn lookup4_avx512(
-        kernel: &PQKernel<'_>,
-        anchor_row: usize,
-        candidates: Range<usize>,
-        out: &mut [f32],
-    ) {
-        out.fill(0.0);
-        let n = out.len();
-        for_byte_groups!(kernel.scorer.code_bytes, |first, G| {
-            let (rows, codes) = rows4::<G>(kernel, first, anchor_row, &candidates);
-            let codes = codes.map(|codes| &codes[..n]);
-            // SAFETY: each row holds exactly 16 floats.
-            let tables = rows.map(|(low, high)| unsafe {
-                (
-                    _mm512_loadu_ps(low.as_ptr()),
-                    _mm512_loadu_ps(high.as_ptr()),
-                )
-            });
-            let mut c = 0;
-            while c + LANES <= n {
-                let out = &mut out[c..c + LANES];
-                // SAFETY: `out` holds exactly 16 floats.
-                let mut sum = unsafe { _mm512_loadu_ps(out.as_ptr()) };
-                for ((low, high), codes) in tables.iter().zip(&codes) {
-                    // `vpermps` reads only the low 4 bits of each index, so
-                    // the low nibble needs no mask.
-                    let code = load_codes(codes, c);
-                    sum = _mm512_add_ps(sum, _mm512_permutexvar_ps(code, *low));
-                    let code = _mm512_srli_epi32::<4>(code);
-                    sum = _mm512_add_ps(sum, _mm512_permutexvar_ps(code, *high));
+    lance_core::target_kernel! {
+        #[target_features("avx512f")]
+        #[candidate(pub(super) LOOKUP4_AVX512: LookupFn)]
+        /// Looks 16 candidates' nibbles up per instruction in 16-float rows held
+        /// in registers.
+        fn lookup4_avx512(
+            kernel: &PQKernel<'_>,
+            anchor_row: usize,
+            candidates: Range<usize>,
+            out: &mut [f32],
+        ) {
+            out.fill(0.0);
+            let n = out.len();
+            for_byte_groups!(kernel.scorer.code_bytes, LOOKUP_GROUP, |first, G| {
+                let (rows, codes) = rows4::<G>(kernel, first, anchor_row, &candidates);
+                let codes = codes.map(|codes| &codes[..n]);
+                // SAFETY: each row holds exactly 16 floats.
+                let tables = rows.map(|(low, high)| unsafe {
+                    (
+                        _mm512_loadu_ps(low.as_ptr()),
+                        _mm512_loadu_ps(high.as_ptr()),
+                    )
+                });
+                let mut c = 0;
+                while c + LANES <= n {
+                    let out = &mut out[c..c + LANES];
+                    // SAFETY: `out` holds exactly 16 floats.
+                    let mut sum = unsafe { _mm512_loadu_ps(out.as_ptr()) };
+                    for ((low, high), codes) in tables.iter().zip(&codes) {
+                        // `vpermps` reads only the low 4 bits of each index, so
+                        // the low nibble needs no mask.
+                        let code = load_codes(codes, c);
+                        sum = _mm512_add_ps(sum, _mm512_permutexvar_ps(code, *low));
+                        let code = _mm512_srli_epi32::<4>(code);
+                        sum = _mm512_add_ps(sum, _mm512_permutexvar_ps(code, *high));
+                    }
+                    // SAFETY: as above.
+                    unsafe { _mm512_storeu_ps(out.as_mut_ptr(), sum) };
+                    c += LANES;
                 }
-                // SAFETY: as above.
-                unsafe { _mm512_storeu_ps(out.as_mut_ptr(), sum) };
-                c += LANES;
-            }
-            add_entries4(&rows, &codes, out, c);
-        });
+                add_entries4(&rows, &codes, out, c);
+            });
+        }
     }
 
     /// Entries of 8 nibbles (the low 4 bits of each u32 lane; higher bits are
@@ -504,56 +527,59 @@ mod x86 {
         _mm256_blendv_ps(from_lower, from_upper, upper)
     }
 
-    /// The AVX2 variant of [`lookup4_avx512`]: 8 candidates per step, with
-    /// each 16-float row split across two registers.
-    #[target_feature(enable = "avx2")]
-    pub(super) fn lookup4_avx2(
-        kernel: &PQKernel<'_>,
-        anchor_row: usize,
-        candidates: Range<usize>,
-        out: &mut [f32],
-    ) {
-        const LANES: usize = 8;
-        out.fill(0.0);
-        let n = out.len();
-        for_byte_groups!(kernel.scorer.code_bytes, |first, G| {
-            let (rows, codes) = rows4::<G>(kernel, first, anchor_row, &candidates);
-            let codes = codes.map(|codes| &codes[..n]);
-            let halves = rows.map(|(low, high)| {
-                // SAFETY: each row holds exactly 16 floats.
-                unsafe {
-                    (
+    lance_core::target_kernel! {
+        #[target_features("avx2")]
+        #[candidate(pub(super) LOOKUP4_AVX2: LookupFn)]
+        /// The AVX2 variant of [`lookup4_avx512`]: 8 candidates per step, with
+        /// each 16-float row split across two registers.
+        fn lookup4_avx2(
+            kernel: &PQKernel<'_>,
+            anchor_row: usize,
+            candidates: Range<usize>,
+            out: &mut [f32],
+        ) {
+            const LANES: usize = 8;
+            out.fill(0.0);
+            let n = out.len();
+            for_byte_groups!(kernel.scorer.code_bytes, LOOKUP_GROUP, |first, G| {
+                let (rows, codes) = rows4::<G>(kernel, first, anchor_row, &candidates);
+                let codes = codes.map(|codes| &codes[..n]);
+                let halves = rows.map(|(low, high)| {
+                    // SAFETY: each row holds exactly 16 floats.
+                    unsafe {
                         (
-                            _mm256_loadu_ps(low.as_ptr()),
-                            _mm256_loadu_ps(low[8..].as_ptr()),
-                        ),
-                        (
-                            _mm256_loadu_ps(high.as_ptr()),
-                            _mm256_loadu_ps(high[8..].as_ptr()),
-                        ),
-                    )
+                            (
+                                _mm256_loadu_ps(low.as_ptr()),
+                                _mm256_loadu_ps(low[8..].as_ptr()),
+                            ),
+                            (
+                                _mm256_loadu_ps(high.as_ptr()),
+                                _mm256_loadu_ps(high[8..].as_ptr()),
+                            ),
+                        )
+                    }
+                });
+                let mut c = 0;
+                while c + LANES <= n {
+                    let out = &mut out[c..c + LANES];
+                    // SAFETY: `out` holds exactly 8 floats.
+                    let mut sum = unsafe { _mm256_loadu_ps(out.as_ptr()) };
+                    for ((low, high), codes) in halves.iter().zip(&codes) {
+                        let code = &codes[c..c + LANES];
+                        // SAFETY: `code` holds exactly 8 bytes.
+                        let code = unsafe { _mm_loadl_epi64(code.as_ptr().cast()) };
+                        let code = _mm256_cvtepu8_epi32(code);
+                        sum = _mm256_add_ps(sum, lookup16_avx2(code, *low));
+                        let code = _mm256_srli_epi32::<4>(code);
+                        sum = _mm256_add_ps(sum, lookup16_avx2(code, *high));
+                    }
+                    // SAFETY: as above.
+                    unsafe { _mm256_storeu_ps(out.as_mut_ptr(), sum) };
+                    c += LANES;
                 }
+                add_entries4(&rows, &codes, out, c);
             });
-            let mut c = 0;
-            while c + LANES <= n {
-                let out = &mut out[c..c + LANES];
-                // SAFETY: `out` holds exactly 8 floats.
-                let mut sum = unsafe { _mm256_loadu_ps(out.as_ptr()) };
-                for ((low, high), codes) in halves.iter().zip(&codes) {
-                    let code = &codes[c..c + LANES];
-                    // SAFETY: `code` holds exactly 8 bytes.
-                    let code = unsafe { _mm_loadl_epi64(code.as_ptr().cast()) };
-                    let code = _mm256_cvtepu8_epi32(code);
-                    sum = _mm256_add_ps(sum, lookup16_avx2(code, *low));
-                    let code = _mm256_srli_epi32::<4>(code);
-                    sum = _mm256_add_ps(sum, lookup16_avx2(code, *high));
-                }
-                // SAFETY: as above.
-                unsafe { _mm256_storeu_ps(out.as_mut_ptr(), sum) };
-                c += LANES;
-            }
-            add_entries4(&rows, &codes, out, c);
-        });
+        }
     }
 
     /// Byte `p` of the reordered codes holds candidate
@@ -595,135 +621,301 @@ mod x86 {
         ]
     }
 
-    /// Looks 64 candidates' codes up per step with byte shuffles over the
-    /// anchor's table row, held in registers as byte planes. One code byte
-    /// per pass keeps the 16 row registers live across all candidates.
-    #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
-    pub(super) fn lookup8_avx512_vbmi(
-        kernel: &PQKernel<'_>,
-        anchor_row: usize,
-        candidates: Range<usize>,
-        out: &mut [f32],
-    ) {
-        const BLOCK: usize = 64;
-        out.fill(0.0);
-        let n = out.len();
-        let planes = kernel.scorer.table.byte_planes();
-        // SAFETY: `UNPACK_ORDER` holds exactly 64 bytes.
-        let order = unsafe { _mm512_loadu_si512(UNPACK_ORDER.as_ptr().cast()) };
-        let code_bytes = kernel.scorer.code_bytes;
-        let row_start =
-            |byte: usize| (byte * 256 + usize::from(kernel.anchor_code(byte, anchor_row))) * 1024;
-        for byte in 0..code_bytes {
-            let start = row_start(byte);
-            let row: &[u8; 1024] = planes[start..start + 1024]
-                .try_into()
-                .expect("a byte-plane row holds 1024 bytes");
-            // An anchor's rows are spread over the whole table, which exceeds
-            // L2, so fetch the next row while this one is applied.
-            if byte + 1 < code_bytes {
-                let next = row_start(byte + 1);
-                for line in planes[next..next + 1024].as_chunks::<64>().0 {
-                    // `_mm_prefetch` is safe in newer toolchains but unsafe at
-                    // the 1.91 MSRV, so allow both.
-                    // SAFETY: prefetching an in-bounds address has no side effects.
-                    #[allow(unused_unsafe)]
-                    unsafe {
-                        _mm_prefetch::<_MM_HINT_T0>(line.as_ptr().cast())
-                    };
-                }
-            }
-            // SAFETY: each register loads 64 of the row's 1024 bytes.
-            let row: [__m512i; 16] = std::array::from_fn(|i| unsafe {
-                _mm512_loadu_si512(row[BLOCK * i..].as_ptr().cast())
-            });
-            let codes = &kernel.candidate_codes(byte, &candidates)[..n];
-            let mut c = 0;
-            while c + BLOCK <= n {
-                // SAFETY: the slice holds exactly 64 bytes.
-                let block = unsafe { _mm512_loadu_si512(codes[c..c + BLOCK].as_ptr().cast()) };
-                let entries = lookup64(&row, block, order);
-                for (out, entry) in out[c..c + BLOCK]
-                    .as_chunks_mut::<LANES>()
-                    .0
-                    .iter_mut()
-                    .zip(entries)
-                {
-                    // SAFETY: `out` holds exactly 16 floats.
-                    unsafe {
-                        let sum = _mm512_add_ps(_mm512_loadu_ps(out.as_ptr()), entry);
-                        _mm512_storeu_ps(out.as_mut_ptr(), sum);
+    lance_core::target_kernel! {
+        #[target_features("avx512f", "avx512bw", "avx512vbmi")]
+        #[candidate(pub(super) LOOKUP8_AVX512_VBMI: LookupFn)]
+        /// Looks 64 candidates' codes up per step with byte shuffles over the
+        /// anchor's table row, held in registers as byte planes. One code byte
+        /// per pass keeps the 16 row registers live across all candidates.
+        fn lookup8_avx512_vbmi(
+            kernel: &PQKernel<'_>,
+            anchor_row: usize,
+            candidates: Range<usize>,
+            out: &mut [f32],
+        ) {
+            const BLOCK: usize = 64;
+            out.fill(0.0);
+            let n = out.len();
+            let planes = kernel.scorer.table.byte_planes();
+            // SAFETY: `UNPACK_ORDER` holds exactly 64 bytes.
+            let order = unsafe { _mm512_loadu_si512(UNPACK_ORDER.as_ptr().cast()) };
+            let code_bytes = kernel.scorer.code_bytes;
+            let row_start =
+                |byte: usize| (byte * 256 + usize::from(kernel.anchor_code(byte, anchor_row))) * 1024;
+            for byte in 0..code_bytes {
+                let start = row_start(byte);
+                let row: &[u8; 1024] = planes[start..start + 1024]
+                    .try_into()
+                    .expect("a byte-plane row holds 1024 bytes");
+                // An anchor's rows are spread over the whole table, which exceeds
+                // L2, so fetch the next row while this one is applied.
+                if byte + 1 < code_bytes {
+                    let next = row_start(byte + 1);
+                    for line in planes[next..next + 1024].as_chunks::<64>().0 {
+                        // `_mm_prefetch` is safe in newer toolchains but unsafe at
+                        // the 1.91 MSRV, so allow both.
+                        // SAFETY: prefetching an in-bounds address has no side effects.
+                        #[allow(unused_unsafe)]
+                        unsafe {
+                            _mm_prefetch::<_MM_HINT_T0>(line.as_ptr().cast())
+                        };
                     }
                 }
-                c += BLOCK;
-            }
-            if c < n {
-                let mut block = [0u8; BLOCK];
-                block[..n - c].copy_from_slice(&codes[c..]);
-                // SAFETY: `block` holds exactly 64 bytes.
-                let block = unsafe { _mm512_loadu_si512(block.as_ptr().cast()) };
-                let mut entries = [0.0f32; BLOCK];
-                for (values, entry) in entries
-                    .as_chunks_mut::<LANES>()
-                    .0
-                    .iter_mut()
-                    .zip(lookup64(&row, block, order))
-                {
-                    // SAFETY: `values` holds exactly 16 floats.
-                    unsafe { _mm512_storeu_ps(values.as_mut_ptr(), entry) };
+                // SAFETY: each register loads 64 of the row's 1024 bytes.
+                let row: [__m512i; 16] = std::array::from_fn(|i| unsafe {
+                    _mm512_loadu_si512(row[BLOCK * i..].as_ptr().cast())
+                });
+                let codes = &kernel.candidate_codes(byte, &candidates)[..n];
+                let mut c = 0;
+                while c + BLOCK <= n {
+                    // SAFETY: the slice holds exactly 64 bytes.
+                    let block = unsafe { _mm512_loadu_si512(codes[c..c + BLOCK].as_ptr().cast()) };
+                    let entries = lookup64(&row, block, order);
+                    for (out, entry) in out[c..c + BLOCK]
+                        .as_chunks_mut::<LANES>()
+                        .0
+                        .iter_mut()
+                        .zip(entries)
+                    {
+                        // SAFETY: `out` holds exactly 16 floats.
+                        unsafe {
+                            let sum = _mm512_add_ps(_mm512_loadu_ps(out.as_ptr()), entry);
+                            _mm512_storeu_ps(out.as_mut_ptr(), sum);
+                        }
+                    }
+                    c += BLOCK;
                 }
-                for (out, entry) in out[c..].iter_mut().zip(entries) {
-                    *out += entry;
+                if c < n {
+                    let mut block = [0u8; BLOCK];
+                    block[..n - c].copy_from_slice(&codes[c..]);
+                    // SAFETY: `block` holds exactly 64 bytes.
+                    let block = unsafe { _mm512_loadu_si512(block.as_ptr().cast()) };
+                    let mut entries = [0.0f32; BLOCK];
+                    for (values, entry) in entries
+                        .as_chunks_mut::<LANES>()
+                        .0
+                        .iter_mut()
+                        .zip(lookup64(&row, block, order))
+                    {
+                        // SAFETY: `values` holds exactly 16 floats.
+                        unsafe { _mm512_storeu_ps(values.as_mut_ptr(), entry) };
+                    }
+                    for (out, entry) in out[c..].iter_mut().zip(entries) {
+                        *out += entry;
+                    }
                 }
             }
         }
     }
 }
 
-/// How [`PQKernel`] looks codeword distances up; resolved once per scorer
-/// from the host's CPU features. Every backend sums each candidate's
-/// sub-vectors in order starting from zero, without fused operations, so all
-/// backends give bit-identical distances for any candidate range.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod aarch64 {
+    use std::arch::aarch64::*;
+    use std::ops::Range;
+
+    use super::{LookupFn, PQKernel, add_entries4, rows4};
+
+    const LANES: usize = 16;
+
+    /// 4-bit code bytes whose table rows are applied per pass over the
+    /// candidates. Each 16-float row occupies 4 NEON registers (`uint8x16x4_t`),
+    /// so `G = 2` keeps 4 tables in 16 registers and avoids spilling the 32-reg
+    /// NEON file (faster than `G = 1` and `G = 4` on Apple Silicon).
+    const LOOKUP_GROUP: usize = 2;
+
+    const BYTE_OFF: [u8; 16] = [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3];
+
+    /// Expands 16 4-byte-aligned table offsets into four vectors of byte
+    /// indices `[o, o+1, o+2, o+3]` for `vqtbl4q_u8`.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn expand_offsets(v: uint8x16_t, byte_off: uint8x16_t) -> [uint8x16_t; 4] {
+        let lo = vzip1q_u8(v, v);
+        let hi = vzip2q_u8(v, v);
+        let lo16 = vreinterpretq_u16_u8(lo);
+        let hi16 = vreinterpretq_u16_u8(hi);
+        [
+            vorrq_u8(vreinterpretq_u8_u16(vzip1q_u16(lo16, lo16)), byte_off),
+            vorrq_u8(vreinterpretq_u8_u16(vzip2q_u16(lo16, lo16)), byte_off),
+            vorrq_u8(vreinterpretq_u8_u16(vzip1q_u16(hi16, hi16)), byte_off),
+            vorrq_u8(vreinterpretq_u8_u16(vzip2q_u16(hi16, hi16)), byte_off),
+        ]
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("neon")]
+        #[candidate(pub(super) LOOKUP4_NEON: LookupFn)]
+        /// Looks 16 candidates' nibbles up per step from 64-byte register-resident
+        /// table rows via `vqtbl4q_u8`.
+        fn lookup4_neon(
+            kernel: &PQKernel<'_>,
+            anchor_row: usize,
+            candidates: Range<usize>,
+            out: &mut [f32],
+        ) {
+            out.fill(0.0);
+            let n = out.len();
+            // SAFETY: `BYTE_OFF` holds exactly 16 initialized bytes.
+            let byte_off = unsafe { vld1q_u8(BYTE_OFF.as_ptr()) };
+            let mask_lo = vdupq_n_u8(0x0f);
+            let mask_hi = vdupq_n_u8(0x3c);
+            for_byte_groups!(kernel.scorer.code_bytes, LOOKUP_GROUP, |first, G| {
+                let (rows, codes) = rows4::<G>(kernel, first, anchor_row, &candidates);
+                let codes = codes.map(|codes| &codes[..n]);
+                // SAFETY: each `[f32; 16]` row is 64 initialized bytes.
+                let tables: [(uint8x16x4_t, uint8x16x4_t); G] = rows.map(|(low, high)| unsafe {
+                    (
+                        vld1q_u8_x4(low.as_ptr().cast()),
+                        vld1q_u8_x4(high.as_ptr().cast()),
+                    )
+                });
+                let mut c = 0;
+                while c + LANES <= n {
+                    let out = &mut out[c..c + LANES];
+                    // SAFETY: `out` holds exactly 16 floats (4 NEON vectors).
+                    let mut sums: [float32x4_t; 4] =
+                        std::array::from_fn(|q| unsafe { vld1q_f32(out[4 * q..].as_ptr()) });
+                    for ((low, high), codes) in tables.iter().zip(&codes) {
+                        // SAFETY: `codes[c..c + LANES]` holds exactly 16 bytes.
+                        let raw = unsafe { vld1q_u8(codes[c..c + LANES].as_ptr()) };
+                        // Byte offsets `4 * (code & 0x0f)` and `4 * (code >> 4)` in `0..64`.
+                        let lo_idx = expand_offsets(vshlq_n_u8::<2>(vandq_u8(raw, mask_lo)), byte_off);
+                        let hi_idx = expand_offsets(vandq_u8(vshrq_n_u8::<2>(raw), mask_hi), byte_off);
+                        for q in 0..4 {
+                            sums[q] = vaddq_f32(
+                                sums[q],
+                                vreinterpretq_f32_u8(vqtbl4q_u8(*low, lo_idx[q])),
+                            );
+                            sums[q] = vaddq_f32(
+                                sums[q],
+                                vreinterpretq_f32_u8(vqtbl4q_u8(*high, hi_idx[q])),
+                            );
+                        }
+                    }
+                    for (q, sum) in sums.into_iter().enumerate() {
+                        // SAFETY: `out` holds exactly 16 floats (4 NEON vectors).
+                        unsafe { vst1q_f32(out[4 * q..].as_mut_ptr(), sum) };
+                    }
+                    c += LANES;
+                }
+                add_entries4(&rows, &codes, out, c);
+            });
+        }
+    }
+}
+
+/// Codeword-distance sums from the anchor to each candidate in a range.
+/// Every kernel sums each candidate's sub-vectors in order starting from
+/// zero, without fused operations, so all kernels give bit-identical
+/// non-NaN distances for any candidate range (NaNs remain NaN with
+/// unspecified payload).
+type LookupFn = unsafe fn(&PQKernel<'_>, usize, Range<usize>, &mut [f32]);
+
+/// The codeword-table layout a lookup kernel reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LookupBackend {
-    Scalar,
-    /// 4-bit only: nibble permutes over 16-float rows in registers.
+enum TableLayout {
+    Rows,
     #[cfg(target_arch = "x86_64")]
-    Avx512,
-    /// 4-bit only: the 256-bit variant of `Avx512`.
-    #[cfg(target_arch = "x86_64")]
-    Avx2,
-    /// 8-bit only: byte shuffles over byte-plane rows in registers.
-    #[cfg(target_arch = "x86_64")]
-    Avx512Vbmi,
+    BytePlanes,
 }
 
-impl LookupBackend {
-    /// Backends this host supports for `num_bits` codes, fastest first.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
-    fn supported(num_bits: u32) -> Vec<Self> {
-        let mut backends = Vec::with_capacity(3);
-        #[cfg(target_arch = "x86_64")]
-        if num_bits == 4 {
-            if is_x86_feature_detected!("avx512f") {
-                backends.push(Self::Avx512);
-            }
-            if is_x86_feature_detected!("avx2") {
-                backends.push(Self::Avx2);
-            }
-        } else if is_x86_feature_detected!("avx512f")
-            && is_x86_feature_detected!("avx512bw")
-            && is_x86_feature_detected!("avx512vbmi")
-        {
-            backends.push(Self::Avx512Vbmi);
+/// A lookup kernel and the table layout it reads. The scorer builds its table
+/// for the chosen kernel, but `Dispatch` yields only the kernel, so PQ selects
+/// from these pairs itself (`best_lookup`) instead of using a `Dispatch`.
+struct LookupCandidate {
+    candidate: Candidate<LookupFn>,
+    layout: TableLayout,
+}
+
+impl LookupCandidate {
+    const fn rows(candidate: Candidate<LookupFn>) -> Self {
+        Self {
+            candidate,
+            layout: TableLayout::Rows,
         }
-        backends.push(Self::Scalar);
-        backends
     }
 
-    fn best(num_bits: u32) -> Self {
-        Self::supported(num_bits)[0]
+    /// The lookup, if the host supports its kernel.
+    fn lookup(&self) -> Option<Lookup> {
+        Some(Lookup {
+            #[cfg(test)]
+            name: self.candidate.name(),
+            kernel: self.candidate.kernel()?,
+            layout: self.layout,
+        })
     }
+}
+
+/// A host-supported lookup kernel and the table layout it reads.
+#[derive(Clone, Copy)]
+struct Lookup {
+    #[cfg(test)]
+    name: &'static str,
+    kernel: Kernel<LookupFn>,
+    layout: TableLayout,
+}
+
+/// 4-bit lookups, best first.
+const LOOKUP4: &[LookupCandidate] = {
+    #[cfg(target_arch = "x86_64")]
+    {
+        &[
+            LookupCandidate::rows(x86::LOOKUP4_AVX512),
+            LookupCandidate::rows(x86::LOOKUP4_AVX2),
+            LookupCandidate::rows(LOOKUP4_SCALAR),
+        ]
+    }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        &[
+            LookupCandidate::rows(aarch64::LOOKUP4_NEON),
+            LookupCandidate::rows(LOOKUP4_SCALAR),
+        ]
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    )))]
+    {
+        &[LookupCandidate::rows(LOOKUP4_SCALAR)]
+    }
+};
+
+/// 8-bit lookups, best first.
+const LOOKUP8: &[LookupCandidate] = {
+    #[cfg(target_arch = "x86_64")]
+    {
+        &[
+            LookupCandidate {
+                candidate: x86::LOOKUP8_AVX512_VBMI,
+                layout: TableLayout::BytePlanes,
+            },
+            LookupCandidate::rows(LOOKUP8_SCALAR),
+        ]
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        &[LookupCandidate::rows(LOOKUP8_SCALAR)]
+    }
+};
+
+// Every host must have a lookup: the check `Dispatch::new` would otherwise make.
+const _: () = {
+    assert!(LOOKUP4[LOOKUP4.len() - 1].candidate.features().is_empty());
+    assert!(LOOKUP8[LOOKUP8.len() - 1].candidate.features().is_empty());
+};
+
+fn lookup_candidates(num_bits: u32) -> &'static [LookupCandidate] {
+    if num_bits == 4 { LOOKUP4 } else { LOOKUP8 }
+}
+
+/// The first lookup for `num_bits` codes that the host supports.
+fn best_lookup(num_bits: u32) -> Lookup {
+    lookup_candidates(num_bits)
+        .iter()
+        .find_map(LookupCandidate::lookup)
+        .expect("the last lookup needs no CPU features")
 }
 
 impl PairKernel for PQKernel<'_> {
@@ -731,22 +923,12 @@ impl PairKernel for PQKernel<'_> {
         let scorer = self.scorer;
         assert_eq!(out.len(), candidates.len());
         let range = candidates.clone();
-        match scorer.backend {
-            LookupBackend::Scalar if scorer.num_bits == 8 => {
-                lookup8_scalar(self, anchor_row, range, out)
-            }
-            LookupBackend::Scalar => lookup4_scalar(self, anchor_row, range, out),
-            // SAFETY: `LookupBackend::supported` detected the CPU features of
-            // each x86 backend, for this code width.
-            #[cfg(target_arch = "x86_64")]
-            LookupBackend::Avx512 => unsafe { x86::lookup4_avx512(self, anchor_row, range, out) },
-            #[cfg(target_arch = "x86_64")]
-            LookupBackend::Avx2 => unsafe { x86::lookup4_avx2(self, anchor_row, range, out) },
-            #[cfg(target_arch = "x86_64")]
-            LookupBackend::Avx512Vbmi => unsafe {
-                x86::lookup8_avx512_vbmi(self, anchor_row, range, out)
-            },
-        }
+        // SAFETY: the host supports the kernel's target features, since the
+        // pointer came from a `Kernel`. Beyond their target features, the lookup
+        // kernels have no preconditions: they bounds-check `range` against the
+        // staged codes and write only `out`. (`call` cannot name the
+        // `PQKernel` lifetime, hence the raw pointer.)
+        unsafe { scorer.lookup.kernel.as_fn()(self, anchor_row, range, out) };
         match scorer.metric {
             DistanceType::Dot => {
                 // Each sub-vector contributed `1 - dot`; keep a single `1 -`.
@@ -771,6 +953,13 @@ mod tests {
     use arrow_schema::Schema;
     use lance_core::ROW_ID;
     use rstest::rstest;
+
+    /// The lookups this host supports for `num_bits` codes.
+    fn supported_lookups(num_bits: u32) -> impl Iterator<Item = Lookup> {
+        lookup_candidates(num_bits)
+            .iter()
+            .filter_map(LookupCandidate::lookup)
+    }
 
     /// Dimension 6 with 3 sub-vectors of width 2; codewords are small
     /// integers so the f64 oracle and the f32 table agree closely.
@@ -870,8 +1059,8 @@ mod tests {
                 })
                 .collect()
         };
-        for backend in LookupBackend::supported(num_bits) {
-            let scorer = PQPairScorer::with_backend(&pq, &centroid_array, metric, backend).unwrap();
+        for lookup in supported_lookups(num_bits) {
+            let scorer = PQPairScorer::with_lookup(&pq, &centroid_array, metric, lookup).unwrap();
             let kernel = scorer.kernel(&anchor, &anchor).unwrap();
             let tail_kernel = scorer.kernel(&anchor, &tail).unwrap();
             for a in [0, 1, 17, 31] {
@@ -894,10 +1083,11 @@ mod tests {
                     };
                     assert!(
                         (f64::from(distance) - expected).abs() <= 1e-5 * expected.abs().max(1.0),
-                        "{backend:?} bits={num_bits} {metric} a={a} b={b} actual={distance} expected={expected}"
+                        "{} bits={num_bits} {metric} a={a} b={b} actual={distance} expected={expected}",
+                        lookup.name
                     );
                     if subs[a] == subs[b] && metric != DistanceType::Dot {
-                        assert_eq!(distance, 0.0, "{backend:?} a={a} b={b}");
+                        assert_eq!(distance, 0.0, "{} a={a} b={b}", lookup.name);
                     }
                 }
             }
@@ -940,7 +1130,7 @@ mod tests {
         }
     }
 
-    /// Every backend sums each candidate's sub-vectors in the same order, so
+    /// Every kernel sums each candidate's sub-vectors in the same order, so
     /// its values are bit-identical to the reference for any byte grouping,
     /// SIMD block and tail. An 8-bit table is 16x larger per sub-vector than
     /// a 4-bit one, so 8-bit cases stop at 34 sub-vectors to stay fast in
@@ -954,7 +1144,7 @@ mod tests {
     #[case::bits8_subs2(8, 2)]
     #[case::bits8_subs18(8, 18)]
     #[case::bits8_subs34(8, 34)]
-    fn test_pq_lookup_backends_bit_identical(
+    fn test_pq_lookup_candidates_bit_identical(
         #[case] num_bits: u32,
         #[case] num_sub_vectors: usize,
     ) {
@@ -975,20 +1165,28 @@ mod tests {
         let candidates: Vec<u8> = (0..code_bytes * candidate_stride)
             .map(|_| rng.random())
             .collect();
-        let backends = LookupBackend::supported(num_bits);
+        // Hosts with the SIMD kernels' features must select one of them.
         #[cfg(target_arch = "x86_64")]
-        if is_x86_feature_detected!("avx512f") {
-            assert_ne!(backends[0], LookupBackend::Scalar);
+        if (num_bits == 4 && is_x86_feature_detected!("avx2"))
+            || (num_bits == 8 && is_x86_feature_detected!("avx512vbmi"))
+        {
+            let portable = lookup_candidates(num_bits).last().unwrap().candidate;
+            assert_ne!(best_lookup(num_bits).name, portable.name());
         }
-        for backend in backends {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if num_bits == 4 {
+            let portable = lookup_candidates(4).last().unwrap().candidate;
+            assert_ne!(best_lookup(4).name, portable.name());
+        }
+        for lookup in supported_lookups(num_bits) {
             let scorer = PQPairScorer {
                 num_bits,
                 num_sub_vectors,
                 code_bytes,
                 metric: DistanceType::L2,
-                table: CodewordTable::new(table.clone(), backend),
+                table: CodewordTable::new(table.clone(), lookup.layout),
                 squared_norms: Vec::new(),
-                backend,
+                lookup,
             };
             let kernel = PQKernel {
                 scorer: &scorer,
@@ -1008,10 +1206,144 @@ mod tests {
                     assert_eq!(
                         actual.iter().map(|d| d.to_bits()).collect::<Vec<_>>(),
                         expected.iter().map(|d| d.to_bits()).collect::<Vec<_>>(),
-                        "{backend:?} bits={num_bits} subs={num_sub_vectors} a={anchor_row} {range:?}"
+                        "{} bits={num_bits} subs={num_sub_vectors} a={anchor_row} {range:?}",
+                        lookup.name
                     );
                 }
             }
         }
+    }
+
+    /// Deterministic special-float parity for `LOOKUP4_NEON` against
+    /// `LOOKUP4_SCALAR` across full 16-candidate NEON blocks and tails:
+    /// exact bit equality on finite/cancellation/`-0.0`/subnormal/`±Inf`
+    /// values, and NaN preservation across distinct NaN payloads.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[test]
+    fn test_pq4_neon_special_floats_match_scalar() {
+        let neon = aarch64::LOOKUP4_NEON.kernel().unwrap();
+        let scalar = LOOKUP4_SCALAR.kernel().unwrap();
+        let make_scorer = |code_bytes: usize, table: Vec<f32>, name, kernel| PQPairScorer {
+            num_bits: 4,
+            num_sub_vectors: 2 * code_bytes,
+            code_bytes,
+            metric: DistanceType::L2,
+            table: CodewordTable::new(table, TableLayout::Rows),
+            squared_norms: Vec::new(),
+            lookup: Lookup {
+                name,
+                kernel,
+                layout: TableLayout::Rows,
+            },
+        };
+
+        // 1. Non-NaN edge values (cancellation, -0.0, subnormal, ±Inf): bit-exact.
+        let special = [
+            0.0f32,
+            -0.0,
+            1.0,
+            -1.0,
+            8192.0,
+            -8192.0,
+            f32::from_bits(1),
+            1e-6,
+            -1e6,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.5,
+            -0.5,
+            4097.0,
+            -4097.0,
+            2.0,
+        ];
+        for code_bytes in [2usize, 3] {
+            let num_sub_vectors = 2 * code_bytes;
+            let mut table = vec![0.0f32; num_sub_vectors * 16 * 16];
+            for s in 0..num_sub_vectors {
+                for a in 0..16 {
+                    for c in 0..16 {
+                        table[(s * 16 + a) * 16 + c] = special[(s * 5 + a * 3 + c) % special.len()];
+                    }
+                }
+            }
+            let (anchor_stride, candidate_stride) = (4, 37);
+            let anchor: Vec<u8> = (0..code_bytes * anchor_stride)
+                .map(|i| ((i * 29 + 3) % 256) as u8)
+                .collect();
+            let candidates: Vec<u8> = (0..code_bytes * candidate_stride)
+                .map(|i| ((i * 53 + 7) % 256) as u8)
+                .collect();
+            let neon_scorer = make_scorer(
+                code_bytes,
+                table.clone(),
+                aarch64::LOOKUP4_NEON.name(),
+                neon,
+            );
+            let scalar_scorer = make_scorer(code_bytes, table, LOOKUP4_SCALAR.name(), scalar);
+            let neon_kernel = PQKernel {
+                scorer: &neon_scorer,
+                anchor: &anchor,
+                anchor_stride,
+                candidates: &candidates,
+                candidate_stride,
+                anchor_norms: &[],
+                candidate_norms: &[],
+            };
+            let scalar_kernel = PQKernel {
+                scorer: &scalar_scorer,
+                ..neon_kernel
+            };
+            for range in [0..0, 0..17, 3..22, 1..34] {
+                let mut expected = vec![f32::NAN; range.len()];
+                let mut actual = vec![f32::NAN; range.len()];
+                scalar_kernel.distances(1, range.clone(), &mut expected);
+                neon_kernel.distances(1, range.clone(), &mut actual);
+                for (i, (a, e)) in actual.iter().zip(&expected).enumerate() {
+                    if e.is_nan() {
+                        assert!(a.is_nan(), "code_bytes={code_bytes} {range:?} idx={i}");
+                    } else {
+                        assert_eq!(
+                            a.to_bits(),
+                            e.to_bits(),
+                            "code_bytes={code_bytes} {range:?} idx={i}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Distinct NaN payloads across both a 16-lane NEON block and tail.
+        let code_bytes = 2;
+        let mut table = vec![0.0f32; 2 * code_bytes * 16 * 16];
+        table[0] = f32::from_bits(0x7fc0_0001);
+        table[2 * 256] = f32::from_bits(0x7fc0_0002);
+        let anchor = vec![0u8; code_bytes];
+        let candidates = vec![0u8; code_bytes * 17];
+        let neon_scorer = make_scorer(
+            code_bytes,
+            table.clone(),
+            aarch64::LOOKUP4_NEON.name(),
+            neon,
+        );
+        let scalar_scorer = make_scorer(code_bytes, table, LOOKUP4_SCALAR.name(), scalar);
+        let neon_kernel = PQKernel {
+            scorer: &neon_scorer,
+            anchor: &anchor,
+            anchor_stride: 1,
+            candidates: &candidates,
+            candidate_stride: 17,
+            anchor_norms: &[],
+            candidate_norms: &[],
+        };
+        let scalar_kernel = PQKernel {
+            scorer: &scalar_scorer,
+            ..neon_kernel
+        };
+        let mut expected = vec![0.0f32; 17];
+        let mut actual = vec![0.0f32; 17];
+        scalar_kernel.distances(0, 0..17, &mut expected);
+        neon_kernel.distances(0, 0..17, &mut actual);
+        assert!(expected.iter().all(|v| v.is_nan()));
+        assert!(actual.iter().all(|v| v.is_nan()));
     }
 }

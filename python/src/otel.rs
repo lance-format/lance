@@ -46,6 +46,7 @@ use pyo3::prelude::*;
 const DEFAULT_BOUNDS: &[f64] = &[
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
 ];
+const MANIFEST_COMMIT_RETRIES: &str = "lance_manifest_commit_retries";
 
 /// The kind of a metric, mirroring the three `metrics` instrument types.
 #[derive(Clone, Copy)]
@@ -264,6 +265,12 @@ fn register_bounds() {
     for (name, values) in lance_core::memory::histogram_bounds() {
         bounds.insert((*name).to_string(), Arc::from(*values));
     }
+    bounds.insert(
+        MANIFEST_COMMIT_RETRIES.to_string(),
+        Arc::from([
+            0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 16.0, 32.0, 64.0,
+        ]),
+    );
 }
 
 /// Describe every metric-emitting subsystem so the catalog is populated. Must
@@ -274,6 +281,11 @@ fn describe_all() {
     lance_core::cache::describe_metrics();
     lance_core::memory::describe_metrics();
     lance_io::spill::describe_metrics();
+    metrics::describe_histogram!(
+        MANIFEST_COMMIT_RETRIES,
+        Unit::Count,
+        "Manifest submissions after the first for each completed attached commit, by outcome"
+    );
 }
 
 enum MetricValue {

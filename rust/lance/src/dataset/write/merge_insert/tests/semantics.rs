@@ -28,10 +28,12 @@ async fn test_explain_plan() {
     // Also validate the full string structure with pattern matching
     let expected_pattern = "\
 MergeInsert: on=[id], when_matched=UpdateAll, when_not_matched=InsertAll, when_not_matched_by_source=Keep...
-  CoalescePartitionsExec...
+  ProjectionExec...
     HashJoinExec...
-      LanceRead...
-      StreamingTableExec: partition_sizes=1, projection=[id, name]";
+      CooperativeExec
+        LanceRead...
+      ProjectionExec...
+        StreamingTableExec: partition_sizes=1, projection=[id, name]";
     assert_string_matches(&plan, expected_pattern).unwrap();
 
     // Test with explicit schema
@@ -72,10 +74,12 @@ async fn test_explain_plan_find_or_create() {
 
     let expected_pattern = "\
 MergeInsert: on=[id], when_matched=DoNothing, when_not_matched=InsertAll, when_not_matched_by_source=Keep...
-  CoalescePartitionsExec...
+  ProjectionExec...
     HashJoinExec...join_type=Right...
-      LanceRead...
-      StreamingTableExec: partition_sizes=1, projection=[id, name]";
+      CooperativeExec
+        LanceRead...
+      ProjectionExec...
+        StreamingTableExec: partition_sizes=1, projection=[id, name]";
     assert_string_matches(&plan, expected_pattern).unwrap();
 }
 
@@ -1720,14 +1724,12 @@ async fn test_merge_insert_execute_batches_empty() {
 #[tokio::test]
 async fn test_merge_insert_spill_for_retry_false_fails_fast() {
     let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::UInt32, false).with_metadata(
-            vec![(
+        Field::new("id", DataType::UInt32, false).with_metadata(std::collections::HashMap::from([
+            (
                 "lance-schema:unenforced-primary-key".to_string(),
                 "true".to_string(),
-            )]
-            .into_iter()
-            .collect(),
-        ),
+            ),
+        ])),
         Field::new("value", DataType::UInt32, false),
     ]));
     let initial = RecordBatch::try_new(

@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{ErrorKind, Read, SeekFrom};
+use std::io::{ErrorKind, SeekFrom};
 use std::ops::Range;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 use std::os::fd::AsRawFd;
@@ -19,12 +19,12 @@ use std::os::unix::fs::FileExt;
 #[cfg(windows)]
 use std::os::windows::fs::FileExt;
 
-use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use object_store::path::Path;
 use tokio::io::AsyncSeekExt;
 use tokio::sync::OnceCell;
@@ -33,7 +33,7 @@ use tracing::instrument;
 use crate::object_reader::stream_local_range;
 use crate::object_store::DEFAULT_LOCAL_IO_PARALLELISM;
 use crate::object_writer::WriteResult;
-use crate::traits::{ByteStream, Reader, Writer};
+use crate::traits::{ByteStream, Reader, Writer, buffer_length, checked_usize, range_length};
 use crate::utils::tracking_store::IOTracker;
 
 /// Convert an [`object_store::path::Path`] to a [`std::path::Path`].
@@ -81,6 +81,9 @@ pub fn remove_dir_all(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! { pub(crate) static PEAK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 /// Remove eligible empty directories below `root` without following symbolic links.
 pub(crate) fn remove_empty_dirs(
     root: &Path,
@@ -99,102 +102,96 @@ pub(crate) fn remove_empty_dirs(
     }
     let canonical_root = std::fs::canonicalize(&root_path)?;
 
-    let mut pending_dirs = vec![(root_path, root.clone(), None::<Path>)];
-    let mut discovered_dirs = Vec::new();
-    let mut file_bearing_roots = HashSet::new();
+    // First check the whole subtree for files or links. Only then prune in
+    // postorder. Both passes retain one iterator per ancestor, even for wide trees.
     let mut first_error = None;
-    while let Some((local_dir, object_store_dir, index_root)) = pending_dirs.pop() {
-        let entries = match std::fs::read_dir(&local_dir) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(err) => return Err(Error::from(err)),
-        };
-        for entry in entries {
-            let entry = entry?;
-            // DirEntry::file_type does not follow symbolic links. Non-directories, including
-            // symlinks, remain in place and prevent their parent from being removed as empty.
-            if !entry.file_type()?.is_dir() {
-                if let Some(index_root) = &index_root {
-                    file_bearing_roots.insert(index_root.clone());
+    'subtree: for entry in std::fs::read_dir(&root_path)? {
+        let entry = entry?;
+        for prune in [false, true] {
+            let mut stack = Vec::<(std::fs::ReadDir, std::path::PathBuf, Path, bool)>::new();
+            let mut next = Some((entry.path(), root.clone()));
+            loop {
+                if let Some((local_child, parent)) = next.take() {
+                    let metadata = match std::fs::symlink_metadata(&local_child) {
+                        Ok(metadata) if metadata.is_dir() => metadata,
+                        Ok(_) => continue 'subtree,
+                        Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                        Err(err) => return Err(err.into()),
+                    };
+                    let Some(name) = local_child.file_name().and_then(|name| name.to_str()) else {
+                        continue;
+                    };
+                    let child = parent.join(name);
+                    if retained_dirs.contains(&child) {
+                        continue;
+                    }
+                    // Removing children changes the parent mtime. Capture eligibility on entry.
+                    let is_old_enough = prune
+                        && unmodified_since.is_none_or(|threshold| {
+                            metadata
+                                .modified()
+                                .ok()
+                                .map(DateTime::<Utc>::from)
+                                .is_some_and(|modified| modified < threshold)
+                        });
+                    let entries = match std::fs::read_dir(&local_child) {
+                        Ok(entries) => entries,
+                        Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                        Err(err) => return Err(err.into()),
+                    };
+                    stack.push((entries, local_child, child, is_old_enough));
+                    #[cfg(test)]
+                    PEAK_DEPTH.set(PEAK_DEPTH.get().max(stack.len()));
+                    continue;
                 }
-                continue;
-            }
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            let child = object_store_dir.clone().join(name);
-            if retained_dirs.contains(&child) {
-                continue;
-            }
-            let local_child = entry.path();
-            let index_root = index_root.clone().unwrap_or_else(|| child.clone());
-            // Removing a child changes its parent's mtime, so capture age eligibility before
-            // deepest-first deletion starts.
-            let is_old_enough = match std::fs::symlink_metadata(&local_child) {
-                Ok(metadata) => unmodified_since.is_none_or(|threshold| {
-                    metadata
-                        .modified()
-                        .ok()
-                        .map(DateTime::<Utc>::from)
-                        .is_some_and(|modified| modified < threshold)
-                }),
-                Err(err) if err.kind() == ErrorKind::NotFound => continue,
-                Err(err) => {
+                let Some((entries, _, parent, _)) = stack.last_mut() else {
+                    break;
+                };
+                if let Some(nested) = entries.next() {
+                    next = Some((nested?.path(), parent.clone()));
+                    continue;
+                }
+                let (_, local_dir, object_store_dir, is_old_enough) = stack.pop().unwrap();
+                if !prune {
+                    continue;
+                }
+                match std::fs::symlink_metadata(&local_dir) {
+                    Ok(metadata) if metadata.file_type().is_dir() => {}
+                    Ok(_) => continue,
+                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        first_error.get_or_insert_with(|| Error::from(err));
+                        continue;
+                    }
+                }
+                let is_verified = verified_dirs.contains(&object_store_dir);
+                if !is_verified && !is_old_enough {
+                    continue;
+                }
+
+                // Canonicalization rejects any directory reached through a symlink outside the supplied
+                // root. Removing the canonical path also avoids trusting prefixes returned by an object
+                // store listing.
+                let canonical_dir = match std::fs::canonicalize(&local_dir) {
+                    Ok(path) if path != canonical_root && path.starts_with(&canonical_root) => path,
+                    Ok(_) => continue,
+                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        first_error.get_or_insert_with(|| Error::from(err));
+                        continue;
+                    }
+                };
+                if let Err(err) = std::fs::remove_dir(canonical_dir)
+                    && !matches!(
+                        err.kind(),
+                        ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
+                    )
+                {
                     first_error.get_or_insert_with(|| Error::from(err));
-                    false
                 }
-            };
-            discovered_dirs.push((
-                local_child.clone(),
-                child.clone(),
-                index_root.clone(),
-                is_old_enough,
-            ));
-            pending_dirs.push((local_child, child, Some(index_root)));
-        }
-    }
-
-    discovered_dirs.sort_unstable_by_key(|(_, path, _, _)| std::cmp::Reverse(path.parts_count()));
-    for (local_dir, object_store_dir, index_root, is_old_enough) in discovered_dirs {
-        if file_bearing_roots.contains(&index_root) {
-            continue;
-        }
-        match std::fs::symlink_metadata(&local_dir) {
-            Ok(metadata) if metadata.file_type().is_dir() => {}
-            Ok(_) => continue,
-            Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(err) => {
-                first_error.get_or_insert_with(|| Error::from(err));
-                continue;
             }
         }
-        let is_verified = verified_dirs.contains(&object_store_dir);
-        if !is_verified && !is_old_enough {
-            continue;
-        }
-
-        // Canonicalization rejects any directory reached through a symlink outside the supplied
-        // root. Removing the canonical path also avoids trusting prefixes returned by an object
-        // store listing.
-        let canonical_dir = match std::fs::canonicalize(&local_dir) {
-            Ok(path) if path != canonical_root && path.starts_with(&canonical_root) => path,
-            Ok(_) => continue,
-            Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(err) => {
-                first_error.get_or_insert_with(|| Error::from(err));
-                continue;
-            }
-        };
-        if let Err(err) = std::fs::remove_dir(canonical_dir)
-            && !matches!(
-                err.kind(),
-                ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
-            )
-        {
-            first_error.get_or_insert_with(|| Error::from(err));
-        }
     }
-
     if let Some(error) = first_error {
         Err(error)
     } else {
@@ -242,20 +239,20 @@ pub(crate) async fn join_local_io<T>(
 /// Try a page-cache read with `RWF_NOWAIT`. The blocking path handles cache
 /// misses, short reads and errors.
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-fn read_cached(
+pub(crate) fn read_cached(
     file: &File,
-    range: &Range<usize>,
+    offset: u64,
+    len: usize,
     nowait_unsupported: &AtomicBool,
 ) -> Option<Bytes> {
     if nowait_unsupported.load(Ordering::Relaxed) {
         return None;
     }
 
-    let len = range.len();
     let mut buf = BytesMut::with_capacity(len);
     let mut filled = 0;
     while filled < len {
-        let position = libc::c_long::try_from(range.start + filled).ok()?;
+        let position = libc::c_long::try_from(offset + filled as u64).ok()?;
         let iov = libc::iovec {
             iov_base: buf.spare_capacity_mut()[filled..].as_mut_ptr().cast(),
             iov_len: len - filled,
@@ -306,7 +303,7 @@ pub struct LocalObjectReader {
 
     /// Known size of the file. This is either passed in on construction or
     /// cached on the first metadata call.
-    size: OnceCell<usize>,
+    size: OnceCell<u64>,
 
     /// Block size, in bytes.
     block_size: usize,
@@ -351,9 +348,10 @@ impl LocalObjectReader {
         Self::open_with_tracker(
             path,
             block_size,
-            known_size,
+            known_size.map(|size| size as u64),
             Default::default(),
             DEFAULT_LOCAL_IO_PARALLELISM,
+            None,
         )
         .await
     }
@@ -363,17 +361,37 @@ impl LocalObjectReader {
     pub(crate) async fn open_with_tracker(
         path: &Path,
         block_size: usize,
-        known_size: Option<usize>,
+        known_size: Option<u64>,
         io_tracker: Arc<IOTracker>,
         io_parallelism: usize,
+        expected_etag: Option<&str>,
     ) -> Result<Box<dyn Reader>> {
         let path = path.clone();
         let local_path = to_local_path(&path);
+        let expected_etag = expected_etag.map(str::to_owned);
         tokio::task::spawn_blocking(move || {
             let file = File::open(&local_path).map_err(|e| match e.kind() {
                 ErrorKind::NotFound => Error::not_found(path.to_string()),
                 _ => e.into(),
             })?;
+            if let Some(expected_etag) = expected_etag {
+                let metadata = file.metadata()?;
+                let etag = crate::object_writer::get_etag(&metadata);
+                // Accept bare local tokens from older metadata as well as quoted ETags.
+                let bare_etag = etag
+                    .strip_prefix('"')
+                    .and_then(|tag| tag.strip_suffix('"'))
+                    .unwrap_or(&etag);
+                if Some(metadata.len()) != known_size
+                    || (etag != expected_etag && bare_etag != expected_etag)
+                {
+                    return Err(object_store::Error::Precondition {
+                        path: path.to_string(),
+                        source: "local object generation changed before read".into(),
+                    }
+                    .into());
+                }
+            }
             let size = OnceCell::new_with(known_size);
             Ok(Box::new(Self {
                 file: Arc::new(file),
@@ -387,6 +405,59 @@ impl LocalObjectReader {
             }) as Box<dyn Reader>)
         })
         .await?
+    }
+
+    fn get_range_u64_inner(
+        &self,
+        range: Range<u64>,
+        #[allow(unused_variables)] probe_cache: bool,
+    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+        let file = self.file.clone();
+        let io_tracker = self.io_tracker.clone();
+        let path = self.path.clone();
+        let offset = range.start;
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        let nowait_unsupported = self.nowait_unsupported.clone();
+
+        Box::pin(async move {
+            let len = buffer_length(&range)?;
+            let metrics = io_tracker.begin_io("get");
+            // Serve cache hits inline to avoid the blocking-pool handoff unless
+            // the caller already probed `try_get_range_sync` and observed a miss.
+            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+            let cached = if probe_cache {
+                read_cached(&file, offset, len, &nowait_unsupported)
+            } else {
+                None
+            };
+            #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+            let cached = None;
+            let result = match cached {
+                Some(bytes) => Ok(bytes),
+                None => {
+                    join_local_io(tokio::task::spawn_blocking(move || {
+                        let mut buf = BytesMut::with_capacity(len);
+                        // Safety: `buf` is set with appropriate capacity above. It is
+                        // written to below and we check all data is initialized at that point.
+                        unsafe { buf.set_len(len) };
+                        #[cfg(unix)]
+                        file.read_exact_at(buf.as_mut(), offset)?;
+                        #[cfg(windows)]
+                        read_exact_at(file, buf.as_mut(), offset)?;
+
+                        Ok(buf.freeze())
+                    }))
+                    .await
+                }
+            };
+
+            metrics.record(&result, len as u64);
+            if result.is_ok() {
+                io_tracker.record_read_ref("get_range", &path, len as u64, Some(range));
+            }
+
+            result
+        })
     }
 }
 
@@ -405,6 +476,10 @@ impl Reader for LocalObjectReader {
 
     /// Returns the file size.
     fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+        Box::pin(async move { checked_usize(self.size_u64().await?) })
+    }
+
+    fn size_u64(&self) -> BoxFuture<'_, object_store::Result<u64>> {
         Box::pin(async move {
             let file = self.file.clone();
             self.size
@@ -415,71 +490,75 @@ impl Reader for LocalObjectReader {
                     let result =
                         join_local_io(tokio::task::spawn_blocking(move || file.metadata())).await;
                     metrics.record(&result, 0);
-                    Ok(result?.len() as usize)
+                    Ok(result?.len())
                 })
                 .await
                 .cloned()
         })
     }
 
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn try_get_range_sync(&self, range: Range<u64>) -> Option<object_store::Result<Bytes>> {
+        let len = match buffer_length(&range) {
+            Ok(len) => len,
+            Err(err) => return Some(Err(err)),
+        };
+        let metrics = self.io_tracker.begin_io("get");
+        let bytes = read_cached(&self.file, range.start, len, &self.nowait_unsupported)?;
+        let result = Ok(bytes);
+        metrics.record(&result, len as u64);
+        self.io_tracker
+            .record_read_ref("get_range", &self.path, len as u64, Some(range));
+        Some(result)
+    }
+
     /// Reads a range of data.
-    #[instrument(level = "debug", skip(self))]
     fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, object_store::Result<Bytes>> {
-        let file = self.file.clone();
-        let io_tracker = self.io_tracker.clone();
-        let path = self.path.clone();
-        let num_bytes = range.len() as u64;
-        let range_u64 = (range.start as u64)..(range.end as u64);
-        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-        let nowait_unsupported = self.nowait_unsupported.clone();
+        self.get_range_u64(range.start as u64..range.end as u64)
+    }
 
-        Box::pin(async move {
-            let metrics = io_tracker.begin_io("get");
-            // Serve cache hits inline to avoid the blocking-pool handoff.
-            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-            let cached = read_cached(&file, &range, &nowait_unsupported);
-            #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
-            let cached = None;
-            let result = match cached {
-                Some(bytes) => Ok(bytes),
-                None => {
-                    join_local_io(tokio::task::spawn_blocking(move || {
-                        let mut buf = BytesMut::with_capacity(range.len());
-                        // Safety: `buf` is set with appropriate capacity above. It is
-                        // written to below and we check all data is initialized at that point.
-                        unsafe { buf.set_len(range.len()) };
-                        #[cfg(unix)]
-                        file.read_exact_at(buf.as_mut(), range.start as u64)?;
-                        #[cfg(windows)]
-                        read_exact_at(file, buf.as_mut(), range.start as u64)?;
+    #[instrument(level = "debug", skip(self))]
+    fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, object_store::Result<Bytes>> {
+        self.get_range_u64_inner(range, true)
+    }
 
-                        Ok(buf.freeze())
-                    }))
-                    .await
-                }
-            };
+    #[instrument(level = "debug", skip(self))]
+    fn get_range_after_sync_miss_u64(
+        &self,
+        range: Range<u64>,
+    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+        self.get_range_u64_inner(range, false)
+    }
 
-            metrics.record(&result, num_bytes);
-            if result.is_ok() {
-                io_tracker.record_read("get_range", path, num_bytes, Some(range_u64));
-            }
-
-            result
-        })
+    #[instrument(level = "debug", skip(self))]
+    fn get_range_with_stats_after_sync_miss_u64(
+        &self,
+        range: Range<u64>,
+        _stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+        self.get_range_u64_inner(range, false)
     }
 
     /// Reads the entire file.
     #[instrument(level = "debug", skip(self))]
     fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
         Box::pin(async move {
-            let mut file = self.file.clone();
+            let file = self.file.clone();
             let io_tracker = self.io_tracker.clone();
             let path = self.path.clone();
 
             let metrics = io_tracker.begin_io("get");
             let result = join_local_io(tokio::task::spawn_blocking(move || {
-                let mut buf = Vec::new();
-                file.read_to_end(buf.as_mut())?;
+                // Read from offset 0 positionally. The file cursor is shared by
+                // every read through this handle (and positional reads move it
+                // on Windows), so `read_to_end` would start wherever an earlier
+                // read left it.
+                let len = usize::try_from(file.metadata()?.len()).map_err(std::io::Error::other)?;
+                let mut buf = vec![0; len];
+                #[cfg(unix)]
+                file.read_exact_at(&mut buf, 0)?;
+                #[cfg(windows)]
+                read_exact_at(file, &mut buf, 0)?;
                 Ok(Bytes::from(buf))
             }))
             .await;
@@ -496,7 +575,7 @@ impl Reader for LocalObjectReader {
 
     fn get_stream(&self) -> BoxFuture<'_, object_store::Result<ByteStream>> {
         Box::pin(async move {
-            let size = self.size().await?;
+            let size = self.size_u64().await?;
             Ok(stream_local_range(
                 self.file.clone(),
                 self.path.clone(),
@@ -511,11 +590,19 @@ impl Reader for LocalObjectReader {
         &self,
         range: Range<usize>,
     ) -> BoxFuture<'_, object_store::Result<ByteStream>> {
+        self.get_range_stream_u64(range.start as u64..range.end as u64)
+    }
+
+    fn get_range_stream_u64(
+        &self,
+        range: Range<u64>,
+    ) -> BoxFuture<'_, object_store::Result<ByteStream>> {
         let file = self.file.clone();
         let path = self.path.clone();
         let io_tracker = self.io_tracker.clone();
         let chunk_size = self.block_size.max(8 * 1024);
         Box::pin(async move {
+            range_length(&range)?;
             Ok(stream_local_range(
                 file, path, io_tracker, range, chunk_size,
             ))
@@ -558,11 +645,11 @@ pub(crate) fn read_exact_at(
 #[async_trait]
 impl Writer for tokio::fs::File {
     async fn tell(&mut self) -> Result<usize> {
-        Ok(self.seek(SeekFrom::Current(0)).await? as usize)
+        Ok(checked_usize(self.seek(SeekFrom::Current(0)).await?)?)
     }
 
     async fn shutdown(&mut self) -> Result<WriteResult> {
-        let size = self.seek(SeekFrom::Current(0)).await? as usize;
+        let size = checked_usize(self.seek(SeekFrom::Current(0)).await?)?;
         tokio::io::AsyncWriteExt::shutdown(self).await?;
         Ok(WriteResult { size, e_tag: None })
     }
@@ -587,15 +674,15 @@ mod tests {
         // Rewrite the open file after creating the future. Even a warm-cache
         // read must observe the bytes present when the future is polled.
         let range = 1000..150_000;
-        let read = reader.get_range(range.clone());
+        let read = reader.get_range_u64(range.start as u64..range.end as u64);
         data[range.start] ^= 0xff;
         std::fs::write(&file_path, &data).unwrap();
         let bytes = read.await.unwrap();
         assert_eq!(bytes[0], data[range.start], "range read ran before polling");
         assert_eq!(bytes.as_ref(), &data[range]);
-        assert!(reader.get_range(1000..1000).await.unwrap().is_empty());
+        assert!(reader.get_range_u64(1000..1000).await.unwrap().is_empty());
 
-        let err = reader.get_range(199_000..300_000).await.unwrap_err();
+        let err = reader.get_range_u64(199_000..300_000).await.unwrap_err();
         let object_store::Error::Generic { store, source } = err else {
             panic!("expected a local filesystem error, got {err:?}");
         };
@@ -606,20 +693,44 @@ mod tests {
         );
     }
 
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[tokio::test]
+    async fn test_get_all_reads_whole_file_on_every_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("data.bin");
+        let data: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&file_path, &data).unwrap();
+        let (store, path) = ObjectStore::from_uri(file_path.to_str().unwrap())
+            .await
+            .unwrap();
+        let reader = store.open(&path).await.unwrap();
+
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), data.as_slice());
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), data.as_slice());
+        assert_eq!(
+            reader.get_range_u64(100..200).await.unwrap().as_ref(),
+            &data[100..200]
+        );
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), data.as_slice());
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn test_get_range_above_4_gib() {
         let file = tempfile::NamedTempFile::new().unwrap();
-        let offset = (1usize << 32) + 17;
+        let offset = (1u64 << 32) + 17;
         file.as_file().write_all_at(b"low", 17).unwrap();
-        file.as_file().write_all_at(b"high", offset as u64).unwrap();
+        file.as_file().write_all_at(b"high", offset).unwrap();
         let (store, path) = ObjectStore::from_uri(file.path().to_str().unwrap())
             .await
             .unwrap();
         let reader = store.open(&path).await.unwrap();
 
         assert_eq!(
-            reader.get_range(offset..offset + 4).await.unwrap().as_ref(),
+            reader
+                .get_range_u64(offset..offset + 4)
+                .await
+                .unwrap()
+                .as_ref(),
             b"high"
         );
     }

@@ -18,8 +18,9 @@ pub struct BlobV2BatchRewritePlan(RuntimeRewritePlan);
 impl BlobV2BatchRewritePlan {
     /// Build a plan from the dataset schema and scanned batch schema.
     ///
-    /// Input must include `_rowaddr`; Struct children must be complete and in
-    /// dataset order. Scan legacy blobs as binary and Blob v2 as descriptors.
+    /// Input must include `_rowaddr`. Structs containing Blob v2 fields must
+    /// include all children. Children are matched by name and retain their input order.
+    /// Scan legacy blobs as binary and Blob v2 as descriptors.
     /// `keep_row_addr` retains `_rowaddr` in the output.
     ///
     /// `preserve_managed` keeps payload references instead of materializing bytes.
@@ -32,6 +33,25 @@ impl BlobV2BatchRewritePlan {
         preserve_managed: bool,
     ) -> Result<Self> {
         RuntimeRewritePlan::try_new(schema, input_schema, keep_row_addr, preserve_managed).map(Self)
+    }
+
+    /// Build a plan converting scanned descriptor batches (with `_rowaddr`) from `source`
+    /// into writer-prepared batches for `target`, rebinding matching managed bases zero-copy.
+    pub fn try_new_for_target(
+        source: &Dataset,
+        target: &Dataset,
+        input_schema: &ArrowSchema,
+        keep_row_addr: bool,
+    ) -> Result<Self> {
+        let source_table = source.table_view().to_table();
+        let target_table = target.table_view().to_table();
+        RuntimeRewritePlan::try_new_for_target(
+            &source_table,
+            &target_table,
+            input_schema,
+            keep_row_addr,
+        )
+        .map(Self)
     }
 
     #[cfg(test)]

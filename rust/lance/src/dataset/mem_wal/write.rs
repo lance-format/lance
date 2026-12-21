@@ -11,12 +11,12 @@
 mod backpressure;
 mod buffer;
 mod config;
-mod handlers;
+pub(super) mod handlers;
 mod replay;
 mod schema;
 pub mod stats;
 pub mod tasks;
-mod writer;
+pub(super) mod writer;
 
 #[cfg(test)]
 mod test_support;
@@ -30,6 +30,7 @@ pub use backpressure::{
     ShardMemory,
 };
 pub use buffer::WriteBatchBuffer;
-pub use config::ShardWriterConfig;
+pub use config::{MAX_WAL_FLUSH_INTERVAL, ShardWriterConfig, WriterOptions};
+pub(super) use schema::WriterSchema;
 pub use stats::{MemTableStats, WalStats, WriteStats, WriteStatsSnapshot};
 pub use writer::{FreezeFence, ShardWriter, WriteResult};

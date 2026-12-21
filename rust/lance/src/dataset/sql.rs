@@ -7,21 +7,32 @@ use crate::dataset::scanner::validate_batch_size;
 use crate::dataset::udtf::{HybridQueryUDTF, hybrid::HybridTableProvider};
 use crate::dataset::utils::to_logical_stream;
 use arrow_array::RecordBatch;
-use datafusion::common::{DataFusionError, ParamValues, TableReference};
+use datafusion::common::{
+    DataFusionError, ParamValues, TableReference,
+    tree_node::{TreeNode, TreeNodeRecursion},
+};
 use datafusion::dataframe::DataFrame;
 use datafusion::datasource::{MemTable, TableProvider, source_as_provider};
 use datafusion::execution::SendableRecordBatchStream;
-use datafusion::logical_expr::{Expr as LogicalExpr, LogicalPlan};
+use datafusion::logical_expr::{
+    Expr as LogicalExpr, LogicalPlan,
+    logical_plan::{Projection, TableScan, TableScanBuilder},
+};
 use datafusion::physical_plan::execute_stream;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::sql::{
     parser::Statement as DFStatement,
-    sqlparser::ast::{Expr, Ident, SelectItem, SetExpr, Statement},
+    planner::{IdentNormalizer, object_name_to_table_reference},
+    sqlparser::ast::{
+        ExcludeSelectItem, Expr, GroupByExpr, Ident, JoinOperator, ObjectName, ObjectNamePart,
+        Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableAlias,
+        TableFactor, TableWithJoins, VisitMut, VisitorMut, WildcardAdditionalOptions,
+    },
 };
 use futures::TryStreamExt;
 use lance_core::{ROW_ADDR, ROW_ID, datatypes::BlobHandling};
 use lance_datafusion::udf::register_functions;
-use std::sync::Arc;
+use std::{convert::Infallible, ops::ControlFlow, sync::Arc};
 
 /// A SQL builder to prepare options for running SQL queries against a Lance dataset.
 #[derive(Clone, Debug)]
@@ -270,8 +281,7 @@ impl SqlQueryBuilder {
         } else {
             SessionContext::new()
         };
-        let row_id = self.with_row_id;
-        let row_addr = self.with_row_addr;
+        let columns = [(self.with_row_id, ROW_ID), (self.with_row_addr, ROW_ADDR)];
         // DataFusion parses a table name as a SQL identifier, lowercasing the unquoted parts, and
         // resolves it to a catalog.schema.table slot. Resolve names the same way here so the
         // duplicate detection below keys on the identifier DataFusion will actually register.
@@ -284,22 +294,36 @@ impl SqlQueryBuilder {
             )
         };
         let dataset_table = resolve(&self.table_name);
-        let mut provider = LanceTableProvider::new(self.dataset.clone(), row_id, row_addr);
-        if let Some(blob_handling) = self.blob_handling {
-            provider = provider.with_blob_handling(blob_handling);
-        }
-        if let Some(batch_size) = self.batch_size {
-            provider = provider.with_batch_size(batch_size);
-        }
-        if let Some(batch_size_bytes) = self.batch_size_bytes {
-            provider = provider.with_batch_size_bytes(batch_size_bytes);
-        }
-        let provider = Arc::new(provider);
-        ctx.register_table(self.table_name.as_str(), provider.clone())?;
+        let make_provider = |row_id, row_addr| {
+            let mut provider = LanceTableProvider::new(self.dataset.clone(), row_id, row_addr);
+            if let Some(blob_handling) = self.blob_handling.clone() {
+                provider = provider.with_blob_handling(blob_handling);
+            }
+            if let Some(batch_size) = self.batch_size {
+                provider = provider.with_batch_size(batch_size);
+            }
+            if let Some(batch_size_bytes) = self.batch_size_bytes {
+                provider = provider.with_batch_size_bytes(batch_size_bytes);
+            }
+            Arc::new(provider)
+        };
+        let register_dataset = |provider: &Arc<LanceTableProvider>| {
+            ctx.register_table(self.table_name.as_str(), provider.clone())?;
+            ctx.register_udtf(
+                "hybrid",
+                Arc::new(HybridQueryUDTF::for_dataset_sql(
+                    dataset_table.clone(),
+                    provider.clone(),
+                )),
+            );
+            Ok::<_, DataFusionError>(())
+        };
+        let data_provider = make_provider(false, false);
+        register_dataset(&data_provider)?;
         // Register the extra tables, keeping the LAST provider for a name registered more than once (registering
         // the same name into the context twice would otherwise error). Iterate in reverse and skip names already
         // registered, so a later duplicate wins.
-        let mut registered = std::collections::HashSet::new();
+        let mut registered = std::collections::HashMap::new();
         for (name, provider) in self.extra_tables.into_iter().rev() {
             if name.trim().is_empty() {
                 return Err(lance_core::Error::invalid_input(format!(
@@ -316,39 +340,93 @@ impl SqlQueryBuilder {
                     self.table_name
                 )));
             }
-            if registered.insert(table_ref) {
+            if let std::collections::hash_map::Entry::Vacant(entry) = registered.entry(table_ref) {
+                let schema = provider.schema();
+                entry.insert(system_name_mask(&columns, |name| {
+                    schema.index_of(name).is_ok()
+                }));
                 ctx.register_table(name, provider)?;
             }
         }
         register_functions(&ctx);
-        ctx.register_udtf(
-            "hybrid",
-            Arc::new(HybridQueryUDTF::for_dataset_sql(
-                dataset_table,
-                provider.clone(),
-            )),
-        );
         let state = ctx.state();
         let dialect = state.config_options().sql_parser.dialect;
-        let statement = state
+        let mut statement = state
             .sql_to_statement(&self.sql, &dialect)
             .map_err(planning_error)?;
-        let mut projected = statement.clone();
-        let columns = [(self.with_row_id, ROW_ID), (self.with_row_addr, ROW_ADDR)];
-        let plan = state
-            .statement_to_plan(statement)
-            .await
-            .map_err(planning_error)?;
-        let plan = if (row_id || row_addr)
-            && safe_to_inject_system_columns(&plan, &columns, &provider)
-            && project_system_columns(&mut projected, &columns)
-        {
-            // Fall back to the original plan when the rewritten statement
-            // fails to plan (e.g. another expression aliased to a system
-            // column name), so the query still runs without the extra columns.
-            state.statement_to_plan(projected).await.unwrap_or(plan)
+        let plan = if self.with_row_id || self.with_row_addr {
+            // DataFusion expands wildcards during planning. If the table already
+            // exposes system fields, they become deduplication keys or set
+            // operation inputs before we can check whether appending them is safe.
+            let base_plan = state.statement_to_plan(statement.clone()).await;
+            match base_plan {
+                Ok(plan) if system_column_scan(&plan, &columns, &data_provider).is_none() => plan,
+                base_plan => {
+                    // Use the system fields for row-preserving queries. Also try
+                    // this schema when the base query cannot plan (e.g. it
+                    // explicitly selects a system field, even in an aggregate).
+                    ctx.deregister_table(self.table_name.as_str())?;
+                    let provider = make_provider(self.with_row_id, self.with_row_addr);
+                    register_dataset(&provider)?;
+                    let state = ctx.state();
+                    protect_implicit_wildcards(
+                        &mut statement,
+                        &columns,
+                        state.config_options().sql_parser.enable_ident_normalization,
+                        |table| {
+                            let resolved = table.clone().resolve(
+                                &catalog_options.default_catalog,
+                                &catalog_options.default_schema,
+                            );
+                            if resolved == dataset_table {
+                                WildcardLineage::implicit(system_name_mask(&columns, |_| true))
+                            } else {
+                                WildcardLineage::ordinary(
+                                    registered.get(&resolved).copied().unwrap_or(u8::MAX),
+                                )
+                            }
+                        },
+                    );
+                    let mut projected = statement.clone();
+                    match state.statement_to_plan(statement).await {
+                        Ok(plan) => {
+                            let system_scan = system_column_scan(&plan, &columns, &provider);
+                            if let Ok(base_plan) = base_plan
+                                && (system_scan.is_none()
+                                    || subquery_projects_system_columns(&plan, &columns))
+                            {
+                                if let Some(system_scan) = system_scan {
+                                    graft_outer_system_columns(
+                                        &base_plan,
+                                        &data_provider,
+                                        system_scan,
+                                        &columns,
+                                    )
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or(base_plan)
+                                } else {
+                                    base_plan
+                                }
+                            } else if system_scan.is_some()
+                                && project_system_columns(&mut projected, &columns)
+                            {
+                                state.statement_to_plan(projected).await.unwrap_or(plan)
+                            } else {
+                                plan
+                            }
+                        }
+                        // For example, an implicit extra field can make a
+                        // derived table's explicit alias list incompatible.
+                        Err(error) => base_plan.or(Err(error)).map_err(planning_error)?,
+                    }
+                }
+            }
         } else {
-            plan
+            state
+                .statement_to_plan(statement)
+                .await
+                .map_err(planning_error)?
         };
         let plan = if let Some(parameters) = self.parameters {
             plan.with_param_values(Arc::unwrap_or_clone(parameters))
@@ -364,8 +442,550 @@ impl SqlQueryBuilder {
     }
 }
 
-/// Returns true when appending the enabled system columns to the query's
-/// top-level SELECT list is provably safe:
+/// An expression subquery's wildcard is expanded against the same provider,
+/// even when its outer query preserves row identity. If any nested projection
+/// produces a system-like name, keep the original scalar plans. The name may
+/// belong to an ordinary relation; in either case it is not a reason to drop
+/// requested system fields from the outer scan.
+fn subquery_projects_system_columns(plan: &LogicalPlan, columns: &[(bool, &str)]) -> bool {
+    let traversal = plan.apply(|node| {
+        node.apply_subqueries(|subquery| {
+            subquery.apply_with_subqueries(|inner| {
+                let has_system_column = matches!(inner, LogicalPlan::Projection(projection)
+                    if projection.expr.iter().any(|expr| matches!(expr, LogicalExpr::Column(column)
+                        if columns.iter().any(|&(enabled, name)| enabled && column.name == name))));
+                Ok(if has_system_column {
+                    TreeNodeRecursion::Stop
+                } else {
+                    TreeNodeRecursion::Continue
+                })
+            })
+        })
+    });
+    !matches!(traversal, Ok(TreeNodeRecursion::Continue))
+}
+
+/// Add metadata along a proven row-preserving spine of the data-only plan.
+/// Reuse its expressions verbatim so scalar subqueries keep their original
+/// datasets, wildcard arity, grouping keys, and results. Reuse the resolved
+/// source from the enriched plan, including any already configured Hybrid query.
+fn graft_outer_system_columns(
+    plan: &LogicalPlan,
+    data_provider: &Arc<LanceTableProvider>,
+    system_scan: &TableScan,
+    columns: &[(bool, &str)],
+) -> datafusion::error::Result<Option<LogicalPlan>> {
+    match plan {
+        LogicalPlan::TableScan(scan) => {
+            let base = source_as_provider(&scan.source)?;
+            let with_system = &system_scan.source;
+            let enriched = source_as_provider(with_system)?;
+            let same_source = if let Some(table) = base.downcast_ref::<LanceTableProvider>() {
+                std::ptr::eq(table, data_provider.as_ref())
+                    && enriched.downcast_ref::<LanceTableProvider>().is_some()
+            } else if let Some(hybrid) = base.downcast_ref::<HybridTableProvider>() {
+                hybrid.reads_from(data_provider)
+                    && enriched.downcast_ref::<HybridTableProvider>().is_some()
+            } else {
+                false
+            };
+            let schema = with_system.schema();
+            // Original projection indices still refer to the same fields.
+            if !same_source
+                || scan.table_name != system_scan.table_name
+                || !schema.fields().starts_with(scan.source.schema().fields())
+            {
+                return Ok(None);
+            }
+            let projection = if let Some(indices) = &scan.projection {
+                let mut indices = indices.clone();
+                for &(enabled, name) in columns {
+                    if enabled {
+                        let index = schema.index_of(name)?;
+                        if !indices.contains(&index) {
+                            indices.push(index);
+                        }
+                    }
+                }
+                Some(indices)
+            } else {
+                None
+            };
+            let scan = TableScanBuilder::new(scan.table_name.clone(), with_system.clone())
+                .with_projection(projection)
+                .with_filters(scan.filters.clone())
+                .with_fetch(scan.fetch)
+                .with_statistics_requests(scan.statistics_requests.clone())
+                .build()?;
+            Ok(Some(LogicalPlan::TableScan(scan)))
+        }
+        LogicalPlan::Projection(project) => {
+            let Some(input) =
+                graft_outer_system_columns(&project.input, data_provider, system_scan, columns)?
+            else {
+                return Ok(None);
+            };
+            let mut expr = project.expr.clone();
+            for &(enabled, name) in columns {
+                if enabled
+                    && !project.schema.has_column_with_unqualified_name(name)
+                    && let Some(field) = input
+                        .schema()
+                        .iter()
+                        .find(|(_, field)| field.name() == name)
+                {
+                    expr.push(LogicalExpr::from(field));
+                }
+            }
+            Ok(Some(LogicalPlan::Projection(Projection::try_new(
+                expr,
+                Arc::new(input),
+            )?)))
+        }
+        LogicalPlan::Filter(_)
+        | LogicalPlan::Sort(_)
+        | LogicalPlan::Limit(_)
+        | LogicalPlan::SubqueryAlias(_) => {
+            let Some(input) =
+                graft_outer_system_columns(plan.inputs()[0], data_provider, system_scan, columns)?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(plan.with_new_exprs(plan.expressions(), vec![input])?))
+        }
+        _ => Ok(None),
+    }
+}
+
+// Only the enabled system names are tracked. 'named' may overestimate the
+// available names; never infer that an ordinary field is synthetic.
+#[derive(Clone, Copy, Default)]
+struct WildcardLineage {
+    named: u8,
+    implicit: u8,
+}
+
+impl WildcardLineage {
+    fn implicit(names: u8) -> Self {
+        Self {
+            named: names,
+            implicit: names,
+        }
+    }
+
+    fn ordinary(names: u8) -> Self {
+        Self {
+            named: names,
+            implicit: 0,
+        }
+    }
+
+    fn combine(self, other: Self) -> Self {
+        Self {
+            named: self.named | other.named,
+            implicit: (self.implicit | other.implicit) & !(self.named & other.named),
+        }
+    }
+}
+
+fn system_name_mask(columns: &[(bool, &str)], present: impl Fn(&str) -> bool) -> u8 {
+    columns
+        .iter()
+        .enumerate()
+        .fold(0, |mask, (index, &(enabled, name))| {
+            mask | (u8::from(enabled && present(name)) << index)
+        })
+}
+
+/// Track which dataset metadata fields a wildcard implicitly projects, not
+/// merely which outputs have system-like names. Keep the fields available for
+/// explicit SQL references. Exclude them only from wildcards that feed
+/// DISTINCT, grouping, set operations, or an expression subquery's output.
+fn protect_implicit_wildcards(
+    statement: &mut DFStatement,
+    columns: &[(bool, &str)],
+    normalize_idents: bool,
+    table_lineage: impl Fn(&TableReference) -> WildcardLineage,
+) {
+    struct Source {
+        qualifier: Option<TableReference>,
+        lineage: WildcardLineage,
+    }
+
+    struct Wildcards<'a, F> {
+        columns: &'a [(bool, &'a str)],
+        normalize_idents: bool,
+        table_lineage: F,
+        ctes: Vec<(String, WildcardLineage)>,
+    }
+
+    struct Expressions<'a, 'b, F> {
+        wildcards: &'a mut Wildcards<'b, F>,
+        // rewrite_query walks the first query and its children with lexical
+        // scope; do not also rewrite those children during the AST visit.
+        depth: usize,
+    }
+
+    impl<F: Fn(&TableReference) -> WildcardLineage> VisitorMut for Expressions<'_, '_, F> {
+        type Break = Infallible;
+
+        fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+            if self.depth == 0 {
+                self.wildcards.rewrite_query(query, true);
+            }
+            self.depth += 1;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<Self::Break> {
+            self.depth -= 1;
+            ControlFlow::Continue(())
+        }
+    }
+
+    impl<F: Fn(&TableReference) -> WildcardLineage> Wildcards<'_, F> {
+        fn rewrite_query(&mut self, query: &mut Query, protect_output: bool) -> WildcardLineage {
+            let previous_ctes = self.ctes.len();
+            if let Some(with) = &mut query.with {
+                // Match DataFusion's declaration order for lexical CTE scope.
+                let normalizer = IdentNormalizer::new(self.normalize_idents);
+                for cte in &mut with.cte_tables {
+                    let alias = normalizer.normalize(cte.alias.name.clone());
+                    let before_definition = self.ctes.len();
+                    if with.recursive {
+                        // Recursive work-table fields are not dataset metadata.
+                        self.ctes
+                            .push((alias.clone(), WildcardLineage::ordinary(u8::MAX)));
+                    }
+                    let lineage = self.rewrite_query(&mut cte.query, false);
+                    self.ctes.truncate(before_definition);
+                    self.ctes
+                        .push((alias, self.alias_lineage(Some(&cte.alias), lineage)));
+                }
+            }
+            let implicit = self.rewrite_set(&mut query.body, protect_output);
+            self.rewrite_expressions(&mut query.order_by);
+            self.rewrite_expressions(&mut query.limit_clause);
+            self.ctes.truncate(previous_ctes);
+            implicit
+        }
+
+        fn rewrite_expressions(&mut self, nodes: &mut impl VisitMut) {
+            let _ = nodes.visit(&mut Expressions {
+                wildcards: self,
+                depth: 0,
+            });
+        }
+
+        fn rewrite_set(&mut self, body: &mut SetExpr, protect_output: bool) -> WildcardLineage {
+            match body {
+                SetExpr::Query(query) => self.rewrite_query(query, protect_output),
+                SetExpr::SetOperation { left, right, .. } => {
+                    let left = self.rewrite_set(left, true);
+                    self.rewrite_set(right, true);
+                    WildcardLineage::ordinary(left.named)
+                }
+                SetExpr::Select(select) => self.rewrite_select(select, protect_output),
+                SetExpr::Values(_) => {
+                    self.rewrite_expressions(body);
+                    WildcardLineage::default()
+                }
+                _ => {
+                    self.rewrite_expressions(body);
+                    WildcardLineage::ordinary(u8::MAX)
+                }
+            }
+        }
+
+        fn rewrite_select(&mut self, select: &mut Select, protect_output: bool) -> WildcardLineage {
+            let protect_output = protect_output
+                || select.distinct.is_some()
+                || !matches!(&select.group_by, GroupByExpr::Expressions(exprs, _) if exprs.is_empty());
+            let mut from = std::mem::take(&mut select.from);
+            let sources: Vec<_> = from
+                .iter_mut()
+                .flat_map(|entry| self.join_sources(entry))
+                .collect();
+            self.rewrite_expressions(select);
+            select.from = from;
+
+            let all_sources = self.combine_sources(&sources);
+            let mut output = WildcardLineage::default();
+            for item in &mut select.projection {
+                let lineage = match item {
+                    SelectItem::Wildcard(options) => {
+                        self.wildcard(options, all_sources, protect_output)
+                    }
+                    SelectItem::QualifiedWildcard(
+                        SelectItemQualifiedWildcardKind::ObjectName(name),
+                        options,
+                    ) => {
+                        let name =
+                            object_name_to_table_reference(name.clone(), self.normalize_idents)
+                                .ok();
+                        let qualified: Vec<_> = sources
+                            .iter()
+                            .filter(|source| {
+                                name.as_ref()
+                                    .zip(source.qualifier.as_ref())
+                                    .is_some_and(|(name, qualifier)| name.resolved_eq(qualifier))
+                            })
+                            .collect();
+                        if let [source] = qualified.as_slice() {
+                            self.wildcard(options, source.lineage, protect_output)
+                        } else {
+                            WildcardLineage::ordinary(u8::MAX)
+                        }
+                    }
+                    item => WildcardLineage::ordinary(self.explicit_item_names(item)),
+                };
+                output = output.combine(lineage);
+            }
+            output
+        }
+
+        fn explicit_item_names(&self, item: &SelectItem) -> u8 {
+            match item {
+                SelectItem::ExprWithAlias { alias, .. } => {
+                    system_name_mask(self.columns, |name| ident_matches(alias, name))
+                }
+                SelectItem::UnnamedExpr(expr) => self.expression_names(expr),
+                _ => u8::MAX,
+            }
+        }
+
+        fn expression_names(&self, expr: &Expr) -> u8 {
+            use datafusion::sql::sqlparser::ast::UnaryOperator;
+
+            match expr {
+                Expr::Identifier(ident) => {
+                    system_name_mask(self.columns, |name| ident_matches(ident, name))
+                }
+                Expr::CompoundIdentifier(idents) => system_name_mask(self.columns, |name| {
+                    idents
+                        .last()
+                        .is_some_and(|ident| ident_matches(ident, name))
+                }),
+                // DataFusion retains the input name for casts and unary +.
+                Expr::Nested(expr)
+                | Expr::Cast { expr, .. }
+                | Expr::UnaryOp {
+                    op: UnaryOperator::Plus,
+                    expr,
+                } => self.expression_names(expr),
+                Expr::Subquery(query) => self.scalar_output_names(&query.body),
+                // UNNEST can expose its struct's field names rather than an
+                // ordinary function-expression name.
+                Expr::Function(function)
+                    if function.name.to_string().eq_ignore_ascii_case("unnest") =>
+                {
+                    u8::MAX
+                }
+                // Other unnamed outputs use the name of the whole expression,
+                // e.g. abs(id) or Int64(42), not a bare input column name.
+                _ => 0,
+            }
+        }
+
+        fn scalar_output_names(&self, body: &SetExpr) -> u8 {
+            match body {
+                SetExpr::Select(select) => match select.projection.as_slice() {
+                    [item] => self.explicit_item_names(item),
+                    _ => u8::MAX,
+                },
+                SetExpr::Query(query) => self.scalar_output_names(&query.body),
+                SetExpr::SetOperation { left, .. } => self.scalar_output_names(left),
+                SetExpr::Values(_) => 0,
+                _ => u8::MAX,
+            }
+        }
+
+        fn combine_sources(&self, sources: &[Source]) -> WildcardLineage {
+            sources
+                .iter()
+                .fold(WildcardLineage::default(), |output, source| {
+                    output.combine(source.lineage)
+                })
+        }
+
+        fn join_sources(&mut self, entry: &mut TableWithJoins) -> Vec<Source> {
+            let mut left = self.source(&mut entry.relation);
+            for join in &mut entry.joins {
+                let right = self.source(&mut join.relation);
+                self.rewrite_expressions(&mut join.join_operator);
+                // These joins expose only one side. Do not use a system
+                // column that exists solely on a non-output input.
+                match join.join_operator {
+                    JoinOperator::LeftSemi(_) | JoinOperator::LeftAnti(_) => {}
+                    JoinOperator::RightSemi(_) | JoinOperator::RightAnti(_) => left = right,
+                    _ => left.extend(right),
+                }
+            }
+            left
+        }
+
+        fn source(&mut self, relation: &mut TableFactor) -> Vec<Source> {
+            let source = match relation {
+                TableFactor::Table {
+                    name,
+                    alias,
+                    args: None,
+                    ..
+                } => {
+                    let qualifier =
+                        object_name_to_table_reference(name.clone(), self.normalize_idents).ok();
+                    let lineage =
+                        qualifier
+                            .as_ref()
+                            .map_or(WildcardLineage::ordinary(u8::MAX), |table| {
+                                let name = table.to_string();
+                                if let Some((_, lineage)) =
+                                    self.ctes.iter().rev().find(|(cte, _)| *cte == name)
+                                {
+                                    *lineage
+                                } else {
+                                    (self.table_lineage)(table)
+                                }
+                            });
+                    self.aliased_source(qualifier, alias.as_ref(), lineage)
+                }
+                TableFactor::Derived {
+                    subquery, alias, ..
+                } => {
+                    let lineage = self.rewrite_query(subquery, false);
+                    self.aliased_source(None, alias.as_ref(), lineage)
+                }
+                TableFactor::NestedJoin {
+                    table_with_joins,
+                    alias,
+                } => {
+                    let sources = self.join_sources(table_with_joins);
+                    if let Some(alias) = alias {
+                        self.aliased_source(None, Some(alias), self.combine_sources(&sources))
+                    } else {
+                        return sources;
+                    }
+                }
+                _ => {
+                    self.rewrite_expressions(relation);
+                    Source {
+                        qualifier: None,
+                        lineage: WildcardLineage::ordinary(u8::MAX),
+                    }
+                }
+            };
+            vec![source]
+        }
+
+        fn alias_lineage(
+            &self,
+            alias: Option<&TableAlias>,
+            lineage: WildcardLineage,
+        ) -> WildcardLineage {
+            match alias {
+                // DataFusion requires aliases for every field when a column list is present.
+                Some(alias) if !alias.columns.is_empty() => {
+                    WildcardLineage::ordinary(system_name_mask(self.columns, |name| {
+                        alias
+                            .columns
+                            .iter()
+                            .any(|column| ident_matches(&column.name, name))
+                    }))
+                }
+                _ => lineage,
+            }
+        }
+
+        fn aliased_source(
+            &self,
+            qualifier: Option<TableReference>,
+            alias: Option<&TableAlias>,
+            lineage: WildcardLineage,
+        ) -> Source {
+            let qualifier = alias
+                .map(|alias| {
+                    TableReference::bare(
+                        IdentNormalizer::new(self.normalize_idents).normalize(alias.name.clone()),
+                    )
+                })
+                .or(qualifier);
+            Source {
+                qualifier,
+                lineage: self.alias_lineage(alias, lineage),
+            }
+        }
+
+        fn wildcard(
+            &self,
+            options: &mut WildcardAdditionalOptions,
+            lineage: WildcardLineage,
+            protect_output: bool,
+        ) -> WildcardLineage {
+            if lineage.named == 0 {
+                return lineage;
+            }
+            let mut excluded = match options.opt_exclude.take() {
+                None => Vec::new(),
+                Some(ExcludeSelectItem::Single(name)) => vec![name],
+                Some(ExcludeSelectItem::Multiple(names)) => names,
+            };
+            let mut output = lineage;
+            for (index, &(_, name)) in self.columns.iter().enumerate() {
+                let bit = 1 << index;
+                let explicitly_excluded = excluded.iter().any(|object| {
+                    matches!(object.0.as_slice(), [part] if part.as_ident()
+                        .is_some_and(|ident| ident_matches(ident, name)))
+                }) || options.opt_except.as_ref().is_some_and(|except| {
+                    std::iter::once(&except.first_element)
+                        .chain(&except.additional_elements)
+                        .any(|ident| ident_matches(ident, name))
+                });
+                if explicitly_excluded {
+                    output.named &= !bit;
+                    output.implicit &= !bit;
+                    continue;
+                }
+                // Replacements are explicit outputs. Bare-star pruning only
+                // removes names proven unique across the inputs by combine().
+                if options.opt_replace.as_ref().is_some_and(|replace| {
+                    replace
+                        .items
+                        .iter()
+                        .any(|item| item.column_name.value == name)
+                }) {
+                    output.implicit &= !bit;
+                    continue;
+                }
+                if protect_output && lineage.implicit & bit != 0 {
+                    excluded.push(ObjectName(vec![ObjectNamePart::Identifier(Ident::new(
+                        name,
+                    ))]));
+                    output.named &= !bit;
+                    output.implicit &= !bit;
+                }
+            }
+            if !excluded.is_empty() {
+                options.opt_exclude = Some(ExcludeSelectItem::Multiple(excluded));
+            }
+            output
+        }
+    }
+
+    if let DFStatement::Statement(statement) = statement
+        && let Statement::Query(query) = statement.as_mut()
+    {
+        Wildcards {
+            columns,
+            normalize_idents,
+            table_lineage,
+            ctes: Vec::new(),
+        }
+        .rewrite_query(query, false);
+    }
+}
+
+/// Returns the source scan when appending the enabled system columns to the
+/// query's top-level SELECT list is provably safe:
 ///
 /// 1. Row identity: every output row maps to exactly one scanned source row
 ///    (whitelist of row-preserving operators; aggregates, DISTINCT, joins,
@@ -376,20 +996,22 @@ impl SqlQueryBuilder {
 ///    the injected identifiers can only bind to the real scan columns.
 /// 3. Table identity: the scan reads the selected dataset directly or through
 ///    its hybrid function. Other registered tables may use system-like names.
-fn safe_to_inject_system_columns(
-    plan: &LogicalPlan,
+fn system_column_scan<'a>(
+    plan: &'a LogicalPlan,
     columns: &[(bool, &str)],
     dataset_table: &Arc<LanceTableProvider>,
-) -> bool {
+) -> Option<&'a TableScan> {
     match plan {
-        LogicalPlan::TableScan(scan) => source_as_provider(&scan.source).is_ok_and(|source| {
-            source
+        LogicalPlan::TableScan(scan) => {
+            let source = source_as_provider(&scan.source).ok()?;
+            (source
                 .downcast_ref::<LanceTableProvider>()
                 .is_some_and(|table| std::ptr::eq(table, dataset_table.as_ref()))
                 || source
                     .downcast_ref::<HybridTableProvider>()
-                    .is_some_and(|hybrid| hybrid.reads_from(dataset_table))
-        }),
+                    .is_some_and(|hybrid| hybrid.reads_from(dataset_table)))
+            .then_some(scan)
+        }
         LogicalPlan::Projection(projection) => {
             let shadows_system_column = projection
                 .schema
@@ -408,17 +1030,19 @@ fn safe_to_inject_system_columns(
                     }
                     !matches!(expr, LogicalExpr::Column(column) if &column.name == field.name())
                 });
-            !shadows_system_column
-                && safe_to_inject_system_columns(&projection.input, columns, dataset_table)
+            if shadows_system_column {
+                None
+            } else {
+                system_column_scan(&projection.input, columns, dataset_table)
+            }
         }
         LogicalPlan::Filter(_)
         | LogicalPlan::Sort(_)
         | LogicalPlan::Limit(_)
-        | LogicalPlan::SubqueryAlias(_) => plan
-            .inputs()
-            .iter()
-            .all(|input| safe_to_inject_system_columns(input, columns, dataset_table)),
-        _ => false,
+        | LogicalPlan::SubqueryAlias(_) => {
+            system_column_scan(plan.inputs()[0], columns, dataset_table)
+        }
+        _ => None,
     }
 }
 
@@ -427,7 +1051,7 @@ fn safe_to_inject_system_columns(
 /// Returns true if the statement was modified.
 ///
 /// Only rewrites top-level `SELECT` statements; the caller must separately
-/// verify that the injection is safe (see [`safe_to_inject_system_columns`])
+/// verify that the injection is safe (see [`system_column_scan`])
 /// before planning the rewritten statement.
 fn project_system_columns(statement: &mut DFStatement, columns: &[(bool, &str)]) -> bool {
     let DFStatement::Statement(statement) = statement else {
@@ -534,6 +1158,7 @@ impl SqlQuery {
             .create_physical_plan()
             .await
             .map_err(planning_error)?;
+        let plan = crate::io::exec::export_blob_descriptors(plan)?;
         let exec_node = execute_stream(plan, task_ctx).map_err(lance_core::Error::from)?;
         Ok(to_logical_stream(exec_node))
     }
@@ -740,6 +1365,11 @@ mod tests {
         vec![1, 0]
     )]
     #[case::wildcard("SELECT * FROM dataset", vec!["x", "_rowid", "_rowaddr"], vec![0, 1])]
+    #[case::qualified_wildcard(
+        "SELECT t.* FROM dataset t ORDER BY x",
+        vec!["x", "_rowid", "_rowaddr"],
+        vec![0, 1]
+    )]
     #[case::already_projected(
         "SELECT x, _rowid, _rowaddr FROM dataset",
         vec!["x", "_rowid", "_rowaddr"],
@@ -861,6 +1491,1009 @@ mod tests {
             .unwrap();
 
         pretty_assertions::assert_eq!(with_system_columns, baseline);
+    }
+
+    #[rstest]
+    #[case::distinct("SELECT DISTINCT * FROM dataset ORDER BY id", vec![1, 2])]
+    #[case::qualified_distinct("SELECT DISTINCT t.* FROM dataset t ORDER BY id", vec![1, 2])]
+    #[case::distinct_in_cte(
+        "WITH d AS (SELECT DISTINCT * FROM dataset) SELECT * FROM d ORDER BY id",
+        vec![1, 2]
+    )]
+    #[case::union("SELECT * FROM dataset UNION SELECT * FROM dataset ORDER BY id", vec![1, 2])]
+    #[case::mixed_union("SELECT * FROM dataset UNION SELECT id FROM dataset ORDER BY id", vec![1, 2])]
+    #[case::union_all(
+        "SELECT * FROM dataset UNION ALL SELECT id FROM dataset ORDER BY id",
+        vec![1, 1, 1, 1, 2, 2]
+    )]
+    #[case::intersect(
+        "SELECT * FROM dataset INTERSECT SELECT id FROM dataset ORDER BY id",
+        vec![1, 2]
+    )]
+    #[case::except(
+        "SELECT * FROM dataset EXCEPT SELECT id FROM dataset WHERE id = 1 ORDER BY id",
+        vec![2]
+    )]
+    #[case::group_by_all("SELECT * FROM dataset GROUP BY ALL ORDER BY id", vec![1, 2])]
+    #[tokio::test]
+    async fn test_sql_system_metadata_does_not_change_wildcard_results(
+        #[case] sql: &str,
+        #[case] expected: Vec<i32>,
+        #[values((true, false), (false, true), (true, true))] flags: (bool, bool),
+    ) {
+        let batch = ids_batch(vec![1, 1, 2]);
+        let ds = Dataset::write(
+            arrow_array::RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        let result = ds
+            .sql(sql)
+            .with_row_id(flags.0)
+            .with_row_addr(flags.1)
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        assert!(
+            result
+                .iter()
+                .all(|batch| batch.schema().field_names() == ["id"])
+        );
+        assert_eq!(collect_ids(&result), expected);
+    }
+
+    #[rstest]
+    #[case::filtered_distinct(
+        "SELECT DISTINCT * FROM dataset WHERE _rowid < 3 ORDER BY id",
+        "SELECT DISTINCT id FROM dataset WHERE _rowid < 3 ORDER BY id"
+    )]
+    #[case::qualified_filtered_distinct(
+        "SELECT DISTINCT t.* FROM dataset t WHERE t._rowaddr < 3 ORDER BY id",
+        "SELECT DISTINCT id FROM dataset t WHERE t._rowaddr < 3 ORDER BY id"
+    )]
+    #[case::filtered_union(
+        "SELECT * FROM dataset WHERE _rowid < 3 UNION SELECT id FROM dataset ORDER BY id",
+        "SELECT id FROM dataset WHERE _rowid < 3 UNION SELECT id FROM dataset ORDER BY id"
+    )]
+    #[case::filtered_distinct_in_cte(
+        "WITH d AS (SELECT DISTINCT * FROM dataset WHERE _rowid < 3) SELECT * FROM d ORDER BY id",
+        "WITH d AS (SELECT DISTINCT id FROM dataset WHERE _rowid < 3) SELECT * FROM d ORDER BY id"
+    )]
+    #[tokio::test]
+    async fn test_sql_explicit_metadata_filter_does_not_expand_wildcard(
+        #[case] wildcard: &str,
+        #[case] explicit: &str,
+    ) {
+        let batch = ids_batch(vec![1, 1, 2, 3]);
+        let input = arrow_array::RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let ds = Dataset::write(input, "memory://", None).await.unwrap();
+        for sql in [wildcard, explicit] {
+            let result = ds
+                .sql(sql)
+                .with_row_id(true)
+                .with_row_addr(true)
+                .build()
+                .await
+                .unwrap()
+                .into_batch_records()
+                .await
+                .unwrap();
+            assert!(
+                result
+                    .iter()
+                    .all(|batch| batch.schema().field_names() == ["id"])
+            );
+            let expected = if sql.contains("UNION") {
+                vec![1, 2, 3]
+            } else {
+                vec![1, 2]
+            };
+            assert_eq!(collect_ids(&result), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_sql_metadata_does_not_change_scalar_subquery_result() {
+        let batch = ids_batch(vec![1, 1, 2]);
+        let input = arrow_array::RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let ds = Dataset::write(input, "memory://", None).await.unwrap();
+        let result = ds
+            .sql("SELECT id, (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM dataset)) AS n FROM dataset ORDER BY id LIMIT 1")
+            .with_row_id(true)
+            .with_row_addr(true)
+            .build().await.unwrap()
+            .into_batch_records().await.unwrap();
+        assert_eq!(
+            result[0].schema().field_names(),
+            ["id", "n", "_rowid", "_rowaddr"]
+        );
+        assert_eq!(result[0]["n"].as_primitive::<Int64Type>().value(0), 2);
+    }
+
+    #[rstest]
+    #[case::replace(
+        "SELECT DISTINCT * REPLACE (id + 10 AS id) FROM dataset WHERE _rowid < 3 ORDER BY id",
+        vec![11, 12]
+    )]
+    #[case::qualified_replace_and_exclude(
+        "SELECT DISTINCT t.* EXCLUDE (_rowaddr) REPLACE (t.id + 10 AS id) FROM dataset t WHERE t._rowid < 3 ORDER BY id",
+        vec![11, 12]
+    )]
+    #[case::replacement_uses_a_metadata_field(
+        "SELECT DISTINCT * REPLACE (_rowid % 2 AS id) FROM dataset WHERE _rowaddr < 3 ORDER BY id",
+        vec![0, 1]
+    )]
+    #[case::explicit_exclusion_wins_over_replacement(
+        "SELECT DISTINCT * EXCLUDE (_rowid) REPLACE (42 AS _rowid) FROM dataset WHERE _rowid < 3 ORDER BY id",
+        vec![1, 2]
+    )]
+    #[case::derived_table(
+        "SELECT * FROM (SELECT DISTINCT * FROM dataset WHERE _rowid < 3) d ORDER BY id",
+        vec![1, 2]
+    )]
+    #[case::nonrecursive_cte_definition_reads_dataset(
+        "WITH dataset AS (SELECT DISTINCT * FROM dataset WHERE _rowid < 3) SELECT * FROM dataset ORDER BY id",
+        vec![1, 2]
+    )]
+    #[case::nested_set_operands(
+        "SELECT * FROM ((SELECT * FROM dataset WHERE _rowid < 3) UNION (SELECT id FROM dataset)) d ORDER BY id",
+        vec![1, 2, 3]
+    )]
+    #[case::filter_subquery(
+        "SELECT id FROM dataset WHERE id IN (SELECT DISTINCT * FROM dataset WHERE _rowid < 3) ORDER BY id",
+        vec![1, 1, 2]
+    )]
+    #[tokio::test]
+    async fn test_sql_metadata_review_wildcards(#[case] sql: &str, #[case] expected: Vec<i32>) {
+        let batch = ids_batch(vec![1, 1, 2, 3]);
+        let input = arrow_array::RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let ds = Dataset::write(input, "memory://", None).await.unwrap();
+        let result = ds
+            .sql(sql)
+            .with_row_id(true)
+            .with_row_addr(true)
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        let schema = result[0].schema();
+        let fields = schema.field_names();
+        if sql.contains(" IN ") {
+            // An outer data projection can safely append its own metadata.
+            assert_eq!(fields, ["id", "_rowid", "_rowaddr"]);
+        } else {
+            assert_eq!(fields, ["id"]);
+        }
+        let actual: Vec<i32> = result
+            .iter()
+            .flat_map(|batch| {
+                arrow_cast::cast(&batch["id"], &DataType::Int32)
+                    .unwrap()
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
+    async fn test_sql_metadata_review_explicit_replacement_target() {
+        let batch = ids_batch(vec![1, 1, 2, 3]);
+        let input = arrow_array::RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let ds = Dataset::write(input, "memory://", None).await.unwrap();
+        let result = ds
+            .sql("SELECT DISTINCT * REPLACE (42 AS _rowid) FROM dataset WHERE _rowid < 3 ORDER BY id")
+            .with_row_id(true).with_row_addr(true).build().await.unwrap()
+            .into_batch_records().await.unwrap();
+        assert_eq!(result[0].schema().field_names(), ["id", "_rowid"]);
+        assert_eq!(collect_ids(&result), [1, 2]);
+        assert!(result.iter().all(|batch| {
+            batch["_rowid"]
+                .as_primitive::<Int64Type>()
+                .values()
+                .iter()
+                .all(|id| *id == 42)
+        }));
+    }
+
+    #[tokio::test]
+    async fn test_sql_metadata_review_scalar_subquery_and_cte_provenance() {
+        let batch = ids_batch(vec![1, 1, 2, 3]);
+        let input = arrow_array::RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let ds = Dataset::write(input, "memory://", None).await.unwrap();
+        let result = ds.sql(
+            "WITH dataset(id, _rowid, _rowaddr) AS (VALUES (1, 0, 10), (1, 1, 11)) \
+             SELECT (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM dataset) AS cte_rows) AS cte_count, \
+                    (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM datafusion.public.dataset WHERE _rowid < 3) AS base_rows) AS base_count",
+        ).with_row_id(true).with_row_addr(true).build().await.unwrap()
+         .into_batch_records().await.unwrap();
+        assert_eq!(
+            result[0]["cte_count"].as_primitive::<Int64Type>().value(0),
+            2
+        );
+        assert_eq!(
+            result[0]["base_count"].as_primitive::<Int64Type>().value(0),
+            2
+        );
+    }
+
+    async fn provenance_dataset(ids: Vec<i32>) -> Dataset {
+        let batch = ids_batch(ids);
+        let schema = batch.schema();
+        let input = arrow_array::RecordBatchIterator::new([Ok(batch)], schema);
+        Dataset::write(input, "memory://", None).await.unwrap()
+    }
+
+    #[rstest]
+    #[case::derived_distinct(
+        "SELECT DISTINCT * FROM (SELECT * FROM dataset WHERE {filter}) d ORDER BY id"
+    )]
+    #[case::nested_qualified(
+        "SELECT DISTINCT q.* FROM (SELECT d.* FROM (SELECT * FROM dataset WHERE {filter}) d) q ORDER BY id"
+    )]
+    #[case::derived_set(
+        "SELECT * FROM (SELECT * FROM dataset WHERE {filter}) d UNION SELECT id FROM dataset WHERE id < 3 ORDER BY id"
+    )]
+    #[case::cte_projection_lineage(
+        "WITH a AS (SELECT * FROM dataset WHERE {filter}), b AS (SELECT a.* FROM a) SELECT DISTINCT * FROM b ORDER BY id"
+    )]
+    #[case::derived_union_all(
+        "SELECT * FROM (SELECT * FROM dataset WHERE {filter}) d UNION ALL SELECT id FROM dataset WHERE id < 3 ORDER BY id"
+    )]
+    #[case::derived_intersect(
+        "SELECT * FROM (SELECT * FROM dataset WHERE {filter}) d INTERSECT SELECT id FROM dataset WHERE id < 3 ORDER BY id"
+    )]
+    #[case::derived_except(
+        "SELECT * FROM (SELECT * FROM dataset WHERE {filter}) d EXCEPT SELECT id FROM dataset WHERE id = 3 ORDER BY id"
+    )]
+    #[case::derived_group_by_all(
+        "SELECT * FROM (SELECT * FROM dataset WHERE {filter}) d GROUP BY ALL ORDER BY id"
+    )]
+    #[tokio::test]
+    async fn test_sql_provenance_review_derived_wildcards(
+        #[case] sql: &str,
+        #[values((false, false), (true, false), (false, true), (true, true))] flags: (bool, bool),
+    ) {
+        let ds = provenance_dataset(vec![1, 1, 2, 3]).await;
+        let filter = match flags {
+            (false, false) => "id <= 2",
+            (true, false) => "_rowid < 3",
+            (false, true) => "_rowaddr < 3",
+            (true, true) => "_rowid < 3 AND _rowaddr < 3",
+        };
+        let query = sql.replace("{filter}", filter);
+        let result = ds
+            .sql(&query)
+            .with_row_id(flags.0)
+            .with_row_addr(flags.1)
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        let expected: &[i32] = if sql.contains("UNION ALL") {
+            &[1, 1, 1, 1, 2, 2]
+        } else {
+            &[1, 2]
+        };
+        assert_eq!(collect_ids(&result), expected);
+        assert_eq!(result[0].schema().field_names(), ["id"]);
+    }
+
+    #[rstest]
+    #[case::explicit_outer(
+        "SELECT DISTINCT *, d._rowid AS chosen FROM (SELECT * FROM dataset WHERE _rowid < 3) d ORDER BY chosen",
+        "_rowid",
+        "chosen"
+    )]
+    #[case::explicit_inner(
+        "SELECT DISTINCT * FROM (SELECT id, _rowid FROM dataset WHERE _rowid < 3) d ORDER BY _rowid",
+        "_rowid",
+        "_rowid"
+    )]
+    #[case::explicit_inner_alias(
+        "SELECT DISTINCT * FROM (SELECT id, _rowaddr AS chosen FROM dataset WHERE _rowaddr < 3) d ORDER BY chosen",
+        "_rowaddr",
+        "chosen"
+    )]
+    #[tokio::test]
+    async fn test_sql_provenance_review_explicit_derived_columns(
+        #[case] sql: &str,
+        #[case] source: &str,
+        #[case] output: &str,
+    ) {
+        let ds = provenance_dataset(vec![1, 1, 2, 3]).await;
+        let result = ds
+            .sql(sql)
+            .with_row_id(source == "_rowid")
+            .with_row_addr(true)
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        assert_eq!(collect_ids(&result), [1, 1, 2]);
+        assert_eq!(result[0].schema().field_names(), ["id", output]);
+        assert_eq!(
+            result[0][output]
+                .as_primitive::<UInt64Type>()
+                .values()
+                .as_ref(),
+            &[0, 1, 2]
+        );
+    }
+
+    #[rstest]
+    #[case::dataset(
+        "SELECT x.id, (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM dataset) d) AS n FROM dataset x ORDER BY x.id LIMIT 1",
+        3
+    )]
+    #[case::ordinary_cte(
+        "WITH same_name(id, _rowid, _rowaddr) AS (VALUES (7, 1, 91), (7, 2, 92)) SELECT x.id, (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM same_name) d) AS n FROM dataset x ORDER BY x.id LIMIT 1",
+        2
+    )]
+    #[case::ordinary_extra(
+        "SELECT x.id, (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM same_name) d) AS n FROM dataset x ORDER BY x.id LIMIT 1",
+        2
+    )]
+    #[tokio::test]
+    async fn test_sql_provenance_review_scalar_outer_metadata(
+        #[case] sql: &str,
+        #[case] expected: i64,
+    ) {
+        let ds = provenance_dataset(vec![1, 1, 2, 3]).await;
+        let mut query = ds.sql(sql).with_row_id(true).with_row_addr(true);
+        if !sql.starts_with("WITH") && sql.contains("same_name") {
+            let batch = RecordBatch::try_from_iter([
+                (
+                    "id",
+                    Arc::new(Int32Array::from(vec![7, 7])) as arrow_array::ArrayRef,
+                ),
+                (
+                    "_rowid",
+                    Arc::new(Int32Array::from(vec![1, 2])) as arrow_array::ArrayRef,
+                ),
+                (
+                    "_rowaddr",
+                    Arc::new(Int32Array::from(vec![91, 92])) as arrow_array::ArrayRef,
+                ),
+            ])
+            .unwrap();
+            query = query.register_arrow("same_name", vec![batch]).unwrap();
+        }
+        let result = query
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        assert_eq!(
+            result[0].schema().field_names(),
+            ["id", "n", "_rowid", "_rowaddr"]
+        );
+        assert_eq!(result[0]["id"].as_primitive::<Int32Type>().value(0), 1);
+        assert_eq!(
+            result[0]["n"].as_primitive::<Int64Type>().value(0),
+            expected
+        );
+        for name in [ROW_ID, ROW_ADDR] {
+            assert!(result[0][name].as_primitive::<UInt64Type>().value(0) < 2);
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_sql_provenance_review_row_preserving_derived_wildcard(
+        #[values((false, false), (true, false), (false, true), (true, true))] flags: (bool, bool),
+    ) {
+        let ds = provenance_dataset(vec![1, 1, 2, 3]).await;
+        let filter = match flags {
+            (false, false) => "id < 3",
+            (true, false) => "_rowid < 3",
+            (false, true) => "_rowaddr < 3",
+            (true, true) => "_rowid < 3 AND _rowaddr < 3",
+        };
+        let result = ds
+            .sql(&format!(
+                "SELECT d.* FROM (SELECT * FROM dataset WHERE {filter}) d ORDER BY id"
+            ))
+            .with_row_id(flags.0)
+            .with_row_addr(flags.1)
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        assert_eq!(collect_ids(&result), [1, 1, 2]);
+        let mut fields = vec!["id"];
+        for (enabled, name) in [(flags.0, ROW_ID), (flags.1, ROW_ADDR)] {
+            if enabled {
+                fields.push(name);
+                let mut values: Vec<_> = result
+                    .iter()
+                    .flat_map(|batch| batch[name].as_primitive::<UInt64Type>().values().to_vec())
+                    .collect();
+                values.sort_unstable();
+                assert_eq!(values, [0, 1, 2]);
+            }
+        }
+        assert_eq!(result[0].schema().field_names(), fields);
+    }
+
+    #[tokio::test]
+    async fn test_sql_provenance_review_derived_replace_exclude() {
+        let ds = provenance_dataset(vec![1, 1, 2, 3]).await;
+        let result = ds
+            .sql(
+                "SELECT DISTINCT d.* REPLACE (CAST(id + 10 AS INT) AS id) FROM \
+             (SELECT * EXCLUDE (_rowaddr) REPLACE (42 AS _rowid) FROM dataset WHERE _rowid < 3) d \
+             ORDER BY id",
+            )
+            .with_row_id(true)
+            .with_row_addr(true)
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        assert_eq!(result[0].schema().field_names(), ["id", "_rowid"]);
+        assert_eq!(collect_ids(&result), [11, 12]);
+        assert_eq!(
+            result[0]["_rowid"]
+                .as_primitive::<Int64Type>()
+                .values()
+                .as_ref(),
+            &[42, 42]
+        );
+    }
+
+    #[rstest]
+    #[case::using("JOIN ordinary o USING(id)")]
+    #[case::natural("NATURAL JOIN ordinary o")]
+    #[tokio::test]
+    async fn test_sql_provenance_review_scalar_join_count_keeps_outer_metadata(
+        #[case] join: &str,
+        #[values((false, false), (true, false), (false, true), (true, true))] flags: (bool, bool),
+    ) {
+        let ds = provenance_dataset(vec![1, 1, 2, 3]).await;
+        let ordinary = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int32Array::from(vec![1, 2])) as arrow_array::ArrayRef,
+            ),
+            (
+                "payload",
+                Arc::new(Int32Array::from(vec![91, 92])) as arrow_array::ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let result = ds
+            .sql(&format!(
+                "SELECT x.id, (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM dataset d {join}) j) n \
+            FROM dataset x ORDER BY x.id LIMIT 1"
+            ))
+            .with_row_id(flags.0)
+            .with_row_addr(flags.1)
+            .register_arrow("ordinary", vec![ordinary])
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        let mut fields = vec!["id", "n"];
+        for (enabled, name) in [(flags.0, ROW_ID), (flags.1, ROW_ADDR)] {
+            if enabled {
+                fields.push(name);
+                assert!(result[0][name].as_primitive::<UInt64Type>().value(0) < 2);
+            }
+        }
+        assert_eq!(result[0].schema().field_names(), fields);
+        assert_eq!(result[0]["id"].as_primitive::<Int32Type>().value(0), 1);
+        assert_eq!(result[0]["n"].as_primitive::<Int64Type>().value(0), 2);
+    }
+
+    #[tokio::test]
+    async fn test_sql_provenance_review_safe_scalar_keeps_wildcard_order() {
+        let ds = provenance_dataset(vec![1, 1, 2]).await;
+        let result = ds
+            .sql("SELECT x.*, (SELECT 42) AS n FROM dataset x ORDER BY id LIMIT 1")
+            .with_row_id(true)
+            .with_row_addr(true)
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        assert_eq!(
+            result[0].schema().field_names(),
+            ["id", "_rowid", "_rowaddr", "n"]
+        );
+        assert_eq!(result[0]["id"].as_primitive::<Int32Type>().value(0), 1);
+        assert_eq!(result[0]["n"].as_primitive::<Int64Type>().value(0), 42);
+    }
+
+    const HYBRID_SCALAR_INPUT: &str = r#"hybrid(
+        'dataset', '{"column":"vec","q":[0,0]}',
+        '{"match":{"column":"body","terms":"lake"}}',
+        '{"vector_candidates":3,"fts_candidates":3,"limit":4}')"#;
+
+    async fn hybrid_scalar_dataset() -> Dataset {
+        use crate::index::DatasetIndexExt;
+        use arrow_array::{ArrayRef, FixedSizeListArray, types::Float32Type};
+        use lance_index::{IndexType, scalar::InvertedIndexParams};
+
+        let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            [0.0, 1.0, 1.0, 3.0, 8.0].map(|value| Some([Some(value), Some(0.0)])),
+            2,
+        );
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int32Array::from(vec![0, 1, 1, 2, 3])) as ArrayRef,
+            ),
+            (
+                "body",
+                Arc::new(StringArray::from(vec![
+                    "quiet",
+                    "lake",
+                    "lake",
+                    "lake lake",
+                    "other",
+                ])) as ArrayRef,
+            ),
+            ("vec", Arc::new(vectors) as ArrayRef),
+        ])
+        .unwrap();
+        let schema = batch.schema();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index(
+                &["body"],
+                IndexType::Inverted,
+                None,
+                &InvertedIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        dataset
+    }
+
+    async fn hybrid_scalar_result(
+        dataset: &Dataset,
+        sql: &str,
+        flags: (bool, bool),
+    ) -> RecordBatch {
+        let batches = dataset
+            .sql(sql)
+            .with_row_id(flags.0)
+            .with_row_addr(flags.1)
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap()
+    }
+
+    #[rstest]
+    #[case::ordinary_same_name("SELECT DISTINCT * FROM ordinary")]
+    #[case::nested_using("SELECT DISTINCT * FROM dataset d JOIN ordinary_ids o USING(id)")]
+    #[tokio::test]
+    async fn test_sql_hybrid_scalar_outer_metadata(
+        #[case] distinct: &str,
+        #[values((false, false), (true, false), (false, true), (true, true))] flags: (bool, bool),
+    ) {
+        let dataset = hybrid_scalar_dataset().await;
+        let sql = format!(
+            "WITH ordinary(id, _rowid, _rowaddr) AS (VALUES (7, 1, 91), (7, 2, 92)), \
+             ordinary_ids(id) AS (VALUES (1), (2)) \
+             SELECT h.id, h._relevance_score, (SELECT COUNT(*) FROM ({distinct}) d) AS n \
+             FROM {HYBRID_SCALAR_INPUT} h ORDER BY h._relevance_score DESC, h.id",
+        );
+        let control_sql = format!(
+            "SELECT h.id, h._relevance_score FROM {HYBRID_SCALAR_INPUT} h \
+             ORDER BY h._relevance_score DESC, h.id",
+        );
+        let result = hybrid_scalar_result(&dataset, &sql, flags).await;
+        let control = hybrid_scalar_result(&dataset, &control_sql, flags).await;
+        assert_eq!(result.num_rows(), 4);
+        assert_eq!(
+            result["n"].as_primitive::<Int64Type>().values().as_ref(),
+            &[2, 2, 2, 2],
+        );
+        let mut expected_fields = vec!["id", "_relevance_score", "n"];
+        for (enabled, name) in [(flags.0, ROW_ID), (flags.1, ROW_ADDR)] {
+            if enabled {
+                expected_fields.push(name);
+            }
+        }
+        assert_eq!(result.schema().field_names(), expected_fields);
+        for name in control.schema().field_names() {
+            assert_eq!(result[name].to_data(), control[name].to_data(), "{name}");
+        }
+    }
+
+    #[rstest]
+    #[case::explicit_rowid(false, "h._rowid", (true, false), "_rowid", None)]
+    #[case::explicit_rowaddr(false, "h._rowaddr", (false, true), "_rowaddr", None)]
+    #[case::explicit_udtf_rowid(true, "h._rowid", (true, true), "_rowid", Some("_rowaddr"))]
+    #[tokio::test]
+    async fn test_sql_hybrid_scalar_explicit_metadata(
+        #[case] udtf_rowid: bool,
+        #[case] explicit: &str,
+        #[case] flags: (bool, bool),
+        #[case] metadata: &str,
+        #[case] appended: Option<&str>,
+    ) {
+        let dataset = hybrid_scalar_dataset().await;
+        let relation = if udtf_rowid {
+            HYBRID_SCALAR_INPUT.replace("\"limit\":4", "\"limit\":4,\"with_row_id\":true")
+        } else {
+            HYBRID_SCALAR_INPUT.to_string()
+        };
+        let sql = format!(
+            "WITH ordinary(id, _rowid, _rowaddr) AS (VALUES (7, 1, 91), (7, 2, 92)) \
+             SELECT {explicit}, h.id, h._relevance_score, \
+             (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM ordinary) d) AS n \
+             FROM {relation} h ORDER BY h._relevance_score DESC, h.id",
+        );
+        let control_sql = format!(
+            "SELECT {explicit}, h.id, h._relevance_score FROM {relation} h \
+             ORDER BY h._relevance_score DESC, h.id",
+        );
+        let result = hybrid_scalar_result(&dataset, &sql, flags).await;
+        let control = hybrid_scalar_result(&dataset, &control_sql, flags).await;
+        assert_eq!(result.num_rows(), 4);
+        assert_eq!(
+            result["n"].as_primitive::<Int64Type>().values().as_ref(),
+            &[2; 4]
+        );
+        let mut fields = vec![metadata, "id", "_relevance_score", "n"];
+        fields.extend(appended);
+        assert_eq!(result.schema().field_names(), fields);
+        for name in control.schema().field_names() {
+            assert_eq!(result[name].to_data(), control[name].to_data(), "{name}");
+        }
+    }
+
+    #[rstest]
+    #[case::using("SELECT DISTINCT * FROM dataset d JOIN ordinary o USING(id) WHERE {filter} ORDER BY id", vec![1,2], vec!["id"])]
+    #[case::qualified("SELECT DISTINCT d.* FROM dataset d JOIN ordinary o USING(id) WHERE {filter} ORDER BY id", vec![1,2], vec!["id"])]
+    #[case::natural("SELECT DISTINCT * FROM dataset d NATURAL JOIN ordinary o WHERE {filter} ORDER BY id", vec![1,2], vec!["id"])]
+    #[case::group("SELECT d.*, COUNT(*) n FROM dataset d JOIN ordinary o USING(id) WHERE {filter} GROUP BY ALL ORDER BY id", vec![1,2], vec!["id", "n"])]
+    #[case::union("SELECT * FROM dataset d JOIN ordinary o USING(id) WHERE {filter} UNION SELECT id FROM dataset WHERE id=3 ORDER BY id", vec![1,2,3], vec!["id"])]
+    #[case::union_all("SELECT * FROM dataset d JOIN ordinary o USING(id) WHERE {filter} UNION ALL SELECT id FROM dataset WHERE id=3 ORDER BY id", vec![1,1,2,3], vec!["id"])]
+    #[case::intersect("SELECT * FROM dataset d JOIN ordinary o USING(id) WHERE {filter} INTERSECT SELECT id FROM dataset WHERE id=2 ORDER BY id", vec![2], vec!["id"])]
+    #[case::except("SELECT * FROM dataset d JOIN ordinary o USING(id) WHERE {filter} EXCEPT SELECT id FROM dataset WHERE id=2 ORDER BY id", vec![1], vec!["id"])]
+    #[case::derived("SELECT DISTINCT * FROM (SELECT * FROM dataset d JOIN ordinary o USING(id) WHERE {filter}) x ORDER BY id", vec![1,2], vec!["id"])]
+    #[case::cte("WITH plain(id) AS (VALUES (1),(2),(3)), x AS (SELECT d.* FROM dataset d JOIN plain o USING(id) WHERE {filter}) SELECT DISTINCT x.* FROM x ORDER BY id", vec![1,2], vec!["id"])]
+    #[case::distinct_on("SELECT DISTINCT ON (d.id) d.* FROM dataset d JOIN ordinary o USING(id) WHERE {filter} ORDER BY d.id", vec![1,2], vec!["id"])]
+    #[case::semi("SELECT DISTINCT * FROM dataset d LEFT SEMI JOIN ordinary o USING(id) WHERE {filter} ORDER BY id", vec![1,2], vec!["id"])]
+    #[tokio::test]
+    async fn test_sql_join_wildcard_lineage(
+        #[case] sql: &str,
+        #[case] expected: Vec<i32>,
+        #[case] fields: Vec<&str>,
+        #[values((false, false), (true, false), (false, true), (true, true))] flags: (bool, bool),
+    ) {
+        let ds = provenance_dataset(vec![1, 1, 2, 3]).await;
+        let filter = match flags {
+            (false, false) => "d.id < 3",
+            (true, false) => "d._rowid < 3",
+            (false, true) => "d._rowaddr < 3",
+            (true, true) => "d._rowid < 3 AND d._rowaddr < 3",
+        };
+        let results = ds
+            .sql(&sql.replace("{filter}", filter))
+            .with_row_id(flags.0)
+            .with_row_addr(flags.1)
+            .register_arrow("ordinary", vec![ids_batch(vec![1, 2, 3])])
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        assert_eq!(results[0].schema().field_names(), fields);
+        assert_eq!(collect_ids(&results), expected);
+        if fields.contains(&"n") {
+            assert_eq!(
+                results
+                    .iter()
+                    .flat_map(|batch| {
+                        batch["n"]
+                            .as_primitive::<Int64Type>()
+                            .values()
+                            .iter()
+                            .copied()
+                    })
+                    .collect::<Vec<_>>(),
+                [2, 1]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_sql_join_wildcard_preserves_ordinary_metadata_names() {
+        let ds = provenance_dataset(vec![1, 1, 2, 3]).await;
+        let ordinary = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int32Array::from(vec![1, 2, 3])) as arrow_array::ArrayRef,
+            ),
+            (
+                "_rowid",
+                Arc::new(Int32Array::from(vec![71, 82, 93])) as arrow_array::ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let results = ds
+            .sql(
+                "SELECT DISTINCT d.*, o._rowid FROM dataset d JOIN ordinary o USING(id)
+             WHERE d._rowid < 3 ORDER BY id",
+            )
+            .with_row_id(true)
+            .with_row_addr(true)
+            .register_arrow("ordinary", vec![ordinary.clone()])
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        assert_eq!(results[0].schema().field_names(), ["id", "_rowid"]);
+        assert_eq!(collect_ids(&results), [1, 2]);
+        assert_eq!(
+            results[0]["_rowid"]
+                .as_primitive::<Int32Type>()
+                .values()
+                .as_ref(),
+            &[71, 82]
+        );
+
+        let explicit = ds
+            .sql(
+                "SELECT DISTINCT d.id, d._rowid FROM dataset d JOIN ordinary o USING(id)
+             WHERE d._rowid < 3 ORDER BY d._rowid",
+            )
+            .with_row_id(true)
+            .with_row_addr(true)
+            .register_arrow("ordinary", vec![ordinary])
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        assert_eq!(explicit[0].schema().field_names(), ["id", "_rowid"]);
+        assert_eq!(collect_ids(&explicit), [1, 1, 2]);
+    }
+
+    #[tokio::test]
+    async fn test_sql_join_wildcard_nested_scalar_count() {
+        let ds = provenance_dataset(vec![1, 1, 2, 3]).await;
+        let result = ds
+            .sql(
+                "SELECT (SELECT COUNT(*) FROM (SELECT DISTINCT d.* FROM dataset d
+             JOIN ordinary o USING(id) WHERE d._rowid < 3) j) AS n",
+            )
+            .with_row_id(true)
+            .with_row_addr(true)
+            .register_arrow("ordinary", vec![ids_batch(vec![1, 2, 3])])
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        assert_eq!(result[0].schema().field_names(), ["n"]);
+        assert_eq!(result[0]["n"].as_primitive::<Int64Type>().value(0), 2);
+    }
+
+    #[rstest]
+    #[case::literal("42")]
+    #[case::arithmetic("id + 10")]
+    #[case::function("abs(id)")]
+    #[case::scalar("(SELECT 42)")]
+    #[tokio::test]
+    async fn test_sql_join_lineage_does_not_regress_unaliased_outputs(#[case] added: &str) {
+        let ds = provenance_dataset(vec![1, 1, 2, 3]).await;
+        let result = ds.sql(&format!(
+            "SELECT DISTINCT * FROM (SELECT *, {added} FROM dataset WHERE _rowid < 3) x ORDER BY id"
+        )).with_row_id(true).with_row_addr(true).build().await.unwrap()
+           .into_batch_records().await.unwrap();
+        assert_eq!(result[0].num_columns(), 2);
+        assert_eq!(collect_ids(&result), [1, 2]);
+        assert_ne!(result[0].schema().field(1).name(), ROW_ID);
+        assert_ne!(result[0].schema().field(1).name(), ROW_ADDR);
+    }
+
+    #[rstest]
+    #[case::left("LEFT OUTER JOIN")]
+    #[case::right("RIGHT OUTER JOIN")]
+    #[case::full("FULL OUTER JOIN")]
+    #[tokio::test]
+    async fn test_sql_join_wildcard_preserves_outer_using_output(#[case] join: &str) {
+        let ds = provenance_dataset(vec![1, 1, 2, 3]).await;
+        let ordinary = ids_batch(vec![1, 2, 4]);
+        let query = |field| {
+            format!(
+                "SELECT DISTINCT * FROM dataset d {join} ordinary o USING(id)
+             WHERE d.{field} < 3 OR d.{field} IS NULL ORDER BY id NULLS LAST"
+            )
+        };
+        let baseline = ds
+            .sql(&query("id"))
+            .register_arrow("ordinary", vec![ordinary.clone()])
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        let result = ds
+            .sql(&query("_rowid"))
+            .with_row_id(true)
+            .with_row_addr(true)
+            .register_arrow("ordinary", vec![ordinary])
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        let baseline = arrow::compute::concat_batches(&baseline[0].schema(), &baseline).unwrap();
+        let result = arrow::compute::concat_batches(&result[0].schema(), &result).unwrap();
+        assert_eq!(result, baseline);
+    }
+
+    #[tokio::test]
+    async fn test_sql_provenance_review_derived_order_alias_and_limit() {
+        let ds = provenance_dataset(vec![1, 1, 2, 3]).await;
+        let result = ds
+            .sql(
+                "SELECT DISTINCT d.*, -d.id AS rank FROM \
+             (SELECT * FROM dataset WHERE _rowid < 3) d ORDER BY rank LIMIT 2",
+            )
+            .with_row_id(true)
+            .with_row_addr(true)
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        assert_eq!(result[0].schema().field_names(), ["id", "rank"]);
+        assert_eq!(collect_ids(&result), [2, 1]);
+        assert_eq!(
+            result[0]["rank"]
+                .as_primitive::<Int32Type>()
+                .values()
+                .as_ref(),
+            &[-2, -1]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sql_provenance_review_arrow_stream_consumer() {
+        use crate::dataset::scanner::DatasetRecordBatchStream;
+        use arrow::ffi_stream::ArrowArrayStreamReader;
+        use lance_io::ffi::to_ffi_arrow_array_stream;
+        let ds = provenance_dataset(vec![1, 1, 2, 3]).await;
+
+        for (sql, fields, counts, rows) in [
+            (
+                "SELECT DISTINCT * FROM (SELECT * FROM dataset WHERE _rowid < 3) d ORDER BY id",
+                vec!["id"],
+                None,
+                vec![1, 2],
+            ),
+            (
+                "SELECT x.id, (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM dataset) d) AS n \
+              FROM dataset x ORDER BY x.id LIMIT 1",
+                vec!["id", "n", "_rowid", "_rowaddr"],
+                Some(3),
+                vec![1],
+            ),
+        ] {
+            let stream = ds
+                .sql(sql)
+                .with_row_id(true)
+                .with_row_addr(true)
+                .build()
+                .await
+                .unwrap()
+                .into_stream()
+                .await
+                .unwrap();
+            let ffi = to_ffi_arrow_array_stream(
+                DatasetRecordBatchStream::new(stream),
+                tokio::runtime::Handle::current(),
+            )
+            .unwrap();
+            let result = tokio::task::spawn_blocking(move || {
+                let reader = ArrowArrayStreamReader::try_new(ffi).unwrap();
+                let schema = arrow_array::RecordBatchReader::schema(&reader);
+                let result = reader.collect::<Result<Vec<_>, _>>().unwrap();
+                (schema, result)
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.0.field_names(), fields);
+            assert_eq!(collect_ids(&result.1), rows);
+            if let Some(n) = counts {
+                assert_eq!(result.1[0]["n"].as_primitive::<Int64Type>().value(0), n);
+                for name in [ROW_ID, ROW_ADDR] {
+                    assert!(result.1[0][name].as_primitive::<UInt64Type>().value(0) < 2);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_sql_system_metadata_keeps_explicit_distinct_keys() {
+        let batch = ids_batch(vec![1, 1, 2]);
+        let ds = Dataset::write(
+            arrow_array::RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        let result = ds
+            .sql("SELECT DISTINCT id, _rowid, dataset._rowaddr FROM dataset ORDER BY _rowid")
+            .with_row_id(true)
+            .with_row_addr(true)
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        assert_eq!(collect_ids(&result), vec![1, 1, 2]);
+        assert_eq!(
+            result[0].schema().field_names(),
+            ["id", "_rowid", "_rowaddr"]
+        );
+        for column in [ROW_ID, ROW_ADDR] {
+            assert_eq!(
+                result[0][column]
+                    .as_primitive::<UInt64Type>()
+                    .values()
+                    .as_ref(),
+                &[0, 1, 2]
+            );
+        }
     }
 
     #[tokio::test]
@@ -1038,6 +2671,102 @@ mod tests {
         let row_addrs = batch.column(2).as_primitive::<UInt64Type>();
         assert_eq!(row_addrs.value(0), 0);
         assert_eq!(row_addrs.value(1), 1);
+    }
+
+    async fn make_nullable_blob_v2_dataset() -> Dataset {
+        let mut field = blob_field("blob", true);
+        field
+            .metadata_mut()
+            .insert("fixture".into(), "blob-sql".into());
+        let schema = Arc::new(ArrowSchema::new(vec![field]));
+        let mut blobs = BlobArrayBuilder::new(12);
+        for _ in 0..4 {
+            blobs.push_bytes(b"payload").unwrap();
+            blobs.push_null().unwrap();
+            blobs.push_bytes(b"").unwrap();
+        }
+        let batch = RecordBatch::try_new(schema.clone(), vec![blobs.finish().unwrap()]).unwrap();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            "memory://test_sql_nullable_blob_v2",
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                max_rows_per_file: 4,
+                max_rows_per_group: 4,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.count_fragments(), 3);
+        dataset
+    }
+
+    #[rstest]
+    #[case::unfiltered("", (12, 8))]
+    #[case::extension("WHERE arrow_metadata(blob, 'ARROW:extension:name') = 'lance.blob.v2'", (12, 8))]
+    #[case::annotation("WHERE arrow_metadata(blob, 'fixture') = 'blob-sql'", (12, 8))]
+    #[case::non_matching_annotation("WHERE arrow_metadata(blob, 'fixture') = 'other'", (0, 0))]
+    #[tokio::test]
+    async fn test_sql_count_nullable_blob_v2(
+        #[case] predicate: &str,
+        #[case] expected: (i64, i64),
+    ) {
+        let dataset = make_nullable_blob_v2_dataset().await;
+        let sql =
+            format!("SELECT COUNT(*) AS total, COUNT(blob) AS present FROM dataset {predicate}");
+        let batches = dataset
+            .sql(&sql)
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        assert_eq!(
+            batches[0]["total"].as_primitive::<Int64Type>().value(0),
+            expected.0
+        );
+        assert_eq!(
+            batches[0]["present"].as_primitive::<Int64Type>().value(0),
+            expected.1
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sql_exports_blob_v2_descriptors() {
+        let dataset = make_nullable_blob_v2_dataset().await;
+        // Expressions see the logical metadata. Arrow consumers receive the
+        // physical descriptor, including when a query nests it in a struct.
+        let batches = dataset
+            .sql(
+                "SELECT arrow_metadata(blob, 'ARROW:extension:name') AS ext, blob, \
+                 named_struct('v', blob) AS nested FROM dataset LIMIT 1",
+            )
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        let result = &batches[0];
+        assert_eq!(
+            result["ext"].as_string::<i32>().value(0),
+            lance_arrow::BLOB_V2_EXT_NAME
+        );
+        for descriptor in [
+            result.schema().field_with_name("blob").unwrap(),
+            result["nested"].as_struct().fields()[0].as_ref(),
+        ] {
+            assert!(
+                !descriptor
+                    .metadata()
+                    .contains_key(lance_arrow::ARROW_EXT_NAME_KEY)
+            );
+            assert!(
+                matches!(descriptor.data_type(), arrow_schema::DataType::Struct(children) if children.find("size").is_some())
+            );
+        }
     }
 
     #[tokio::test]

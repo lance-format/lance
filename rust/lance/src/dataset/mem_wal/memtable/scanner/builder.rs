@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use arrow_array::{Array, RecordBatch};
+use arrow_array::{Array, RecordBatch, cast::AsArray};
 use arrow_schema::{DataType, Field, SchemaRef};
 use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
@@ -19,6 +19,7 @@ use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::query::{FtsQuery as IndexFtsQuery, Operator};
 use lance_index::scalar::inverted::{DOC_INDEX_FIELD, DocumentGranularity};
 use lance_linalg::distance::DistanceType;
+use tokio::sync::watch;
 
 use super::exec::{
     FtsIndexExec, MemTableBruteForceVectorExec, MemTableDedupScanExec, MemTableScanExec,
@@ -31,9 +32,10 @@ use crate::dataset::mem_wal::scanner::{
 
 use crate::dataset::mem_wal::index::IndexStore;
 use crate::dataset::mem_wal::index::{
-    FtsMemQuery, MemQuery, SearchOptions, VectorMemQuery, plan_filter,
+    FtsMemQuery, MemQuery, SearchOptions, VectorMemQuery, plan_filter, plan_scoped_filter,
 };
 use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
+use crate::dataset::mem_wal::nested_btree::NestedBTree;
 
 /// Vector search query parameters.
 #[derive(Debug, Clone)]
@@ -67,6 +69,7 @@ impl VectorQuery {
     pub(crate) fn mem_query(&self) -> Result<VectorMemQuery> {
         use arrow_array::cast::AsArray;
 
+        crate::dataset::mem_wal::scanner::validate_query_non_null(self.query_vector.as_ref())?;
         let vector = match self.query_vector.as_fixed_size_list_opt() {
             Some(vectors) => vectors.clone(),
             None => {
@@ -452,6 +455,11 @@ fn to_local_expr(query: &IndexFtsQuery) -> Result<FtsQueryExpr> {
         }
     }
     Ok(match query {
+        IndexFtsQuery::Match(m) if m.last_as_prefix => {
+            return Err(Error::not_supported(
+                "last_as_prefix is not supported for MemTable full text search yet",
+            ));
+        }
         IndexFtsQuery::Match(m) => bind(
             match m.fuzziness {
                 // `Some(0)` is an exact match in the index model.
@@ -733,9 +741,28 @@ impl MemTableScanner {
     /// * `k` - Number of nearest neighbors to return.
     pub fn nearest(&mut self, column: &str, query: &dyn Array, k: usize) -> Result<&mut Self> {
         validate_nearest_query(query, k)?;
+        let mut query_vector = query.slice(0, query.len());
+        if let Ok(field) = self.schema.field_with_name(column)
+            && let DataType::FixedSizeList(item, dim) = field.data_type()
+            && item.data_type() == &DataType::Float16
+        {
+            use crate::dataset::mem_wal::scanner::{coerce_f16_fsl_query, coerce_f16_query};
+
+            query_vector = if let Some(fsl) = query.as_fixed_size_list_opt() {
+                Arc::new(coerce_f16_fsl_query(fsl, *dim)?)
+            } else {
+                if query.len() != *dim as usize {
+                    return Err(Error::invalid_input(format!(
+                        "query vector dimension {} does not match column dimension {dim}",
+                        query.len()
+                    )));
+                }
+                coerce_f16_query(query_vector)?
+            };
+        }
         self.search.set_vector(VectorQuery {
             column: column.to_string(),
-            query_vector: query.slice(0, query.len()),
+            query_vector,
             k,
             nprobes: 1,
             maximum_nprobes: None,
@@ -1163,6 +1190,34 @@ impl MemTableScanner {
     /// only if it is its key's newest visible version. It never pushes a limit (the LSM caps
     /// results above the cross-source merge).
     pub async fn create_dedup_plan(&self, pk_columns: &[String]) -> Result<Arc<dyn ExecutionPlan>> {
+        self.create_scoped_dedup_plan(pk_columns, None).await
+    }
+
+    pub(crate) async fn create_scoped_dedup_plan(
+        &self,
+        pk_columns: &[String],
+        scope: Option<&NestedBTree>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.plan_dedup_scan(pk_columns, scope, false, None).await
+    }
+
+    /// Use the captured PK index for incremental count scans. Scalar index
+    /// plans can accumulate all matches before yielding any results.
+    pub(crate) async fn create_count_dedup_plan(
+        &self,
+        pk_columns: &[String],
+        caller: Option<&watch::Receiver<()>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.plan_dedup_scan(pk_columns, None, true, caller).await
+    }
+
+    async fn plan_dedup_scan(
+        &self,
+        pk_columns: &[String],
+        scope: Option<&NestedBTree>,
+        is_count: bool,
+        caller: Option<&watch::Receiver<()>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
         let pk_columns = &self.key_columns(pk_columns)?;
         validate_pk_types(&self.schema, pk_columns)?;
 
@@ -1184,16 +1239,22 @@ impl MemTableScanner {
         let projection_indices = self.compute_projection_indices()?;
 
         // optimize_expr() must run before create_physical_expr() for type coercion.
-        let (filter_predicate, filter_expr) = if let Some(ref filter) = self.filter {
+        let (filter_predicate, filter_expr, logical_filter) = if let Some(ref filter) = self.filter
+        {
             let planner = Planner::new(self.schema.clone());
             let optimized = planner.optimize_expr(filter.clone())?;
-            let predicate = planner.create_physical_expr(&optimized)?;
-            (Some(predicate), Some(optimized))
+            let refine = if let Some(scope) = scope {
+                scope.refine(optimized.clone())?
+            } else {
+                optimized.clone()
+            };
+            let predicate = planner.create_physical_expr(&refine)?;
+            (Some(predicate), Some(refine), Some(optimized))
         } else {
-            (None, None)
+            (None, None, None)
         };
 
-        let dedup_scan: Arc<dyn ExecutionPlan> = Arc::new(MemTableDedupScanExec::new(
+        let dedup_scan = MemTableDedupScanExec::new(
             self.batch_store.clone(),
             self.readable_count,
             projection_indices.clone(),
@@ -1202,18 +1263,28 @@ impl MemTableScanner {
             self.with_row_id,
             self.with_row_address,
             filter_predicate.clone(),
-            filter_expr.clone(),
-        ));
+            filter_expr,
+        );
+        if is_count {
+            let scan = if self.indexes.has_pk_index() {
+                dedup_scan.with_count_pk_index(self.indexes.clone(), caller.cloned())
+            } else {
+                dedup_scan
+            };
+            return Ok(Arc::new(scan));
+        }
+        let dedup_scan: Arc<dyn ExecutionPlan> = Arc::new(dedup_scan);
 
         // The newest-version check needs the primary-key index.
         let (true, Some(filter), true) = (
             self.memtable_filter_indexes,
-            filter_expr.as_ref(),
+            logical_filter.as_ref(),
             self.indexes.has_pk_index(),
         ) else {
             return Ok(dedup_scan);
         };
-        let Some(indexed) = plan_filter(filter, self.indexes.filter_catalog())? else {
+        let Some(indexed) = plan_scoped_filter(filter, self.indexes.filter_catalog(), scope)?
+        else {
             return Ok(dedup_scan);
         };
         let index_exec = ScalarMemIndexExec::new(
@@ -2133,6 +2204,16 @@ mod tests {
             matches!(local.expr, FtsQueryExpr::Fuzzy { fuzziness, prefix_length, boost, .. }
                 if fuzziness == Some(2) && prefix_length == 2 && boost == 2.5)
         );
+
+        // The MemTable index has no prefix expansion yet, so it refuses the
+        // flag instead of matching `mem` exactly.
+        let prefix = FullTextSearchQuery::new_query(IndexFtsQuery::Match(
+            MatchQuery::new("lance mem".to_string())
+                .with_last_as_prefix(true)
+                .with_column(Some("text".to_string())),
+        ));
+        let err = local_fts_query(prefix, None).unwrap_err();
+        assert!(err.to_string().contains("last_as_prefix"), "{err}");
 
         let fuzzy_and = FullTextSearchQuery::new_query(IndexFtsQuery::Match(
             MatchQuery::new("lance memwal".to_string())
@@ -4269,12 +4350,21 @@ mod tests {
         let mut scanner = MemTableScanner::new(batch_store, indexes, schema);
         scanner.filter(filter).unwrap();
         scanner.with_memtable_filter_indexes(true);
-        let plan = scanner.create_dedup_plan(&reordered).await.unwrap();
         let ctx = SessionContext::new();
-        let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
-            .await
-            .unwrap();
-        newest_of_3(&arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap());
+        for plan in [
+            scanner.create_dedup_plan(&reordered).await.unwrap(),
+            scanner
+                .create_count_dedup_plan(&reordered, None)
+                .await
+                .unwrap(),
+        ] {
+            let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+                .await
+                .unwrap();
+            newest_of_3(
+                &arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap(),
+            );
+        }
     }
 
     /// Key columns naming another key than the key index's are rejected.

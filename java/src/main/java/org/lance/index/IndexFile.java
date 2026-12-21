@@ -16,18 +16,28 @@ package org.lance.index;
 import com.google.common.base.MoreObjects;
 
 import java.util.Objects;
+import java.util.Optional;
 
 /** Metadata for a file within an index segment. */
 public final class IndexFile {
   private final String path;
   private final long sizeBytes;
+  private final Long fileMetadataSizeBytes;
 
   public IndexFile(String path, long sizeBytes) {
+    this(path, sizeBytes, null);
+  }
+
+  public IndexFile(String path, long sizeBytes, Long fileMetadataSizeBytes) {
     this.path = Objects.requireNonNull(path, "path must not be null");
     if (sizeBytes < 0) {
       throw new IllegalArgumentException("sizeBytes must be non-negative");
     }
+    if (fileMetadataSizeBytes != null && fileMetadataSizeBytes <= 0) {
+      throw new IllegalArgumentException("fileMetadataSizeBytes must be positive");
+    }
     this.sizeBytes = sizeBytes;
+    this.fileMetadataSizeBytes = fileMetadataSizeBytes;
   }
 
   public String getPath() {
@@ -38,17 +48,23 @@ public final class IndexFile {
     return sizeBytes;
   }
 
+  public Optional<Long> getFileMetadataSizeBytes() {
+    return Optional.ofNullable(fileMetadataSizeBytes);
+  }
+
   @Override
   public boolean equals(Object o) {
     if (this == o) return true;
     if (o == null || getClass() != o.getClass()) return false;
     IndexFile indexFile = (IndexFile) o;
-    return sizeBytes == indexFile.sizeBytes && Objects.equals(path, indexFile.path);
+    return sizeBytes == indexFile.sizeBytes
+        && Objects.equals(path, indexFile.path)
+        && Objects.equals(fileMetadataSizeBytes, indexFile.fileMetadataSizeBytes);
   }
 
   @Override
   public int hashCode() {
-    return Objects.hash(path, sizeBytes);
+    return Objects.hash(path, sizeBytes, fileMetadataSizeBytes);
   }
 
   @Override
@@ -56,6 +72,7 @@ public final class IndexFile {
     return MoreObjects.toStringHelper(this)
         .add("path", path)
         .add("sizeBytes", sizeBytes)
+        .add("fileMetadataSizeBytes", fileMetadataSizeBytes)
         .toString();
   }
 }

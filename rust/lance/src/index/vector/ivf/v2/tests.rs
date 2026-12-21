@@ -18,8 +18,10 @@ use arrow_array::{
     Array, ArrayRef, ArrowPrimitiveType, FixedSizeListArray, Float32Array, Int32Array, Int64Array,
     ListArray, PrimitiveArray, RecordBatch, RecordBatchIterator, UInt32Array, UInt64Array,
 };
-use arrow_buffer::{NullBuffer, OffsetBuffer};
+use arrow_buffer::{Buffer, NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use bytes::Bytes;
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use futures::TryStreamExt;
 use itertools::Itertools;
 use lance_arrow::FixedSizeListArrayExt;
@@ -35,15 +37,20 @@ use lance_index::vector::v3::subindex::IvfSubIndex;
 
 use crate::dataset::{InsertBuilder, UpdateBuilder, WriteMode, WriteParams};
 use crate::index::DatasetIndexExt;
-use crate::index::loading::DatasetIndexInternalExt;
+use crate::index::loading::{DatasetIndexInternalExt, IvfIndexStateCacheKey};
 use crate::index::prefilter::DatasetPreFilter;
 use crate::index::vector::details::{
     target_partition_size_from_details, vector_index_details_default,
 };
 use crate::index::vector::ivf::compatibility::{VectorQueryContract, vector_segment_contract};
+use crate::index::vector::ivf::search_memory::{
+    PartitionReservation, PartitionSearchMemory, SegmentSearchMemory, partition_memory,
+    with_search_memory,
+};
 use crate::index::vector::ivf::v2::rabit_scan::RabitCacheLayout;
 use crate::index::vector::ivf::v2::{
     IVFPartitionKey, IvfFlatIndex, IvfHnswSqIndex, IvfPq, IvfStateEntryBox, PartitionEntry,
+    pq_cache::{PqPartitionData, PqPartitionKey},
 };
 use crate::session::Session;
 use crate::session::index_caches::{DerivedIndexListingKey, QueryIndexListingKey};
@@ -56,8 +63,11 @@ use crate::{
     dataset::optimize::{CompactionOptions, compact_files},
     index::vector::IndexFileVersion,
 };
-use lance_core::cache::{CacheBackend, CacheCodecImpl, LanceCache, WeakLanceCache};
+use lance_core::cache::{
+    CacheBackend, CacheCodecImpl, CacheEntry, CacheKey, LanceCache, WeakLanceCache,
+};
 use lance_core::deepsize::DeepSizeOf;
+use lance_core::utils::address::RowAddress;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{Error, ROW_ID, Result};
@@ -121,6 +131,8 @@ const LIGHTWEIGHT_IVF_SAMPLE_RATE: usize = 16;
 // runtime cases.
 const LIGHTWEIGHT_PQ_ROWS: usize = 256;
 const LIGHTWEIGHT_PQ_SUB_VECTORS: usize = 4;
+
+mod pq_cache_tests;
 
 /// How many partitions `rows` supports when each one is trained on
 /// `sample_rate` vectors. At least 1, and never more than `requested`.
@@ -294,7 +306,7 @@ struct PartitionCoverageTestFilter {
     mask_reads: AtomicUsize,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl PreFilter for PartitionCoverageTestFilter {
     async fn wait_for_ready(&self) -> Result<()> {
         Ok(())
@@ -666,7 +678,8 @@ async fn test_state_entry_carries_quantizer_before_admission() {
     let mut encoded = Vec::new();
     codec
         .serialize(
-            &(Arc::new(IvfStateEntryBox(exported.0.clone())) as lance_core::cache::CacheEntry),
+            &(Arc::new(IvfStateEntryBox::new(exported.state.clone()))
+                as lance_core::cache::CacheEntry),
             &mut encoded,
         )
         .unwrap();
@@ -679,10 +692,10 @@ async fn test_state_entry_carries_quantizer_before_admission() {
     for entry in [Arc::new(exported), decoded] {
         // Without this the size check below would also hold for an entry that
         // never got a quantizer.
-        assert!(entry.0.has_quantizer());
+        assert!(entry.state.has_quantizer());
         let charged = entry.deep_size_of();
         entry
-            .0
+            .state
             .reconstruct(
                 dataset.table_state.object_store.clone(),
                 dataset.table_state.metadata_cache.as_ref(),
@@ -694,6 +707,238 @@ async fn test_state_entry_carries_quantizer_before_admission() {
             .unwrap();
         assert_eq!(entry.deep_size_of(), charged);
     }
+}
+
+#[tokio::test]
+async fn test_state_entry_accounts_for_retained_query_scratch() {
+    const NUM_ROWS: usize = 2048;
+    const K: usize = 10;
+    let (batch, schema) = make_seeded_vector_batch(NUM_ROWS);
+    let query = Query {
+        column: "vector".to_owned(),
+        key: batch["vector"].as_fixed_size_list().value(0),
+        k: K,
+        lower_bound: None,
+        upper_bound: None,
+        minimum_nprobes: 1,
+        maximum_nprobes: Some(1),
+        search_effort: 0.5,
+        ef: None,
+        refine_factor: None,
+        metric_type: Some(DistanceType::L2),
+        use_index: true,
+        query_parallelism: DEFAULT_QUERY_PARALLELISM,
+        dist_q_c: 0.0,
+        approx_mode: Default::default(),
+        segment_ef: Default::default(),
+        rq_graph_scoring: Default::default(),
+    };
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: NUM_ROWS / 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vector_idx".to_owned()),
+            &VectorIndexParams::ivf_flat(1, DistanceType::L2),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dataset.fragments().len(), 2);
+    let uuid = dataset.load_indices_by_name("vector_idx").await.unwrap()[0].uuid;
+    let (exported, index_path) = {
+        let index = dataset
+            .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        let index = index.as_any().downcast_ref::<IvfFlatIndex>().unwrap();
+        (Arc::new(index.to_state_entry()), index.index_path.clone())
+    };
+    let object_store = dataset.table_state.object_store.clone();
+    let metadata_cache = dataset.table_state.metadata_cache.clone();
+    dataset.index_cache.clear().await;
+    drop(dataset);
+
+    let codec = lance_core::cache::CacheCodec::from_impl::<IvfStateEntryBox>();
+    let mut encoded = Vec::new();
+    codec
+        .serialize(
+            &(exported.clone() as lance_core::cache::CacheEntry),
+            &mut encoded,
+        )
+        .unwrap();
+    let decoded = codec
+        .deserialize(&bytes::Bytes::from(encoded))
+        .hit()
+        .unwrap()
+        .downcast::<IvfStateEntryBox>()
+        .unwrap();
+
+    let key = IvfIndexStateCacheKey::new(&uuid, &object_store.store_prefix, &index_path);
+    for entry in [exported, decoded] {
+        let cache = LanceCache::with_capacity(64 * 1024 * 1024);
+        cache.insert_with_key(&key, entry).await;
+        let charged = cache.size_bytes().await;
+        let entry = cache.get_with_key(&key).await.unwrap();
+        let index = entry
+            .state
+            .reconstruct(
+                object_store.clone(),
+                metadata_cache.as_ref(),
+                LanceCache::no_cache(),
+                None,
+                super::IvfOpenContext::default(),
+            )
+            .await
+            .unwrap();
+        let result = index
+            .search_in_partition(0, &query, Arc::new(NoFilter), &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert_eq!(result.num_rows(), K);
+        let flat = index.as_any().downcast_ref::<IvfFlatIndex>().unwrap();
+        let pool = Arc::downgrade(&flat.scratch_pool);
+        drop(index);
+        drop(entry);
+
+        let retained = pool.upgrade().unwrap().with_scratch(|scratch| {
+            assert!(scratch.distances.capacity() >= NUM_ROWS);
+            scratch.deep_size_of()
+        });
+        assert!(
+            charged >= retained,
+            "state admitted for {charged} bytes retains {retained} scratch bytes"
+        );
+        cache.clear().await;
+        assert!(cache.get_with_key(&key).await.is_none());
+        // Dropping Moka also flushes deferred reclamation of invalidated entries.
+        drop(cache);
+        assert!(pool.upgrade().is_none());
+    }
+}
+
+#[tokio::test]
+async fn row_id_only_partition_export_releases_decoded_cache_backing() {
+    struct TrackedPayload {
+        buffer: Buffer,
+        _lifetime: Arc<()>,
+    }
+
+    impl AsRef<[u8]> for TrackedPayload {
+        fn as_ref(&self) -> &[u8] {
+            self.buffer.as_slice()
+        }
+    }
+
+    const ROWS_PER_FRAGMENT: usize = 32;
+    const ROWS: usize = 2 * ROWS_PER_FRAGMENT;
+    let (batch, schema) = make_seeded_vector_batch(ROWS);
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: ROWS_PER_FRAGMENT,
+            enable_stable_row_ids: false,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.fragments().len(), 2);
+    let expected_row_ids = dataset
+        .iter_fragments()
+        .flat_map(|fragment| {
+            (0..ROWS_PER_FRAGMENT as u32).map(move |row_offset| {
+                u64::from(RowAddress::new_from_parts(fragment.id as u32, row_offset))
+            })
+        })
+        .collect::<HashSet<_>>();
+
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            None,
+            &VectorIndexParams::ivf_flat(1, DistanceType::L2),
+            true,
+        )
+        .await
+        .unwrap();
+    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let index = dataset
+        .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let flat = index.as_any().downcast_ref::<IvfFlatIndex>().unwrap();
+    let partition = flat
+        .load_partition(0, false, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let partition_row_ids = partition.storage.row_ids().copied().collect::<Vec<_>>();
+
+    // Seed a decoded cache entry so the export reads the same storage a disk
+    // hit would return. The aligned payload permits the zero-copy IPC read.
+    let key = IVFPartitionKey::<FlatIndex, FlatQuantizer>::new(0);
+    let codec = key.codec_for_key().unwrap();
+    let mut encoded = Vec::new();
+    codec
+        .serialize(&(partition as CacheEntry), &mut encoded)
+        .unwrap();
+    let buffer = Buffer::from_slice_ref(encoded);
+    let backing_bytes = buffer.capacity();
+    let lifetime = Arc::new(());
+    let backing = Arc::downgrade(&lifetime);
+    let payload = Bytes::from_owner(TrackedPayload {
+        buffer,
+        _lifetime: lifetime,
+    });
+    let decoded = codec
+        .deserialize(&payload)
+        .hit()
+        .unwrap()
+        .downcast::<PartitionEntry<FlatIndex, FlatQuantizer>>()
+        .unwrap();
+    let entry = Arc::downgrade(&decoded);
+    drop(payload);
+    assert!(backing.upgrade().is_some(), "expected a zero-copy decode");
+    assert!(flat.index_cache.insert_with_key(&key, decoded).await);
+
+    let metrics = LocalMetricsCollector::default();
+    let export = flat.partition_reader(0, false, &metrics).await.unwrap();
+    assert_eq!(metrics.index_cache_hits(), 1);
+    dataset.index_cache.clear().await;
+    drop(index);
+    drop(dataset);
+    assert!(
+        entry.upgrade().is_none(),
+        "partition cache entry is still live"
+    );
+
+    let batches = export.try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].num_columns(), 1);
+    let row_ids = batches[0][ROW_ID].as_primitive::<UInt64Type>();
+    assert_eq!(row_ids.len(), ROWS);
+    assert_eq!(row_ids.null_count(), 0);
+    assert_eq!(
+        row_ids.values().iter().copied().collect::<HashSet<_>>(),
+        expected_row_ids
+    );
+    assert_eq!(row_ids.values().as_ref(), partition_row_ids);
+    assert!(
+        backing.upgrade().is_none(),
+        "a {}-byte row ID export retained a {backing_bytes}-byte cache allocation",
+        row_ids.len() * size_of::<u64>()
+    );
 }
 
 #[rstest]
@@ -915,15 +1160,13 @@ async fn test_batch_partition_prefilter_preserves_bulk_scoring(#[case] bits: Opt
 
 #[test]
 fn test_rotated_partition_centroid_slice_borrows_cache() {
-    let cache = super::RabitSearchCache {
-        rotated_centroids: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
-        code_dim: 2,
-    };
+    let cache = super::RabitSearchCache::from_precomputed(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 2);
 
     let centroid = super::rotated_partition_centroid_slice(Some(&cache), 1).unwrap();
+    let centroid_again = super::rotated_partition_centroid_slice(Some(&cache), 1).unwrap();
 
     assert_eq!(centroid, &[3.0, 4.0]);
-    assert_eq!(centroid.as_ptr(), cache.rotated_centroids[2..].as_ptr());
+    assert_eq!(centroid.as_ptr(), centroid_again.as_ptr());
     assert!(super::rotated_partition_centroid_slice(Some(&cache), 3).is_none());
     assert!(super::rotated_partition_centroid_slice(None, 0).is_none());
 }
@@ -1076,6 +1319,21 @@ async fn open_rq_aux_reader(
     )
     .await
     .unwrap()
+}
+
+/// The names of the columns a segment's auxiliary file was written with.
+async fn aux_file_columns(dataset: &Dataset, index_uuid: &str) -> Vec<String> {
+    let scheduler = ScanScheduler::new(
+        dataset.table_state.object_store.clone(),
+        SchedulerConfig::default_for_testing(),
+    );
+    let reader = open_rq_aux_reader(dataset, scheduler, index_uuid).await;
+    reader
+        .schema()
+        .fields
+        .iter()
+        .map(|field| field.name.clone())
+        .collect()
 }
 
 async fn get_rq_metadata(
@@ -2947,7 +3205,27 @@ async fn test_distributed_vector_grouped_build_allows_concurrent_group_execution
             VectorIndexParams::with_ivf_flat_params(DistanceType::L2, ivf_params)
         }
         IndexType::IvfPq => {
-            let (ivf_params, pq_params) = prepare_global_ivf_pq(&ds_single, "vector").await;
+            // Fix both models so random training cannot introduce a tie at K.
+            // Each segment's heap can keep a different row at a tied cutoff.
+            let centers = generate_random_array_with_seed::<Float32Type>(
+                TWO_FRAG_NUM_PARTITIONS * TWO_FRAG_DIM,
+                [7; 32],
+            );
+            let centers =
+                FixedSizeListArray::try_new_from_values(centers, TWO_FRAG_DIM as i32).unwrap();
+            let ivf_params =
+                IvfBuildParams::try_with_centroids(TWO_FRAG_NUM_PARTITIONS, Arc::new(centers))
+                    .unwrap();
+            let codebook = generate_random_array_with_seed::<Float32Type>(
+                TWO_FRAG_DIM * (1 << TWO_FRAG_NUM_BITS),
+                [8; 32],
+            );
+            let residuals: Float32Array = codebook.unary(|x| x - 0.5);
+            let pq_params = PQBuildParams::with_codebook(
+                TWO_FRAG_NUM_SUBVECTORS,
+                TWO_FRAG_NUM_BITS,
+                Arc::new(residuals),
+            );
             VectorIndexParams::with_ivf_pq_params(DistanceType::L2, ivf_params, pq_params)
         }
         IndexType::IvfSq => {
@@ -3387,11 +3665,16 @@ enum IncomingDetails {
     false,
     "Dot"
 )]
+// A version this build does not know is also a version past
+// `VECTOR_ROW_ADDR_DOMAIN_VERSION`, so the incoming segment claims to store
+// row addresses while the committed one stores row ids. That mismatch is
+// refused while the manifest is built, before the distance types are ever
+// compared.
 #[case::newer_version(
     VectorIndexParams::ivf_flat(TWO_FRAG_NUM_PARTITIONS, DistanceType::Dot),
     IncomingDetails::Newer,
     false,
-    "Dot"
+    "mixes row-ID and row-address segments"
 )]
 #[case::detached(
     VectorIndexParams::ivf_flat(TWO_FRAG_NUM_PARTITIONS, DistanceType::Dot),
@@ -4536,6 +4819,136 @@ async fn test_vector_index_types_use_physical_files_and_cache_only_types() {
     ));
 }
 
+#[rstest]
+#[case::rq_declared_flat(IndexType::IvfRq, true)]
+#[case::flat_declared_rq(IndexType::IvfRq, false)]
+#[case::sq_declared_flat(IndexType::IvfSq, true)]
+#[case::flat_declared_sq(IndexType::IvfSq, false)]
+#[tokio::test]
+async fn test_cosine_scanner_uses_physical_index_type_for_bounds(
+    #[case] quantized_type: IndexType,
+    #[case] physical_quantized: bool,
+) {
+    use crate::index::vector::details::vector_index_details;
+
+    let vector = |first_coords: &[f32]| {
+        FixedSizeListArray::try_new_from_values(
+            Float32Array::from_iter_values(first_coords.iter().flat_map(|&x| {
+                let mut v = [0.0; DIM];
+                v[0] = x;
+                v[1] = (1.0 - x * x).sqrt();
+                v
+            })),
+            DIM as i32,
+        )
+        .unwrap()
+    };
+    let rows = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from_iter_values(0..4)) as ArrayRef,
+        ),
+        (
+            "vector",
+            Arc::new(vector(&[1.0, 0.65, 0.59, 0.40])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(rows.clone())], rows.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    let ivf = IvfBuildParams::try_with_centroids(1, Arc::new(vector(&[0.0]))).unwrap();
+    let mut rq = RQBuildParams::with_rotation_type(8, RQRotationType::Fast);
+    let mut rotation = RabitQuantizer::new::<Float32Type>(8, DIM as i32)
+        .metadata_ref()
+        .clone();
+    for (i, signs) in rotation
+        .fast_rotation_signs
+        .as_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        *signs = (i * 37 + 19) as u8;
+    }
+    rq.rotation = Some(rotation);
+    let quantized = if quantized_type == IndexType::IvfSq {
+        VectorIndexParams::with_ivf_sq_params(
+            DistanceType::Cosine,
+            ivf.clone(),
+            SQBuildParams::default(),
+        )
+    } else {
+        VectorIndexParams::with_ivf_rq_params(DistanceType::Cosine, ivf.clone(), rq)
+    };
+    let flat = VectorIndexParams::with_ivf_flat_params(DistanceType::Cosine, ivf);
+    let (physical, declaration) = if physical_quantized {
+        (&quantized, &flat)
+    } else {
+        (&flat, &quantized)
+    };
+    let segment = build_vector_segment(&mut dataset, physical, vec![0]).await;
+    let correct = commit_raw_index_segments(
+        &dataset,
+        vec![("vector_idx", segment.clone())],
+        vec![],
+        false,
+    )
+    .await
+    .unwrap();
+    let mut mislabeled = segment.clone();
+    mislabeled.index_details = Some(Arc::new(vector_index_details(declaration, Some(4))));
+    let mislabeled = commit_raw_index_segments(
+        &correct,
+        vec![("vector_idx", mislabeled)],
+        vec![segment],
+        false,
+    )
+    .await
+    .unwrap();
+
+    let query = vector(&[1.0]).value(0);
+    for exact in [false, true] {
+        let mut results = Vec::new();
+        for table in [&correct, &mislabeled] {
+            let mut scan = table.scan();
+            scan.nearest("vector", query.as_ref(), 3)
+                .unwrap()
+                .nprobes(1)
+                .approx_mode(ApproxMode::Accurate)
+                .distance_range(Some(0.30), Some(0.50))
+                .project(&["id"])
+                .unwrap();
+            if exact {
+                scan.refine(2);
+            }
+            assert!(scan.explain_plan(false).await.unwrap().contains("ANNIvf"));
+            results.push(scan.try_into_batch().await.unwrap());
+        }
+        assert_eq!(results[0], results[1], "exact={exact}");
+        let ids = results[1]["id"].as_primitive::<Int32Type>().values();
+        let distances = results[1][DIST_COL].as_primitive::<Float32Type>().values();
+        assert_eq!(
+            ids.as_ref(),
+            &[1, 2],
+            "exact={exact}, distances={distances:?}"
+        );
+        let tolerance = if !physical_quantized || exact {
+            1e-5
+        } else {
+            0.01
+        };
+        for (&distance, expected) in distances.iter().zip([0.35, 0.41]) {
+            assert!((0.30..0.50).contains(&distance));
+            assert!((distance - expected).abs() < tolerance);
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_ivf_partition_shape_per_segment_only_reads_index_file() {
     let mut dataset = write_small_vector_dataset("memory://").await;
@@ -4579,20 +4992,36 @@ async fn test_ivf_partition_shape_per_segment_only_reads_index_file() {
     ));
 }
 
+/// Copy a committed `(0, 2)` index directory to a new UUID on disk so a
+/// commit test can attach it as an unlisted segment.
+fn clone_index_files(root: &std::path::Path, source_uuid: Uuid, new_uuid: Uuid) {
+    let indices_dir = root.join("_indices");
+    let src_dir = indices_dir.join(source_uuid.to_string());
+    let dst_dir = indices_dir.join(new_uuid.to_string());
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    for entry in std::fs::read_dir(&src_dir).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), dst_dir.join(entry.file_name())).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn test_vector_index_types_use_legacy_query_opener() {
-    let dataset = write_legacy_v1_dataset("memory://").await;
-    let segment = build_legacy_v1_segment(&dataset, DistanceType::L2, vec![0, 1]).await;
-    let uuid = segment.uuid;
-    let dataset = commit_raw_index_segments(&dataset, vec![("legacy", segment)], vec![], false)
+    let test_dir = copy_test_data_to_tmp("v0.11.0/legacy_hnsw_sq").unwrap();
+    let dataset = Dataset::open(&test_dir.path_str()).await.unwrap();
+    let segment = dataset
+        .load_index_by_name("vector_idx")
         .await
+        .unwrap()
         .unwrap();
+    let uuid = segment.uuid;
+    assert_eq!(index_file_version(&dataset, &segment).await, (0, 2));
     // The (0, 2) index-file format supports several index types and extensions.
     let opened = dataset
         .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
-    assert_eq!(opened.index_type(), IndexType::IvfHnswPq);
+    assert_eq!(opened.index_type(), IndexType::IvfHnswSq);
     assert_eq!(
         dataset.vector_index_types("vector", &[uuid]).await.unwrap(),
         [opened.index_type()]
@@ -4614,26 +5043,79 @@ async fn index_file_version(dataset: &Dataset, segment: &IndexMetadata) -> (u16,
     lance_io::utils::read_version(&footer).unwrap()
 }
 
-/// 256 rows of 8-dimensional vectors in two fragments, enough to train the
-/// codebook of a legacy IVF_HNSW_PQ index.
-async fn write_legacy_v1_dataset(uri: &str) -> Dataset {
-    gen_batch()
-        .col("vector", array::rand_vec::<Float32Type>(Dimension::from(8)))
-        .into_dataset(uri, FragmentCount::from(2), FragmentRowCount::from(128))
-        .await
-        .unwrap()
-}
-
-/// Writes a legacy IVF_HNSW_PQ index, a v1 Lance file (0,2), over all rows of
+/// Writes a legacy IVF_PQ index, a v1 Lance file (0,1), over all rows of
 /// `dataset` and describes it as a segment of `shared` covering `fragments`,
 /// with the blank details the releases that wrote this format left.
+/// Create a vector index on `column` that stores row ids, on a dataset that
+/// uses stable row ids and would otherwise get an address-domain one.
+///
+/// A precomputed partition map is keyed by the logical row ids its producer
+/// scanned, so a build that consumes one stays in the row-id domain: see
+/// `vector_build_stores_row_addrs`. It is the only way to reach a genuine
+/// row-id-domain segment in process -- relabelling a fresh build produces a
+/// segment that stores addresses while claiming ids, which is the wrong
+/// fixture for anything that reads what it stores.
+///
+/// Every row lands in one partition, which is what a caller that cares about
+/// the domain rather than about recall wants.
+pub async fn create_row_id_domain_vector_index(dataset: &mut Dataset, column: &str, name: &str) {
+    use lance_index::vector::ivf::IvfBuildParams;
+
+    let rows = dataset.count_rows(None).await.unwrap() as u64;
+    let map = RecordBatch::try_from_iter(vec![
+        (
+            "row_id",
+            Arc::new(UInt64Array::from_iter_values(0..rows)) as ArrayRef,
+        ),
+        (
+            "partition",
+            Arc::new(UInt32Array::from(vec![0u32; rows as usize])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let map_schema = map.schema();
+    let map_dir = TempStrDir::default();
+    Dataset::write(
+        RecordBatchIterator::new(vec![Ok(map)], map_schema),
+        map_dir.as_str(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let sample = dataset
+        .scan()
+        .project(&[column])
+        .unwrap()
+        .limit(Some(1), None)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let centroids = Arc::new(sample[column].as_fixed_size_list().slice(0, 1));
+    let mut ivf = IvfBuildParams::try_with_centroids(1, centroids).unwrap();
+    ivf.precomputed_partitions_file = Some(map_dir.as_str().to_owned());
+    let mut params = VectorIndexParams::ivf_flat(1, DistanceType::L2);
+    params.stages[0] = crate::index::vector::StageParams::Ivf(ivf);
+    dataset
+        .create_index(
+            &[column],
+            IndexType::Vector,
+            Some(name.to_string()),
+            &params,
+            true,
+        )
+        .await
+        .unwrap();
+}
+
 pub async fn build_legacy_v1_segment(
     dataset: &Dataset,
     metric: DistanceType,
     fragments: Vec<u32>,
 ) -> IndexMetadata {
     let uuid = Uuid::new_v4();
-    crate::index::vector::ivf::build_ivf_hnsw_pq_index(
+    crate::index::vector::ivf::build_ivf_pq_index(
         dataset,
         "vector",
         "shared",
@@ -4645,10 +5127,6 @@ pub async fn build_legacy_v1_segment(
             sample_rate: 2,
             ..Default::default()
         },
-        &HnswBuildParams::default()
-            .max_level(2)
-            .num_edges(4)
-            .ef_construction(16),
         &PQBuildParams {
             num_sub_vectors: 2,
             num_bits: 8,
@@ -4656,6 +5134,7 @@ pub async fn build_legacy_v1_segment(
             sample_rate: 2,
             ..Default::default()
         },
+        lance_index::progress::noop_progress(),
     )
     .await
     .unwrap();
@@ -4667,12 +5146,16 @@ pub async fn build_legacy_v1_segment(
         dataset_version: dataset.manifest.version,
         fragment_bitmap: Some(fragments.into_iter().collect()),
         index_details: Some(Arc::new(vector_index_details_default())),
-        index_version: IndexType::Vector.version(),
+        // The v1 writer above scans `_rowid`, so the segment must announce the
+        // domain it actually stores rather than the migration's version.
+        index_version: IndexType::Vector.row_id_domain_version(),
         created_at: Some(chrono::Utc::now()),
         base_id: None,
         files: None,
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     }
 }
 
@@ -4684,24 +5167,53 @@ pub async fn build_legacy_v1_segment(
 #[case::other_metric(DistanceType::Dot, false)]
 #[tokio::test]
 async fn test_raw_index_commit_opens_legacy_v1_segments(
-    #[case] incoming_metric: DistanceType,
+    #[case] retained_metric: DistanceType,
     #[case] accepted: bool,
 ) {
-    let dataset = write_legacy_v1_dataset("memory://").await;
-    let retained = build_legacy_v1_segment(&dataset, DistanceType::L2, vec![0]).await;
-    assert_eq!(index_file_version(&dataset, &retained).await, (0, 2));
-    let dataset = commit_raw_index_segments(&dataset, vec![("shared", retained)], vec![], false)
+    let test_dir = copy_test_data_to_tmp("v0.11.0/legacy_hnsw_sq").unwrap();
+    let mut dataset = Dataset::open(&test_dir.path_str()).await.unwrap();
+    let legacy = dataset
+        .load_index_by_name("vector_idx")
         .await
+        .unwrap()
         .unwrap();
-    let incoming = build_legacy_v1_segment(&dataset, incoming_metric, vec![1]).await;
+    assert_eq!(index_file_version(&dataset, &legacy).await, (0, 2));
+
+    let incoming_uuid = Uuid::new_v4();
+    clone_index_files(test_dir.std_path(), legacy.uuid, incoming_uuid);
+    let incoming = IndexMetadata {
+        uuid: incoming_uuid,
+        fragment_bitmap: Some([1u32].into_iter().collect()),
+        files: None,
+        ..legacy.clone()
+    };
     assert_eq!(index_file_version(&dataset, &incoming).await, (0, 2));
 
+    if !accepted {
+        dataset.drop_index("vector_idx").await.unwrap();
+        let params = VectorIndexParams::with_ivf_hnsw_sq_params(
+            retained_metric,
+            IvfBuildParams::new(2),
+            HnswBuildParams::default(),
+            SQBuildParams::default(),
+        );
+        let retained = build_vector_segment(&mut dataset, &params, vec![0]).await;
+        dataset =
+            commit_raw_index_segments(&dataset, vec![("vector_idx", retained)], vec![], false)
+                .await
+                .unwrap();
+    }
+
     let result =
-        commit_raw_index_segments(&dataset, vec![("shared", incoming)], vec![], false).await;
+        commit_raw_index_segments(&dataset, vec![("vector_idx", incoming)], vec![], false).await;
     if accepted {
         let dataset = result.unwrap();
         assert_eq!(
-            dataset.load_indices_by_name("shared").await.unwrap().len(),
+            dataset
+                .load_indices_by_name("vector_idx")
+                .await
+                .unwrap()
+                .len(),
             2
         );
     } else {
@@ -4711,62 +5223,10 @@ async fn test_raw_index_commit_opens_legacy_v1_segments(
             "expected InvalidInput, got {err:?}"
         );
         assert!(
-            err.to_string().contains("Dot") && err.to_string().contains("IVF_HNSW_PQ"),
+            err.to_string().contains("L2") && err.to_string().contains("IVF_HNSW_SQ"),
             "{err}"
         );
     }
-}
-
-/// A legacy IVF_HNSW_PQ segment has no incremental writer: optimize refuses
-/// it with an error naming the index type, and the retrain the error suggests
-/// rebuilds it as one current-format segment over every fragment.
-#[tokio::test]
-async fn test_optimize_legacy_v1_hnsw_pq_refuses_incremental_optimize_and_retrains() {
-    let dataset = write_legacy_v1_dataset("memory://").await;
-    let segment = build_legacy_v1_segment(&dataset, DistanceType::L2, vec![0, 1]).await;
-    let dataset = commit_raw_index_segments(&dataset, vec![("shared", segment)], vec![], false)
-        .await
-        .unwrap();
-    let appended = gen_batch()
-        .col("vector", array::rand_vec::<Float32Type>(Dimension::from(8)))
-        .into_batch_rows(RowCount::from(64))
-        .unwrap();
-    let mut dataset = InsertBuilder::new(Arc::new(dataset))
-        .with_params(&WriteParams {
-            mode: WriteMode::Append,
-            ..Default::default()
-        })
-        .execute(vec![appended])
-        .await
-        .unwrap();
-
-    let err = dataset
-        .optimize_indices(&OptimizeOptions::default())
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err, lance_core::Error::NotSupported { .. }),
-        "expected NotSupported, got {err:?}"
-    );
-    assert!(
-        err.to_string().contains("IVF_HNSW_PQ") && err.to_string().contains("retrain"),
-        "{err}"
-    );
-
-    dataset
-        .optimize_indices(&OptimizeOptions::retrain())
-        .await
-        .unwrap();
-    let segments = dataset.load_indices_by_name("shared").await.unwrap();
-    assert_eq!(segments.len(), 1);
-    assert!(matches!(
-        index_file_version(&dataset, &segments[0]).await,
-        (0, 3) | (2, _)
-    ));
-    assert_eq!(
-        segments[0].fragment_bitmap.as_ref().unwrap(),
-        dataset.table_state.fragment_bitmap.as_ref()
-    );
 }
 
 #[tokio::test]
@@ -5011,7 +5471,7 @@ async fn test_merge_existing_hnsw_segments_rejects_mismatched_build_params() {
 }
 
 #[tokio::test]
-async fn test_merge_index_metadata_reports_progress() {
+async fn test_merge_segments_reports_progress() {
     const INDEX_NAME: &str = "vector_idx";
 
     let test_dir = TempStrDir::default();
@@ -5887,6 +6347,148 @@ async fn test_multivector_search_falls_back_to_xtr() {
     let plan = scanner.explain_plan(false).await.unwrap();
     assert!(!plan.contains("Warp:"), "{plan}");
     assert_eq!(scanner.try_into_batch().await.unwrap().num_rows(), 10);
+}
+
+/// Unrefined XTR multivector search on IVF_HNSW_SQ must scale squared-L2
+/// quantized distances to cosine distance (`1 - cos`) rather than `2 * (1 - cos)`.
+#[tokio::test]
+async fn test_multivector_xtr_ivf_hnsw_sq_cosine_distance_scale() {
+    let test_dir = TempStrDir::default();
+    let (mut dataset, vectors) =
+        generate_multivec_test_dataset::<Float32Type>(test_dir.as_str(), 0.0..1.0).await;
+    let num_partitions = 2;
+    let params = VectorIndexParams::with_ivf_hnsw_sq_params(
+        DistanceType::Cosine,
+        IvfBuildParams::new(num_partitions),
+        HnswBuildParams::default(),
+        SQBuildParams::default(),
+    );
+    dataset
+        .create_index(&["vector"], IndexType::Vector, None, &params, true)
+        .await
+        .unwrap();
+
+    let k = 10;
+    let query = vectors.value(0);
+    let mut scanner = dataset.scan();
+    scanner
+        .nearest("vector", &query, k)
+        .unwrap()
+        .nprobes(num_partitions);
+    let plan = scanner.explain_plan(false).await.unwrap();
+    assert!(!plan.contains("Warp:"), "{plan}");
+
+    let results = scanner.try_into_batch().await.unwrap();
+    let ground_truth = multivec_ground_truth(
+        &vectors,
+        query.as_ref(),
+        vectors.len(),
+        DistanceType::Cosine,
+    );
+    let expected_by_id: HashMap<u64, f32> = ground_truth.iter().map(|&(d, id)| (id, d)).collect();
+
+    let ids = results["id"].as_primitive::<UInt64Type>().values();
+    let distances = results[DIST_COL].as_primitive::<Float32Type>().values();
+    assert_eq!(ids.len(), k);
+    let mut checked_non_zero = false;
+    for (&id, &dist) in ids.iter().zip(distances.iter()) {
+        let expected = expected_by_id[&id];
+        if expected > 0.1 {
+            checked_non_zero = true;
+        }
+        assert!(
+            (dist - expected).abs() < 0.15,
+            "row {id}: XTR distance {dist} diverged from exact cosine distance {expected}"
+        );
+    }
+    assert!(
+        checked_non_zero,
+        "expected at least one non-zero-distance row in results"
+    );
+}
+
+/// XTR multivector search must apply `distance_range` to the combined
+/// document-level distance, not to individual per-token ANN searches.
+#[tokio::test]
+async fn test_multivector_xtr_distance_range_is_document_level() {
+    use arrow_array::builder::{FixedSizeListBuilder, Float32Builder, ListBuilder};
+    let test_dir = TempStrDir::default();
+    let dim = 16;
+    let mut doc_builders =
+        ListBuilder::new(FixedSizeListBuilder::new(Float32Builder::new(), dim as i32));
+
+    // Create 32 rows of 2-token multivectors with known cosine distances to query [e0, e1]:
+    // - row 0: [e0, e1] -> token dists (0.0, 0.0), doc dist = 0.0 (below lower_bound 0.1)
+    // - row 1: [e0, 0.7*e1 + sqrt(1-0.49)*e2] -> token dists (0.0, 0.3), doc dist = 0.3 (in [0.1, 1.0))
+    // - rows 2..32: [e3, e4] -> token dists (1.0, 1.0), doc dist = 2.0 (above upper_bound 1.0)
+    let c = 0.7f32;
+    let s = (1.0f32 - c * c).sqrt();
+    for row in 0..32u64 {
+        let fsl = doc_builders.values();
+        for tok in 0..2 {
+            let values = fsl.values();
+            let mut vec = vec![0.0f32; dim];
+            match (row, tok) {
+                (0, 0) => vec[0] = 1.0,
+                (0, 1) => vec[1] = 1.0,
+                (1, 0) => vec[0] = 1.0,
+                (1, 1) => {
+                    vec[1] = c;
+                    vec[2] = s;
+                }
+                (_, 0) => vec[3] = 1.0,
+                _ => vec[4] = 1.0,
+            }
+            for v in vec {
+                values.append_value(v);
+            }
+            fsl.append(true);
+        }
+        doc_builders.append(true);
+    }
+
+    let vectors: ArrayRef = Arc::new(doc_builders.finish());
+    let ids: ArrayRef = Arc::new(UInt64Array::from_iter_values(0..32));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::UInt64, false),
+        Field::new("vector", vectors.data_type().clone(), false),
+    ]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![ids, vectors.clone()]).unwrap();
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+    let mut dataset = Dataset::write(reader, test_dir.as_str(), None)
+        .await
+        .unwrap();
+
+    let params = VectorIndexParams::ivf_hnsw(
+        DistanceType::Cosine,
+        IvfBuildParams::new(2),
+        HnswBuildParams::default(),
+    );
+    dataset
+        .create_index(&["vector"], IndexType::Vector, None, &params, true)
+        .await
+        .unwrap();
+
+    let query = vectors.as_list::<i32>().value(0);
+    let mut scanner = dataset.scan();
+    scanner
+        .nearest("vector", &query, 10)
+        .unwrap()
+        .nprobes(2)
+        .distance_range(Some(0.1), Some(1.0));
+    let plan = scanner.explain_plan(false).await.unwrap();
+    assert!(!plan.contains("Warp:"), "{plan}");
+
+    let results = scanner.try_into_batch().await.unwrap();
+    let result_ids = results["id"].as_primitive::<UInt64Type>().values();
+    let result_dists = results[DIST_COL].as_primitive::<Float32Type>().values();
+
+    assert_eq!(result_ids, &[1]);
+    assert!(
+        (result_dists[0] - 0.3).abs() < 1e-4,
+        "expected doc distance ~0.3, got {}",
+        result_dists[0]
+    );
 }
 
 #[tokio::test]
@@ -6772,7 +7374,7 @@ impl ConcurrencyProbeStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl object_store::ObjectStore for ConcurrencyProbeStore {
     async fn put_opts(
         &self,
@@ -7036,6 +7638,7 @@ async fn test_hnsw_prefix_graph_loads_without_dropped_rows() {
         original.raw_cache.clone(),
         original.io_parallelism,
         original.rq_search_cache.clone(),
+        original.scratch_pool.clone(),
         original.origin_latency,
     )
     .unwrap();
@@ -9130,6 +9733,22 @@ async fn row_ids_matching(dataset: &Dataset, predicate: &str) -> HashSet<u64> {
         .collect()
 }
 
+/// [`row_ids_matching`] in the row-address domain: what an index built from
+/// `VECTOR_ROW_ADDR_DOMAIN_VERSION` onward both filters and reports in, before
+/// the search exec translates its hits back to row ids.
+async fn row_addrs_matching(dataset: &Dataset, predicate: &str) -> HashSet<u64> {
+    let mut scan = dataset.scan();
+    scan.with_row_address();
+    scan.filter(predicate).unwrap();
+    let batch = scan.try_into_batch().await.unwrap();
+    batch[lance_core::ROW_ADDR]
+        .as_primitive::<UInt64Type>()
+        .values()
+        .iter()
+        .copied()
+        .collect()
+}
+
 struct OptimizeAfterDelete {
     deleted_row_ids: HashSet<u64>,
     index_row_ids: HashSet<u64>,
@@ -9529,9 +10148,7 @@ async fn test_prewarm_selected_vector_partitions(#[case] params: VectorIndexPara
                 .unwrap();
             let cached = pq
                 .index_cache
-                .get_with_key(&IVFPartitionKey::<FlatIndex, ProductQuantizer>::new(
-                    partition_id,
-                ))
+                .get_with_key(&PqPartitionKey::<FlatIndex>::new(partition_id))
                 .await
                 .is_some();
             assert_eq!(cached, selected, "partition {partition_id}");
@@ -9676,7 +10293,7 @@ impl PartitionBypassCacheBackend {
 /// Derive the internal cache keys of the IVF partition entries for an
 /// index, replicating the namespace path
 /// `dataset URI -> index UUID -> frag-reuse UUID` used when opening the
-/// index. V3 partitions use [`IVFPartitionKey`]; legacy (v0.1/v0.2)
+/// index. V3 PQ partitions use `PqPartitionKey`; legacy (v0.1/v0.2)
 /// indices use `LegacyIVFPartitionKey`.
 pub fn ivf_partition_cache_keys(
     dataset_uri: &str,
@@ -9696,11 +10313,11 @@ pub fn ivf_partition_cache_keys(
     (0..num_partitions)
         .map(|partition_id| {
             if matches!(index_version, IndexFileVersion::V3) {
-                let cache_key = IVFPartitionKey::<FlatIndex, ProductQuantizer>::new(partition_id);
+                let cache_key = PqPartitionKey::<FlatIndex>::new(partition_id);
                 let mut builder = KeyBuilder::new(
                     namespace,
-                    IVFPartitionKey::<FlatIndex, ProductQuantizer>::stable_type_id(),
-                    IVFPartitionKey::<FlatIndex, ProductQuantizer>::schema(),
+                    PqPartitionKey::<FlatIndex>::stable_type_id(),
+                    PqPartitionKey::<FlatIndex>::schema(),
                 );
                 cache_key.write_key(&mut builder);
                 builder.finish()
@@ -9718,7 +10335,7 @@ pub fn ivf_partition_cache_keys(
         .collect()
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl lance_core::cache::CacheBackend for PartitionBypassCacheBackend {
     async fn get(
         &self,
@@ -9806,7 +10423,7 @@ impl lance_core::cache::CacheBackend for PartitionBypassCacheBackend {
             IvfBuildParams::new(4),
             PQBuildParams::default(),
         ),
-        <PartitionEntry<FlatIndex, ProductQuantizer> as CacheCodecImpl>::TYPE_ID
+        <PqPartitionData<FlatIndex> as CacheCodecImpl>::TYPE_ID
     )]
 #[case::ivf_hnsw_sq(
         VectorIndexParams::with_ivf_hnsw_sq_params(
@@ -9833,7 +10450,7 @@ impl lance_core::cache::CacheBackend for PartitionBypassCacheBackend {
             HnswBuildParams::default(),
             PQBuildParams::default(),
         ),
-        <PartitionEntry<HNSW, ProductQuantizer> as CacheCodecImpl>::TYPE_ID
+        <PqPartitionData<HNSW> as CacheCodecImpl>::TYPE_ID
     )]
 #[case::ivf_hnsw_flat(
         VectorIndexParams::ivf_hnsw(
@@ -10201,7 +10818,7 @@ async fn test_request_planner_preloads_partitions(
     // Searching every partition of a freshly opened index reads each one
     // with its own request unless the reads are planned.
     let uuid = dataset.load_indices().await.unwrap()[0].uuid;
-    let search_partitions = |session: crate::session::Session| {
+    let search_partitions = |session: crate::session::Session, is_governed: bool| {
         let query_vector = query_vector.clone();
         let uri = dir.as_str().to_owned();
         async move {
@@ -10232,12 +10849,16 @@ async fn test_request_planner_preloads_partitions(
             let (partitions, q_c_dists) = index.find_partitions(&query).unwrap();
             let num_partitions = partitions.len();
             let (partitions, q_c_dists) = (Arc::new(partitions), Arc::new(q_c_dists));
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(0));
+            let memory = is_governed
+                .then(|| PartitionSearchMemory::for_pool(&pool).unwrap())
+                .map(|memory| SegmentSearchMemory::new(memory, &index));
             let mut runs = Vec::new();
             for _ in 0..2 {
                 let io_stats = lance_io::scheduler::IoStats::new();
-                let results = index
-                    .clone()
-                    .search_partitions(
+                let results = with_search_memory(
+                    memory.clone(),
+                    index.clone().search_partitions(
                         query.clone(),
                         partitions.clone(),
                         q_c_dists.clone(),
@@ -10246,19 +10867,22 @@ async fn test_request_planner_preloads_partitions(
                         Arc::new(NoFilter),
                         None,
                         Arc::new(IoMetrics(io_stats.clone())),
-                    )
-                    .await
-                    .unwrap()
-                    .try_collect::<Vec<_>>()
-                    .await
-                    .unwrap();
+                    ),
+                )
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
                 runs.push((results, io_stats.snapshot()));
             }
             (num_partitions, runs)
         }
     };
-    let (num_partitions, baseline) = search_partitions(crate::session::Session::default()).await;
-    let (_, planned) = search_partitions(planned_session()).await;
+    let (num_partitions, baseline) =
+        search_partitions(crate::session::Session::default(), false).await;
+    let (_, planned) = search_partitions(planned_session(), false).await;
+    let (_, governed) = search_partitions(planned_session(), true).await;
     assert_ge!(num_partitions, NUM_PARTITIONS / 2);
     for ((baseline_results, _), (planned_results, _)) in baseline.iter().zip(&planned) {
         assert_eq!(planned_results, baseline_results);
@@ -10270,13 +10894,603 @@ async fn test_request_planner_preloads_partitions(
         baseline_cold.iops,
         "planned {planned_cold:?}, per partition {baseline_cold:?}"
     );
-    // The planned search cached every partition it loaded.
+    // Under governance the configured planner cannot preload the entire range.
+    // Individual cold loads still populate the same partition cache.
+    assert_eq!(governed[0].0, baseline[0].0);
+    assert_ge!(governed[0].1.iops, num_partitions as u64);
+    assert_eq!(governed[1].0, baseline[1].0);
     assert_eq!(planned[1].1.iops, 0, "{:?}", planned[1].1);
+    assert_eq!(governed[1].1.iops, 0, "{:?}", governed[1].1);
 }
 
+/// Four fragments under stable row ids, so a row id and its row address are
+/// different numbers for every row past the first fragment. The dataset opts
+/// into the row-address domain, so a vector index built on it stores
+/// addresses.
+async fn multi_fragment_stable_row_id_dataset(uri: &str, rows: usize) -> (Dataset, RecordBatch) {
+    let (batch, schema) = make_seeded_vector_batch(rows);
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], schema),
+        uri,
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: rows / 4,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .update_config([(
+            crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+            "true",
+        )])
+        .await
+        .unwrap();
+    assert!(dataset.manifest().uses_stable_row_ids());
+    assert!(dataset.get_fragments().len() > 1);
+    (dataset, batch)
+}
+
+/// Stable row ids alone keep a new vector index in the row-id domain: only
+/// the dataset's opt-in moves a build to row addresses.
+#[tokio::test]
+async fn test_vector_index_stays_in_row_id_domain_without_opt_in() {
+    const ROWS: usize = 64;
+    let dir = TempStrDir::default();
+    let (mut dataset, _batch) = multi_fragment_stable_row_id_dataset(dir.as_str(), ROWS).await;
+    dataset
+        .update_config([(
+            crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+            None,
+        )])
+        .await
+        .unwrap();
+    let params = VectorIndexParams::ivf_flat(2, DistanceType::L2);
+    dataset
+        .create_index(&["vector"], IndexType::Vector, None, &params, false)
+        .await
+        .unwrap();
+
+    let segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    assert_eq!(segments.len(), 1);
+    assert_eq!(
+        segments[0].index_version,
+        IndexType::IvfFlat.row_id_domain_version()
+    );
+    assert!(!segments[0].results_are_row_addrs());
+    let columns = aux_file_columns(&dataset, &segments[0].uuid.to_string()).await;
+    assert!(
+        columns.contains(&ROW_ID.to_string())
+            && !columns.contains(&lance_core::ROW_ADDR.to_string()),
+        "a row-id-domain auxiliary file names its identity column {ROW_ID}: {columns:?}"
+    );
+}
+
+/// An address-domain index keeps its domain after the opt-in is withdrawn:
+/// the delta an append adds and the segments compaction remaps take the
+/// existing segments' domain, not the key's. Otherwise one index would mix
+/// row ids and row addresses.
+#[tokio::test]
+async fn test_vector_index_keeps_row_addr_domain_after_opt_in_withdrawn() {
+    const ROWS: usize = 64;
+    let dir = TempStrDir::default();
+    let (mut dataset, batch) = multi_fragment_stable_row_id_dataset(dir.as_str(), ROWS).await;
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vec_idx".to_owned()),
+            &VectorIndexParams::ivf_flat(2, DistanceType::L2),
+            false,
+        )
+        .await
+        .unwrap();
+    dataset
+        .update_config([(
+            crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+            None,
+        )])
+        .await
+        .unwrap();
+
+    async fn assert_all_segments_are_row_addr_domain(dataset: &Dataset, stage: &str) {
+        let segments = dataset.load_indices_by_name("vec_idx").await.unwrap();
+        assert!(!segments.is_empty());
+        for segment in &segments {
+            assert_eq!(
+                segment.index_version,
+                lance_index::VECTOR_ROW_ADDR_DOMAIN_VERSION as i32,
+                "{stage}: segment {}",
+                segment.uuid
+            );
+            assert!(segment.results_are_row_addrs(), "{stage}: {}", segment.uuid);
+            let columns = aux_file_columns(dataset, &segment.uuid.to_string()).await;
+            assert!(
+                columns.contains(&lance_core::ROW_ADDR.to_string()),
+                "{stage}: segment {} names its identity {columns:?}",
+                segment.uuid
+            );
+        }
+    }
+
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            None,
+        )
+        .await
+        .unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    assert_eq!(
+        dataset.load_indices_by_name("vec_idx").await.unwrap().len(),
+        2,
+        "the append should add a delta segment"
+    );
+    assert_all_segments_are_row_addr_domain(&dataset, "after optimize").await;
+
+    compact_files(&mut dataset, CompactionOptions::default(), None)
+        .await
+        .unwrap();
+    assert_all_segments_are_row_addr_domain(&dataset, "after compact").await;
+}
+
+/// A segment whose auxiliary file names its identity column for one domain
+/// while its `index_version` declares the other is refused when it is opened,
+/// rather than read as the wrong numbering system.
+///
+/// The relabelled segment here is exactly the shape a bad writer would
+/// produce: v4 files (a `_rowaddr` column holding addresses) under a legacy
+/// version. The identifiers are `u64` on both sides, so nothing but this
+/// check stands between it and silently wrong rows.
+#[tokio::test]
+async fn test_vector_segment_with_contradicting_identity_column_is_refused() {
+    const ROWS: usize = 64;
+    let dir = TempStrDir::default();
+    let (mut dataset, _batch) = multi_fragment_stable_row_id_dataset(dir.as_str(), ROWS).await;
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vec_idx".to_owned()),
+            &VectorIndexParams::ivf_flat(2, DistanceType::L2),
+            false,
+        )
+        .await
+        .unwrap();
+    let segments = dataset.load_indices_by_name("vec_idx").await.unwrap();
+    assert!(segments[0].results_are_row_addrs());
+    let columns = aux_file_columns(&dataset, &segments[0].uuid.to_string()).await;
+    assert!(columns.contains(&lance_core::ROW_ADDR.to_string()));
+
+    let legacy_segment = crate::utils::test::as_legacy_row_id_segment(segments[0].clone());
+    let uuid = legacy_segment.uuid;
+    dataset
+        .commit_existing_index_segments("vec_idx", "vector", vec![legacy_segment])
+        .await
+        .unwrap();
+
+    // Opened fresh, as the reader worth protecting is: this process already
+    // holds a reconstructable state for the segment from the build above, and
+    // the check runs where the auxiliary file is read.
+    let reader = Dataset::open(dir.as_str()).await.unwrap();
+    let error = reader
+        .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("stores its identities under `_rowaddr`")
+            && error.contains("declares the row-id domain"),
+        "the refusal must name both the column found and the domain declared: {error}"
+    );
+}
+
+/// What a vector index built on a stable-row-id dataset stores is the physical
+/// row address of each vector, not its row id -- and a search through it still
+/// reports row ids, because everything above the index node is keyed by them.
+#[tokio::test]
+async fn test_vector_index_stores_row_addresses_under_stable_row_ids() {
+    const ROWS: usize = 256;
+    let dir = TempStrDir::default();
+    let (mut dataset, batch) = multi_fragment_stable_row_id_dataset(dir.as_str(), ROWS).await;
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            None,
+            &VectorIndexParams::ivf_flat(2, DistanceType::L2),
+            false,
+        )
+        .await
+        .unwrap();
+
+    let segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    assert_eq!(segments.len(), 1);
+    assert_eq!(
+        segments[0].index_version as u32,
+        lance_index::VECTOR_ROW_ADDR_DOMAIN_VERSION
+    );
+    assert!(segments[0].results_are_row_addrs());
+
+    let index = dataset
+        .open_vector_index("vector", &segments[0].uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    // The column is named for what it holds, so a reader that ignores
+    // `index_version` finds no `_rowid` rather than reading addresses as ids.
+    let columns = aux_file_columns(&dataset, &segments[0].uuid.to_string()).await;
+    assert!(
+        columns.contains(&lance_core::ROW_ADDR.to_string()),
+        "the auxiliary file must name its identity column {}: {columns:?}",
+        lance_core::ROW_ADDR
+    );
+    assert!(
+        !columns.contains(&ROW_ID.to_string()),
+        "the auxiliary file must not also carry a {ROW_ID} column: {columns:?}"
+    );
+
+    let mut stored = HashSet::new();
+    for partition in 0..index.ivf_model().num_partitions() {
+        for batch in index.partition_storage_batches(partition).await.unwrap() {
+            stored.extend(batch[ROW_ID].as_primitive::<UInt64Type>().values().iter());
+        }
+    }
+    let addrs = row_addrs_matching(&dataset, "id >= 0").await;
+    let ids = row_ids_matching(&dataset, "id >= 0").await;
+    assert_eq!(stored, addrs, "the index must store physical row addresses");
+    assert_ne!(
+        addrs, ids,
+        "the fixture must span fragments, or the two domains would coincide"
+    );
+
+    // The search node translates those addresses back, so the plan above it
+    // never sees one.
+    let mut scan = dataset.scan();
+    scan.nearest("vector", &batch["vector"].as_fixed_size_list().value(0), 8)
+        .unwrap()
+        .with_row_id();
+    let results = scan.try_into_batch().await.unwrap();
+    let hits = results[ROW_ID]
+        .as_primitive::<UInt64Type>()
+        .values()
+        .iter()
+        .copied()
+        .collect::<HashSet<_>>();
+    assert_eq!(hits.len(), 8);
+    assert!(
+        hits.is_subset(&ids),
+        "a search must report row ids, got {hits:?}"
+    );
+}
+
+/// Without stable row ids a row id and a row address are the same number, so a
+/// fresh build keeps the version its subtype carried before the migration and
+/// an older reader can still read it.
+#[tokio::test]
+async fn test_vector_index_keeps_legacy_version_without_stable_row_ids() {
+    let (batch, schema) = make_seeded_vector_batch(256);
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: false,
+            max_rows_per_file: 64,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            None,
+            &VectorIndexParams::ivf_flat(2, DistanceType::L2),
+            false,
+        )
+        .await
+        .unwrap();
+    let segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    assert_eq!(
+        segments[0].index_version,
+        IndexType::IvfFlat.row_id_domain_version()
+    );
+    assert!(!segments[0].results_are_row_addrs());
+    // The older version and the older column name go together: a reader that
+    // understands the version understands the file it finds.
+    let columns = aux_file_columns(&dataset, &segments[0].uuid.to_string()).await;
+    assert!(columns.contains(&ROW_ID.to_string()), "{columns:?}");
+    assert!(
+        !columns.contains(&lance_core::ROW_ADDR.to_string()),
+        "{columns:?}"
+    );
+}
+
+/// A query reads every segment of an index and merges their hits on the stored
+/// identifier alone, so a set that disagrees on the domain is refused by name
+/// rather than silently comparing a row id against a row address.
+#[tokio::test]
+async fn test_vector_search_rejects_mixed_identity_domains() {
+    const ROWS: usize = 256;
+    let dir = TempStrDir::default();
+    let (mut dataset, batch) = multi_fragment_stable_row_id_dataset(dir.as_str(), ROWS).await;
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            None,
+            &VectorIndexParams::ivf_flat(2, DistanceType::L2),
+            false,
+        )
+        .await
+        .unwrap();
+    let segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    let mut mixed = segments.clone();
+    mixed.push(crate::utils::test::as_legacy_row_id_segment(
+        IndexMetadata {
+            uuid: uuid::Uuid::new_v4(),
+            ..segments[0].clone()
+        },
+    ));
+
+    let index = dataset
+        .open_vector_index("vector", &segments[0].uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let error = crate::index::vector::LogicalVectorIndex::try_new(
+        "vector_idx".to_string(),
+        "vector".to_string(),
+        mixed
+            .iter()
+            .map(|segment| (segment.clone(), index.clone()))
+            .collect(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("disagree on the identity domain they store")
+            && error.contains("stores row addresses")
+            && error.contains("stores row ids"),
+        "the error must name both offenders: {error}"
+    );
+    let _ = batch;
+}
+
+/// A filtered vector search consults its prefilter against the addresses the
+/// index stores. A filtered scan produces that mask as row ids, which have to
+/// be translated; a scalar index produces it as addresses, which must not be.
+/// Getting either wrong admits or excludes a row whose id collides with
+/// another row's address.
+///
+/// The nearest row to the query is deleted after both indices were built, so
+/// each still lists it. It sits among live neighbours in its fragment, so only
+/// the deletion mask keeps it out: the scalar index's address mask names it.
+#[rstest]
+#[case::filtered_scan(false)]
+#[case::scalar_index(true)]
+#[tokio::test]
+async fn test_filtered_vector_search_matches_the_filter_under_stable_row_ids(
+    #[case] has_scalar_index: bool,
+) {
+    const ROWS: usize = 256;
+    let dir = TempStrDir::default();
+    let (mut dataset, batch) = multi_fragment_stable_row_id_dataset(dir.as_str(), ROWS).await;
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            None,
+            &VectorIndexParams::ivf_flat(2, DistanceType::L2),
+            false,
+        )
+        .await
+        .unwrap();
+    if has_scalar_index {
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::BTree,
+                None,
+                &lance_index::scalar::ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+
+    // Only the last fragment's rows pass, which is exactly where a row id and
+    // a row address are furthest apart.
+    let predicate = format!("id >= {}", ROWS - ROWS / 4);
+    let nearest = ROWS - 1;
+    let before_delete = row_ids_matching(&dataset, &predicate).await;
+    dataset.delete(&format!("id = {nearest}")).await.unwrap();
+    let allowed = row_ids_matching(&dataset, &predicate).await;
+    assert_eq!(allowed.len(), before_delete.len() - 1);
+
+    let mut scan = dataset.scan();
+    scan.nearest(
+        "vector",
+        &batch["vector"].as_fixed_size_list().value(nearest),
+        16,
+    )
+    .unwrap()
+    .filter(&predicate)
+    .unwrap()
+    .prefilter(true)
+    .with_row_id();
+    if has_scalar_index {
+        // Otherwise this case silently tests the same path as `filtered_scan`.
+        let plan = scan.explain_plan(true).await.unwrap();
+        assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+    }
+    let results = scan.try_into_batch().await.unwrap();
+    let hits = results[ROW_ID]
+        .as_primitive::<UInt64Type>()
+        .values()
+        .iter()
+        .copied()
+        .collect::<HashSet<_>>();
+    assert_eq!(hits.len(), 16);
+    assert!(
+        hits.is_subset(&allowed),
+        "the prefilter admitted rows outside {predicate}: {:?}",
+        hits.difference(&allowed).collect::<Vec<_>>()
+    );
+}
+
+mod empty_prefilter_tests;
 mod native_fast_cache_tests;
 mod native_prewarm_tests;
 mod native_resident_tests;
 mod native_scan_tests;
 mod native_share_tests;
 mod native_storage_tests;
+mod row_address_domain_tests;
+
+struct BudgetedMetrics(lance_io::read_budget::BudgetReader);
+
+impl lance_index::metrics::MetricsCollector for BudgetedMetrics {
+    fn record_parts_loaded(&self, _: usize) {}
+    fn record_index_loads(&self, _: usize) {}
+    fn record_comparisons(&self, _: usize) {}
+    fn read_budget(&self) -> Option<lance_io::read_budget::BudgetReader> {
+        Some(self.0.sibling())
+    }
+}
+
+/// Two queries sharing one load of a partition the cache refuses each hold
+/// only their own reservation, so when one finishes the other can still take
+/// its query's overdraft for its next partition.
+#[tokio::test]
+async fn test_shared_partition_load_keeps_each_query_to_its_own_reservation() {
+    use crate::index::vector::ivf::search_memory::{PartitionReservation, with_partition_memory};
+    use lance_io::read_budget::{QueryId, ReadMemoryBudget};
+
+    let cache = LanceCache::with_backend(Arc::new(
+        lance_core::cache::QuickCacheBackend::with_capacity(1),
+    ));
+    let weak = WeakLanceCache::from(&cache);
+    let key = IVFPartitionKey::<FlatIndex, FlatQuantizer>::new(0);
+    let budget = Arc::new(ReadMemoryBudget::new(3));
+    let query_a = QueryId::unique();
+    let a_metrics = BudgetedMetrics(budget.reader(query_a.clone()));
+    let b_metrics = BudgetedMetrics(budget.reader(QueryId::unique()));
+    let entry = || {
+        let vectors =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0_f32; 16]), 4)
+                .unwrap();
+        PartitionEntry::<FlatIndex, FlatQuantizer>::new(
+            FlatIndex::default(),
+            FlatFloatStorage::new(vectors, DistanceType::L2),
+        )
+    };
+    let (release, wait) = tokio::sync::oneshot::channel::<()>();
+    let a = lance_index::metrics::get_or_load(
+        &weak,
+        key.clone(),
+        &a_metrics,
+        || async { Ok(2) },
+        || async {
+            wait.await.unwrap();
+            Ok(entry())
+        },
+    );
+    tokio::pin!(a);
+    assert!(futures::poll!(&mut a).is_pending());
+    let b = lance_index::metrics::get_or_load(
+        &weak,
+        key.clone(),
+        &b_metrics,
+        || async { Ok(2) },
+        || async { Ok(entry()) },
+    );
+    tokio::pin!(b);
+    assert!(futures::poll!(&mut b).is_pending());
+    release.send(()).unwrap();
+    let (a_entry, _) = a.await.unwrap();
+    let (b_entry, hit) = b.await.unwrap();
+    let (a_entry, a_charge) = a_entry.into_parts();
+    let (b_entry, b_charge) = b_entry.into_parts();
+    assert!(hit && Arc::ptr_eq(&a_entry, &b_entry));
+    assert_eq!(
+        cache.peek_tier_with_key(&key).await,
+        lance_core::cache::CacheTier::Absent
+    );
+    let hold = |charge| async move {
+        let holder = PartitionReservation::unpooled();
+        with_partition_memory(Some(holder.clone()), async {
+            super::hold_for_scoring(charge)
+        })
+        .await;
+        holder
+    };
+    let b_holder = hold(b_charge).await;
+    let a_holder = hold(a_charge).await;
+    drop((b_entry, b_holder));
+    assert_eq!(budget.reserved_bytes(), 2);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        budget.reader(query_a).admission().reserve(2),
+    )
+    .await
+    .expect("a query waited on a reservation another query held");
+    drop((a_entry, a_holder));
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
+/// Records the partition holder in scope while it searches.
+struct ScopeProbe(Arc<std::sync::Mutex<Option<Arc<PartitionReservation>>>>);
+
+#[lance_derive::async_trait]
+impl super::SharedQuantizedPartition for ScopeProbe {
+    async fn search(&self, _query: &Query) -> Result<RecordBatch> {
+        *self.0.lock().unwrap() = partition_memory();
+        Ok(RecordBatch::new_empty(Arc::new(
+            arrow_schema::Schema::empty(),
+        )))
+    }
+}
+
+#[tokio::test]
+async fn test_shared_quantized_search_runs_in_its_holder_scope() {
+    // CPU work a search dispatches keeps the holder in scope, so a cancelled
+    // search cannot release the charge before that work ends.
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let holder = PartitionReservation::unpooled();
+    let partition = super::HeldQuantizedPartition {
+        partition: Box::new(ScopeProbe(seen.clone())),
+        holder: holder.clone(),
+    };
+    let query = Query {
+        column: "vector".to_owned(),
+        key: Arc::new(Float32Array::from(vec![0.0_f32; 4])),
+        k: 1,
+        lower_bound: None,
+        upper_bound: None,
+        minimum_nprobes: 1,
+        maximum_nprobes: Some(1),
+        search_effort: 0.5,
+        ef: None,
+        refine_factor: None,
+        metric_type: Some(DistanceType::L2),
+        use_index: true,
+        query_parallelism: DEFAULT_QUERY_PARALLELISM,
+        dist_q_c: 0.0,
+        approx_mode: Default::default(),
+        segment_ef: Default::default(),
+        rq_graph_scoring: Default::default(),
+    };
+    super::SharedQuantizedPartition::search(&partition, &query)
+        .await
+        .unwrap();
+    let seen = seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("search ran outside a holder scope");
+    assert!(Arc::ptr_eq(&seen, &holder));
+}

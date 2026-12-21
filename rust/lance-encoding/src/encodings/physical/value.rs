@@ -354,7 +354,7 @@ impl ValueEncoder {
         }
 
         let leaf = match bits_per_item {
-            Some(bits) => EncodingUtils::flat(bits, None),
+            Some(bits) => EncodingUtils::flat(bits),
             None => EncodingUtils::constant(None),
         };
         let encoding = Self::make_fsl_encoding(&layers, leaf);
@@ -451,9 +451,7 @@ impl ValueEncoder {
                 has_validity = true;
                 EncodingUtils::constant(None)
             }
-            DataBlock::FixedWidth(fixed_width) => {
-                EncodingUtils::flat(fixed_width.bits_per_value, None)
-            }
+            DataBlock::FixedWidth(fixed_width) => EncodingUtils::flat(fixed_width.bits_per_value),
             DataBlock::FixedSizeList(inner) => Self::fsl_to_encoding(inner),
             _ => unreachable!(
                 "Unexpected data block type in value encoder's fsl_to_encoding: {}",
@@ -489,6 +487,7 @@ impl ValueEncoder {
         loop {
             cum_dim *= current.dimension;
             let mut child = *current.child;
+            let layer_has_validity = matches!(child, DataBlock::Nullable(_));
             if let DataBlock::Nullable(nullable) = child {
                 // Each item will need this many bytes of validity prepended to it
                 bytes_per_row += cum_dim.div_ceil(8) as usize;
@@ -514,16 +513,21 @@ impl ValueEncoder {
                     // All inner values are null.  Add all-zero validity bits so that
                     // bytes_per_row > 0 and the FullZip layout doesn't write bits_per_value=0,
                     // which would crash the reader when there are also no ctrl-word bytes.
-                    bytes_per_row += cum_dim.div_ceil(8) as usize;
-                    validity_iters.push(PerValueFslValidityIter {
-                        buffer: LanceBuffer::from(vec![
-                            0u8;
-                            cum_dim.div_ceil(8) as usize
-                                * num_values as usize
-                        ]),
-                        bits_per_row: cum_dim as usize,
-                        offset: 0,
-                    });
+                    // A nullable wrapper (as produced when decoding zipped rows) already
+                    // supplied this layer's validity, and `fsl_to_encoding` describes a
+                    // single validity layer either way.
+                    if !layer_has_validity {
+                        bytes_per_row += cum_dim.div_ceil(8) as usize;
+                        validity_iters.push(PerValueFslValidityIter {
+                            buffer: LanceBuffer::from(vec![
+                                0u8;
+                                cum_dim.div_ceil(8) as usize
+                                    * num_values as usize
+                            ]),
+                            bits_per_row: cum_dim as usize,
+                            offset: 0,
+                        });
+                    }
                     data_bytes_per_row = 0;
                     data_buffer = LanceBuffer::empty();
                     break;
@@ -591,7 +595,7 @@ impl BlockCompressor for ValueEncoder {
         };
         Ok((
             Some(fixed_width.data),
-            EncodingUtils::flat(fixed_width.bits_per_value, None),
+            EncodingUtils::flat(fixed_width.bits_per_value),
         ))
     }
 }
@@ -604,7 +608,7 @@ impl MiniBlockCompressor for ValueEncoder {
     ) -> Result<(MiniBlockCompressed, CompressiveEncoding)> {
         match chunk {
             DataBlock::FixedWidth(fixed_width) => {
-                let encoding = EncodingUtils::flat(fixed_width.bits_per_value, None);
+                let encoding = EncodingUtils::flat(fixed_width.bits_per_value);
                 Ok((Self::chunk_data(fixed_width, context)?, encoding))
             }
             DataBlock::FixedSizeList(fsl) => Self::miniblock_fsl(fsl, context, false),
@@ -671,7 +675,7 @@ impl ValueDecompressor {
         let validity_bytes = shape.row_validity_bytes()?;
         let bits_per_item = match leaf {
             Compression::Flat(flat) => {
-                if flat.bits_per_value == 0 || flat.data.is_some() {
+                if flat.bits_per_value == 0 {
                     return Err(Error::invalid_input(
                         "FSL requires positive plain Flat leaf width",
                     ));
@@ -709,6 +713,56 @@ impl ValueDecompressor {
 }
 
 impl BlockDecompressor for ValueDecompressor {
+    fn decompress_single_fixed(
+        &self,
+        data: &[u8],
+        num_values: u64,
+        index: usize,
+        out: &mut [u8],
+    ) -> Option<Result<()>> {
+        MiniBlockDecompressor::decompress_single_fixed(self, &[data], num_values, index as u64, out)
+    }
+
+    fn decompress_single_u16(
+        &self,
+        data: &[u8],
+        num_values: u64,
+        index: usize,
+    ) -> Option<Result<u16>> {
+        if !self.shape.layers.is_empty() || self.bits_per_value != 16 {
+            return None;
+        }
+        let Some(expected_bytes) = num_values
+            .checked_mul(2)
+            .and_then(|bytes| usize::try_from(bytes).ok())
+        else {
+            return Some(Err(Error::corrupt_file_named(
+                "flat",
+                format!("flat u16 byte length overflows for {num_values} values"),
+            )));
+        };
+        if data.len() != expected_bytes {
+            return Some(Err(Error::corrupt_file_named(
+                "flat",
+                format!(
+                    "flat u16 block has {} bytes, expected {expected_bytes} bytes for {num_values} values",
+                    data.len()
+                ),
+            )));
+        }
+        if (index as u64) >= num_values {
+            return Some(Err(Error::corrupt_file_named(
+                "flat",
+                format!("index {index} out of bounds for {num_values} values"),
+            )));
+        }
+        let byte_start = index * 2;
+        Some(Ok(u16::from_le_bytes([
+            data[byte_start],
+            data[byte_start + 1],
+        ])))
+    }
+
     fn decompress(&self, data: Option<LanceBuffer>, num_values: u64) -> Result<DataBlock> {
         let data = require_block_payload(data, "Flat block")?;
         if !self.shape.layers.is_empty() {
@@ -747,6 +801,44 @@ impl MiniBlockDecompressor for ValueDecompressor {
             .iter()
             .filter(|layer| layer.has_validity)
             .count()
+    }
+
+    fn single_fixed_value_bytes(&self) -> Option<usize> {
+        // Bound to scalar-sized fixed values (<= 256 bits) so oversized or corrupt Flat widths
+        // stay on `decompress_range`, which validates the payload before touching output buffers.
+        (self.shape.layers.is_empty()
+            && self.bits_per_value > 0
+            && self.bits_per_value <= 256
+            && self.bits_per_value.is_multiple_of(8))
+        .then_some((self.bits_per_value / 8) as usize)
+    }
+
+    fn decompress_single_fixed(
+        &self,
+        buffers: &[&[u8]],
+        num_values: u64,
+        row_idx: u64,
+        out: &mut [u8],
+    ) -> Option<Result<()>> {
+        if !self.shape.layers.is_empty()
+            || buffers.len() != 1
+            || !self.bits_per_value.is_multiple_of(8)
+            || row_idx >= num_values
+        {
+            return None;
+        }
+        let width = (self.bits_per_value / 8) as usize;
+        if out.len() != width {
+            return None;
+        }
+        let bytes = buffers[0];
+        let expected_bytes = usize::try_from(num_values).ok()?.checked_mul(width)?;
+        if bytes.len() != expected_bytes {
+            return None;
+        }
+        let start = usize::try_from(row_idx).ok()?.checked_mul(width)?;
+        out.copy_from_slice(&bytes[start..start + width]);
+        Some(Ok(()))
     }
 
     fn decompress(&self, data: Vec<LanceBuffer>, num_values: u64) -> Result<DataBlock> {
@@ -928,46 +1020,141 @@ impl ValueDecompressor {
         // No support for full-zip on per-value encodings
         assert_eq!(self.bits_per_item % 8, 0);
         let bytes_per_item = self.bits_per_item / 8;
-        let mut buffer_builders = Vec::with_capacity(self.shape.layers.len());
         let mut cum_dim = 1;
         let mut total_size_bytes = 0;
-        // First, go through the layers, setup our builders, allocate space
+        let mut validity_layers = Vec::with_capacity(self.shape.layers.len());
         for layer in &self.shape.layers {
             cum_dim *= layer.dimension as usize;
             if layer.has_validity {
                 let validity_size_bits = cum_dim;
                 let validity_size_bytes = validity_size_bits.div_ceil(8);
                 total_size_bytes += num_rows * validity_size_bytes;
-                buffer_builders.push(FslDecompressorValidityBuilder {
-                    buffer: BooleanBufferBuilder::new(validity_size_bits * num_rows),
-                    bits_per_row: cum_dim,
-                    bytes_per_row: validity_size_bytes,
-                })
+                validity_layers.push((validity_size_bits, validity_size_bytes));
             }
         }
         let num_items = num_rows * cum_dim;
         let data_size = num_items * bytes_per_item as usize;
         total_size_bytes += data_size;
-        let mut data_buffer = Vec::with_capacity(data_size);
+        let mut data_buffer = Vec::<u8>::with_capacity(data_size);
 
         assert_eq!(data.data.len(), total_size_bytes);
 
         let bytes_per_value = bytes_per_item as usize;
         let data_bytes_per_row = bytes_per_value * cum_dim;
 
-        // Next, unzip
-        let mut data_offset = 0;
-        while data_offset < total_size_bytes {
-            for builder in buffer_builders.iter_mut() {
-                let start = data_offset * 8;
-                let end = start + builder.bits_per_row;
-                builder.buffer.append_packed_range(start..end, &data.data);
-                data_offset += builder.bytes_per_row;
+        // Fast path for the common single-validity-layer FixedSizeList layout:
+        // unpack validity and data without per-row `BooleanBufferBuilder` calls.
+        let validity_bufs_vec: Vec<LanceBuffer> = if let &[(bits_per_row, bytes_per_row)] =
+            validity_layers.as_slice()
+            && (bits_per_row.is_multiple_of(8) || (1..=56).contains(&bits_per_row))
+        {
+            let row_stride = bytes_per_row + data_bytes_per_row;
+            let src = data.data.as_ref();
+            let src_ptr = src.as_ptr();
+            let out_data_ptr = data_buffer.as_mut_ptr();
+            let total_validity_bits = num_rows * bits_per_row;
+            let validity_buf = if bits_per_row.is_multiple_of(8) {
+                let total_validity_bytes = num_rows * bytes_per_row;
+                let mut val_out = Vec::<u8>::with_capacity(total_validity_bytes);
+                let val_ptr = val_out.as_mut_ptr();
+                for row in 0..num_rows {
+                    let row_off = row * row_stride;
+                    // SAFETY: `total_size_bytes == num_rows * row_stride == src.len()`, and
+                    // `val_out` / `data_buffer` have exact capacities `num_rows * bytes_per_row`
+                    // and `num_rows * data_bytes_per_row`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            src_ptr.add(row_off),
+                            val_ptr.add(row * bytes_per_row),
+                            bytes_per_row,
+                        );
+                        std::ptr::copy_nonoverlapping(
+                            src_ptr.add(row_off + bytes_per_row),
+                            out_data_ptr.add(row * data_bytes_per_row),
+                            data_bytes_per_row,
+                        );
+                    }
+                }
+                // SAFETY: Every byte in `0..total_validity_bytes` was initialized above.
+                unsafe {
+                    val_out.set_len(total_validity_bytes);
+                }
+                LanceBuffer::from(val_out)
+            } else {
+                let mut val_out = Vec::<u8>::with_capacity(total_validity_bits.div_ceil(8));
+                let mask = (1u64 << bits_per_row) - 1;
+                let mut acc = 0u64;
+                let mut acc_bits = 0usize;
+                for row in 0..num_rows {
+                    let row_off = row * row_stride;
+                    let raw = if row_off + 8 <= total_size_bytes {
+                        // SAFETY: `row_off + 8 <= total_size_bytes == src.len()`.
+                        u64::from_le_bytes(unsafe { *(src_ptr.add(row_off) as *const [u8; 8]) })
+                    } else {
+                        let mut tail = [0u8; 8];
+                        tail[..bytes_per_row]
+                            .copy_from_slice(&src[row_off..row_off + bytes_per_row]);
+                        u64::from_le_bytes(tail)
+                    };
+                    let bits = raw & mask;
+                    acc |= bits << acc_bits;
+                    acc_bits += bits_per_row;
+                    if acc_bits >= 64 {
+                        val_out.extend_from_slice(&acc.to_le_bytes());
+                        acc_bits -= 64;
+                        acc = if acc_bits > 0 {
+                            bits >> (bits_per_row - acc_bits)
+                        } else {
+                            0
+                        };
+                    }
+                    // SAFETY: `row_off + bytes_per_row + data_bytes_per_row <= src.len()`, and
+                    // `data_buffer` has capacity `num_rows * data_bytes_per_row`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            src_ptr.add(row_off + bytes_per_row),
+                            out_data_ptr.add(row * data_bytes_per_row),
+                            data_bytes_per_row,
+                        );
+                    }
+                }
+                if acc_bits > 0 {
+                    val_out.extend_from_slice(&acc.to_le_bytes()[..acc_bits.div_ceil(8)]);
+                }
+                LanceBuffer::from(val_out)
+            };
+            // SAFETY: Every byte in `0..data_size` was initialized above.
+            unsafe {
+                data_buffer.set_len(data_size);
             }
-            let end = data_offset + data_bytes_per_row;
-            data_buffer.extend_from_slice(&data.data[data_offset..end]);
-            data_offset += data_bytes_per_row;
-        }
+            vec![validity_buf]
+        } else {
+            let mut buffer_builders = Vec::with_capacity(validity_layers.len());
+            for &(bits_per_row, bytes_per_row) in &validity_layers {
+                buffer_builders.push(FslDecompressorValidityBuilder {
+                    buffer: BooleanBufferBuilder::new(bits_per_row * num_rows),
+                    bits_per_row,
+                    bytes_per_row,
+                });
+            }
+            let mut data_offset = 0;
+            while data_offset < total_size_bytes {
+                for builder in buffer_builders.iter_mut() {
+                    let start = data_offset * 8;
+                    let end = start + builder.bits_per_row;
+                    builder.buffer.append_packed_range(start..end, &data.data);
+                    data_offset += builder.bytes_per_row;
+                }
+                let end = data_offset + data_bytes_per_row;
+                data_buffer.extend_from_slice(&data.data[data_offset..end]);
+                data_offset += data_bytes_per_row;
+            }
+            buffer_builders
+                .into_iter()
+                .rev()
+                .map(|mut b| LanceBuffer::from(b.buffer.finish().into_inner()))
+                .collect()
+        };
 
         // Finally, restore the structure
         //
@@ -988,10 +1175,7 @@ impl ValueDecompressor {
             })
         };
 
-        let mut validity_bufs = buffer_builders
-            .into_iter()
-            .rev()
-            .map(|mut b| LanceBuffer::from(b.buffer.finish().into_inner()));
+        let mut validity_bufs = validity_bufs_vec.into_iter();
         for layer in self.shape.layers.iter().rev() {
             if layer.has_validity {
                 let nullable = NullableDataBlock {
@@ -1014,6 +1198,14 @@ impl ValueDecompressor {
 }
 
 impl FixedPerValueDecompressor for ValueDecompressor {
+    fn decoded_size_bound(&self, num_values: u64) -> Option<u64> {
+        // Row-local FSL validity is at least as large as the reconstructed
+        // packed bitmaps. Its stored row width also includes every leaf slot.
+        num_values
+            .checked_mul(self.bits_per_value)
+            .map(|bits| bits.div_ceil(8))
+    }
+
     fn decompress(&self, data: FixedWidthDataBlock, num_rows: u64) -> Result<DataBlock> {
         if self.has_validity() {
             Ok(self.unzip_decompress(data, num_rows as usize))
@@ -1040,7 +1232,7 @@ impl PerValueCompressor for ValueEncoder {
     fn compress(&self, data: DataBlock) -> Result<(PerValueDataBlock, CompressiveEncoding)> {
         let (data, encoding) = match data {
             DataBlock::FixedWidth(fixed_width) => {
-                let encoding = EncodingUtils::flat(fixed_width.bits_per_value, None);
+                let encoding = EncodingUtils::flat(fixed_width.bits_per_value);
                 (PerValueDataBlock::Fixed(fixed_width), encoding)
             }
             DataBlock::FixedSizeList(fixed_size_list) => Self::per_value_fsl(fixed_size_list),
@@ -1059,8 +1251,8 @@ mod tests {
     use std::{collections::HashMap, sync::Arc};
 
     use arrow_array::{
-        Array, ArrayRef, Decimal128Array, FixedSizeListArray, Int32Array, ListArray, NullArray,
-        UInt8Array, make_array, new_null_array, types::UInt32Type,
+        Array, ArrayRef, Decimal128Array, FixedSizeListArray, Float32Array, Int32Array, ListArray,
+        NullArray, UInt8Array, make_array, new_null_array, types::UInt32Type,
     };
     use arrow_buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
     use arrow_schema::{DataType, Field, TimeUnit};
@@ -1128,6 +1320,57 @@ mod tests {
             decoder
                 .decompress(Some(payload.slice_with_length(0, payload.len() - 1)), 2)
                 .is_err()
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::raw("none")]
+    #[case::lz4("lz4")]
+    #[test]
+    fn test_vector_dictionary_items_decoded_with_all_null_children(#[case] compression: &str) {
+        // Vector dictionaries decode their items from zipped rows before storing
+        // them, so an all-null child arrives as a nullable all-null block.
+        let array = FixedSizeListArray::new(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            4,
+            Arc::new(Float32Array::new_null(8)),
+            None,
+        );
+        let data_type = array.data_type().clone();
+        let (PerValueDataBlock::Fixed(rows), encoding) = PerValueCompressor::compress(
+            &ValueEncoder::default(),
+            DataBlock::from_array(array.clone()),
+        )
+        .unwrap() else {
+            panic!("fixed-size-list rows should have a fixed width");
+        };
+        let Some(Compression::FixedSizeList(description)) = encoding.compression else {
+            panic!("expected a fixed-size-list encoding");
+        };
+        let items = FixedPerValueDecompressor::decompress(
+            &ValueDecompressor::from_fsl(&description).unwrap(),
+            rows,
+            2,
+        )
+        .unwrap();
+        let DataBlock::FixedSizeList(fsl) = &items else {
+            panic!("expected fixed-size-list items");
+        };
+        assert!(matches!(fsl.child.as_ref(), DataBlock::Nullable(_)));
+
+        let params = CompressionFieldParams {
+            compression: Some(compression.to_string()),
+            ..Default::default()
+        };
+        let encoder = try_fixed_size_list_block(&items, &params).unwrap().unwrap();
+        let (payload, encoding) = encoder.compress(items).unwrap();
+        let decoder = DefaultDecompressionStrategy::default()
+            .create_block_decompressor(&encoding)
+            .unwrap();
+        let decoded = decoder.decompress(payload, 2).unwrap();
+        assert_eq!(
+            decoded.into_arrow(data_type, true).unwrap(),
+            array.to_data()
         );
     }
 
@@ -1738,5 +1981,80 @@ mod tests {
         let test_cases = TestCases::default().with_page_sizes(vec![1]);
         check_round_trip_encoding_of_data(vec![no_nulls, has_nulls], &test_cases, HashMap::new())
             .await;
+    }
+
+    #[rstest::rstest]
+    #[case::unaligned_dim_7(7)]
+    #[case::byte_aligned_dim_8(8)]
+    #[case::unaligned_dim_56(56)]
+    #[case::wide_unaligned_dim_57(57)]
+    #[test_log::test(tokio::test)]
+    async fn test_fsl_unzip_decompress_single_validity_layer(#[case] dim: i32) {
+        let num_rows = 37usize;
+        let values: Vec<Option<i32>> = (0..(num_rows * dim as usize))
+            .map(|i| {
+                if i % 5 == 2 {
+                    None
+                } else {
+                    Some(i as i32 * 3 - 7)
+                }
+            })
+            .collect();
+        let item_field = Arc::new(arrow_schema::Field::new("item", DataType::Int32, true));
+        let fsl = Arc::new(
+            arrow_array::FixedSizeListArray::try_new(
+                item_field,
+                dim,
+                Arc::new(Int32Array::from(values)),
+                None,
+            )
+            .unwrap(),
+        ) as Arc<dyn Array>;
+        let mut metadata = HashMap::new();
+        metadata.insert("lance-encoding:compression".to_string(), "lz4".to_string());
+        let test_cases = TestCases::default()
+            .with_encoding(TestEncoding::StructuralSparse)
+            .with_page_sizes(vec![4096]);
+        check_round_trip_encoding_of_data(vec![fsl], &test_cases, metadata).await;
+    }
+
+    #[test]
+    fn test_flat_decompress_single_u16_validates_full_buffer_length() {
+        use crate::compression::BlockDecompressor;
+        use lance_core::Error;
+
+        let decompressor =
+            ValueDecompressor::from_flat(&crate::format::metadata::Flat { bits_per_value: 16 });
+        let valid: Vec<u8> = [10u16, 20, 30, 40]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(
+            BlockDecompressor::decompress_single_u16(&decompressor, &valid, 4, 1)
+                .unwrap()
+                .unwrap(),
+            20
+        );
+
+        // Truncated buffer where index 0 is still in-bounds must be rejected.
+        let truncated = &valid[..6];
+        let err = BlockDecompressor::decompress_single_u16(&decompressor, truncated, 4, 0)
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }), "{err}");
+
+        // Oversized buffer where index 0 is in-bounds must also be rejected.
+        let mut oversized = valid.clone();
+        oversized.extend_from_slice(&[0u8, 0u8]);
+        let err = BlockDecompressor::decompress_single_u16(&decompressor, &oversized, 4, 0)
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }), "{err}");
+
+        // Overflowing num_values must error cleanly instead of overflowing index * 2.
+        let err = BlockDecompressor::decompress_single_u16(&decompressor, &valid, u64::MAX, 0)
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }), "{err}");
     }
 }

@@ -7,7 +7,7 @@
 //! a fragment list that disagrees with the schema, a merge that silently dropped
 //! or rewrote data files — before any manifest is written.
 
-use crate::format::{Fragment, Manifest};
+use crate::format::{Fragment, Manifest, validate_packed_struct_drop};
 use crate::io::deletion::relative_deletion_file_path;
 use crate::transaction::action::Action;
 use crate::transaction::{Operation, UpdateMode, UpdatedFragmentOffsets};
@@ -410,6 +410,8 @@ pub fn validate_operation(manifest: Option<&Manifest>, operation: &Operation) ->
             schema_fragments_valid(Some(manifest), &manifest.schema, fragments)
         }
         Operation::Project { schema, .. } => {
+            // Recheck the actual input files after rebasing over other commits.
+            validate_packed_struct_drop(manifest, schema)?;
             schema_fragments_valid(Some(manifest), schema, manifest.fragments.as_ref())
         }
         Operation::Merge {
@@ -678,10 +680,11 @@ pub fn schema_fragments_valid(
 }
 
 pub fn schema_fragments_modern_valid(schema: &Schema, fragments: &[Fragment]) -> Result<()> {
-    // A field is "required" when it, and all of its ancestors, are non-nullable:
-    // it can never be null, so a fragment that stores no data for it violates the
-    // schema. Nullable fields -- and anything under a nullable ancestor -- may be
-    // omitted and are filled with nulls on read (#3016 / #3041).
+    // A field is "required" when it is non-nullable AND either every ancestor
+    // is non-nullable or its parent container is physically present in the
+    // fragment (`subtree_has_present`). Nullable fields, and anything under an
+    // absent nullable container, may be omitted and are filled with nulls on
+    // read (#3016 / #3041 / #7462).
     //
     // Coverage is taken from each data file's *physical* schema
     // (`DataFile::schema`), not from the raw `fields` list, because a field id in
@@ -720,13 +723,20 @@ pub fn schema_fragments_modern_valid(schema: &Schema, fragments: &[Fragment]) ->
                     return Err(missing(field, fragment));
                 }
             } else {
-                // The container (struct/list) is present iff some id in its subtree
-                // is physically stored; a bare structural header does not qualify
-                // because `DataFile::schema` already excludes it from `present`.
-                if required && !subtree_has_present(field, present) {
+                // The container (struct/list/map) is present iff some id in its
+                // subtree is physically stored; a bare V2.1+ placeholder header
+                // does not qualify because `DataFile::schema` already excludes it
+                // from `present`.
+                let has_present = subtree_has_present(field, present);
+                if required && !has_present {
                     return Err(missing(field, fragment));
                 }
-                check(&field.children, required, present, fragment)?;
+                // Once a container is physically present in this fragment, any
+                // non-nullable direct child cannot be omitted: the fragment
+                // supplies rows for this container, so an omitted non-nullable
+                // child would read back as unmasked null. An absent nullable
+                // container stays all-null on read and masks its whole subtree.
+                check(&field.children, required || has_present, present, fragment)?;
             }
         }
         Ok(())
@@ -1205,6 +1215,57 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn test_project_drops_child_of_struct_stored_as_separate_columns() {
+        let arrow_schema = ArrowSchema::new(vec![
+            ArrowField::new(
+                "s",
+                DataType::Struct(
+                    vec![
+                        ArrowField::new("a", DataType::Int32, false),
+                        ArrowField::new("b", DataType::Int32, false),
+                    ]
+                    .into(),
+                ),
+                false,
+            )
+            .with_metadata(HashMap::from([("packed".into(), "true".into())])),
+        ]);
+        let schema = LanceSchema::try_from(&arrow_schema).unwrap();
+        assert!(schema.fields[0].is_packed_struct());
+        let field_ids = schema.fields[0]
+            .children
+            .iter()
+            .map(|child| child.id)
+            .collect();
+        let manifest = Manifest::new(
+            schema,
+            Arc::new(vec![Fragment {
+                files: vec![DataFile::new(
+                    "separate-children.lance",
+                    field_ids,
+                    vec![0, 1],
+                    ConcreteFileVersion::V2_1,
+                    None,
+                    None,
+                )],
+                ..Fragment::new(0)
+            }]),
+            DataStorageFormat::new(ConcreteFileVersion::V2_1),
+            Default::default(),
+        );
+
+        let projected = crate::format::plan_drop_columns(&manifest, &["s.a"]).unwrap();
+        validate_operation(
+            Some(&manifest),
+            &Operation::Project {
+                schema: projected,
+                preserves_nullability: true,
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn test_merge_fragments_valid() {
         // Create a simple schema for testing
         let schema = ArrowSchema::new(vec![
@@ -1407,6 +1468,7 @@ mod tests {
     #[case::all_fields(vec![vec![0, 2, 3]], true, None)]
     #[case::missing_required_column(vec![vec![2, 3]], true, Some("id"))]
     #[case::missing_required_child(vec![vec![0, 3]], false, Some("required"))]
+    #[case::missing_required_child_under_nullable_parent(vec![vec![0, 3]], true, Some("required"))]
     #[case::missing_nullable_child(vec![vec![0, 2]], true, None)]
     #[case::missing_nullable_parent(vec![vec![0]], true, None)]
     #[case::missing_required_parent(vec![vec![0]], false, Some("value"))]
@@ -1424,8 +1486,8 @@ mod tests {
         )]
         version: ConcreteFileVersion,
     ) {
-        // A struct child is required only when it and all of its ancestors are
-        // non-nullable, so coverage comes from the files' physical schema.
+        // A non-nullable struct child is required whenever its parent container
+        // is present, so coverage comes from the files' physical schema.
         let schema = LanceSchema::try_from(&ArrowSchema::new(vec![
             ArrowField::new("id", DataType::Int32, false),
             ArrowField::new(
@@ -1474,6 +1536,220 @@ mod tests {
         } else {
             result.unwrap();
         }
+    }
+
+    #[rstest::rstest]
+    fn test_modern_valid_present_nullable_containers(
+        #[values(
+            ConcreteFileVersion::V2_1,
+            ConcreteFileVersion::V2_2,
+            ConcreteFileVersion::V2_3
+        )]
+        version: ConcreteFileVersion,
+    ) {
+        let make_file = |file_schema: &LanceSchema| {
+            let (fields, column_indices) =
+                lance_file::versions::data_file_columns(version, file_schema);
+            DataFile::new("data.lance", fields, column_indices, version, None, None)
+        };
+        let validate_subset = |schema: &LanceSchema, ids: &[i32]| {
+            let mut fragment = Fragment::new(1);
+            fragment
+                .files
+                .push(make_file(&schema.project_by_ids(ids, false)));
+            schema_fragments_modern_valid(schema, &[fragment])
+        };
+
+        // List<Struct { a: nullable, b: NOT NULL }> for all list/item nullability pairs.
+        for list_nullable in [true, false] {
+            for item_nullable in [true, false] {
+                let schema = LanceSchema::try_from(&ArrowSchema::new(vec![
+                    ArrowField::new("id", DataType::Int32, false),
+                    ArrowField::new(
+                        "items",
+                        DataType::List(Arc::new(ArrowField::new(
+                            "item",
+                            DataType::Struct(
+                                vec![
+                                    ArrowField::new("a", DataType::Int32, true),
+                                    ArrowField::new("b", DataType::Int32, false),
+                                ]
+                                .into(),
+                            ),
+                            item_nullable,
+                        ))),
+                        list_nullable,
+                    ),
+                ]))
+                .unwrap();
+                let id = schema.fields[0].id;
+                let a = schema.fields[1].children[0].children[0].id;
+                let b = schema.fields[1].children[0].children[1].id;
+
+                let err = validate_subset(&schema, &[id, a]).unwrap_err();
+                assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+                assert!(err.to_string().contains("\"b\""), "{err}");
+                validate_subset(&schema, &[id, a, b]).unwrap();
+                if list_nullable {
+                    validate_subset(&schema, &[id]).unwrap();
+                } else {
+                    let err = validate_subset(&schema, &[id]).unwrap_err();
+                    assert!(err.to_string().contains("\"items\""), "{err}");
+                }
+            }
+        }
+
+        // LargeList<Struct { a: nullable, b: NOT NULL }>.
+        let large_list_schema = LanceSchema::try_from(&ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new(
+                "items",
+                DataType::LargeList(Arc::new(ArrowField::new(
+                    "item",
+                    DataType::Struct(
+                        vec![
+                            ArrowField::new("a", DataType::Int32, true),
+                            ArrowField::new("b", DataType::Int32, false),
+                        ]
+                        .into(),
+                    ),
+                    true,
+                ))),
+                true,
+            ),
+        ]))
+        .unwrap();
+        let id = large_list_schema.fields[0].id;
+        let a = large_list_schema.fields[1].children[0].children[0].id;
+        let b = large_list_schema.fields[1].children[0].children[1].id;
+        validate_subset(&large_list_schema, &[id]).unwrap();
+        let err = validate_subset(&large_list_schema, &[id, a]).unwrap_err();
+        assert!(err.to_string().contains("\"b\""), "{err}");
+        validate_subset(&large_list_schema, &[id, a, b]).unwrap();
+
+        // Map<Utf8, Int32>: absent nullable map is allowed; value without key is rejected.
+        let entries = ArrowField::new(
+            "entries",
+            DataType::Struct(
+                vec![
+                    ArrowField::new("key", DataType::Utf8, false),
+                    ArrowField::new("value", DataType::Int32, true),
+                ]
+                .into(),
+            ),
+            false,
+        );
+        let map_schema = LanceSchema::try_from(&ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("m", DataType::Map(Arc::new(entries), false), true),
+        ]))
+        .unwrap();
+        let id = map_schema.fields[0].id;
+        let key = map_schema.fields[1].children[0].children[0].id;
+        let val = map_schema.fields[1].children[0].children[1].id;
+        validate_subset(&map_schema, &[id]).unwrap();
+        let err = validate_subset(&map_schema, &[id, val]).unwrap_err();
+        assert!(err.to_string().contains("\"key\""), "{err}");
+        validate_subset(&map_schema, &[id, key, val]).unwrap();
+
+        // Map<Utf8, Struct(nullable) { x: nullable, y: NOT NULL }>.
+        let entries_struct = ArrowField::new(
+            "entries",
+            DataType::Struct(
+                vec![
+                    ArrowField::new("key", DataType::Utf8, false),
+                    ArrowField::new(
+                        "value",
+                        DataType::Struct(
+                            vec![
+                                ArrowField::new("x", DataType::Int32, true),
+                                ArrowField::new("y", DataType::Int32, false),
+                            ]
+                            .into(),
+                        ),
+                        true,
+                    ),
+                ]
+                .into(),
+            ),
+            false,
+        );
+        let map_struct_schema = LanceSchema::try_from(&ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("m", DataType::Map(Arc::new(entries_struct), false), true),
+        ]))
+        .unwrap();
+        let id = map_struct_schema.fields[0].id;
+        let key = map_struct_schema.fields[1].children[0].children[0].id;
+        let x = map_struct_schema.fields[1].children[0].children[1].children[0].id;
+        let y = map_struct_schema.fields[1].children[0].children[1].children[1].id;
+        validate_subset(&map_struct_schema, &[id, key]).unwrap();
+        let err = validate_subset(&map_struct_schema, &[id, key, x]).unwrap_err();
+        assert!(err.to_string().contains("\"y\""), "{err}");
+        validate_subset(&map_struct_schema, &[id, key, x, y]).unwrap();
+
+        // Nested Struct(nullable) { a: nullable, t: Struct(nullable) { c: NOT NULL, d: nullable } }.
+        let nested_schema = LanceSchema::try_from(&ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new(
+                "s",
+                DataType::Struct(
+                    vec![
+                        ArrowField::new("a", DataType::Int32, true),
+                        ArrowField::new(
+                            "t",
+                            DataType::Struct(
+                                vec![
+                                    ArrowField::new("c", DataType::Int32, false),
+                                    ArrowField::new("d", DataType::Int32, true),
+                                ]
+                                .into(),
+                            ),
+                            true,
+                        ),
+                    ]
+                    .into(),
+                ),
+                true,
+            ),
+        ]))
+        .unwrap();
+        let id = nested_schema.fields[0].id;
+        let a = nested_schema.fields[1].children[0].id;
+        let c = nested_schema.fields[1].children[1].children[0].id;
+        let d = nested_schema.fields[1].children[1].children[1].id;
+        validate_subset(&nested_schema, &[id, a]).unwrap();
+        let err = validate_subset(&nested_schema, &[id, a, d]).unwrap_err();
+        assert!(err.to_string().contains("\"c\""), "{err}");
+        validate_subset(&nested_schema, &[id, a, c, d]).unwrap();
+
+        // Nullable Blob v2 under existing nullable Struct { a: nullable, blob: BlobV2(nullable) }.
+        let blob_field = ArrowField::new(
+            "blob",
+            lance_core::datatypes::BLOB_V2_DESC_TYPE.clone(),
+            true,
+        )
+        .with_metadata(HashMap::from([
+            (lance_arrow::BLOB_META_KEY.to_string(), "true".to_string()),
+            (
+                ARROW_EXT_NAME_KEY.to_string(),
+                lance_arrow::BLOB_V2_EXT_NAME.to_string(),
+            ),
+        ]));
+        let blob_schema = LanceSchema::try_from(&ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new(
+                "s",
+                DataType::Struct(
+                    vec![ArrowField::new("a", DataType::Int32, true), blob_field].into(),
+                ),
+                true,
+            ),
+        ]))
+        .unwrap();
+        let id = blob_schema.fields[0].id;
+        let a = blob_schema.fields[1].children[0].id;
+        validate_subset(&blob_schema, &[id, a]).unwrap();
     }
 
     #[rstest::rstest]
@@ -2184,38 +2460,35 @@ mod tests {
 
     #[rstest::rstest]
     #[case::add_field(
-        Action::AddField(AddField {
-            local: 0,
-            parent: None,
-            def: LanceCoreField::try_from(ArrowField::new("detached", DataType::Int32, true))
-                .unwrap(),
-        }),
+        Action::AddField(AddField::new(
+            0,
+            LanceCoreField::try_from(ArrowField::new("detached", DataType::Int32, true)).unwrap(),
+        )),
         false
     )]
     #[case::rename(
-        Action::AlterField(AlterField {
-            field: FieldRef::Committed(0),
-            name: Some("renamed".into()),
-            nullable: None,
-        }),
+        Action::AlterField(AlterField::new(FieldRef::Committed(0)).with_name("renamed")),
         true
     )]
-    #[case::drop_field(Action::DropField(DropField { field: FieldRef::Committed(0) }), true)]
+    #[case::drop_field(Action::DropField(DropField::new(FieldRef::Committed(0))), true)]
     #[case::data_only(
-        Action::SetDeletionFile(SetDeletionFile {
-            fragment: Ref::Committed(0),
-            deletion_file: crate::format::DeletionFile {
-                read_version: 1,
-                id: 1,
-                file_type: crate::format::DeletionFileType::Array,
-                num_deleted_rows: Some(1),
-                base_id: None,
-                path: None,
-                inline: None,
-            },
-            data_change: true,
-            base: None,
-        }),
+        Action::SetDeletionFile(
+            SetDeletionFile::try_new_unchecked(
+                Ref::Committed(0),
+                crate::format::DeletionFile {
+                    read_version: 1,
+                    id: 1,
+                    file_type: crate::format::DeletionFileType::Array,
+                    num_deleted_rows: Some(1),
+                    base_id: None,
+                    path: None,
+                    inline: None,
+                },
+                None,
+                true,
+            )
+            .unwrap()
+        ),
         true
     )]
     #[test]

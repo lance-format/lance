@@ -919,13 +919,14 @@ impl Schema {
     ///
     /// If this schema is not associated with a dataset, pass `None` to
     /// `max_existing_id`. This is the same as passing [Self::max_field_id()].
+    ///
+    /// # Panics
+    ///
+    /// Panics when the ID space is exhausted. Prefer [`Self::try_set_field_id`],
+    /// which reports the same condition as an error.
     pub fn set_field_id(&mut self, max_existing_id: Option<i32>) {
-        let schema_max_id = self.max_field_id().unwrap_or(-1);
-        let max_existing_id = max_existing_id.unwrap_or(-1);
-        let mut current_id = schema_max_id.max(max_existing_id) + 1;
-        self.fields
-            .iter_mut()
-            .for_each(|f| f.set_id(-1, &mut current_id));
+        self.try_set_field_id(max_existing_id)
+            .expect("field ID space is exhausted while assigning field IDs");
     }
 
     /// Assign IDs to every unassigned field using checked arithmetic.
@@ -1272,7 +1273,7 @@ pub fn explain_fields_difference(
     // Check there are no extra fields or missing fields
     let unexpected_fields = field_names
         .difference(&expected_names)
-        .cloned()
+        .copied()
         .map(prepend_path)
         .collect::<Vec<_>>();
     let missing_fields = expected_names.difference(&field_names);
@@ -1285,12 +1286,12 @@ pub fn explain_fields_difference(
                 let expected_field = expected.iter().find(|ef| ef.name == **f).unwrap();
                 !expected_field.nullable
             })
-            .cloned()
+            .copied()
             .map(prepend_path)
             .collect::<Vec<_>>()
     } else {
         missing_fields
-            .cloned()
+            .copied()
             .map(prepend_path)
             .collect::<Vec<_>>()
     };
@@ -1625,24 +1626,42 @@ impl Projection {
 
         let fields = self.base.schema().resolve(column).or_else(|| {
             let path = parse_field_path(column).ok()?;
-            let (child, parent) = path.split_last()?;
-            let parent =
-                format_field_path_minimal(&parent.iter().map(String::as_str).collect::<Vec<_>>());
-            let fields = self.base.schema().resolve(parent)?;
+            // The longest prefix of the path that names a field.
+            let (len, fields) = (1..path.len()).rev().find_map(|len| {
+                let prefix = format_field_path_minimal(
+                    &path[..len].iter().map(String::as_str).collect::<Vec<_>>(),
+                );
+                Some((len, self.base.schema().resolve(prefix)?))
+            })?;
             let field = fields.last()?;
-            if field.is_blob_v2()
+            if len + 1 == path.len()
+                && field.is_blob_v2()
                 && self.blob_handling.returns_description(field)
                 && super::BLOB_V2_DESC_LANCE_FIELD
                     .children
                     .iter()
-                    .any(|descriptor| descriptor.name == *child)
+                    .any(|descriptor| descriptor.name == path[len])
             {
                 // Descriptor children are synthesized at read time and have no stored field
                 // IDs. Select the physical blob and its ancestors, not a descriptor child.
-                Some(fields)
-            } else {
-                None
+                return Some(fields);
             }
+            // Past a map the rest of the path is a key lookup, read below.
+            fields
+                .iter()
+                .any(|f| f.logical_type.is_map())
+                .then_some(fields)
+        });
+        // A map is read as a whole: the rest of a path through it is a key
+        // lookup, such as `m.k` for `m['k']`, and a lookup needs the keys and
+        // the values even when the key spells a child, as `m['entries'].key`
+        // spells `m.entries.key`. The outermost map is read, as `Field::project`
+        // does.
+        let fields = fields.map(|mut fields| {
+            if let Some(map) = fields.iter().position(|f| f.logical_type.is_map()) {
+                fields.truncate(map + 1);
+            }
+            fields
         });
         if let Some(fields) = fields {
             self.field_ids.extend(fields.iter().map(|f| f.id));
@@ -2038,20 +2057,32 @@ pub fn parse_field_path(path: &str) -> Result<Vec<String>> {
 
 /// Format a field path, quoting field names that require escaping.
 ///
-/// Field names are quoted if they contain any character that is not alphanumeric
-/// or underscore, to ensure safe SQL parsing.
+/// Field names are quoted if they contain any character that is not
+/// alphanumeric or underscore, to ensure safe SQL parsing. Names after the
+/// first are also quoted if they start with a digit or are one of the literals
+/// `null`, `true` or `false` (in any case): after a `.`, SQL reads those as a
+/// number or a value rather than a field name.
 ///
 /// For example: ["parent", "child.with.dot"] formats to "parent.`child.with.dot`"
 /// For example: ["meta-data", "user-id"] formats to "`meta-data`.`user-id`"
+/// For example: ["parent", "1st"] formats to "parent.`1st`"
 /// Backticks in field names are escaped by doubling them.
 /// For example: \["field`with`backticks"\] formats to "`field``with``backticks`"
 pub fn format_field_path(fields: &[&str]) -> String {
     fields
         .iter()
-        .map(|field| {
+        .enumerate()
+        .map(|(index, field)| {
             // Quote if the field contains any non-identifier character
-            // (i.e., anything other than alphanumeric or underscore)
-            let needs_quoting = field.chars().any(|c| !c.is_alphanumeric() && c != '_');
+            // (i.e., anything other than alphanumeric or underscore), or if it
+            // follows a `.` and SQL would read it as a number (`s.1st`) or a
+            // literal (`s.null`) instead of a field.
+            let needs_quoting = field.chars().any(|c| !c.is_alphanumeric() && c != '_')
+                || (index > 0
+                    && (field.starts_with(|c: char| c.is_ascii_digit())
+                        || ["null", "true", "false"]
+                            .iter()
+                            .any(|keyword| field.eq_ignore_ascii_case(keyword))));
             if needs_quoting {
                 // Escape backticks by doubling them (PostgreSQL style)
                 let escaped = field.replace('`', "``");
@@ -2194,6 +2225,90 @@ mod tests {
         }
     }
 
+    /// The planner writes a map lookup such as `m['k']` as the path `m.k`, so
+    /// the rest of a path past a map field is a key, and the whole map is
+    /// selected, both by a projection and by `Schema::project`.
+    #[rstest::rstest]
+    #[case::top_level("m", "m.k")]
+    #[case::past_key("m", "m.k.x")]
+    #[case::in_struct("s.m", "s.m.k")]
+    #[case::key_named_like_entries("ms", "ms.entries.x")]
+    #[case::key_named_like_entries_in_struct("s.ms", "s.ms.entries.x")]
+    // `ms['entries'].x` on a value with field `x`, and `m['entries'].key`,
+    // spell real paths through the map but are lookups all the same.
+    #[case::key_spells_value_child("ms", "ms.entries.value.x")]
+    #[case::key_spells_map_key("m", "m.entries.key")]
+    #[case::key_spells_map_key_in_struct("s.ms", "s.ms.entries.key")]
+    fn test_map_key_path_projects_map(#[case] map_path: &str, #[case] key_path: &str) {
+        let entries = ArrowField::new(
+            "entries",
+            DataType::Struct(ArrowFields::from(vec![
+                ArrowField::new("key", DataType::Utf8, false),
+                ArrowField::new("value", DataType::Int32, true),
+            ])),
+            false,
+        );
+        let map = ArrowField::new("m", DataType::Map(Arc::new(entries), false), true);
+        // A map whose value is a struct, so `ms.entries.x` is the lookup
+        // `ms['entries'].x` and not a field.
+        let struct_entries = ArrowField::new(
+            "entries",
+            DataType::Struct(ArrowFields::from(vec![
+                ArrowField::new("key", DataType::Utf8, false),
+                ArrowField::new(
+                    "value",
+                    DataType::Struct(ArrowFields::from(vec![ArrowField::new(
+                        "x",
+                        DataType::Int32,
+                        true,
+                    )])),
+                    true,
+                ),
+            ])),
+            false,
+        );
+        let struct_map =
+            ArrowField::new("ms", DataType::Map(Arc::new(struct_entries), false), true);
+        let schema = ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            map.clone(),
+            struct_map.clone(),
+            ArrowField::new(
+                "s",
+                DataType::Struct(ArrowFields::from(vec![map, struct_map])),
+                true,
+            ),
+        ]);
+        let schema = Arc::new(Schema::try_from(&schema).unwrap());
+
+        let expected = Projection::empty(schema.clone())
+            .union_column(map_path, OnMissing::Error)
+            .unwrap();
+        let actual = Projection::empty(schema.clone())
+            .union_column(key_path, OnMissing::Error)
+            .unwrap();
+        assert_eq!(actual.to_arrow_schema(), expected.to_arrow_schema());
+        assert_eq!(
+            schema.project(&[key_path]).unwrap(),
+            schema.project(&[map_path]).unwrap()
+        );
+
+        // Selecting by id still names only the field: dropping a map child
+        // uses it.
+        let key_id = schema.field(&format!("{map_path}.entries.key")).unwrap().id;
+        let key = schema.project_by_ids(&[key_id], true);
+        assert!(key.field(&format!("{map_path}.entries.key")).is_some());
+        assert!(key.field(&format!("{map_path}.entries.value")).is_none());
+
+        // A path past a struct field still has to name a field.
+        let missing = format!("s.missing.{}", key_path);
+        assert!(
+            Projection::empty(schema)
+                .union_column(&missing, OnMissing::Error)
+                .is_err()
+        );
+    }
+
     #[rstest::rstest]
     #[case::last_id(i32::MAX - 1, 1, true)]
     #[case::last_two_ids(i32::MAX - 2, 2, true)]
@@ -2233,6 +2348,19 @@ mod tests {
             assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
             assert!(err.to_string().contains("IDs are exhausted"), "{err}");
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "field ID space is exhausted")]
+    fn test_set_field_id_panics_when_id_space_is_exhausted() {
+        let arrow_schema = ArrowSchema::new(vec![ArrowField::new(
+            "field_0",
+            ArrowDataType::Int32,
+            false,
+        )]);
+        let mut schema = Schema::try_from(&arrow_schema).unwrap();
+        schema.reset_id();
+        schema.set_field_id(Some(i32::MAX));
     }
 
     #[test]
@@ -2384,6 +2512,16 @@ mod tests {
             format_field_path(&["field`with`backticks"]),
             "`field``with``backticks`"
         );
+
+        // After a `.`, SQL reads a name starting with a digit as a number and
+        // a literal keyword as a value.
+        assert_eq!(format_field_path(&["parent", "1st"]), "parent.`1st`");
+        assert_eq!(format_field_path(&["s", "null"]), "s.`null`");
+        assert_eq!(format_field_path(&["s", "TRUE"]), "s.`TRUE`");
+        assert_eq!(format_field_path(&["x1", "_1"]), "x1._1");
+        assert_eq!(format_field_path(&["s", "nullable"]), "s.nullable");
+        // A top-level name is resolved as a column and stays bare.
+        assert_eq!(format_field_path(&["1st"]), "1st");
     }
 
     #[test]

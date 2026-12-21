@@ -88,11 +88,22 @@ impl ComputeStat for VariableWidthBlock {
 
 impl ComputeStat for FixedWidthDataBlock {
     fn compute_stat(&mut self) {
-        let data_size = self.data_size();
-        let data_size_array = Arc::new(UInt64Array::from(vec![data_size]));
         // Only the 2.3 bitpacking selectors read 128-bit widths, so other versions never pay
         // for the scan.
-        let max_bit_widths = (self.bits_per_value != 128).then(|| self.max_bit_widths());
+        let widths = (self.bits_per_value != 128).then(|| self.max_bit_widths());
+        self.compute_size_stats(widths);
+    }
+}
+
+impl FixedWidthDataBlock {
+    /// Initialize sizes while leaving per-segment widths to an interested codec.
+    pub(crate) fn compute_stat_with_deferred_bit_width(&mut self) {
+        self.compute_size_stats(None);
+    }
+
+    fn compute_size_stats(&mut self, bit_widths: Option<Arc<dyn Array>>) {
+        let data_size = self.data_size();
+        let data_size_array = Arc::new(UInt64Array::from(vec![data_size]));
         let max_len = self.bits_per_value / 8;
         let max_len_array = Arc::new(UInt64Array::from(vec![max_len]));
 
@@ -102,8 +113,8 @@ impl ComputeStat for FixedWidthDataBlock {
         // and transcendental `log2` evaluations.
         let mut info = self.block_info.0.write().unwrap();
         info.insert(Stat::DataSize, data_size_array);
-        if let Some(max_bit_widths) = max_bit_widths {
-            info.insert(Stat::BitWidth, max_bit_widths);
+        if let Some(bit_widths) = bit_widths {
+            info.insert(Stat::BitWidth, bit_widths);
         }
         info.insert(Stat::MaxLength, max_len_array);
     }
@@ -323,16 +334,8 @@ impl GetStat for AllNullDataBlock {
 
 impl GetStat for FixedWidthDataBlock {
     fn get_stat(&self, stat: Stat) -> Option<Arc<dyn Array>> {
-        {
-            let block_info = self.block_info.0.read().unwrap();
-
-            if block_info.is_empty() {
-                panic!("get_stat should be called after statistics are computed.");
-            }
-
-            if let Some(stat_value) = block_info.get(&stat) {
-                return Some(stat_value.clone());
-            }
+        if let Some(stat_value) = self.cached_stat(stat) {
+            return Some(stat_value);
         }
 
         let computed = match stat {
@@ -341,7 +344,7 @@ impl GetStat for FixedWidthDataBlock {
             Stat::Cardinality if self.bits_per_value == 64 || self.bits_per_value == 128 => {
                 Some(self.cardinality())
             }
-            Stat::BitWidth if self.bits_per_value == 128 => Some(self.max_bit_widths()),
+            Stat::BitWidth => Some(self.max_bit_widths()),
             _ => None,
         }?;
 
@@ -356,6 +359,16 @@ impl GetStat for FixedWidthDataBlock {
 }
 
 impl FixedWidthDataBlock {
+    /// Look up an existing statistic without computing it.
+    pub(crate) fn cached_stat(&self, stat: Stat) -> Option<Arc<dyn Array>> {
+        let block_info = self.block_info.0.read().unwrap();
+        assert!(
+            !block_info.is_empty(),
+            "get_stat should be called after statistics are computed."
+        );
+        block_info.get(&stat).cloned()
+    }
+
     /// Compute per-chunk maximum bit-width statistics for bitpacking encoders.
     ///
     /// Algorithm (load-bearing contract — see below):

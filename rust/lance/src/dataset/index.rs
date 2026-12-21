@@ -19,15 +19,17 @@ use crate::index::DatasetIndexExt;
 use crate::index::remap::remap_index;
 use crate::index::scalar::{IndexDetails, infer_scalar_index_details};
 use arrow_schema::DataType;
-use async_trait::async_trait;
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use lance_file::version::ConcreteFileVersion;
 use lance_index::is_system_index;
 use lance_index::pb::VectorIndexDetails;
 use lance_index::scalar::lance_format::LanceIndexStore;
+use lance_io::object_store::ObjectStore;
 use lance_table::format::IndexMetadata;
 use lance_table::transaction::RewriteGroup;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use super::optimize::{IndexRemapper, IndexRemapperOptions};
@@ -161,6 +163,7 @@ impl DatasetIndexRemapper {
                     index_details,
                     index_version: index.index_version as u32,
                     files: index.files.clone(),
+                    minor_version: index.minor_version,
                 }))
             }
             RemapResult::Remapped(remapped_index) => Ok(Some(remapped_index)),
@@ -261,6 +264,7 @@ impl DatasetIndexRemapper {
             }
         }
 
+        let minor_version = crate::index::segment::merged_minor_version(segments.iter().copied());
         Ok(Some(
             segments
                 .iter()
@@ -270,6 +274,7 @@ impl DatasetIndexRemapper {
                     index_details: merged_details.as_ref().clone(),
                     index_version: merged_version,
                     files: merged.files.clone(),
+                    minor_version,
                 })
                 .collect(),
         ))
@@ -304,8 +309,8 @@ impl IndexRemapper for DatasetIndexRemapper {
         // On a stable-row-id table a row-id-domain index's ids survive the
         // rewrite untouched; translating them through an address map would
         // corrupt them. Of the address-domain indices, only a type that
-        // supports an eager remap is worth opening here: ZoneMap, BloomFilter
-        // and FM always report `RemapResult::Drop` below, so opening one
+        // supports an eager remap is worth opening here: ZoneMap and BloomFilter
+        // report `RemapResult::Drop` below, so opening one
         // only to immediately discard it would be wasted I/O; their fragment
         // bitmaps are fixed up from manifest metadata alone instead (see
         // `manifest_build.rs`'s stable-row-id `Operation::Rewrite` handler).
@@ -416,19 +421,57 @@ impl LanceIndexStoreExt for LanceIndexStore {
     }
 
     async fn from_dataset_for_existing(dataset: &Dataset, index: &IndexMetadata) -> Result<Self> {
-        let index_dir = dataset
-            .indice_files_dir(index)?
-            .join(index.uuid.to_string());
-        let cache = dataset
+        open_index_store(dataset, index, None).await
+    }
+}
+
+/// The read schedulers shared by the segments of a single pruning predicate.
+#[derive(Default)]
+pub(crate) struct IndexReadSchedulers {
+    stores: Mutex<Vec<(Arc<ObjectStore>, LanceIndexStore)>>,
+}
+
+pub(crate) async fn open_index_store(
+    dataset: &Dataset,
+    index: &IndexMetadata,
+    shared: Option<&IndexReadSchedulers>,
+) -> Result<LanceIndexStore> {
+    let index_dir = dataset
+        .indice_files_dir(index)?
+        .join(index.uuid.to_string());
+    let cache = Arc::new(
+        dataset
             .table_state
             .metadata_cache
-            .file_metadata_cache(&index_dir);
-        let format_version = dataset_format_version(dataset);
-        let object_store = dataset.object_store_for_index(index).await?;
-        let store =
-            Self::with_format_version(object_store, index_dir, Arc::new(cache), format_version);
-        Ok(store.with_file_sizes(index.file_size_map()))
-    }
+            .file_metadata_cache(&index_dir),
+    );
+    let format_version = dataset_format_version(dataset);
+    let object_store = dataset.object_store_for_index(index).await?;
+    let store = if let Some(shared) = shared {
+        // Base IDs can resolve to the same store. Compare the resolved bindings so
+        // separately configured stores each keep their own I/O settings.
+        let mut stores = shared.stores.lock().await;
+        if let Some((_, index_store)) = stores
+            .iter()
+            .find(|(store, _)| Arc::ptr_eq(store, &object_store))
+        {
+            index_store.for_index_dir(index_dir, cache)
+        } else {
+            let index_store = LanceIndexStore::with_format_version(
+                object_store.clone(),
+                index_dir,
+                cache,
+                format_version,
+            );
+            stores.push((object_store, index_store.clone()));
+            index_store
+        }
+    } else {
+        LanceIndexStore::with_format_version(object_store, index_dir, cache, format_version)
+    };
+    Ok(store
+        .with_file_sizes(index.file_size_map())
+        .with_file_metadata_sizes(index.file_metadata_size_map()))
 }
 
 #[cfg(test)]
@@ -853,5 +896,304 @@ mod tests {
             "malformed covering must fail closed via the validator, not be \
              withdrawn as an ordinary covered index; got: {error}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_scalar_indices_persist_file_metadata_size_bytes() {
+        use arrow_array::{Int64Array, RecordBatch, RecordBatchIterator, StringArray};
+        use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+        use lance_index::scalar::InvertedIndexParams;
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int64, false),
+            ArrowField::new("text", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from((0..128i64).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(
+                    (0..128)
+                        .map(|i| format!("lance document alpha beta token{i}"))
+                        .collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+        let mut dataset = Dataset::write(reader, "memory://scalar_meta_persist", None)
+            .await
+            .unwrap();
+
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::BTree,
+                Some("id_btree".to_string()),
+                &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+                false,
+            )
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::ZoneMap,
+                Some("id_zonemap".to_string()),
+                &ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap),
+                false,
+            )
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::BloomFilter,
+                Some("id_bloom".to_string()),
+                &ScalarIndexParams::for_builtin(BuiltinIndexType::BloomFilter),
+                false,
+            )
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["text"],
+                IndexType::Inverted,
+                Some("text_fts".to_string()),
+                &InvertedIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+
+        let indices = dataset.load_indices().await.unwrap();
+        for name in ["id_btree", "id_zonemap", "id_bloom", "text_fts"] {
+            let idx = indices
+                .iter()
+                .find(|i| i.name == name)
+                .unwrap_or_else(|| panic!("missing index {name}"));
+            let files = idx
+                .files
+                .as_ref()
+                .unwrap_or_else(|| panic!("index {name} missing files"));
+            assert!(!files.is_empty(), "index {name} has empty files");
+            for f in files {
+                let meta_size = f
+                    .file_metadata_size_bytes
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "index {name} file {} missing file_metadata_size_bytes",
+                            f.path
+                        )
+                    })
+                    .get();
+                assert!(
+                    meta_size >= lance_file::reader::FOOTER_LEN as u64 && meta_size <= f.size_bytes,
+                    "index {name} file {} invalid meta_size {meta_size} for size {}",
+                    f.path,
+                    f.size_bytes
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fts_covering_commit_rebuild_and_single_segment_promotion_preserve_metadata_size()
+    {
+        use arrow_array::{Int64Array, RecordBatch, RecordBatchIterator, StringArray};
+        use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+        use lance_index::progress::noop_progress;
+        use lance_index::scalar::InvertedIndexParams;
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int64, false),
+            ArrowField::new("text", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from((0..64i64).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(
+                    (0..64)
+                        .map(|i| format!("covering fts document number {i}"))
+                        .collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+        let mut dataset = Dataset::write(reader, "memory://fts_covering_meta_hints", None)
+            .await
+            .unwrap();
+
+        let fts_params =
+            InvertedIndexParams::default().with_covering_columns(vec!["id".to_string()]);
+
+        let staged = dataset
+            .create_index_builder(&["text"], IndexType::Inverted, &fts_params)
+            .name("fts_direct".to_string())
+            .fragments(vec![0])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let staged_docs = staged
+            .files
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|f| f.path.ends_with("_docs.lance"))
+            .expect("the build must emit a docs file");
+        let staged_docs_hint = staged_docs
+            .file_metadata_size_bytes
+            .expect("staged docs file must record file_metadata_size_bytes");
+
+        dataset
+            .commit_existing_index_segments("fts_direct", "text", vec![staged])
+            .await
+            .unwrap();
+        let direct_idx = dataset
+            .load_index_by_name("fts_direct")
+            .await
+            .unwrap()
+            .expect("fts_direct committed");
+        let direct_docs = direct_idx
+            .files
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|f| f.path.starts_with("part_") && f.path.ends_with("_docs.lance"))
+            .expect("direct commit must produce final part_*_docs.lance");
+        assert_eq!(
+            direct_docs.file_metadata_size_bytes,
+            Some(staged_docs_hint),
+            "direct commit must preserve the docs metadata size hint"
+        );
+
+        let rebuilt = crate::index::fts_covering::rebuild_segment(
+            &dataset,
+            &direct_idx,
+            roaring::RoaringBitmap::from_iter([0]),
+            noop_progress(),
+        )
+        .await
+        .unwrap();
+        let rebuilt_docs = rebuilt
+            .files
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|f| f.path.starts_with("part_") && f.path.ends_with("_docs.lance"))
+            .expect("covering rebuild must produce final part_*_docs.lance");
+        let rebuilt_docs_hint = rebuilt_docs
+            .file_metadata_size_bytes
+            .expect("covering rebuild must preserve docs file_metadata_size_bytes");
+        assert!(rebuilt_docs_hint.get() <= rebuilt_docs.size_bytes);
+
+        let staged_single = dataset
+            .create_index_builder(&["text"], IndexType::Inverted, &fts_params)
+            .name("fts_promoted".to_string())
+            .fragments(vec![0])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let promoted = dataset
+            .merge_existing_index_segments(vec![staged_single])
+            .await
+            .unwrap();
+        let promoted_docs = promoted
+            .files
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|f| f.path.starts_with("part_") && f.path.ends_with("_docs.lance"))
+            .expect("promoted segment must contain final part_*_docs.lance");
+        let promoted_docs_hint = promoted_docs
+            .file_metadata_size_bytes
+            .expect("single-segment promotion must preserve docs file_metadata_size_bytes");
+        for f in promoted.files.as_ref().unwrap() {
+            assert!(
+                f.file_metadata_size_bytes.is_some(),
+                "promoted file {} should preserve file_metadata_size_bytes",
+                f.path
+            );
+        }
+        dataset
+            .commit_existing_index_segments("fts_promoted", "text", vec![promoted.clone()])
+            .await
+            .unwrap();
+        let committed_promoted = dataset
+            .load_index_by_name("fts_promoted")
+            .await
+            .unwrap()
+            .expect("fts_promoted committed");
+        let committed_docs = committed_promoted
+            .files
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|f| f.path == promoted_docs.path)
+            .expect("committed manifest must include promoted docs file");
+        assert_eq!(
+            committed_docs.file_metadata_size_bytes,
+            Some(promoted_docs_hint)
+        );
+
+        let mut stripped = dataset
+            .merge_existing_index_segments(vec![promoted.clone()])
+            .await
+            .unwrap();
+        assert_eq!(stripped.files, promoted.files);
+
+        // A listing cannot recover metadata sizes absent from the input.
+        if let Some(files) = stripped.files.as_mut() {
+            for f in files {
+                f.file_metadata_size_bytes = None;
+            }
+        }
+        let promoted_stripped = dataset
+            .merge_existing_index_segments(vec![stripped])
+            .await
+            .unwrap();
+        for f in promoted_stripped.files.as_ref().unwrap() {
+            assert_eq!(
+                f.file_metadata_size_bytes, None,
+                "list-only promoted file {} without input hint must remain None",
+                f.path
+            );
+        }
+
+        // Commit takes the file size from storage, ignoring a stale input hint.
+        let mut stale_staged = dataset
+            .create_index_builder(&["text"], IndexType::Inverted, &fts_params)
+            .name("fts_stale_size".to_string())
+            .fragments(vec![0])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let meta_entry = stale_staged
+            .files
+            .as_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|f| f.path == lance_index::scalar::inverted::METADATA_FILE)
+            .expect("the build must emit metadata.lance");
+        let actual_size = meta_entry.size_bytes;
+        meta_entry.size_bytes -= 1;
+        dataset
+            .commit_existing_index_segments("fts_stale_size", "text", vec![stale_staged])
+            .await
+            .unwrap();
+        let stale_committed = dataset
+            .load_index_by_name("fts_stale_size")
+            .await
+            .unwrap()
+            .expect("fts_stale_size committed despite stale staged size_bytes");
+        let files = stale_committed.files.unwrap();
+        assert!(files.iter().any(|f| f.path.ends_with("_docs.lance")));
+        let metadata = files
+            .iter()
+            .find(|f| f.path == lance_index::scalar::inverted::METADATA_FILE)
+            .unwrap();
+        assert_eq!(metadata.size_bytes, actual_size);
     }
 }

@@ -14,9 +14,10 @@
 //! entire chunks.
 use crate::{buffer::LanceBuffer, data::DataBlock, format::metadata::CompressiveEncoding};
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
-use lance_core::{Error, Result};
+use futures::{FutureExt, future::BoxFuture};
+use lance_core::{Error, Result, utils::tokio::spawn_cpu};
 
 pub const MAX_MINIBLOCK_BYTES: u64 = 8 * 1024 - 6;
 /// Maximum framed chunk size in a u32 metadata word.
@@ -176,6 +177,25 @@ pub struct MiniBlockLevelSizes {
     pub(crate) repetition_index_bytes: u64,
 }
 
+/// Sizes the repetition and definition levels that a mini-block page stores
+/// beside its values, for a proposed partition of the page into chunks.
+///
+/// `chunk_counts` lists the number of values in each chunk, in page order, and
+/// must add up to the number of values in the page. Chunks may hold different
+/// numbers of values, as run-length encoded chunks do.
+pub trait MiniBlockLevelSizer {
+    fn level_sizes(&self, chunk_counts: &[u64]) -> Result<MiniBlockLevelSizes>;
+}
+
+/// Chunk counts for `num_values` split into chunks of `values_per_chunk`,
+/// with a shorter final chunk.
+pub(crate) fn uniform_chunk_counts(num_values: u64, values_per_chunk: u64) -> Vec<u64> {
+    let values_per_chunk = values_per_chunk.clamp(1, num_values.max(1));
+    (0..num_values.div_ceil(values_per_chunk))
+        .map(|chunk| values_per_chunk.min(num_values - chunk * values_per_chunk))
+        .collect()
+}
+
 /// Describes the size of a mini-block chunk of data
 ///
 /// Mini-block chunks are designed to be small (just a few disk sectors)
@@ -246,6 +266,7 @@ pub trait MiniBlockCompressor: std::fmt::Debug + Send + Sync {
 
     /// Compress with access to the exact level sizes for proposed uniform chunk counts.
     /// Codecs that do not compare partitions can leave level sizing to the caller.
+    #[deprecated(note = "use `compress_with_chunk_levels`, which sizes any chunk partition")]
     fn compress_with_level_sizes(
         &self,
         context: MiniBlockCompressionContext,
@@ -253,6 +274,66 @@ pub trait MiniBlockCompressor: std::fmt::Debug + Send + Sync {
         _level_sizes: &mut dyn FnMut(u64) -> Result<MiniBlockLevelSizes>,
     ) -> Result<(MiniBlockCompressed, CompressiveEncoding)> {
         self.compress(context, page)
+    }
+
+    /// Compress with access to the exact level sizes of any chunk partition.
+    ///
+    /// Codecs that compare candidate partitions size each candidate's levels
+    /// from its own chunk counts. Codecs that do not compare partitions can
+    /// leave level sizing to the caller.
+    fn compress_with_chunk_levels(
+        &self,
+        context: MiniBlockCompressionContext,
+        page: DataBlock,
+        levels: &dyn MiniBlockLevelSizer,
+    ) -> Result<(MiniBlockCompressed, CompressiveEncoding)> {
+        let num_values = page.num_values();
+        #[allow(deprecated)]
+        self.compress_with_level_sizes(context, page, &mut |values_per_chunk| {
+            levels.level_sizes(&uniform_chunk_counts(num_values, values_per_chunk))
+        })
+    }
+
+    /// Whether [`Self::compress_async`] can fan out work across multiple CPU tasks
+    /// for `page`.
+    #[doc(hidden)]
+    fn prefers_async(&self, _page: &DataBlock) -> bool {
+        false
+    }
+
+    /// Asynchronous counterpart of [`Self::compress`].
+    ///
+    /// The default implementation runs [`Self::compress`] on the CPU pool.
+    /// Implementations that can fan out chunk compression across worker threads
+    /// may override this method while keeping [`Self::compress`] available for
+    /// synchronous callers.
+    #[doc(hidden)]
+    fn compress_async(
+        self: Arc<Self>,
+        context: MiniBlockCompressionContext,
+        page: DataBlock,
+    ) -> BoxFuture<'static, Result<(MiniBlockCompressed, CompressiveEncoding)>>
+    where
+        Self: 'static,
+    {
+        async move { spawn_cpu(move || self.compress(context, page)).await }.boxed()
+    }
+
+    /// Asynchronous counterpart of [`Self::compress_with_chunk_levels`].
+    ///
+    /// The default implementation ignores `levels` and calls
+    /// [`Self::compress_async`]; the caller sizes the levels afterwards.
+    #[doc(hidden)]
+    fn compress_async_with_chunk_levels(
+        self: Arc<Self>,
+        context: MiniBlockCompressionContext,
+        page: DataBlock,
+        _levels: Arc<dyn MiniBlockLevelSizer + Send + Sync>,
+    ) -> BoxFuture<'static, Result<(MiniBlockCompressed, CompressiveEncoding)>>
+    where
+        Self: 'static,
+    {
+        self.compress_async(context, page)
     }
 }
 

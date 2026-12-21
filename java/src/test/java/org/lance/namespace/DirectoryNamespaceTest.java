@@ -17,6 +17,7 @@ import org.lance.CommitBuilder;
 import org.lance.Dataset;
 import org.lance.Fragment;
 import org.lance.FragmentMetadata;
+import org.lance.FragmentOperation;
 import org.lance.ReadOptions;
 import org.lance.Ref;
 import org.lance.Session;
@@ -63,18 +64,22 @@ import org.lance.namespace.model.RegisterTableRequest;
 import org.lance.namespace.model.RegisterTableResponse;
 import org.lance.namespace.model.TableExistsRequest;
 import org.lance.operation.Append;
+import org.lance.schema.SqlExpressions;
 
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.DecimalVector;
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.ipc.ArrowFileReader;
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.arrow.vector.ipc.ArrowStreamWriter;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.apache.arrow.vector.util.ByteArrayReadableSeekableByteChannel;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -82,6 +87,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -90,6 +96,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -1406,6 +1413,104 @@ public class DirectoryNamespaceTest {
     byte[] resultBytes = namespaceClient.queryTable(queryReq).getData();
     assertNotNull(resultBytes);
     assertTrue(resultBytes.length > 0);
+  }
+
+  /**
+   * Arrow Java has no 32 or 64-bit decimal vector, so query results widen Decimal32 to Decimal128
+   * and Decimal32 IPC data from Java is rejected.
+   */
+  @Test
+  void testDecimal32CrossesTheNamespaceBoundaryAsDecimal128() throws Exception {
+    // Directory mode keeps a table at <root>/<name>.lance; write it as 2.3 there.
+    Schema idSchema =
+        new Schema(
+            Collections.singletonList(
+                new Field("id", FieldType.nullable(new ArrowType.Int(32, true)), null)));
+    try (VectorSchemaRoot root = VectorSchemaRoot.create(idSchema, allocator)) {
+      IntVector ids = (IntVector) root.getVector("id");
+      ids.allocateNew(3);
+      for (int i = 0; i < 3; i++) {
+        ids.set(i, i + 1);
+      }
+      ids.setValueCount(3);
+      root.setRowCount(3);
+      Dataset.create(
+              allocator,
+              tempDir.resolve("decimals.lance").toString(),
+              idSchema,
+              new WriteParams.Builder().withDataStorageVersion("next").build())
+          .close();
+      List<FragmentMetadata> fragments =
+          Fragment.create(
+              tempDir.resolve("decimals.lance").toString(),
+              allocator,
+              root,
+              new WriteParams.Builder()
+                  .withMode(WriteParams.WriteMode.APPEND)
+                  .withDataStorageVersion("next")
+                  .build());
+      Dataset.commit(
+              allocator,
+              tempDir.resolve("decimals.lance").toString(),
+              new FragmentOperation.Append(fragments),
+              Optional.of(1L))
+          .close();
+    }
+    try (Dataset dataset = Dataset.open(tempDir.resolve("decimals.lance").toString(), allocator)) {
+      dataset.addColumns(
+          new SqlExpressions.Builder()
+              .withExpression("d", "arrow_cast(id, 'Decimal32(9, 2)')")
+              .build(),
+          Optional.empty());
+    }
+
+    byte[] result =
+        namespaceClient
+            .queryTable(
+                new QueryTableRequest()
+                    .id(Arrays.asList("decimals"))
+                    .k(10)
+                    .vector(new QueryTableRequestVector()))
+            .getData();
+    List<BigDecimal> values = new ArrayList<>();
+    try (ArrowFileReader reader =
+        new ArrowFileReader(new ByteArrayReadableSeekableByteChannel(result), allocator)) {
+      while (reader.loadNextBatch()) {
+        VectorSchemaRoot root = reader.getVectorSchemaRoot();
+        assertEquals(new ArrowType.Decimal(9, 2, 128), root.getSchema().findField("d").getType());
+        DecimalVector d = (DecimalVector) root.getVector("d");
+        for (int i = 0; i < d.getValueCount(); i++) {
+          values.add(d.getObject(i));
+        }
+      }
+    }
+    values.sort(null);
+    assertEquals(
+        Arrays.asList(new BigDecimal("1.00"), new BigDecimal("2.00"), new BigDecimal("3.00")),
+        values);
+
+    Schema decimal32Schema =
+        new Schema(
+            Collections.singletonList(
+                new Field("d", FieldType.nullable(new ArrowType.Decimal(9, 2, 32)), null)));
+    byte[] decimal32Data;
+    try (VectorSchemaRoot root = VectorSchemaRoot.create(decimal32Schema, allocator)) {
+      root.allocateNew();
+      root.setRowCount(0);
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
+      try (ArrowStreamWriter writer = new ArrowStreamWriter(root, null, out)) {
+        writer.writeBatch();
+      }
+      decimal32Data = out.toByteArray();
+    }
+    UnsupportedOperationException error =
+        assertThrows(
+            UnsupportedOperationException.class,
+            () ->
+                namespaceClient.insertIntoTable(
+                    new InsertIntoTableRequest().id(Arrays.asList("decimals")), decimal32Data));
+    assertTrue(error.getMessage().contains("Column 'd'"), error.getMessage());
+    assertTrue(error.getMessage().contains("Decimal128"), error.getMessage());
   }
 
   @Test

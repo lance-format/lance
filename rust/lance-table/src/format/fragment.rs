@@ -9,6 +9,7 @@ use bytes::Bytes;
 use lance_core::Error;
 use lance_core::deepsize::DeepSizeOf;
 use lance_file::version::ConcreteFileVersion;
+use lance_io::object_store::ObjectStore;
 use lance_io::utils::CachedFileSize;
 use object_store::path::Path;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -32,7 +33,7 @@ use lance_core::error::Result;
 /// A data file is one piece of file storing data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataFile {
-    /// Relative path of the data file to dataset root.
+    /// Path relative to the data directory selected by `base_id`.
     pub path: String,
     /// The ids of fields in this file.
     ///
@@ -128,6 +129,26 @@ impl<'de> Deserialize<'de> for DataFile {
 }
 
 impl DataFile {
+    /// Resolve this manifest path in its data directory using the file's backing store.
+    #[doc(hidden)]
+    pub fn path_in(&self, directory: Path, store: &ObjectStore) -> Path {
+        Self::resolve_path(directory, &self.path, store)
+    }
+
+    /// Resolve a path using the same rules as manifest data files.
+    #[doc(hidden)]
+    pub fn resolve_path(mut directory: Path, path: &str, store: &ObjectStore) -> Path {
+        if path.contains('/') && store.uses_opendal_path_encoding() {
+            // Older OpenDAL adapters decoded a slash in the joined part as
+            // a separator. Use those same nested keys without encoding it.
+            directory.extend(path.split('/'));
+            directory
+        } else {
+            // Native stores retain the escaped separator as part of the key.
+            directory.join(path)
+        }
+    }
+
     /// Create a `DataFile` and encode its exact format version for manifest storage.
     pub fn new(
         path: impl Into<String>,
@@ -212,7 +233,9 @@ impl DataFile {
             mapped_columns: &HashSet<i32>,
             is_v2_0: bool,
         ) -> Option<lance_core::datatypes::Field> {
-            if field.is_blob() || field.is_packed_struct() {
+            // Older writers ignored some truthy packed values and stored the
+            // children separately. Their mapped children still belong to this file.
+            if field.is_blob() || (field.is_packed_struct() && mapped_columns.contains(&field.id)) {
                 return mapped_columns.contains(&field.id).then(|| field.clone());
             }
 
@@ -395,12 +418,12 @@ pub struct DataFileFieldInterner {
     inline_bytes: InternCache<u8>,
 }
 
-/// A cache that uses linear scan for small sizes and HashMap for large.
+/// A cache that uses linear scan for small sizes and HashSet for large.
 /// The threshold is chosen so that scan + compare is cheaper than hash for
 /// typical payload sizes (20-200 bytes).
 enum InternCache<T: Eq + std::hash::Hash + Clone> {
     Small(Vec<Arc<[T]>>),
-    Large(HashMap<Arc<[T]>, ()>),
+    Large(HashSet<Arc<[T]>>),
 }
 
 const INTERN_CACHE_UPGRADE_THRESHOLD: usize = 16;
@@ -423,20 +446,17 @@ impl<T: Eq + std::hash::Hash + Clone> InternCache<T> {
                 let arc: Arc<[T]> = Arc::from(v);
                 entries.push(arc.clone());
                 if entries.len() > INTERN_CACHE_UPGRADE_THRESHOLD {
-                    let mut map = HashMap::with_capacity(entries.len());
-                    for e in entries.drain(..) {
-                        map.insert(e, ());
-                    }
-                    *self = Self::Large(map);
+                    let set: HashSet<Arc<[T]>> = entries.drain(..).collect();
+                    *self = Self::Large(set);
                 }
                 arc
             }
-            Self::Large(map) => {
-                if let Some((existing, _)) = map.get_key_value(v.as_slice()) {
+            Self::Large(set) => {
+                if let Some(existing) = set.get(v.as_slice()) {
                     existing.clone()
                 } else {
                     let arc: Arc<[T]> = Arc::from(v);
-                    map.insert(arc.clone(), ());
+                    set.insert(arc.clone());
                     arc
                 }
             }
@@ -632,6 +652,10 @@ impl DeletionFile {
         self.inline.is_some()
     }
 
+    pub fn uses_derived_path(&self) -> bool {
+        self.path.is_none() && !self.is_inline()
+    }
+
     pub fn validate_location(&self) -> Result<()> {
         self.check_location().map_err(Error::invalid_input)
     }
@@ -801,13 +825,16 @@ impl Fragment {
             // Known fragment length, no deletion file.
             (Some(len), None) => Some(len),
             // Known fragment length, but don't know deletion file size.
+            //
+            // A deletion count larger than the physical row count is corrupt
+            // metadata; report the row count as unknown instead of underflowing.
             (
                 Some(len),
                 Some(DeletionFile {
                     num_deleted_rows: Some(num_deleted_rows),
                     ..
                 }),
-            ) => Some(len - num_deleted_rows),
+            ) => len.checked_sub(*num_deleted_rows),
             _ => None,
         }
     }
@@ -837,6 +864,13 @@ impl Fragment {
         files
             .iter()
             .chain(overlays.iter().map(|overlay| &overlay.data_file))
+    }
+
+    /// Gets the data file for a given field.
+    pub fn data_file_for_field(&self, field_id: u32) -> Option<&DataFile> {
+        self.files
+            .iter()
+            .find(|f| f.fields.contains(&(field_id as i32)))
     }
 
     /// Mutable counterpart of [`Self::referenced_lance_files`], for rewriting
@@ -1057,8 +1091,6 @@ impl Fragment {
         // compares `fields` as written.
         let replacement_ids = new_file.covered_field_ids(schema);
 
-        // TODO(rmeng): check new file and fragment are the same length
-
         let mut columns_covered = HashSet::new();
         // Set when an existing file covers exactly the replaced
         // fields, so the whole file swaps rather than part of it.
@@ -1114,18 +1146,12 @@ impl Fragment {
                 if file.file_version()? == ConcreteFileVersion::V1 {
                     continue;
                 }
-                file.fields = file
-                    .fields
-                    .iter()
-                    .map(|field| {
-                        if replacement_ids.contains(field) {
-                            TOMBSTONE_FIELD_ID
-                        } else {
-                            *field
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .into();
+                // Keep physical column boundaries for storage statistics.
+                for field in Arc::make_mut(&mut file.fields).iter_mut() {
+                    if replacement_ids.contains(field) {
+                        *field = TOMBSTONE_FIELD_ID;
+                    }
+                }
             }
             // Every data file must share at least one field with
             // the dataset schema: a file kept alive only by
@@ -1804,5 +1830,29 @@ mod tests {
         data_file
             .validate(&base_path)
             .expect("validation should allow extra columns without field ids");
+    }
+
+    #[test]
+    fn test_num_rows_with_corrupt_deletion_count() {
+        let deletion_file = DeletionFile {
+            read_version: 1,
+            id: 0,
+            file_type: DeletionFileType::Array,
+            num_deleted_rows: Some(2),
+            base_id: None,
+            path: None,
+            inline: None,
+        };
+        let mut fragment = Fragment {
+            physical_rows: Some(3),
+            deletion_file: Some(deletion_file),
+            ..Fragment::new(0)
+        };
+        assert_eq!(fragment.num_rows(), Some(1));
+
+        // More deleted rows than physical rows cannot happen in valid metadata.
+        // Report the count as unknown instead of underflowing.
+        fragment.deletion_file.as_mut().unwrap().num_deleted_rows = Some(4);
+        assert_eq!(fragment.num_rows(), None);
     }
 }

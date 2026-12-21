@@ -71,7 +71,7 @@ impl MiniBlockScheduler {
             return None;
         }
         let words = Words::from_bytes(metadata, layout.has_large_chunk).ok()?;
-        let index = build_chunk_index(&words, page.num_rows, 0, data_len, None, 0).ok()?;
+        let index = build_chunk_index(&words, page.num_rows, 0, data_len, None).ok()?;
         let data = LanceBuffer::from_bytes(data, 1);
         for chunk in 0..index.num_chunks() {
             let range = index.byte_range(chunk);
@@ -184,10 +184,12 @@ impl MiniBlockScheduler {
                 "invalid metadata word length",
             ));
         }
+        // The binary slice path never carries a repetition index, so it declares no
+        // Planar row count for one.
         let mut scheduler = Self::try_new(
             &page.buffer_offsets_and_sizes,
             page.priority,
-            page.num_rows,
+            None,
             layout,
             &DefaultDecompressionStrategy {},
         )?;

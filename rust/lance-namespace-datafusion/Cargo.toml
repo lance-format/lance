@@ -12,6 +12,7 @@ rust-version.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+lance-derive.workspace = true
 dashmap.workspace = true
 datafusion.workspace = true
 lance.workspace = true
@@ -20,7 +21,7 @@ lance-namespace.workspace = true
 [dev-dependencies]
 arrow-array.workspace = true
 arrow-schema.workspace = true
-lance-namespace-impls.workspace = true
+lance-namespace-impls = { workspace = true, features = ["rest", "rest-adapter"] }
 tempfile.workspace = true
 tokio.workspace = true
 

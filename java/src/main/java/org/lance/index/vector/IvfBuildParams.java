@@ -15,6 +15,10 @@ package org.lance.index.vector;
 
 import com.google.common.base.MoreObjects;
 
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+
 /**
  * Parameters for building an IVF index. Train IVF centroids for the given vector column. This will
  * run k-means clustering on the given vector column to train the IVF centroids. This is the first
@@ -30,6 +34,8 @@ public class IvfBuildParams {
   private final int shufflePartitionConcurrency;
   private final boolean useResidual;
   private final float[] centroids;
+  private final String precomputedPartitionArtifactUri;
+  private final Map<String, String> storageOptions;
 
   private IvfBuildParams(Builder builder) {
     this.numPartitions = builder.numPartitions;
@@ -39,6 +45,8 @@ public class IvfBuildParams {
     this.shufflePartitionConcurrency = builder.shufflePartitionConcurrency;
     this.useResidual = builder.useResidual;
     this.centroids = builder.centroids;
+    this.precomputedPartitionArtifactUri = builder.precomputedPartitionArtifactUri;
+    this.storageOptions = builder.storageOptions;
   }
 
   public static class Builder {
@@ -49,6 +57,8 @@ public class IvfBuildParams {
     private int shufflePartitionConcurrency = 2;
     private boolean useResidual = true;
     private float[] centroids = null;
+    private String precomputedPartitionArtifactUri = null;
+    private Map<String, String> storageOptions = null;
 
     /**
      * Parameters for building an IVF index. Train IVF centroids for the given vector column. This
@@ -118,11 +128,12 @@ public class IvfBuildParams {
     }
 
     /**
-     * Set whether to use residual for k-means clustering. Default value is true.
-     *
-     * @param useResidual whether to use residual for k-means clustering
-     * @return Builder
+     * @param useResidual the value returned by {@link IvfBuildParams#useResidual()}
+     * @return this builder
+     * @deprecated This option has no effect on index construction. The quantizer and distance type
+     *     determine whether to use residual encoding.
      */
+    @Deprecated
     public Builder setUseResidual(boolean useResidual) {
       this.useResidual = useResidual;
       return this;
@@ -141,7 +152,41 @@ public class IvfBuildParams {
       return this;
     }
 
+    /**
+     * Set the URI of a precomputed partition artifact for whole-dataset V3 IVF_PQ index creation.
+     *
+     * <p>Pass the artifact root directory URI, not a bucket file or {@code manifest.json}.
+     *
+     * @param uri non-blank artifact root URI
+     * @return Builder
+     */
+    public Builder setPrecomputedPartitionArtifactUri(String uri) {
+      Objects.requireNonNull(uri, "precomputedPartitionArtifactUri must not be null");
+      if (uri.isBlank()) {
+        throw new IllegalArgumentException("precomputedPartitionArtifactUri must be non-blank");
+      }
+      this.precomputedPartitionArtifactUri = uri;
+      return this;
+    }
+
+    /**
+     * Set static storage options used only to read the precomputed partition artifact. This does
+     * not change storage options for the dataset itself. The map is copied.
+     *
+     * @param storageOptions non-null storage options map
+     * @return Builder
+     */
+    public Builder setStorageOptions(Map<String, String> storageOptions) {
+      Objects.requireNonNull(storageOptions, "storageOptions must not be null");
+      this.storageOptions = Map.copyOf(storageOptions);
+      return this;
+    }
+
     public IvfBuildParams build() {
+      if (storageOptions != null && precomputedPartitionArtifactUri == null) {
+        throw new IllegalArgumentException(
+            "storageOptions requires precomputedPartitionArtifactUri to be set");
+      }
       return new IvfBuildParams(this);
     }
   }
@@ -166,12 +211,31 @@ public class IvfBuildParams {
     return shufflePartitionConcurrency;
   }
 
+  /**
+   * @return the configured value, which defaults to {@code true}
+   * @deprecated This value does not indicate whether the index uses residual encoding.
+   */
+  @Deprecated
   public boolean useResidual() {
     return useResidual;
   }
 
   public float[] getCentroids() {
     return centroids;
+  }
+
+  /**
+   * @return the precomputed partition artifact root URI, if set
+   */
+  public Optional<String> getPrecomputedPartitionArtifactUri() {
+    return Optional.ofNullable(precomputedPartitionArtifactUri);
+  }
+
+  /**
+   * @return immutable storage options for reading the partition artifact, if set
+   */
+  public Optional<Map<String, String>> getStorageOptions() {
+    return Optional.ofNullable(storageOptions);
   }
 
   @Override
@@ -184,6 +248,8 @@ public class IvfBuildParams {
         .add("shufflePartitionConcurrency", shufflePartitionConcurrency)
         .add("useResidual", useResidual)
         .add("hasCentroids", centroids != null)
+        .add("hasPrecomputedPartitionArtifactUri", precomputedPartitionArtifactUri != null)
+        .add("hasStorageOptions", storageOptions != null)
         .toString();
   }
 }

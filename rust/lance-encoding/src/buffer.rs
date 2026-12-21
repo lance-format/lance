@@ -18,10 +18,31 @@ use std::borrow::Cow;
 ///
 /// LanceBuffer is designed to be used in situations where you might need to
 /// pass around byte buffers efficiently without worrying about ownership.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LanceBuffer(Buffer);
+#[derive(Clone, Debug)]
+pub struct LanceBuffer(Buffer, Option<Arc<crate::data::DictionaryValidation>>);
+
+impl PartialEq for LanceBuffer {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for LanceBuffer {}
 
 impl LanceBuffer {
+    // Only exact clones share this state. Slicing, copying and converting back
+    // from Arrow all create a fresh view without a validation history.
+    pub(crate) fn enable_dictionary_validation(
+        &mut self,
+        validation: crate::data::DictionaryValidation,
+    ) {
+        self.1 = Some(Arc::new(validation));
+    }
+
+    pub(crate) fn dictionary_validation(&self) -> Option<&crate::data::DictionaryValidation> {
+        self.1.as_deref()
+    }
+
     /// Convert into an Arrow buffer. Never copies data.
     pub fn into_buffer(self) -> Buffer {
         self.0
@@ -29,17 +50,17 @@ impl LanceBuffer {
 
     /// Returns a buffer of the given size with all bits set to 0
     pub fn all_unset(len: usize) -> Self {
-        Self(Buffer::from_vec(vec![0; len]))
+        Self::from(Buffer::from_vec(vec![0; len]))
     }
 
     /// Returns a buffer of the given size with all bits set to 1
     pub fn all_set(len: usize) -> Self {
-        Self(Buffer::from_vec(vec![0xff; len]))
+        Self::from(Buffer::from_vec(vec![0xff; len]))
     }
 
     /// Creates an empty buffer
     pub fn empty() -> Self {
-        Self(Buffer::from_vec(Vec::<u8>::new()))
+        Self::from(Buffer::from_vec(Vec::<u8>::new()))
     }
 
     /// Converts the buffer into a hex string
@@ -56,12 +77,17 @@ impl LanceBuffer {
         for buffer in buffers {
             data.extend_from_slice(buffer.as_ref());
         }
-        Self(Buffer::from_vec(data))
+        Self::from(Buffer::from_vec(data))
     }
 
     /// Converts the buffer into a hex string, inserting a space
-    /// between words
+    /// between words.
+    ///
+    /// A zero word size returns the unspaced hex string.
     pub fn as_spaced_hex(&self, bytes_per_word: u32) -> String {
+        if bytes_per_word == 0 {
+            return self.as_hex();
+        }
         let hex = self.as_hex();
         let chars_per_word = bytes_per_word as usize * 2;
         let num_words = hex.len() / chars_per_word;
@@ -99,7 +125,7 @@ impl LanceBuffer {
         // bytes: wider values must preserve the alignment checked below.
         let bytes = if bytes_per_value == 1 {
             match bytes.try_into_mut() {
-                Ok(bytes) => return Self(Buffer::from_vec(Vec::<u8>::from(bytes))),
+                Ok(bytes) => return Self::from(Buffer::from_vec(Vec::<u8>::from(bytes))),
                 Err(bytes) => bytes,
             }
         } else {
@@ -110,13 +136,13 @@ impl LanceBuffer {
             // The original buffer is not aligned, cannot zero-copy
             let mut buf = Vec::with_capacity(bytes.len());
             buf.extend_from_slice(&bytes);
-            Self(Buffer::from_vec(buf))
+            Self::from(Buffer::from_vec(buf))
         } else {
             // The original buffer is aligned, can zero-copy
             // SAFETY: the pointer is valid for `bytes.len()` bytes, and `bytes` moves into the
             // owner, which keeps them alive and unchanged for as long as the buffer exists.
             unsafe {
-                Self(Buffer::from_custom_allocation(
+                Self::from(Buffer::from_custom_allocation(
                     NonNull::new(bytes.as_ptr() as _).expect("should be a valid pointer"),
                     bytes.len(),
                     Arc::new(bytes),
@@ -127,7 +153,7 @@ impl LanceBuffer {
 
     /// Make an owned copy of the buffer (always does a copy of the data)
     pub fn deep_copy(&self) -> Self {
-        Self(Buffer::from_vec(self.0.to_vec()))
+        Self::from(Buffer::from_vec(self.0.to_vec()))
     }
 
     /// Reinterprets a `Vec<T>` as a LanceBuffer
@@ -141,7 +167,7 @@ impl LanceBuffer {
     /// > needs to be equal to satisfy the `dealloc` requirement that memory must be
     /// > allocated and deallocated with the same layout.)
     pub fn reinterpret_vec<T: ArrowNativeType>(vec: Vec<T>) -> Self {
-        Self(Buffer::from_vec(vec))
+        Self::from(Buffer::from_vec(vec))
     }
 
     /// Reinterprets `Arc<[T]>` as a LanceBuffer
@@ -156,7 +182,7 @@ impl LanceBuffer {
         // SAFETY: the pointer is valid for `len` bytes, and the `Arc<[T]>` moves into the owner,
         // which keeps them alive and unchanged for as long as the buffer exists.
         let buffer = unsafe { Buffer::from_custom_allocation(data, len, Arc::new(arc)) };
-        Self(buffer)
+        Self::from(buffer)
     }
 
     /// Reinterprets a LanceBuffer into a `Vec<T>`
@@ -238,7 +264,7 @@ impl LanceBuffer {
             data.extend_from_slice(buffer.as_ref());
         }
 
-        Self(Buffer::from_vec(data))
+        Self::from(Buffer::from_vec(data))
     }
 
     /// Zips multiple buffers into a single buffer, consuming the input buffers
@@ -301,7 +327,7 @@ impl LanceBuffer {
             }
         }
 
-        Ok(Self(Buffer::from_vec(zipped)))
+        Ok(Self::from(Buffer::from_vec(zipped)))
     }
 
     /// Create a LanceBuffer from a slice
@@ -309,7 +335,7 @@ impl LanceBuffer {
     /// This is NOT a zero-copy operation.  We can't create a borrowed buffer because
     /// we have no way of extending the lifetime of the slice.
     pub fn copy_slice(slice: &[u8]) -> Self {
-        Self(Buffer::from_vec(slice.to_vec()))
+        Self::from(Buffer::from_vec(slice.to_vec()))
     }
 
     /// Create a LanceBuffer from an array (fixed-size slice)
@@ -317,7 +343,7 @@ impl LanceBuffer {
     /// This is NOT a zero-copy operation.  The slice memory could be on the stack and
     /// thus we can't forget it.
     pub fn copy_array<const N: usize>(array: [u8; N]) -> Self {
-        Self(Buffer::from_vec(Vec::from(array)))
+        Self::from(Buffer::from_vec(Vec::from(array)))
     }
 
     #[allow(clippy::len_without_is_empty)]
@@ -336,7 +362,7 @@ impl LanceBuffer {
             offset.saturating_add(length) <= original_buffer_len,
             "the offset + length of the sliced Buffer cannot exceed the existing length"
         );
-        Self(self.0.slice_with_length(offset, length))
+        Self::from(self.0.slice_with_length(offset, length))
     }
 
     /// Returns a new [LanceBuffer] that is a slice of this buffer starting at bit `offset`
@@ -351,7 +377,7 @@ impl LanceBuffer {
     /// with length 8, the result will be 0bNOPABCDE
     pub fn bit_slice_le_with_length(&self, offset: usize, length: usize) -> Self {
         let sliced = self.0.bit_slice(offset, length);
-        Self(sliced)
+        Self::from(sliced)
     }
 
     /// Get a pointer to the underlying data
@@ -378,13 +404,13 @@ impl Deref for LanceBuffer {
 
 impl From<Vec<u8>> for LanceBuffer {
     fn from(buffer: Vec<u8>) -> Self {
-        Self(Buffer::from_vec(buffer))
+        Self::from(Buffer::from_vec(buffer))
     }
 }
 
 impl From<Buffer> for LanceBuffer {
     fn from(buffer: Buffer) -> Self {
-        Self(buffer)
+        Self(buffer, None)
     }
 }
 
@@ -549,6 +575,8 @@ mod tests {
     fn test_hex() {
         let buf = LanceBuffer::from(vec![1, 2, 15, 20]);
         assert_eq!("01020F14", buf.as_hex());
+        assert_eq!("01 02 0F 14", buf.as_spaced_hex(1));
+        assert_eq!("01020F14", buf.as_spaced_hex(0));
     }
 
     #[test]

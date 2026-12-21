@@ -14,7 +14,6 @@ use opendal::{Operator, services::Azblob, services::Azdls};
 use object_store::azure::{AzureConfigKey, AzureCredential, MicrosoftAzure, MicrosoftAzureBuilder};
 use url::Url;
 
-use crate::object_store::opendal_store::OpendalStore;
 use crate::object_store::{
     DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, DEFAULT_MAX_IOP_SIZE, ObjectStore,
     ObjectStoreParams, ObjectStoreProvider, StorageOptions, StorageOptionsAccessor,
@@ -27,7 +26,7 @@ use crate::object_store::{
 use lance_core::error::{Error, Result};
 use lance_core::utils::parse::str_is_truthy;
 
-use super::opendal::finish_opendal_operator;
+use super::opendal::finish_opendal_store;
 
 #[derive(Default, Debug)]
 pub struct AzureBlobStoreProvider;
@@ -94,7 +93,6 @@ impl AzureBlobStoreProvider {
         // Start with all storage options as the config map
         // OpenDAL will handle environment variables through its default credentials chain
         let mut config_map = Self::normalize_opendal_azure_options(&storage_options.0);
-        let max_retries = storage_options.client_max_retries();
 
         match base_path.scheme() {
             "az" => {
@@ -105,19 +103,16 @@ impl AzureBlobStoreProvider {
 
                 config_map.insert("container".to_string(), container);
 
+                // Object paths already start with the URL path, so it must not
+                // also be the OpenDAL root.
                 let prefix = base_path.path().trim_start_matches('/');
                 if !prefix.is_empty() {
-                    config_map.insert("root".to_string(), format!("/{}", prefix));
+                    config_map.insert("root".to_string(), "/".to_string());
                 }
 
-                Operator::from_iter::<Azblob>(config_map)
-                    .map_err(|e| {
-                        Error::invalid_input(format!(
-                            "Failed to create Azure Blob operator: {:?}",
-                            e
-                        ))
-                    })
-                    .map(|operator| finish_opendal_operator(operator, max_retries))
+                Operator::from_iter::<Azblob>(config_map).map_err(|e| {
+                    Error::invalid_input(format!("Failed to create Azure Blob operator: {:?}", e))
+                })
             }
             "abfss" => {
                 let filesystem = base_path.username();
@@ -140,17 +135,15 @@ impl AzureBlobStoreProvider {
 
                 let root_path = base_path.path().trim_start_matches('/');
                 if !root_path.is_empty() {
-                    config_map.insert("root".to_string(), format!("/{}", root_path));
+                    config_map.insert("root".to_string(), "/".to_string());
                 }
 
-                Operator::from_iter::<Azdls>(config_map)
-                    .map_err(|e| {
-                        Error::invalid_input(format!(
-                            "Failed to create Azure DFS (ADLS Gen2) operator: {:?}",
-                            e
-                        ))
-                    })
-                    .map(|operator| finish_opendal_operator(operator, max_retries))
+                Operator::from_iter::<Azdls>(config_map).map_err(|e| {
+                    Error::invalid_input(format!(
+                        "Failed to create Azure DFS (ADLS Gen2) operator: {:?}",
+                        e
+                    ))
+                })
             }
             _ => Err(Error::invalid_input(format!(
                 "Unsupported Azure scheme: {}",
@@ -163,9 +156,12 @@ impl AzureBlobStoreProvider {
         &self,
         base_path: &Url,
         storage_options: &StorageOptions,
-    ) -> Result<Arc<dyn OSObjectStore>> {
+    ) -> Result<crate::object_store::opendal_store::OpendalStore> {
         let operator = Self::build_opendal_operator(base_path, storage_options)?;
-        Ok(Arc::new(OpendalStore::new(operator)))
+        Ok(finish_opendal_store(
+            operator,
+            storage_options.client_max_retries(),
+        ))
     }
 
     async fn build_microsoft_azure_store(
@@ -244,8 +240,13 @@ impl AzureBlobStoreProvider {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl ObjectStoreProvider for AzureBlobStoreProvider {
+    fn builtin_physical_provider_token(&self) -> Option<super::BuiltinPhysicalProviderToken> {
+        Some(super::BuiltinPhysicalProviderToken::new(
+            super::BuiltinPhysicalStoreKind::Azure,
+        ))
+    }
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         let scheme = base_path.scheme().to_string();
         if scheme != "az" && scheme != "abfss" {
@@ -274,15 +275,18 @@ impl ObjectStoreProvider for AzureBlobStoreProvider {
             self.calculate_object_store_prefix(&base_path, params.storage_options())?;
         let throttle_state = shared_throttle_state(&store_prefix, params, Default::default())?;
 
-        let (inner, paginated_lister) = if use_opendal {
+        let (inner, paginated_lister, directory_store) = if use_opendal {
             reject_http_connector_for_opendal(params)?;
             // OpenDAL Azure intentionally uses static/environment-backed configuration only.
             // Namespace-vended dynamic credentials are supported on the native object_store path.
             // Listed in full: no paginated lister covers OpenDAL yet.
+            let store = self
+                .build_opendal_azure_store(&base_path, &storage_options)
+                .await?;
             (
-                self.build_opendal_azure_store(&base_path, &storage_options)
-                    .await?,
+                Arc::new(store.clone()) as Arc<dyn OSObjectStore>,
                 None,
+                Some(Arc::new(store.directory_view()) as Arc<dyn OSObjectStore>),
             )
         } else {
             let store = self
@@ -297,13 +301,29 @@ impl ObjectStoreProvider for AzureBlobStoreProvider {
             (
                 store.clone() as Arc<dyn OSObjectStore>,
                 Some(store as Arc<dyn PaginatedListStore>),
+                None,
             )
         };
+        let directory_store = directory_store
+            .map(|store| with_throttling(throttle_state.clone(), false, store, None).0);
         let (inner, paginated_lister) =
             with_throttling(throttle_state, !use_opendal, inner, paginated_lister);
 
         Ok(ObjectStore {
-            mutation_backend: None,
+            directory_store: directory_store.map(|store| (store, Arc::downgrade(&inner))),
+            mutation_backend: (!use_opendal && params.http_connector.is_none()).then(|| {
+                (
+                    crate::object_store::MutationBackend::SinglePutGeneration {
+                        use_version_id: false,
+                    },
+                    Arc::downgrade(&inner),
+                )
+            }),
+            opendal_path_encoding: use_opendal.then(|| Arc::downgrade(&inner)),
+            builtin_physical_store: Some((
+                super::BuiltinPhysicalStoreKind::Azure,
+                Arc::downgrade(&inner),
+            )),
             inner,
             external_blob_inner: None,
             _external_blob_origin: None,
@@ -311,6 +331,7 @@ impl ObjectStoreProvider for AzureBlobStoreProvider {
             local_fsync: false,
             scheme,
             block_size,
+            has_explicit_block_size: params.block_size.is_some(),
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,
             use_constant_size_upload_parts: false,
             list_is_lexically_ordered: true,
@@ -321,6 +342,7 @@ impl ObjectStoreProvider for AzureBlobStoreProvider {
             store_prefix: self
                 .calculate_object_store_prefix(&base_path, params.storage_options())?,
             paginated_lister,
+            native_s3_lister_backend: None,
             commit_handler_type: None,
         })
     }
@@ -404,6 +426,44 @@ mod tests {
     use crate::object_store::test_utils::StaticMockStorageOptionsProvider;
     use crate::object_store::{ObjectStoreParams, ObjectStoreRegistry, StorageOptionsAccessor};
     use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn test_opendal_azure_uses_dataset_path_once() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                HashMap::from([
+                    ("use_opendal".to_string(), "true".to_string()),
+                    ("account_name".to_string(), "testaccount".to_string()),
+                    ("account_key".to_string(), "dGVzdA==".to_string()),
+                    ("endpoint".to_string(), server.uri()),
+                ]),
+            ))),
+            ..Default::default()
+        };
+        let (store, base) = ObjectStore::from_uri_and_params(
+            Arc::new(ObjectStoreRegistry::default()),
+            "az://container/prefix/table.lance",
+            &params,
+        )
+        .await
+        .unwrap();
+        assert_eq!(base.as_ref(), "prefix/table.lance");
+        // The object is missing; only the key the request names matters.
+        let _ = store.exists(&base.join("probe")).await;
+
+        let requests = server.received_requests().await.unwrap();
+        assert!(!requests.is_empty());
+        for request in requests {
+            let path = request.url.path().to_string();
+            assert_eq!(path, "/container/prefix/table.lance/probe");
+        }
+    }
 
     #[rstest::rstest]
     #[case::canonical("azure_storage_account_name", "account_name")]
@@ -885,6 +945,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(path.as_ref(), expected_path);
+        assert!(
+            store
+                .read_for_generation_update(&path)
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert!(!store.exists(&path).await.unwrap());
         assert!(connector.connects.load(std::sync::atomic::Ordering::SeqCst) >= 1);
         assert_eq!(

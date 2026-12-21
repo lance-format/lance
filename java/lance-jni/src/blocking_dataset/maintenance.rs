@@ -227,6 +227,15 @@ fn convert_java_compaction_options_to_rust(
         )?
         .l()?;
 
+    let io_buffer_size = env
+        .call_method(
+            &java_options,
+            "getIoBufferSize",
+            "()Ljava/util/Optional;",
+            &[],
+        )?
+        .l()?;
+
     let mut options = build_compaction_options(
         env,
         &target_rows_per_fragment,
@@ -247,6 +256,7 @@ fn convert_java_compaction_options_to_rust(
         &data_storage_version,
         Some(&source_budget_mode),
         &data_cache_bytes,
+        &io_buffer_size,
         config,
     )?;
     apply_repack_options(env, &mut options, &max_data_files_per_fragment, &scope)?;
@@ -561,9 +571,10 @@ fn cleanup_stats_to_java<'local>(
 ) -> Result<JObject<'local>> {
     Ok(env.new_object(
         "org/lance/cleanup/RemovalStats",
-        "(JJJJJJJ)V",
+        "(JZJJJJJJ)V",
         &[
             JValue::Long(stats.bytes_removed as i64),
+            JValue::Bool(stats.bytes_removed_is_estimate.into()),
             JValue::Long(stats.old_versions as i64),
             JValue::Long(stats.data_files_removed as i64),
             JValue::Long(stats.transaction_files_removed as i64),

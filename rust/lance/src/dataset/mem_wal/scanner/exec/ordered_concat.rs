@@ -17,7 +17,7 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
     SendableRecordBatchStream,
 };
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 
 /// Batches each partition may read ahead of the one being emitted.
 const READ_AHEAD_BATCHES: usize = 2;
@@ -33,6 +33,7 @@ const READ_AHEAD_BATCHES: usize = 2;
 pub struct OrderedConcatExec {
     input: Arc<dyn ExecutionPlan>,
     properties: Arc<PlanProperties>,
+    prefetch: bool,
 }
 
 impl OrderedConcatExec {
@@ -43,7 +44,16 @@ impl OrderedConcatExec {
             input.pipeline_behavior(),
             input.boundedness(),
         ));
-        Self { input, properties }
+        Self {
+            input,
+            properties,
+            prefetch: true,
+        }
+    }
+
+    pub(crate) fn without_read_ahead(mut self) -> Self {
+        self.prefetch = false;
+        self
     }
 }
 
@@ -91,7 +101,9 @@ impl ExecutionPlan for OrderedConcatExec {
                 children.len()
             )));
         }
-        Ok(Arc::new(Self::new(children.remove(0))))
+        let mut exec = Self::new(children.remove(0));
+        exec.prefetch = self.prefetch;
+        Ok(Arc::new(exec))
     }
 
     fn execute(
@@ -104,7 +116,18 @@ impl ExecutionPlan for OrderedConcatExec {
                 "OrderedConcatExec has one partition, asked for {partition}"
             )));
         }
-        let streams = (0..self.input.output_partitioning().partition_count())
+        let partitions = 0..self.input.output_partitioning().partition_count();
+        if !self.prefetch {
+            let input = self.input.clone();
+            let streams = futures::stream::iter(partitions)
+                .map(move |p| input.execute(p, context.clone()))
+                .try_flatten();
+            return Ok(Box::pin(RecordBatchStreamAdapter::new(
+                self.schema(),
+                streams,
+            )));
+        }
+        let streams = partitions
             .map(|p| {
                 self.input
                     .execute(p, context.clone())

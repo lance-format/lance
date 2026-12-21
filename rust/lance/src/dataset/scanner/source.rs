@@ -27,7 +27,8 @@ use datafusion::physical_plan::union::UnionExec;
 use datafusion::scalar::ScalarValue;
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use lance_core::datatypes::{OnMissing, Projection};
+use lance_arrow::FieldExt;
+use lance_core::datatypes::{BLOB_V2_DESC_TYPE, OnMissing, Projection};
 use lance_core::error::LanceOptionExt;
 use lance_core::utils::address::RowAddress;
 use lance_core::{ROW_ADDR, ROW_ID, ROW_OFFSET};
@@ -35,13 +36,12 @@ use lance_datafusion::exec::RecordBatchExec;
 use lance_datafusion::expr::safe_coerce_scalar;
 use lance_index::scalar::expression::ScalarIndexExpr;
 use lance_select::result::IndexExprResultWireFormat;
-use lance_select::{IndexExprResult, RowAddrMask, RowAddrTreeMap};
+use lance_select::{IndexExprResult, MaskDomain, RowAddrMask, RowAddrTreeMap};
 use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 
 use crate::dataset::rowids::{
-    row_id_index_for_translation, translate_row_id_plain_mask_to_row_addrs,
-    translate_row_id_treemap_to_row_addrs,
+    DomainMask, translate_mask_to_domain, translate_row_id_treemap_to_row_addrs,
 };
 use crate::dataset::{row_offsets_to_row_addresses, versions};
 use crate::datatypes::Schema;
@@ -51,16 +51,49 @@ use crate::io::exec::filtered_read::{
 };
 use crate::io::exec::scalar_index::{MaterializeIndexExec, ScalarIndexExec};
 use crate::io::exec::{
-    AddRowAddrExec, FilterPlan as ExprFilterPlan, FragmentIdColumn, LanceFilterExec,
+    AddRowAddrExec, AddRowIdExec, FilterPlan as ExprFilterPlan, FragmentIdColumn, LanceFilterExec,
     LancePushdownScanExec, LanceScanConfig, LanceScanExec, Planner, RowAddrMaskFilterExec,
     ScanConfig, TakeExec, project,
 };
 use crate::{Error, Result};
 
+use super::ordered::MAX_NON_COVERING_ORDERED_SCAN_LIMIT;
 use super::{
-    LEGACY_DEFAULT_FRAGMENT_READAHEAD, PlannedFilteredScan, Scanner, default_io_buffer_size,
-    validate_batch_size,
+    LEGACY_DEFAULT_FRAGMENT_READAHEAD, MaterializationStyle, PlannedFilteredScan,
+    ScalarIndexPolicy, Scanner, default_io_buffer_size, validate_batch_size,
 };
+
+/// Keep small appends quiet while flagging large scans hidden behind an index lookup.
+const UNINDEXED_ROWS_WARN_THRESHOLD: u64 = 1_000_000;
+
+// Carried descriptors and payloads share field identities but cannot satisfy each other's layout.
+fn blob_layout_differs(expected: &arrow_schema::Field, current: &arrow_schema::Field) -> bool {
+    let is_blob_v2 = |field: &arrow_schema::Field| {
+        field.is_blob_v2() || (field.is_blob() && field.data_type() == &*BLOB_V2_DESC_TYPE)
+    };
+    if is_blob_v2(expected) || is_blob_v2(current) {
+        return matches!(expected.data_type(), DataType::LargeBinary)
+            != matches!(current.data_type(), DataType::LargeBinary);
+    }
+    match (expected.data_type(), current.data_type()) {
+        (DataType::Struct(expected), DataType::Struct(current)) => expected.iter().any(|field| {
+            current
+                .find(field.name())
+                .is_some_and(|(_, current)| blob_layout_differs(field, current))
+        }),
+        (
+            DataType::List(expected)
+            | DataType::LargeList(expected)
+            | DataType::FixedSizeList(expected, _)
+            | DataType::Map(expected, _),
+            DataType::List(current)
+            | DataType::LargeList(current)
+            | DataType::FixedSizeList(current, _)
+            | DataType::Map(current, _),
+        ) => blob_layout_differs(expected, current),
+        _ => false,
+    }
+}
 
 /// Represents a user-requested take operation
 #[derive(Debug, Clone)]
@@ -317,7 +350,11 @@ impl Scanner {
             let scan = self.scan_fragments(
                 ScanOptions {
                     with_row_id: projection.with_row_id,
-                    with_row_address: self.projection_plan.physical_projection.with_row_addr,
+                    // Either the caller's own projection (an FTS flat scan asks
+                    // for `_rowaddr` so its rows rank against index hits) or the
+                    // scan's output projection can call for the address.
+                    with_row_address: projection.with_row_addr
+                        || self.projection_plan.physical_projection.with_row_addr,
                     with_row_last_updated_at_version: self
                         .projection_plan
                         .physical_projection
@@ -351,10 +388,10 @@ impl Scanner {
     }
 
     pub(super) fn index_expr_result_format(&self) -> IndexExprResultWireFormat {
-        if self.relational_algebra_version > 1 {
+        if self.relational_algebra_version > 2 {
             IndexExprResultWireFormat::TwoMask
         } else {
-            // In version 1 we used the legacy three-variant format for index expr results
+            // Version 2 adds the domain tag without changing the interval encoding.
             IndexExprResultWireFormat::ThreeVariant
         }
     }
@@ -494,6 +531,13 @@ impl Scanner {
             overlay_stale_rows = self
                 .overlay_stale_index_rows(index_query, &candidate_frags)
                 .await?;
+            if self.scalar_index_policy == ScalarIndexPolicy::RequireFull
+                && !overlay_stale_rows.is_empty()
+            {
+                return Err(Error::invalid_input(
+                    "scalar_index_policy=require_full cannot replay stale index rows after an overlay",
+                ));
+            }
             // This feeds `FilteredReadExec`'s `EvaluatedIndex::without_rows`, which
             // ANDs it with a `ScalarIndexExec`-produced `IndexExprResult` — always
             // address-domain on the wire — so the block must be address-domain too.
@@ -510,10 +554,10 @@ impl Scanner {
                 .expect("checked is_some above");
             Some(self.mask_as_take_input(mask).await?)
         } else if let Some(index_query) = filter_plan.index_query.clone() {
-            let target_fragments = read_options
-                .fragments
-                .as_ref()
-                .unwrap_or_else(|| self.dataset.fragments())
+            // A split can restrict the read through physical slices alone. Scope
+            // the index and its coverage to the same fragments as the read.
+            let fragments_in_scope = read_options.selected_fragments(&self.dataset);
+            let target_fragments = fragments_in_scope
                 .iter()
                 .map(|fragment| fragment.id as u32)
                 .collect::<RoaringBitmap>();
@@ -523,8 +567,40 @@ impl Scanner {
             )
             .await?
                 & target_fragments;
+            if self.scalar_index_policy == ScalarIndexPolicy::RequireFull
+                && fragment_scope.len() != fragments_in_scope.len() as u64
+            {
+                return Err(Error::invalid_input(format!(
+                    "scalar_index_policy=require_full: scalar indices cover {} of {} fragments in the scan",
+                    fragment_scope.len(),
+                    fragments_in_scope.len()
+                )));
+            }
+            // Manifest counts cover whole selected fragments, even for partial
+            // slices, and need no extra I/O. Unknown counts (legacy manifests,
+            // unknown deletion sizes) leave the whole figure unreported.
+            let mut indexed_rows = Some(0u64);
+            let mut scan_rows = Some(0u64);
+            for fragment in fragments_in_scope.iter() {
+                let rows = fragment.num_rows().map(|num_rows| num_rows as u64);
+                scan_rows = rows.and_then(|rows| scan_rows.map(|total| total + rows));
+                if fragment_scope.contains(fragment.id as u32) {
+                    indexed_rows = rows.and_then(|rows| indexed_rows.map(|total| total + rows));
+                }
+            }
             let mut exec = ScalarIndexExec::new(self.dataset.clone(), index_query, result_format)
                 .with_fragment_scope(fragment_scope);
+            if let Some((indexed_rows, scan_rows)) = indexed_rows.zip(scan_rows) {
+                let unindexed_rows = scan_rows - indexed_rows;
+                if !self.fast_search && unindexed_rows >= UNINDEXED_ROWS_WARN_THRESHOLD {
+                    log::warn!(
+                        "{unindexed_rows} rows are outside scalar index coverage for this scan \
+                         ({indexed_rows} of {scan_rows} rows indexed). Consider running \
+                         optimize_indices to cover newly appended data."
+                    );
+                }
+                exec = exec.with_row_coverage(indexed_rows, scan_rows);
+            }
             if let Some(segment_uuids) = self
                 .scalar_index_selection
                 .as_ref()
@@ -562,7 +638,13 @@ impl Scanner {
         if let Some(selection) = &self.physical_row_addr_prefilter {
             physical_rows &= selection.as_ref();
         }
-        let take_projection = if self.external_row_mask.is_some() {
+        // The external mask is keyed in the dataset's logical row-id space, so
+        // the take carries a `_rowid` to filter on -- unless the caller
+        // identifies its rows by address (an FTS branch ranks on the identifier
+        // its postings store), in which case the mask is translated instead and
+        // both branches of the union keep the one identity column.
+        let masks_by_row_addr = take_projection.with_row_addr && !take_projection.with_row_id;
+        let take_projection = if self.external_row_mask.is_some() && !masks_by_row_addr {
             take_projection.with_row_id()
         } else {
             take_projection
@@ -579,7 +661,14 @@ impl Scanner {
             None,
         )?);
         if let Some(mask) = &self.external_row_mask {
-            stale_node = Arc::new(RowAddrMaskFilterExec::new(stale_node, mask.clone()));
+            stale_node = if masks_by_row_addr {
+                let mask = DomainMask::row_ids(mask.clone())
+                    .into_domain(&self.dataset, MaskDomain::RowAddress)
+                    .await?;
+                Arc::new(RowAddrMaskFilterExec::new_by_row_addr(stale_node, mask))
+            } else {
+                Arc::new(RowAddrMaskFilterExec::new(stale_node, mask.clone()))
+            };
         }
         let planner = Planner::new(stale_node.schema());
         let optimized_filter = planner.optimize_expr(filter.clone())?;
@@ -649,21 +738,14 @@ impl Scanner {
         .boxed()
     }
 
-    // Convert genuine stable row ids into a take input, via the dataset's
-    // row-id index (a batched, amortized id -> address lookup) — the ids
-    // themselves are not a valid `FilteredReadExec` index input, since that
+    // Convert genuine stable row ids into a take input using fragment lookups.
+    // The ids themselves are not a valid `FilteredReadExec` index input, since that
     // node consumes row-address domain exclusively (see `mask_as_take_input`).
     async fn row_ids_as_take_input(
         &self,
         row_ids: RowAddrTreeMap,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        // No stable row ids: the id is the address, nothing to convert.
-        let addrs = match row_id_index_for_translation(&self.dataset).await? {
-            Some(row_id_index) => {
-                translate_row_id_treemap_to_row_addrs(row_id_index.as_ref(), &row_ids)?
-            }
-            None => row_ids,
-        };
+        let addrs = translate_row_id_treemap_to_row_addrs(&self.dataset, &row_ids).await?;
         self.mask_as_take_input(RowAddrMask::from_allowed(addrs))
             .await
     }
@@ -680,13 +762,7 @@ impl Scanner {
             return Ok(None);
         };
         Ok(Some(
-            match row_id_index_for_translation(&self.dataset).await? {
-                Some(row_id_index) => translate_row_id_plain_mask_to_row_addrs(
-                    row_id_index.as_ref(),
-                    external.clone(),
-                )?,
-                None => external.clone(),
-            },
+            translate_mask_to_domain(&self.dataset, external, MaskDomain::RowAddress).await?,
         ))
     }
 
@@ -725,9 +801,24 @@ impl Scanner {
 
     // The columns the source read must produce. If we have an aggregate, we only need the
     // columns referenced by the aggregate, not all the columns from the projection plan.
-    fn source_projection(&self) -> Result<Projection> {
+    pub(super) fn source_projection(&self) -> Result<Projection> {
         let Some(agg) = &self.aggregate else {
-            return Ok(self.projection_plan.physical_projection.clone());
+            let mut projection = self.projection_plan.physical_projection.clone();
+            if let Some(ordering) = &self.ordering {
+                let (sorting, content) = self.ordering_projections(ordering)?;
+                // Keep row identity until descriptors have been replaced by bytes,
+                // including hidden content sort keys on an unfiltered scan.
+                let requires_payload_take = self.dataset.schema().fields_pre_order().any(|field| {
+                    field.is_blob_v2()
+                        && (projection.field_ids.contains(&field.id)
+                            || content.field_ids.contains(&field.id))
+                        && !projection.blob_handling.returns_description(field)
+                        && sorting.blob_handling.returns_description(field)
+                });
+                projection.with_row_addr |= requires_payload_take;
+                projection.blob_handling = sorting.blob_handling;
+            }
+            return Ok(projection);
         };
         let required_columns = agg.required_columns();
         if required_columns.is_empty() {
@@ -744,10 +835,16 @@ impl Scanner {
     pub(super) async fn take_source(
         &self,
         take_op: TakeOperation,
+        filter_plan: &ExprFilterPlan,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        // We generally assume that late materialization does not make sense for take operations
-        // so we can just use the source projection
-        let mut projection = self.source_projection()?;
+        // Read projected blobs as descriptors when the residual predicate needs them.
+        // The final take loads their bytes for rows that passed the predicate.
+        let filter_projection = self
+            .dataset
+            .empty_projection()
+            .union_columns(filter_plan.refine_columns(), OnMissing::Ignore)?;
+        let mut projection =
+            self.with_filter_blob_descriptors(self.source_projection()?, &filter_projection);
         // Later stages take filter, aggregate and ordering columns by row address, and
         // an empty projection still needs an output column. The address is synthesized.
         projection.with_row_addr = true;
@@ -786,6 +883,7 @@ impl Scanner {
     pub(super) async fn filtered_read_source(
         &self,
         filter_plan: &mut ExprFilterPlan,
+        has_deferred_filter: bool,
         session: Option<&dyn Session>,
     ) -> Result<PlannedFilteredScan> {
         log::trace!("source is a filtered read");
@@ -808,14 +906,61 @@ impl Scanner {
         let mut projection = if effective_filter.has_refine() {
             // If the filter plan has two steps (a scalar indexed portion and a refine portion) then
             // it makes sense to grab cheap columns during the first step to avoid taking them for
-            // the second step.
-            self.calc_eager_projection(&effective_filter, &effective_projection)?
-                .with_row_id()
+            // the second step. When a V2 caller already requests `_rowaddr`, that physical key
+            // suffices for any follow-up take and avoids eagerly loading stable `_rowid` sequences
+            // for fragments that match no rows.
+            let eager = self.calc_eager_projection(&effective_filter, &effective_projection)?;
+            if eager.with_row_addr && self.dataset.supports_physical_row_selection() {
+                eager
+            } else {
+                eager.with_row_id()
+            }
+        } else if let Some(ordering) = &self.ordering
+            && let Some(limit) = self.limit
+            && !self.include_deleted_rows
+            && self
+                .dataset
+                .manifest()
+                .data_storage_format
+                .lance_file_format()
+                != lance_file::version::ConcreteFileVersion::V1
+            && !self.top_k_keeps_every_row(limit)
+            && !self.top_k_exceeds_take_threshold(limit)
+        {
+            // A top-k keeps only `limit` rows, so the take after the limit can fetch the
+            // columns this read leaves out. Deleted rows have no row id to take by, legacy
+            // files keep their one-pass read, and so does a limit that keeps every row. By
+            // default a limit above the ordered path's take threshold also reads in one pass,
+            // since taking that many rows one by one is slower than the sequential read. The
+            // sort keys stay in the read whatever their width: deferring one would take it
+            // for every row before the sort.
+            let eager = self
+                .calc_eager_projection(&effective_filter, &effective_projection)?
+                .union_columns(
+                    ordering.iter().map(|col| &col.column_name),
+                    OnMissing::Error,
+                )?;
+            // Compare as the take does: a blob's descriptor children can differ in field ids
+            // while the read already returns everything the take would fetch.
+            let deferred = effective_projection
+                .clone()
+                .subtract_arrow_schema(&eager.to_arrow_schema(), OnMissing::Ignore)?;
+            if deferred.is_empty() {
+                effective_projection
+            } else if eager.with_row_addr && self.dataset.supports_physical_row_selection() {
+                eager
+            } else {
+                eager.with_row_id()
+            }
         } else {
             // If the filter plan only has one step then we just do a filtered read of all the
             // columns that the user asked for.
             effective_projection
         };
+
+        if has_deferred_filter {
+            projection.with_row_addr = true;
+        }
 
         if projection.is_empty() {
             // If the user is not requesting any columns then we will scan the row address which
@@ -828,6 +973,7 @@ impl Scanner {
         // rows before masking). Leaving scan_range None keeps limit_pushed_down false
         // so the limit is applied by a node above the masked source instead.
         let scan_range_plan = if filter_plan.is_empty()
+            && !has_deferred_filter
             && !self.use_external_mask()
             && self.physical_row_addr_prefilter.is_none()
         {
@@ -851,6 +997,27 @@ impl Scanner {
             session,
         )
         .await
+    }
+
+    /// Whether a top-k keeps every row of the scanned fragments, decided as
+    /// `TopKLateMaterialization` does: the sort then drops nothing and a take
+    /// would re-read every row. Unknown row counts keep the narrowed read.
+    fn top_k_keeps_every_row(&self, limit: i64) -> bool {
+        let fetch = self.offset.unwrap_or(0).saturating_add(limit);
+        self.fragments
+            .as_deref()
+            .unwrap_or_else(|| self.dataset.fragments())
+            .iter()
+            .map(|fragment| fragment.num_rows().or(fragment.physical_rows))
+            .sum::<Option<usize>>()
+            .is_some_and(|rows| usize::try_from(fetch).is_ok_and(|fetch| fetch >= rows))
+    }
+
+    /// Whether a top-k limit is above the take threshold of non-covering ordered reads,
+    /// which keeps a large limit on the sequential read under the default style.
+    fn top_k_exceeds_take_threshold(&self, limit: i64) -> bool {
+        matches!(self.materialization_style, MaterializationStyle::Heuristic)
+            && usize::try_from(limit).is_ok_and(|limit| limit > MAX_NON_COVERING_ORDERED_SCAN_LIMIT)
     }
 
     /// Conservatively union stale rows across the scalar expression's selected leaves.
@@ -1243,23 +1410,71 @@ impl Scanner {
         input: Arc<dyn ExecutionPlan>,
         output_projection: Projection,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let fields_to_take = output_projection
-            .clone()
-            .subtract_arrow_schema(input.schema().as_ref(), OnMissing::Ignore)?;
-        if fields_to_take.is_empty() {
-            // No new columns needed
+        if output_projection.is_empty() {
             return Ok(input);
         }
-
-        versions::take(
-            self.dataset
-                .manifest()
-                .data_storage_format
-                .lance_file_format(),
-            self,
-            input,
-            output_projection,
-        )
+        let output_schema = output_projection.to_arrow_schema();
+        let input_schema = input.schema();
+        let carried_fields = input_schema
+            .fields()
+            .iter()
+            .filter(|field| {
+                !output_schema
+                    .field_with_name(field.name())
+                    .is_ok_and(|expected| blob_layout_differs(expected, field))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let input = if carried_fields.len() != input_schema.fields().len() {
+            // Remove the old representation so the row-stream read fetches the requested one.
+            let carried_schema = arrow_schema::Schema::new_with_metadata(
+                carried_fields,
+                input_schema.metadata().clone(),
+            );
+            Arc::new(project(input, &carried_schema)?) as Arc<dyn ExecutionPlan>
+        } else {
+            input
+        };
+        // A plan that identifies its rows physically (an FTS node ranks and
+        // pages on the row address its postings store) still owes the caller a
+        // `_rowid` when one was projected. The take itself reads by address and
+        // the row id is derived from it afterwards, so the identifier the plan
+        // ranks on stays out of the read, the row id costs one lookup per output
+        // row, and `TakeExec` -- which cannot insert an identity column -- never
+        // has to.
+        let input_schema = input.schema();
+        let derive_row_id = output_projection.with_row_id
+            && input_schema.column_with_name(ROW_ID).is_none()
+            && input_schema.column_with_name(ROW_ADDR).is_some();
+        let mut take_projection = output_projection;
+        if derive_row_id {
+            take_projection.with_row_id = false;
+        }
+        let fields_to_take = take_projection
+            .clone()
+            .subtract_arrow_schema(input_schema.as_ref(), OnMissing::Ignore)?;
+        let taken = if fields_to_take.is_empty() {
+            // No new columns needed
+            input
+        } else {
+            versions::take(
+                self.dataset
+                    .manifest()
+                    .data_storage_format
+                    .lance_file_format(),
+                self,
+                input,
+                take_projection,
+            )?
+        };
+        if derive_row_id {
+            return Ok(Arc::new(AddRowIdExec::try_new(
+                taken,
+                self.dataset.clone(),
+                /*rowid_pos=*/ 0,
+            )?));
+        }
+        Ok(taken)
     }
 
     pub(in crate::dataset) fn take_current(

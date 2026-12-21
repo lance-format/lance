@@ -30,6 +30,7 @@ pub(crate) use table_fri::{decode_frag_reuse_ledger_from_content, extract_raw_fr
 
 #[cfg(test)]
 use lance_table::transaction::RewriteGroup;
+#[cfg(test)]
 use object_store::path::Path;
 #[cfg(test)]
 use prost::Message;
@@ -157,9 +158,11 @@ pub(crate) enum OpenPurpose {
     Maintenance,
 }
 
-/// The translation inputs one segment needs under a tagged history.
+/// The translation inputs one segment needs under fragment reuse.
 #[derive(Clone, Debug)]
 pub(crate) enum SegmentRemappingPlan {
+    /// Limit a v0 merge input to the physical fragments its files still cover.
+    V0Merge(RoaringBitmap),
     /// The segment's stored coverage cannot intersect any rewritten path.
     Identity,
     /// The rewritten query coverage plus the fragments owned by other
@@ -173,10 +176,30 @@ pub(crate) enum SegmentRemappingPlan {
         /// resolved row.
         ownership: Option<SegmentOwnership>,
         fingerprint: [u8; 32],
+        /// Set only for a staged source that is not registered in the
+        /// manifest and whose derived coverage lies within its own declared
+        /// live coverage: the addresses its file stores on that coverage are
+        /// then already current, and the remapper reports those fragments as
+        /// unchanged.
+        keeps_live_addresses: bool,
     },
     /// Committed metadata exists but the reader derives no query coverage
     /// for this segment; the reason decides what maintenance may do with it.
     MissingCoverage(MissingCoverageReason),
+}
+
+/// The cache identity of a `Translate` plan. A plan that keeps live addresses
+/// opens an object that answers differently from one that does not, so it
+/// gets its own identity; every other plan keeps the translation fingerprint
+/// as it is.
+fn plan_fingerprint(translation: [u8; 32], keeps_live_addresses: bool) -> [u8; 32] {
+    if !keeps_live_addresses {
+        return translation;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"fri-translation/keeps-live-addresses");
+    hasher.update(&translation);
+    *hasher.finalize().as_bytes()
 }
 
 /// Why the reader derives no coverage for a registered segment. Queries
@@ -254,6 +277,7 @@ const PLAN_MISS: SegmentRemappingPlan =
 #[derive(Clone, Debug)]
 pub(crate) struct FriQueryPlan {
     pub(crate) segments: HashMap<Uuid, SegmentRemappingPlan>,
+    fts_withdrawals: HashMap<Uuid, RoaringBitmap>,
 }
 
 impl DeepSizeOf for FriQueryPlan {
@@ -266,6 +290,7 @@ impl DeepSizeOf for FriQueryPlan {
                     excluded_fragments,
                     ownership,
                     fingerprint,
+                    keeps_live_addresses: _,
                 } => {
                     coverage.serialized_size()
                         + excluded_fragments.serialized_size()
@@ -279,19 +304,28 @@ impl DeepSizeOf for FriQueryPlan {
             })
             .sum::<usize>()
             + self.segments.len() * std::mem::size_of::<(Uuid, SegmentRemappingPlan)>()
+            + self
+                .fts_withdrawals
+                .values()
+                .map(RoaringBitmap::serialized_size)
+                .sum::<usize>()
     }
 }
 
 #[derive(Clone)]
 pub(crate) struct FriQueryPlanKey<'a> {
     pub(crate) fri_uuid: &'a Uuid,
+    pub(crate) withdrawn_segment: Option<Uuid>,
 }
 
 impl CacheKey for FriQueryPlanKey<'_> {
     type ValueType = FriQueryPlan;
 
     fn key(&self) -> std::borrow::Cow<'_, str> {
-        self.fri_uuid.to_string().into()
+        match self.withdrawn_segment {
+            Some(segment) => format!("{}/{}", self.fri_uuid, segment).into(),
+            None => self.fri_uuid.to_string().into(),
+        }
     }
 
     fn type_name() -> &'static str {
@@ -299,11 +333,17 @@ impl CacheKey for FriQueryPlanKey<'_> {
     }
 
     fn schema() -> CacheKeySchema {
-        CacheKeySchema::new("lance.index.fri-query-plan", 1)
+        CacheKeySchema::new("lance.index.fri-query-plan", 2)
     }
 
     fn write_key(&self, builder: &mut KeyBuilder) {
         builder.write_fixed_bytes(self.fri_uuid.as_bytes());
+        if let Some(segment) = self.withdrawn_segment {
+            builder.write_some();
+            builder.write_fixed_bytes(segment.as_bytes());
+        } else {
+            builder.write_none();
+        }
     }
 }
 
@@ -321,16 +361,36 @@ async fn fri_query_plan(
     fri: &IndexMetadata,
     stored: &[IndexMetadata],
     mapping: &Arc<super::frag_reuse_reader::FragmentReuseIndex>,
+    selected: &[&IndexMetadata],
 ) -> lance_core::Result<Arc<FriQueryPlan>> {
+    // The plan is shared across logical indices. Only the selected groups
+    // may require publication I/O, and their withdrawals affect translation
+    // fingerprints as well as the final row masks.
+    let mut fts_withdrawals = HashMap::new();
+    if dataset.manifest.uses_stable_row_ids() {
+        let mut seen = HashSet::new();
+        for index in selected {
+            if super::provenance::is_plain_address_fts(index) && seen.insert(&index.name) {
+                let removed = dataset.fts_withdrawals(&index.name).await?;
+                fts_withdrawals
+                    .extend(removed.iter().map(|(uuid, bitmap)| (*uuid, bitmap.clone())));
+            }
+        }
+    }
     let cache = dataset
         .table_state
         .index_listing_cache(&dataset.manifest, &dataset.index_cache)
         .map(|cache| cache.with_key_prefix(dataset.table_state.manifest_location.path.as_ref()));
+    // Keep ordinary opens warm alongside each affected logical index. A
+    // representative UUID bounds the number of variants by the segment count
+    // even for mixed selections. The full comparison below rejects collisions.
     let key = FriQueryPlanKey {
         fri_uuid: &fri.uuid,
+        withdrawn_segment: fts_withdrawals.keys().min().copied(),
     };
     if let Some(cache) = &cache
         && let Some(cached) = cache.get_with_key(&key).await
+        && cached.fts_withdrawals == fts_withdrawals
     {
         return Ok(cached);
     }
@@ -347,7 +407,9 @@ async fn fri_query_plan(
             // `stored` keeps provenance from before that rewrite. Callers
             // hold metadata returned by load_indices and cannot supply
             // this distinction.
-            let listing = dataset.derived_index_listing().await?;
+            let listing = dataset
+                .derive_index_listing(super::loading::load_all_indices(dataset).await?)
+                .await?;
             unverifiable = listing.unverifiable;
             let indices = listing.indices;
             let stored_by_uuid: HashMap<Uuid, &IndexMetadata> =
@@ -398,7 +460,10 @@ async fn fri_query_plan(
                 } else if let Some(entry) = filtered_by_uuid.get(&source.uuid)
                     && let Some(bitmap) = &entry.fragment_bitmap
                 {
-                    let coverage = bitmap & dataset.table_state.fragment_bitmap.as_ref();
+                    let mut coverage = bitmap & dataset.table_state.fragment_bitmap.as_ref();
+                    if let Some(removed) = fts_withdrawals.get(&source.uuid) {
+                        coverage -= removed;
+                    }
                     // Other selected segments own their direct coverage.
                     // Drop paths entering those fragments before later
                     // mappings can merge them with this segment's
@@ -419,6 +484,7 @@ async fn fri_query_plan(
                         excluded_fragments: parts.excluded,
                         ownership,
                         fingerprint,
+                        keeps_live_addresses: false,
                     }
                 } else if unverifiable.contains(&source.name) {
                     // This segment's own logical group lost a segment to an
@@ -436,7 +502,10 @@ async fn fri_query_plan(
                 };
                 segments.insert(source.uuid, plan);
             }
-            Ok::<_, Error>(FriQueryPlan { segments })
+            Ok::<_, Error>(FriQueryPlan {
+                segments,
+                fts_withdrawals,
+            })
         };
         Arc::new(build.await?)
     };
@@ -468,6 +537,16 @@ pub(crate) async fn resolve_query_segment_coverages(
     dataset: &Dataset,
     segments: &[&IndexMetadata],
 ) -> lance_core::Result<Vec<RoaringBitmap>> {
+    let stored = super::loading::load_all_indices(dataset).await?;
+    resolve_query_segment_coverages_from_metadata(dataset, segments, &stored).await
+}
+
+/// Resolve query coverage using the unfiltered index listing for this snapshot.
+pub(crate) async fn resolve_query_segment_coverages_from_metadata(
+    dataset: &Dataset,
+    segments: &[&IndexMetadata],
+    stored: &[IndexMetadata],
+) -> lance_core::Result<Vec<RoaringBitmap>> {
     let direct = |segment: &IndexMetadata| {
         segment
             .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
@@ -479,7 +558,6 @@ pub(crate) async fn resolve_query_segment_coverages(
             })
     };
 
-    let stored = super::loading::load_all_indices(dataset).await?;
     let Some(fri) = stored
         .iter()
         .find(|entry| entry.name == FRAG_REUSE_INDEX_NAME)
@@ -497,7 +575,7 @@ pub(crate) async fn resolve_query_segment_coverages(
     }
 
     let mapping = super::frag_reuse_reader::FragmentReuseIndex::open(dataset, fri).await?;
-    let plan = fri_query_plan(dataset, fri, &stored, &mapping).await?;
+    let plan = fri_query_plan(dataset, fri, stored, &mapping, segments).await?;
     let stored_by_uuid: HashMap<Uuid, &IndexMetadata> =
         stored.iter().map(|entry| (entry.uuid, entry)).collect();
     segments
@@ -510,9 +588,16 @@ pub(crate) async fn resolve_query_segment_coverages(
                         segment.uuid
                     ))
                 })?;
-                direct(stored)
+                let mut coverage = direct(stored)?;
+                if let Some(removed) = plan.fts_withdrawals.get(&segment.uuid) {
+                    coverage -= removed;
+                }
+                Ok(coverage)
             }
             Some(SegmentRemappingPlan::Translate { coverage, .. }) => Ok(coverage.clone()),
+            Some(SegmentRemappingPlan::V0Merge(_)) => Err(Error::internal(
+                "Found a v0 merge plan in tagged query coverage",
+            )),
             Some(SegmentRemappingPlan::MissingCoverage(reason)) => {
                 Err(Error::not_supported(format!(
                     "FRI query coverage is unavailable for segment {} ({reason})",
@@ -553,9 +638,14 @@ pub(crate) async fn segment_coverage_reason(
         return Ok(None);
     }
     let mapping = super::frag_reuse_reader::FragmentReuseIndex::open(dataset, fri).await?;
-    let plan = fri_query_plan(dataset, fri, &stored, &mapping).await?;
+    let plan = fri_query_plan(dataset, fri, &stored, &mapping, &[index]).await?;
     Ok(match plan.segments.get(&index.uuid) {
         Some(SegmentRemappingPlan::MissingCoverage(reason)) => Some(*reason),
+        // FTS retains empty query coverage for tokenizer settings. Maintenance
+        // must still skip remapping a segment that contributes no rows.
+        Some(SegmentRemappingPlan::Translate { coverage, .. }) if coverage.is_empty() => {
+            Some(MissingCoverageReason::NoDerivedCoverage)
+        }
         Some(_) => None,
         None => Some(MissingCoverageReason::NoDerivedCoverage),
     })
@@ -618,18 +708,26 @@ pub(crate) async fn tagged_merge_claim(
         )));
     }
     let mapping = super::frag_reuse_reader::FragmentReuseIndex::open(dataset, fri).await?;
-    let plan = fri_query_plan(dataset, fri, &stored, &mapping).await?;
+    let members: Vec<_> = stored
+        .iter()
+        .filter(|entry| entry.name == index_name)
+        .collect();
+    let plan = fri_query_plan(dataset, fri, &stored, &mapping, &members).await?;
     let mut claim = RoaringBitmap::new();
     let mut retained = RoaringBitmap::new();
     let mut found = 0;
-    for entry in stored.iter().filter(|entry| entry.name == index_name) {
+    for entry in members {
         let is_selected = selected.contains(&entry.uuid);
         let mut dormant = false;
         let coverage = match plan.segments.get(&entry.uuid) {
             Some(SegmentRemappingPlan::Identity) => entry
-                .fragment_bitmap
-                .as_ref()
-                .map(|bitmap| bitmap & dataset.table_state.fragment_bitmap.as_ref()),
+                .effective_fragment_bitmap(dataset.fragment_bitmap())
+                .map(|mut coverage| {
+                    if let Some(removed) = plan.fts_withdrawals.get(&entry.uuid) {
+                        coverage -= removed;
+                    }
+                    coverage
+                }),
             Some(SegmentRemappingPlan::Translate { coverage, .. }) => Some(coverage.clone()),
             Some(SegmentRemappingPlan::MissingCoverage(MissingCoverageReason::Unverifiable)) => {
                 return Ok(Some(MergeClaim::Declined));
@@ -639,6 +737,11 @@ pub(crate) async fn tagged_merge_claim(
             )) => {
                 dormant = true;
                 None
+            }
+            Some(SegmentRemappingPlan::V0Merge(_)) => {
+                return Err(Error::internal(
+                    "Found a v0 merge plan in tagged merge coverage",
+                ));
             }
             Some(SegmentRemappingPlan::MissingCoverage(_)) => None,
             None => None,
@@ -707,9 +810,8 @@ async fn missing_coverage_reason(
     )
 }
 
-/// Translation plans for segments the manifest does not list: a staged
-/// (uncommitted) build about to be merged, planned as one group by
-/// [`plan_staged_segments`]. Keyed by segment uuid.
+/// Translation plans for merge inputs, keyed by segment UUID. Tagged plans
+/// can also describe staged segments that the manifest does not list.
 pub(crate) type StagedRemappingPlans = HashMap<Uuid, SegmentRemappingPlan>;
 
 /// Plan `segments` as ONE group with the reader's own algorithm, for segments
@@ -722,7 +824,9 @@ pub(crate) type StagedRemappingPlans = HashMap<Uuid, SegmentRemappingPlan>;
 /// provenance is its stored bitmap, its siblings for direct coverage and
 /// exclusions are the other staged segments, and a destination the group only
 /// partly covers is simply absent from its coverage (the caller shrinks what it
-/// claims; nothing is claimed that the group cannot serve). `None` on a table
+/// claims; nothing is claimed that the group cannot serve). A source the
+/// manifest does not list whose derived coverage lies within its declared
+/// live coverage is marked as keeping live addresses. `None` on a table
 /// without a tagged history, where the snapshot lookup applies.
 pub(crate) async fn plan_staged_segments(
     dataset: &Dataset,
@@ -744,10 +848,15 @@ pub(crate) async fn plan_staged_segments(
         .collect::<lance_core::Result<_>>()?;
     let parts = mapping.segment_plans(&provenance);
     let stored = super::loading::load_all_indices(dataset).await?;
-    let manifest_bitmaps: HashMap<Uuid, &RoaringBitmap> = stored
-        .iter()
-        .filter_map(|entry| Some((entry.uuid, entry.fragment_bitmap.as_ref()?)))
-        .collect();
+    // Every listed uuid, with its manifest bitmap if one is listed; the last
+    // listed bitmap wins and an entry without one never clears it.
+    let mut manifest_bitmaps: HashMap<Uuid, Option<&RoaringBitmap>> = HashMap::new();
+    for entry in stored.iter() {
+        let slot = manifest_bitmaps.entry(entry.uuid).or_default();
+        if let Some(bitmap) = entry.fragment_bitmap.as_ref() {
+            *slot = Some(bitmap);
+        }
+    }
     let mut plans = HashMap::with_capacity(segments.len());
     for (segment, parts) in segments.iter().zip(parts) {
         let plan = if !mapping.may_need_translation(segment.fragment_bitmap.as_ref()) {
@@ -758,6 +867,8 @@ pub(crate) async fn plan_staged_segments(
             // resolved row: its admission is not decided here.
             let ownership = manifest_bitmaps
                 .get(&segment.uuid)
+                .copied()
+                .flatten()
                 .map(|stored| mapping.segment_ownership(stored));
             let fingerprint = mapping.translation_fingerprint_with_ownership(
                 &parts.coverage,
@@ -765,11 +876,21 @@ pub(crate) async fn plan_staged_segments(
                 ownership.as_ref(),
                 &parts.path,
             );
+            // The planner can derive a destination from declared sources; a
+            // source that did not itself declare the live fragment is not
+            // vouched for by its file.
+            let keeps_live_addresses = !manifest_bitmaps.contains_key(&segment.uuid)
+                && segment.fragment_bitmap.as_ref().is_some_and(|declared| {
+                    parts
+                        .coverage
+                        .is_subset(&(declared & mapping.live_fragments()))
+                });
             SegmentRemappingPlan::Translate {
                 coverage: parts.coverage,
                 excluded_fragments: parts.excluded,
                 ownership,
-                fingerprint,
+                fingerprint: plan_fingerprint(fingerprint, keeps_live_addresses),
+                keeps_live_addresses,
             }
         };
         plans.insert(segment.uuid, plan);
@@ -974,7 +1095,7 @@ impl CompositionPlanner {
 /// Resolve the FRI remapper shared by scalar and vector index loading, with
 /// its cache identity: [`v0_cache_identity`] for `index_version = 0`, or the
 /// entry UUID for tagged history.
-pub(super) async fn open_row_id_remapping(
+pub(crate) async fn open_row_id_remapping(
     dataset: &Dataset,
     index: &IndexMetadata,
     metrics: &dyn MetricsCollector,
@@ -996,6 +1117,18 @@ pub(super) async fn open_row_id_remapping_with_plan(
     // listing (whose tagged post-processing recomputes coverage) is only
     // consulted inside the once-per-snapshot plan build.
     let stored = super::loading::load_all_indices(dataset).await?;
+    open_row_id_remapping_from_metadata(dataset, index, &stored, staged, purpose, metrics).await
+}
+
+/// Resolve the remapper using the unfiltered index listing for this snapshot.
+pub(super) async fn open_row_id_remapping_from_metadata(
+    dataset: &Dataset,
+    index: &IndexMetadata,
+    stored: &[IndexMetadata],
+    staged: Option<&SegmentRemappingPlan>,
+    purpose: OpenPurpose,
+    metrics: &dyn MetricsCollector,
+) -> lance_core::Result<Option<(Uuid, ResolvedRemapping)>> {
     let Some(fri) = stored
         .iter()
         .find(|entry| entry.name == FRAG_REUSE_INDEX_NAME)
@@ -1004,7 +1137,7 @@ pub(super) async fn open_row_id_remapping_with_plan(
     };
     super::frag_reuse_with_stable_row_ids::ensure_frag_reuse_applies(
         &dataset.manifest,
-        &stored,
+        stored,
         index,
     )?;
     if fri.index_version == 0 {
@@ -1012,6 +1145,16 @@ pub(super) async fn open_row_id_remapping_with_plan(
             return Ok(None);
         };
         let history = v0_cache_identity(dataset, fri);
+        if let Some(SegmentRemappingPlan::V0Merge(physical)) = staged {
+            return Ok(Some((
+                history,
+                super::frag_reuse_remapping::restrict_v0_merge_source(
+                    history,
+                    Arc::new(CompactFragReuseIndexHandle(legacy)),
+                    physical,
+                ),
+            )));
+        }
         let digests = dataset
             .index_cache
             .get_or_insert_with_key(V0HistoryDigestsKey { history: &history }, || async {
@@ -1040,7 +1183,7 @@ pub(super) async fn open_row_id_remapping_with_plan(
     let plan = match staged {
         Some(plan) => plan,
         None => {
-            snapshot_plan = fri_query_plan(dataset, fri, &stored, &mapping).await?;
+            snapshot_plan = fri_query_plan(dataset, fri, stored, &mapping, &[index]).await?;
             match snapshot_plan.segments.get(&index.uuid) {
                 Some(plan) => plan,
                 // A registered segment the reader left out of the plan: it
@@ -1058,6 +1201,9 @@ pub(super) async fn open_row_id_remapping_with_plan(
         }
     };
     match plan {
+        SegmentRemappingPlan::V0Merge(_) => Err(Error::internal(
+            "Found a v0 merge plan under tagged fragment reuse",
+        )),
         SegmentRemappingPlan::Identity => Ok(Some((fri.uuid, ResolvedRemapping::V1Identity))),
         // No derivable coverage (withdrawn or unresolvable). A query must not
         // open such a segment: the listing excludes it, so no scan was
@@ -1106,6 +1252,7 @@ pub(super) async fn open_row_id_remapping_with_plan(
                         RoaringBitmap::new(),
                         RoaringBitmap::new(),
                         None,
+                        false,
                     )),
                     fingerprint,
                 },
@@ -1116,6 +1263,7 @@ pub(super) async fn open_row_id_remapping_with_plan(
             excluded_fragments,
             ownership,
             fingerprint,
+            keeps_live_addresses,
         } => Ok(Some((
             fri.uuid,
             ResolvedRemapping::V1Translate {
@@ -1124,6 +1272,7 @@ pub(super) async fn open_row_id_remapping_with_plan(
                     coverage.clone(),
                     excluded_fragments.clone(),
                     ownership.clone(),
+                    *keeps_live_addresses,
                 )),
                 fingerprint: *fingerprint,
             },
@@ -1163,6 +1312,7 @@ pub(crate) async fn build_new_frag_reuse_index(
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn build_frag_reuse_index_metadata(
     dataset: &Dataset,
     index_meta: Option<&IndexMetadata>,
@@ -1190,13 +1340,6 @@ pub(crate) async fn load_raw_frag_reuse_content(
     entry: &IndexMetadata,
 ) -> lance_core::Result<Vec<u8>> {
     table_fri::load_raw_frag_reuse_content(&dataset.table_view().to_table(), entry).await
-}
-
-pub(crate) async fn collect_tagged_row_map_paths(
-    dataset: &Dataset,
-    entry: &IndexMetadata,
-) -> lance_core::Result<Vec<(String, Path)>> {
-    table_fri::collect_tagged_row_map_paths(&dataset.table_view().to_table(), entry).await
 }
 
 /// Build the complete tagged history a rewrite on this snapshot proposes.
@@ -1271,6 +1414,7 @@ pub(crate) async fn undeferrable_segments_covering<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dataset::scanner::{MetadataRequest, TrackTotalHits};
     use crate::dataset::{InsertBuilder, WriteMode, WriteParams};
     use crate::index::DatasetIndexExt;
     use crate::index::frag_reuse_reader::tests as reader_tests;
@@ -1281,9 +1425,10 @@ mod tests {
     use crate::utils::test::DatagenExt;
     use arrow_array::cast::AsArray;
     use arrow_array::types::{Float32Type, Int32Type};
-    use arrow_array::{Int32Array, RecordBatch};
+    use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator, record_batch};
     use lance_datagen::Dimension;
     use lance_index::INDEX_AUXILIARY_FILE_NAME;
+    use lance_index::scalar::{FullTextSearchQuery, InvertedIndexParams};
     use lance_index::vector::ivf::IvfBuildParams;
     use lance_index::vector::sq::builder::SQBuildParams;
     use lance_io::object_store::ObjectStore;
@@ -1301,6 +1446,13 @@ mod tests {
     use lance_table::transaction::{Operation, Transaction};
     use roaring::RoaringTreemap;
     use std::collections::HashSet;
+
+    #[test]
+    fn plan_fingerprint_separates_keeps_live_addresses() {
+        let translation = [7u8; 32];
+        assert_eq!(plan_fingerprint(translation, false), translation);
+        assert_ne!(plan_fingerprint(translation, true), translation);
+    }
 
     /// The complete entry a rewrite appending `transitions` carries, built
     /// against `dataset` (the version the rewrite reads).
@@ -1355,6 +1507,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         }
     }
 
@@ -2212,6 +2366,286 @@ mod tests {
         assert_eq!(filtered_values(&dataset, "i >= 4").await, vec![4, 5, 6, 7]);
     }
 
+    #[rstest::rstest]
+    #[case::ordered_with_append(false, true)]
+    #[case::partition_with_append(true, true)]
+    #[case::ordered_without_append(false, false)]
+    #[case::partition_without_append(true, false)]
+    #[tokio::test]
+    async fn inverted_search_after_chained_tagged_rewrite(
+        #[case] is_final_partition: bool,
+        #[case] has_unindexed_append: bool,
+    ) {
+        let batch = record_batch!(
+            ("i", Int32, [0, 1, 2, 3, 4, 5, 6, 7]),
+            (
+                "text",
+                Utf8,
+                [
+                    Some("running"),
+                    None,
+                    Some("walking"),
+                    Some("running"),
+                    None,
+                    Some("walking"),
+                    Some("running"),
+                    Some("walking")
+                ]
+            )
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.fragments().len(), 4);
+        let mut expected = vec![0, 3, 6];
+
+        for round in 0..2 {
+            if round == 0 || is_final_partition {
+                reserve_fragments(&mut dataset, 20).await;
+                let old_fragments = dataset.fragments().as_ref().clone();
+                let source_ids = old_fragments
+                    .iter()
+                    .map(|fragment| fragment.id)
+                    .collect::<Vec<_>>();
+                let (transition, destinations) =
+                    reader_tests::prepare_partition(&dataset, &source_ids, 10 + round * 20).await;
+                let frag_reuse_index = Some(entry_appending(&dataset, vec![transition]).await);
+                let read_version = dataset.manifest.version;
+                dataset = crate::dataset::write::CommitBuilder::new(Arc::new(dataset))
+                    .execute(Transaction::new(
+                        read_version,
+                        Operation::Rewrite {
+                            groups: vec![RewriteGroup {
+                                old_fragments,
+                                new_fragments: destinations,
+                            }],
+                            rewritten_indices: vec![],
+                            frag_reuse_index,
+                        },
+                        None,
+                    ))
+                    .await
+                    .unwrap();
+            }
+            if round == 0 {
+                dataset
+                    .create_index(
+                        &["text"],
+                        lance_index::IndexType::Inverted,
+                        Some("text_idx".into()),
+                        &InvertedIndexParams::default().stem(true),
+                        false,
+                    )
+                    .await
+                    .unwrap();
+            }
+            if round == 0 || !is_final_partition {
+                crate::dataset::optimize::compact_files(
+                    &mut dataset,
+                    crate::dataset::optimize::CompactionOptions {
+                        target_rows_per_fragment: 100,
+                        defer_index_remap: true,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            }
+
+            // "run" matches "running" only with the index's nondefault stemmer,
+            // including when every row must be searched without the index.
+            let mut scan = dataset.scan();
+            scan.full_text_search(FullTextSearchQuery::new("run".into()))
+                .unwrap();
+            let hits = scan.try_into_batch().await.unwrap();
+            let mut values = hits["i"].as_primitive::<Int32Type>().values().to_vec();
+            values.sort_unstable();
+            assert_eq!(values, expected);
+            let listing = dataset
+                .derived_index_listing(Some("text_idx"))
+                .await
+                .unwrap();
+            let segment = listing
+                .indices
+                .iter()
+                .find(|index| index.name == "text_idx")
+                .unwrap();
+            assert!(!listing.empty_segments.contains(&segment.uuid));
+            if round == 1 && has_unindexed_append {
+                assert!(segment.fragment_bitmap.as_ref().unwrap().is_empty());
+            } else {
+                assert_eq!(
+                    segment.fragment_bitmap.as_ref().unwrap(),
+                    dataset.table_state.fragment_bitmap.as_ref()
+                );
+            }
+
+            if round == 0 && has_unindexed_append {
+                let appended = record_batch!(
+                    ("i", Int32, [8, 9]),
+                    ("text", Utf8, [Some("running"), None])
+                )
+                .unwrap();
+                dataset
+                    .append(
+                        RecordBatchIterator::new(vec![Ok(appended.clone())], appended.schema()),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                expected.push(8);
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::implicit(false)]
+    #[case::explicit(true)]
+    #[tokio::test]
+    async fn inverted_search_after_tagged_column_replacement(#[case] has_explicit_column: bool) {
+        let batch = record_batch!(
+            ("i", Int32, [0, 1, 2, 3]),
+            ("text", Utf8, ["walking", "walking", "walking", "walking"])
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        reserve_fragments(&mut dataset, 20).await;
+        let old_fragments = dataset.fragments().as_ref().clone();
+        let source_ids = old_fragments
+            .iter()
+            .map(|fragment| fragment.id)
+            .collect::<Vec<_>>();
+        let (transition, destinations) =
+            reader_tests::prepare_partition(&dataset, &source_ids, 10).await;
+        let frag_reuse_index = Some(entry_appending(&dataset, vec![transition]).await);
+        let read_version = dataset.manifest.version;
+        dataset = crate::dataset::write::CommitBuilder::new(Arc::new(dataset))
+            .execute(Transaction::new(
+                read_version,
+                Operation::Rewrite {
+                    groups: vec![RewriteGroup {
+                        old_fragments,
+                        new_fragments: destinations,
+                    }],
+                    rewritten_indices: vec![],
+                    frag_reuse_index,
+                },
+                None,
+            ))
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["text"],
+                lance_index::IndexType::Inverted,
+                Some("text_idx".into()),
+                &InvertedIndexParams::default().stem(true),
+                false,
+            )
+            .await
+            .unwrap();
+
+        let mut baseline = dataset.scan();
+        baseline
+            .full_text_search(FullTextSearchQuery::new("walk".into()))
+            .unwrap();
+        assert_eq!(baseline.try_into_batch().await.unwrap().num_rows(), 4);
+
+        let schema = dataset.schema().clone();
+        let mut replacements = Vec::with_capacity(dataset.fragments().len());
+        for fragment in dataset.get_fragments() {
+            let before = fragment.scan().try_into_batch().await.unwrap();
+            let values = record_batch!(
+                (
+                    "i",
+                    Int32,
+                    before["i"].as_primitive::<Int32Type>().values().to_vec()
+                ),
+                ("text", Utf8, vec!["running"; before.num_rows()])
+            )
+            .unwrap();
+            replacements.push(
+                fragment
+                    .write_columns(futures::stream::iter([Ok(values)]), &schema)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let read_version = dataset.manifest.version;
+        dataset = crate::dataset::write::CommitBuilder::new(Arc::new(dataset))
+            .execute(Transaction::new(
+                read_version,
+                Operation::DataReplacement {
+                    replacements,
+                    data_change: true,
+                },
+                None,
+            ))
+            .await
+            .unwrap();
+        let stored = crate::index::loading::load_all_indices(&dataset)
+            .await
+            .unwrap();
+        assert!(
+            stored
+                .iter()
+                .find(|index| index.name == "text_idx")
+                .unwrap()
+                .fragment_bitmap
+                .as_ref()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            dataset
+                .load_indices()
+                .await
+                .unwrap()
+                .iter()
+                .all(|index| index.name != "text_idx")
+        );
+        for (query, expected) in [("run", vec![0, 1, 2, 3]), ("walk", vec![])] {
+            let mut scan = dataset.scan();
+            let mut query_spec = FullTextSearchQuery::new(query.into());
+            if has_explicit_column {
+                query_spec = query_spec.with_column("text".into()).unwrap();
+            }
+            scan.full_text_search(query_spec).unwrap();
+            let hits = scan.try_into_batch().await.unwrap();
+            let mut values = hits["i"].as_primitive::<Int32Type>().values().to_vec();
+            values.sort_unstable();
+            assert_eq!(values, expected, "query {query:?}");
+            let metadata = scan
+                .try_into_stream_with_metadata(
+                    MetadataRequest::new().track_total_hits(TrackTotalHits::Exact),
+                )
+                .await
+                .unwrap()
+                .finish()
+                .await
+                .unwrap();
+            assert_eq!(metadata.total_hits.unwrap().value, expected.len() as u64);
+        }
+    }
+
     async fn filtered_values(dataset: &Dataset, predicate: &str) -> Vec<i32> {
         let mut scan = dataset.scan();
         scan.filter(predicate).unwrap();
@@ -2250,6 +2684,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
         let error = dataset
             .apply_commit(
@@ -2711,6 +3147,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
         let error = crate::dataset::write::CommitBuilder::new(Arc::new(dataset))
             .with_detached(true)
@@ -3254,7 +3692,7 @@ mod tests {
             pub(super) fail_suffix: &'static str,
         }
 
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl CommitHandler for FailingResolver {
             async fn resolve_latest_location(
                 &self,
@@ -4239,14 +4677,30 @@ mod tests {
         /// Test 2: deep clone of a shallow clone materializes the row maps
         /// living in ancestor bases into the deep clone's own tree and
         /// unsets every stable-partition base reference.
+        #[rstest::rstest]
+        #[case::local(false)]
+        #[case::distinct_authorities(true)]
         #[tokio::test]
         #[serial_test::serial(frag_reuse_maintenance)]
-        async fn deep_clone_of_shallow_clone_materializes_parent_row_maps() {
+        async fn deep_clone_of_shallow_clone_materializes_parent_row_maps(
+            #[case] has_distinct_stores: bool,
+        ) {
             let source_dir = lance_core::utils::tempfile::TempStrDir::default();
             let clone_dir = lance_core::utils::tempfile::TempStrDir::default();
-            let shallow_uri = format!("{}/shallow", clone_dir.as_str());
+            let (source_uri, shallow_uri) = if has_distinct_stores {
+                let id = Uuid::new_v4();
+                (
+                    format!("shared-memory://fri-source-{id}/table"),
+                    format!("shared-memory://fri-shallow-{id}/table"),
+                )
+            } else {
+                (
+                    source_dir.as_str().to_owned(),
+                    format!("{}/shallow", clone_dir.as_str()),
+                )
+            };
             let deep_uri = format!("{}/deep", clone_dir.as_str());
-            let mut dataset = disk_fixture(source_dir.as_str()).await;
+            let mut dataset = disk_fixture(&source_uri).await;
             reserve_fragments(&mut dataset, 40).await;
             let before = sorted_values(&dataset).await;
             let source_ids: Vec<u64> = dataset.fragments().iter().map(|f| f.id).collect();
@@ -4289,11 +4743,15 @@ mod tests {
             assert_eq!(stable_partition_bases(&ledger), vec![None, None]);
 
             // Fully independent of both ancestors.
-            drop(dataset);
-            drop(shallow);
+            for ancestor in [dataset, shallow] {
+                ancestor
+                    .table_state
+                    .object_store
+                    .remove_dir_all(ancestor.table_state.base.clone())
+                    .await
+                    .unwrap();
+            }
             drop(deep);
-            std::fs::remove_dir_all(source_dir.as_str()).unwrap();
-            std::fs::remove_dir_all(shallow_uri.as_str()).unwrap();
             let deep = Dataset::open(deep_uri.as_str()).await.unwrap();
             assert_eq!(sorted_values(&deep).await, before);
             assert_eq!(filtered_values(&deep, "i = 3").await, vec![3]);
@@ -5789,10 +6247,8 @@ mod tests {
         assert_eq!(dataset.manifest.reader_feature_flags & flag, flag);
 
         // ... and the drained entry is trimmed away (simulated -- trim is
-        // future work): the entry is gone, the sticky flag stays. The
-        // fixture writes no transaction file, so the stand-in for the
-        // trim's transaction is supplied through the session cache for the
-        // retry's transaction walk.
+        // future work): the entry is gone, the sticky flag stays. Store a
+        // no-op transaction for the synthetic trim's catch-up record.
         let indices: Vec<IndexMetadata> = crate::index::loading::load_all_indices(&dataset)
             .await
             .unwrap()
@@ -5800,7 +6256,15 @@ mod tests {
             .filter(|idx| idx.name != FRAG_REUSE_INDEX_NAME)
             .cloned()
             .collect();
-        reader_tests::persist_fixture(&mut dataset, indices).await;
+        let trim = Transaction::new(
+            dataset.manifest.version,
+            Operation::ReserveFragments { num_fragments: 0 },
+            None,
+        );
+        let trim = lance_table::format::pb::Transaction::try_from(&trim)
+            .unwrap()
+            .into();
+        reader_tests::persist_fixture_with_transaction(&mut dataset, indices, Some(trim)).await;
         assert_eq!(dataset.manifest.reader_feature_flags & flag, flag);
         assert!(
             crate::index::loading::load_all_indices(&dataset)
@@ -5809,21 +6273,6 @@ mod tests {
                 .iter()
                 .all(|idx| idx.name != FRAG_REUSE_INDEX_NAME)
         );
-        let trim_version = dataset.manifest.version;
-        dataset
-            .table_state
-            .metadata_cache
-            .insert_with_key(
-                &crate::session::caches::TransactionKey {
-                    version: trim_version,
-                },
-                Arc::new(Transaction::new(
-                    trim_version - 1,
-                    Operation::ReserveFragments { num_fragments: 0 },
-                    None,
-                )),
-            )
-            .await;
 
         // Fresh coverage over the surviving fragments, as after a real
         // (fully drained) trim.

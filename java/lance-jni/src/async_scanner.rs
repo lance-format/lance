@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use crate::arrow_compat::{widen_stream_for_java, widened_schema};
 use crate::blocking_dataset::{BlockingDataset, NATIVE_DATASET};
 use crate::blocking_scanner::{ScannerOptions, build_scanner_with_options};
 use crate::dispatcher::{DISPATCHER, DispatcherMessage};
@@ -102,7 +103,10 @@ impl AsyncScanner {
             let result = match scanner.try_into_stream().await {
                 Ok(stream) => {
                     // Convert to FFI pointer
-                    match to_ffi_arrow_array_stream(stream, RT.handle().clone()) {
+                    match to_ffi_arrow_array_stream(
+                        widen_stream_for_java(stream),
+                        RT.handle().clone(),
+                    ) {
                         Ok(ffi_stream) => {
                             let ptr = Box::into_raw(Box::new(ffi_stream)) as i64;
                             Ok(ptr)
@@ -178,6 +182,7 @@ pub extern "system" fn Java_org_lance_ipc_AsyncScanner_createAsyncScanner<'local
     jdataset: JObject<'local>,
     fragment_ids_obj: JObject<'local>,
     fragment_slices_obj: JObject<'local>,
+    physical_row_addresses_obj: JObject<'local>,
     index_segments_obj: JObject<'local>,
     columns_obj: JObject<'local>,
     substrait_filter_obj: JObject<'local>,
@@ -189,6 +194,7 @@ pub extern "system" fn Java_org_lance_ipc_AsyncScanner_createAsyncScanner<'local
     offset_obj: JObject<'local>,
     query_obj: JObject<'local>,
     fts_query_obj: JObject<'local>,
+    fts_index_name_obj: JObject<'local>,
     prefilter: jboolean,
     with_row_id: jboolean,
     with_row_address: jboolean,
@@ -198,6 +204,7 @@ pub extern "system" fn Java_org_lance_ipc_AsyncScanner_createAsyncScanner<'local
     late_materialization_obj: JObject<'local>,
     column_orderings: JObject<'local>,
     use_scalar_index: jboolean,
+    scalar_index_policy: JString<'local>,
     ignored_scalar_indices_obj: JObject<'local>,
     ordered_index: JString<'local>,
     fast_search: jboolean,
@@ -213,6 +220,7 @@ pub extern "system" fn Java_org_lance_ipc_AsyncScanner_createAsyncScanner<'local
             jdataset,
             fragment_ids_obj,
             fragment_slices_obj,
+            physical_row_addresses_obj,
             index_segments_obj,
             columns_obj,
             substrait_filter_obj,
@@ -224,6 +232,7 @@ pub extern "system" fn Java_org_lance_ipc_AsyncScanner_createAsyncScanner<'local
             offset_obj,
             query_obj,
             fts_query_obj,
+            fts_index_name_obj,
             prefilter,
             with_row_id,
             with_row_address,
@@ -233,6 +242,7 @@ pub extern "system" fn Java_org_lance_ipc_AsyncScanner_createAsyncScanner<'local
             late_materialization_obj,
             column_orderings,
             use_scalar_index,
+            scalar_index_policy,
             ignored_scalar_indices_obj,
             ordered_index,
             fast_search,
@@ -250,6 +260,7 @@ fn inner_create_async_scanner<'local>(
     jdataset: JObject<'local>,
     fragment_ids_obj: JObject<'local>,
     fragment_slices_obj: JObject<'local>,
+    physical_row_addresses_obj: JObject<'local>,
     index_segments_obj: JObject<'local>,
     columns_obj: JObject<'local>,
     substrait_filter_obj: JObject<'local>,
@@ -261,6 +272,7 @@ fn inner_create_async_scanner<'local>(
     offset_obj: JObject<'local>,
     query_obj: JObject<'local>,
     fts_query_obj: JObject<'local>,
+    fts_index_name_obj: JObject<'local>,
     prefilter: jboolean,
     with_row_id: jboolean,
     with_row_address: jboolean,
@@ -270,6 +282,7 @@ fn inner_create_async_scanner<'local>(
     late_materialization_obj: JObject<'local>,
     column_orderings: JObject<'local>,
     use_scalar_index: jboolean,
+    scalar_index_policy: JString<'local>,
     ignored_scalar_indices_obj: JObject<'local>,
     ordered_index: JString<'local>,
     fast_search: jboolean,
@@ -286,6 +299,7 @@ fn inner_create_async_scanner<'local>(
     let options = ScannerOptions {
         fragment_ids_obj,
         fragment_slices_obj,
+        physical_row_addresses_obj,
         index_segments_obj,
         columns_obj,
         substrait_filter_obj,
@@ -297,6 +311,7 @@ fn inner_create_async_scanner<'local>(
         offset_obj,
         query_obj,
         fts_query_obj,
+        fts_index_name_obj,
         prefilter,
         with_row_id,
         with_row_address,
@@ -306,6 +321,7 @@ fn inner_create_async_scanner<'local>(
         late_materialization_obj,
         column_orderings,
         use_scalar_index,
+        scalar_index_policy,
         ignored_scalar_indices_obj,
         ordered_index,
         fast_search,
@@ -398,6 +414,8 @@ fn inner_import_async_ffi_schema(
         unsafe { env.get_rust_field::<_, _, AsyncScanner>(j_scanner, NATIVE_ASYNC_SCANNER)? };
 
     let schema = block_on(scanner_guard.inner.schema())?;
+    // Describes the scan stream, so it carries the same widening.
+    let schema = widened_schema(&schema).unwrap_or(schema);
     let ffi_schema = FFI_ArrowSchema::try_from(&*schema)?;
     unsafe { std::ptr::write_unaligned(schema_addr as *mut FFI_ArrowSchema, ffi_schema) }
     Ok(())

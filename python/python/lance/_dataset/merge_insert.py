@@ -11,6 +11,7 @@ import pyarrow as pa
 
 from ..lance import _MergeInsertBuilder
 from ..types import _coerce_source
+from .scanner import _check_non_negative
 
 if TYPE_CHECKING:
     from datetime import timedelta
@@ -39,13 +40,18 @@ def _type_contains_blob_v2(data_type: pa.DataType) -> bool:
     return False
 
 
-def _is_native_dataset_source(data_obj: ReaderLike) -> bool:
+def _is_native_dataset_source(
+    data_obj: ReaderLike, schema: Optional[pa.Schema] = None
+) -> bool:
     """Whether a merge can use the Lance dataset handle without a Python scanner."""
     # Local import: ``lance.dataset`` imports this module.
     from ..dataset import LanceDataset
 
+    # The native handle reads the source as stored, so a requested schema
+    # needs the scanner path, which casts the source to it.
     return (
-        type(data_obj) is LanceDataset
+        schema is None
+        and type(data_obj) is LanceDataset
         and not data_obj._default_scan_options
         and not any(_type_contains_blob_v2(field.type) for field in data_obj._ds.schema)
     )
@@ -175,7 +181,7 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         Keep external source files unchanged until the operation finishes.
         Sources without a repeatability contract retain the replay buffer.
         """
-        if _is_native_dataset_source(data_obj):
+        if _is_native_dataset_source(data_obj, schema):
             return super(MergeInsertBuilder, self).execute_dataset(data_obj._ds)
         source = _coerce_source(data_obj, schema)
         if source.mode == "replayable":
@@ -208,7 +214,7 @@ class MergeInsertBuilder(_MergeInsertBuilder):
             The schema of the data.  This only needs to be supplied whenever the data
             source is some kind of generator.
         """
-        if _is_native_dataset_source(data_obj):
+        if _is_native_dataset_source(data_obj, schema):
             return super(MergeInsertBuilder, self).execute_uncommitted_dataset(
                 data_obj._ds
             )
@@ -238,6 +244,8 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         be updated.  The SQL filter should use the prefix `target.` to refer to
         columns in the target table and the prefix `source.` to refer to columns
         in the source table.  For example, `source.last_update < target.last_update`.
+        An unqualified column refers to the target table when the source table
+        does not have it, and is rejected as ambiguous when it does.
 
         If a condition is specified and rows do not satisfy the condition then these
         rows will not be updated.  Failure to satisfy the filter does not cause
@@ -300,6 +308,7 @@ class MergeInsertBuilder(_MergeInsertBuilder):
 
         Default is 10.
         """
+        _check_non_negative("max_retries", max_retries)
         return super(MergeInsertBuilder, self).conflict_retries(max_retries)
 
     def retry_timeout(self, timeout: timedelta) -> "MergeInsertBuilder":
@@ -331,6 +340,25 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         """
         return super(MergeInsertBuilder, self).data_storage_version(version)
 
+    def commit_message(self, message: str) -> "MergeInsertBuilder":
+        """
+        Set a commit message to store on the merge insert transaction.
+
+        The message is stored in the transaction properties returned by
+        :meth:`~lance.LanceDataset.read_transaction`.
+
+        Parameters
+        ----------
+        message : str
+            Commit message to attach to the transaction.
+
+        Returns
+        -------
+        MergeInsertBuilder
+            The builder instance for method chaining.
+        """
+        return super(MergeInsertBuilder, self).commit_message(message)
+
     def use_index(self, use_index: bool) -> "MergeInsertBuilder":
         """
         Controls whether to use indices for the merge operation.
@@ -359,25 +387,26 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         Selects how the merged rows are written to disk.
 
         For a partial-schema update (the source omits some dataset columns) the
-        two modes have different cost shapes. ``rewrite_columns`` never reads or
-        writes the columns the source omits, but its replacement column file
-        covers every row of each fragment it touches, so the bytes written barely
-        fall as fewer rows match. ``rewrite_rows`` instead scales with the number
-        of matched rows. Patching columns wins once the fraction of rows matched
-        exceeds roughly the fraction of each row's bytes the source columns
-        occupy: for a KB-scale update of a MB-per-row table that is nearly
-        always, and for a table whose columns are all narrow it may never be.
-
-        The per-fragment matched row count that decides this is only known once
-        the join has run, so the caller picks rather than the planner guessing.
+        two explicit modes have different cost shapes. ``rewrite_columns`` never
+        reads or writes the columns the source omits, but its replacement column
+        file covers every row of each fragment it touches, so the bytes written
+        barely fall as fewer rows match. ``rewrite_rows`` instead scales with the
+        number of matched rows, but writes every column of those rows. Which one
+        is cheaper depends on the matched row count, which is only known once the
+        join has run.
 
         Parameters
         ----------
         mode : {'auto', 'rewrite_rows', 'rewrite_columns'}
-            ``auto`` (default) lets the engine choose. It rewrites whole rows,
-            except on the one path that predates this parameter: a
-            partial-schema update whose join key carries a scalar index patches
-            columns. ``rewrite_rows`` deletes the matched rows and writes whole
+            ``auto`` (default) lets the engine choose. On a partial-schema merge
+            it prices both strategies from the stored column sizes of the matched
+            fragments and uses whichever writes fewer bytes in total across the
+            whole merge; a tie patches. Merges that cannot be priced or moved
+            patch columns instead: inserts, stable row ids, blob columns, V1
+            files, a source that names only part of a struct, or a source with no
+            column besides the join key. Moving gives up index coverage of the
+            new fragments, as ``rewrite_rows`` does. Other merges rewrite whole
+            rows. ``rewrite_rows`` deletes the matched rows and writes whole
             rows into new fragments; for a partial-schema update it gives up
             that index probe, since the indexed path only ever patches columns.
             ``rewrite_columns`` attaches new data files holding the source
@@ -484,13 +513,12 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         >>> plan = builder.explain_plan()  # Uses dataset schema
         >>> print(plan) # doctest: +ELLIPSIS
         MergeInsert: on=[id], when_matched=UpdateAll, when_not_matched=InsertAll, ...
-          CoalescePartitionsExec
-            ProjectionExec: expr=[...]
-              HashJoinExec: mode=CollectLeft, join_type=Right, ...
+          ProjectionExec: expr=[...]
+            HashJoinExec: mode=CollectLeft, join_type=Right, ...
+              CooperativeExec
                 LanceRead: uri=test_dataset/data, projection=[id], ...
-                RepartitionExec: ...
-                  ProjectionExec: expr=[..., true as __merge_source_sentinel]
-                    StreamingTableExec: partition_sizes=1, ...
+              ProjectionExec: expr=[..., true as __merge_source_sentinel]
+                StreamingTableExec: partition_sizes=1, ...
         <BLANKLINE>
 
         This is always the streaming shape. `explain_plan` receives a schema rather
@@ -509,10 +537,9 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         >>> plan = builder.explain_plan(source_schema, verbose=True)
         >>> print(plan) # doctest: +ELLIPSIS
         MergeInsert: on=[id], when_matched=UpdateAll, when_not_matched=InsertAll, ...
-          CoalescePartitionsExec
-            ProjectionExec: expr=[...]
-              HashJoinExec: mode=CollectLeft, join_type=Right, ...
-                ...
+          ProjectionExec: expr=[...]
+            HashJoinExec: mode=CollectLeft, join_type=Right, ...
+              ...
         """
         return super(MergeInsertBuilder, self).explain_plan(schema, verbose=verbose)
 
@@ -572,13 +599,12 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         >>> analysis = builder.analyze_plan(new_data)
         >>> print(analysis) # doctest: +ELLIPSIS
             MergeInsert: elapsed=..., on=[id], ..., metrics=[..., bytes_written=..., ...]
-              CoalescePartitionsExec, elapsed=..., metrics=[output_rows=..., elapsed_compute=...]
-                ProjectionExec: elapsed=..., expr=[...], metrics=[...]
-                  RepartitionExec: ...
-                    HashJoinExec: elapsed=..., mode=CollectLeft, join_type=Right, ...
-                      LanceRead: elapsed=..., ..., metrics=[..., bytes_read=..., ...]
-                      ProjectionExec: elapsed=..., expr=[..., true as __merge_source_sentinel], metrics=[...]
-                        DataSourceExec: ..., metrics=[]
+              ProjectionExec: elapsed=..., expr=[...], metrics=[...]
+                HashJoinExec: elapsed=..., mode=CollectLeft, join_type=Right, ...
+                  CooperativeExec, elapsed=..., metrics=[]
+                    LanceRead: elapsed=..., ..., metrics=[..., bytes_read=..., ...]
+                  ProjectionExec: elapsed=..., expr=[..., true as __merge_source_sentinel], metrics=[...]
+                    DataSourceExec: ..., metrics=[]
 
         The reported plan follows how the source was passed. `new_data` above is a
         `pa.Table`, so it is wrapped in an in-memory table that reports exact
@@ -610,7 +636,7 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         - task_wait_time: time spent waiting for scheduled I/O
         - decode_time: time spent decoding, summed over concurrent decode tasks
         """  # noqa: E501
-        if _is_native_dataset_source(data_obj):
+        if _is_native_dataset_source(data_obj, schema):
             return super(MergeInsertBuilder, self).analyze_plan_dataset(data_obj._ds)
         source = _coerce_source(data_obj, schema)
         if source.mode == "replayable":
@@ -669,7 +695,7 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         >>> ds.count_rows()
         2
         """
-        if _is_native_dataset_source(data_obj):
+        if _is_native_dataset_source(data_obj, schema):
             return super()._analyze_plan_report_dataset(data_obj._ds)
         source = _coerce_source(data_obj, schema)
         if source.mode == "replayable":

@@ -21,6 +21,8 @@ fn test_conflicts() {
         files: None,
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
     let fragment0 = Fragment::new(0);
     let fragment1 = Fragment::new(1);
@@ -958,6 +960,235 @@ fn test_update_conflicts_with_data_overlay() {
     }
 }
 
+#[rstest::rstest]
+#[case::repacked_columns(false, false)]
+#[case::repacked_fragment_then_removed(false, true)]
+#[case::changed_predicate_value(true, false)]
+#[case::changed_predicate_value_in_whole_fragment(true, true)]
+#[tokio::test]
+async fn test_delete_over_data_replacement(
+    #[case] data_change: bool,
+    #[case] whole_fragment: bool,
+) {
+    let table = Arc::new(test_dataset(6, 2).await);
+    let read_version = table.manifest.version;
+    let mut fragment = table.fragments()[0].clone();
+    let (updated_fragments, deleted_fragment_ids, predicate) = if whole_fragment {
+        (vec![], vec![fragment.id], "a < 3")
+    } else {
+        let updated = apply_deletion(&[0], &mut fragment, &table).await;
+        (vec![updated], vec![], "a = 0")
+    };
+    let delete = Transaction::new_from_version(
+        read_version,
+        Operation::Delete {
+            updated_fragments,
+            deleted_fragment_ids,
+            predicate: predicate.to_string(),
+        },
+    );
+
+    let batch = arrow_array::RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, true),
+        ])),
+        vec![
+            Arc::new(arrow_array::Int32Array::from(vec![
+                if data_change { 9 } else { 0 },
+                1,
+                2,
+            ])),
+            Arc::new(arrow_array::Int32Array::from(vec![Some(0); 3])),
+        ],
+    )
+    .unwrap();
+    let replacement = crate::test_util::write_file(
+        &table.state.object_store,
+        &table.state.base,
+        "replacement.lance",
+        &batch,
+        lance_file::version::ConcreteFileVersion::V2_1,
+    )
+    .await;
+    let latest = CommitBuilder::new(table)
+        .execute(Transaction::new_from_version(
+            read_version,
+            Operation::DataReplacement {
+                replacements: vec![DataReplacementGroup(fragment.id, replacement)],
+                data_change,
+            },
+        ))
+        .await
+        .unwrap();
+
+    let result = CommitBuilder::new(Arc::new(latest.clone()))
+        .execute(delete)
+        .await;
+    if data_change {
+        let error = result.expect_err("the selected row no longer matches the delete predicate");
+        assert!(
+            matches!(error, Error::RetryableCommitConflict { .. }),
+            "{error}"
+        );
+        return;
+    }
+
+    let committed = result.expect("a repack kept the values seen by the delete");
+    let fragments = committed.fragments();
+    if whole_fragment {
+        assert_eq!(fragments.as_slice(), &latest.fragments()[1..]);
+        return;
+    }
+    assert_eq!(fragments.len(), 2);
+    assert_eq!(fragments[1], latest.fragments()[1]);
+    let fragment = &fragments[0];
+    assert_eq!(fragment.files.len(), 1);
+    assert_eq!(fragment.files[0].path, "replacement.lance");
+    let deletions = read_deletion_file(
+        fragment.id,
+        fragment.deletion_file.as_ref().unwrap(),
+        &committed.state.base,
+        committed.state.object_store.as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(deletions.len(), 1);
+    assert!(deletions.contains(0));
+
+    // A second delete prepared after the repack sees the repacked files.
+    // Its disjoint deletion must merge with the first delete.
+    let mut fragment = latest.fragments()[0].clone();
+    let updated = apply_deletion(&[1], &mut fragment, &latest).await;
+    let mut affected_rows = RowAddrTreeMap::new();
+    affected_rows.insert_bitmap(fragment.id as u32, [1].into_iter().collect());
+    let merged = CommitBuilder::new(Arc::new(latest.clone()))
+        .with_affected_rows(affected_rows)
+        .execute(Transaction::new_from_version(
+            latest.manifest.version,
+            Operation::Delete {
+                updated_fragments: vec![updated],
+                deleted_fragment_ids: vec![],
+                predicate: "a = 1".to_string(),
+            },
+        ))
+        .await
+        .expect("the first delete must record the repacked file layout");
+    let fragment = &merged.fragments()[0];
+    assert_eq!(fragment.files[0].path, "replacement.lance");
+    let deletions = read_deletion_file(
+        fragment.id,
+        fragment.deletion_file.as_ref().unwrap(),
+        &merged.state.base,
+        merged.state.object_store.as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(deletions.len(), 2);
+    assert!(deletions.contains(0));
+    assert!(deletions.contains(1));
+}
+
+/// Reverse direction of `test_data_overlay_conflicts`: our transaction is a
+/// Delete and a concurrent DataOverlay has already committed. The delete chose
+/// its rows from values read before the overlay, so it must retry when the
+/// overlay covers a row it deletes; an overlay on rows or fragments it keeps is
+/// compatible. The first field in the overlay covers physical offset 0.
+#[rstest::rstest]
+#[case::deletes_overlaid_row(vec![1], vec![], Some((1, Some(vec![0, 5]))), 1, None, true)]
+#[case::deletes_other_rows(vec![1], vec![], Some((1, Some(vec![5]))), 1, None, false)]
+#[case::deletes_row_overlaid_by_second_field(vec![1], vec![], Some((1, Some(vec![5]))), 1, Some(5), true)]
+#[case::overlay_on_other_fragment(vec![1], vec![], Some((1, Some(vec![0]))), 0, None, false)]
+#[case::deletes_every_row(vec![1], vec![], Some((1, None)), 1, None, true)]
+#[case::no_rows_recorded_for_fragment(vec![1], vec![], Some((2, Some(vec![0]))), 1, None, true)]
+#[case::no_affected_rows(vec![1], vec![], None, 1, None, true)]
+#[case::removes_overlaid_fragment(vec![], vec![1], None, 1, None, true)]
+#[case::removes_other_fragment(vec![], vec![1], None, 0, None, false)]
+fn test_delete_conflicts_with_data_overlay(
+    #[case] updated_fragment_ids: Vec<u64>,
+    #[case] deleted_fragment_ids: Vec<u64>,
+    // The fragment the delete recorded rows for and their offsets; `None`
+    // offsets select the whole fragment.
+    #[case] deleted_rows: Option<(u32, Option<Vec<u32>>)>,
+    #[case] overlay_fragment_id: u64,
+    #[case] second_field_offset: Option<u32>,
+    #[case] expect_conflict: bool,
+) {
+    use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
+    use lance_table::transaction::DataOverlayGroup;
+    use roaring::RoaringBitmap;
+
+    let delete = Operation::Delete {
+        updated_fragments: updated_fragment_ids
+            .into_iter()
+            .map(Fragment::new)
+            .collect(),
+        deleted_fragment_ids,
+        predicate: "x > 2".to_string(),
+    };
+    let first_field_offsets = RoaringBitmap::from_iter([0]);
+    let (fields, coverage) = match second_field_offset {
+        Some(offset) => (
+            vec![0, 1],
+            OverlayCoverage::sparse(vec![
+                first_field_offsets,
+                RoaringBitmap::from_iter([offset]),
+            ]),
+        ),
+        None => (vec![0], OverlayCoverage::dense(first_field_offsets)),
+    };
+    let overlay = Operation::DataOverlay {
+        groups: vec![DataOverlayGroup {
+            fragment_id: overlay_fragment_id,
+            overlays: vec![DataOverlayFile {
+                data_file: DataFile::new_legacy_from_fields("overlay.lance", fields, None),
+                coverage,
+                committed_version: 0,
+            }],
+        }],
+    };
+    let affected_rows = deleted_rows.map(|(fragment_id, offsets)| {
+        let mut rows = RowAddrTreeMap::new();
+        match offsets {
+            Some(offsets) => rows.insert_bitmap(fragment_id, RoaringBitmap::from_iter(offsets)),
+            None => rows.insert_fragment(fragment_id),
+        }
+        rows
+    });
+
+    let mut rebase = TransactionRebase {
+        row_history: None,
+        transaction: Transaction::new(0, delete.clone(), None),
+        initial_fragments: HashMap::new(),
+        modified_fragment_ids: modified_fragment_ids(&delete).collect::<HashSet<_>>(),
+        affected_rows: affected_rows.as_ref(),
+        frag_reuse_base: None,
+        conflicting_mem_wal_compacted_sstables: Vec::new(),
+        current_lineage: None,
+        untagged_reuse: None,
+        current_live: None,
+        current_schema: None,
+        read_fragments: None,
+        read_schema: None,
+        reuse: Default::default(),
+        staged_replay: false,
+    };
+    let result = rebase.check_txn(&Transaction::new(0, overlay, None), 1);
+    if expect_conflict {
+        let error = result.expect_err("delete should conflict with the overlay");
+        assert!(
+            matches!(error, Error::RetryableCommitConflict { .. }),
+            "expected a retryable conflict, got {error}"
+        );
+        assert!(error.to_string().contains("DataOverlay"), "{error}");
+    } else {
+        assert!(
+            result.is_ok(),
+            "delete should be compatible with the overlay, got {result:?}"
+        );
+    }
+}
+
 /// Appends can cross merges only if their written fields survive and no
 /// nullability claim is invalidated. A projection can drop written fields,
 /// since it writes no replacement data. A merge in the reverse order always
@@ -1314,6 +1545,8 @@ fn test_create_index_rebase_prunes_updated_field_coverage(
         files: None,
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
     let mut rebase = TransactionRebase {
         row_history: None,
@@ -1398,6 +1631,8 @@ impl CoveringShape {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         }
     }
 }
@@ -1468,6 +1703,8 @@ impl CoveringConflictSite {
                     files: None,
                     clustering_id: None,
                     metadata: Default::default(),
+                    local_fragment_aliases: Default::default(),
+                    minor_version: 0,
                 };
                 if matches!(self, Self::IndexOverCast) {
                     rebase.current_lineage = Some(TaggedLineage::new(&history, None));
@@ -1663,6 +1900,8 @@ fn index_on_fields(fields: Vec<i32>) -> IndexMetadata {
         files: None,
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     }
 }
 
@@ -1951,6 +2190,8 @@ async fn test_conflicts_data_replacement() {
                     files: None,
                     clustering_id: None,
                     metadata: Default::default(),
+                    local_fragment_aliases: Default::default(),
+                    minor_version: 0,
                 }],
                 removed_indices: vec![],
             },

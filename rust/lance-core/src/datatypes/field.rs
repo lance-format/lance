@@ -20,7 +20,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field as ArrowField};
 use lance_arrow::{
-    ARROW_EXT_NAME_KEY, BLOB_META_KEY, BLOB_V2_EXT_NAME, DataTypeExt,
+    ARROW_EXT_NAME_KEY, BLOB_META_KEY, BLOB_V2_EXT_NAME, DataTypeExt, FieldEncodingConfig,
     json::{is_arrow_json_field, is_json_field},
 };
 
@@ -838,8 +838,12 @@ impl Field {
             unenforced_primary_key_position: self.unenforced_primary_key_position,
             unenforced_clustering_key_position: self.unenforced_clustering_key_position,
         };
-        if path_components.is_empty() {
-            // Project stops here, copy all the remaining children.
+        if path_components.is_empty() || self.logical_type.is_map() {
+            // Project stops here, copy all the remaining children. A map is
+            // read as a whole: the rest of a path through it is a key lookup,
+            // such as `m.k` for `m['k']`, and a lookup needs the keys and the
+            // values even when the key spells a child, as `m['entries'].key`
+            // spells `m.entries.key`.
             f.children.clone_from(&self.children)
         } else {
             let first = path_components[0];
@@ -913,6 +917,12 @@ impl Field {
         }
     }
 
+    /// Whether both fields are `FixedSizeList<Struct>` of the same size, the only
+    /// fixed size lists whose item is stored as a child field.
+    fn same_fixed_size_list_struct(&self, other: &Self) -> bool {
+        self.logical_type.is_fixed_size_list_struct() && self.logical_type == other.logical_type
+    }
+
     /// Project by a field.
     ///
     pub fn project_by_field(&self, other: &Self, on_type_mismatch: OnTypeMismatch) -> Result<Self> {
@@ -965,6 +975,17 @@ impl Field {
             (DataType::List(_), DataType::List(_))
             | (DataType::LargeList(_), DataType::LargeList(_))
             | (DataType::Map(_, _), DataType::Map(_, _)) => {
+                let projected =
+                    self.children[0].project_by_field(&other.children[0], on_type_mismatch)?;
+                let mut cloned = self.clone();
+                cloned.children = vec![projected];
+                Ok(cloned)
+            }
+            // Only a struct item is stored as a child field; a primitive item is
+            // part of the logical type and is compared by the next arm.
+            (DataType::FixedSizeList(_, n), DataType::FixedSizeList(_, m))
+                if n == m && self.same_fixed_size_list_struct(other) =>
+            {
                 let projected =
                     self.children[0].project_by_field(&other.children[0], on_type_mismatch)?;
                 let mut cloned = self.clone();
@@ -1079,7 +1100,8 @@ impl Field {
                 | (DataType::List(_), DataType::List(_))
                 | (DataType::LargeList(_), DataType::LargeList(_))
                 | (DataType::Map(_, _), DataType::Map(_, _))
-        ) {
+        ) || self.same_fixed_size_list_struct(other)
+        {
             // Blob v2 uses a struct logical type for descriptors, which differs from the logical
             // input struct (data/uri). When intersecting schemas for projection we want to keep
             // the projected blob layout instead of intersecting by child names.
@@ -1107,7 +1129,10 @@ impl Field {
             if children.is_empty()
                 && matches!(
                     self_type,
-                    DataType::List(_) | DataType::LargeList(_) | DataType::Map(_, _)
+                    DataType::List(_)
+                        | DataType::LargeList(_)
+                        | DataType::Map(_, _)
+                        | DataType::FixedSizeList(_, _)
                 )
             {
                 return Err(Error::arrow(format!(
@@ -1212,7 +1237,10 @@ impl Field {
                 DataType::FixedSizeList(_, self_list_size),
                 DataType::FixedSizeList(_, other_list_size),
             ) if self_list_size == other_list_size => {
-                // do nothing
+                // A primitive item has no child field, so there is nothing to merge.
+                if self.same_fixed_size_list_struct(other) {
+                    self.children[0].merge(&other.children[0])?;
+                }
             }
             (DataType::FixedSizeBinary(self_size), DataType::FixedSizeBinary(other_size))
                 if self_size == other_size =>
@@ -1240,11 +1268,19 @@ impl Field {
     }
 
     /// Recursively set field ID and parent ID for this field and all its children.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the next candidate ID does not fit into `i32` (i.e. the ID
+    /// space is exhausted). Callers that persist the result should prefer
+    /// [`Self::try_set_id`], which reports the same condition as an error.
     pub fn set_id(&mut self, parent_id: i32, id_seed: &mut i32) {
         self.parent_id = parent_id;
         if self.id < 0 {
             self.id = *id_seed;
-            *id_seed += 1;
+            *id_seed = id_seed
+                .checked_add(1)
+                .expect("field ID space is exhausted while assigning IDs");
         }
         self.children
             .iter_mut()
@@ -1318,14 +1354,16 @@ impl Field {
         None
     }
 
-    // Check if field has metadata `packed` set to true, this check is case insensitive.
+    /// Check whether this is a struct whose metadata enables packed struct encoding.
+    ///
+    /// Writers only pack structs and ignore the packed key on any other type, so a
+    /// list, fixed-size list or map carrying the key still stores its children in
+    /// their own columns.
+    ///
+    /// See [`FieldEncodingConfig::from_metadata`] for accepted keys and values.
     pub fn is_packed_struct(&self) -> bool {
-        PACKED_KEYS.iter().any(|key| {
-            self.metadata
-                .get(*key)
-                .map(|value| str_is_truthy(value))
-                .unwrap_or(false)
-        })
+        self.logical_type.is_struct()
+            && FieldEncodingConfig::from_metadata(&self.metadata).is_packed
     }
 
     /// Return true if the field is a leaf field.
@@ -1915,6 +1953,103 @@ mod tests {
     }
 
     #[test]
+    fn test_project_by_field_fixed_size_list_struct() {
+        let full_struct = DataType::Struct(
+            vec![
+                ArrowField::new("a", DataType::Int32, true),
+                ArrowField::new("b", DataType::Int32, true),
+            ]
+            .into(),
+        );
+        let partial_struct =
+            DataType::Struct(vec![ArrowField::new("a", DataType::Int32, true)].into());
+        let full_fsl_type =
+            DataType::FixedSizeList(Arc::new(ArrowField::new("item", full_struct, true)), 1);
+        let partial_fsl_type =
+            DataType::FixedSizeList(Arc::new(ArrowField::new("item", partial_struct, true)), 1);
+
+        let mut full_fsl: Field = ArrowField::new("items", full_fsl_type.clone(), true)
+            .try_into()
+            .unwrap();
+        let mut next_id = 0;
+        full_fsl.set_id(-1, &mut next_id);
+        let a_id = full_fsl.children[0].child("a").unwrap().id;
+        let partial_fsl: Field = ArrowField::new("items", partial_fsl_type.clone(), true)
+            .try_into()
+            .unwrap();
+
+        for on_mismatch in [OnTypeMismatch::TakeSelf, OnTypeMismatch::Error] {
+            let projected = full_fsl
+                .project_by_field(&partial_fsl, on_mismatch)
+                .unwrap();
+            let projected_struct = &projected.children[0];
+            assert_eq!(projected_struct.children.len(), 1);
+            assert_eq!(projected_struct.children[0].name, "a");
+            assert_eq!(projected_struct.children[0].id, a_id);
+            assert!(projected_struct.child("b").is_none());
+        }
+
+        let mut full_list: Field = ArrowField::new(
+            "items",
+            DataType::List(Arc::new(ArrowField::new("item", full_fsl_type, true))),
+            true,
+        )
+        .try_into()
+        .unwrap();
+        let mut next_list_id = 10;
+        full_list.set_id(-1, &mut next_list_id);
+        let list_a_id = full_list.children[0].children[0].child("a").unwrap().id;
+        let partial_list: Field = ArrowField::new(
+            "items",
+            DataType::List(Arc::new(ArrowField::new("item", partial_fsl_type, true))),
+            true,
+        )
+        .try_into()
+        .unwrap();
+
+        let projected_list = full_list
+            .project_by_field(&partial_list, OnTypeMismatch::TakeSelf)
+            .unwrap();
+        let projected_list_struct = &projected_list.children[0].children[0];
+        assert_eq!(projected_list_struct.children.len(), 1);
+        assert_eq!(projected_list_struct.children[0].name, "a");
+        assert_eq!(projected_list_struct.children[0].id, list_a_id);
+        assert!(projected_list_struct.child("b").is_none());
+
+        let prim_i32_2: Field = ArrowField::new(
+            "vec",
+            DataType::FixedSizeList(Arc::new(ArrowField::new("item", DataType::Int32, true)), 2),
+            true,
+        )
+        .try_into()
+        .unwrap();
+        let prim_i64_2: Field = ArrowField::new(
+            "vec",
+            DataType::FixedSizeList(Arc::new(ArrowField::new("item", DataType::Int64, true)), 2),
+            true,
+        )
+        .try_into()
+        .unwrap();
+        let prim_i32_3: Field = ArrowField::new(
+            "vec",
+            DataType::FixedSizeList(Arc::new(ArrowField::new("item", DataType::Int32, true)), 3),
+            true,
+        )
+        .try_into()
+        .unwrap();
+        assert!(
+            prim_i32_2
+                .project_by_field(&prim_i64_2, OnTypeMismatch::Error)
+                .is_err()
+        );
+        assert!(
+            prim_i32_2
+                .project_by_field(&prim_i32_3, OnTypeMismatch::Error)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn test_field_intersection() {
         let f1: Field = ArrowField::new("a", DataType::Int32, true)
             .try_into()
@@ -2037,6 +2172,24 @@ mod tests {
         DataType::Map(map_entries("entries"), false),
         DataType::Map(map_entries("pairs"), false)
     )]
+    #[case::fixed_size_list_struct_item_name(
+        DataType::FixedSizeList(
+            Arc::new(ArrowField::new(
+                "item",
+                DataType::Struct(vec![ArrowField::new("a", DataType::Int32, true)].into()),
+                true,
+            )),
+            2,
+        ),
+        DataType::FixedSizeList(
+            Arc::new(ArrowField::new(
+                "element",
+                DataType::Struct(vec![ArrowField::new("a", DataType::Int32, true)].into()),
+                true,
+            )),
+            2,
+        )
+    )]
     fn test_list_field_intersection_without_shared_children(
         #[case] self_type: DataType,
         #[case] other_type: DataType,
@@ -2054,6 +2207,74 @@ mod tests {
         assert!(
             err.to_string().contains("children do not intersect"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_fixed_size_list_struct_follows_its_children() {
+        fn child_names(field: &Field) -> Vec<&str> {
+            field.children[0]
+                .children
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect()
+        }
+        let fsl_struct = |size: i32, fields: Vec<(&str, DataType)>| -> Field {
+            let item = ArrowField::new(
+                "item",
+                DataType::Struct(
+                    fields
+                        .into_iter()
+                        .map(|(name, dt)| ArrowField::new(name, dt, true))
+                        .collect(),
+                ),
+                true,
+            );
+            ArrowField::new("v", DataType::FixedSizeList(Arc::new(item), size), true)
+                .try_into()
+                .unwrap()
+        };
+
+        let ab = fsl_struct(2, vec![("a", DataType::Int32), ("b", DataType::Utf8)]);
+        let a = fsl_struct(2, vec![("a", DataType::Int32)]);
+        let b = fsl_struct(2, vec![("b", DataType::Utf8)]);
+
+        let intersected = ab.intersection_ignore_types(&a).unwrap();
+        assert_eq!(child_names(&intersected), vec!["a"]);
+
+        let mut merged = a.clone();
+        merged.merge(&b).unwrap();
+        assert_eq!(child_names(&merged), vec!["a", "b"]);
+
+        let projected = ab.project_by_field(&a, OnTypeMismatch::Error).unwrap();
+        assert_eq!(child_names(&projected), vec!["a"]);
+
+        let size_mismatch = fsl_struct(3, vec![("b", DataType::Utf8)]);
+        let mut wrong_size = a;
+        assert!(wrong_size.merge(&size_mismatch).is_err());
+
+        let vec_field: Field = ArrowField::new(
+            "vec",
+            DataType::FixedSizeList(
+                Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                4,
+            ),
+            true,
+        )
+        .try_into()
+        .unwrap();
+        assert_eq!(
+            vec_field.intersection_ignore_types(&vec_field).unwrap(),
+            vec_field
+        );
+        let mut merged_vec = vec_field.clone();
+        merged_vec.merge(&vec_field).unwrap();
+        assert_eq!(merged_vec, vec_field);
+        assert_eq!(
+            vec_field
+                .project_by_field(&vec_field, OnTypeMismatch::Error)
+                .unwrap(),
+            vec_field
         );
     }
 
@@ -2506,5 +2727,15 @@ mod tests {
 
         let projected = Projection::full(Arc::new(descriptor_schema)).to_bare_schema();
         assert_eq!(projected.fields[0].children.len(), 5);
+    }
+
+    #[test]
+    #[should_panic(expected = "field ID space is exhausted")]
+    fn test_set_id_panics_when_id_space_is_exhausted() {
+        let mut field: Field = ArrowField::new("a", DataType::UInt32, true)
+            .try_into()
+            .unwrap();
+        let mut seed = i32::MAX;
+        field.set_id(-1, &mut seed);
     }
 }

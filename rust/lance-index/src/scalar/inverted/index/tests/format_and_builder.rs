@@ -3,6 +3,9 @@
 
 use super::super::posting_prewarm::ChunkPostingMode;
 use super::*;
+use crate::scalar::inverted::{
+    compound_search_with_base_scorer, compound_search_with_base_scorer_and_score_floor,
+};
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 
 #[rstest::rstest]
@@ -1020,6 +1023,115 @@ async fn test_build_search_uses_configured_posting_block_size() {
 }
 
 #[rstest::rstest]
+#[case::competitive_top_k(false)]
+#[case::initial_floor(true)]
+#[tokio::test]
+async fn quantized_impact_search_keeps_the_first_row_on_a_score_tie(#[case] initial_floor: bool) {
+    let doc_length = 3734;
+    let params = InvertedIndexParams::default()
+        .stem(false)
+        .block_size(256)
+        .unwrap();
+    let format = params.resolved_format_version();
+    let block_size = params.posting_block_size();
+    let tempdirs = [TempObjDir::default(), TempObjDir::default()];
+    let caches = [
+        LanceCache::with_capacity(4096),
+        LanceCache::with_capacity(4096),
+    ];
+    let mut indices = Vec::new();
+    // Search visits the segment with row 2000 first. The second segment's
+    // impact frontier retains 3734 and must bound row 1000 at frequency 3733.
+    for (partition_id, ((tempdir, cache), docs)) in (0u64..).zip(
+        tempdirs
+            .iter()
+            .zip(&caches)
+            .zip([&[(2000, 3733)][..], &[(1000, 3733), (1001, 3734)][..]]),
+    ) {
+        let store = Arc::new(LanceIndexStore::new(
+            ObjectStore::local().into(),
+            tempdir.as_ref().clone(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let mut builder = InnerBuilder::new_with_format_version_and_block_size(
+            partition_id,
+            false,
+            TokenSetFormat::default(),
+            format,
+            block_size,
+        );
+        builder.tokens.get_or_add("needle");
+        let mut posting = PostingListBuilder::new_with_posting_tail_codec_and_block_size(
+            false,
+            format.posting_tail_codec(),
+            block_size,
+        );
+        for (doc_id, &(row_id, freq)) in docs.iter().enumerate() {
+            posting.add(doc_id as u32, PositionRecorder::Count(freq));
+            builder.docs.append(row_id, doc_length);
+        }
+        builder.posting_lists.push(posting);
+        builder.write(store.as_ref()).await.unwrap();
+        write_test_metadata(&store, vec![partition_id], params.clone()).await;
+        indices.push(InvertedIndex::load(store, None, cache).await.unwrap());
+    }
+
+    let query = FtsQuery::Match(MatchQuery::new("needle".into()).with_column(Some("text".into())));
+    let scorer = Arc::new(MemBM25Scorer::new(
+        3 * u64::from(doc_length),
+        3,
+        HashMap::from([("needle".into(), 3)]),
+    ));
+    let query_weight = scorer.query_weight("needle");
+    let winning_score = query_weight * scorer.doc_weight(3733, 3584);
+    let other_score = query_weight * scorer.doc_weight(3734, 3584);
+    assert!(winning_score > other_score);
+    let exhaustive = compound_search_with_base_scorer(
+        &indices,
+        &query,
+        &FtsSearchParams::new().with_limit(None),
+        Arc::new(NoFilter),
+        Arc::new(NoOpMetricsCollector),
+        scorer.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        exhaustive,
+        (
+            vec![1000, 2000, 1001],
+            vec![winning_score, winning_score, other_score]
+        )
+    );
+
+    let top_one = FtsSearchParams::new().with_limit(Some(1));
+    let bounded = if initial_floor {
+        compound_search_with_base_scorer_and_score_floor(
+            &indices,
+            &query,
+            &top_one,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            scorer,
+            winning_score,
+        )
+        .await
+    } else {
+        compound_search_with_base_scorer(
+            &indices,
+            &query,
+            &top_one,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            scorer,
+        )
+        .await
+    }
+    .unwrap();
+    assert_eq!(bounded, (vec![1000], vec![winning_score]));
+}
+
+#[rstest::rstest]
 #[case::v1(InvertedListFormatVersion::V1, LEGACY_BLOCK_SIZE, 514, 7)]
 #[case::v2(InvertedListFormatVersion::V2, LEGACY_BLOCK_SIZE, 8, 4)]
 #[case::v3(InvertedListFormatVersion::V3, 256, 6, 4)]
@@ -2015,7 +2127,9 @@ async fn test_remap_to_empty_posting_list() {
         Arc::new(LanceCache::no_cache()),
     ));
 
-    let mut builder = InnerBuilder::new(0, false, TokenSetFormat::default());
+    let source_format = InvertedListFormatVersion::V3;
+    let mut builder =
+        InnerBuilder::new_with_format_version(0, false, TokenSetFormat::default(), source_format);
 
     // index of docs:
     // 0: lance
@@ -2042,7 +2156,7 @@ async fn test_remap_to_empty_posting_list() {
     )
     .await
     .unwrap();
-    let mut builder = index.into_builder().await.unwrap();
+    let mut builder = index.into_builder_for_format(source_format).await.unwrap();
 
     let mapping = HashMap::from([(0, None), (2, Some(3))]);
     builder.remap(&RowAddrRemap::direct(mapping)).await.unwrap();
@@ -2057,6 +2171,12 @@ async fn test_remap_to_empty_posting_list() {
     assert_eq!(builder.docs.row_id(1), 3);
 
     builder.write(store.as_ref()).await.unwrap();
+
+    let posting_file = store.open_index_file(&posting_file_path(0)).await.unwrap();
+    assert_eq!(
+        parse_format_version_from_metadata(&posting_file.schema().metadata).unwrap(),
+        source_format
+    );
 
     // remap to delete all docs
     let mapping = HashMap::from([(1, None), (3, None)]);
@@ -2205,7 +2325,10 @@ async fn test_token_dictionary_keeps_loaded_token_ids(#[case] format: TokenSetFo
 #[test]
 fn test_token_dictionary_rejects_sparse_token_ids() {
     let mut tokens = TokenSet::default();
-    tokens.tokens = TokenMap::HashMap(HashMap::from([("a".to_owned(), 0), ("b".to_owned(), 5)]));
+    tokens.tokens = TokenBacking::Owned(TokenMap::HashMap(HashMap::from([
+        ("a".to_owned(), 0),
+        ("b".to_owned(), 5),
+    ])));
     let err = TokenDictionary::try_from_token_set(tokens).unwrap_err();
     assert!(err.to_string().contains("distinct ids below 2"), "{err}");
 }

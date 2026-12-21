@@ -41,13 +41,13 @@ use std::{
 
 use arrow_array::ArrayRef;
 use arrow_schema::{DataType, Field};
-use async_trait::async_trait;
 use datafusion_common::ScalarValue;
 use datafusion_expr::{
     Between, BinaryExpr, Expr, Operator, ReturnFieldArgs, ScalarUDF,
     expr::{InList, Like, ScalarFunction},
     utils::{conjunction, split_conjunction},
 };
+use lance_derive::async_trait;
 
 use super::{
     AnyQuery, BloomFilterQuery, LabelListQuery, MetricsCollector, SargableQuery, ScalarIndex,
@@ -334,6 +334,24 @@ pub trait ScalarIndexPlanner: std::fmt::Debug + Send + Sync {
     fn plan<'a>(&self, conjuncts: &'a [Expr]) -> Option<ScalarIndexPlan<'a>>;
 }
 
+// Execution combines all segments with the chosen name. A ZoneMap without
+// a null bitmap makes the whole IS NULL lookup inexact, even when a segment
+// with exact null positions was registered first.
+fn first_null_query(
+    mut queries: impl Iterator<Item = IndexedExpression>,
+) -> Option<IndexedExpression> {
+    let mut first = queries.next()?;
+    if let Some(ScalarIndexExpr::Query(search)) = &mut first.scalar_query
+        && !search.needs_recheck
+    {
+        search.needs_recheck = queries.any(|other| {
+            matches!(other.scalar_query, Some(ScalarIndexExpr::Query(segment))
+                if segment.index_name == search.index_name && segment.needs_recheck)
+        });
+    }
+    Some(first)
+}
+
 /// A generic parser that wraps multiple scalar query parsers
 ///
 /// It will search each parser in order and return the first non-None result
@@ -426,9 +444,11 @@ impl ScalarQueryParser for MultiQueryParserView<'_> {
             .find_map(|parser| parser.visit_is_bool(column, value))
     }
     fn visit_is_null(&self, column: &str) -> Option<IndexedExpression> {
-        self.parsers
-            .iter()
-            .find_map(|parser| parser.visit_is_null(column))
+        first_null_query(
+            self.parsers
+                .iter()
+                .filter_map(|parser| parser.visit_is_null(column)),
+        )
     }
     fn visit_comparison(
         &self,
@@ -496,9 +516,11 @@ impl ScalarQueryParser for MultiQueryParser {
             .find_map(|parser| parser.visit_is_bool(column, value))
     }
     fn visit_is_null(&self, column: &str) -> Option<IndexedExpression> {
-        self.parsers
-            .iter()
-            .find_map(|parser| parser.visit_is_null(column))
+        first_null_query(
+            self.parsers
+                .iter()
+                .filter_map(|parser| parser.visit_is_null(column)),
+        )
     }
     fn visit_comparison(
         &self,
@@ -1523,11 +1545,14 @@ impl IndexedExpression {
     ///
     /// If the expression contains both an index query and a refine expression then it
     /// cannot be negated today and None will be returned (we give up trying to use indices)
+    ///
+    /// An inexact index query and one that reports NULL rows as FALSE cannot be negated
+    /// either, because the negation would claim rows that do not match.
     fn maybe_not(self) -> Option<Self> {
         match (self.scalar_query, self.refine_expr) {
             (Some(_), Some(_)) => None,
             (Some(scalar_query), None) => {
-                if scalar_query.needs_recheck() {
+                if scalar_query.needs_recheck() || !scalar_query.reports_null_rows() {
                     return None;
                 }
                 Some(Self {
@@ -2339,6 +2364,23 @@ impl ScalarIndexExpr {
             .evaluate_with_options(index_loader, metrics, false)
             .await?
             .into_prefilter())
+    }
+
+    /// Like [`Self::evaluate_prefilter`], also reporting whether the returned mask
+    /// is an exact candidate set (not an overestimate requiring residual recheck).
+    #[doc(hidden)]
+    #[instrument(level = "debug", skip_all)]
+    pub async fn evaluate_prefilter_with_exactness(
+        &self,
+        index_loader: &dyn ScalarIndexLoader,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<(RowAddrMask, MaskDomain, bool)> {
+        let evaluated = self
+            .evaluate_with_options(index_loader, metrics, false)
+            .await?;
+        let is_exact = evaluated.is_exact() && !self.needs_recheck();
+        let (mask, domain) = evaluated.into_prefilter();
+        Ok((mask, domain, is_exact))
     }
 
     pub fn to_expr(&self) -> Expr {
@@ -4495,6 +4537,9 @@ mod tests {
         check_no_index(&index_info, "json_extract(json, 'name') = 'foo'");
         check_no_index(&index_info, "json_extract(json, 'name') = '\"foo\"'");
         check_no_index(&index_info, "json_extract(json, 'name') < 'foo'");
+        // The typed JSONPath functions are not routed to the index either.
+        check_no_index(&index_info, "json_extract_string(json, 'name') = 'foo'");
+        check_no_index(&index_info, "json_extract_string(json, '$.name') = 'foo'");
         // Root-prefixed and nested JSONPath expressions do not have the same
         // semantics as the typed accessors' literal key argument.
         check_no_index(&index_info, "json_get_string(json, '$.name') = 'foo'");
@@ -5002,7 +5047,7 @@ mod tests {
         matches: RowAddrTreeMap,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl Index for MockScalarIndex {
         fn as_any(&self) -> &dyn std::any::Any {
             self
@@ -5029,7 +5074,7 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl ScalarIndex for MockScalarIndex {
         async fn search(
             &self,
@@ -5122,7 +5167,7 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl ScalarIndexLoader for MockLoader {
         async fn load_index(
             &self,
@@ -6257,7 +6302,7 @@ mod tests {
         let exact_batch = IndexExprResult::exact(mask.clone())
             .serialize(&fragments_covered, IndexExprResultWireFormat::TwoMask)
             .unwrap();
-        let exact_upper = exact_batch.column(1).as_binary::<i32>();
+        let exact_upper = exact_batch["upper"].as_binary::<i32>();
         assert!(exact_upper.is_null(0) && exact_upper.is_null(1));
 
         // Non-exact (at_most): upper column must carry the upper mask, so at
@@ -6266,7 +6311,7 @@ mod tests {
         let at_most_batch = IndexExprResult::at_most(mask.clone())
             .serialize(&fragments_covered, IndexExprResultWireFormat::TwoMask)
             .unwrap();
-        let at_most_upper = at_most_batch.column(1).as_binary::<i32>();
+        let at_most_upper = at_most_batch["upper"].as_binary::<i32>();
         assert!(!(at_most_upper.is_null(0) && at_most_upper.is_null(1)));
 
         // Non-exact (at_least): upper = all_rows, which `into_arrow`
@@ -6275,7 +6320,7 @@ mod tests {
         let at_least_batch = IndexExprResult::at_least(mask)
             .serialize(&fragments_covered, IndexExprResultWireFormat::TwoMask)
             .unwrap();
-        let at_least_upper = at_least_batch.column(1).as_binary::<i32>();
+        let at_least_upper = at_least_batch["upper"].as_binary::<i32>();
         assert!(!at_least_upper.is_null(0));
         let (round_tripped, _) = IndexExprResult::deserialize(&at_least_batch).unwrap();
         assert!(round_tripped.is_at_least());
@@ -6445,6 +6490,22 @@ mod tests {
             )),
             false,
         );
+    }
+
+    #[test]
+    fn null_recheck_is_scoped_to_the_chosen_index() {
+        let mut multi = MultiQueryParser::single(Box::new(
+            SargableQueryParser::new("a".into(), "ZoneMap".into(), true).with_exact_null_tracking(),
+        ));
+        for name in ["b", "a"] {
+            multi.add(Box::new(SargableQueryParser::new(
+                name.into(),
+                "ZoneMap".into(),
+                true,
+            )));
+            let query = multi.visit_is_null("v").unwrap().scalar_query.unwrap();
+            assert_eq!(query.needs_recheck(), name == "a");
+        }
     }
 
     #[test]

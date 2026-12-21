@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::ops::Range;
+
 use arrow_buffer::BooleanBufferBuilder;
 use arrow_schema::DataType;
 use lance_core::{Error, Result};
@@ -10,6 +12,8 @@ use super::bitpacking::InlineBitpacking;
 use super::bitpacking::OutOfLineBitpacking;
 use super::block::CompressionConfig;
 use super::general::GeneralMiniBlockDecompressor;
+#[cfg(feature = "bitpacking")]
+use super::shifted_bitpacking::ShiftedBitpacking;
 use super::value::{ValueDecompressor, validate_fixed_buffer};
 use crate::buffer::LanceBuffer;
 use crate::compression::{
@@ -17,13 +21,17 @@ use crate::compression::{
     compression_name,
 };
 use crate::data::{
-    AllNullDataBlock, BlockInfo, DataBlock, FixedSizeListBlock, FixedWidthDataBlock,
-    NullableDataBlock,
+    AllNullDataBlock, BlockInfo, DataBlock, DataBlockBuilder, FixedSizeListBlock,
+    FixedWidthDataBlock, NullableDataBlock,
 };
-use crate::format::metadata::{self, compressive_encoding::Compression};
+use crate::encodings::logical::primitive::miniblock::MiniBlockChunk;
+use crate::format::{EncodingUtils, metadata, metadata::compressive_encoding::Compression};
 
 #[cfg(feature = "bitpacking")]
 pub mod bitpacking;
+pub mod miniblock;
+#[cfg(feature = "bitpacking")]
+mod shifted;
 
 #[derive(Debug)]
 pub(super) struct FixedSizeListLayer {
@@ -33,7 +41,7 @@ pub(super) struct FixedSizeListLayer {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct FixedSizeListShape {
+pub struct FixedSizeListShape {
     pub(super) layers: Vec<FixedSizeListLayer>,
 }
 
@@ -66,6 +74,13 @@ impl FixedSizeListShape {
                 _ => return Ok((Self { layers }, leaf)),
             }
         }
+    }
+
+    /// Whether the innermost leaf of `description` is shifted bitpacking, which
+    /// must not be wrapped in an outer `General` row frame.
+    pub(crate) fn has_shifted_bitpacking_leaf(description: &metadata::FixedSizeList) -> bool {
+        Self::parse(description)
+            .is_ok_and(|(_, leaf)| matches!(leaf, Compression::ShiftedBitpacking(_)))
     }
 
     pub(super) fn dimension(&self) -> u64 {
@@ -113,6 +128,126 @@ impl FixedSizeListShape {
     }
 }
 
+/// The physical leaf and the outer-to-inner validity buffers of a list page.
+pub struct FixedSizeListValues<'a> {
+    shape: FixedSizeListShape,
+    validity: Vec<&'a LanceBuffer>,
+    leaf: FixedWidthDataBlock,
+    num_rows: u64,
+    /// Whether every masked leaf item has been cleared to zero for bitpacking.
+    #[cfg(feature = "bitpacking")]
+    is_normalized: bool,
+}
+
+impl<'a> FixedSizeListValues<'a> {
+    pub(crate) fn try_new(data: &'a DataBlock) -> Result<Option<Self>> {
+        let mut shape = FixedSizeListShape::default();
+        let mut validity = Vec::new();
+        let mut child = data;
+        let mut dimension = 1_u64;
+        while let DataBlock::FixedSizeList(list) = child {
+            if list.dimension == 0 {
+                return Ok(None);
+            }
+            dimension = dimension
+                .checked_mul(list.dimension)
+                .ok_or_else(|| Error::invalid_input("FSL dimension product overflows"))?;
+            child = list.child.as_ref();
+            let has_validity = if let DataBlock::Nullable(nullable) = child {
+                validity.push(&nullable.nulls);
+                child = nullable.data.as_ref();
+                true
+            } else {
+                false
+            };
+            shape.layers.push(FixedSizeListLayer {
+                dimension: list.dimension,
+                cumulative_dimension: dimension,
+                has_validity,
+            });
+        }
+        // The regular value encoder handles bools, wide words, and all-null children.
+        let DataBlock::FixedWidth(leaf) = child else {
+            return Ok(None);
+        };
+        if shape.layers.is_empty() || !matches!(leaf.bits_per_value, 8 | 16 | 32 | 64) {
+            return Ok(None);
+        }
+        let num_rows = leaf.num_values / dimension;
+        if num_rows == 0 {
+            return Ok(None);
+        }
+        if !leaf.num_values.is_multiple_of(dimension) {
+            return Err(Error::internal(format!(
+                "FSL leaf count {} does not match row dimension {dimension}",
+                leaf.num_values,
+            )));
+        }
+        Ok(Some(Self {
+            shape,
+            validity,
+            leaf: leaf.clone(),
+            num_rows,
+            #[cfg(feature = "bitpacking")]
+            is_normalized: false,
+        }))
+    }
+
+    pub(crate) fn leaf_block(&self) -> FixedWidthDataBlock {
+        self.leaf.clone()
+    }
+
+    pub(crate) fn leaf_data_len(&self) -> usize {
+        self.leaf.data.len()
+    }
+
+    fn encoding(&self, leaf: metadata::CompressiveEncoding) -> metadata::CompressiveEncoding {
+        self.shape
+            .layers
+            .iter()
+            .rev()
+            .fold(leaf, |encoding, layer| {
+                EncodingUtils::fsl(layer.dimension, layer.has_validity, encoding)
+            })
+    }
+
+    fn validity_bytes(&self, rows: u64) -> impl Iterator<Item = u64> + '_ {
+        self.shape
+            .validity_layers()
+            .map(move |layer| rows.saturating_mul(layer.cumulative_dimension).div_ceil(8))
+    }
+
+    fn compress_validity(&self, chunks: &[MiniBlockChunk]) -> Vec<LanceBuffer> {
+        if self.validity.is_empty() {
+            return Vec::new();
+        }
+        let mut validity: Vec<_> = self
+            .validity
+            .iter()
+            .map(|bitmap| Vec::with_capacity(bitmap.len()))
+            .collect();
+        let mut row_offset = 0;
+        for chunk in chunks {
+            let rows = chunk.num_values(row_offset, self.num_rows);
+            for ((layer, bitmap), output) in self
+                .shape
+                .validity_layers()
+                .zip(&self.validity)
+                .zip(&mut validity)
+            {
+                let dimension = layer.cumulative_dimension;
+                let bitmap = bitmap.bit_slice_le_with_length(
+                    (row_offset * dimension) as usize,
+                    (rows * dimension) as usize,
+                );
+                output.extend_from_slice(&bitmap);
+            }
+            row_offset += rows;
+        }
+        validity.into_iter().map(LanceBuffer::from).collect()
+    }
+}
+
 /// Check a planar list descriptor against the type of its terminal field.
 pub fn validate_fixed_size_list_type(
     encoding: &metadata::CompressiveEncoding,
@@ -157,7 +292,10 @@ pub fn validate_fixed_size_list_type(
                 return Some(bitpacking.uncompressed_bits_per_value);
             }
             Compression::Alp(alp) => return Some(alp.bits_per_value.into()),
-            Compression::ByteStreamSplit(bss) => &bss.values,
+            Compression::ByteStreamSplit(bss) => return Some(bss.bits_per_value),
+            Compression::ShiftedBitpacking(bitpacking) => {
+                return Some(bitpacking.uncompressed_bits_per_value);
+            }
             Compression::Rle(rle) => &rle.values,
             Compression::General(general) => &general.values,
             _ => return None,
@@ -196,6 +334,9 @@ enum MiniBlockLeaf {
     OutOfLine(OutOfLineBitpacking),
     #[cfg(feature = "bitpacking")]
     Inline(InlineBitpacking, u64),
+    /// Valid only directly inside the FSL layers, never inside `General`.
+    #[cfg(feature = "bitpacking")]
+    Shifted(ShiftedBitpacking),
 }
 
 impl MiniBlockLeaf {
@@ -208,9 +349,9 @@ impl MiniBlockLeaf {
             #[cfg(feature = "bitpacking")]
             Compression::InlineBitpacking(description) => {
                 let width = description.uncompressed_bits_per_value;
-                if !matches!(width, 8 | 16 | 32 | 64) || description.values.is_some() {
+                if !matches!(width, 8 | 16 | 32 | 64) {
                     return Err(Error::invalid_input(
-                        "FSL inline bitpacking requires an 8, 16, 32, or 64-bit width and no child encoding",
+                        "FSL inline bitpacking requires an 8, 16, 32, or 64-bit width",
                     ));
                 }
                 Ok(Self::Inline(
@@ -220,6 +361,14 @@ impl MiniBlockLeaf {
             }
             #[cfg(not(feature = "bitpacking"))]
             Compression::InlineBitpacking(_) => Err(Error::not_supported_source(
+                "this runtime was not built with bitpacking support".into(),
+            )),
+            #[cfg(feature = "bitpacking")]
+            Compression::ShiftedBitpacking(description) => Ok(Self::Shifted(
+                ShiftedBitpacking::from_description(description)?,
+            )),
+            #[cfg(not(feature = "bitpacking"))]
+            Compression::ShiftedBitpacking(_) => Err(Error::not_supported_source(
                 "this runtime was not built with bitpacking support".into(),
             )),
             Compression::Flat(_)
@@ -238,6 +387,23 @@ impl MiniBlockLeaf {
                 compression_name(other)
             ))),
         }
+    }
+}
+
+impl MiniBlockLeaf {
+    fn decompress_and_slice(
+        &self,
+        buffers: Vec<LanceBuffer>,
+        num_items: u64,
+        range: Range<u64>,
+    ) -> Result<DataBlock> {
+        let selected = range.end - range.start;
+        let leaf = self.decompress(buffers, num_items)?;
+        let mut builder = DataBlockBuilder::with_capacity_estimate(
+            self.decoded_size_bytes(selected).unwrap_or(64),
+        );
+        builder.append(&leaf, range)?;
+        Ok(builder.finish())
     }
 }
 
@@ -264,6 +430,8 @@ impl MiniBlockDecompressor for MiniBlockLeaf {
             Self::OutOfLine(codec) => num_items.checked_mul(codec.decoded_bits_per_item() / 8),
             #[cfg(feature = "bitpacking")]
             Self::Inline(_, width) => num_items.checked_mul(width / 8),
+            #[cfg(feature = "bitpacking")]
+            Self::Shifted(codec) => num_items.checked_mul(codec.bits_per_value() / 8),
         }
     }
 
@@ -275,11 +443,48 @@ impl MiniBlockDecompressor for MiniBlockLeaf {
             Self::Codec(codec) => codec.decompress(buffers, num_items),
             Self::OutOfLine(codec) => codec.decompress(buffers.into_iter().next(), num_items),
             #[cfg(feature = "bitpacking")]
-            Self::Inline(codec, _) => codec.decompress_fsl_leaf(
+            Self::Inline(_, _) => self.decompress_range(buffers, num_items, 0..num_items),
+            #[cfg(feature = "bitpacking")]
+            Self::Shifted(codec) => {
+                let [packed] = buffers.as_slice() else {
+                    return Err(Error::corrupt_file_named(
+                        "mini-block",
+                        format!(
+                            "FSL shifted bitpacking leaf has {} buffers, expected 1",
+                            buffers.len()
+                        ),
+                    ));
+                };
+                codec
+                    .decompress(packed, num_items)
+                    .map(DataBlock::FixedWidth)
+            }
+        }
+    }
+
+    fn decompress_range(
+        &self,
+        buffers: Vec<LanceBuffer>,
+        num_items: u64,
+        range: Range<u64>,
+    ) -> Result<DataBlock> {
+        let selected = range.end - range.start;
+        match self {
+            Self::Null => Ok(DataBlock::AllNull(AllNullDataBlock {
+                num_values: selected,
+            })),
+            Self::Codec(codec) => codec.decompress_range(buffers, num_items, range),
+            // Neither format can locate an item without unpacking its block.
+            #[cfg(feature = "bitpacking")]
+            Self::Shifted(_) => self.decompress_and_slice(buffers, num_items, range),
+            Self::OutOfLine(_) => self.decompress_and_slice(buffers, num_items, range),
+            #[cfg(feature = "bitpacking")]
+            Self::Inline(codec, _) => codec.decompress_fsl_leaf_range(
                 buffers.into_iter().next().ok_or_else(|| {
                     Error::invalid_input("FSL inline bitpacking requires a leaf buffer")
                 })?,
                 num_items,
+                range,
             ),
         }
     }
@@ -307,6 +512,11 @@ impl FixedSizeListMiniBlockDecompressor {
                 .ok_or_else(|| {
                     Error::invalid_input("General FSL mini-block leaf is missing its values codec")
                 })?;
+            if matches!(values, Compression::ShiftedBitpacking(_)) {
+                return Err(Error::invalid_input(
+                    "Shifted bitpacking cannot be wrapped in General compression",
+                ));
+            }
             let inner = MiniBlockLeaf::try_new(values, strategy)?;
             if inner.num_buffers() == 0 {
                 return Err(Error::invalid_input(
@@ -334,6 +544,47 @@ impl FixedSizeListMiniBlockDecompressor {
             num_validity_buffers,
         })
     }
+
+    fn validate_buffer_count(&self, buffers: &[LanceBuffer]) -> Result<()> {
+        if buffers.len() != self.num_buffers() {
+            return Err(Error::corrupt_file_named(
+                "mini-block",
+                format!(
+                    "FSL chunk has {} value buffers, expected {}",
+                    buffers.len(),
+                    self.num_buffers()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn wrap_leaf(
+        &self,
+        leaf: DataBlock,
+        num_items: u64,
+        validity: Vec<LanceBuffer>,
+    ) -> Result<DataBlock> {
+        match &leaf {
+            DataBlock::FixedWidth(values)
+                if values.num_values == num_items && values.bits_per_value > 0 =>
+            {
+                validate_fixed_buffer(&values.data, num_items, values.bits_per_value)?;
+            }
+            DataBlock::AllNull(_) if matches!(self.leaf, MiniBlockLeaf::Null) => {}
+            other => {
+                return Err(Error::corrupt_file_named(
+                    "mini-block",
+                    format!(
+                        "FSL leaf must decode {num_items} fixed-width items, got {} {} items",
+                        other.num_values(),
+                        other.name()
+                    ),
+                ));
+            }
+        }
+        self.shape.wrap(leaf, validity)
+    }
 }
 
 impl MiniBlockDecompressor for FixedSizeListMiniBlockDecompressor {
@@ -354,16 +605,7 @@ impl MiniBlockDecompressor for FixedSizeListMiniBlockDecompressor {
     }
 
     fn decompress(&self, mut buffers: Vec<LanceBuffer>, num_rows: u64) -> Result<DataBlock> {
-        if buffers.len() != self.num_buffers() {
-            return Err(Error::corrupt_file_named(
-                "mini-block",
-                format!(
-                    "FSL chunk has {} value buffers, expected {}",
-                    buffers.len(),
-                    self.num_buffers()
-                ),
-            ));
-        }
+        self.validate_buffer_count(&buffers)?;
         let num_items = self.shape.leaf_items(num_rows)?;
         for (buffer, layer) in buffers.iter().zip(self.shape.validity_layers()) {
             // The final leaf count was checked above and bounds every layer's count.
@@ -371,25 +613,76 @@ impl MiniBlockDecompressor for FixedSizeListMiniBlockDecompressor {
         }
         let leaf_buffers = buffers.split_off(self.num_validity_buffers);
         let leaf = self.leaf.decompress(leaf_buffers, num_items)?;
-        match &leaf {
-            DataBlock::FixedWidth(values)
-                if values.num_values == num_items && values.bits_per_value > 0 =>
-            {
-                validate_fixed_buffer(&values.data, num_items, values.bits_per_value)?;
-            }
-            DataBlock::AllNull(_) if matches!(self.leaf, MiniBlockLeaf::Null) => {}
-            other => {
-                return Err(Error::corrupt_file_named(
-                    "mini-block",
-                    format!(
-                        "FSL leaf must decode {num_items} fixed-width items, got {} {} items",
-                        other.num_values(),
-                        other.name()
-                    ),
-                ));
-            }
+        self.wrap_leaf(leaf, num_items, buffers)
+    }
+
+    fn decompress_range(
+        &self,
+        buffers: Vec<LanceBuffer>,
+        num_rows: u64,
+        range: Range<u64>,
+    ) -> Result<DataBlock> {
+        if range.start > range.end || range.end > num_rows {
+            return Err(Error::corrupt_file_named(
+                "mini-block",
+                format!("FSL mini-block selection {range:?} exceeds {num_rows} rows"),
+            ));
         }
-        self.shape.wrap(leaf, buffers)
+        if range == (0..num_rows) {
+            return self.decompress(buffers, num_rows);
+        }
+        if self.num_validity_buffers != 0 {
+            let block = self.decompress(buffers, num_rows)?;
+            let mut builder = DataBlockBuilder::with_capacity_estimate(64);
+            builder.append(&block, range)?;
+            return Ok(builder.finish());
+        }
+
+        self.validate_buffer_count(&buffers)?;
+        let num_items = self.shape.leaf_items(num_rows)?;
+        // Both ends are bounded by the checked count of items in the chunk.
+        let items = range.start * self.shape.dimension()..range.end * self.shape.dimension();
+        let selected = items.end - items.start;
+        let leaf = self.leaf.decompress_range(buffers, num_items, items)?;
+        self.wrap_leaf(leaf, selected, Vec::new())
+    }
+}
+
+/// A leaf codec that packs each fixed zipped row as an independent sequence.
+#[derive(Debug)]
+enum ZippedLeaf {
+    OutOfLine(OutOfLineBitpacking),
+    #[cfg(feature = "bitpacking")]
+    Shifted(ShiftedBitpacking),
+}
+
+impl ZippedLeaf {
+    fn packed_row_bytes(&self, items_per_row: u64) -> Result<u64> {
+        match self {
+            Self::OutOfLine(leaf) => leaf.packed_row_bytes(items_per_row),
+            #[cfg(feature = "bitpacking")]
+            Self::Shifted(leaf) => leaf.packed_bytes(items_per_row),
+        }
+    }
+
+    fn decoded_bits_per_item(&self) -> u64 {
+        match self {
+            Self::OutOfLine(leaf) => leaf.decoded_bits_per_item(),
+            #[cfg(feature = "bitpacking")]
+            Self::Shifted(leaf) => leaf.bits_per_value(),
+        }
+    }
+
+    fn decompress_rows<'a>(
+        &self,
+        rows: impl ExactSizeIterator<Item = &'a [u8]>,
+        items_per_row: u64,
+    ) -> Result<FixedWidthDataBlock> {
+        match self {
+            Self::OutOfLine(leaf) => leaf.decompress_rows(rows, items_per_row),
+            #[cfg(feature = "bitpacking")]
+            Self::Shifted(leaf) => leaf.decompress_rows(rows, items_per_row),
+        }
     }
 }
 
@@ -397,7 +690,7 @@ impl MiniBlockDecompressor for FixedSizeListMiniBlockDecompressor {
 #[derive(Debug)]
 struct BitpackedFixedSizeListDecompressor {
     shape: FixedSizeListShape,
-    leaf: OutOfLineBitpacking,
+    leaf: ZippedLeaf,
     validity_bytes_per_row: u64,
     bits_per_row: u64,
 }
@@ -408,7 +701,17 @@ pub fn create_fixed_size_list_per_value_decompressor(
     let (shape, encoding) = FixedSizeListShape::parse(description)?;
     let leaf = match encoding {
         Compression::OutOfLineBitpacking(description) => {
-            OutOfLineBitpacking::from_fsl(description)?
+            ZippedLeaf::OutOfLine(OutOfLineBitpacking::from_fsl(description)?)
+        }
+        #[cfg(feature = "bitpacking")]
+        Compression::ShiftedBitpacking(description) => {
+            ZippedLeaf::Shifted(ShiftedBitpacking::from_description(description)?)
+        }
+        #[cfg(not(feature = "bitpacking"))]
+        Compression::ShiftedBitpacking(_) => {
+            return Err(Error::not_supported_source(
+                "this runtime was not built with bitpacking support".into(),
+            ));
         }
         _ => {
             return Ok(Box::new(ValueDecompressor::from_fsl_shape(
@@ -434,6 +737,14 @@ pub fn create_fixed_size_list_per_value_decompressor(
 }
 
 impl FixedPerValueDecompressor for BitpackedFixedSizeListDecompressor {
+    fn decoded_size_bound(&self, num_rows: u64) -> Option<u64> {
+        self.shape
+            .leaf_items(num_rows)
+            .ok()?
+            .checked_mul(self.leaf.decoded_bits_per_item() / 8)?
+            .checked_add(num_rows.checked_mul(self.validity_bytes_per_row)?)
+    }
+
     fn bits_per_value(&self) -> u64 {
         self.bits_per_row
     }
@@ -487,5 +798,93 @@ impl FixedPerValueDecompressor for BitpackedFixedSizeListDecompressor {
             layer_offset = next_offset;
         }
         self.shape.wrap(DataBlock::FixedWidth(values), validity)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compression::{DefaultDecompressionStrategy, PlanarDecompressionStrategy};
+    use arrow_array::make_array;
+    use arrow_schema::Field;
+    use rstest::rstest;
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct RangeCheckingLeaf {
+        flat: ValueDecompressor,
+        num_items: u64,
+        expected_range: Option<Range<u64>>,
+    }
+
+    impl MiniBlockDecompressor for RangeCheckingLeaf {
+        fn decompress(&self, data: Vec<LanceBuffer>, num_items: u64) -> Result<DataBlock> {
+            assert!(self.expected_range.is_none());
+            assert_eq!(num_items, self.num_items);
+            MiniBlockDecompressor::decompress(&self.flat, data, num_items)
+        }
+
+        fn decompress_range(
+            &self,
+            data: Vec<LanceBuffer>,
+            num_items: u64,
+            range: Range<u64>,
+        ) -> Result<DataBlock> {
+            assert_eq!(self.expected_range.as_ref(), Some(&range));
+            assert_eq!(num_items, self.num_items);
+            self.flat.decompress_range(data, num_items, range)
+        }
+    }
+
+    #[rstest]
+    #[case::single(&[3], false)]
+    #[case::nested(&[3, 5], false)]
+    #[case::child_validity(&[3, 5], true)]
+    fn fsl_miniblock_range_matches_full_slice(
+        #[case] dimensions: &[i32],
+        #[case] has_validity: bool,
+    ) {
+        let rows = 11;
+        let dimension = dimensions.iter().map(|&dim| dim as u64).product::<u64>();
+        let num_items = rows * dimension;
+        let mut encoding = EncodingUtils::flat(32);
+        let mut data_type = DataType::UInt32;
+        for (index, &dimension) in dimensions.iter().enumerate().rev() {
+            let nullable_child = has_validity && index + 1 == dimensions.len();
+            encoding = EncodingUtils::fsl(dimension as u64, nullable_child, encoding);
+            data_type = DataType::FixedSizeList(
+                Arc::new(Field::new("item", data_type, nullable_child)),
+                dimension,
+            );
+        }
+        let Some(Compression::FixedSizeList(description)) = &encoding.compression else {
+            panic!("expected FSL descriptor");
+        };
+        let mut buffers = Vec::new();
+        if has_validity {
+            buffers.push(LanceBuffer::from(vec![
+                0b1011_0101;
+                num_items.div_ceil(8) as usize
+            ]));
+        }
+        buffers.push(LanceBuffer::reinterpret_vec(
+            (0..num_items as u32).collect(),
+        ));
+        let strategy = DefaultDecompressionStrategy::default();
+        let planar = PlanarDecompressionStrategy::new(&strategy);
+        let mut decoder =
+            FixedSizeListMiniBlockDecompressor::try_new(description, &planar).unwrap();
+        let full = decoder.decompress(buffers.clone(), rows).unwrap();
+        let expected = make_array(full.into_arrow(data_type.clone(), true).unwrap());
+        let selected = 5..8;
+        decoder.leaf = MiniBlockLeaf::Codec(Box::new(RangeCheckingLeaf {
+            flat: ValueDecompressor::from_flat(&metadata::Flat { bits_per_value: 32 }),
+            num_items,
+            expected_range: (!has_validity)
+                .then_some(selected.start * dimension..selected.end * dimension),
+        }));
+        let range = decoder.decompress_range(buffers, rows, selected).unwrap();
+        let range = make_array(range.into_arrow(data_type, true).unwrap());
+        assert_eq!(range.to_data(), expected.slice(5, 3).to_data());
     }
 }

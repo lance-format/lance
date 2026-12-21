@@ -130,7 +130,7 @@ impl RabitScanFactory for PlaneScan {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl RabitScan for PlaneScan {
     fn cache_layout(&self) -> RabitCacheLayout {
         RabitCacheLayout::Planes

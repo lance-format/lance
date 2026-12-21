@@ -505,19 +505,13 @@ impl HNSW {
         params.validate()?;
         let total = base_len + insert_len;
         let base_levels = self.max_level() as usize;
-        // Every search descends from the top level. Graphs repaired before the
-        // entry point fix can keep their entry point below it.
-        let base_entry = if self.node_num_levels(self.entry_point()) == base_levels {
-            self.entry_point()
-        } else {
-            (0..base_len as u32)
-                .find(|id| self.node_num_levels(*id) == base_levels)
-                .ok_or_else(|| {
-                    Error::invalid_input(format!(
-                        "HNSW graph has {base_levels} levels but no node on its top level"
-                    ))
-                })?
-        };
+        // Every search descends from the top level.
+        let base_entry = self.top_level_node().ok_or_else(|| {
+            Error::invalid_input(format!(
+                "HNSW graph has {base_levels} levels but no node on its top level, or its \
+                 level offsets do not cover its rows"
+            ))
+        })?;
         let insert_levels: Vec<usize> = sources
             .iter()
             .map(|(graph, id)| inserted[*graph].graph.node_num_levels(*id))
