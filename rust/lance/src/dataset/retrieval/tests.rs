@@ -560,17 +560,35 @@ async fn assigned_scalar_live_rows(#[values(false, true)] stable_row_ids: bool) 
 }
 
 #[rstest]
+#[case::mixed_source(false)]
+#[case::fully_covered(true)]
 #[tokio::test]
-async fn assigned_scalar_omitted_overlapping_contributor(
+async fn assigned_scalar_compaction_coverage(
+    #[case] fully_covered: bool,
     #[values(false, true)] stable_row_ids: bool,
 ) {
-    let pinned = assigned_scalar_fixture(stable_row_ids).await;
+    let pinned = if fully_covered {
+        let mut ds = write_vector_dataset(8, 2, 4, stable_row_ids).await;
+        ds.create_index(
+            &["grp"],
+            IndexType::BTree,
+            Some("grp_idx".into()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+        Arc::new(ds)
+    } else {
+        assigned_scalar_fixture(stable_row_ids).await
+    };
+    assert_eq!(pinned.fragments().len(), 2);
     let mut ds = pinned.as_ref().clone();
     // Drop a matching row before compaction so stable IDs and physical offsets
     // diverge and both the scan and take must exclude the deleted match.
     ds.delete("id = 1").await.unwrap();
-    // The default planner preserves segment boundaries. An explicit scalar
-    // rewrite task creates the overlapping destination contributors we test.
+    // Rewrite both sources together. A segment covering only one source must
+    // not gain coverage of the destination's other, previously unindexed rows.
     let options = CompactionOptions {
         target_rows_per_fragment: 8,
         defer_index_remap: true,
@@ -596,25 +614,38 @@ async fn assigned_scalar_omitted_overlapping_contributor(
     assert_eq!(ds.fragments().len(), 1);
     let scope = ds.fragment_bitmap().as_ref().clone();
     let committed = ds.load_indices_by_name("grp_idx").await.unwrap();
-    assert_eq!(committed.len(), 2);
-    assert!(
-        committed
-            .iter()
-            .all(|index| scope.is_subset(index.fragment_bitmap.as_ref().unwrap()))
-    );
-    let result = evaluate_assigned_scalar_filter(
-        &ds,
-        "grp_idx",
-        &col("grp").eq(lit(1i32)),
-        &scope,
-        &[committed[0].uuid],
-        &[],
-    )
-    .await
-    .unwrap();
-    assert_assigned_unknown(&ds, &scope, &result);
-
+    assert_eq!(committed.len(), if fully_covered { 1 } else { 2 });
     let assigned = committed.iter().map(|index| index.uuid).collect::<Vec<_>>();
+    if !fully_covered {
+        assert!(
+            committed
+                .iter()
+                .all(|index| scope.is_disjoint(index.fragment_bitmap.as_ref().unwrap()))
+        );
+        // Even assigning every source segment cannot prove complete coverage
+        // of a destination that each segment only partially contributed to.
+        for assignment in [&assigned[..1], assigned.as_slice()] {
+            let result = evaluate_assigned_scalar_filter(
+                &ds,
+                "grp_idx",
+                &col("grp").eq(lit(1i32)),
+                &scope,
+                assignment,
+                &[],
+            )
+            .await
+            .unwrap();
+            assert_assigned_unknown(&ds, &scope, &result);
+        }
+        assert!(matches!(
+            evaluate_exact_scalar_filter(&ds, &col("grp").eq(lit(1i32)), Some(&scope), &[])
+                .await
+                .unwrap(),
+            ExactScalarEval::RequiresResidual { .. }
+        ));
+        return;
+    }
+    assert!(scope.is_subset(committed[0].fragment_bitmap.as_ref().unwrap()));
     let (bounds, coverage) = evaluate_assigned_scalar_filter(
         &ds,
         "grp_idx",
