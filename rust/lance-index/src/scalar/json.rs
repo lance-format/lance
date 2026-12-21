@@ -174,6 +174,8 @@ pub struct JsonIndex {
     /// `Unspecified` for an index built before the field existed.
     recorded_target_data_type: i32,
     target_plugin_name: Option<String>,
+    /// The target contains no values whose type would constrain a rebuild.
+    is_target_all_null: bool,
 }
 
 impl JsonIndex {
@@ -183,6 +185,7 @@ impl JsonIndex {
             path,
             recorded_target_data_type: crate::pb::JsonTargetDataType::Unspecified as i32,
             target_plugin_name: None,
+            is_target_all_null: false,
         }
     }
 
@@ -217,8 +220,9 @@ impl JsonIndex {
             .unwrap_or(crate::pb::JsonTargetDataType::Unspecified as i32)
     }
 
-    /// The type the target index was trained on, or `None` when it cannot be
-    /// recovered and a rebuild has to infer it from the data again.
+    /// The type the target index was trained on, or `None` when the target
+    /// contains no non-null values or its type cannot be recovered. In either
+    /// case a rebuild has to infer the type from the data again.
     ///
     /// Prefers the value the details recorded. Indices built before that field
     /// existed record `Unspecified`, and so does a value this build does not
@@ -229,6 +233,9 @@ impl JsonIndex {
     /// here, because a rebuild driven by the result must not silently use the
     /// wrong type.
     fn resolve_target_data_type(&self) -> Result<Option<JsonIndexTargetType>> {
+        if self.is_target_all_null {
+            return Ok(None);
+        }
         if let Some(recorded) = JsonIndexTargetType::from_pb(self.recorded_target_data_type) {
             return Ok(Some(recorded));
         }
@@ -254,6 +261,7 @@ struct JsonIndexState {
     path: String,
     target_data_type: i32,
     target_plugin_name: String,
+    is_target_all_null: bool,
 }
 
 impl JsonIndexState {
@@ -265,6 +273,7 @@ impl JsonIndexState {
         Ok(Self {
             path: index.path.clone(),
             target_data_type: index.recorded_target_data_type,
+            is_target_all_null: index.is_target_all_null,
             target_plugin_name: index
                 .target_plugin_name
                 .clone()
@@ -278,6 +287,7 @@ impl JsonIndexState {
             path: self.path.clone(),
             recorded_target_data_type: self.target_data_type,
             target_plugin_name: Some(self.target_plugin_name.clone()),
+            is_target_all_null: self.is_target_all_null,
         })
     }
 }
@@ -481,9 +491,15 @@ impl ScalarIndex for JsonIndex {
     fn update_criteria(&self) -> UpdateCriteria {
         let target_criteria = self.target_index.update_criteria();
         UpdateCriteria {
-            requires_old_data: target_criteria.requires_old_data,
+            // Retrain the target instead of merging new keys into its fallback
+            // schema. Rescanning also preserves the old rows' null entries.
+            requires_old_data: target_criteria.requires_old_data || self.is_target_all_null,
             data_criteria: json_scan_criteria(&target_criteria.data_criteria),
         }
+    }
+
+    async fn is_all_null(&self) -> Result<bool> {
+        Ok(self.is_target_all_null)
     }
 
     fn derive_index_params(&self) -> Result<ScalarIndexParams> {
@@ -2107,6 +2123,13 @@ impl ScalarIndexPlugin for JsonIndexPlugin {
         let target_plugin_name = target_plugin.name().to_string();
         let mut index = JsonIndex::new(target_index, json_details.path)
             .with_target_data_type(json_details.target_data_type);
+        // Unknown recorded types must survive maintenance unchanged. Only a
+        // supported scalar type (or legacy unspecified type) can be inferred again.
+        if let Ok(target_type) = JsonTargetDataType::try_from(json_details.target_data_type)
+            && target_type != JsonTargetDataType::LargeBinary
+        {
+            index.is_target_all_null = index.target_index.is_all_null().await?;
+        }
         index.target_plugin_name = Some(target_plugin_name);
         Ok(Arc::new(index))
     }
@@ -4198,24 +4221,22 @@ mod tests {
 
     /// A variant added after this build must survive a compaction this build
     /// performs, rather than being erased on the way through.
+    #[rstest]
+    #[case::with_values(r#"{"v": 1}"#)]
+    #[case::all_null(r#"{"v": null}"#)]
     #[tokio::test]
     #[serial_test::serial(LANCE_DF_SPILL_POOL)]
-    async fn test_json_unknown_target_data_type_survives_remap() {
+    async fn test_json_unknown_target_data_type_survives_remap(#[case] doc: &str) {
         const FUTURE_VARIANT: i32 = 99;
 
         let (store, _tmpdir) = local_json_index_store();
-        let details = train_json_index(
-            store.clone(),
-            "btree",
-            TrainingOrdering::None,
-            "v",
-            &[r#"{"v": 1}"#],
-        )
-        .await
-        .index_details;
+        let details = train_json_index(store.clone(), "btree", TrainingOrdering::None, "v", &[doc])
+            .await
+            .index_details;
         let future_details = details_with_target_data_type(&details, FUTURE_VARIANT);
 
         let index = load_json_index(store, &future_details).await;
+        assert!(!index.update_criteria().requires_old_data);
         let (dest_store, _dest_dir) = local_json_index_store();
         let remapped = index
             .remap(&RowAddrRemap::empty(), dest_store.as_ref())

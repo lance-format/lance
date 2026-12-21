@@ -2987,6 +2987,10 @@ impl ScalarIndex for BTreeIndex {
     fn training_data_type(&self) -> Option<DataType> {
         Some(self.data_type.clone())
     }
+
+    async fn is_all_null(&self) -> Result<bool> {
+        Ok(self.page_lookup.search_start == self.page_lookup.batch.num_rows())
+    }
 }
 
 struct BatchStats {
