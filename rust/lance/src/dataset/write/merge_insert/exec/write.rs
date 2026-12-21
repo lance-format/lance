@@ -33,7 +33,9 @@ use lance_table_runtime::write::{DeletionWriteOptions, write_deletions};
 
 use super::WriteInputLayout;
 use super::add_source_skipped_duplicates;
-use super::ledger::{ControlColumnIndices, MergeLedger, RowSelection, SharedLedger, lock_ledger};
+use super::ledger::{
+    ControlColumnIndices, LedgerOutcome, MergeLedger, RowSelection, SharedLedger, lock_ledger,
+};
 use crate::dataset::blob::BlobPayloadInventory;
 use crate::dataset::rowids::place_carried_row_lineage;
 use crate::dataset::write::merge_insert::inserted_rows::KeyExistenceFilter;
@@ -1011,18 +1013,15 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             } else {
                 (Vec::new(), groups.into_iter().next().unwrap_or_default())
             };
-            let lineage_result: lance_core::Result<()> = async {
-                let (row_ids, created_at) = {
-                    let ledger = ledger.lock().map_err(|e| {
-                        Error::internal(format!("Failed to lock merge ledger: {e}"))
-                    })?;
-                    let captured = ledger.captured_row_ids();
-                    (
-                        captured.row_id_sequence().cloned(),
-                        captured.created_at_sequence().cloned(),
-                    )
-                };
-                if let Some(row_ids) = row_ids {
+            let ledger_result: lance_core::Result<LedgerOutcome> = async {
+                let ledger = Arc::into_inner(ledger)
+                    .ok_or_else(|| {
+                        Error::internal("Merge ledger is still shared after the write completed")
+                    })?
+                    .into_inner()
+                    .map_err(|e| Error::internal(format!("Failed to take merge ledger: {e}")))?;
+                let captured = ledger.captured_row_ids();
+                if let Some(row_ids) = captured.row_id_sequence() {
                     let target = if separate_streams {
                         &mut updated_fragments[..]
                     } else {
@@ -1031,30 +1030,33 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                     Self::place_updated_lineage(
                         &dataset,
                         target,
-                        &row_ids,
-                        created_at.as_ref(),
+                        row_ids,
+                        captured.created_at_sequence(),
                         spill_budget,
                     )
                     .await?;
                 }
-                Ok(())
+                Ok(ledger.finish())
             }
             .await;
-            if let Err(error) = lineage_result {
-                let all_fragments: Vec<Fragment> = updated_fragments
-                    .into_iter()
-                    .chain(inserted_fragments)
-                    .collect();
-                Self::cleanup_failed_write(
-                    &dataset,
-                    cleanup_bases.as_deref(),
-                    &all_fragments,
-                    &created_blob_payloads,
-                    pending_data_uploads.as_ref(),
-                )
-                .await;
-                return Err(error.into());
-            }
+            let outcome = match ledger_result {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    let all_fragments: Vec<Fragment> = updated_fragments
+                        .into_iter()
+                        .chain(inserted_fragments)
+                        .collect();
+                    Self::cleanup_failed_write(
+                        &dataset,
+                        cleanup_bases.as_deref(),
+                        &all_fragments,
+                        &created_blob_payloads,
+                        pending_data_uploads.as_ref(),
+                    )
+                    .await;
+                    return Err(error.into());
+                }
+            };
 
             // Step 2.5: Calculate write metrics from new fragments
             let (updated_bytes, updated_files) = Self::calculate_write_metrics(&updated_fragments);
@@ -1064,17 +1066,6 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             let total_files_written = updated_files + inserted_files;
 
             // Step 3: Apply deletions to existing fragments
-            let outcome = Arc::into_inner(ledger)
-                .ok_or_else(|| {
-                    DataFusionError::Internal(
-                        "Merge ledger is still shared after the write completed".to_string(),
-                    )
-                })?
-                .into_inner()
-                .map_err(|e| {
-                    DataFusionError::Internal(format!("Failed to take merge ledger: {e}"))
-                })?
-                .finish();
             let delete_row_addrs_clone = outcome.removed_row_addrs;
             let inserted_rows_filter = outcome
                 .inserted_rows_filter
