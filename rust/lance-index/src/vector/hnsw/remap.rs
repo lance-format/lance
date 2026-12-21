@@ -897,7 +897,10 @@ mod tests {
     use crate::vector::v3::subindex::IvfSubIndex;
 
     const DIM: usize = 16;
-    const TOTAL: usize = 2000;
+    /// Large enough that a repaired graph's recall is measurably below a broken one's.
+    const RECALL_TOTAL: usize = 2000;
+    /// Large enough for a few upper levels; the structural tests need no more.
+    const TOTAL: usize = 512;
     const K: usize = 10;
 
     fn build(total: usize) -> (FixedSizeListArray, HNSW) {
@@ -981,15 +984,15 @@ mod tests {
     /// because this graph is small; a broken reconnection misses by much more.
     #[test]
     fn test_repair_recall_stays_with_rebuild() {
-        let (vectors, hnsw) = build(TOTAL);
+        let (vectors, hnsw) = build(RECALL_TOTAL);
         let batch = hnsw.to_batch().unwrap();
         let params = metadata(&batch).params;
         let queries = generate_random_array_with_seed::<Float32Type>(20 * DIM, [9; 32]);
         let queries = FixedSizeListArray::try_new_from_values(queries, DIM as i32).unwrap();
         for remove_every in [100, 10, 2] {
-            let mut new_ids = Vec::with_capacity(TOTAL);
+            let mut new_ids = Vec::with_capacity(RECALL_TOTAL);
             let mut kept_idx = Vec::new();
-            for old_id in 0..TOTAL {
+            for old_id in 0..RECALL_TOTAL {
                 if old_id % remove_every == 0 {
                     new_ids.push(None);
                 } else {

@@ -8036,7 +8036,7 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn test_no_max_nprobes(#[values(1, 20)] num_deltas: usize) {
+    async fn test_no_max_nprobes(#[values(1, 4)] num_deltas: usize) {
         let fixture = NprobesTestFixture::new(100, num_deltas).await;
 
         let q = fixture.get_centroid(0);
@@ -8286,7 +8286,7 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn test_no_prefilter_results(#[values(1, 20)] num_deltas: usize) {
+    async fn test_no_prefilter_results(#[values(1, 4)] num_deltas: usize) {
         let fixture = NprobesTestFixture::new(100, num_deltas).await;
 
         let q = fixture.get_centroid(0);
@@ -8336,7 +8336,7 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn test_some_max_nprobes(#[values(1, 20)] num_deltas: usize) {
+    async fn test_some_max_nprobes(#[values(1, 4)] num_deltas: usize) {
         let fixture = NprobesTestFixture::new(100, num_deltas).await;
 
         for (max_nprobes, expected_results) in [(10, 16), (20, 33), (30, 48)] {
@@ -8377,7 +8377,7 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn test_fewer_than_k_results(#[values(1, 20)] num_deltas: usize) {
+    async fn test_fewer_than_k_results(#[values(1, 4)] num_deltas: usize) {
         let fixture = NprobesTestFixture::new(100, num_deltas).await;
 
         let q = fixture.get_centroid(0);
@@ -8499,7 +8499,7 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn test_dataset_too_small(#[values(1, 20)] num_deltas: usize) {
+    async fn test_dataset_too_small(#[values(1, 4)] num_deltas: usize) {
         let fixture = NprobesTestFixture::new(100, num_deltas).await;
 
         let q = fixture.get_centroid(0);

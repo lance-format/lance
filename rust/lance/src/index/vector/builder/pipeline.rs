@@ -1563,35 +1563,53 @@ pub(super) async fn load_partition_graphs<S: IvfSubIndex + 'static, Q: Quantizat
         let old_data_filter = source.old_data_filter().await?;
         let storage = existing_index.load_partition_storage(part_id, None).await?;
         let storage_row_ids = UInt64Array::from_iter_values(storage.row_ids().copied());
-        // A stable-row-id update keeps the row id but supersedes the vector,
-        // so the filter's rows must not claim the current copy's position.
         let owned = old_data_filter.map(|filter| filter.filter_row_ids(&storage_row_ids));
-        let row_id_at = |position: usize| {
-            let row_id = storage_row_ids.value(position);
-            (owned.as_ref().is_none_or(|owned| owned.value(position))
-                && !reassign_ids.contains(row_id))
-            .then_some(row_id)
-        };
-        // Deferred compaction drops deleted rows while the storage loads,
-        // but graph nodes keep addressing the stored rows by position.
-        let row_ids = match existing_index
+        let node_positions = existing_index
             .dropped_row_positions(part_id, storage.len(), None)
-            .await?
-        {
-            Some(positions) => positions
-                .iter()
-                .map(|position| position.and_then(|position| row_id_at(position as usize)))
-                .collect(),
-            None => (0..storage_row_ids.len()).map(row_id_at).collect(),
-        };
+            .await?;
         graphs.push(OldPartitionGraph {
-            row_ids,
+            row_ids: old_graph_row_ids(
+                &storage_row_ids,
+                owned.as_ref(),
+                node_positions.as_deref(),
+                reassign_ids,
+            ),
             graph: existing_index
                 .read_sub_index_batch(part_id, None, None)
                 .await?,
         });
     }
     Ok(graphs)
+}
+
+/// The row id each node of an old partition graph keeps, or `None` for a node
+/// the merge must treat as deleted.
+///
+/// Node `i` addresses storage position `node_positions[i]`, or position `i`
+/// when no rows were dropped: deferred compaction drops deleted rows while the
+/// storage loads, but graph nodes keep addressing the stored rows by position.
+/// A stable-row-id update keeps the row id but supersedes the vector, so a row
+/// the old index no longer `owned` must not claim the current copy's position.
+/// Nor may a row in `reassign_ids`: a reindexed multivector row can bring a
+/// different vector into this partition under the same row id.
+pub(super) fn old_graph_row_ids(
+    storage_row_ids: &UInt64Array,
+    owned: Option<&BooleanArray>,
+    node_positions: Option<&[Option<u32>]>,
+    reassign_ids: &RoaringTreemap,
+) -> Vec<Option<u64>> {
+    let row_id_at = |position: usize| {
+        let row_id = storage_row_ids.value(position);
+        (owned.is_none_or(|owned| owned.value(position)) && !reassign_ids.contains(row_id))
+            .then_some(row_id)
+    };
+    match node_positions {
+        Some(positions) => positions
+            .iter()
+            .map(|position| position.and_then(|position| row_id_at(position as usize)))
+            .collect(),
+        None => (0..storage_row_ids.len()).map(row_id_at).collect(),
+    }
 }
 
 /// Build a partition holding the rows of `batches` from its `old_graphs`.
