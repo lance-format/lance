@@ -445,6 +445,26 @@ def _needs_substrait_placeholder(t: pa.DataType, nested: bool = False) -> bool:
     return False
 
 
+def _widen_for_substrait(t: pa.DataType) -> pa.DataType:
+    """Return the type to bind a column of type *t* as when PyArrow would
+    otherwise cast the column to compare it with a literal.
+
+    The result holds every value of *t*, except for ``uint64`` values above the
+    ``int64`` range. That only limits which literals PyArrow accepts, because
+    Lance evaluates the filter with the stored column types.
+    """
+    if pa.types.is_integer(t):
+        return pa.int64()
+    if pa.types.is_float32(t):
+        return pa.float64()
+    if pa.types.is_fixed_size_binary(t):
+        return pa.binary()
+    if pa.types.is_struct(t):
+        fields = [t.field(i) for i in range(t.num_fields)]
+        return pa.struct([f.with_type(_widen_for_substrait(f.type)) for f in fields])
+    return t
+
+
 def _serialize_expression(
     expression: pa.compute.Expression, schema: pa.Schema
 ) -> bytes:
@@ -462,7 +482,23 @@ def _serialize_expression(
             for i, field in enumerate(schema)
         ]
     )
-    serialized = serialize_expressions([expression], ["my_filter"], scalar_schema)
+    try:
+        serialized = serialize_expressions([expression], ["my_filter"], scalar_schema)
+    except pa.ArrowInvalid as err:
+        # Comparing a column with a literal of a wider type, such as a uint8
+        # column with a Python int, makes PyArrow cast the column, and its
+        # Substrait serializer rejects that cast. Bind such columns as the wider
+        # type so no cast is needed.
+        wide_schema = pa.schema(
+            [
+                field.with_type(_widen_for_substrait(field.type))
+                for field in scalar_schema
+            ]
+        )
+        try:
+            serialized = serialize_expressions([expression], ["my_filter"], wide_schema)
+        except pa.ArrowInvalid:
+            raise err
     if isinstance(serialized, memoryview):
         return serialized.tobytes()
     try:
