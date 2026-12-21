@@ -4,6 +4,7 @@
 //! Replaces a hash join against a Lance table with index lookups when the join
 //! reads nothing from the table but its keys and row locators.
 
+use std::any::Any;
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -137,13 +138,13 @@ fn uncovered_fragments(dataset: &Dataset, key: &LookupIndex) -> Vec<Fragment> {
         .collect()
 }
 
-/// The table scan and key column of `join` when the index join can rewrite
+/// The target provider and key column of `join` when the index join can rewrite
 /// it: an inner or right equi-join on one plain column, with no join filter,
 /// nulls never equal, and an unfiltered, unlimited Lance table scan on the
 /// left. A composite key would need every column looked up and the matches
 /// intersected, and a low-cardinality column then matches most of the table
 /// per key, so composite keys are not index joined.
-fn index_join_shape(join: &Join) -> Option<(&TableScan, &Column)> {
+fn index_join_shape(join: &Join) -> Option<(Arc<LanceTableProvider>, &Column)> {
     if !matches!(join.join_type, JoinType::Inner | JoinType::Right)
         || join.filter.is_some()
         || join.null_equality != NullEquality::NullEqualsNothing
@@ -151,30 +152,24 @@ fn index_join_shape(join: &Join) -> Option<(&TableScan, &Column)> {
     {
         return None;
     }
-    let scan = lance_table_scan(&join.left)?;
+    let scan = table_scan(&join.left)?;
     if !scan.filters.is_empty() || scan.fetch.is_some() {
         return None;
     }
     let [(Expr::Column(target_key), Expr::Column(_))] = join.on.as_slice() else {
         return None;
     };
-    Some((scan, target_key))
+    let provider: Arc<dyn Any + Send + Sync> = source_as_provider(&scan.source).ok()?;
+    Some((provider.downcast::<LanceTableProvider>().ok()?, target_key))
 }
 
-/// The Lance table scan `plan` reads, looking through aliases.
-fn lance_table_scan(plan: &LogicalPlan) -> Option<&TableScan> {
+/// The table scan `plan` reads, looking through aliases.
+fn table_scan(plan: &LogicalPlan) -> Option<&TableScan> {
     match plan {
-        LogicalPlan::SubqueryAlias(alias) => lance_table_scan(&alias.input),
-        LogicalPlan::TableScan(scan) => lance_dataset(scan).is_some().then_some(scan),
+        LogicalPlan::SubqueryAlias(alias) => table_scan(&alias.input),
+        LogicalPlan::TableScan(scan) => Some(scan),
         _ => None,
     }
-}
-
-fn lance_dataset(scan: &TableScan) -> Option<Arc<Dataset>> {
-    let provider = source_as_provider(&scan.source).ok()?;
-    provider
-        .downcast_ref::<LanceTableProvider>()
-        .map(LanceTableProvider::dataset)
 }
 
 /// Whether `a` and `b` are the same version of the same table.
@@ -207,14 +202,14 @@ impl IndexJoinRule {
     }
 
     fn plan(&self, join: &Join) -> Option<IndexJoinNode> {
-        let (scan, target_key) = index_join_shape(join)?;
+        let (provider, target_key) = index_join_shape(join)?;
         let [(_, Expr::Column(input_key))] = join.on.as_slice() else {
             return None;
         };
         if target_key.name != self.key.column {
             return None;
         }
-        let dataset = lance_dataset(scan)?;
+        let dataset = provider.dataset();
         if !same_dataset(&dataset, &self.dataset) {
             return None;
         }
@@ -255,7 +250,7 @@ impl IndexJoinRule {
         )?;
 
         let spec = IndexJoinSpec {
-            dataset,
+            provider,
             join_type: join.join_type,
             key,
             output_columns,
@@ -486,12 +481,13 @@ mod tests {
         // to it and the row locators.
         let dataset = Arc::new(dataset);
         let ctx = SessionContext::new();
+        let provider = Arc::new(
+            LanceTableProvider::new(dataset.clone(), true, true)
+                .with_batch_size(8)
+                .with_io_buffer_size(1024 * 1024),
+        );
         let target = ctx
-            .read_table(Arc::new(LanceTableProvider::new(
-                dataset.clone(),
-                true,
-                true,
-            )))
+            .read_table(provider.clone())
             .unwrap()
             .alias("target")
             .unwrap();
@@ -525,6 +521,17 @@ mod tests {
         let optimized = state.optimize(&plan).unwrap();
         let display = optimized.display_indent().to_string();
         assert_eq!(display.contains("IndexJoin"), index_join, "{display}");
+        if index_join {
+            let LogicalPlan::Extension(extension) = &optimized else {
+                panic!("expected an index join, got {display}");
+            };
+            let node = extension
+                .node
+                .as_any()
+                .downcast_ref::<IndexJoinNode>()
+                .unwrap();
+            assert!(Arc::ptr_eq(&node.spec.provider, &provider));
+        }
 
         let plan =
             DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(IndexJoinPlanner)])

@@ -47,8 +47,10 @@ use tokio::sync::mpsc::Sender;
 use super::scalar_index::DistinctRowAddrs;
 use super::utils::IndexMetrics;
 use crate::Dataset;
+use crate::datafusion::LanceTableProvider;
 use crate::datafusion::lookup_index::LookupIndex;
 use crate::dataset::fragment::FileFragment;
+use crate::dataset::scanner::Scanner;
 use crate::dataset::write::merge_insert::analysis::AnalysisScope;
 use crate::index::prefilter::DatasetPreFilter;
 
@@ -66,7 +68,8 @@ pub const INDEX_SEGMENTS_METRIC: &str = "index_segments";
 /// a lookup index.
 #[derive(Debug)]
 pub struct IndexJoinSpec {
-    pub dataset: Arc<Dataset>,
+    /// Keep the original target scan's batch and I/O limits for the uncovered scan.
+    pub provider: Arc<LanceTableProvider>,
     /// [`JoinType::Inner`] or [`JoinType::Right`], with the table on the left.
     pub join_type: JoinType,
     /// The index on the table's join column.
@@ -94,6 +97,26 @@ pub enum TargetColumn {
 impl IndexJoinSpec {
     fn has_uncovered_rows(&self) -> bool {
         !self.uncovered_fragments.is_empty() || !self.key.stale_rows.is_empty()
+    }
+
+    fn uncovered_scanner(&self) -> Result<Scanner> {
+        let mut scanner = self.provider.dataset_scanner();
+        if self.key.stale_rows.is_empty() {
+            scanner.with_fragments(self.uncovered_fragments.clone());
+        } else {
+            // Read only the stale rows of covered fragments, as the legacy
+            // indexed path does.
+            let mut rows = stale_row_addrs(self);
+            for fragment in &self.uncovered_fragments {
+                rows.insert_fragment(fragment.id as u32);
+            }
+            scanner.with_physical_row_addr_prefilter(rows);
+        }
+        scanner
+            .project(&[&self.key.column])?
+            .with_row_id()
+            .with_row_address();
+        Ok(scanner)
     }
 }
 
@@ -247,7 +270,7 @@ impl ExecutionPlan for IndexJoinExec {
             schema: self.schema.clone(),
             batch_size,
             index_metrics: IndexMetrics::new(&self.metrics, partition)
-                .with_read_budget(&self.spec.dataset.session, &context),
+                .with_read_budget(&self.spec.provider.dataset().session, &context),
             mapped_rows: MetricBuilder::new(&self.metrics).counter(MAPPED_ROWS_METRIC, partition),
             join_time: MetricBuilder::new(&self.metrics).subset_time("join_time", partition),
             send_wait: Time::new(),
@@ -598,7 +621,7 @@ impl Prepared {
         memory_pool: &Arc<dyn MemoryPool>,
         analysis: Option<Arc<AnalysisScope>>,
     ) -> DFResult<Self> {
-        let fragments = FragmentStates::new(spec.dataset.clone());
+        let fragments = FragmentStates::new(spec.provider.dataset());
         let lookup_filter = if spec.key.index.results_are_row_addresses() {
             LookupFilter::RowAddrs(AddressFilter::new(&fragments, spec.key.clone()))
         } else {
@@ -623,7 +646,7 @@ impl Prepared {
     }
 
     async fn row_id_mask(spec: &IndexJoinSpec) -> Result<Option<Arc<RowAddrMask>>> {
-        let dataset = spec.dataset.clone();
+        let dataset = spec.provider.dataset();
         let deletion_mask = match DatasetPreFilter::create_restricted_deletion_mask(
             dataset.clone(),
             spec.key.coverage.clone(),
@@ -663,7 +686,7 @@ impl UncoveredRows {
         memory_pool: &Arc<dyn MemoryPool>,
         analysis: Option<Arc<AnalysisScope>>,
     ) -> Result<Self> {
-        let dataset = &spec.dataset;
+        let dataset = spec.provider.dataset();
         let column = &spec.key.column;
         let field = dataset.schema().field(column).ok_or_else(|| {
             lance_core::Error::internal(format!(
@@ -672,19 +695,7 @@ impl UncoveredRows {
         })?;
         let converter = RowConverter::new(vec![SortField::new(field.data_type())])?;
 
-        let mut scanner = dataset.scan();
-        if spec.key.stale_rows.is_empty() {
-            scanner.with_fragments(spec.uncovered_fragments.clone());
-        } else {
-            // Read only the stale rows of covered fragments, as the legacy
-            // indexed path does.
-            let mut rows = stale_row_addrs(spec);
-            for fragment in &spec.uncovered_fragments {
-                rows.insert_fragment(fragment.id as u32);
-            }
-            scanner.with_physical_row_addr_prefilter(rows);
-        }
-        scanner.project(&[column])?.with_row_id().with_row_address();
+        let mut scanner = spec.uncovered_scanner()?;
         if let Some(scope) = analysis {
             scanner.scan_stats_callback(Arc::new(move |summary| {
                 scope.record_uncovered_reads(summary)
@@ -1225,6 +1236,7 @@ mod tests {
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::prelude::{SessionConfig, SessionContext};
 
+    use crate::dataset::scanner::test_dataset::find_filtered_read;
     use crate::index::DatasetIndexExt;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 
@@ -1331,7 +1343,7 @@ mod tests {
             dataset.delete(predicate).await.unwrap();
         }
         let spec = Arc::new(IndexJoinSpec {
-            dataset: Arc::new(dataset),
+            provider: Arc::new(LanceTableProvider::new(Arc::new(dataset), true, true)),
             key,
             join_type,
             output_columns: vec![TargetColumn::Key, TargetColumn::RowAddr],
@@ -1388,6 +1400,57 @@ mod tests {
         assert_eq!(ranges.iter().map(Range::len).sum::<usize>(), 8192);
     }
 
+    #[rstest::rstest]
+    #[case::unindexed_fragment(false)]
+    #[case::unindexed_fragment_and_stale_row(true)]
+    #[tokio::test]
+    async fn test_uncovered_scan_preserves_target_budget(#[case] with_stale_row: bool) {
+        let mut dataset = lance_datagen::gen_batch()
+            .col("id", array::step::<Int64Type>())
+            .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(10))
+            .await
+            .unwrap();
+        let mut stale_rows = HashMap::new();
+        if with_stale_row {
+            stale_rows.insert(0, RoaringBitmap::from_iter([3]));
+        }
+        let key = lookup_index(&mut dataset, RoaringBitmap::from_iter([0]), stale_rows).await;
+        let spec = IndexJoinSpec {
+            key,
+            join_type: JoinType::Inner,
+            output_columns: vec![],
+            uncovered_fragments: vec![dataset.fragments()[1].clone()],
+            uncovered_rows: 10 + u64::from(with_stale_row),
+            provider: Arc::new(
+                LanceTableProvider::new(Arc::new(dataset), true, true)
+                    .with_batch_size(4)
+                    .with_batch_size_bytes(4096)
+                    .with_io_buffer_size(1024 * 1024),
+            ),
+        };
+        let scanner = spec.uncovered_scanner().unwrap();
+        let plan = scanner.create_plan().await.unwrap();
+        let options = find_filtered_read(plan.as_ref()).unwrap().options();
+        assert_eq!(options.batch_size, Some(4));
+        assert_eq!(
+            options
+                .file_reader_options
+                .as_ref()
+                .unwrap()
+                .batch_size_bytes,
+            Some(4096)
+        );
+        assert_eq!(options.io_buffer_size_bytes, Some(1024 * 1024));
+
+        let ctx = SessionContext::new().task_ctx();
+        let rows = UncoveredRows::load(&spec, ctx.memory_pool(), None)
+            .await
+            .unwrap();
+        assert_eq!(rows.row_addrs.len() as u64, spec.uncovered_rows);
+        assert_eq!(rows.row_addrs.contains(&addr(0, 3)), with_stale_row);
+        assert!(rows.keys.iter().all(|batch| batch.num_rows() <= 4));
+    }
+
     #[tokio::test]
     async fn test_analysis_reserves_only_distinct_index_hits() {
         let mut dataset = lance_datagen::gen_batch()
@@ -1415,7 +1478,7 @@ mod tests {
             output_columns: vec![],
             uncovered_fragments: vec![dataset.fragments()[1].clone()],
             uncovered_rows: 10,
-            dataset: Arc::new(dataset),
+            provider: Arc::new(LanceTableProvider::new(Arc::new(dataset), true, true)),
         });
         let batch = arrow_array::record_batch!(("id", Int64, vec![1; 1024])).unwrap();
         let tail = arrow_array::record_batch!(("id", Int64, [1, 2, 11, 12])).unwrap();
