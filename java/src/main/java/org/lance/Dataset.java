@@ -194,16 +194,17 @@ public class Dataset implements Closeable {
   @Deprecated
   public static Dataset create(
       BufferAllocator allocator, String path, Schema schema, WriteParams params) {
-    return create(allocator, path, schema, params, null, null, false);
+    return create(allocator, path, schema, params, null, null, false, false);
   }
 
   /**
    * Creates an empty dataset with optional namespace client support for managed versioning and
    * credential refresh.
    *
-   * <p>When namespaceClient and tableId are provided, the Rust side creates a storage options
-   * provider for credential refresh. When namespaceClientManagedVersioning is true, the commit
-   * handler uses the namespace client's create_table_version method for version tracking.
+   * <p>When namespaceClient and tableId are provided and enableNamespaceStorageOptions is true, the
+   * Rust side creates a storage options provider for credential refresh. When
+   * namespaceClientManagedVersioning is true, the commit handler uses the namespace client's
+   * create_table_version method for version tracking.
    *
    * @param allocator the buffer allocator
    * @param path dataset uri
@@ -214,6 +215,8 @@ public class Dataset implements Closeable {
    * @param tableId optional table identifier within the namespace client (can be null)
    * @param namespaceClientManagedVersioning whether namespace manages versioning (commits go
    *     through namespace API)
+   * @param enableNamespaceStorageOptions whether to install a storage options provider backed by
+   *     the namespace client
    * @return Dataset
    */
   static Dataset create(
@@ -223,7 +226,8 @@ public class Dataset implements Closeable {
       WriteParams params,
       LanceNamespace namespaceClient,
       List<String> tableId,
-      boolean namespaceClientManagedVersioning) {
+      boolean namespaceClientManagedVersioning,
+      boolean enableNamespaceStorageOptions) {
     Preconditions.checkNotNull(allocator);
     Preconditions.checkNotNull(path);
     Preconditions.checkNotNull(schema);
@@ -250,7 +254,8 @@ public class Dataset implements Closeable {
               params.getFileWriteOptions(),
               namespaceClient,
               tableId,
-              namespaceClientManagedVersioning);
+              namespaceClientManagedVersioning,
+              enableNamespaceStorageOptions);
       dataset.allocator = allocator;
       return dataset;
     }
@@ -269,7 +274,7 @@ public class Dataset implements Closeable {
   @Deprecated
   public static Dataset create(
       BufferAllocator allocator, ArrowArrayStream stream, String path, WriteParams params) {
-    return create(allocator, stream, path, params, null, null, false);
+    return create(allocator, stream, path, params, null, null, false, false);
   }
 
   private static native Dataset createWithFfiSchema(
@@ -292,7 +297,8 @@ public class Dataset implements Closeable {
       FileWriteOptions fileWriteOptions,
       LanceNamespace namespaceClient,
       List<String> tableId,
-      boolean namespaceClientManagedVersioning);
+      boolean namespaceClientManagedVersioning,
+      boolean enableNamespaceStorageOptions);
 
   /**
    * Creates a dataset from an FFI arrow stream.
@@ -314,6 +320,10 @@ public class Dataset implements Closeable {
    * @param namespaceClient optional namespace client for managed versioning and credential refresh
    *     (can be null)
    * @param tableId optional table identifier within the namespace client (can be null)
+   * @param namespaceClientManagedVersioning whether namespace manages versioning (commits go
+   *     through namespace API)
+   * @param enableNamespaceStorageOptions whether to install a storage options provider backed by
+   *     the namespace client
    * @return Dataset
    */
   private static native Dataset createWithFfiStream(
@@ -336,15 +346,16 @@ public class Dataset implements Closeable {
       FileWriteOptions fileWriteOptions,
       LanceNamespace namespaceClient,
       List<String> tableId,
-      boolean namespaceClientManagedVersioning);
+      boolean namespaceClientManagedVersioning,
+      boolean enableNamespaceStorageOptions);
 
   /**
    * Creates a dataset with optional namespace client support for managed versioning.
    *
-   * <p>When namespaceClient and tableId are provided, the Rust side will automatically create a
-   * storage options provider for credential refresh. When namespaceClientManagedVersioning is true,
-   * the commit handler will use the namespace client's create_table_version method for version
-   * tracking.
+   * <p>When namespaceClient and tableId are provided and enableNamespaceStorageOptions is true, the
+   * Rust side will automatically create a storage options provider for credential refresh. When
+   * namespaceClientManagedVersioning is true, the commit handler will use the namespace client's
+   * create_table_version method for version tracking.
    *
    * @param allocator buffer allocator
    * @param stream arrow stream
@@ -355,6 +366,8 @@ public class Dataset implements Closeable {
    * @param tableId optional table identifier within the namespace client (can be null)
    * @param namespaceClientManagedVersioning whether namespace manages versioning (commits go
    *     through namespace API)
+   * @param enableNamespaceStorageOptions whether to install a storage options provider backed by
+   *     the namespace client
    * @return Dataset
    */
   static Dataset create(
@@ -364,7 +377,8 @@ public class Dataset implements Closeable {
       WriteParams params,
       LanceNamespace namespaceClient,
       List<String> tableId,
-      boolean namespaceClientManagedVersioning) {
+      boolean namespaceClientManagedVersioning,
+      boolean enableNamespaceStorageOptions) {
     Preconditions.checkNotNull(allocator);
     Preconditions.checkNotNull(stream);
     Preconditions.checkNotNull(path);
@@ -390,7 +404,8 @@ public class Dataset implements Closeable {
             params.getFileWriteOptions(),
             namespaceClient,
             tableId,
-            namespaceClientManagedVersioning);
+            namespaceClientManagedVersioning,
+            enableNamespaceStorageOptions);
     dataset.allocator = allocator;
     return dataset;
   }

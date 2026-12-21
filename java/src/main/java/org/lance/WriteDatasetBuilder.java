@@ -536,22 +536,24 @@ public class WriteDatasetBuilder {
 
     WriteParams params = paramsBuilder.build();
 
-    // Pass namespaceClient, tableId, and namespaceClientManagedVersioning to JNI
-    // Rust will automatically create a storage options provider when namespaceClient/tableId
-    // are non-null for credential refresh, and will create an external manifest commit handler
-    // when namespaceClientManagedVersioning is true
-    if (namespaceClientManagedVersioning) {
+    // Pass namespaceClient, tableId, namespaceClientManagedVersioning, and
+    // enableNamespaceStorageOptions to JNI.
+    // Rust installs ExternalManifestCommitHandler when namespaceClientManagedVersioning is true,
+    // and installs LanceNamespaceStorageOptionsProvider only when enableNamespaceStorageOptions is
+    // true.
+    boolean enableNamespaceStorageOptions =
+        !ignoreNamespaceStorageOptions && namespaceStorageOptions != null;
+    if (namespaceClientManagedVersioning || enableNamespaceStorageOptions) {
       return createDatasetWithStreamAndNamespaceClient(
-          effectiveAllocator, tableUri, params, namespaceClient, tableId, true);
-    } else {
-      // Even without managed versioning, pass namespaceClient for credential refresh
-      // when namespace client vends credentials (storage options was non-null)
-      if (!ignoreNamespaceStorageOptions && namespaceStorageOptions != null) {
-        return createDatasetWithStreamAndNamespaceClient(
-            effectiveAllocator, tableUri, params, namespaceClient, tableId, false);
-      }
-      return createDatasetWithStream(effectiveAllocator, tableUri, params);
+          effectiveAllocator,
+          tableUri,
+          params,
+          namespaceClient,
+          tableId,
+          namespaceClientManagedVersioning,
+          enableNamespaceStorageOptions);
     }
+    return createDatasetWithStream(effectiveAllocator, tableUri, params);
   }
 
   private Dataset executeWithUri(BufferAllocator effectiveAllocator) {
@@ -608,7 +610,8 @@ public class WriteDatasetBuilder {
       WriteParams params,
       LanceNamespace namespaceClient,
       List<String> tableId,
-      boolean namespaceClientManagedVersioning) {
+      boolean namespaceClientManagedVersioning,
+      boolean enableNamespaceStorageOptions) {
     // If stream is directly provided, use it
     if (stream != null) {
       return Dataset.create(
@@ -618,7 +621,8 @@ public class WriteDatasetBuilder {
           params,
           namespaceClient,
           tableId,
-          namespaceClientManagedVersioning);
+          namespaceClientManagedVersioning,
+          enableNamespaceStorageOptions);
     }
 
     // If reader is provided, convert to stream
@@ -633,7 +637,8 @@ public class WriteDatasetBuilder {
             params,
             namespaceClient,
             tableId,
-            namespaceClientManagedVersioning);
+            namespaceClientManagedVersioning,
+            enableNamespaceStorageOptions);
       }
     }
 
@@ -646,7 +651,8 @@ public class WriteDatasetBuilder {
           params,
           namespaceClient,
           tableId,
-          namespaceClientManagedVersioning);
+          namespaceClientManagedVersioning,
+          enableNamespaceStorageOptions);
     }
 
     throw new IllegalStateException("No data source provided");

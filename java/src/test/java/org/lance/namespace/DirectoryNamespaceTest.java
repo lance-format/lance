@@ -2140,4 +2140,136 @@ public class DirectoryNamespaceTest {
       }
     }
   }
+
+  @Test
+  void testWriteDatasetBuilderIgnoreNamespaceStorageOptionsWithManagedVersioning(
+      @TempDir Path managedVendingDir) throws Exception {
+    Map<String, String> config = new HashMap<>();
+    config.put("root", managedVendingDir.toString());
+    config.put("table_version_tracking_enabled", "true");
+    config.put("manifest_enabled", "true");
+    config.put("vend_input_storage_options", "true");
+    config.put("vend_input_storage_options_refresh_interval_millis", "1");
+    config.put("storage.refresh_offset_millis", "1000");
+    config.put("storage.namespace_marker", "from_namespace");
+    config.put("ops_metrics_enabled", "true");
+
+    Schema schema =
+        new Schema(Collections.singletonList(Field.nullable("id", new ArrowType.Int(32, true))));
+    Schema newSchema =
+        new Schema(
+            Arrays.asList(
+                Field.nullable("id", new ArrowType.Int(32, true)),
+                Field.nullable("name", new ArrowType.Utf8())));
+
+    try (DirectoryNamespace ns = new DirectoryNamespace()) {
+      ns.initialize(config, allocator);
+      LanceNamespace client = wrapNamespace(ns);
+
+      // 1. Schema-only CREATE with ignoreNamespaceStorageOptions(true) and no explicit options.
+      List<String> emptyTableId = Collections.singletonList("empty_ignore_opts");
+      try (Dataset dataset =
+          Dataset.write()
+              .schema(schema)
+              .namespaceClient(client)
+              .tableId(emptyTableId)
+              .mode(WriteParams.WriteMode.CREATE)
+              .ignoreNamespaceStorageOptions(true)
+              .execute()) {
+        assertEquals(1, dataset.version());
+        assertEquals(0, dataset.countRows());
+        assertEquals(1, getCreateTableVersionCount(ns));
+        assertEquals(0L, ns.retrieveOpsMetrics().getOrDefault("describe_table", 0L));
+        assertNull(dataset.getInitialStorageOptions());
+        assertNull(dataset.getLatestStorageOptions());
+        assertEquals(0L, ns.retrieveOpsMetrics().getOrDefault("describe_table", 0L));
+      }
+
+      // 2. Schema-only OVERWRITE with ignoreNamespaceStorageOptions(true) and no explicit options.
+      long describeBeforeOverwrite = ns.retrieveOpsMetrics().getOrDefault("describe_table", 0L);
+      try (Dataset overwritten =
+          Dataset.write()
+              .schema(newSchema)
+              .namespaceClient(client)
+              .tableId(emptyTableId)
+              .mode(WriteParams.WriteMode.OVERWRITE)
+              .ignoreNamespaceStorageOptions(true)
+              .execute()) {
+        assertEquals(2, overwritten.version());
+        assertEquals(2, getCreateTableVersionCount(ns));
+        assertEquals(
+            describeBeforeOverwrite + 1L,
+            ns.retrieveOpsMetrics().getOrDefault("describe_table", 0L));
+        assertNull(overwritten.getInitialStorageOptions());
+        assertNull(overwritten.getLatestStorageOptions());
+        assertEquals(
+            describeBeforeOverwrite + 1L,
+            ns.retrieveOpsMetrics().getOrDefault("describe_table", 0L));
+      }
+
+      // 3. Schema-only CREATE with ignoreNamespaceStorageOptions(true) and explicit caller options.
+      List<String> callerOptsTableId = Collections.singletonList("empty_ignore_with_caller_opts");
+      Map<String, String> callerOpts = Collections.singletonMap("caller_key", "caller_val");
+      long describeBeforeCallerOpts = ns.retrieveOpsMetrics().getOrDefault("describe_table", 0L);
+      try (Dataset dataset =
+          Dataset.write()
+              .schema(schema)
+              .namespaceClient(client)
+              .tableId(callerOptsTableId)
+              .mode(WriteParams.WriteMode.CREATE)
+              .storageOptions(callerOpts)
+              .ignoreNamespaceStorageOptions(true)
+              .execute()) {
+        assertEquals(3, getCreateTableVersionCount(ns));
+        assertEquals(
+            describeBeforeCallerOpts, ns.retrieveOpsMetrics().getOrDefault("describe_table", 0L));
+        assertEquals(callerOpts, dataset.getInitialStorageOptions());
+        assertEquals(callerOpts, dataset.getLatestStorageOptions());
+        assertEquals(
+            describeBeforeCallerOpts, ns.retrieveOpsMetrics().getOrDefault("describe_table", 0L));
+      }
+
+      // 4. Reader CREATE with ignoreNamespaceStorageOptions(true) and no explicit options.
+      List<String> readerTableId = Collections.singletonList("reader_ignore_opts");
+      long describeBeforeReader = ns.retrieveOpsMetrics().getOrDefault("describe_table", 0L);
+      try (ArrowStreamReader reader =
+              new ArrowStreamReader(new ByteArrayInputStream(createTestTableData()), allocator);
+          Dataset dataset =
+              Dataset.write()
+                  .reader(reader)
+                  .namespaceClient(client)
+                  .tableId(readerTableId)
+                  .mode(WriteParams.WriteMode.CREATE)
+                  .ignoreNamespaceStorageOptions(true)
+                  .execute()) {
+        assertEquals(1, dataset.version());
+        assertEquals(3, dataset.countRows());
+        assertEquals(4, getCreateTableVersionCount(ns));
+        assertEquals(
+            describeBeforeReader, ns.retrieveOpsMetrics().getOrDefault("describe_table", 0L));
+        assertNull(dataset.getInitialStorageOptions());
+        assertNull(dataset.getLatestStorageOptions());
+        assertEquals(
+            describeBeforeReader, ns.retrieveOpsMetrics().getOrDefault("describe_table", 0L));
+      }
+
+      // 5. Control: default ignoreNamespaceStorageOptions(false) keeps credential refresh enabled.
+      List<String> keepOptsTableId = Collections.singletonList("empty_keep_opts");
+      long describeBeforeKeep = ns.retrieveOpsMetrics().getOrDefault("describe_table", 0L);
+      try (Dataset dataset =
+          Dataset.write()
+              .schema(schema)
+              .namespaceClient(client)
+              .tableId(keepOptsTableId)
+              .mode(WriteParams.WriteMode.CREATE)
+              .execute()) {
+        assertEquals(5, getCreateTableVersionCount(ns));
+        Map<String, String> latest = dataset.getLatestStorageOptions();
+        assertNotNull(latest);
+        assertEquals("from_namespace", latest.get("namespace_marker"));
+        assertTrue(latest.containsKey("expires_at_millis"));
+        assertTrue(ns.retrieveOpsMetrics().getOrDefault("describe_table", 0L) > describeBeforeKeep);
+      }
+    }
+  }
 }
