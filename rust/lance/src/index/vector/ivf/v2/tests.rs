@@ -11260,9 +11260,10 @@ async fn test_vector_search_rejects_mixed_identity_domains() {
     let _ = batch;
 }
 
-/// A filtered vector search consults its prefilter against the addresses the
-/// index stores. A filtered scan produces that mask as row ids, which have to
-/// be translated; a scalar index produces it as addresses, which must not be.
+/// A filtered vector search consults its prefilter against the identifiers the
+/// index stores. A filtered scan produces that mask in the index's domain; a
+/// scalar index produces it as addresses, which only a row-id-domain index
+/// translates.
 /// Getting either wrong admits or excludes a row whose id collides with
 /// another row's address.
 ///
@@ -11270,21 +11271,38 @@ async fn test_vector_search_rejects_mixed_identity_domains() {
 /// each still lists it. It sits among live neighbours in its fragment, so only
 /// the deletion mask keeps it out: the scalar index's address mask names it.
 ///
-/// In the last case the scalar index misses a fragment the vector index
+/// In the scan cases the scalar index misses a fragment the vector index
 /// covers, so the prefilter joins the scalar index's mask with a scan of that
 /// fragment.
+///
+/// The row-id-domain cases pin the plan a row-id-domain index gets: its
+/// prefilter scan projects `_rowid`, never `_rowaddr`. Executors that predate
+/// address-domain prefilters can only load a `_rowid` scan, so this is what
+/// keeps a plan pushed down to one of them working.
 #[rstest]
-#[case::filtered_scan(false, false)]
-#[case::scalar_index(true, false)]
-#[case::scalar_index_and_scan(true, true)]
+#[case::filtered_scan(false, false, true)]
+#[case::scalar_index(true, false, true)]
+#[case::scalar_index_and_scan(true, true, true)]
+#[case::filtered_scan_row_id_domain(false, false, false)]
+#[case::scalar_index_and_scan_row_id_domain(true, true, false)]
 #[tokio::test]
 async fn test_filtered_vector_search_matches_the_filter_under_stable_row_ids(
     #[case] has_scalar_index: bool,
     #[case] has_fragment_without_scalar_index: bool,
+    #[case] address_domain: bool,
 ) {
     const ROWS: usize = 256;
     let dir = TempStrDir::default();
     let (mut dataset, batch) = multi_fragment_stable_row_id_dataset(dir.as_str(), ROWS).await;
+    if !address_domain {
+        dataset
+            .update_config([(
+                crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+                None,
+            )])
+            .await
+            .unwrap();
+    }
     if has_scalar_index {
         dataset
             .create_index(
@@ -11319,6 +11337,12 @@ async fn test_filtered_vector_search_matches_the_filter_under_stable_row_ids(
         )
         .await
         .unwrap();
+    let segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    assert!(
+        segments
+            .iter()
+            .all(|segment| segment.results_are_row_addrs() == address_domain)
+    );
 
     // Only the last fragments' rows pass, which is exactly where a row id and
     // a row address are furthest apart.
@@ -11342,11 +11366,28 @@ async fn test_filtered_vector_search_matches_the_filter_under_stable_row_ids(
     .prefilter(true)
     .with_row_id()
     .with_row_address();
-    if has_scalar_index {
-        // Otherwise this case silently tests the same path as `filtered_scan`.
-        let plan = scan.explain_plan(true).await.unwrap();
-        assert!(plan.contains("ScalarIndexQuery"), "{plan}");
-    }
+    let plan = scan.explain_plan(true).await.unwrap();
+    // Without it the scalar-index cases silently test the same path as
+    // `filtered_scan`.
+    assert_eq!(
+        plan.contains("ScalarIndexQuery"),
+        has_scalar_index,
+        "{plan}"
+    );
+    let prefilter_scans = plan
+        .lines()
+        .filter(|line| line.contains("LanceRead:") && line.contains("full_filter=id >="))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        !prefilter_scans.is_empty(),
+        has_fragment_without_scalar_index || !has_scalar_index,
+        "{plan}"
+    );
+    let identity = format!("row_id={}, row_addr={address_domain}", !address_domain);
+    assert!(
+        prefilter_scans.iter().all(|line| line.contains(&identity)),
+        "a prefilter scan must project only {identity}:\n{plan}"
+    );
     let results = scan.try_into_batch().await.unwrap();
     assert!(
         results[ROW_ADDR]
