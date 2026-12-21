@@ -2214,6 +2214,12 @@ class LanceScanner(pa.dataset.Scanner):
             )
 
         table = pa.Table.from_batches(batches)
+        if table.num_columns == 0:
+            # Arrow take loses the row count without columns. After bounds
+            # checking, only the requested multiplicity and metadata matter.
+            return pa.table(
+                {"_": pa.nulls(len(indices))}, metadata=table.schema.metadata
+            ).select([])
         # rows are in sorted-unique index order; map back to the caller's order.
         row_lookup = {idx: i for i, idx in enumerate(sorted_unique)}
         take_order = [row_lookup[i] for i in indices]
