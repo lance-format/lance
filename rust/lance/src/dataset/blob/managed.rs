@@ -312,11 +312,11 @@ fn prefix_location<'a>(prefix: &'a str, scheme: &str) -> Option<&'a str> {
 /// returned array only to that base, using the same base registry. Reusing
 /// primary-storage objects in a registered base requires a registered base
 /// whose path is spelled exactly like the dataset URI, or resolves to the same
-/// object store and path with the same effective store params (so a trailing
-/// slash or scheme case is tolerated) and opens a store on the same backend.
-/// With a storage options provider each base gets its own scoped provider,
-/// and each opened `memory://` store is a new backend, so in both cases only
-/// the exact spelling matches.
+/// storage authority, store prefix and path with the same effective store
+/// params (so a trailing slash or scheme case is tolerated). A differently
+/// spelled base also needs its store to share the dataset store's backend, or
+/// both must come from the same built-in local or cloud provider, so such a
+/// `memory://` or custom-provider base usually does not match.
 /// If several match, a base marked `is_dataset_root` wins, then an exact
 /// spelling, then the lowest ID. If none matches, this function returns an
 /// error.
