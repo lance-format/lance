@@ -86,6 +86,63 @@ def _casting_recordbatch_iter(
         yield batch
 
 
+def _is_struct(dt: pa.DataType) -> bool:
+    if isinstance(dt, pa.ExtensionType):
+        dt = dt.storage_type
+    return pa.types.is_struct(dt)
+
+
+def _nests_struct(dt: pa.DataType) -> bool:
+    """Whether slicing an array of this type also slices a struct inside it.
+
+    That holds for a struct inside a struct or a fixed-size list. The offsets of
+    a list or map keep a slice from reaching its values.
+    """
+    if isinstance(dt, pa.ExtensionType):
+        return _nests_struct(dt.storage_type)
+    if pa.types.is_struct(dt):
+        children = [dt.field(i).type for i in range(dt.num_fields)]
+    elif pa.types.is_fixed_size_list(dt):
+        children = [dt.value_type]
+    else:
+        return False
+    return any(_is_struct(child) or _nests_struct(child) for child in children)
+
+
+def _rebase_array(array: pa.Array) -> pa.Array:
+    if isinstance(array, pa.ExtensionArray):
+        return pa.ExtensionArray.from_storage(array.type, _rebase_array(array.storage))
+    if pa.types.is_struct(array.type) and array.type.num_fields > 0:
+        # `field` applies the offset to the child, so no values are copied.
+        indices = range(array.type.num_fields)
+        return pa.StructArray.from_arrays(
+            [_rebase_array(array.field(i)) for i in indices],
+            fields=[array.type.field(i) for i in indices],
+            mask=array.is_null() if array.null_count else None,
+        )
+    if _nests_struct(array.type) and (array.offset or array.values.offset):
+        # Concatenating copies the values into an array without an offset.
+        return pa.concat_arrays([array, array.slice(0, 0)])
+    return array
+
+
+def _rebase_nested_structs(batch: pa.RecordBatch) -> pa.RecordBatch:
+    """Rebuild sliced nested structs without offsets, so that Rust can import them.
+
+    Arrow Rust before version 60 applies the offset of a slice twice to the
+    children of a struct inside another struct, and panics
+    (https://github.com/apache/arrow-rs/issues/7750). ``Table.slice``,
+    ``to_batches(max_chunksize=...)`` and Parquet scans produce such slices.
+    """
+    if not any(_nests_struct(field.type) for field in batch.schema):
+        return batch
+    columns = [
+        _rebase_array(column) if _nests_struct(column.type) else column
+        for column in batch.columns
+    ]
+    return pa.RecordBatch.from_arrays(columns, schema=batch.schema)
+
+
 @dataclass(frozen=True)
 class _WriteSource:
     """Internal adapter for Python write inputs.
@@ -136,6 +193,10 @@ class _WriteSource:
                 raise ValueError(
                     "Write source reader schema does not match the declared schema."
                     f"\nExpected:\n{schema}\nGot:\n{actual}"
+                )
+            if any(_nests_struct(field.type) for field in schema):
+                return pa.RecordBatchReader.from_batches(
+                    schema, (_rebase_nested_structs(batch) for batch in reader)
                 )
             return reader
 

@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 import lance
 import pyarrow as pa
+import pyarrow.dataset as pa_ds
+import pyarrow.parquet as pq
 import pytest
+from lance.file import LanceFileReader, LanceFileWriter
 
 
 @pytest.mark.parametrize("data_storage_version", ["legacy", "2.0"])
@@ -120,3 +123,115 @@ def test_nullability(tmp_path, data_storage_version):
     )
     cannot_write({"list": [None]}, dataset, inner_nullable)
     can_write({"list": [[None]]}, dataset, inner_nullable)
+
+
+_POINT = pa.struct([pa.field("x", pa.int32()), pa.field("name", pa.string())])
+
+
+def _point(i):
+    return None if i % 5 == 3 else {"x": i, "name": None if i % 4 == 0 else str(i)}
+
+
+def _nested_struct_table(num_rows=12):
+    """Struct columns whose slices reach a struct inside them."""
+    rows = range(num_rows)
+    outer = pa.struct([pa.field("point", _POINT), pa.field("tag", pa.string())])
+    return pa.table(
+        {
+            "id": pa.array(rows, pa.int64()),
+            "nested": pa.array(
+                [
+                    None if i % 6 == 4 else {"point": _point(i), "tag": f"t{i}"}
+                    for i in rows
+                ],
+                outer,
+            ),
+            "deep": pa.array(
+                [{"mid": {"point": _point(i), "tag": f"d{i}"}} for i in rows],
+                pa.struct([pa.field("mid", outer)]),
+            ),
+            "pair": pa.array(
+                [
+                    None if i % 7 == 5 else [_point(i), {"x": -i, "name": "p"}]
+                    for i in rows
+                ],
+                pa.list_(_POINT, 2),
+            ),
+        }
+    )
+
+
+@pytest.mark.parametrize("column", ["nested", "deep", "pair"])
+def test_write_sliced_nested_struct(tmp_path, column):
+    expected = _nested_struct_table().select(["id", column]).slice(3, 7)
+    dataset = lance.write_dataset(expected, tmp_path / "t", data_storage_version="2.2")
+    assert dataset.to_table().to_pylist() == expected.to_pylist()
+
+
+def test_write_nested_struct_reader_with_small_batches(tmp_path):
+    expected = _nested_struct_table()
+    reader = pa.RecordBatchReader.from_batches(
+        expected.schema, expected.to_batches(max_chunksize=5)
+    )
+    dataset = lance.write_dataset(reader, tmp_path / "t", data_storage_version="2.2")
+    assert dataset.to_table().to_pylist() == expected.to_pylist()
+
+
+def test_write_nested_struct_parquet_scan(tmp_path):
+    expected = _nested_struct_table().select(["id", "nested"])
+    pq.write_table(expected, tmp_path / "t.parquet")
+    # The scan slices the row group into batches.
+    scanner = pa_ds.dataset(tmp_path / "t.parquet").scanner(batch_size=5)
+    dataset = lance.write_dataset(scanner, tmp_path / "t")
+    assert dataset.to_table().to_pylist() == expected.to_pylist()
+
+
+def test_write_nested_struct_in_parallel(tmp_path):
+    expected = _nested_struct_table()
+    dataset = lance.write_dataset(
+        expected,
+        tmp_path / "t",
+        mode="overwrite",
+        n_jobs=3,
+        data_storage_version="2.2",
+    )
+    actual = dataset.to_table().sort_by("id")
+    assert actual.to_pylist() == expected.to_pylist()
+
+
+def test_merge_insert_sliced_nested_struct(tmp_path):
+    table = _nested_struct_table().select(["id", "nested"])
+    dataset = lance.write_dataset(table.take([0, 1, 2]), tmp_path / "t")
+    dataset.merge_insert("id").when_not_matched_insert_all().execute(table.slice(3))
+    actual = dataset.to_table().sort_by("id")
+    assert actual.to_pylist() == table.to_pylist()
+
+
+def test_add_sliced_nested_struct_columns(tmp_path):
+    table = _nested_struct_table()
+    dataset = lance.write_dataset(
+        table.select(["id"]), tmp_path / "t", data_storage_version="2.2"
+    )
+
+    @lance.batch_udf(output_schema=table.select(["nested"]).schema)
+    def nested(batch):
+        start = batch["id"][0].as_py()
+        return table.select(["nested"]).slice(start, len(batch)).to_batches()[0]
+
+    dataset.add_columns(nested, read_columns=["id"], batch_size=5)
+    added = table.select(["pair"])
+    dataset.add_columns(
+        pa.RecordBatchReader.from_batches(added.schema, added.to_batches(5))
+    )
+    expected = table.select(["id", "nested", "pair"])
+    assert dataset.to_table().to_pylist() == expected.to_pylist()
+
+
+def test_file_writer_sliced_nested_struct(tmp_path):
+    expected = _nested_struct_table()
+    path = str(tmp_path / "t.lance")
+    with LanceFileWriter(path, version="2.2") as writer:
+        for batch in expected.to_batches(max_chunksize=5):
+            writer.write_batch(batch)
+    actual = LanceFileReader(path).read_all().to_table()
+    assert actual.to_pylist() == expected.to_pylist()
