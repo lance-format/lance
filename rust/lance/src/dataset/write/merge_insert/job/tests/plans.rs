@@ -2599,3 +2599,68 @@ async fn test_execute_cleans_up_managed_blob_payloads_on_mid_write_failure() {
     assert_eq!(progress.completed.load(Ordering::Relaxed), 1);
     assert_eq!(list_dataset_files(&directory), files_before);
 }
+
+/// A merge neither engine can express must fail before writing anything, rather
+/// than commit with part of the requested work left out.
+#[rstest::rstest]
+#[case::delete_with_insert(
+    WhenMatched::Delete,
+    WhenNotMatched::InsertAll,
+    WhenNotMatchedBySource::Keep,
+    "Combining when_matched(Delete) with inserts"
+)]
+#[case::delete_by_source(
+    WhenMatched::UpdateAll,
+    WhenNotMatched::DoNothing,
+    WhenNotMatchedBySource::Delete,
+    "Deleting rows from the target table when there is no match"
+)]
+#[tokio::test]
+async fn test_unsupported_partial_struct_merge_is_rejected(
+    #[case] when_matched: WhenMatched,
+    #[case] when_not_matched: WhenNotMatched,
+    #[case] when_not_matched_by_source: WhenNotMatchedBySource,
+    #[case] message: &str,
+) {
+    // The source supplies only some of the struct's children, which the plan
+    // engine does not accept.
+    let batch = |children: &[&str], keys: Vec<i64>| {
+        let values: ArrayRef = Arc::new(Int64Array::from(vec![0; keys.len()]));
+        let struct_array: ArrayRef = Arc::new(arrow_array::StructArray::from(
+            children
+                .iter()
+                .map(|name| {
+                    let field = Arc::new(Field::new(*name, DataType::Int64, true));
+                    (field, values.clone())
+                })
+                .collect::<Vec<_>>(),
+        ));
+        let keys: ArrayRef = Arc::new(Int64Array::from(keys));
+        RecordBatch::try_from_iter_with_nullable([("key", keys, true), ("s", struct_array, true)])
+            .unwrap()
+    };
+    let target = batch(&["x", "y"], vec![1, 2]);
+    let dataset = InsertBuilder::new("memory://")
+        .execute(vec![target])
+        .await
+        .unwrap();
+    let dataset = Arc::new(dataset);
+
+    let error = MergeInsertBuilder::try_new(dataset.clone(), vec!["key".to_string()])
+        .unwrap()
+        .when_matched(when_matched)
+        .when_not_matched(when_not_matched)
+        .when_not_matched_by_source(when_not_matched_by_source)
+        .try_build()
+        .unwrap()
+        .execute_batches(vec![batch(&["x"], vec![1])])
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+    assert!(error.to_string().contains(message), "{error}");
+    assert_eq!(
+        dataset.latest_version_id().await.unwrap(),
+        dataset.version().version
+    );
+}
