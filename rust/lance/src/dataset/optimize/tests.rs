@@ -1205,7 +1205,6 @@ async fn assert_index_answers(dataset: &Dataset, cases: &[(&str, Vec<i32>)]) {
 #[derive(Clone, Copy, Debug)]
 enum RaceOutcome {
     Committed,
-    Rejected,
     ConflictThenRejected,
 }
 
