@@ -2632,13 +2632,14 @@ impl Dataset {
     }
 
     /// Deep clone the selected version into a new dataset.
-    #[pyo3(signature = (target_path, reference, storage_options=None))]
+    #[pyo3(signature = (target_path, reference, storage_options=None, *, resume=false))]
     fn deep_clone(
         &mut self,
         py: Python,
         target_path: String,
         reference: Option<Bound<PyAny>>,
         storage_options: Option<HashMap<String, String>>,
+        resume: bool,
     ) -> PyResult<Self> {
         let store_params = storage_options.as_ref().map(|opts| ObjectStoreParams {
             storage_options_accessor: Some(Arc::new(
@@ -2652,7 +2653,7 @@ impl Dataset {
         let ds = rt()
             .block_on(
                 Some(py),
-                new_self.deep_clone(&target_path, reference, store_params),
+                new_self.deep_clone_with_resume(&target_path, reference, store_params, resume),
             )?
             .map_err(|err: Error| PyIOError::new_err(err.to_string()))?;
 

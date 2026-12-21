@@ -16523,6 +16523,38 @@ def test_deep_clone(tmp_path: Path):
     assert list(destination_dir.glob("data/*.lance"))
 
 
+def test_deep_clone_resume_reuses_completed_file(tmp_path: Path):
+    expected = pa.table({"id": [1, 2]})
+    source_dir = tmp_path / "source"
+    target = tmp_path / "target"
+    source = lance.write_dataset(
+        expected, source_dir, max_rows_per_file=1, max_rows_per_group=1
+    )
+    available, missing = (
+        source_dir / "data" / frag.data_files()[0].path
+        for frag in source.get_fragments()
+    )
+    unavailable = missing.rename(tmp_path / missing.name)
+
+    with pytest.raises(OSError):
+        source.deep_clone(target, source.version, resume=True)
+    with pytest.raises(ValueError, match="was not found"):
+        lance.dataset(target)
+    copied = target / "data" / available.name
+    completed_inode = copied.stat().st_ino
+
+    unavailable.rename(missing)
+    cloned = source.deep_clone(target, source.version, resume=True)
+    assert cloned.to_table() == expected
+    assert copied.stat().st_ino == completed_inode
+
+
+def test_deep_clone_resume_requires_local_target(tmp_path: Path):
+    source = lance.write_dataset(pa.table({"id": [1]}), tmp_path / "source")
+    with pytest.raises(OSError, match="native local target"):
+        source.deep_clone("memory://deep-clone-resume", source.version, resume=True)
+
+
 def test_branches(tmp_path: Path):
     # Step 1: create branch1 from main → append to branch1 → create branch2 from tag
     base_dir = tmp_path / "test_branches"
