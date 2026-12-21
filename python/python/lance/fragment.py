@@ -1797,10 +1797,10 @@ def write_fragments(
         **Only valid in CREATE mode**. Will raise an error if used with
         APPEND/OVERWRITE modes.
     base_store_params : dict of str to dict, optional
-        Runtime-only object store parameters keyed by exact base path URI.
-        Each value is a dict of storage options for that base. These settings
-        are not persisted to the manifest. When a base has no explicit entry,
-        top-level ``storage_options`` is used as a fallback. If ``dataset_uri``
+        Runtime-only object store parameters keyed by base path URI or URI
+        prefix. Each value is a dict of storage options for the bases it
+        matches; the most specific match applies. These settings are not
+        persisted to the manifest. When no entry matches a base, top-level ``storage_options`` is used as a fallback. If ``dataset_uri``
         is a LanceDataset and this is omitted, the dataset's base store params
         are inherited.
     external_blob_mode: {"reference", "ingest"}, default "reference"

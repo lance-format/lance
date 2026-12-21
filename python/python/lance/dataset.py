@@ -7501,13 +7501,15 @@ def write_dataset(
         participates in the rotation as the first slot; when False, only the
         registered bases are used. Cannot be combined with ``target_bases``.
     base_store_params : dict of str to dict, optional
-        Runtime-only object store parameters keyed by base path URI. Each key
-        is a base path URI (e.g., "s3://bucket/path") and each value is a dict
-        of storage options (credentials, endpoint, etc.) for that base. These
-        are not persisted to the manifest. These take precedence over
-        ``base_<id>.<key>`` entries in ``storage_options``. When a base has no
-        explicit entry here, the top-level ``storage_options`` is used as a
-        fallback.
+        Runtime-only object store parameters keyed by base path URI or URI
+        prefix. Each key is a URI (e.g., "s3://bucket/path") and each value is
+        a dict of storage options (credentials, endpoint, etc.) for the bases
+        it matches; the most specific match applies. These are not persisted to
+        the manifest. These take precedence over ``base_<id>.<key>`` entries in
+        ``storage_options``. When no entry matches a base, the top-level
+        ``storage_options`` is used as a fallback. When writing to a
+        LanceDataset without ``storage_options``, each base uses the options
+        the dataset reads it with.
     external_blob_mode: {"reference", "ingest"}, default "reference"
         How external blob URIs are handled on write.
 
