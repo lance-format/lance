@@ -733,11 +733,11 @@ impl LanceNamespace for DirectoryNamespace {
         request: AlterTableAddColumnsRequest,
     ) -> Result<AlterTableAddColumnsResponse> {
         Self::ensure_main_branch(request.branch.as_deref(), "alter_table_add_columns")?;
-        if let Some(manifest_ns) = self.manifest_ns_for_write().await? {
+        if let Some(manifest_ns) = self.manifest_ns_for_schema_change(&request.id).await? {
             return manifest_ns.alter_table_add_columns(request).await;
         }
 
-        // Non-manifest mode: open Dataset directly via table URI and perform the operation
+        // The table is found by directory listing: open it directly via its URI
         let table_name = Self::table_name_from_id(&request.id)?;
         let table_uri = self.table_full_uri(&table_name);
 
@@ -787,7 +787,7 @@ impl LanceNamespace for DirectoryNamespace {
         request: AlterTableAlterColumnsRequest,
     ) -> Result<AlterTableAlterColumnsResponse> {
         Self::ensure_main_branch(request.branch.as_deref(), "alter_table_alter_columns")?;
-        if let Some(manifest_ns) = self.manifest_ns_for_write().await? {
+        if let Some(manifest_ns) = self.manifest_ns_for_schema_change(&request.id).await? {
             return manifest_ns.alter_table_alter_columns(request).await;
         }
 
@@ -822,12 +822,10 @@ impl LanceNamespace for DirectoryNamespace {
 
         let alterations = build_column_alterations(&request.alterations)?;
 
-        dataset.alter_columns(&alterations).await.map_err(|e| {
-            Error::io_source(box_error(std::io::Error::other(format!(
-                "Failed to alter columns: {}",
-                e
-            ))))
-        })?;
+        dataset
+            .alter_columns(&alterations)
+            .await
+            .map_err(|e| Self::map_mutation_error(e, "alter_columns", &table_uri))?;
 
         let version = dataset.version().version as i64;
         Ok(AlterTableAlterColumnsResponse::new(version))
@@ -838,7 +836,7 @@ impl LanceNamespace for DirectoryNamespace {
         request: AlterTableDropColumnsRequest,
     ) -> Result<AlterTableDropColumnsResponse> {
         Self::ensure_main_branch(request.branch.as_deref(), "alter_table_drop_columns")?;
-        if let Some(manifest_ns) = self.manifest_ns_for_write().await? {
+        if let Some(manifest_ns) = self.manifest_ns_for_schema_change(&request.id).await? {
             return manifest_ns.alter_table_drop_columns(request).await;
         }
 
@@ -872,12 +870,10 @@ impl LanceNamespace for DirectoryNamespace {
             })?;
 
         let columns: Vec<&str> = request.columns.iter().map(|s| s.as_str()).collect();
-        dataset.drop_columns(&columns).await.map_err(|e| {
-            Error::io_source(box_error(std::io::Error::other(format!(
-                "Failed to drop columns: {}",
-                e
-            ))))
-        })?;
+        dataset
+            .drop_columns(&columns)
+            .await
+            .map_err(|e| Self::map_mutation_error(e, "drop_columns", &table_uri))?;
 
         let version = dataset.version().version as i64;
         Ok(AlterTableDropColumnsResponse::new(version))
