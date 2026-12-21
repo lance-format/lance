@@ -1823,6 +1823,69 @@ def test_fragment_update_columns_error_on_metadata_column(tmp_path):
     )
 
 
+def test_fragment_deletion_vector_none_without_deletions(tmp_path: Path):
+    dataset = write_dataset(pa.table({"a": range(20)}), tmp_path)
+    fragment = dataset.get_fragment(0)
+    assert fragment.deletion_file() is None
+    assert fragment.num_deletions == 0
+    assert fragment.deletion_vector() is None
+
+
+@pytest.mark.parametrize(
+    "num_rows,deleted,expected_type,expected_suffix",
+    [
+        pytest.param(100, 10, "array", ".arrow", id="arrow_ipc"),
+        pytest.param(6_000, 5_100, "bitmap", ".bin", id="roaring_bin"),
+    ],
+)
+def test_fragment_deletion_vector_matches_deleted_offsets(
+    tmp_path: Path,
+    num_rows: int,
+    deleted: int,
+    expected_type: str,
+    expected_suffix: str,
+):
+    dataset = write_dataset(pa.table({"a": range(num_rows)}), tmp_path)
+    dataset.delete(f"a < {deleted}")
+    fragment = dataset.get_fragment(0)
+    deletion_file = fragment.metadata.deletion_file
+    assert deletion_file is not None
+    assert deletion_file.file_type == expected_type
+    assert deletion_file.num_deleted_rows == deleted
+    path = fragment.deletion_file()
+    assert path is not None
+    assert path.endswith(expected_suffix)
+
+    vector = fragment.deletion_vector()
+    assert vector is not None
+    assert vector == list(range(deleted))
+    assert fragment.num_deletions == deleted
+    remaining = fragment.to_table(with_row_address=True)["_rowaddr"].to_pylist()
+    assert set(vector).isdisjoint(addr & 0xFFFFFFFF for addr in remaining)
+
+
+def test_fragment_deletion_vector_multi_fragment(tmp_path: Path):
+    dataset = write_dataset(pa.table({"a": range(30)}), tmp_path, max_rows_per_file=10)
+    dataset.delete("a in (1, 12, 13)")
+    fragments = dataset.get_fragments()
+    assert len(fragments) == 3
+
+    expected = [{1}, {2, 3}, None]
+    for fragment, offsets in zip(fragments, expected, strict=True):
+        vector = fragment.deletion_vector()
+        live = fragment.to_table()["a"].to_pylist()
+        if offsets is None:
+            assert vector is None
+            assert fragment.deletion_file() is None
+            assert fragment.num_deletions == 0
+            continue
+        assert vector is not None
+        assert vector == offsets
+        assert fragment.num_deletions == len(offsets)
+        deleted_values = {fragment.fragment_id * 10 + offset for offset in offsets}
+        assert deleted_values.isdisjoint(live)
+
+
 def test_fragment_delete_rows(tmp_path: Path):
     # LanceFragment.delete_rows deletes by local row offset (not a predicate):
     # exactly the given rows are removed, the rest survive, and the fragment is
