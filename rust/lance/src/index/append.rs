@@ -36,6 +36,7 @@ use prost::Message;
 use roaring::RoaringBitmap;
 use uuid::Uuid;
 
+use super::frag_reuse_with_stable_row_ids::ensure_vector_build_allowed_with_frag_reuse;
 use super::provenance::plain_fts_merge_source_coverage;
 use super::segment::{merged_minor_version, needs_deletion_cleanup, written_minor_version};
 use super::vector::ivf::{
@@ -1792,6 +1793,9 @@ async fn rebuild_vector_segment(
     fragment_bitmap: &RoaringBitmap,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<IndexMetadata> {
+    let indices = super::loading::load_all_indices(dataset).await?;
+    ensure_vector_build_allowed_with_frag_reuse(dataset, &indices, params, field_path)?;
+
     let segment = IndexSegmentBuilder::new(dataset, &[field_path], IndexType::Vector, params)
         .name_hint(name.to_string())
         .fragments(fragment_bitmap.iter().collect())
