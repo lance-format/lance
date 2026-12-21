@@ -156,13 +156,17 @@ use super::segment::{
     unsupported_index_version, validate_segment_metadata,
 };
 use super::vector::details::{vector_index_details, vector_params_from_details};
-use super::vector::ivf::{
-    IVFIndex as LegacyIvfIndex, VectorSegmentCompatibility, check_legacy_segment_readable,
-    optimize_vector_indices, select_steady_state_rebalance, vector_segment_compatibility,
+use super::vector::ivf::descriptor::{
+    PhysicalVectorSegmentDescriptor, check_vector_descriptors_compatibility,
+    fresh_vector_segment_params_from_descriptor, probe_vector_segment_descriptor,
+    select_steady_state_rebalance_from_descriptors, selection_params_from_descriptor,
 };
-use super::vector::vector_index_version_for;
+#[cfg(test)]
+use super::vector::ivf::vector_segment_compatibility;
+use super::vector::ivf::{VectorSegmentCompatibility, optimize_vector_indices};
 use super::vector::{
-    LogicalVectorIndex, VectorIndexParams, build_vector_model_segment, fresh_vector_segment_params,
+    LogicalVectorIndex, VectorIndexParams, build_vector_model_segment, vector_index_version_for,
+    vector_segments_are_address_domain,
 };
 use crate::dataset::Dataset;
 use crate::dataset::transaction::{Operation, TransactionBuilder};
@@ -1025,21 +1029,27 @@ async fn unsplit_index_needs_rewrite(
     }
     // Steady state: only a partition rebalance is worth a rewrite.
     let (field_path, _) = index_field_path(dataset, last).await?;
-    let logical_index = dataset
-        .open_logical_vector_index_for_maintenance(&field_path, name)
+    let descriptors = dataset
+        .probe_logical_vector_descriptors_for_maintenance(&field_path, name)
         .await?;
-    let live_index = LogicalVectorIndex::try_new(
-        name.to_string(),
-        field_path,
-        logical_index
-            .iter()
-            .filter(|(metadata, _)| live.iter().any(|segment| segment.uuid == metadata.uuid))
-            .map(|(metadata, index)| (metadata.clone(), index.clone()))
-            .collect(),
-    )?;
-    let view = live_index.as_ivf()?;
-    let compatibility = vector_segment_compatibility(&view, "optimizing logical vector index")?;
-    Ok(select_steady_state_rebalance(&view, compatibility)?.is_some())
+    let live_pairs: Vec<(&IndexMetadata, &PhysicalVectorSegmentDescriptor)> = descriptors
+        .iter()
+        .filter(|(metadata, _)| live.iter().any(|segment| segment.uuid == metadata.uuid))
+        .map(|(metadata, desc)| (metadata, desc))
+        .collect();
+    if live_pairs.is_empty() {
+        return Err(Error::invalid_input(format!(
+            "Logical vector index '{}' must contain at least one segment",
+            name
+        )));
+    }
+    Ok(select_steady_state_rebalance_from_descriptors(
+        dataset,
+        &live_pairs,
+        "optimizing logical vector index",
+    )
+    .await?
+    .is_some())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1072,8 +1082,8 @@ async fn plan_split_vector_index(
             .await;
     }
 
-    let logical_index = dataset
-        .open_logical_vector_index_for_maintenance(field_path, name)
+    let descriptors = dataset
+        .probe_logical_vector_descriptors_for_maintenance(field_path, name)
         .await?;
     // A dormant segment (its fragments all gone) holds nothing to append to,
     // and the single-process optimize drops it along the way. The newest live
@@ -1083,19 +1093,23 @@ async fn plan_split_vector_index(
     let reference = match live.last() {
         Some(reference) if !options.retrain => *reference,
         _ => {
-            let (metadata, index) = logical_index.iter().last().ok_or_else(|| {
-                Error::index(format!(
-                    "logical vector index '{name}' has no physical segments"
-                ))
-            })?;
-            let params = fresh_vector_segment_params(metadata, index.as_ref())?;
+            let params = {
+                let (metadata, desc) = descriptors.last().ok_or_else(|| {
+                    Error::index(format!(
+                        "logical vector index '{name}' has no physical segments"
+                    ))
+                })?;
+                fresh_vector_segment_params_from_descriptor(metadata, desc)?
+            };
+            drop(descriptors);
             return plan_split_rebuild(dataset, name, field_path, segments, params, options, named)
                 .await;
         }
     };
-    if logical_index.iter().any(|(metadata, index)| {
-        metadata.uuid == reference.uuid && index.as_any().is::<LegacyIvfIndex>()
-    }) {
+    if descriptors
+        .iter()
+        .any(|(metadata, desc)| metadata.uuid == reference.uuid && desc.is_legacy())
+    {
         return skip_unless_named(
             name,
             named,
@@ -1106,11 +1120,11 @@ async fn plan_split_vector_index(
     // New rows would be indexed next to every live segment, and the index
     // cannot be searched while one of them is unreadable.
     if !fragments.is_empty() {
-        for (metadata, index) in logical_index.iter() {
+        for (metadata, desc) in &descriptors {
             if !live.iter().any(|segment| segment.uuid == metadata.uuid) {
                 continue;
             }
-            match check_legacy_segment_readable(index.as_ref()) {
+            match desc.check_legacy_readable() {
                 Err(Error::NotSupported { source, .. }) => {
                     return skip_unless_named(name, named, &source.to_string());
                 }
@@ -1132,18 +1146,20 @@ async fn plan_split_vector_index(
     let absorbed = absorbable(dataset, name, reference, absorbed).await?;
     if !absorbed.is_empty() {
         // Segments merge physically only when they share one model.
-        let pairs = logical_index
+        let candidate_descs: Vec<&PhysicalVectorSegmentDescriptor> = descriptors
             .iter()
             .filter(|(metadata, _)| {
                 metadata.uuid == reference.uuid
                     || absorbed.iter().any(|segment| segment.uuid == metadata.uuid)
             })
-            .map(|(metadata, index)| (metadata.clone(), index.clone()))
+            .map(|(_, desc)| desc)
             .collect();
-        let candidates =
-            LogicalVectorIndex::try_new(name.to_string(), field_path.to_string(), pairs)?;
-        let compatibility =
-            vector_segment_compatibility(&candidates.as_ivf()?, "planning distributed optimize")?;
+        let compatibility = check_vector_descriptors_compatibility(
+            dataset,
+            &candidate_descs,
+            "planning distributed optimize",
+        )
+        .await?;
         if compatibility != VectorSegmentCompatibility::SharedModel {
             return Err(Error::index(format!(
                 "Optimize index '{name}': the segments absorbed by num_indices_to_merge do \
@@ -1152,6 +1168,7 @@ async fn plan_split_vector_index(
             )));
         }
     }
+    drop(descriptors);
     Ok(Some(SplitInputs {
         reference: reference.clone(),
         fragments,
