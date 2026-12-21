@@ -851,6 +851,14 @@ pub struct VectorQueryContract {
 }
 
 impl VectorQueryContract {
+    pub(crate) fn metric(&self) -> DistanceType {
+        self.metric
+    }
+
+    pub(crate) fn index_type(&self) -> IndexType {
+        self.index_type
+    }
+
     /// The contract of an opened segment, from the two accessors every
     /// vector index implements, legacy ones included.
     pub(crate) fn of_index(index: &dyn VectorIndex) -> Self {

@@ -2798,6 +2798,54 @@ impl Dataset {
         )
         .await
     }
+
+    /// Resolve every registered, usable segment of a logical vector index for
+    /// maintenance without opening any index files.
+    ///
+    /// Preserves the exact metadata visibility and validation of
+    /// [`DatasetIndexInternalExt::open_logical_vector_index_for_maintenance`]:
+    /// listed segments receive derived coverage while excluded/dormant
+    /// segments retain stored metadata, every registered segment is verified to
+    /// belong to `column`, and all registered segments must share one identity
+    /// domain.
+    pub(crate) async fn load_logical_vector_segment_metadatas_for_maintenance(
+        &self,
+        column: &str,
+        name: &str,
+    ) -> Result<Vec<IndexMetadata>> {
+        let registered: Vec<Uuid> = load_all_indices(self)
+            .await?
+            .iter()
+            .filter(|metadata| {
+                metadata.name == name && !is_system_index(metadata) && index_is_usable(metadata)
+            })
+            .map(|metadata| metadata.uuid)
+            .collect();
+        let mut metadatas = Vec::with_capacity(registered.len());
+        for uuid in registered {
+            if let Some(metadata) = self
+                .load_index_with_purpose(&uuid, frag_reuse::OpenPurpose::Maintenance)
+                .await?
+            {
+                metadatas.push(metadata);
+            }
+        }
+        if metadatas.is_empty() {
+            return Err(Error::index_not_found(format!("name={name}")));
+        }
+        let field_id = self.schema().field_id(column)?;
+        if let Some(invalid_metadata) = metadatas
+            .iter()
+            .find(|metadata| metadata.fields.first() != Some(&field_id))
+        {
+            return Err(Error::invalid_input(format!(
+                "Logical vector index '{}' contains segment {} that does not belong to column '{}'",
+                name, invalid_metadata.uuid, column
+            )));
+        }
+        vector::vector_segments_are_address_domain(metadatas.iter())?;
+        Ok(metadatas)
+    }
 }
 
 #[async_trait]
@@ -2935,7 +2983,12 @@ impl DatasetIndexInternalExt for Dataset {
         let mut segments = Vec::with_capacity(metadatas.len());
         for metadata in metadatas {
             let index = self
-                .open_vector_index_for_maintenance(column, &metadata.uuid, &NoOpMetricsCollector)
+                .open_vector_index_from_metadata_with_purpose(
+                    column,
+                    &metadata,
+                    &NoOpMetricsCollector,
+                    frag_reuse::OpenPurpose::Maintenance,
+                )
                 .await?;
             segments.push((metadata, index));
         }

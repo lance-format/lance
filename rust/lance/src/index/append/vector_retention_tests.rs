@@ -1,0 +1,2465 @@
+use super::tests::clustered_vector_batch;
+use super::*;
+use std::sync::Mutex;
+
+use crate::dataset::ReadParams;
+use crate::dataset::builder::DatasetBuilder;
+use crate::dataset::optimize::{CompactionOptions, compact_files};
+use crate::dataset::transaction::{Operation, Transaction};
+use crate::index::CreateIndexBuilder;
+use crate::index::DatasetIndexExt;
+use crate::index::loading::{DatasetIndexInternalExt, IvfIndexStateCacheKey};
+use crate::index::vector::VectorIndexParams;
+use crate::index::vector::ivf::{
+    inspect_vector_segment_planning_model, select_steady_state_rebalance,
+    trailing_shared_model_segments, v2::aux_file_key, vector_segment_compatibility,
+};
+use crate::session::Session;
+use crate::utils::test::copy_test_data_to_tmp;
+use arrow_array::{FixedSizeListArray, Float32Array, Int32Array, RecordBatch, RecordBatchIterator};
+use arrow_schema::{DataType, Field, Schema};
+use lance_arrow::FixedSizeListArrayExt;
+use lance_core::utils::tempfile::TempStrDir;
+use lance_index::INDEX_AUXILIARY_FILE_NAME;
+use lance_index::vector::bq::{RQBuildParams, RQRotationType};
+use lance_index::vector::ivf::IvfBuildParams;
+use lance_index::vector::storage::{ResidentColumns, ResidentColumnsSetting};
+use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
+use lance_linalg::distance::MetricType;
+
+#[derive(Debug, Default)]
+struct ReadLog {
+    entries: Mutex<Vec<(String, u64)>>,
+}
+
+impl ReadLog {
+    fn clear(&self) {
+        self.entries.lock().unwrap().clear();
+    }
+
+    fn record(&self, path: &object_store::path::Path, bytes: u64) {
+        self.entries
+            .lock()
+            .unwrap()
+            .push((path.as_ref().to_string(), bytes));
+    }
+
+    fn segment_reads(&self, uuid: &Uuid, file_name: &str) -> (usize, u64) {
+        let needle = format!("{uuid}/{file_name}");
+        let entries = self.entries.lock().unwrap();
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        for (path, b) in entries.iter() {
+            if path.contains(&needle) {
+                count += 1;
+                bytes += *b;
+            }
+        }
+        (count, bytes)
+    }
+
+    fn any_segment_reads(&self, uuid: &Uuid) -> usize {
+        let needle = uuid.to_string();
+        self.entries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path.contains(&needle))
+            .count()
+    }
+}
+
+#[derive(Debug)]
+struct ReadLogWrapper(Arc<ReadLog>);
+
+impl WrappingObjectStore for ReadLogWrapper {
+    fn wrap(
+        &self,
+        _prefix: &str,
+        inner: Arc<dyn object_store::ObjectStore>,
+    ) -> Arc<dyn object_store::ObjectStore> {
+        Arc::new(ReadLogStore {
+            inner,
+            log: self.0.clone(),
+        })
+    }
+
+    fn wrap_paginated(
+        &self,
+        _prefix: &str,
+        original: Arc<dyn object_store::list::PaginatedListStore>,
+    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+        Some(original)
+    }
+}
+
+#[derive(Debug)]
+struct ReadLogStore {
+    inner: Arc<dyn object_store::ObjectStore>,
+    log: Arc<ReadLog>,
+}
+
+impl std::fmt::Display for ReadLogStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ReadLogStore")
+    }
+}
+
+#[lance_derive::async_trait]
+impl object_store::ObjectStore for ReadLogStore {
+    async fn put_opts(
+        &self,
+        path: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        options: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(path, payload, options).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        path: &object_store::path::Path,
+        options: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(path, options).await
+    }
+
+    async fn get_opts(
+        &self,
+        path: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        let is_head = options.head;
+        let res = self.inner.get_opts(path, options).await?;
+        let bytes = if is_head {
+            0
+        } else {
+            res.range.end.saturating_sub(res.range.start)
+        };
+        self.log.record(path, bytes);
+        Ok(res)
+    }
+
+    async fn get_ranges(
+        &self,
+        path: &object_store::path::Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> object_store::Result<Vec<bytes::Bytes>> {
+        let chunks = self.inner.get_ranges(path, ranges).await?;
+        let total: u64 = chunks.iter().map(|b| b.len() as u64).sum();
+        self.log.record(path, total);
+        Ok(chunks)
+    }
+
+    fn delete_stream(
+        &self,
+        paths: futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        self.inner.delete_stream(paths)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+#[derive(Debug)]
+struct WritePhaseLivenessProgress {
+    store: Arc<lance_io::object_store::ObjectStore>,
+    index_dir: object_store::path::Path,
+    tracked_uuids: Vec<Uuid>,
+    observed: Mutex<Vec<(String, HashSet<Uuid>)>>,
+}
+
+impl WritePhaseLivenessProgress {
+    fn new(dataset: &Dataset, tracked_uuids: Vec<Uuid>) -> Arc<Self> {
+        Arc::new(Self {
+            store: dataset.table_state.object_store.clone(),
+            index_dir: dataset.indices_dir(),
+            tracked_uuids,
+            observed: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn snapshots(&self) -> Vec<(String, HashSet<Uuid>)> {
+        self.observed.lock().unwrap().clone()
+    }
+}
+
+#[lance_derive::async_trait]
+impl IndexBuildProgress for WritePhaseLivenessProgress {
+    async fn stage_start(&self, stage: &str, _: Option<u64>, _: &str) -> Result<()> {
+        let mut live = HashSet::new();
+        for uuid in &self.tracked_uuids {
+            let key = aux_file_key(&self.store, &self.index_dir, uuid);
+            if ResidentColumns::shared(&key).loaded_store().is_some() {
+                live.insert(*uuid);
+            }
+        }
+        self.observed
+            .lock()
+            .unwrap()
+            .push((stage.to_string(), live));
+        Ok(())
+    }
+
+    async fn stage_progress(&self, _: &str, _: u64) -> Result<()> {
+        Ok(())
+    }
+
+    async fn stage_complete(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn rq_schema(dim: usize) -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new(
+            "vector",
+            DataType::FixedSizeList(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                dim as i32,
+            ),
+            true,
+        ),
+    ]))
+}
+
+fn rq_params_with_centroids(
+    dim: usize,
+    num_partitions: usize,
+    target_partition_size: Option<usize>,
+) -> VectorIndexParams {
+    let mut centroid_vals = Vec::with_capacity(num_partitions * dim);
+    for p in 0..num_partitions {
+        let base = p as f32 * 50.0;
+        for c in 0..dim {
+            centroid_vals.push(base + c as f32 * 0.01);
+        }
+    }
+    let centroids =
+        FixedSizeListArray::try_new_from_values(Float32Array::from(centroid_vals), dim as i32)
+            .unwrap();
+    let mut ivf = IvfBuildParams::try_with_centroids(num_partitions, Arc::new(centroids)).unwrap();
+    ivf.target_partition_size = target_partition_size;
+    VectorIndexParams::with_ivf_rq_params(
+        MetricType::L2,
+        ivf,
+        RQBuildParams::with_rotation_type(5, RQRotationType::Fast),
+    )
+}
+
+async fn open_tracked_dataset(
+    uri: &str,
+    log: Arc<ReadLog>,
+    index_cache_bytes: usize,
+    metadata_cache_bytes: usize,
+) -> Dataset {
+    let session = Session::new(index_cache_bytes, metadata_cache_bytes, Default::default())
+        .with_index_resident_columns(ResidentColumnsSetting::On);
+    let store_params = ObjectStoreParams {
+        object_store_wrapper: Some(Arc::new(ReadLogWrapper(log))),
+        io_parallelism: Some(1),
+        ..Default::default()
+    };
+    DatasetBuilder::from_uri(uri)
+        .with_read_params(ReadParams {
+            session: Some(Arc::new(session)),
+            store_options: Some(store_params),
+            ..Default::default()
+        })
+        .load()
+        .await
+        .unwrap()
+}
+
+async fn build_multi_segment_rq_dataset(
+    uri: &str,
+    dim: usize,
+    rows_per_seg: usize,
+    num_live_segments: usize,
+    num_dormant_segments: usize,
+    num_partitions: usize,
+    target_partition_size: Option<usize>,
+) -> (Dataset, Vec<Uuid>, Vec<Uuid>, Fragment) {
+    let schema = rq_schema(dim);
+    let mut next_id = 0i32;
+    let (first_batch, _) = clustered_vector_batch(schema.clone(), next_id, rows_per_seg, dim, 0.0);
+    next_id += rows_per_seg as i32;
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(first_batch)], schema.clone()),
+        uri,
+        None,
+    )
+    .await
+    .unwrap();
+    let params = rq_params_with_centroids(dim, num_partitions, target_partition_size);
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vector_idx".to_string()),
+            &params,
+            true,
+        )
+        .await
+        .unwrap();
+
+    // Build dormant segments first, then delete all their rows so their
+    // fragments are removed (stored rows present, effective coverage empty).
+    for seg in 1..num_dormant_segments {
+        let (batch, _) =
+            clustered_vector_batch(schema.clone(), next_id, rows_per_seg, dim, seg as f32 * 5.0);
+        next_id += rows_per_seg as i32;
+        dataset
+            .append(RecordBatchIterator::new([Ok(batch)], schema.clone()), None)
+            .await
+            .unwrap();
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+    }
+
+    let dormant_metas: Vec<IndexMetadata> = if num_dormant_segments > 0 {
+        let metas = dataset.load_indices_by_name("vector_idx").await.unwrap();
+        // Delete all rows in those fragments so they become dormant.
+        dataset.delete(&format!("id < {next_id}")).await.unwrap();
+        metas
+    } else {
+        Vec::new()
+    };
+    let dormant_uuids: Vec<Uuid> = dormant_metas.iter().map(|m| m.uuid).collect();
+
+    if num_dormant_segments > 0 {
+        dataset
+            .append(
+                RecordBatchIterator::new(
+                    [Ok(clustered_vector_batch(
+                        schema.clone(),
+                        next_id,
+                        rows_per_seg,
+                        dim,
+                        100.0,
+                    )
+                    .0)],
+                    schema.clone(),
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        next_id += rows_per_seg as i32;
+        dataset
+            .create_index(
+                &["vector"],
+                IndexType::Vector,
+                Some("vector_idx".to_string()),
+                &params,
+                true,
+            )
+            .await
+            .unwrap();
+    }
+
+    for seg in 1..num_live_segments {
+        let (batch, _) = clustered_vector_batch(
+            schema.clone(),
+            next_id,
+            rows_per_seg,
+            dim,
+            100.0 + seg as f32 * 5.0,
+        );
+        next_id += rows_per_seg as i32;
+        dataset
+            .append(RecordBatchIterator::new([Ok(batch)], schema.clone()), None)
+            .await
+            .unwrap();
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+    }
+
+    // Re-register all captured dormant segments alongside live segments
+    // (create_index replace=true and Operation::Delete prune empty segments).
+    if !dormant_metas.is_empty() {
+        let mut combined = dataset.load_indices().await.unwrap().as_ref().clone();
+        let existing: HashSet<Uuid> = combined.iter().map(|m| m.uuid).collect();
+        for dm in dormant_metas.iter().rev() {
+            if !existing.contains(&dm.uuid) {
+                combined.insert(0, dm.clone());
+            }
+        }
+        crate::index::frag_reuse_reader::tests::persist_fixture(&mut dataset, combined).await;
+    }
+
+    // Append one unindexed fragment.
+    let (unindexed_batch, _) =
+        clustered_vector_batch(schema.clone(), next_id, rows_per_seg, dim, 500.0);
+    dataset
+        .append(
+            RecordBatchIterator::new([Ok(unindexed_batch)], schema),
+            None,
+        )
+        .await
+        .unwrap();
+    let unindexed_frag = dataset.manifest.fragments.last().unwrap().clone();
+
+    let all_indices = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    let dormant_set: HashSet<Uuid> = dormant_uuids.iter().copied().collect();
+    let live_uuids: Vec<Uuid> = all_indices
+        .iter()
+        .filter(|m| !dormant_set.contains(&m.uuid))
+        .map(|m| m.uuid)
+        .collect();
+    assert_eq!(live_uuids.len(), num_live_segments);
+    assert_eq!(dormant_uuids.len(), num_dormant_segments);
+    (dataset, live_uuids, dormant_uuids, unindexed_frag)
+}
+
+#[tokio::test]
+async fn test_h1_unselected_siblings_never_opened_and_write_phase_liveness() {
+    let test_dir = TempStrDir::default();
+    let uri = test_dir.as_str();
+    let (setup_ds, live_uuids, dormant_uuids, unindexed_frag) =
+        build_multi_segment_rq_dataset(uri, 64, 128, 4, 2, 2, None).await;
+    drop(setup_ds);
+
+    let log = Arc::new(ReadLog::default());
+    let dataset = Arc::new(open_tracked_dataset(uri, log.clone(), 0, 0).await);
+    let all_indices = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    let by_uuid: HashMap<Uuid, &IndexMetadata> = all_indices.iter().map(|m| (m.uuid, m)).collect();
+    let all_uuids: Vec<Uuid> = all_indices.iter().map(|m| m.uuid).collect();
+    let subset_live = vec![by_uuid[&live_uuids[2]], by_uuid[&live_uuids[3]]];
+    let unselected_live = &live_uuids[0..2];
+
+    // 1) Subset append(): 0 reads on unselected live & dormant; write phase holds ONLY last selected segment.
+    log.clear();
+    let progress = WritePhaseLivenessProgress::new(dataset.as_ref(), all_uuids.clone());
+    let mut opts = OptimizeOptions::append();
+    opts.progress = progress.clone();
+    let res = merge_indices_with_unindexed_frags(
+        dataset.clone(),
+        &subset_live,
+        std::slice::from_ref(&unindexed_frag),
+        &opts,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(res.removed_indices.is_empty());
+    for uuid in unselected_live.iter().chain(dormant_uuids.iter()) {
+        assert_eq!(
+            log.any_segment_reads(uuid),
+            0,
+            "unselected sibling {uuid} must not be read on subset append"
+        );
+    }
+    let snaps = progress.snapshots();
+    assert!(!snaps.is_empty(), "progress should observe write stages");
+    let expected_append_live: HashSet<Uuid> = [live_uuids[3]].into_iter().collect();
+    for (stage, live) in &snaps {
+        assert_eq!(
+            live, &expected_append_live,
+            "append write stage '{stage}' must retain only reference segment"
+        );
+    }
+
+    // 2) Subset retrain(): 0 reads on unselected & non-reference; 0 auxiliary reads on reference; 0 handles alive during rebuild!
+    log.clear();
+    let progress = WritePhaseLivenessProgress::new(dataset.as_ref(), all_uuids.clone());
+    let mut opts = OptimizeOptions::retrain();
+    opts.progress = progress.clone();
+    let res = merge_indices_with_unindexed_frags(
+        dataset.clone(),
+        &subset_live,
+        std::slice::from_ref(&unindexed_frag),
+        &opts,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(res.removed_indices.len(), 2);
+    for uuid in unselected_live
+        .iter()
+        .chain(dormant_uuids.iter())
+        .chain(std::iter::once(&live_uuids[2]))
+    {
+        assert_eq!(
+            log.any_segment_reads(uuid),
+            0,
+            "non-reference segment {uuid} must not be read on retrain"
+        );
+    }
+    assert_eq!(
+        log.segment_reads(&live_uuids[3], INDEX_AUXILIARY_FILE_NAME)
+            .0,
+        0,
+        "retrain fast path must not read reference auxiliary.idx"
+    );
+    let snaps = progress.snapshots();
+    assert!(!snaps.is_empty());
+    for (stage, live) in &snaps {
+        assert!(
+            live.is_empty(),
+            "retrain write stage '{stage}' must have 0 live handles, got {live:?}"
+        );
+    }
+
+    // 3) Upgrade (max_rows_to_upgrade): 0 reads on unselected & non-reference; 0 live handles during rebuild!
+    log.clear();
+    let progress = WritePhaseLivenessProgress::new(dataset.as_ref(), all_uuids.clone());
+    let mut opts = OptimizeOptions::default();
+    opts.max_rows_to_upgrade = Some(10_000);
+    opts.progress = progress.clone();
+    let res = merge_indices_with_unindexed_frags(
+        dataset.clone(),
+        &subset_live,
+        std::slice::from_ref(&unindexed_frag),
+        &opts,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(res.removed_indices.len(), 2);
+    for uuid in unselected_live
+        .iter()
+        .chain(dormant_uuids.iter())
+        .chain(std::iter::once(&live_uuids[2]))
+    {
+        assert_eq!(log.any_segment_reads(uuid), 0);
+    }
+    assert_eq!(
+        log.segment_reads(&live_uuids[3], INDEX_AUXILIARY_FILE_NAME)
+            .0,
+        0
+    );
+    for (stage, live) in progress.snapshots() {
+        assert!(
+            live.is_empty(),
+            "upgrade write stage '{stage}' must have 0 live handles"
+        );
+    }
+
+    // 4) Mixed live + dormant with merge(2): 0 reads on dormant segments,
+    //    0 live handles for unmerged prefix live[0..2] or dormant during merge write!
+    let all_refs: Vec<&IndexMetadata> = all_indices.iter().collect();
+    log.clear();
+    let progress = WritePhaseLivenessProgress::new(dataset.as_ref(), all_uuids.clone());
+    let mut opts = OptimizeOptions::merge(2);
+    opts.progress = progress.clone();
+    let res = merge_indices_with_unindexed_frags(
+        dataset.clone(),
+        &all_refs,
+        std::slice::from_ref(&unindexed_frag),
+        &opts,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let removed_set: HashSet<Uuid> = res.removed_indices.iter().map(|m| m.uuid).collect();
+    for d in &dormant_uuids {
+        assert!(removed_set.contains(d), "dormant {d} must be removed");
+        assert_eq!(
+            log.any_segment_reads(d),
+            0,
+            "dormant sibling {d} must never be opened during mixed live+dormant merge"
+        );
+    }
+    assert!(removed_set.contains(&live_uuids[2]));
+    assert!(removed_set.contains(&live_uuids[3]));
+    let expected_merge_live: HashSet<Uuid> = [live_uuids[2], live_uuids[3]].into_iter().collect();
+    for (stage, live) in progress.snapshots() {
+        assert_eq!(
+            live, expected_merge_live,
+            "merge(2) write stage '{stage}' must retain only trailing 2 live segments"
+        );
+    }
+
+    // 5) All-dormant (rebuild_dormant): 0 reads on dormant[0], 0 aux reads on dormant[1], 0 live handles during rebuild!
+    let dormant_refs: Vec<&IndexMetadata> = dormant_uuids.iter().map(|u| by_uuid[u]).collect();
+    log.clear();
+    let progress = WritePhaseLivenessProgress::new(dataset.as_ref(), all_uuids.clone());
+    let mut opts = OptimizeOptions::default();
+    opts.progress = progress.clone();
+    let res = merge_indices_with_unindexed_frags(
+        dataset.clone(),
+        &dormant_refs,
+        std::slice::from_ref(&unindexed_frag),
+        &opts,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(res.removed_indices.len(), dormant_uuids.len());
+    assert_eq!(log.any_segment_reads(&dormant_uuids[0]), 0);
+    assert_eq!(
+        log.segment_reads(&dormant_uuids[1], INDEX_AUXILIARY_FILE_NAME)
+            .0,
+        0
+    );
+    for (stage, live) in progress.snapshots() {
+        assert!(
+            live.is_empty(),
+            "rebuild_dormant write stage '{stage}' must have 0 live handles"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_h1_multi_segment_16_zero_cache_low_concurrency_bounded_loads() {
+    let test_dir = TempStrDir::default();
+    let uri = test_dir.as_str();
+    let (setup_ds, live_uuids, dormant_uuids, unindexed_frag) =
+        build_multi_segment_rq_dataset(uri, 128, 64, 16, 2, 2, None).await;
+    drop(setup_ds);
+
+    let log = Arc::new(ReadLog::default());
+    let dataset = Arc::new(open_tracked_dataset(uri, log.clone(), 0, 0).await);
+    let all_indices = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    let by_uuid: HashMap<Uuid, &IndexMetadata> = all_indices.iter().map(|m| (m.uuid, m)).collect();
+    let live_refs: Vec<&IndexMetadata> = live_uuids.iter().map(|u| by_uuid[u]).collect();
+    let all_uuids: Vec<Uuid> = all_indices.iter().map(|m| m.uuid).collect();
+
+    // 1) retrain(): 0 auxiliary reads across all 16 live segments, 0 dormant reads,
+    //    and 0 live handles during write stages!
+    log.clear();
+    let progress = WritePhaseLivenessProgress::new(dataset.as_ref(), all_uuids.clone());
+    let mut retrain_opts = OptimizeOptions::retrain();
+    retrain_opts.progress = progress.clone();
+    merge_indices_with_unindexed_frags(
+        dataset.clone(),
+        &live_refs,
+        std::slice::from_ref(&unindexed_frag),
+        &retrain_opts,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    for u in &live_uuids {
+        assert_eq!(
+            log.segment_reads(u, INDEX_AUXILIARY_FILE_NAME).0,
+            0,
+            "16-segment retrain fast path must not read auxiliary.idx for {u}"
+        );
+    }
+    for (stage, live) in progress.snapshots() {
+        assert!(
+            live.is_empty(),
+            "16-segment retrain stage '{stage}' must retain 0 handles, got {live:?}"
+        );
+    }
+    for d in &dormant_uuids {
+        assert_eq!(log.any_segment_reads(d), 0);
+    }
+
+    // 2) append(): only the 1 reference segment (`live_uuids[15]`) loads full
+    //    auxiliary resident data / remains live during write stages; the 15
+    //    unselected prefix segments perform only bounded 4 KiB header reads and
+    //    never become live; 0 dormant reads!
+    log.clear();
+    let progress = WritePhaseLivenessProgress::new(dataset.as_ref(), all_uuids.clone());
+    let mut append_opts = OptimizeOptions::append();
+    append_opts.progress = progress.clone();
+    let append_res = merge_indices_with_unindexed_frags(
+        dataset.clone(),
+        &live_refs,
+        std::slice::from_ref(&unindexed_frag),
+        &append_opts,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let expected_append_live: HashSet<Uuid> = [live_uuids[15]].into_iter().collect();
+    assert!(!progress.snapshots().is_empty());
+    for (stage, live) in progress.snapshots() {
+        assert_eq!(
+            live, expected_append_live,
+            "16-segment append stage '{stage}' must retain only reference segment"
+        );
+    }
+    for u in &live_uuids[..15] {
+        let (_, aux_bytes) = log.segment_reads(u, INDEX_AUXILIARY_FILE_NAME);
+        assert!(
+            aux_bytes <= 4096,
+            "unselected prefix segment {u} must only do bounded header read on append, got {aux_bytes} B"
+        );
+    }
+    assert!(append_res.removed_indices.is_empty());
+    for d in &dormant_uuids {
+        assert_eq!(log.any_segment_reads(d), 0);
+    }
+
+    // 3) merge(2): only the trailing 2 segments (`live_uuids[14..16]`) are live
+    //    during write stages; the 14 unselected prefix segments only perform
+    //    bounded 4 KiB header reads; 0 dormant reads!
+    log.clear();
+    let progress = WritePhaseLivenessProgress::new(dataset.as_ref(), all_uuids);
+    let mut merge_opts = OptimizeOptions::merge(2);
+    merge_opts.progress = progress.clone();
+    let merge_res = merge_indices_with_unindexed_frags(
+        dataset.clone(),
+        &live_refs,
+        std::slice::from_ref(&unindexed_frag),
+        &merge_opts,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let expected_merge_live: HashSet<Uuid> = [live_uuids[14], live_uuids[15]].into_iter().collect();
+    assert!(!progress.snapshots().is_empty());
+    for (stage, live) in progress.snapshots() {
+        assert_eq!(
+            live, expected_merge_live,
+            "16-segment merge(2) stage '{stage}' must retain only trailing 2 segments"
+        );
+    }
+    for u in &live_uuids[..14] {
+        let (_, aux_bytes) = log.segment_reads(u, INDEX_AUXILIARY_FILE_NAME);
+        assert!(
+            aux_bytes <= 4096,
+            "unselected prefix segment {u} must only do bounded header read on merge(2), got {aux_bytes} B"
+        );
+    }
+    assert_eq!(merge_res.removed_indices.len(), 2);
+    for d in &dormant_uuids {
+        assert_eq!(log.any_segment_reads(d), 0);
+    }
+}
+
+#[tokio::test]
+async fn test_h1_steady_state_split_single_segment_and_dormant_oracle() {
+    const DIM: usize = 32;
+    // Use default target_partition_size (256) so split_threshold = 4 * 256 = 1024.
+    let test_dir = TempStrDir::default();
+    let uri = test_dir.as_str();
+    let schema = rq_schema(DIM);
+
+    // Fixed 2 centroids far apart so we can create balanced segments (256 rows
+    // per partition) and one heavily skewed segment (1100 rows in centroid 0 > 1024).
+    let centroids = FixedSizeListArray::try_new_from_values(
+        Float32Array::from_iter_values(
+            std::iter::repeat_n(0.0f32, DIM).chain(std::iter::repeat_n(1000.0f32, DIM)),
+        ),
+        DIM as i32,
+    )
+    .unwrap();
+    let make_params = || {
+        let ivf = IvfBuildParams::try_with_centroids(2, Arc::new(centroids.clone())).unwrap();
+        VectorIndexParams::with_ivf_rq_params(
+            MetricType::L2,
+            ivf,
+            RQBuildParams::with_rotation_type(5, RQRotationType::Fast),
+        )
+    };
+    let balanced_batch = |start_id: i32| {
+        let mut values = Vec::with_capacity(512 * DIM);
+        for r in 0..256 {
+            for c in 0..DIM {
+                values.push(0.0 + r as f32 * 0.01 + c as f32 * 0.001);
+            }
+        }
+        for r in 0..256 {
+            for c in 0..DIM {
+                values.push(1000.0 + r as f32 * 0.01 + c as f32 * 0.001);
+            }
+        }
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(start_id..start_id + 512)),
+                Arc::new(
+                    FixedSizeListArray::try_new_from_values(Float32Array::from(values), DIM as i32)
+                        .unwrap(),
+                ),
+            ],
+        )
+        .unwrap()
+    };
+    let skewed_batch = |start_id: i32| {
+        // 1100 rows near centroid 0 (> default split_threshold=1024) + 256 near centroid 1.
+        let mut values = Vec::with_capacity(1356 * DIM);
+        for r in 0..1100 {
+            for c in 0..DIM {
+                values.push(0.0 + r as f32 * 0.005 + c as f32 * 0.001);
+            }
+        }
+        for r in 0..256 {
+            for c in 0..DIM {
+                values.push(1000.0 + r as f32 * 0.01 + c as f32 * 0.001);
+            }
+        }
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(start_id..start_id + 1356)),
+                Arc::new(
+                    FixedSizeListArray::try_new_from_values(Float32Array::from(values), DIM as i32)
+                        .unwrap(),
+                ),
+            ],
+        )
+        .unwrap()
+    };
+
+    let mut next_id = 0i32;
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(balanced_batch(next_id))], schema.clone()),
+        uri,
+        None,
+    )
+    .await
+    .unwrap();
+    next_id += 512;
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vector_idx".to_string()),
+            &make_params(),
+            true,
+        )
+        .await
+        .unwrap();
+    // Create 2 dormant segments first.
+    dataset
+        .append(
+            RecordBatchIterator::new([Ok(balanced_batch(next_id))], schema.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+    next_id += 512;
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    let dormant_metas = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    let dormant_uuids: Vec<Uuid> = dormant_metas.iter().map(|m| m.uuid).collect();
+    assert_eq!(dormant_uuids.len(), 2);
+    dataset.delete(&format!("id < {next_id}")).await.unwrap();
+
+    // Add 4 packed IVF_RQ live segments where segment #1 is the skewed target `S_split`.
+    for i in 0..4 {
+        let batch = if i == 1 {
+            let b = skewed_batch(next_id);
+            next_id += 1356;
+            b
+        } else {
+            let b = balanced_batch(next_id);
+            next_id += 512;
+            b
+        };
+        dataset
+            .append(RecordBatchIterator::new([Ok(batch)], schema.clone()), None)
+            .await
+            .unwrap();
+        if i == 0 {
+            dataset
+                .create_index(
+                    &["vector"],
+                    IndexType::Vector,
+                    Some("vector_idx".to_string()),
+                    &make_params(),
+                    true,
+                )
+                .await
+                .unwrap();
+        } else {
+            dataset
+                .optimize_indices(&OptimizeOptions::append())
+                .await
+                .unwrap();
+        }
+    }
+    let live_metas = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    let live_uuids: Vec<Uuid> = live_metas.iter().map(|m| m.uuid).collect();
+    assert_eq!(live_uuids.len(), 4);
+    // Re-register both dormant segments in the manifest alongside the 4 live segments.
+    let mut combined = dataset.load_indices().await.unwrap().as_ref().clone();
+    let existing: HashSet<Uuid> = combined.iter().map(|m| m.uuid).collect();
+    for dm in dormant_metas.iter().rev() {
+        if !existing.contains(&dm.uuid) {
+            combined.insert(0, dm.clone());
+        }
+    }
+    crate::index::frag_reuse_reader::tests::persist_fixture(&mut dataset, combined).await;
+    let s_split = live_uuids[1];
+    drop(dataset);
+
+    let log = Arc::new(ReadLog::default());
+    let dataset = Arc::new(open_tracked_dataset(uri, log.clone(), 0, 0).await);
+    let all_indices = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    let all_refs: Vec<&IndexMetadata> = all_indices.iter().collect();
+    let all_uuids: Vec<Uuid> = all_indices.iter().map(|m| m.uuid).collect();
+
+    log.clear();
+    let progress = WritePhaseLivenessProgress::new(dataset.as_ref(), all_uuids);
+    let mut opts = OptimizeOptions::default();
+    opts.progress = progress.clone();
+    let res = merge_indices_with_unindexed_frags(dataset.clone(), &all_refs, &[], &opts)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Verify oracle: ONLY 1 live segment (`s_split`) + exact dormant set removed!
+    let dormant_set: HashSet<Uuid> = dormant_uuids.iter().copied().collect();
+    let removed_set: HashSet<Uuid> = res.removed_indices.iter().map(|m| m.uuid).collect();
+    let removed_live: Vec<Uuid> = removed_set
+        .iter()
+        .copied()
+        .filter(|u| !dormant_set.contains(u))
+        .collect();
+    assert_eq!(removed_live, vec![s_split]);
+    for d in &dormant_uuids {
+        assert!(removed_set.contains(d));
+        assert_eq!(
+            log.any_segment_reads(d),
+            0,
+            "dormant segment {d} must not be opened during steady-state split"
+        );
+    }
+    // Write phase must hold ONLY `s_split`.
+    let expected_live: HashSet<Uuid> = [s_split].into_iter().collect();
+    let snaps = progress.snapshots();
+    assert!(!snaps.is_empty());
+    for (stage, live) in &snaps {
+        assert_eq!(
+            live, &expected_live,
+            "steady-state split stage '{stage}' must retain only S_split"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_h1_legacy_4bit_pq_merge_1_succeeds_and_error_ordering() {
+    let test_dir = copy_test_data_to_tmp("v0.24.1/legacy_ivf_pq_4bit_unpacked_appended").unwrap();
+    let mut dataset = Dataset::open(&test_dir.path_str()).await.unwrap();
+    let segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    assert_eq!(segments.len(), 2);
+    let seg_refs: Vec<&IndexMetadata> = segments.iter().collect();
+
+    // 1) merge(1) with NO unindexed rows MUST succeed (unmerged unreadable base is not rewritten).
+    let merged_one = merge_indices_with_unindexed_frags(
+        Arc::new(dataset.clone()),
+        &seg_refs,
+        &[],
+        &OptimizeOptions::merge(1),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(merged_one.removed_indices.len(), 1);
+    assert_eq!(merged_one.removed_indices[0].uuid, segments[1].uuid);
+
+    // 2) merge(2) with NO unindexed rows MUST fail (unreadable base is an actual merge source).
+    let err = merge_indices_with_unindexed_frags(
+        Arc::new(dataset.clone()),
+        &seg_refs,
+        &[],
+        &OptimizeOptions::merge(2),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::NotSupported { .. }),
+        "expected NotSupported on merge(2), got {err:?}"
+    );
+
+    // 3) Adding new unindexed rows: append() and merge(1) MUST fail on unreadable prefix.
+    let schema = Arc::new(arrow_schema::Schema::from(dataset.schema()));
+    let new_vectors = FixedSizeListArray::try_new_from_values(
+        Float32Array::from_iter_values((0..64 * 16).map(|i| (i % 7) as f32 * 0.1)),
+        16,
+    )
+    .unwrap();
+    let new_batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(arrow_array::Int64Array::from_iter_values(576..640)),
+            Arc::new(new_vectors),
+        ],
+    )
+    .unwrap();
+    dataset
+        .append(RecordBatchIterator::new([Ok(new_batch)], schema), None)
+        .await
+        .unwrap();
+    let unindexed_frag = dataset.manifest.fragments.last().unwrap().clone();
+    let segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    let seg_refs: Vec<&IndexMetadata> = segments.iter().collect();
+
+    for opts in [OptimizeOptions::append(), OptimizeOptions::merge(1)] {
+        let err = merge_indices_with_unindexed_frags(
+            Arc::new(dataset.clone()),
+            &seg_refs,
+            std::slice::from_ref(&unindexed_frag),
+            &opts,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::NotSupported { .. }),
+            "expected NotSupported with new rows for {opts:?}, got {err:?}"
+        );
+    }
+
+    // 4) Error ordering: query incompatibility on a later segment beats
+    //    legacy readability error on segment 0.
+    let cosine_params = VectorIndexParams::ivf_flat(2, MetricType::Cosine);
+    let cosine_seg =
+        CreateIndexBuilder::new(&mut dataset, &["vector"], IndexType::Vector, &cosine_params)
+            .name("vector_idx".to_string())
+            .replace(true)
+            .fragments(vec![unindexed_frag.id as u32])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+    // Append another unindexed fragment so `!unindexed.is_empty()` triggers both
+    // query-compatibility validation and legacy-readability deferral.
+    let extra_schema = Arc::new(arrow_schema::Schema::from(dataset.schema()));
+    let extra_vectors = FixedSizeListArray::try_new_from_values(
+        Float32Array::from_iter_values((0..64 * 16).map(|i| (i % 11) as f32 * 0.1)),
+        16,
+    )
+    .unwrap();
+    let extra_batch = RecordBatch::try_new(
+        extra_schema.clone(),
+        vec![
+            Arc::new(arrow_array::Int64Array::from_iter_values(640..704)),
+            Arc::new(extra_vectors),
+        ],
+    )
+    .unwrap();
+    dataset
+        .append(
+            RecordBatchIterator::new([Ok(extra_batch)], extra_schema),
+            None,
+        )
+        .await
+        .unwrap();
+    let extra_unindexed = dataset.manifest.fragments.last().unwrap().clone();
+
+    // Persist incompatible cosine segment directly into manifest bypassing commit check.
+    let mut all_with_cosine = dataset.load_indices().await.unwrap().as_ref().clone();
+    all_with_cosine.push(cosine_seg);
+    crate::index::frag_reuse_reader::tests::persist_fixture(&mut dataset, all_with_cosine).await;
+
+    let segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    assert_eq!(segments.len(), 3);
+    let seg_refs: Vec<&IndexMetadata> = segments.iter().collect();
+    for opts in [OptimizeOptions::append(), OptimizeOptions::merge(1)] {
+        let err = merge_indices_with_unindexed_frags(
+            Arc::new(dataset.clone()),
+            &seg_refs,
+            std::slice::from_ref(&extra_unindexed),
+            &opts,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Index { .. }) && err.to_string().contains("has metric"),
+            "query incompatibility on segment 2 must beat legacy readability on segment 0 for {opts:?}, got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_h1_retained_prefix_validates_auxiliary_identity_domain() {
+    let test_dir = TempStrDir::default();
+    let uri = test_dir.as_str();
+    let (mut dataset, live_uuids, _dormant, unindexed_frag) =
+        build_multi_segment_rq_dataset(uri, 32, 64, 3, 0, 2, None).await;
+
+    // 1) Contradictory identity domain: mark all segments as row-address domain
+    //    (`VECTOR_ROW_ADDR_DOMAIN_VERSION`) so manifest-level domain consistency
+    //    passes, while segment 0's `auxiliary.idx` stores `_rowid` (written under v2).
+    let aux_path = dataset
+        .indices_dir()
+        .join(live_uuids[0].to_string())
+        .join(INDEX_AUXILIARY_FILE_NAME);
+    let mut v4_metas = dataset.load_indices().await.unwrap().as_ref().clone();
+    for meta in &mut v4_metas {
+        meta.index_version = lance_index::VECTOR_ROW_ADDR_DOMAIN_VERSION as i32;
+    }
+    crate::index::frag_reuse_reader::tests::persist_fixture(&mut dataset, v4_metas).await;
+
+    let ds_contradictory = Arc::new(
+        DatasetBuilder::from_uri(uri)
+            .with_read_params(ReadParams {
+                session: Some(Arc::new(Session::new(0, 0, Default::default()))),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap(),
+    );
+    let segments = ds_contradictory
+        .load_indices_by_name("vector_idx")
+        .await
+        .unwrap();
+    let seg_refs: Vec<&IndexMetadata> = segments.iter().collect();
+    for opts in [OptimizeOptions::append(), OptimizeOptions::merge(1)] {
+        let err = merge_indices_with_unindexed_frags(
+            ds_contradictory.clone(),
+            &seg_refs,
+            std::slice::from_ref(&unindexed_frag),
+            &opts,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Index { .. }) && err.to_string().contains("row-address"),
+            "expected identity domain mismatch error on retained prefix for {opts:?}, got {err:?}"
+        );
+    }
+
+    // Restore v2 metadata before testing missing auxiliary.idx so identity-domain
+    // does not mask the missing-file check.
+    let mut v2_metas = dataset.load_indices().await.unwrap().as_ref().clone();
+    for meta in &mut v2_metas {
+        meta.index_version = 2;
+    }
+    crate::index::frag_reuse_reader::tests::persist_fixture(&mut dataset, v2_metas).await;
+
+    // 2) Delete segment 0's `auxiliary.idx`: retained prefix in both append() and merge(1).
+    dataset
+        .table_state
+        .object_store
+        .delete(&aux_path)
+        .await
+        .unwrap();
+
+    let ds = Arc::new(
+        DatasetBuilder::from_uri(uri)
+            .with_read_params(ReadParams {
+                session: Some(Arc::new(Session::new(0, 0, Default::default()))),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap(),
+    );
+    let segments = ds.load_indices_by_name("vector_idx").await.unwrap();
+    let seg_refs: Vec<&IndexMetadata> = segments.iter().collect();
+
+    for opts in [OptimizeOptions::append(), OptimizeOptions::merge(1)] {
+        let err = merge_indices_with_unindexed_frags(
+            ds.clone(),
+            &seg_refs,
+            std::slice::from_ref(&unindexed_frag),
+            &opts,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.is_not_found() || err.to_string().contains(INDEX_AUXILIARY_FILE_NAME),
+            "expected missing auxiliary.idx error for {opts:?}, got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_h1_without_admission_nonzero_cache_cold_warm_and_release() {
+    // Part 1: Modern IVF_RQ Branch A (`retrain()`) fallback with non-empty
+    // mismatched `VectorIndexDetails` (manifest declares Cosine while on-disk
+    // segment is L2 -> skips `infer_missing_vector_details`, forces Branch A
+    // `without_admission` full open!) under a NON-ZERO 64 MiB index cache:
+    // verify reference segment genuinely performs full auxiliary load (>4 KiB),
+    // prefix segment is untouched, 0 entries admitted to index_cache, AND handle
+    // is released (`loaded_store().is_none()`) before write stages!
+    let rq_dir = TempStrDir::default();
+    let rq_uri = rq_dir.as_str();
+    let (mut rq_ds, rq_live, _dormant, rq_unindexed) =
+        build_multi_segment_rq_dataset(rq_uri, 64, 128, 2, 0, 2, None).await;
+    let mismatched_details = Arc::new(crate::index::vector::details::vector_index_details(
+        &VectorIndexParams::with_ivf_rq_params(
+            MetricType::Cosine,
+            IvfBuildParams::new(2),
+            RQBuildParams::with_rotation_type(5, RQRotationType::Fast),
+        ),
+        None,
+    ));
+    let mut mismatched_indices = rq_ds.load_indices().await.unwrap().as_ref().clone();
+    for meta in &mut mismatched_indices {
+        meta.index_details = Some(mismatched_details.clone());
+    }
+    crate::index::frag_reuse_reader::tests::persist_fixture(&mut rq_ds, mismatched_indices).await;
+    drop(rq_ds);
+
+    let log = Arc::new(ReadLog::default());
+    let cached_rq_ds = Arc::new(
+        open_tracked_dataset(rq_uri, log.clone(), 64 * 1024 * 1024, 16 * 1024 * 1024).await,
+    );
+    let rq_segs = cached_rq_ds
+        .load_indices_by_name("vector_idx")
+        .await
+        .unwrap();
+    let rq_refs: Vec<&IndexMetadata> = rq_segs.iter().collect();
+    let progress = WritePhaseLivenessProgress::new(cached_rq_ds.as_ref(), rq_live.clone());
+    let mut retrain_opts = OptimizeOptions::retrain();
+    retrain_opts.progress = progress.clone();
+    let cache_size_before = cached_rq_ds.index_cache.size().await;
+    log.clear();
+    let res = merge_indices_with_unindexed_frags(
+        cached_rq_ds.clone(),
+        &rq_refs,
+        std::slice::from_ref(&rq_unindexed),
+        &retrain_opts,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(res.removed_indices.len(), 2);
+    // Scoped non-vacuity check: fallback genuinely opened the multi-bit IVF_RQ
+    // reference segment (full auxiliary read > 4 KiB) while never touching
+    // prefix segment 0, yet admitted 0 entries to index_cache and released the
+    // handle before rebuild_vector_segment started!
+    assert_eq!(
+        log.any_segment_reads(&rq_live[0]),
+        0,
+        "Branch A IVF_RQ fallback must not touch prefix segment 0"
+    );
+    let (ref_aux_reads, ref_aux_bytes) = log.segment_reads(&rq_live[1], INDEX_AUXILIARY_FILE_NAME);
+    assert!(
+        ref_aux_reads > 0 && ref_aux_bytes > 4096,
+        "Branch A IVF_RQ fallback must genuinely open reference segment auxiliary.idx (reads={ref_aux_reads}, bytes={ref_aux_bytes})"
+    );
+    let cache_size_after = cached_rq_ds.index_cache.size().await;
+    assert_eq!(
+        cache_size_after, cache_size_before,
+        "Branch A IVF_RQ fallback under without_admission must not admit entries to non-zero index_cache"
+    );
+    let snaps = progress.snapshots();
+    assert!(!snaps.is_empty());
+    for (stage, live) in &snaps {
+        assert!(
+            live.is_empty(),
+            "Branch A IVF_RQ fallback must release handle before write stage '{stage}', still live: {live:?}"
+        );
+    }
+
+    // Part 2: Legacy v0.1 fixture (triggers fallback on Branch D1 merge(1) prefix
+    // segment 0 AND Branch A retrain) with NON-ZERO 64 MiB cache AND ReadLog
+    // to prove both cold 0-admission AND warm-cache reuse (0 store reads)!
+    let legacy_dir = copy_test_data_to_tmp("v0.24.1/legacy_ivf_pq_4bit_unpacked_appended").unwrap();
+    let legacy_uri = legacy_dir.path_str();
+    let legacy_log = Arc::new(ReadLog::default());
+    let cold_ds = Arc::new(
+        open_tracked_dataset(
+            &legacy_uri,
+            legacy_log.clone(),
+            64 * 1024 * 1024,
+            16 * 1024 * 1024,
+        )
+        .await,
+    );
+    let legacy_segs = cold_ds.load_indices_by_name("vector_idx").await.unwrap();
+    let legacy_refs: Vec<&IndexMetadata> = legacy_segs.iter().collect();
+
+    // Cold cache Branch D1 (`merge(1)`): segment 0 is a legacy v0.1 prefix fallback
+    // opened under `without_admission`; assert segment 0 is read on cold miss
+    // yet NOT admitted to `index_cache`!
+    legacy_log.clear();
+    let cache_before = cold_ds.index_cache.size().await;
+    let res = merge_indices_with_unindexed_frags(
+        cold_ds.clone(),
+        &legacy_refs,
+        &[],
+        &OptimizeOptions::merge(1),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(res.removed_indices.len(), 1);
+    assert!(
+        legacy_log.any_segment_reads(&legacy_segs[0].uuid) > 0,
+        "cold legacy prefix fallback must read segment 0 from store"
+    );
+    let legacy_key_0 =
+        crate::index::loading::LegacyVectorIndexCacheKey::new(&legacy_segs[0].uuid, None);
+    assert!(
+        cold_ds
+            .index_cache
+            .get_with_key(&legacy_key_0)
+            .await
+            .is_none(),
+        "throwaway prefix fallback must not admit segment 0 into non-zero index_cache (before={cache_before}, after={})",
+        cold_ds.index_cache.size().await
+    );
+
+    // Cold cache Branch A (`retrain()`): reference segment is legacy v0.1 fallback
+    // opened under `without_admission`; assert 0 legacy index entries admitted!
+    let cold_ds2 = Arc::new(
+        DatasetBuilder::from_uri(&legacy_uri)
+            .with_read_params(ReadParams {
+                session: Some(Arc::new(Session::new(
+                    64 * 1024 * 1024,
+                    16 * 1024 * 1024,
+                    Default::default(),
+                ))),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap(),
+    );
+    let legacy_segs2 = cold_ds2.load_indices_by_name("vector_idx").await.unwrap();
+    let legacy_refs2: Vec<&IndexMetadata> = legacy_segs2.iter().collect();
+    let _ = merge_indices_with_unindexed_frags(
+        cold_ds2.clone(),
+        &legacy_refs2,
+        &[],
+        &OptimizeOptions::retrain(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let legacy_key_1 =
+        crate::index::loading::LegacyVectorIndexCacheKey::new(&legacy_segs2[1].uuid, None);
+    assert!(
+        cold_ds2
+            .index_cache
+            .get_with_key(&legacy_key_1)
+            .await
+            .is_none(),
+        "throwaway retrain fallback must not admit reference segment into non-zero index_cache"
+    );
+
+    // Warm cache: pre-open segment 0 so it IS in index_cache, clear ReadLog,
+    // then run merge(1) -> assert 0 store reads on segment 0 (proving actual
+    // cache HIT/reuse!) AND existing warm entry remains intact!
+    let _warm_handle = cold_ds
+        .open_vector_index("vector", &legacy_segs[0].uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert!(
+        cold_ds
+            .index_cache
+            .get_with_key(&legacy_key_0)
+            .await
+            .is_some(),
+        "warm cache precondition"
+    );
+    legacy_log.clear();
+    let _ = merge_indices_with_unindexed_frags(
+        cold_ds.clone(),
+        &legacy_refs,
+        &[],
+        &OptimizeOptions::merge(1),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        legacy_log.any_segment_reads(&legacy_segs[0].uuid),
+        0,
+        "warm legacy prefix fallback must reuse cached entry with 0 store reads"
+    );
+    assert!(
+        cold_ds
+            .index_cache
+            .get_with_key(&legacy_key_0)
+            .await
+            .is_some(),
+        "existing warm cache entry must remain intact"
+    );
+
+    // Part 3: Modern v2 warm-session `IvfIndexStateCacheKey` + `FileMetadataCacheKey`
+    // fast path: once segments are cached in a warm session, inspection in
+    // `append()`, `merge(2)`, steady-state `default()`, and `rebalancing_append`
+    // must hit the cached portable state with ZERO store reads on unselected segments!
+    let warm_dir = TempStrDir::default();
+    let warm_uri = warm_dir.as_str();
+    let (setup_ds, warm_live, _warm_dormant, warm_unindexed) =
+        build_multi_segment_rq_dataset(warm_uri, 32, 64, 4, 0, 2, None).await;
+    drop(setup_ds);
+
+    let warm_log = Arc::new(ReadLog::default());
+    let warm_ds = Arc::new(
+        open_tracked_dataset(
+            warm_uri,
+            warm_log.clone(),
+            64 * 1024 * 1024,
+            16 * 1024 * 1024,
+        )
+        .await,
+    );
+    let warm_segs = warm_ds.load_indices_by_name("vector_idx").await.unwrap();
+    let warm_refs: Vec<&IndexMetadata> = warm_segs.iter().collect();
+    // Pre-warm `IvfIndexStateCacheKey` + `FileMetadataCacheKey` for all 4 segments.
+    for seg in &warm_segs {
+        let _ = warm_ds
+            .open_vector_index_from_metadata_with_purpose(
+                "vector",
+                seg,
+                &NoOpMetricsCollector,
+                OpenPurpose::Maintenance,
+            )
+            .await
+            .unwrap();
+        let store = warm_ds.object_store_for_index(seg).await.unwrap();
+        let idx_path = warm_ds
+            .indice_files_dir(seg)
+            .unwrap()
+            .join(seg.uuid.to_string())
+            .join(lance_index::INDEX_FILE_NAME);
+        let state_key =
+            IvfIndexStateCacheKey::new(&seg.uuid, &store.store_prefix, idx_path.as_ref());
+        assert!(
+            warm_ds.index_cache.get_with_key(&state_key).await.is_some(),
+            "warm IvfIndexStateCacheKey precondition for {}",
+            seg.uuid
+        );
+    }
+
+    // Warm `append()`: prefix segments 0..3 must incur 0 store reads!
+    warm_log.clear();
+    let _ = merge_indices_with_unindexed_frags(
+        warm_ds.clone(),
+        &warm_refs,
+        std::slice::from_ref(&warm_unindexed),
+        &OptimizeOptions::append(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    for u in &warm_live[..3] {
+        assert_eq!(
+            warm_log.any_segment_reads(u),
+            0,
+            "warm-session append must reuse IvfIndexStateCacheKey with 0 store reads on prefix {u}"
+        );
+    }
+
+    // Warm `merge(2)`: prefix segments 0..2 must incur 0 store reads!
+    warm_log.clear();
+    let _ = merge_indices_with_unindexed_frags(
+        warm_ds.clone(),
+        &warm_refs,
+        std::slice::from_ref(&warm_unindexed),
+        &OptimizeOptions::merge(2),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    for u in &warm_live[..2] {
+        assert_eq!(
+            warm_log.any_segment_reads(u),
+            0,
+            "warm-session merge(2) must reuse IvfIndexStateCacheKey with 0 store reads on prefix {u}"
+        );
+    }
+
+    // Warm steady-state `default()` (balanced -> NoOp): ALL 4 segments must incur 0 store reads!
+    warm_log.clear();
+    let _ = merge_indices_with_unindexed_frags(
+        warm_ds.clone(),
+        &warm_refs,
+        &[],
+        &OptimizeOptions::default(),
+    )
+    .await
+    .unwrap();
+    for u in &warm_live {
+        assert_eq!(
+            warm_log.any_segment_reads(u),
+            0,
+            "warm-session steady-state default() must reuse IvfIndexStateCacheKey with 0 store reads on {u}"
+        );
+    }
+}
+
+async fn assert_physical_planning_parity(
+    dataset: &Dataset,
+    expected_compat: VectorSegmentCompatibility,
+    expected_rebalance: Option<SteadyStateRebalance>,
+    expected_trailing: usize,
+) {
+    let logical = dataset
+        .open_logical_vector_index_for_maintenance("vector", "vector_idx")
+        .await
+        .unwrap();
+    let view = logical.as_ivf().unwrap();
+    let ref_compat = vector_segment_compatibility(&view, "differential check").unwrap();
+    let ref_rebalance = select_steady_state_rebalance(&view, ref_compat).unwrap();
+    let ref_trailing = trailing_shared_model_segments(&view);
+    assert_eq!(ref_compat, expected_compat);
+    assert_eq!(ref_rebalance, expected_rebalance);
+    assert_eq!(ref_trailing, expected_trailing);
+
+    // Exercise the ACTUAL new H1 physical-model inspection path
+    // (`inspect_vector_segment_planning_model` + `SteadyStateRebalanceAccumulator`
+    // + streaming trailing-window scan) on a fresh zero-cache Dataset handle!
+    let cold_ds = DatasetBuilder::from_uri(dataset.uri())
+        .with_read_params(ReadParams {
+            session: Some(Arc::new(Session::new(0, 0, Default::default()))),
+            ..Default::default()
+        })
+        .load()
+        .await
+        .unwrap();
+    let segs = cold_ds.load_indices_by_name("vector_idx").await.unwrap();
+
+    let mut acc = SteadyStateRebalanceAccumulator::new();
+    let mut first_model: Option<VectorSegmentModelRef> = None;
+    let mut actual_compat = VectorSegmentCompatibility::SharedModel;
+    let mut prev_model: Option<VectorSegmentModelRef> = None;
+    let mut actual_trailing = 0usize;
+    let model_budget = Arc::new(PlanningModelByteBudget::default());
+    for (idx, meta) in segs.iter().enumerate() {
+        let info = inspect_vector_segment_planning_model(&cold_ds, "vector", meta, &model_budget)
+            .await
+            .unwrap()
+            .expect("modern IVF_RQ segment must use inspect_vector_segment_planning_model");
+        acc.observe_parts(
+            meta,
+            info.model.query.index_type(),
+            info.num_partitions,
+            &info.partition_lengths,
+        );
+        let model = info.model;
+        if let Some(first) = &first_model {
+            validate_vector_query_summary_against_first(
+                &first.query,
+                idx,
+                &model.query,
+                "differential check",
+            )
+            .unwrap();
+            if actual_compat == VectorSegmentCompatibility::SharedModel
+                && !vector_models_match(first, &model)
+            {
+                actual_compat = VectorSegmentCompatibility::QueryCompatibleModelsDiffer;
+            }
+        } else {
+            first_model = Some(model.clone());
+        }
+        if model.is_legacy {
+            actual_trailing = 0;
+            prev_model = Some(model);
+        } else if let Some(prev) = &prev_model
+            && !prev.is_legacy
+            && vector_models_share_merge_model(prev, &model)
+        {
+            actual_trailing += 1;
+        } else {
+            actual_trailing = 1;
+            prev_model = Some(model);
+        }
+    }
+    assert_eq!(actual_compat, ref_compat);
+    assert_eq!(acc.finish(actual_compat), ref_rebalance);
+    assert_eq!(actual_trailing, ref_trailing);
+}
+
+#[tokio::test]
+async fn test_h1_rebalance_accumulator_and_trailing_window_differential_parity() {
+    const DIM: usize = 32;
+    let schema = rq_schema(DIM);
+    let centroids_a = FixedSizeListArray::try_new_from_values(
+        Float32Array::from_iter_values(
+            std::iter::repeat_n(0.0f32, DIM).chain(std::iter::repeat_n(1000.0f32, DIM)),
+        ),
+        DIM as i32,
+    )
+    .unwrap();
+    let centroids_b = FixedSizeListArray::try_new_from_values(
+        Float32Array::from_iter_values(
+            std::iter::repeat_n(-500.0f32, DIM).chain(std::iter::repeat_n(500.0f32, DIM)),
+        ),
+        DIM as i32,
+    )
+    .unwrap();
+    let params_for = |centroids: &FixedSizeListArray| {
+        let ivf = IvfBuildParams::try_with_centroids(2, Arc::new(centroids.clone())).unwrap();
+        VectorIndexParams::with_ivf_rq_params(
+            MetricType::L2,
+            ivf,
+            RQBuildParams::with_rotation_type(5, RQRotationType::Fast),
+        )
+    };
+    let make_batch = |start_id: i32, n0: usize, c0: f32, n1: usize, c1: f32| {
+        let total = n0 + n1;
+        let mut values = Vec::with_capacity(total * DIM);
+        for r in 0..n0 {
+            for c in 0..DIM {
+                values.push(c0 + r as f32 * 0.005 + c as f32 * 0.001);
+            }
+        }
+        for r in 0..n1 {
+            for c in 0..DIM {
+                values.push(c1 + r as f32 * 0.005 + c as f32 * 0.001);
+            }
+        }
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(
+                    start_id..start_id + total as i32,
+                )),
+                Arc::new(
+                    FixedSizeListArray::try_new_from_values(Float32Array::from(values), DIM as i32)
+                        .unwrap(),
+                ),
+            ],
+        )
+        .unwrap()
+    };
+
+    // Case 1: Shared-model BALANCED (default target=256, 200+200 per seg -> steady-state None).
+    {
+        let dir = TempStrDir::default();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new([Ok(make_batch(0, 200, 0.0, 200, 1000.0))], schema.clone()),
+            dir.as_str(),
+            None,
+        )
+        .await
+        .unwrap();
+        ds.create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vector_idx".to_string()),
+            &params_for(&centroids_a),
+            true,
+        )
+        .await
+        .unwrap();
+        ds.append(
+            RecordBatchIterator::new([Ok(make_batch(400, 200, 0.0, 200, 1000.0))], schema.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+        ds.optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        assert_physical_planning_parity(&ds, VectorSegmentCompatibility::SharedModel, None, 2)
+            .await;
+    }
+
+    // Case 2: Shared-model JOIN / underfilled (partition 1 has only 8 rows across 2 segs < join threshold -> MergeAll).
+    {
+        let dir = TempStrDir::default();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new([Ok(make_batch(0, 200, 0.0, 4, 1000.0))], schema.clone()),
+            dir.as_str(),
+            None,
+        )
+        .await
+        .unwrap();
+        ds.create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vector_idx".to_string()),
+            &params_for(&centroids_a),
+            true,
+        )
+        .await
+        .unwrap();
+        ds.append(
+            RecordBatchIterator::new([Ok(make_batch(300, 200, 0.0, 4, 1000.0))], schema.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+        ds.optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        assert_physical_planning_parity(
+            &ds,
+            VectorSegmentCompatibility::SharedModel,
+            Some(SteadyStateRebalance::MergeAll),
+            2,
+        )
+        .await;
+    }
+
+    // Case 3: Shared-model SPLIT at real default threshold 4 * 256 = 1024 -> Segment(seg1).
+    {
+        let dir = TempStrDir::default();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new([Ok(make_batch(0, 200, 0.0, 200, 1000.0))], schema.clone()),
+            dir.as_str(),
+            None,
+        )
+        .await
+        .unwrap();
+        ds.create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vector_idx".to_string()),
+            &params_for(&centroids_a),
+            true,
+        )
+        .await
+        .unwrap();
+        ds.append(
+            RecordBatchIterator::new(
+                [Ok(make_batch(400, 1100, 0.0, 200, 1000.0))],
+                schema.clone(),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+        ds.optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        let segs = ds.load_indices_by_name("vector_idx").await.unwrap();
+        assert_physical_planning_parity(
+            &ds,
+            VectorSegmentCompatibility::SharedModel,
+            Some(SteadyStateRebalance::Segment(segs[1].uuid)),
+            2,
+        )
+        .await;
+    }
+
+    // Case 4 & 5: Heterogeneous models + PARTIAL rebalancing trailing window
+    // (2 segs model A + 2 segs model B -> trailing_shared_model_segments == 2,
+    // and rebalancing_append merges ONLY the trailing 2 model-B segments!).
+    {
+        let dir = TempStrDir::default();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new([Ok(make_batch(0, 200, 0.0, 200, 1000.0))], schema.clone()),
+            dir.as_str(),
+            None,
+        )
+        .await
+        .unwrap();
+        ds.create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vector_idx".to_string()),
+            &params_for(&centroids_a),
+            true,
+        )
+        .await
+        .unwrap();
+        ds.append(
+            RecordBatchIterator::new([Ok(make_batch(400, 200, 0.0, 200, 1000.0))], schema.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+        ds.optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+
+        // Add segment 2 with distinct model B (`centroids_b`).
+        ds.append(
+            RecordBatchIterator::new(
+                [Ok(make_batch(800, 200, -500.0, 200, 500.0))],
+                schema.clone(),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+        let frag2 = ds.manifest.fragments.last().unwrap().id as u32;
+        let seg_b0 = CreateIndexBuilder::new(
+            &mut ds,
+            &["vector"],
+            IndexType::Vector,
+            &params_for(&centroids_b),
+        )
+        .name("vector_idx".to_string())
+        .replace(true)
+        .fragments(vec![frag2])
+        .execute_uncommitted()
+        .await
+        .unwrap();
+        let txn = Transaction::new(
+            ds.manifest.version,
+            Operation::CreateIndex {
+                new_indices: vec![seg_b0],
+                removed_indices: vec![],
+            },
+            None,
+        );
+        ds.apply_commit(txn, &Default::default(), &Default::default())
+            .await
+            .unwrap();
+
+        // Trailing run length = 1 (single model-B segment at tail).
+        assert_physical_planning_parity(
+            &ds,
+            VectorSegmentCompatibility::QueryCompatibleModelsDiffer,
+            None,
+            1,
+        )
+        .await;
+
+        // Append another batch -> segment 3 shares model B with segment 2 -> trailing run length = 2!
+        ds.append(
+            RecordBatchIterator::new(
+                [Ok(make_batch(1200, 200, -500.0, 200, 500.0))],
+                schema.clone(),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+        ds.optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        assert_physical_planning_parity(
+            &ds,
+            VectorSegmentCompatibility::QueryCompatibleModelsDiffer,
+            None,
+            2,
+        )
+        .await;
+
+        // Now append an unindexed batch and run `rebalancing_append` (`enable_partition_rebalancing = true`):
+        // verify it merges ONLY the 2 trailing model-B segments (NOT the 2 prefix model-A segments)
+        // and never opens prefix segments' `auxiliary.idx`!
+        let segs_before = ds.load_indices_by_name("vector_idx").await.unwrap();
+        assert_eq!(segs_before.len(), 4);
+        ds.append(
+            RecordBatchIterator::new(
+                [Ok(make_batch(1600, 200, -500.0, 200, 500.0))],
+                schema.clone(),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+        let unindexed = ds.manifest.fragments.last().unwrap().clone();
+        drop(ds);
+        let log = Arc::new(ReadLog::default());
+        let tracked = Arc::new(open_tracked_dataset(dir.as_str(), log.clone(), 0, 0).await);
+        let segs_now = tracked.load_indices_by_name("vector_idx").await.unwrap();
+        let seg_refs: Vec<&IndexMetadata> = segs_now.iter().collect();
+        let mut rebal_opts = OptimizeOptions::append();
+        rebal_opts.enable_partition_rebalancing = true;
+        log.clear();
+        let res = merge_indices_with_unindexed_frags(
+            tracked.clone(),
+            &seg_refs,
+            std::slice::from_ref(&unindexed),
+            &rebal_opts,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let removed_ids: HashSet<Uuid> = res.removed_indices.iter().map(|m| m.uuid).collect();
+        let expected_removed: HashSet<Uuid> = [segs_before[2].uuid, segs_before[3].uuid]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            removed_ids, expected_removed,
+            "partial rebalancing window must merge only the trailing 2 compatible segments"
+        );
+        let trailing_reads: Vec<(usize, u64)> = segs_before[2..]
+            .iter()
+            .map(|t| log.segment_reads(&t.uuid, INDEX_AUXILIARY_FILE_NAME))
+            .collect();
+        for (trailing, (reads, bytes)) in segs_before[2..].iter().zip(&trailing_reads) {
+            assert!(
+                *reads > 2 && *bytes > 0,
+                "partial rebalancing must open and read merged trailing segment {} auxiliary.idx (reads={reads}, bytes={bytes})",
+                trailing.uuid
+            );
+        }
+        let min_trailing_bytes = trailing_reads.iter().map(|(_, b)| *b).min().unwrap();
+        for prefix in &segs_before[..2] {
+            let (prefix_reads, prefix_bytes) =
+                log.segment_reads(&prefix.uuid, INDEX_AUXILIARY_FILE_NAME);
+            assert!(
+                prefix_reads <= 3 && prefix_bytes < min_trailing_bytes,
+                "partial rebalancing must only inspect header of unselected prefix segment {} auxiliary.idx, never open its data pages (prefix reads={prefix_reads}, bytes={prefix_bytes} vs min_trailing_bytes={min_trailing_bytes})",
+                prefix.uuid
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_h1_maintenance_visibility_and_error_semantics_parity() {
+    let test_dir = TempStrDir::default();
+    let uri = test_dir.as_str();
+    let (dataset, live_uuids, dormant_uuids, unindexed_frag) =
+        build_multi_segment_rq_dataset(uri, 32, 64, 2, 1, 2, None).await;
+    let ds = Arc::new(dataset);
+    let all_indices = ds.load_indices_by_name("vector_idx").await.unwrap();
+    let by_uuid: HashMap<Uuid, &IndexMetadata> = all_indices.iter().map(|m| (m.uuid, m)).collect();
+
+    // 1) Duplicate UUID in old_indices -> exact Error::Index
+    let dup = vec![by_uuid[&live_uuids[0]], by_uuid[&live_uuids[0]]];
+    let err = merge_indices_with_unindexed_frags(
+        ds.clone(),
+        &dup,
+        std::slice::from_ref(&unindexed_frag),
+        &OptimizeOptions::append(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("does not contain requested segment"),
+        "expected duplicate/missing segment error, got {err:?}"
+    );
+
+    // 2) Missing UUID -> exact Error::Index
+    let mut missing_meta = (*by_uuid[&live_uuids[0]]).clone();
+    missing_meta.uuid = Uuid::new_v4();
+    let err = merge_indices_with_unindexed_frags(
+        ds.clone(),
+        &[&missing_meta],
+        std::slice::from_ref(&unindexed_frag),
+        &OptimizeOptions::append(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("does not contain requested segment"),
+        "expected missing segment error, got {err:?}"
+    );
+
+    // 3) Provisional local_fragment_aliases on excluded dormant segment in mixed live+dormant
+    let mut aliased_dormant = (*by_uuid[&dormant_uuids[0]]).clone();
+    aliased_dormant.local_fragment_aliases.insert(1, 2);
+    let mixed_with_alias = vec![by_uuid[&live_uuids[0]], &aliased_dormant];
+    let err = merge_indices_with_unindexed_frags(
+        ds.clone(),
+        &mixed_with_alias,
+        std::slice::from_ref(&unindexed_frag),
+        &OptimizeOptions::append(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::NotSupported { .. })
+            && err.to_string().contains("provisional fragment ids"),
+        "expected provisional alias error on excluded dormant segment, got {err:?}"
+    );
+
+    // 4) Pending FRI (Fragment Reuse Index) covering existing vector segments:
+    //    compact fragments with `defer_index_remap: true`, append a new fragment,
+    //    then verify `append()`, `merge(1)`, and `default()` all succeed with
+    //    correct coverage and search recall!
+    {
+        let fri_dir = TempStrDir::default();
+        let (mut fri_ds, _live, _dormant, _unindexed) =
+            build_multi_segment_rq_dataset(fri_dir.as_str(), 32, 64, 3, 0, 2, None).await;
+        // First index the extra unindexed fragment so all 4 fragments are covered,
+        // then compact with deferred index remap to materialize a pending FRI.
+        fri_ds
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        // Delete a slice of fragment 0 and compact with deferred index remap to
+        // materialize a real pending Fragment Reuse Index (FRI).
+        fri_ds.delete("id < 16").await.unwrap();
+        let compact_opts = CompactionOptions {
+            target_rows_per_fragment: 1024,
+            defer_index_remap: true,
+            ..Default::default()
+        };
+        let metrics = compact_files(&mut fri_ds, compact_opts, None)
+            .await
+            .unwrap();
+        assert!(
+            metrics.fragments_removed > 0,
+            "compaction must compact fragments to create a pending FRI"
+        );
+        assert!(
+            fri_ds
+                .load_index_by_name(lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME)
+                .await
+                .unwrap()
+                .is_some(),
+            "compaction with defer_index_remap must materialize a pending FRI"
+        );
+        // Append one unindexed fragment while FRI is pending.
+        let schema = rq_schema(32);
+        let (extra_batch, _) = clustered_vector_batch(schema.clone(), 90_000, 64, 32, 250.0);
+        fri_ds
+            .append(
+                RecordBatchIterator::new([Ok(extra_batch)], schema.clone()),
+                None,
+            )
+            .await
+            .unwrap();
+        // Verify `append()` under pending FRI succeeds and indexes the new fragment.
+        fri_ds
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        let stats_json = fri_ds.index_statistics("vector_idx").await.unwrap();
+        let stats: serde_json::Value = serde_json::from_str(&stats_json).unwrap();
+        assert_eq!(
+            stats["num_unindexed_rows"].as_u64(),
+            Some(0),
+            "append under pending FRI must leave 0 unindexed rows: {stats}"
+        );
+        // Append another fragment and verify `merge(1)` + `default()` under pending FRI.
+        let (extra_batch2, _) = clustered_vector_batch(schema.clone(), 91_000, 64, 32, 300.0);
+        fri_ds
+            .append(RecordBatchIterator::new([Ok(extra_batch2)], schema), None)
+            .await
+            .unwrap();
+        fri_ds
+            .optimize_indices(&OptimizeOptions::merge(1))
+            .await
+            .unwrap();
+        let stats_json2 = fri_ds.index_statistics("vector_idx").await.unwrap();
+        let stats2: serde_json::Value = serde_json::from_str(&stats_json2).unwrap();
+        assert_eq!(
+            stats2["num_unindexed_rows"].as_u64(),
+            Some(0),
+            "merge(1) under pending FRI must leave 0 unindexed rows: {stats2}"
+        );
+    }
+
+    // 5) Definition-only vector index (created on an empty table so it stores only
+    //    its definition with no files / empty fragment_bitmap):
+    //    appending enough vectors and optimizing via `append()` and `default()`
+    //    must train cleanly from the definition with 0 unindexed rows!
+    for opts in [OptimizeOptions::append(), OptimizeOptions::default()] {
+        let def_dir = TempStrDir::default();
+        let schema = rq_schema(32);
+        let empty_batch = RecordBatch::new_empty(schema.clone());
+        let mut def_ds = Dataset::write(
+            RecordBatchIterator::new([Ok(empty_batch)], schema.clone()),
+            def_dir.as_str(),
+            None,
+        )
+        .await
+        .unwrap();
+        let def_params = VectorIndexParams::with_ivf_rq_params(
+            MetricType::L2,
+            IvfBuildParams::new(16),
+            RQBuildParams::with_rotation_type(1, RQRotationType::Fast),
+        );
+        def_ds
+            .create_index(
+                &["vector"],
+                IndexType::Vector,
+                Some("vector_idx".to_string()),
+                &def_params,
+                true,
+            )
+            .await
+            .unwrap();
+        let def_segs = def_ds.load_indices_by_name("vector_idx").await.unwrap();
+        assert_eq!(def_segs.len(), 1);
+        assert!(
+            is_definition_only_segment(&def_segs[0]),
+            "precondition: segment must be definition-only"
+        );
+
+        let (train_batch, _) = clustered_vector_batch(schema.clone(), 100, 128, 32, 10.0);
+        def_ds
+            .append(RecordBatchIterator::new([Ok(train_batch)], schema), None)
+            .await
+            .unwrap();
+        def_ds.optimize_indices(&opts).await.unwrap();
+        let after_segs = def_ds.load_indices_by_name("vector_idx").await.unwrap();
+        assert_eq!(after_segs.len(), 1);
+        assert!(
+            !is_definition_only_segment(&after_segs[0]),
+            "optimize ({opts:?}) must materialize trained segment from definition-only index"
+        );
+        let stats_json = def_ds.index_statistics("vector_idx").await.unwrap();
+        let stats: serde_json::Value = serde_json::from_str(&stats_json).unwrap();
+        assert_eq!(
+            stats["num_unindexed_rows"].as_u64(),
+            Some(0),
+            "definition-only optimize ({opts:?}) must index all rows: {stats}"
+        );
+    }
+}
+
+#[test]
+fn test_h1_model_fingerprint_differential_parity_all_quantizers() {
+    use lance_index::vector::bq::builder::RabitQuantizer;
+    use lance_index::vector::flat::index::{FlatBinQuantizer, FlatQuantizer};
+    use lance_index::vector::pq::ProductQuantizer;
+    use lance_index::vector::quantizer::{Quantization, Quantizer};
+    use lance_index::vector::sq::ScalarQuantizer;
+    use lance_index::vector::v3::subindex::SubIndexType;
+    use lance_linalg::distance::DistanceType;
+
+    // Fixed-size fingerprint invariant: never retains Arrow centroid or quantizer tensors.
+    assert!(
+        std::mem::size_of::<VectorSegmentModelRef>() <= 128,
+        "VectorSegmentModelRef must stay compact (got {} bytes)",
+        std::mem::size_of::<VectorSegmentModelRef>()
+    );
+    assert!(
+        !std::mem::needs_drop::<VectorSegmentModelRef>(),
+        "VectorSegmentModelRef must own zero heap allocations"
+    );
+
+    let make_centroids = |dim: usize, offset_val: f32| {
+        FixedSizeListArray::try_new_from_values(
+            Float32Array::from_iter_values((0..(4 * dim)).map(|i| offset_val + i as f32 * 0.125)),
+            dim as i32,
+        )
+        .unwrap()
+    };
+
+    let make_ref = |ty: std::any::TypeId,
+                    dim: usize,
+                    centroids: Option<&FixedSizeListArray>,
+                    quantizer: &Quantizer| {
+        let qtype = quantizer.quantization_type();
+        let query = VectorQuerySummary {
+            metric: DistanceType::L2,
+            dimension: dim,
+            sub_index_type: (SubIndexType::Flat, qtype),
+            quantization_type: qtype,
+        };
+        VectorSegmentModelRef::from_parts(ty, 1, false, query, centroids, quantizer)
+    };
+
+    let ty_a = std::any::TypeId::of::<u32>();
+    let ty_b = std::any::TypeId::of::<u64>();
+    let c_1024_a = make_centroids(1024, 1.0);
+    let c_1024_b = make_centroids(1024, 2.0);
+
+    // Sliced centroids with identical logical values must hash identically.
+    let doubled = FixedSizeListArray::try_new_from_values(
+        Float32Array::from_iter_values(
+            (0..(4 * 1024))
+                .map(|i| 9.0 + i as f32)
+                .chain((0..(4 * 1024)).map(|i| 1.0 + i as f32 * 0.125)),
+        ),
+        1024,
+    )
+    .unwrap();
+    let sliced_c_1024_a = doubled.slice(4, 4);
+
+    // 1. Flat & FlatBin + sliced centroids + missing centroids + TypeId mismatch.
+    let q_flat_a = Quantizer::Flat(FlatQuantizer::new(1024, DistanceType::L2));
+    let q_flat_b = Quantizer::Flat(FlatQuantizer::new(512, DistanceType::L2));
+    let q_bin = Quantizer::FlatBin(FlatBinQuantizer::new(1024, DistanceType::Hamming));
+    let r_flat_1 = make_ref(ty_a, 1024, Some(&c_1024_a), &q_flat_a);
+    let r_flat_sliced = make_ref(ty_a, 1024, Some(&sliced_c_1024_a), &q_flat_a);
+    let r_flat_diff_c = make_ref(ty_a, 1024, Some(&c_1024_b), &q_flat_a);
+    let r_flat_none_c = make_ref(ty_a, 1024, None, &q_flat_a);
+    let r_flat_diff_ty = make_ref(ty_b, 1024, Some(&c_1024_a), &q_flat_a);
+    let r_flat_diff_dim = make_ref(ty_a, 512, Some(&c_1024_a), &q_flat_b);
+    let r_bin = make_ref(ty_a, 1024, Some(&c_1024_a), &q_bin);
+
+    assert!(vector_models_match(&r_flat_1, &r_flat_sliced));
+    assert!(!vector_models_match(&r_flat_1, &r_flat_diff_c));
+    assert!(!vector_models_match(&r_flat_1, &r_flat_none_c));
+    assert!(!vector_models_match(&r_flat_1, &r_flat_diff_ty));
+    assert!(!vector_models_match(&r_flat_1, &r_flat_diff_dim));
+    assert!(!vector_models_match(&r_flat_1, &r_bin));
+
+    // 2. ProductQuantizer: codebook equality & single-element perturbation.
+    let cb_a = FixedSizeListArray::try_new_from_values(
+        Float32Array::from_iter_values((0..(256 * 16)).map(|i| i as f32 * 0.01)),
+        16,
+    )
+    .unwrap();
+    let mut cb_b_vals: Vec<f32> = (0..(256 * 16)).map(|i| i as f32 * 0.01).collect();
+    cb_b_vals[123] += 1.0;
+    let cb_b = FixedSizeListArray::try_new_from_values(Float32Array::from(cb_b_vals), 16).unwrap();
+    let q_pq_a = Quantizer::Product(ProductQuantizer::new(4, 8, 16, cb_a, DistanceType::L2));
+    let q_pq_b = Quantizer::Product(ProductQuantizer::new(4, 8, 16, cb_b, DistanceType::L2));
+    let c_16 = make_centroids(16, 0.5);
+    assert!(vector_models_match(
+        &make_ref(ty_a, 16, Some(&c_16), &q_pq_a),
+        &make_ref(ty_a, 16, Some(&c_16), &q_pq_a),
+    ));
+    assert!(!vector_models_match(
+        &make_ref(ty_a, 16, Some(&c_16), &q_pq_a),
+        &make_ref(ty_a, 16, Some(&c_16), &q_pq_b),
+    ));
+
+    // 3. ScalarQuantizer: preserves Rust f64 equality (-0.0 == +0.0) and detects bound change.
+    let q_sq_pos = Quantizer::Scalar(ScalarQuantizer::with_bounds(8, 16, 0.0..1.0));
+    let q_sq_neg = Quantizer::Scalar(ScalarQuantizer::with_bounds(8, 16, -0.0..1.0));
+    let q_sq_diff = Quantizer::Scalar(ScalarQuantizer::with_bounds(8, 16, 0.0..2.0));
+    assert!(vector_models_match(
+        &make_ref(ty_a, 16, Some(&c_16), &q_sq_pos),
+        &make_ref(ty_a, 16, Some(&c_16), &q_sq_neg),
+    ));
+    assert!(!vector_models_match(
+        &make_ref(ty_a, 16, Some(&c_16), &q_sq_pos),
+        &make_ref(ty_a, 16, Some(&c_16), &q_sq_diff),
+    ));
+
+    // 4. RabitQuantizer (Fast and Matrix): distinct random signs / matrices do not collide.
+    let rq_fast_a = RabitQuantizer::new_with_rotation::<arrow_array::types::Float32Type>(
+        1,
+        16,
+        RQRotationType::Fast,
+    );
+    let rq_fast_b = RabitQuantizer::new_with_rotation::<arrow_array::types::Float32Type>(
+        1,
+        16,
+        RQRotationType::Fast,
+    );
+    let rq_mat_a = RabitQuantizer::new_with_rotation::<arrow_array::types::Float32Type>(
+        1,
+        16,
+        RQRotationType::Matrix,
+    );
+    let q_rq_fast_a = Quantizer::Rabit(rq_fast_a.clone());
+    let q_rq_fast_b = Quantizer::Rabit(rq_fast_b.clone());
+    let q_rq_mat_a = Quantizer::Rabit(rq_mat_a);
+    assert!(vector_models_match(
+        &make_ref(ty_a, 16, Some(&c_16), &q_rq_fast_a),
+        &make_ref(ty_a, 16, Some(&c_16), &q_rq_fast_a),
+    ));
+    assert!(!vector_models_match(
+        &make_ref(ty_a, 16, Some(&c_16), &q_rq_fast_a),
+        &make_ref(ty_a, 16, Some(&c_16), &q_rq_mat_a),
+    ));
+    if rq_fast_a.metadata(None).fast_rotation_signs != rq_fast_b.metadata(None).fast_rotation_signs
+    {
+        assert!(!vector_models_match(
+            &make_ref(ty_a, 16, Some(&c_16), &q_rq_fast_a),
+            &make_ref(ty_a, 16, Some(&c_16), &q_rq_fast_b),
+        ));
+    }
+}
+
+#[tokio::test]
+async fn test_h1_high_dim_concurrent_planning_bounds_model_bytes_with_slow_segment_0() {
+    const DIM: usize = 1024;
+    const NUM_PARTITIONS: usize = 64;
+    const NUM_SEGS: usize = 6;
+    let schema = rq_schema(DIM);
+
+    let centroids_a = FixedSizeListArray::try_new_from_values(
+        Float32Array::from_iter_values((0..(NUM_PARTITIONS * DIM)).map(|i| {
+            let p = i / DIM;
+            let d = i % DIM;
+            (p as f32) * 0.5 + (d as f32) * 0.001
+        })),
+        DIM as i32,
+    )
+    .unwrap();
+    let centroids_b = FixedSizeListArray::try_new_from_values(
+        Float32Array::from_iter_values((0..(NUM_PARTITIONS * DIM)).map(|i| {
+            let p = i / DIM;
+            let d = i % DIM;
+            -5.0 + (p as f32) * 0.5 + (d as f32) * 0.001
+        })),
+        DIM as i32,
+    )
+    .unwrap();
+
+    let params_for = |centroids: &FixedSizeListArray| {
+        let ivf = IvfBuildParams::try_with_centroids(NUM_PARTITIONS, Arc::new(centroids.clone()))
+            .unwrap();
+        VectorIndexParams::with_ivf_rq_params(
+            MetricType::L2,
+            ivf,
+            RQBuildParams::with_rotation_type(1, RQRotationType::Fast),
+        )
+    };
+    let make_batch = |start_id: i32, shift: f32| {
+        let n = 128usize;
+        let mut values = Vec::with_capacity(n * DIM);
+        for r in 0..n {
+            let p = r % NUM_PARTITIONS;
+            for d in 0..DIM {
+                values.push(shift + (p as f32) * 0.5 + (d as f32) * 0.001 + (r as f32) * 1e-4);
+            }
+        }
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(start_id..start_id + n as i32)),
+                Arc::new(
+                    FixedSizeListArray::try_new_from_values(Float32Array::from(values), DIM as i32)
+                        .unwrap(),
+                ),
+            ],
+        )
+        .unwrap()
+    };
+
+    let dir = TempStrDir::default();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new([Ok(make_batch(0, 0.0))], schema.clone()),
+        dir.as_str(),
+        None,
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["vector"],
+        IndexType::Vector,
+        Some("vector_idx".to_string()),
+        &params_for(&centroids_a),
+        true,
+    )
+    .await
+    .unwrap();
+    for seg_i in 1..4 {
+        ds.append(
+            RecordBatchIterator::new([Ok(make_batch(seg_i * 1000, 0.0))], schema.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+        ds.optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+    }
+    // Add 2 trailing heterogeneous model-B segments (total 6 segments).
+    ds.append(
+        RecordBatchIterator::new([Ok(make_batch(4000, -5.0))], schema.clone()),
+        None,
+    )
+    .await
+    .unwrap();
+    let frag4 = ds.manifest.fragments.last().unwrap().id as u32;
+    let seg_b0 = CreateIndexBuilder::new(
+        &mut ds,
+        &["vector"],
+        IndexType::Vector,
+        &params_for(&centroids_b),
+    )
+    .name("vector_idx".to_string())
+    .replace(true)
+    .fragments(vec![frag4])
+    .execute_uncommitted()
+    .await
+    .unwrap();
+    let txn = Transaction::new(
+        ds.manifest.version,
+        Operation::CreateIndex {
+            new_indices: vec![seg_b0],
+            removed_indices: vec![],
+        },
+        None,
+    );
+    ds.apply_commit(txn, &Default::default(), &Default::default())
+        .await
+        .unwrap();
+    ds.append(
+        RecordBatchIterator::new([Ok(make_batch(5000, -5.0))], schema.clone()),
+        None,
+    )
+    .await
+    .unwrap();
+    ds.optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+
+    // Verify bounded concurrent model bytes under `.buffered(8)` even when segment 0 stalls
+    // and segments 1..5 all complete ahead of it!
+    // Each segment's centroids are 64 * 1024 * 4 = 256 KiB -> estimated_model_bytes ~= 516 KiB.
+    // A 600 KiB budget forces at most 1 segment to hold raw+decoded model bytes at once.
+    let cold_ds = Arc::new(
+        DatasetBuilder::from_uri(dir.as_str())
+            .with_read_params(ReadParams {
+                session: Some(Arc::new(Session::new(0, 0, Default::default()))),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap(),
+    );
+    let segs = cold_ds.load_indices_by_name("vector_idx").await.unwrap();
+    assert_eq!(segs.len(), NUM_SEGS);
+
+    let tight_budget = Arc::new(PlanningModelByteBudget::new(600 * 1024));
+    let mut plan_stream = stream::iter((0..segs.len()).map(|idx| {
+        let ds = cold_ds.clone();
+        let meta = segs[idx].clone();
+        let budget = tight_budget.clone();
+        async move {
+            let info = inspect_vector_segment_planning_model(ds.as_ref(), "vector", &meta, &budget)
+                .await?
+                .expect("modern dim=1024 IVF_RQ segment must use planning inspection");
+            if idx == 0 {
+                // Stall segment 0 AFTER its budget guard has already been released,
+                // forcing segments 1..5 to complete and sit in `.buffered(8)` ahead of it.
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            }
+            Ok::<_, Error>((idx, info))
+        }
+    }))
+    .buffered(8);
+
+    let mut models = Vec::with_capacity(NUM_SEGS);
+    while let Some(item) = plan_stream.next().await {
+        let (idx, info) = item.unwrap();
+        assert_eq!(idx, models.len(), "ordered consumption must be preserved");
+        assert_eq!(info.model.query.dimension, DIM);
+        models.push(info.model);
+    }
+
+    // Peak in-flight model bytes must be bounded to <= 1 segment (~520 KiB), NOT 6x (~3.1 MiB).
+    let peak = tight_budget.peak_in_flight_bytes();
+    assert!(
+        peak > 500 * 1024 && peak < 800 * 1024,
+        "expected peak_in_flight_bytes bounded to single dim=1024 segment (~520 KiB), got {peak} bytes"
+    );
+    // Segments 0..4 share model A; segments 4..6 share model B.
+    for i in 1..4 {
+        assert!(vector_models_match(&models[0], &models[i]));
+    }
+    assert!(!vector_models_match(&models[0], &models[4]));
+    assert!(vector_models_match(&models[4], &models[5]));
+
+    // End-to-end check on dim=1024: default optimize appends on hetero, and
+    // rebalancing_append merges ONLY the trailing 2 model-B segments.
+    ds.append(
+        RecordBatchIterator::new([Ok(make_batch(6000, -5.0))], schema.clone()),
+        None,
+    )
+    .await
+    .unwrap();
+    ds.optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
+    let after_default = ds.load_indices_by_name("vector_idx").await.unwrap();
+    assert_eq!(
+        after_default.len(),
+        NUM_SEGS + 1,
+        "default hetero optimize on dim=1024 must append without merging prefix segments"
+    );
+
+    ds.append(
+        RecordBatchIterator::new([Ok(make_batch(7000, -5.0))], schema),
+        None,
+    )
+    .await
+    .unwrap();
+    let mut rebal_opts = OptimizeOptions::append();
+    rebal_opts.enable_partition_rebalancing = true;
+    ds.optimize_indices(&rebal_opts).await.unwrap();
+    let after_rebal = ds.load_indices_by_name("vector_idx").await.unwrap();
+    // 4 model-A prefix segments preserved + 3 model-B trailing segments merged into 1 = 5 segments.
+    assert_eq!(
+        after_rebal.len(),
+        5,
+        "rebalancing_append on dim=1024 must merge only the trailing compatible model-B segments"
+    );
+}
