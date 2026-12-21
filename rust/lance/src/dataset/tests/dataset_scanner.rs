@@ -1083,6 +1083,93 @@ async fn test_fts_list_postfilter_vector_search(#[case] is_large_list: bool) {
     );
 }
 
+/// The text of a post-filter can sit in a struct the vector search carries
+/// completely, partly, or not at all.
+#[rstest]
+#[case::without_struct(&["id"])]
+#[case::sibling_only(&["id", "docs.title"])]
+#[case::whole_struct(&["id", "docs"])]
+#[tokio::test]
+async fn test_fts_nested_postfilter_vector_search(#[case] projection: &[&str]) {
+    // Only `body` is searched, so a match in `title` must not count.
+    let titles: ArrayRef = Arc::new(StringArray::from(vec!["a", "target", "c", "target"]));
+    let bodies: ArrayRef = Arc::new(StringArray::from(vec![
+        Some("target"),
+        Some("other"),
+        Some("other target"),
+        None,
+    ]));
+    let docs = StructArray::from(vec![
+        (
+            Arc::new(ArrowField::new("title", DataType::Utf8, true)),
+            titles,
+        ),
+        (
+            Arc::new(ArrowField::new("body", DataType::Utf8, true)),
+            bodies,
+        ),
+    ]);
+    let docs_field = ArrowField::new("docs", docs.data_type().clone(), true);
+    let docs: ArrayRef = Arc::new(docs);
+    let vectors = FixedSizeListArray::try_new_from_values(
+        Float32Array::from_iter_values((0..4).flat_map(|i| [i as f32; 2])),
+        2,
+    )
+    .unwrap();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("vector", vectors.data_type().clone(), false),
+        docs_field,
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..4)),
+            Arc::new(vectors),
+            docs,
+        ],
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["docs.body"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+
+    for prefilter in [true, false] {
+        let query = MatchQuery::new("target".to_owned()).with_column(Some("docs.body".to_owned()));
+        let mut scanner = dataset.scan();
+        scanner
+            .project(projection)
+            .unwrap()
+            .nearest("vector", &Float32Array::from(vec![0.0, 0.0]), 4)
+            .unwrap()
+            .prefilter(prefilter)
+            .filter_query(QueryFilter::Fts(FullTextSearchQuery::new_query(
+                FtsQuery::Match(query),
+            )))
+            .unwrap();
+        let plan = scanner.explain_plan(false).await.unwrap();
+        assert_eq!(plan.contains("FlatMatchFilter:"), !prefilter, "{plan}");
+        let result = scanner.try_into_batch().await.unwrap();
+        let mut ids = result["id"].as_primitive::<Int32Type>().values().to_vec();
+        ids.sort_unstable();
+        assert_eq!(ids, [0, 2], "prefilter={prefilter}\n{plan}");
+    }
+}
+
 #[tokio::test]
 async fn test_scan_limit_offset_preserves_json_extension_metadata() {
     let schema = Arc::new(ArrowSchema::new(vec![
