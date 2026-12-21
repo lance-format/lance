@@ -649,6 +649,26 @@ def _coerce_query_vector(
     return (query, len(query))
 
 
+def _cast_query_to_element_type(query: pa.Array, element_type: pa.DataType) -> pa.Array:
+    """Cast a single query vector to the exact element type of a vector column.
+
+    ``ScannerBuilder.nearest`` queries get this cast in Rust. Vector search filters
+    reach the distance kernels as they are, and those reject any other type.
+    """
+    if query.type == element_type or pa.types.is_nested(query.type):
+        return query
+    if pa.types.is_float16(element_type):
+        # Older PyArrow versions cannot cast to float16.
+        values = query.to_numpy(zero_copy_only=False).astype(np.float16)
+        return pa.array(values, type=element_type)
+    if pa.types.is_uint8(element_type):
+        # ``nearest`` drops the fraction of a query on a UInt8 column.
+        return pc.trunc(query).cast(element_type)
+    if pa.types.is_floating(element_type):
+        return query.cast(element_type)
+    return query
+
+
 def _build_vector_search_query(
     column: str,
     q,
@@ -1150,7 +1170,7 @@ class ScannerBuilder:
             )
         elif isinstance(filter, VectorSearchQuery):
             self._search_filter = PySearchFilter.from_vector_search_query(
-                filter.inner()
+                filter._inner_for_dataset(self.ds)
             )
         elif isinstance(filter, str):
             self._filter = filter
@@ -2398,9 +2418,13 @@ class VectorSearchQuery:
         search_effort: Optional[float] = None,
         rq_graph_scoring: Literal["multi_bit", "one_bit_rerank"] = "multi_bit",
     ):
-        self._inner = _build_vector_search_query(
-            column,
-            q,
+        # The column's element type is only known once the query is used with a
+        # dataset. Until then also keep the coordinates in float64, which holds
+        # every value of the supported element types exactly.
+        exact_q, _ = _coerce_query_vector(q, target_element_type=pa.float64())
+        self._params: Dict[str, Any] = dict(
+            column=column,
+            q=exact_q,
             k=k,
             metric=metric,
             nprobes=nprobes,
@@ -2414,9 +2438,22 @@ class VectorSearchQuery:
             search_effort=search_effort,
             rq_graph_scoring=rq_graph_scoring,
         )
+        self._inner = _build_vector_search_query(**{**self._params, "q": q})
 
     def inner(self):
         return self._inner
+
+    def _inner_for_dataset(self, dataset: LanceDataset) -> dict:
+        """Return the query with its vector in the column's element type."""
+        inner = _build_vector_search_query(dataset=dataset, **self._params)
+        lance_field = dataset._ds.lance_schema.field_case_insensitive(inner["column"])
+        vector_type = lance_field.to_arrow().type
+        if hasattr(vector_type, "storage_type"):
+            vector_type = vector_type.storage_type
+        if pa.types.is_list(vector_type):
+            vector_type = vector_type.value_type
+        inner["q"] = _cast_query_to_element_type(inner["q"], vector_type.value_type)
+        return inner
 
 
 @_coerce_source.register(LanceScanner)

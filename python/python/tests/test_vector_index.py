@@ -5015,6 +5015,55 @@ def test_vector_search_filter_uses_the_index_metric(tmp_path):
     assert sorted(scanner.to_table()["id"].to_pylist()) == [0, 1, 2, 3]
 
 
+@pytest.mark.parametrize("prefilter", [True, False])
+@pytest.mark.parametrize("dtype", ["int8", "uint8", "float16", "float32", "float64"])
+def test_vector_search_filter_matches_column_element_type(tmp_path, dtype, prefilter):
+    # The query was always sent as float32, which the distance kernels reject for
+    # every other element type.
+    rng = np.random.default_rng(7)
+    query = rng.integers(0, 100, size=8)
+    if dtype == "uint8":
+        # Each row differs from the query in a different number of bits.
+        metric = "hamming"
+        distances = rng.permutation(40)
+        flipped = np.arange(64) < distances[:, None]
+        vectors = np.packbits(flipped, axis=1) ^ query.astype(np.uint8)
+    else:
+        metric = "l2"
+        vectors = rng.integers(0, 100, size=(40, 8)).astype(dtype)
+        distances = ((vectors.astype(np.float64) - query) ** 2).sum(axis=1)
+    assert len(set(distances)) == 40
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": pa.array(range(40), pa.int64()),
+                "vector": pa.FixedSizeListArray.from_arrays(
+                    pa.array(vectors.reshape(-1)), 8
+                ),
+                "text": ["match" if i % 2 == 0 else "other" for i in range(40)],
+            }
+        ),
+        tmp_path / "ds",
+    )
+    ds.create_scalar_index("text", "INVERTED")
+
+    nearest = np.argsort(distances)
+    if prefilter:
+        # Text search over the 10 nearest rows.
+        expected = [i for i in nearest[:10] if i % 2 == 0]
+    else:
+        # The 10 nearest rows of the text search result.
+        expected = [i for i in nearest if i % 2 == 0][:10]
+
+    result = ds.to_table(
+        columns=["id"],
+        filter=VectorSearchQuery("vector", query, k=10, metric=metric),
+        full_text_query=MatchQuery("match", column="text"),
+        prefilter=prefilter,
+    )
+    assert sorted(result["id"].to_pylist()) == sorted(expected)
+
+
 def test_scanner_rejects_unknown_index_segments(tmp_path):
     tbl = create_table()
     dataset = lance.write_dataset(tbl, tmp_path)
