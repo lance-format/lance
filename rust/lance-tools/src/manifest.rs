@@ -13,9 +13,9 @@ use lance_table::feature_flags::{
     FLAG_FRAGMENT_TREE, FLAG_INDEPENDENT_COVERING_FIELDS, FLAG_INDEX_MINOR_VERSIONS,
     FLAG_INLINE_DELETIONS, FLAG_LOCAL_FRAGMENT_ALIASES, FLAG_MANAGED_BLOBS,
     FLAG_MIXED_DATA_FILE_VERSIONS, FLAG_NON_REUSABLE_FIELD_IDS, FLAG_OBJECT_METADATA,
-    FLAG_ROW_ADDR_INDICES, FLAG_SPILLED_ROW_LINEAGE, FLAG_STABLE_ROW_IDS, FLAG_TABLE_CONFIG,
-    FLAG_TABLE_UUID, FLAG_UNKNOWN, FLAG_UNSTABLE_DATA_OVERLAY_FILES, FLAG_USE_V2_FORMAT_DEPRECATED,
-    FLAG_ZONE_WRITE_SEEDS,
+    FLAG_ROW_ADDR_INDICES, FLAG_ROW_ADDR_INVERTED_VECTOR_INDICES, FLAG_SPILLED_ROW_LINEAGE,
+    FLAG_STABLE_ROW_IDS, FLAG_TABLE_CONFIG, FLAG_TABLE_UUID, FLAG_UNKNOWN,
+    FLAG_UNSTABLE_DATA_OVERLAY_FILES, FLAG_USE_V2_FORMAT_DEPRECATED, FLAG_ZONE_WRITE_SEEDS,
 };
 use lance_table::format::overlay::OverlayCoverage;
 use lance_table::format::{
@@ -1355,6 +1355,10 @@ fn format_feature_flags(flags: u64) -> String {
         (FLAG_DECIMAL32_AND_DECIMAL64, "decimal32_and_decimal64"),
         (FLAG_INDEX_MINOR_VERSIONS, "index_minor_versions"),
         (FLAG_TABLE_UUID, "table_uuid"),
+        (
+            FLAG_ROW_ADDR_INVERTED_VECTOR_INDICES,
+            "row_addr_inverted_vector_indices",
+        ),
     ];
     let mut names = known_flags
         .iter()
@@ -1637,6 +1641,10 @@ mod tests {
             (FLAG_DECIMAL32_AND_DECIMAL64, "decimal32_and_decimal64"),
             (FLAG_INDEX_MINOR_VERSIONS, "index_minor_versions"),
             (FLAG_TABLE_UUID, "table_uuid"),
+            (
+                FLAG_ROW_ADDR_INVERTED_VECTOR_INDICES,
+                "row_addr_inverted_vector_indices",
+            ),
         ];
         let rendered = format_feature_flags(FLAG_UNKNOWN - 1);
         for (_, name) in known_flags {

@@ -576,7 +576,16 @@ class VectorRowAddressDomainIndex(UpgradeDowngradeTest):
         ):
             _assert_row_address_writes_fenced(ds, data, self.compat_version)
             return
-        ds.insert(data)
+        try:
+            ds.insert(data)
+        except OSError as error:
+            if (
+                not self._running_in_old_venv
+                or "cannot be written by this version" not in str(error)
+            ):
+                raise
+            _assert_row_address_writes_fenced(ds, data, self.compat_version)
+            return
         # For the current build updating a legacy row-id-domain segment, this
         # merges in that same domain -- see the class docstring.
         ds.optimize.optimize_indices()
@@ -584,9 +593,7 @@ class VectorRowAddressDomainIndex(UpgradeDowngradeTest):
 
         # A row count alone would still pass if the update silently left the
         # column unindexed (a flat scan gives the same counts), so also check
-        # the index is used wherever this writer can read it. A 15.x writer
-        # reaches here -- it maintains coverage safely -- but cannot read
-        # index_version 4, so against one it keeps answering by scan.
+        # the index is used wherever this writer can read it.
         self._assert_queryable(expect_index_used=self._supports_row_address_index())
         ds = lance.dataset(self.path)
         assert ds.count_rows() == new_key + 1
