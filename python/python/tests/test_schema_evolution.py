@@ -453,6 +453,48 @@ def test_add_columns_udf_pandas_uses_output_schema(tmp_path):
     }
 
 
+@pytest.mark.parametrize(
+    ("data_type", "values"),
+    [
+        pytest.param(pa.int64(), [1.5, 2.0], id="fraction"),
+        pytest.param(pa.list_(pa.int64()), [[1.5], [2.5]], id="fraction_in_list"),
+        pytest.param(pa.int8(), [1, 300], id="overflow"),
+        pytest.param(
+            pa.struct([("x", pa.int64())]), [{"x": 1}, {"x": 2, "y": 3}], id="field"
+        ),
+        pytest.param(
+            pa.list_(pa.struct([("x", pa.int64())])),
+            [[{"x": 1}], [{"x": 2, "y": 3}]],
+            id="field_in_list",
+        ),
+    ],
+)
+def test_add_columns_udf_pandas_rejects_lossy_values(tmp_path, data_type, values):
+    dataset = lance.write_dataset(pa.table({"a": [0, 1]}), tmp_path)
+
+    @lance.batch_udf(output_schema=pa.schema([pa.field("b", data_type)]))
+    def func(batch):
+        return pd.DataFrame({"b": [values[i] for i in batch["a"].to_pylist()]})
+
+    with pytest.raises(Exception):
+        dataset.add_columns(func)
+    assert lance.dataset(tmp_path).schema.names == ["a"]
+
+
+@pytest.mark.parametrize("decorated", [False, True])
+def test_add_columns_pandas_inferred_schema_rejects_new_field(tmp_path, decorated):
+    # The schema is inferred from the first row, which lacks `y`.
+    dataset = lance.write_dataset(pa.table({"a": [0, 1]}), tmp_path)
+
+    def func(batch):
+        rows = [{"x": 1}, {"x": 2, "y": 3}]
+        return pd.DataFrame({"b": [rows[i] for i in batch["a"].to_pylist()]})
+
+    with pytest.raises(Exception, match="does not match the expected schema"):
+        dataset.add_columns(lance.batch_udf()(func) if decorated else func)
+    assert lance.dataset(tmp_path).schema.names == ["a"]
+
+
 def test_add_columns_udf_pandas_rejects_other_columns(tmp_path):
     dataset = lance.write_dataset(pa.table({"a": [1, 2]}), tmp_path)
 
