@@ -13,6 +13,7 @@ use arrow_array::{
     Array, ArrayRef, FixedSizeListArray, Float32Array, RecordBatch, UInt32Array, UInt64Array,
 };
 use arrow_schema::Schema;
+use itertools::iproduct;
 use lance_arrow::{FixedSizeListArrayExt, RecordBatchExt};
 use lance_linalg::distance::DistanceType;
 use lance_linalg::simd::dist_table::SAFE_U16_CODE_LEN;
@@ -818,7 +819,6 @@ fn lazy_replay_equals_dense_heap(
     #[values(2, 3, 4, 5, 6, 7, 8, 9)] bits: u8,
     #[values(DistanceType::L2, DistanceType::Dot, DistanceType::Cosine)] metric: DistanceType,
 ) {
-    const SEEDS: u64 = 20;
     const POOL_ROWS: [usize; 9] = [0, 1, 17, 31, 32, 33, 64, 100, 150];
     let metric_seed = match metric {
         DistanceType::L2 => 1,
@@ -853,8 +853,22 @@ fn lazy_replay_equals_dense_heap(
     scores.sort_by(f32::total_cmp);
     let quantile = |q: f64| scores[(q * (scores.len() - 1) as f64) as usize];
 
+    let bounds = [
+        (None, None),
+        (Some(quantile(0.1)), None),
+        (None, Some(quantile(0.6))),
+        (Some(quantile(0.05)), Some(quantile(0.7))),
+    ];
+    // Every case runs each discrete scan option; only the probe sequence and
+    // the gathers are drawn at random.
+    let scenarios = iproduct!(
+        bounds,
+        [ApproxMode::Normal, ApproxMode::Accurate],
+        [false, true]
+    );
+
     let mut prunes = HeapPrunes::default();
-    for seed in 0..SEEDS {
+    for (seed, ((lower, upper), approx_mode, is_filtered)) in (0u64..).zip(scenarios) {
         let mut rng = SplitMix64(seed ^ 0xA5A5_0000);
         let mut order: Vec<usize> = (0..pool.len()).collect();
         for i in (1..order.len()).rev() {
@@ -865,18 +879,7 @@ fn lazy_replay_equals_dense_heap(
             .map(|&part| &pool[part])
             .collect();
         let total: usize = partitions.iter().map(|partition| partition.len()).sum();
-        let approx_mode = if rng.below(2) == 0 {
-            ApproxMode::Normal
-        } else {
-            ApproxMode::Accurate
-        };
-        let (lower, upper) = match rng.below(4) {
-            0 => (None, None),
-            1 => (Some(quantile(0.1)), None),
-            2 => (None, Some(quantile(0.6))),
-            _ => (Some(quantile(0.05)), Some(quantile(0.7))),
-        };
-        let filter: Option<HashSet<u64>> = (rng.below(3) == 0).then(|| {
+        let filter: Option<HashSet<u64>> = is_filtered.then(|| {
             partitions
                 .iter()
                 .flat_map(|partition| partition.row_ids.iter().copied())
