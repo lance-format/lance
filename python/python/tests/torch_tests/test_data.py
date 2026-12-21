@@ -1461,3 +1461,25 @@ def test_safe_lance_dataset_worker_uses_dataset_options(tmp_path: Path):
     assert [r["id"] for r in rows] == [1, 2, 3], (
         "Worker reopened dataset without dataset_options (got version 2 data)"
     )
+
+
+@pytest.mark.parametrize("samples", [0, 3, 12])
+@pytest.mark.parametrize("scope", ["filter", "fragments", "slices", "empty"])
+def test_loader_samples_only_from_saved_scan(tmp_path, scope, samples):
+    uri = tmp_path / "data.lance"
+    ds = lance.write_dataset(pa.table({"id": range(12)}), uri, max_rows_per_file=2)
+    last = ds.get_fragments()[-1]
+    options = {
+        "filter": {"filter": "id >= 10"},
+        "fragments": {"fragments": [last]},
+        "slices": {"fragment_slices": [lance.FragmentSlice(last.fragment_id, 0, 1)]},
+        "empty": {"fragments": []},
+    }[scope]
+    view = lance.dataset(uri, default_scan_options=options)
+    loader = torch.utils.data.DataLoader(
+        LanceDataset(view, batch_size=2, columns=["id"], samples=samples),
+        batch_size=None,
+    )
+    assert sorted(row for batch in loader for row in batch.tolist()) == sorted(
+        view.to_table()["id"].to_pylist()
+    )

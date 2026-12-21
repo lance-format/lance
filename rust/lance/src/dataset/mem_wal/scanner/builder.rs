@@ -7,11 +7,8 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow_array::builder::{FixedSizeListBuilder, Float32Builder};
-use arrow_array::cast::AsArray;
-use arrow_array::types::Float32Type;
 use arrow_array::{Array, FixedSizeListArray, RecordBatch};
-use arrow_schema::{DataType, SchemaRef};
+use arrow_schema::{DataType, Field, SchemaRef};
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_plan::limit::GlobalLimitExec;
@@ -115,14 +112,14 @@ enum BaseSource {
     PathOnly(String),
 }
 
-/// The fixed-size-list dimension of `column` in `schema`. Errors if the column
+/// The fixed-size-list element type and dimension of `column` in `schema`. Errors if the column
 /// is missing or is not a fixed-size-list vector column.
-fn vector_dim(schema: &arrow_schema::Schema, column: &str) -> Result<i32> {
+fn vector_shape<'a>(schema: &'a arrow_schema::Schema, column: &str) -> Result<(&'a DataType, i32)> {
     let field = schema
         .field_with_name(column)
         .map_err(|_| Error::invalid_input(format!("vector column '{}' not found", column)))?;
     match field.data_type() {
-        DataType::FixedSizeList(_, dim) => Ok(*dim),
+        DataType::FixedSizeList(item, dim) => Ok((item.data_type(), *dim)),
         other => Err(Error::invalid_input(format!(
             "column '{}' is not a fixed-size-list vector (got {:?})",
             column, other
@@ -130,10 +127,11 @@ fn vector_dim(schema: &arrow_schema::Schema, column: &str) -> Result<i32> {
     }
 }
 
-/// Wrap a flat `Float32` query vector into a single-row `FixedSizeListArray` of
+/// Wrap a flat Float32 or compatible Float16 query vector into a single-row `FixedSizeListArray` of
 /// `dim`, as the vector planner expects. A pre-built single-row FSL passes
 /// through unchanged. The query length must match the column dimension.
-fn key_to_fsl(key: &dyn Array, dim: i32) -> Result<FixedSizeListArray> {
+fn key_to_fsl(key: &dyn Array, dim: i32, element: &DataType) -> Result<FixedSizeListArray> {
+    super::validate_query_non_null(key)?;
     if let Some(fsl) = key.as_any().downcast_ref::<FixedSizeListArray>() {
         // The LSM cross-source merge assumes a single query vector; a multi-row
         // FSL would otherwise flow through and silently produce wrong results.
@@ -152,21 +150,28 @@ fn key_to_fsl(key: &dyn Array, dim: i32) -> Result<FixedSizeListArray> {
         }
         return Ok(fsl.clone());
     }
-    let values = key
-        .as_primitive_opt::<Float32Type>()
-        .ok_or_else(|| Error::invalid_input("query vector must be Float32".to_string()))?;
-    if values.len() != dim as usize {
+    if !(key.data_type() == &DataType::Float32
+        || (element == &DataType::Float16 && key.data_type() == &DataType::Float16))
+    {
+        return Err(Error::invalid_input(if element == &DataType::Float16 {
+            "query vector must be Float16 or Float32"
+        } else {
+            "query vector must be Float32"
+        }));
+    }
+    if key.len() != dim as usize {
         return Err(Error::invalid_input(format!(
             "query vector dimension {} does not match column dimension {}",
-            values.len(),
+            key.len(),
             dim
         )));
     }
-    let mut builder =
-        FixedSizeListBuilder::with_capacity(Float32Builder::with_capacity(dim as usize), dim, 1);
-    builder.values().append_slice(values.values());
-    builder.append(true);
-    Ok(builder.finish())
+    Ok(FixedSizeListArray::try_new(
+        Arc::new(Field::new("item", key.data_type().clone(), true)),
+        dim,
+        key.slice(0, key.len()),
+        None,
+    )?)
 }
 
 /// Scanner for LSM tree data spanning base table, SSTables, and active MemTable.
@@ -588,7 +593,8 @@ impl LsmScanner {
     /// Find the `k` nearest neighbors of `key` in `column`. Routes `create_plan`
     /// through the LSM vector planner (base ∪ SSTables ∪ in-memory). Mirrors
     /// [`crate::dataset::scanner::Scanner::nearest`]; the LSM path supports a
-    /// single Float32 query vector. When combined with an offset, the LSM path
+    /// single Float32 query vector, or a Float16 query for a Float16 column.
+    /// When combined with an offset, the LSM path
     /// fetches `k + offset` per source before applying the final page. Tune with
     /// [`Self::nprobes`], [`Self::minimum_nprobes`], [`Self::maximum_nprobes`],
     /// [`Self::refine`], and [`Self::distance_metric`].
@@ -728,8 +734,8 @@ impl LsmScanner {
     /// planner. Honors the builder filter as a prefilter.
     async fn plan_vector(&self, nearest: &LsmVectorQuery) -> Result<Arc<dyn ExecutionPlan>> {
         let base_schema = self.schema();
-        let dim = vector_dim(base_schema.as_ref(), &nearest.column)?;
-        let query_fsl = key_to_fsl(nearest.key.as_ref(), dim)?;
+        let (element, dim) = vector_shape(base_schema.as_ref(), &nearest.column)?;
+        let query_fsl = key_to_fsl(nearest.key.as_ref(), dim, element)?;
         let distance_type = nearest.metric_type.unwrap_or(DistanceType::L2);
 
         let collector = self.build_collector();

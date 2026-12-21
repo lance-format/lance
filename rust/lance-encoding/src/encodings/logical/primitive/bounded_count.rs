@@ -36,8 +36,35 @@ pub fn bounded_page_decode_bytes(
     read: impl Fn(Range<u64>) -> Result<Bytes>,
     check_caller: impl Fn() -> Result<()>,
 ) -> Result<(u64, u64)> {
+    bounded_page_ranges_decode_bytes(
+        data_type,
+        page,
+        std::slice::from_ref(&rows),
+        encoded,
+        inspection_budget,
+        read,
+        check_caller,
+    )
+}
+
+/// Bound temporary decode memory and the final Arrow output for one or more
+/// disjoint flat row ranges within a single physical page.
+#[doc(hidden)]
+pub fn bounded_page_ranges_decode_bytes(
+    data_type: &DataType,
+    page: &PageInfo,
+    ranges: &[Range<u64>],
+    encoded: u64,
+    inspection_budget: u64,
+    read: impl Fn(Range<u64>) -> Result<Bytes>,
+    check_caller: impl Fn() -> Result<()>,
+) -> Result<(u64, u64)> {
     check_caller()?;
-    if rows.start >= rows.end || rows.end > page.num_rows {
+    if ranges.is_empty()
+        || ranges
+            .iter()
+            .any(|rows| rows.start >= rows.end || rows.end > page.num_rows)
+    {
         return Err(Error::invalid_input("count range is outside the data page"));
     }
     if page
@@ -50,7 +77,10 @@ pub fn bounded_page_decode_bytes(
             "count page byte range overflows",
         ));
     }
-    let selected = rows.end - rows.start;
+    let selected = ranges
+        .iter()
+        .try_fold(0u64, |sum, rows| sum.checked_add(rows.end - rows.start))
+        .ok_or_else(|| Error::invalid_input("count range length overflows"))?;
     let width = data_type.primitive_width().or_else(|| match data_type {
         DataType::Boolean => Some(1),
         DataType::FixedSizeBinary(width) => usize::try_from(*width).ok(),
@@ -125,7 +155,7 @@ pub fn bounded_page_decode_bytes(
                     admit(index_workspace, inspect, "mini-block inspection")?;
                     let config =
                         CompressionConfig::new(compression.scheme().try_into()?, compression.level);
-                    inspect_miniblock_frames(layout, buffers, rows, &read, |frame| {
+                    inspect_miniblock_frames(layout, buffers, ranges, &read, |frame| {
                         check_caller()?;
                         let (bytes, workspace) = compressed_frame_bound(
                             config,
@@ -209,7 +239,7 @@ pub fn bounded_page_decode_bytes(
                         layout,
                         &page.buffer_offsets_and_sizes,
                         page.num_rows,
-                        rows,
+                        ranges,
                         &read,
                         |frame| {
                             let (bytes, workspace) =

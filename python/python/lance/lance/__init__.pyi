@@ -102,6 +102,9 @@ from .optimize import (
     OptimizeIndicesPlan as OptimizeIndicesPlan,
 )
 from .optimize import (
+    PackEvacuationMetrics as PackEvacuationMetrics,
+)
+from .optimize import (
     RewriteResult as RewriteResult,
 )
 from .schema import LanceSchema as LanceSchema
@@ -508,6 +511,15 @@ def read_blob_file_ranges(
     io_buffer_size: Optional[int] = None,
     preserve_order: Optional[bool] = None,
 ) -> List[Tuple[int, Optional[bytes]]]: ...
+def _evacuate_blob_packs(
+    dataset: Any,
+    *,
+    columns: Optional[Iterable[str]] = None,
+    min_dead_bytes_ratio: Optional[float] = None,
+    min_reclaim_to_rewrite_ratio: Optional[float] = None,
+    max_bytes_to_rewrite: Optional[int] = None,
+    force: Optional[bool] = None,
+) -> PackEvacuationMetrics: ...
 
 class LanceBlobFile:
     def close(self): ...
@@ -1100,6 +1112,9 @@ class _Scanner:
     def execute_aggregate_split(
         self, split: list[tuple[int, int, int]]
     ) -> pa.RecordBatchReader: ...
+    def _read_page(
+        self, page_size: int, page_token: str | None = None
+    ) -> tuple[pa.RecordBatchReader, str | None]: ...
     def to_pyarrow(self, output_limit: int | None = None) -> pa.RecordBatchReader: ...
 
 class _Fragment:

@@ -77,6 +77,7 @@ use lance_index::{
     MIN_PARTITION_SIZE_PERCENT, VECTOR_ROW_ADDR_DOMAIN_VERSION, scalar::OldIndexDataFilter,
 };
 use lance_io::local::to_local_path;
+use lance_io::spill::SpillStore;
 use lance_io::stream::{BatchStream, RecordBatchStream};
 use lance_io::{object_store::ObjectStore, stream::RecordBatchStreamAdapter};
 use lance_linalg::distance::{DistanceType, Dot, L2, Normalize};
@@ -2340,6 +2341,7 @@ pub(crate) fn rename_identity_column_to_row_id(
 /// once per sub-index and quantizer combination.
 async fn shuffle_transformed(
     data: BoxStream<'static, Result<RecordBatch>>,
+    spill_store: Option<&dyn SpillStore>,
     transformer: Arc<IvfTransformer>,
     code_column: &'static str,
     ivf_params: Option<&IvfBuildParams>,
@@ -2443,10 +2445,10 @@ async fn shuffle_transformed(
     };
 
     shuffler
-        .shuffle(Box::new(RecordBatchStreamAdapter::new(
-            schema,
-            transformed_stream,
-        )))
+        .shuffle_with_spill_store(
+            Box::new(RecordBatchStreamAdapter::new(schema, transformed_stream)),
+            spill_store,
+        )
         .await
         .map(Some)
 }
@@ -3192,7 +3194,7 @@ mod tests {
     struct WindowedBatchReader {
         batches: Vec<RecordBatch>,
         windows_read: Arc<AtomicUsize>,
-        first_window_gate: Option<Arc<Notify>>,
+        first_window_gate: Arc<Notify>,
     }
 
     #[lance_derive::async_trait]
@@ -3244,17 +3246,7 @@ mod tests {
             let plan = self.plan_partition_window(start_partition_id, max_decoded_bytes)?;
             self.windows_read.fetch_add(1, Ordering::Relaxed);
             if start_partition_id == 0 {
-                if let Some(gate) = &self.first_window_gate {
-                    gate.notified().await;
-                } else {
-                    tokio::time::timeout(std::time::Duration::from_secs(1), async {
-                        while self.windows_read.load(Ordering::Relaxed) < 2 {
-                            tokio::task::yield_now().await;
-                        }
-                    })
-                    .await
-                    .map_err(|_| Error::internal("second partition window was not admitted"))?;
-                }
+                self.first_window_gate.notified().await;
             }
             let partitions = plan
                 .partition_range
@@ -3365,10 +3357,11 @@ mod tests {
     async fn fresh_partition_build_runs_multiple_windows_end_to_end() {
         let num_partitions = 6;
         let windows_read = Arc::new(AtomicUsize::new(0));
+        let first_window_gate = Arc::new(Notify::new());
         let reader = Arc::new(WindowedBatchReader {
             batches: (0..num_partitions).map(flat_partition_batch).collect(),
             windows_read: windows_read.clone(),
-            first_window_gate: None,
+            first_window_gate: first_window_gate.clone(),
         });
         let mut build_stream = build_fresh_partitions_windowed(
             reader,
@@ -3392,6 +3385,16 @@ mod tests {
 
         let mut ordered_results = OrderedPartitionResults::new(num_partitions);
         let mut merged_partition_ids = Vec::with_capacity(num_partitions);
+        if let std::task::Poll::Ready(result) = futures::poll!(build_stream.try_next()) {
+            let result = result.unwrap().unwrap();
+            ordered_results
+                .push(result.value.partition_id, result)
+                .unwrap();
+        }
+        // The 4-byte budget admits two 2-byte windows while the first window is gated.
+        let expected_windows = get_num_compute_intensive_cpus().min(2);
+        assert_eq!(windows_read.load(Ordering::Relaxed), expected_windows);
+        first_window_gate.notify_one();
         while let Some(result) = build_stream.try_next().await.unwrap() {
             ordered_results
                 .push(result.value.partition_id, result)
@@ -3421,7 +3424,7 @@ mod tests {
         let reader = Arc::new(WindowedBatchReader {
             batches: (0..num_partitions).map(flat_partition_batch).collect(),
             windows_read: windows_read.clone(),
-            first_window_gate: Some(first_window_gate.clone()),
+            first_window_gate: first_window_gate.clone(),
         });
         let build_partition = pipeline::build_partition_fn::<FlatIndex, FlatQuantizer>(
             DistanceType::L2,
@@ -6068,7 +6071,7 @@ mod tests {
         let reader = Arc::new(WindowedBatchReader {
             batches: (0..num_partitions).map(flat_partition_batch).collect(),
             windows_read: windows_read.clone(),
-            first_window_gate: Some(first_window_gate.clone()),
+            first_window_gate: first_window_gate.clone(),
         });
 
         let active_builds = Arc::new(AtomicUsize::new(0));

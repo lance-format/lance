@@ -46,7 +46,6 @@ use lance_namespace::models::{
     UpdateTableSchemaMetadataRequest, UpdateTableSchemaMetadataResponse, UpdateTableTagRequest,
     UpdateTableTagResponse,
 };
-use lance_table::io::commit::ManifestNamingScheme;
 use object_store::path::{Path, PathPart};
 use object_store::{Error as ObjectStoreError, ObjectStoreExt};
 
@@ -924,14 +923,8 @@ impl LanceNamespace for DirectoryNamespace {
         let staging_manifest_path = &request.manifest_path;
         let version = request.version as u64;
 
-        // Determine naming scheme from request, default to V2
-        let naming_scheme = match request.naming_scheme.as_deref() {
-            Some("V1") => ManifestNamingScheme::V1,
-            _ => ManifestNamingScheme::V2,
-        };
-
-        // Compute final path using the naming scheme
-        let final_path = naming_scheme.manifest_path(&table_path, version);
+        let final_path =
+            Self::version_manifest_path(&table_path, version, request.naming_scheme.as_deref())?;
 
         let staging_path = Path::parse(staging_manifest_path).map_err(|e| {
             lance_core::Error::from(NamespaceError::InvalidInput {
@@ -969,12 +962,12 @@ impl LanceNamespace for DirectoryNamespace {
 
         // Strict CAS: only allow appending latest+1 (or the empty-chain bootstrap
         // version: v1 on main, BranchContents.parent_version on a registered branch).
-        let is_branch = branch.is_some();
         self.enforce_create_table_version_cas(
             &table_path,
             version,
             &table_uri,
-            is_branch,
+            request.naming_scheme.as_deref(),
+            branch.is_some(),
             branch_parent_version,
         )
         .await?;

@@ -18,6 +18,7 @@ import org.lance.index.DistanceType;
 import org.lance.index.IndexParams;
 import org.lance.index.IndexType;
 import org.lance.index.vector.VectorIndexParams;
+import org.lance.ipc.LanceScanner;
 import org.lance.merge.MergeInsertParams;
 import org.lance.merge.MergeInsertResult;
 import org.lance.schema.LanceSchema;
@@ -47,21 +48,35 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.nio.channels.Channels;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * Integration tests for the MemWAL Java bindings, mirroring python/python/tests/test_mem_wal.py.
@@ -185,6 +200,37 @@ public class MemWalTest {
    */
   private static native void nativeWritePkSidecar(
       String genPath, long streamAddress, List<String> pkColumns);
+
+  private static native ShardSnapshot nativeReadShardSnapshot(Dataset dataset, String shardId);
+
+  private static void assertPublishedRows(
+      BufferAllocator allocator,
+      String path,
+      String shardId,
+      int sstables,
+      Map<Long, String> expectedRows)
+      throws Exception {
+    try (Dataset reopened = Dataset.open(path, allocator)) {
+      ShardSnapshot snapshot = nativeReadShardSnapshot(reopened, shardId);
+      assertEquals(sstables, snapshot.sstables().size());
+      try (LsmScanner scanner = LsmScanner.fromSnapshots(reopened, List.of(snapshot));
+          ArrowReader reader = scanner.scanBatches()) {
+        assertEquals(expectedRows, readByName(reader));
+      }
+      try (LanceScanner scanner = reopened.newScan();
+          ArrowReader reader = scanner.scanBatches()) {
+        assertEquals(Map.of(0L, "base_0"), readByName(reader));
+      }
+    }
+  }
+
+  private static void putLookupRow(ShardWriter writer, BufferAllocator allocator, long id)
+      throws Exception {
+    try (VectorSchemaRoot root = lookupRoot(allocator, new long[] {id}, "writer");
+        ArrowReader reader = toReader(allocator, root)) {
+      writer.put(reader);
+    }
+  }
 
   /** Read an LSM scanner fully into an {@code id -> name} map. */
   private static Map<Long, String> readByName(ArrowReader reader) throws Exception {
@@ -418,6 +464,49 @@ public class MemWalTest {
     }
   }
 
+  private static final class CountingReader extends ArrowReader {
+    private final String[] names;
+    private int batchesRead;
+    private boolean closed;
+
+    CountingReader(BufferAllocator allocator, String... names) {
+      super(allocator);
+      this.names = names;
+    }
+
+    @Override
+    public boolean loadNextBatch() throws IOException {
+      if (batchesRead == names.length) {
+        return false;
+      }
+      String name = names[batchesRead];
+      if (name == null) {
+        throw new IOException("injected reader failure");
+      }
+      // Reuse the same vectors so retaining a borrowed batch would overwrite earlier rows.
+      VectorSchemaRoot root = getVectorSchemaRoot();
+      ((BigIntVector) root.getVector("id")).setSafe(0, ++batchesRead);
+      ((VarCharVector) root.getVector("name")).setSafe(0, name.getBytes(StandardCharsets.UTF_8));
+      root.setRowCount(1);
+      return true;
+    }
+
+    @Override
+    protected Schema readSchema() {
+      return LOOKUP_SCHEMA;
+    }
+
+    @Override
+    public long bytesRead() {
+      return 0;
+    }
+
+    @Override
+    protected void closeReadSource() {
+      closed = true;
+    }
+  }
+
   @Test
   void testShardWriterPutAndLsmScanner(@TempDir Path tempDir) throws Exception {
     String path = tempDir.resolve("base").toString();
@@ -429,11 +518,13 @@ public class MemWalTest {
               .withWriterConfigDefaults(new ShardWriterConfig().withMaxMemtableRows(1)));
 
       try (ShardWriter writer = dataset.memWalWriter(shardId);
-          VectorSchemaRoot root = lookupRoot(allocator, new long[] {1, 2}, "writer");
-          ArrowReader reader = toReader(allocator, root)) {
+          CountingReader reader = new CountingReader(allocator, "one", "two", "three")) {
         IllegalArgumentException error =
             assertThrows(IllegalArgumentException.class, () -> writer.put(reader));
         assertTrue(error.getMessage().contains("max_memtable_rows=1"));
+        assertEquals(2, reader.batchesRead);
+        assertTrue(reader.closed);
+        assertEquals(0, writer.stats().putCount());
       }
 
       ShardWriterConfig config =
@@ -442,14 +533,14 @@ public class MemWalTest {
               .withMaxWalBufferSize(1)
               .withMaxWalFlushIntervalMs(10)
               .withMaxMemtableRows(100_000)
-              .withMaxMemtableBatches(1);
+              .withMaxMemtableBatches(2);
 
       try (ShardWriter writer = dataset.memWalWriter(shardId, config)) {
         assertEquals(shardId, writer.shardId());
 
-        try (VectorSchemaRoot root = lookupRoot(allocator, new long[] {1, 2}, "writer");
-            ArrowReader reader = toReader(allocator, root)) {
+        try (CountingReader reader = new CountingReader(allocator, "writer_1", "writer_2")) {
           writer.put(reader);
+          assertTrue(reader.closed);
         }
 
         Map<Long, String> byId = Collections.emptyMap();
@@ -473,6 +564,47 @@ public class MemWalTest {
 
         MemTableStats memtableStats = writer.memtableStats();
         assertTrue(memtableStats.generation() >= 0);
+      }
+    }
+  }
+
+  @Test
+  void testShardWriterRejectsInputBeforeSubmitting(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("base").toString();
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = writeLookupDataset(allocator, path, new long[] {1, 2}, "base")) {
+      dataset.initializeMemWal(new InitializeMemWalParams());
+      try (ShardWriter writer = dataset.memWalWriter(UUID.randomUUID().toString())) {
+        String payload = "x".repeat(4096);
+        try (CountingReader reader = new CountingReader(allocator, payload, "unread")) {
+          assertThrows(IllegalArgumentException.class, () -> writer.put(reader, 0));
+          assertThrows(IllegalArgumentException.class, () -> writer.delete(reader, -1));
+          assertFalse(reader.closed);
+          assertEquals(0, reader.batchesRead);
+
+          IllegalArgumentException error =
+              assertThrows(IllegalArgumentException.class, () -> writer.put(reader, 1024));
+          assertTrue(error.getMessage().contains("max_bytes=1024"));
+          assertEquals(1, reader.batchesRead);
+          assertTrue(reader.closed);
+        }
+
+        // Each batch fits alone. Even non-key columns count toward the delete budget.
+        try (CountingReader reader = new CountingReader(allocator, payload, payload, "unread")) {
+          IllegalArgumentException error =
+              assertThrows(IllegalArgumentException.class, () -> writer.delete(reader, 6144));
+          assertTrue(error.getMessage().contains("max_bytes=6144"));
+          assertEquals(2, reader.batchesRead);
+          assertTrue(reader.closed);
+        }
+
+        try (CountingReader reader = new CountingReader(allocator, "first", null)) {
+          RuntimeException error = assertThrows(RuntimeException.class, () -> writer.put(reader));
+          assertTrue(error.getMessage().contains("injected reader failure"));
+          assertTrue(reader.closed);
+        }
+        assertEquals(0, writer.stats().putCount());
+        assertEquals(0, writer.memtableStats().rowCount());
       }
     }
   }
@@ -518,6 +650,110 @@ public class MemWalTest {
         assertFalse(byId.containsKey(2L), "deleted base row should be masked by the tombstone");
         assertEquals("base_3", byId.get(3L));
         assertEquals("writer_4", byId.get(4L));
+      }
+    }
+  }
+
+  @Test
+  void testShardWriterFlushPublishesToIndependentReader(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("base").toString();
+    String shardId = UUID.randomUUID().toString();
+    ShardWriterConfig config =
+        new ShardWriterConfig().withDurableWrite(true).withMaxWalBufferSize(1);
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = writeLookupDataset(allocator, path, new long[] {0}, "base")) {
+      dataset.initializeMemWal(new InitializeMemWalParams());
+      try (ShardWriter writer = dataset.memWalWriter(shardId, config)) {
+        putLookupRow(writer, allocator, 1);
+        assertPublishedRows(allocator, path, shardId, 0, Map.of(0L, "base_0"));
+
+        writer.flush();
+        assertPublishedRows(allocator, path, shardId, 1, Map.of(0L, "base_0", 1L, "writer_1"));
+
+        writer.flush();
+        assertPublishedRows(allocator, path, shardId, 1, Map.of(0L, "base_0", 1L, "writer_1"));
+
+        putLookupRow(writer, allocator, 2);
+        writer.flush();
+        assertPublishedRows(
+            allocator, path, shardId, 2, Map.of(0L, "base_0", 1L, "writer_1", 2L, "writer_2"));
+
+        writer.close();
+        IllegalArgumentException closed =
+            assertThrows(IllegalArgumentException.class, writer::flush);
+        assertTrue(closed.getMessage().contains("ShardWriter is closed"));
+      }
+    }
+  }
+
+  @Test
+  void testShardWriterFlushRejectsFencedWriter(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("base").toString();
+    String shardId = UUID.randomUUID().toString();
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = writeLookupDataset(allocator, path, new long[] {0}, "base")) {
+      dataset.initializeMemWal(new InitializeMemWalParams());
+      try (ShardWriter writer = dataset.memWalWriter(shardId);
+          ShardWriter successor = dataset.memWalWriter(shardId)) {
+        RuntimeException fenced = assertThrows(RuntimeException.class, writer::flush);
+        assertTrue(fenced.getMessage().contains("fenced"), fenced.getMessage());
+        successor.flush();
+      }
+    }
+  }
+
+  @Test
+  void testShardWriterCloseStopsConcurrentFlushRetries(@TempDir Path tempDir) throws Exception {
+    assumeTrue(Files.getFileStore(tempDir).supportsFileAttributeView(PosixFileAttributeView.class));
+    Path path = tempDir.resolve("base");
+    String shardId = UUID.randomUUID().toString();
+    ShardWriterConfig config =
+        new ShardWriterConfig().withDurableWrite(true).withMaxWalBufferSize(1);
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = writeLookupDataset(allocator, path.toString(), new long[] {0}, "base")) {
+      dataset.initializeMemWal(new InitializeMemWalParams());
+      String dirId = dataset.memWalIndexDetails().orElseThrow().dirId();
+      Path shardDir = path.resolve("_" + dirId + "_mem_wal").resolve(shardId);
+      try (ShardWriter writer = dataset.memWalWriter(shardId, config)) {
+        putLookupRow(writer, allocator, 1);
+        Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(shardDir);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+          // Block new SSTable directories while leaving the existing WAL and manifest readable.
+          Files.setPosixFilePermissions(shardDir, PosixFilePermissions.fromString("r-x------"));
+          assumeFalse(Files.isWritable(shardDir));
+
+          Future<?> flush =
+              executor.submit(
+                  () -> {
+                    writer.flush();
+                    return null;
+                  });
+          executor
+              .submit(
+                  () -> {
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                    while (writer.stats().memtableFlushFailures() == 0) {
+                      assertTrue(System.nanoTime() < deadline, "Expected an SSTable flush failure");
+                      Thread.sleep(10);
+                    }
+                    putLookupRow(writer, allocator, 2);
+                    return null;
+                  })
+              .get(5, TimeUnit.SECONDS);
+          assertFalse(flush.isDone(), "Flush must wait while publication is retrying");
+
+          Future<?> close = executor.submit(writer::close);
+          for (Future<?> pending : List.of(flush, close)) {
+            ExecutionException failure =
+                assertThrows(ExecutionException.class, () -> pending.get(5, TimeUnit.SECONDS));
+            RuntimeException cause = assertInstanceOf(RuntimeException.class, failure.getCause());
+            assertTrue(cause.getMessage().contains("SSTable flush failed"), cause.getMessage());
+          }
+        } finally {
+          Files.setPosixFilePermissions(shardDir, permissions);
+          executor.shutdownNow();
+        }
       }
     }
   }

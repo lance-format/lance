@@ -2848,6 +2848,34 @@ mod tests {
     #[case::decimal_in("coalesce(d IN (0.06, 0.055), FALSE)", vec![Some(true), Some(false), Some(false), Some(false), Some(false)])]
     #[case::decimal_nullif("nullif(d = 0.06, FALSE)", vec![Some(true), None, None, None, None])]
     #[case::int_string("coalesce(i = '2', FALSE)", vec![Some(false), Some(true), Some(false), Some(false), Some(false)])]
+    #[case::large_integer(
+        "coalesce(big = 9007199254740992.0, FALSE)",
+        vec![Some(true), Some(false), Some(false), Some(false), Some(false)]
+    )]
+    #[case::large_integer_case(
+        "coalesce(CASE WHEN big = 9007199254740992.0 THEN TRUE ELSE FALSE END, FALSE)",
+        vec![Some(true), Some(false), Some(false), Some(false), Some(false)]
+    )]
+    #[case::large_integer_cast_sum(
+        "coalesce(big = CAST(9007199254740992 AS DOUBLE) + 0.0, FALSE)",
+        vec![Some(true), Some(false), Some(false), Some(false), Some(false)]
+    )]
+    #[case::large_integer_sum_cast(
+        "coalesce(big = TRY_CAST(9007199254740991 + 1 AS DOUBLE), FALSE)",
+        vec![Some(true), Some(false), Some(false), Some(false), Some(false)]
+    )]
+    #[case::not_distinct_cast(
+        "coalesce(big IS NOT DISTINCT FROM CAST(9007199254740992 AS DOUBLE), FALSE)",
+        vec![Some(true), Some(false), Some(false), Some(false), Some(false)]
+    )]
+    #[case::distinct_sum(
+        "coalesce(9007199254740992.0 + 0.0 IS DISTINCT FROM big, FALSE)",
+        vec![Some(false), Some(true), Some(true), Some(true), Some(true)]
+    )]
+    #[case::explicit_column_cast(
+        "coalesce(CAST(big AS DOUBLE) = 9007199254740992.0, FALSE)",
+        vec![Some(true), Some(true), Some(false), Some(false), Some(false)]
+    )]
     #[case::date_string("coalesce(dt = '2024-01-02', FALSE)", vec![Some(false), Some(true), Some(false), Some(false), Some(false)])]
     #[case::date_string_compared("(dt = '2024-01-02') = TRUE", vec![Some(false), Some(true), Some(false), Some(false), Some(false)])]
     #[case::timestamp_string("coalesce(ts > '2024-01-01T12:00:00Z', FALSE)", vec![Some(false), Some(true), Some(false), Some(true), Some(false)])]
@@ -2882,6 +2910,16 @@ mod tests {
         const HOUR_US: i64 = 3_600_000_000;
         let ts0 = DAY as i64 * 24 * HOUR_US;
         let columns: Vec<(&str, ArrayRef)> = vec![
+            (
+                "big",
+                Arc::new(Int64Array::from(vec![
+                    Some(9007199254740992),
+                    Some(9007199254740993),
+                    Some(9007199254740994),
+                    None,
+                    Some(0),
+                ])),
+            ),
             (
                 "d",
                 Arc::new(
@@ -3925,6 +3963,39 @@ mod tests {
         let physical = planner.create_physical_expr(&expr.unwrap()).unwrap();
         let result = physical.evaluate(&batch).unwrap().into_array(4).unwrap();
         assert_eq!(result.as_ref(), &BooleanArray::from(expected.to_vec()));
+    }
+
+    /// `IS [NOT] DISTINCT FROM` binds tighter than `NOT`, `AND` and `OR`, so its right
+    /// operand must end before them.
+    #[rstest]
+    #[case::and("a IS DISTINCT FROM b AND c", "(a IS DISTINCT FROM b) AND c")]
+    #[case::or("a IS NOT DISTINCT FROM b OR c", "(a IS NOT DISTINCT FROM b) OR c")]
+    #[case::chain(
+        "a IS DISTINCT FROM b AND c OR b IS NOT DISTINCT FROM c AND a",
+        "((a IS DISTINCT FROM b) AND c) OR ((b IS NOT DISTINCT FROM c) AND a)"
+    )]
+    #[case::not("NOT a IS DISTINCT FROM b AND c", "(NOT (a IS DISTINCT FROM b)) AND c")]
+    #[case::literal(
+        "a IS DISTINCT FROM NULL AND x < 3",
+        "(a IS DISTINCT FROM NULL) AND x < 3"
+    )]
+    #[case::arithmetic("x IS DISTINCT FROM x + 1 AND c", "(x IS DISTINCT FROM (x + 1)) AND c")]
+    #[case::lower_case("a is distinct from b and c", "(a IS DISTINCT FROM b) AND c")]
+    fn test_distinct_from_precedence(#[case] sql: &str, #[case] grouped: &str) {
+        let planner = Planner::new(Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Boolean, true),
+            Field::new("b", DataType::Boolean, true),
+            Field::new("c", DataType::Boolean, true),
+            Field::new("x", DataType::Int32, true),
+        ])));
+        assert_eq!(
+            planner.parse_filter(sql).unwrap(),
+            planner.parse_filter(grouped).unwrap()
+        );
+        assert_eq!(
+            planner.parse_expr(sql).unwrap(),
+            planner.parse_expr(grouped).unwrap()
+        );
     }
 
     #[test]

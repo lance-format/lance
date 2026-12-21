@@ -9,8 +9,8 @@ use std::cmp::Reverse;
 use std::sync::Arc;
 
 use futures::future::try_join_all;
-use lance_core::Result;
 use lance_core::utils::tokio::spawn_cpu;
+use lance_core::{Error, Result};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
@@ -124,6 +124,17 @@ async fn combined_fields_search_impl(
     metrics: &dyn MetricsCollector,
     stable_resolver: Option<FtsStableRowIdResolver>,
 ) -> Result<(Vec<u64>, Vec<f32>)> {
+    if columns
+        .iter()
+        .flat_map(|column| &column.indices)
+        .any(|index| {
+            crate::scalar::lance_format::index_payload_budget(index.store.as_ref()).is_some()
+        })
+    {
+        return Err(Error::backpressure(
+            "admitted BM25F requires a bounded row window",
+        ));
+    }
     let terms = unique_terms(tokens);
     let limit = params.limit.unwrap_or(usize::MAX);
     if terms.is_empty() || limit == 0 {

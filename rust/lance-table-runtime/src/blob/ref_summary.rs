@@ -8,7 +8,7 @@ use arrow_array::types::{UInt8Type, UInt32Type, UInt64Type};
 use arrow_array::{Array, StructArray};
 use lance_core::datatypes::BlobKind;
 use lance_core::{Error, Result};
-use lance_file::blob_ref_summary::{ManagedBlobExtent, ManagedBlobObject, ManagedBlobRefSummary};
+use lance_file::blob_ref_summary::{FieldIdBlobRefSummary, ManagedBlobExtent, ManagedBlobObject};
 
 /// One collector per data file. Only observed leaves can prove absence.
 /// None permanently disables a field after overflow, even across batches.
@@ -100,7 +100,7 @@ impl RefSummaryBuilder {
         Ok(())
     }
 
-    pub(super) fn finish(self) -> ManagedBlobRefSummary {
+    pub(super) fn finish(self) -> FieldIdBlobRefSummary {
         self.fields
             .into_iter()
             .filter_map(|(id, objects)| {

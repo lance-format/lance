@@ -85,7 +85,7 @@ use super::{
     },
     iter::PlainPostingListIterator,
     query::*,
-    scorer::{B, IndexBM25Scorer, K1, Scorer, idf},
+    scorer::{IndexBM25Scorer, K1, Scorer, bm25_length_norm, bm25_tf_factor, idf},
 };
 use crate::progress::IndexBuildProgress;
 use crate::scalar::inverted::scorer::MemBM25Scorer;
@@ -140,6 +140,8 @@ use prewarm::*;
 pub use scan_statistics::*;
 pub(super) use search::expand_fuzzy_vocabulary;
 pub(super) use search_candidates::*;
+#[cfg(test)]
+use token_set::TokenBacking;
 pub use token_set::*;
 
 /// Walk `posting` as `(row_id, frequency)` over the rows that still exist,

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Auto-flush, close, freeze fences, grace retention, and row-headroom limits.
+//! Auto-flush, shutdown, freeze fences, grace retention, and row-headroom limits.
 
 use super::super::*;
 use super::support::*;
@@ -703,6 +703,55 @@ async fn test_force_freeze_active_fence_ignores_manifest_generation_advance() {
             .is_err(),
         "generation {frozen} never became an SSTable; a manifest advance past it must not satisfy its fence"
     );
+}
+
+#[rstest]
+#[case::memtable(true, Duration::ZERO)]
+#[case::grace(true, Duration::from_secs(30))]
+#[case::wal_only(false, Duration::ZERO)]
+#[tokio::test(start_paused = true)]
+async fn test_drop_releases_writer_tasks(
+    #[case] enable_memtable: bool,
+    #[case] frozen_memtable_grace: Duration,
+) {
+    let (store, base_path) = ObjectStore::from_uri("memory://").await.unwrap();
+    let config = ShardWriterConfig {
+        shard_id: Uuid::new_v4(),
+        enable_memtable,
+        frozen_memtable_grace,
+        ..Default::default()
+    };
+    let writer = ShardWriter::open(
+        store,
+        base_path,
+        "memory://",
+        config,
+        create_test_schema(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    let wal_flusher = Arc::downgrade(&writer.wal_flusher);
+    let memtable_state = match &writer.mode {
+        WriterMode::MemTable { state, .. } => Some(Arc::downgrade(state)),
+        WriterMode::WalOnly { .. } => None,
+    };
+
+    // The runtime that owns the tasks stays alive, but drop runs on a thread
+    // with no current runtime, like synchronous cache eviction.
+    std::thread::spawn(move || drop(writer)).join().unwrap();
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while wal_flusher.strong_count() != 0
+            || memtable_state
+                .as_ref()
+                .is_some_and(|state| state.strong_count() != 0)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("dropping the writer must release state retained by its background tasks");
 }
 
 /// `abort` tears down the background flush tasks WITHOUT flushing —

@@ -64,6 +64,10 @@ name = "per_value_zstd"
 harness = false
 
 [[bench]]
+name = "page_compression"
+harness = false
+
+[[bench]]
 name = "schema"
 harness = false
 

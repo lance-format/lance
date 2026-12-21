@@ -51,6 +51,7 @@ use super::index_params::DirectoryIndexParams;
 use super::query::{build_engine_fts_query, query_request_for_analysis};
 
 mod branches;
+mod detached_versions;
 /// End-to-end integration test module for table version tracking.
 mod e2e_table_version_tracking;
 mod namespaces;

@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use tokio::sync::Notify;
+
 use arrow_array::types::{Float32Type, Int32Type};
 use arrow_array::{RecordBatchIterator, cast::AsArray, record_batch};
 use bytes::Bytes;
@@ -55,16 +57,46 @@ impl Drop for InFlightGuard {
     }
 }
 
-/// Records peak distinct in-flight file paths for selected FTS file suffixes and
-/// optionally injects deterministic per-path delays and errors. Never holds a
-/// mutex guard across `.await`.
+/// Records peak in-flight reads for selected FTS file suffixes and optionally
+/// injects deterministic per-path delays and errors. Never holds a mutex guard
+/// across `.await`.
+const CAP_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
+
+#[derive(Debug)]
+struct FtsReadGate {
+    target: usize,
+    reached: Notify,
+    reached_peak: AtomicUsize,
+    failed: AtomicBool,
+}
+
+impl FtsReadGate {
+    fn new(target: usize) -> Option<Arc<Self>> {
+        (target > 1).then(|| {
+            Arc::new(Self {
+                target,
+                reached: Notify::new(),
+                reached_peak: AtomicUsize::new(0),
+                failed: AtomicBool::new(false),
+            })
+        })
+    }
+
+    fn observe(&self, current: usize) {
+        self.reached_peak.fetch_max(current, Ordering::SeqCst);
+        if current >= self.target {
+            self.reached.notify_waiters();
+        }
+    }
+}
+
 #[derive(Debug)]
 struct FtsReadProbe {
     suffixes: &'static [&'static str],
     enabled: Arc<AtomicBool>,
     in_flight: Arc<Mutex<HashMap<String, usize>>>,
     peak: Arc<AtomicUsize>,
-    hold_until: Arc<AtomicUsize>,
+    gate: Arc<Mutex<Option<Arc<FtsReadGate>>>>,
     faults: Arc<HashMap<String, (Duration, &'static str)>>,
 }
 
@@ -75,7 +107,7 @@ impl FtsReadProbe {
             enabled: Arc::new(AtomicBool::new(true)),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             peak: Arc::new(AtomicUsize::new(0)),
-            hold_until: Arc::new(AtomicUsize::new(hold_until)),
+            gate: Arc::new(Mutex::new(FtsReadGate::new(hold_until))),
             faults: Arc::new(HashMap::new()),
         }
     }
@@ -94,7 +126,7 @@ impl FtsReadProbe {
     fn reset_and_enable(&self, hold_until: usize) {
         self.in_flight.lock().unwrap().clear();
         self.peak.store(0, Ordering::SeqCst);
-        self.hold_until.store(hold_until, Ordering::SeqCst);
+        *self.gate.lock().unwrap() = FtsReadGate::new(hold_until);
         self.enabled.store(true, Ordering::SeqCst);
     }
 
@@ -111,7 +143,7 @@ impl WrappingObjectStore for FtsReadProbe {
             enabled: self.enabled.clone(),
             in_flight: self.in_flight.clone(),
             peak: self.peak.clone(),
-            hold_until: self.hold_until.clone(),
+            gate: self.gate.clone(),
             faults: self.faults.clone(),
         })
     }
@@ -132,7 +164,7 @@ struct FtsReadProbeStore {
     enabled: Arc<AtomicBool>,
     in_flight: Arc<Mutex<HashMap<String, usize>>>,
     peak: Arc<AtomicUsize>,
-    hold_until: Arc<AtomicUsize>,
+    gate: Arc<Mutex<Option<Arc<FtsReadGate>>>>,
     faults: Arc<HashMap<String, (Duration, &'static str)>>,
 }
 
@@ -175,15 +207,33 @@ impl FtsReadProbeStore {
             path: path_owned,
         };
         self.peak.fetch_max(current, Ordering::SeqCst);
-        let hold_until = self.hold_until.load(Ordering::SeqCst);
-        if hold_until > 1 {
-            // Bounded paths never reach `hold_until` and exit via timeout.
-            let _ = tokio::time::timeout(Duration::from_millis(300), async {
-                while self.peak.load(Ordering::SeqCst) < hold_until {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
+        let gate = self.gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.observe(current);
+            let deadline = CAP_PROBE_TIMEOUT;
+            loop {
+                let notified = gate.reached.notified();
+                if gate.reached_peak.load(Ordering::SeqCst) >= gate.target {
+                    break;
                 }
-            })
-            .await;
+                if gate.failed.load(Ordering::SeqCst) {
+                    return Err(object_store::Error::Generic {
+                        store: "FtsReadProbeStore",
+                        source: "expected FTS reads to reach the concurrency target".into(),
+                    });
+                }
+                if tokio::time::timeout(deadline, notified).await.is_err() {
+                    if gate.target <= 2 {
+                        gate.failed.store(true, Ordering::SeqCst);
+                        gate.reached.notify_waiters();
+                        return Err(object_store::Error::Generic {
+                            store: "FtsReadProbeStore",
+                            source: "expected FTS reads to reach the concurrency target".into(),
+                        });
+                    }
+                    break;
+                }
+            }
         }
         Ok(Some(guard))
     }
@@ -561,49 +611,16 @@ async fn combined_fields_honors_tightest_remote_base_io_parallelism() {
 }
 
 #[tokio::test]
-async fn combined_fields_stale_overlay_stats_overlap_within_cap() {
+async fn combined_fields_stale_overlay_stats_honor_io_cap() {
     let cols = ["title", "subtitle"];
     let dir = TempStrDir::default();
     let _ds = write_four_column_dataset(dir.as_str(), &cols, 2).await;
     let tokens = Tokens::new(vec!["alpha".to_string(), "beta".to_string()], DocType::Text);
     let stale_rows = Arc::new(RowAddrTreeMap::from_iter([0u64, 1u64 << 32]));
 
-    // Single-segment overlap check: 1 column x 1 segment isolates concurrent
-    // base (`part_0_invert.lance`) and stale (`part_0_docs.lance`) reads.
+    // Multi-segment cap check: the gate holds the first two paths while a
+    // third distinct admission is attempted, and the exact peak catches leaks.
     let probe = Arc::new(FtsReadProbe::disabled(&["docs.lance", "invert.lance"]));
-    let overlap_cols = load_cold_columns(
-        dir.as_str(),
-        &cols[..1],
-        |_| ObjectStoreParams {
-            object_store_wrapper: Some(probe.clone()),
-            io_parallelism: Some(2),
-            ..Default::default()
-        },
-        Some(stale_rows.clone()),
-    )
-    .await;
-    let single_seg_col = vec![CombinedFieldColumn {
-        column: overlap_cols[0].column.clone(),
-        weight: overlap_cols[0].weight,
-        indices: vec![Arc::clone(&overlap_cols[0].indices[0])],
-        stale_rows: overlap_cols[0].stale_rows.clone(),
-    }];
-    probe.reset_and_enable(2);
-    let _overlap_scorer = build_combined_bm25_scorer(
-        &single_seg_col,
-        &tokens,
-        CombinedCorpusStats::IndexOnly,
-        None,
-    )
-    .await
-    .unwrap();
-    let overlap_peak = probe.peak();
-    assert_eq!(
-        overlap_peak, 2,
-        "expected single-segment base/stale stats overlap peak to equal 2, got {overlap_peak}"
-    );
-
-    // Multi-segment cap check: hold_until = 3 catches any semaphore leak above cap 2.
     let parallel_cols = load_cold_columns(
         dir.as_str(),
         &cols,

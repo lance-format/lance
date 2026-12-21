@@ -14,7 +14,7 @@ use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::ObjectStore;
 use lance_io::stream::{SendableRecordBatchStream, StreamingWriteSource};
-use lance_table::feature_flags::can_write_dataset;
+use lance_table::feature_flags::ensure_supported_writer_flags;
 use lance_table::format::Fragment;
 use lance_table::io::commit::{CommitHandler, commit_handler_from_url_and_store};
 use lance_table::transaction::{Operation, Transaction, TransactionBuilder};
@@ -852,16 +852,8 @@ impl<'a> InsertBuilder<'a> {
 
         validate_write_input_schema(data_schema, true)?;
 
-        // Feature flags
-        if let CommitDestination::Table(dataset) = &context.dest
-            && !can_write_dataset(dataset.manifest.writer_feature_flags)
-        {
-            let message = format!(
-                "This dataset cannot be written by this version of Lance. \
-                Please upgrade Lance to write to this dataset.\n Flags: {}",
-                dataset.manifest.writer_feature_flags
-            );
-            return Err(Error::not_supported_source(message.into()));
+        if let CommitDestination::Table(dataset) = &context.dest {
+            ensure_supported_writer_flags(dataset.manifest.writer_feature_flags)?;
         }
 
         Ok(())

@@ -993,6 +993,31 @@ both `AVG(x)` and `AVG(DISTINCT x)` fail before the first batch. Catch
 `UnsupportedOperationException` when calling `scanBatches()`,
 `planAggregateSplits()` or `executeAggregateSplit()`.
 
+### Resume a Python scan with a page token
+
+Use `scanner.to_page()` to resume a deterministic scan without increasing
+the offset on each request. Pagination works with or without an explicit
+`order_by`; if sort keys tie, rows are ordered by physical row address.
+
+```python
+import lance
+
+ds = lance.dataset("events.lance")
+scan = ds.scanner(
+    filter="status = 'ready'",
+    columns=["event_id", "event_time"],
+    order_by=["event_time"],
+)
+page, token = scan.to_page(100)
+if token is not None:
+    next_page, token = scan.to_page(100, page_token=token)
+```
+
+Keep the same scanner, or reopen the original dataset version and recreate
+the scan with the same options. A token from a different snapshot or query
+is rejected. A `None` token marks the final page. Do not combine pagination
+with `limit`, `offset`, or search.
+
 ### Count matches while reading a page in Rust
 
 Use `Scanner::try_into_stream_with_metadata` when a caller needs both a page
@@ -1344,11 +1369,13 @@ To address this, Lance provides methods for optimizing dataset layout.
 
 ### Compact data files
 
-Data files can be rewritten so there are fewer files. When passing a
-`target_rows_per_fragment` to `dataset.optimize.compact_files(...)`,
-Lance will skip any fragments that are already above that row count, and rewrite
-others. Fragments will be merged according to their fragment ids, so the inherent
-ordering of the data will be preserved. See [Compaction Algorithm](compaction.md)
+`dataset.optimize.compact_files(...)` can merge adjacent small fragments into
+fewer files. The `target_rows_per_fragment` option sets the target row count
+for each output fragment.
+
+Each rewrite task preserves the relative order of surviving rows. Rewritten
+fragments receive new IDs, so compaction can change row order across the
+dataset. See [Compaction Algorithm](compaction.md)
 for details on candidate selection, boundary splitting, source budgets, and
 re-encode vs. binary copy execution.
 

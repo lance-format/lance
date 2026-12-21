@@ -30,6 +30,11 @@ use crate::index::scalar_logical::load_named_scalar_segments;
 use crate::io::exec::ordered_index_scan::OrderedIndexScanExec;
 use crate::io::exec::{FilterPlan as ExprFilterPlan, LanceFilterExec, Planner, project};
 
+// Limit threshold under `OrderedIndexMode::Auto` for non-covering ordered scans so very
+// large limits on wide projections continue to use sequential scan + `SortExec` instead
+// of hundreds of thousands of random row-address takes.
+pub(super) const MAX_NON_COVERING_ORDERED_SCAN_LIMIT: usize = 10_000;
+
 /// Why a scan that orders by a column sorts its rows instead of reading an
 /// index on that column in key order.
 ///
@@ -365,11 +370,6 @@ impl Scanner {
         kind: OrderedReadKind,
         resume_after: Option<datafusion::common::ScalarValue>,
     ) -> Result<OrderedRead, OrderedIndexDecline> {
-        // Limit threshold under `OrderedIndexMode::Auto` for non-covering ordered scans so very
-        // large limits on wide projections continue to use sequential scan + `SortExec` instead
-        // of hundreds of thousands of random row-address takes.
-        const MAX_NON_COVERING_ORDERED_SCAN_LIMIT: usize = 10_000;
-
         let stable_row_ids = self.dataset.manifest().uses_stable_row_ids();
         let ordering = match orderings {
             [ordering] => ordering,

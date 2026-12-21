@@ -316,6 +316,9 @@ pub struct SharedPositionStream {
     // without copying either offsets or bytes.
     bytes: bytes::Bytes,
     retained_bytes: usize,
+    // Set when `bytes` owns a strict reader reservation covering both
+    // `block_offsets` and `bytes` for the lifetime of this stream.
+    admitted_owner: bool,
 }
 
 impl PartialEq for SharedPositionStream {
@@ -335,6 +338,21 @@ impl SharedPositionStream {
             block_offsets: Arc::from(block_offsets.into_boxed_slice()),
             retained_bytes: bytes.len(),
             bytes,
+            admitted_owner: false,
+        }
+    }
+
+    pub(super) fn new_admitted(
+        codec: PositionStreamCodec,
+        block_offsets: Arc<[u32]>,
+        bytes: bytes::Bytes,
+    ) -> Self {
+        Self {
+            codec,
+            block_offsets,
+            retained_bytes: bytes.len(),
+            bytes,
+            admitted_owner: true,
         }
     }
 
@@ -417,6 +435,9 @@ impl SharedPositionStream {
         allocations: &mut PostingAllocations,
         backing: Option<CacheBacking>,
     ) {
+        if self.admitted_owner {
+            return;
+        }
         allocations.add(
             self.block_offsets.as_ptr() as usize,
             2 * size_of::<usize>() + size_of_val(self.block_offsets.as_ref()),
