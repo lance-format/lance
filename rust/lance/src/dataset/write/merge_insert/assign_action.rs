@@ -75,6 +75,58 @@ fn qualify_unqualified_columns(expr: Expr, relation: &'static str) -> Result<Exp
     .map_err(crate::Error::from)
 }
 
+/// Make a nested field of `expr` null wherever one of its parents is null.
+///
+/// Arrow lets a null struct hide valid child values, and `get_field` returns the
+/// child array alone. The target is read from Lance files, which do not store
+/// hidden values, but a source batch comes from the caller and can hold them.
+///
+/// The unqualified `source` and `target` structs that [`bind_struct_columns`] uses
+/// are never null, so only the parents inside them are checked.
+pub fn null_fields_of_null_structs(expr: Expr) -> Result<Expr> {
+    expr.transform_down(|expr| {
+        let mut fields = Vec::new();
+        let mut root = &expr;
+        while let Expr::ScalarFunction(function) = root
+            && function.func.name() == "get_field"
+            && let Some((base, names)) = function.args.split_first()
+        {
+            fields.extend(names.iter().rev());
+            root = base;
+        }
+        // The first entry is the field itself, the others are its parents.
+        let Some((_, parents)) = fields.split_first() else {
+            return Ok(Transformed::no(expr));
+        };
+        let mut parents = parents.iter().rev();
+        let mut parent = root.clone();
+        if let Expr::Column(column) = root
+            && column.relation.is_none()
+            && matches!(column.name.as_str(), "source" | "target")
+        {
+            let Some(top_level) = parents.next() else {
+                return Ok(Transformed::no(expr));
+            };
+            parent =
+                datafusion::functions::core::get_field().call(vec![parent, (*top_level).clone()]);
+        }
+        let mut has_value = parent.clone().is_not_null();
+        for field in parents {
+            parent = datafusion::functions::core::get_field().call(vec![parent, (*field).clone()]);
+            has_value = has_value.and(parent.clone().is_not_null());
+        }
+        let guarded = Expr::Case(Case::new(
+            None,
+            vec![(Box::new(has_value), Box::new(expr))],
+            None,
+        ));
+        // The parents are guarded together, so do not guard them again.
+        Ok(Transformed::new(guarded, true, TreeNodeRecursion::Jump))
+    })
+    .data()
+    .map_err(crate::Error::from)
+}
+
 /// The `UpdateIf` condition, parsed against the dataset schema with the
 /// `source` / `target` qualifiers enabled.
 pub fn parse_update_condition(
@@ -88,9 +140,11 @@ pub fn parse_update_condition(
             let condition = planner.parse_filter(condition_str).map_err(|e| {
                 crate::Error::invalid_input(format!("Failed to parse UpdateIf condition: {}", e))
             })?;
-            Ok(Some(condition))
+            null_fields_of_null_structs(condition).map(Some)
         }
-        WhenMatched::UpdateIfExpr(condition) => Ok(Some(condition.clone())),
+        WhenMatched::UpdateIfExpr(condition) => {
+            null_fields_of_null_structs(condition.clone()).map(Some)
+        }
         _ => Ok(None),
     }
 }

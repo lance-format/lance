@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use super::assign_action::{bind_struct_columns, struct_target_columns};
+use super::assign_action::{
+    bind_struct_columns, null_fields_of_null_structs, struct_target_columns,
+};
 use super::inserted_rows::{KeyExistenceFilterBuilder, extract_key_value_from_batch};
 use super::{
     InsertedKeyTracker, MergeInsertParams, MergeStats, SourceDedupeBehavior, WhenMatched,
@@ -679,6 +681,7 @@ impl MergerCondition {
             _ => return Ok(None),
         };
         let target_columns = struct_target_columns(&expr)?;
+        let expr = null_fields_of_null_structs(expr)?;
         let target_only_columns = target_columns
             .iter()
             .filter(|name| {

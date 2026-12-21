@@ -1002,6 +1002,100 @@ async fn test_update_if_nested_and_function_forms(
     );
 }
 
+/// A null struct in the source has null fields, whatever values its child array
+/// holds under it. Source row 2 is a null struct over `x = 1`.
+#[rstest::rstest]
+#[case::hidden_value_does_not_match("source.s.x = 1", &[1])]
+#[case::field_of_null_struct_is_null("source.s.x IS NULL", &[2, 3])]
+#[tokio::test]
+async fn test_update_if_ignores_values_under_null_source_struct(
+    #[case] condition: &str,
+    #[case] expected_updates: &[i64],
+    #[values(false, true)] partial_source: bool,
+    #[values(false, true)] use_index: bool,
+) {
+    let fields: arrow_schema::Fields = vec![Field::new("x", DataType::Int64, true)].into();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("s", DataType::Struct(fields.clone()), true),
+        Field::new("b", DataType::Utf8, true),
+    ]));
+    let target = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..6)),
+            struct_of_x(vec![-1; 6]),
+            Arc::new(StringArray::from(vec!["old"; 6])),
+        ],
+    )
+    .unwrap();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new([Ok(target)], schema.clone()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["id"],
+        IndexType::BTree,
+        None,
+        &ScalarIndexParams::default(),
+        false,
+    )
+    .await
+    .unwrap();
+
+    let source_structs = StructArray::new(
+        fields,
+        vec![Arc::new(Int64Array::from(vec![
+            Some(1),
+            Some(1),
+            None,
+            Some(2),
+        ]))],
+        Some(vec![true, false, true, true].into()),
+    );
+    let source = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+            Arc::new(source_structs),
+            Arc::new(StringArray::from(vec!["new"; 4])),
+        ],
+    )
+    .unwrap();
+    let source = if partial_source {
+        source.project(&[0, 1]).unwrap()
+    } else {
+        source
+    };
+    let source_schema = source.schema();
+    let (ds, stats) = MergeInsertBuilder::try_new(Arc::new(ds.clone()), vec!["id".into()])
+        .unwrap()
+        .when_matched(WhenMatched::update_if(&ds, condition).unwrap())
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .use_index(use_index)
+        .try_build()
+        .unwrap()
+        .execute_reader(RecordBatchIterator::new([Ok(source)], source_schema))
+        .await
+        .unwrap();
+    assert_eq!(stats.num_updated_rows, expected_updates.len() as u64);
+
+    // Every target row starts with `x = -1`, which no source row has.
+    let after = ds.scan().try_into_batch().await.unwrap();
+    let ids = after["id"].as_primitive::<arrow_array::types::Int64Type>();
+    let structs = after["s"].as_struct();
+    let xs = structs["x"].as_primitive::<arrow_array::types::Int64Type>();
+    let mut updated = (0..after.num_rows())
+        .filter(|&i| structs.is_null(i) || xs.is_null(i) || xs.value(i) != -1)
+        .map(|i| ids.value(i))
+        .collect::<Vec<_>>();
+    updated.sort_unstable();
+    assert_eq!(updated, expected_updates);
+}
+
 /// A literal compared with a `Float32` column the source omits is narrowed to
 /// the column's type, as for any filter: `score = 0.1` matches the stored
 /// `0.1f32`. An unqualified column only becomes a target field once bound, so
