@@ -1048,15 +1048,13 @@ async fn test_sparse_negated_overlay_replay_with_spilled_row_ids() {
 #[tokio::test]
 async fn test_cancelled_multipart_replay_releases_spilled_lineage() {
     let session = Arc::new(Session::default().with_read_memory_limit(64 << 20));
-    let mut dataset = create_spilled_replay_dataset(140_000, session.clone()).await;
-    // A deletion vector keeps the selector windowed so both partitions can
-    // hold a read unit when the caller cancels the scan.
-    dataset.delete("id % 2 = 1").await.unwrap();
-    let dataset = Arc::new(dataset);
+    let dataset = Arc::new(create_spilled_replay_dataset(140_000, session.clone()).await);
     let fragment_id = dataset.fragments()[0].id as u32;
     let selection = RowAddrTreeMap::from_iter(
+        // 70,000 offsets exceed the eager limit and span multiple read windows
+        // without reading the lineage while preparing the fixture.
         (0..140_000)
-            .step_by(5)
+            .step_by(2)
             .map(|offset| u64::from(RowAddress::new_from_parts(fragment_id, offset))),
     );
     let options = FilteredReadOptions::new(dataset.empty_projection().with_row_id())
