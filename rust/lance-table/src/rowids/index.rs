@@ -65,6 +65,7 @@ pub struct RowIdIndex {
     /// sits at `end_tree[len() / 2 + i]`.
     end_tree: Vec<u64>,
     merged: Option<MergedIndex>,
+    merged_has_bitmap: bool,
     sources: Vec<FragmentIdentity>,
 }
 
@@ -185,13 +186,7 @@ impl RowIdIndex {
         if let Some(previous) = previous
             && let Some(merged) = previous.reuse_merged(fragment_indices, &sources)?
         {
-            return Ok(Self {
-                fragments: Vec::new(),
-                probes: Vec::new(),
-                end_tree: Vec::new(),
-                merged: Some(merged),
-                sources,
-            });
+            return Ok(Self::from_merged(merged, sources));
         }
         let prepared: HashMap<_, _> = previous
             .into_iter()
@@ -210,13 +205,10 @@ impl RowIdIndex {
             .collect();
         let probes = probe_entries(&fragments);
         if !probing_beats_merging(&fragments, &probes) {
-            return Ok(Self {
-                fragments: Vec::new(),
-                probes: Vec::new(),
-                end_tree: Vec::new(),
-                merged: Some(Self::build_merged(fragment_indices)?),
+            return Ok(Self::from_merged(
+                Self::build_merged(fragment_indices)?,
                 sources,
-            });
+            ));
         }
         Ok(Self::build_probe(fragments, probes, sources))
     }
@@ -289,13 +281,7 @@ impl RowIdIndex {
         if self.merged.is_some() {
             return Ok(self
                 .reuse_merged(new_fragments, &sources)?
-                .map(|merged| Self {
-                    fragments: Vec::new(),
-                    probes: Vec::new(),
-                    end_tree: Vec::new(),
-                    merged: Some(merged),
-                    sources,
-                }));
+                .map(|merged| Self::from_merged(merged, sources)));
         }
         let prepared: HashMap<_, _> = self
             .fragments
@@ -407,6 +393,21 @@ impl RowIdIndex {
             probes,
             fragments,
             merged: None,
+            merged_has_bitmap: false,
+            sources,
+        }
+    }
+
+    fn from_merged(merged: MergedIndex, sources: Vec<FragmentIdentity>) -> Self {
+        let merged_has_bitmap = merged
+            .iter()
+            .any(|(_, chunk)| matches!(chunk.segments.0, U64Segment::RangeWithBitmap { .. }));
+        Self {
+            fragments: Vec::new(),
+            probes: Vec::new(),
+            end_tree: Vec::new(),
+            merged: Some(merged),
+            merged_has_bitmap,
             sources,
         }
     }
@@ -585,6 +586,12 @@ impl RowIdIndex {
         row_ids: &[u64],
         is_visible: impl Fn(RowAddress) -> bool,
     ) -> Result<Vec<Option<RowAddress>>> {
+        if let (Some(merged), [id]) = (&self.merged, row_ids) {
+            return Ok(vec![
+                merged_get(merged, *id).filter(|&addr| is_visible(addr)),
+            ]);
+        }
+
         let n = row_ids.len();
         let mut out = vec![None; n];
         if n == 0 {
@@ -626,31 +633,10 @@ impl RowIdIndex {
             return Ok(out);
         }
 
-        let mut chunks = merged.iter().peekable();
-        for (id, orig_idx) in sorted {
-            // Advance past chunks that end before this id.
-            while let Some((range, _)) = chunks.peek() {
-                if *range.end() < id {
-                    chunks.next();
-                } else {
-                    break;
-                }
-            }
-            let Some((range, segments)) = chunks.peek() else {
-                break;
-            };
-            let (row_id_seg, addr_seg) = &segments.segments;
-            if id < *range.start() {
-                continue; // falls in a gap between chunks
-            }
-            if let Some(pos) = row_id_seg.position(id)
-                && let Some(addr) = addr_seg.get(pos)
-            {
-                let address = RowAddress::from(addr);
-                if is_visible(address) {
-                    out[orig_idx] = Some(address);
-                }
-            }
+        if self.merged_has_bitmap {
+            lookup_merged_batch::<true>(merged, sorted, &mut out, &is_visible);
+        } else {
+            lookup_merged_batch::<false>(merged, sorted, &mut out, &is_visible);
         }
         Ok(out)
     }
@@ -725,6 +711,95 @@ fn merged_get(merged: &MergedIndex, row_id: u64) -> Option<RowAddress> {
     let pos = row_id_segment.position(row_id)?;
     let address = address_segment.get(pos)?;
     Some(RowAddress::from(address))
+}
+
+fn lookup_merged_batch<const RANK_BITMAP: bool>(
+    merged: &MergedIndex,
+    sorted: Vec<(u64, usize)>,
+    out: &mut [Option<RowAddress>],
+    is_visible: &impl Fn(RowAddress) -> bool,
+) {
+    let mut chunks = merged.iter().peekable();
+    let mut pending = sorted.into_iter();
+    while let Some((id, orig_idx)) = pending.next() {
+        // Advance past chunks that end before this id.
+        while let Some((range, _)) = chunks.peek() {
+            if *range.end() < id {
+                chunks.next();
+            } else {
+                break;
+            }
+        }
+        let Some((range, segments)) = chunks.peek() else {
+            break;
+        };
+        let (row_id_seg, addr_seg) = &segments.segments;
+        if id < *range.start() {
+            continue; // falls in a gap between chunks
+        }
+        if RANK_BITMAP
+            && let U64Segment::RangeWithBitmap {
+                range: bitmap_range,
+                bitmap,
+            } = row_id_seg
+            && pending
+                .as_slice()
+                .first()
+                .is_some_and(|(next_id, _)| next_id <= range.end())
+        {
+            // Only group requests when this bitmap chunk has another lookup.
+            // Range-backed and sparse chunks retain the ordinary cursor scan.
+            let count = pending
+                .as_slice()
+                .partition_point(|(next_id, _)| next_id <= range.end());
+            let requests = std::iter::once((id, orig_idx)).chain(pending.by_ref().take(count));
+            let mut previous = 0;
+            let mut rank = 0;
+            write_merged_addresses(requests, addr_seg, out, is_visible, |id| {
+                debug_assert!(
+                    bitmap_range.contains(&id),
+                    "merged bitmap range must cover the request"
+                );
+                let offset = (id - bitmap_range.start) as usize;
+                if !bitmap.get(offset) {
+                    return None;
+                }
+                // The next hit's prefix extends the last one, including
+                // zero additional bits when the same ID is requested twice.
+                rank += bitmap.slice(previous, offset - previous).count_ones();
+                previous = offset;
+                Some(rank)
+            });
+            continue;
+        }
+        if let Some(pos) = row_id_seg.position(id)
+            && let Some(addr) = addr_seg.get(pos)
+        {
+            let address = RowAddress::from(addr);
+            if is_visible(address) {
+                out[orig_idx] = Some(address);
+            }
+        }
+    }
+}
+
+fn write_merged_addresses(
+    requests: impl Iterator<Item = (u64, usize)>,
+    addresses: &U64Segment,
+    out: &mut [Option<RowAddress>],
+    is_visible: &impl Fn(RowAddress) -> bool,
+    mut position: impl FnMut(u64) -> Option<usize>,
+) {
+    for (id, ordinal) in requests {
+        if let Some(position) = position(id)
+            && let Some(raw) = addresses.get(position)
+        {
+            let address = RowAddress::from(raw);
+            if is_visible(address) {
+                out[ordinal] = Some(address);
+            }
+        }
+    }
 }
 
 /// One segment of a sequence, and the offset its first row sits at.
@@ -1364,6 +1439,7 @@ impl RowIdIndex {
             probes,
             fragments,
             merged: None,
+            merged_has_bitmap: false,
             sources: fragment_indices.iter().map(FragmentIdentity::new).collect(),
         })
     }
@@ -1390,6 +1466,71 @@ mod tests {
             row_id_sequence: Arc::new(sequence),
             deletion_vector: Arc::new(DeletionVector::default()),
         }
+    }
+
+    #[test]
+    fn merged_batch_preserves_addresses_across_bitmap_chunks() {
+        let first: Vec<_> = (64_u64..256).filter(|id| !id.is_multiple_of(3)).collect();
+        let last: Vec<_> = (900_u64..1100).filter(|id| !id.is_multiple_of(3)).collect();
+        let mut last_fragment = fragment(7, RowIdSequence::from(last.as_slice()));
+        last_fragment.deletion_vector = Arc::new(DeletionVector::Bitmap([3].into_iter().collect()));
+        let index = RowIdIndex::new(&[
+            last_fragment,
+            fragment(5, RowIdSequence::from(500..508)),
+            fragment(2, RowIdSequence::from(first.as_slice())),
+        ])
+        .unwrap();
+        let merged = index.merged.as_ref().unwrap();
+        assert_eq!(
+            merged
+                .iter()
+                .filter(|(_, chunk)| {
+                    matches!(chunk.segments.0, U64Segment::RangeWithBitmap { .. })
+                })
+                .count(),
+            2
+        );
+
+        let expected_by_id: HashMap<_, _> = [(2, first), (5, (500..508).collect()), (7, last)]
+            .into_iter()
+            .flat_map(|(fragment_id, ids)| {
+                ids.into_iter().enumerate().filter_map(move |(offset, id)| {
+                    (fragment_id != 7 || offset != 3)
+                        .then_some((id, RowAddress::new_from_parts(fragment_id, offset as u32)))
+                })
+            })
+            .collect();
+        let queries: Vec<_> = (62..260)
+            .chain(495..512)
+            .chain(892..1104)
+            .rev()
+            .chain([64, 65, 65, 66, 500, 500, 905, 905, 0, u64::MAX])
+            .collect();
+        let expected: Vec<_> = queries
+            .iter()
+            .map(|id| expected_by_id.get(id).copied())
+            .collect();
+        assert_eq!(index.get_many(&queries).unwrap(), expected);
+
+        let is_visible = |address: RowAddress| !address.row_offset().is_multiple_of(7);
+        for id in [64, 65, 66, 500, 905, u64::MAX] {
+            let expected = expected_by_id
+                .get(&id)
+                .copied()
+                .filter(|&addr| is_visible(addr));
+            assert_eq!(
+                index.get_many_with_filter(&[id], is_visible).unwrap(),
+                [expected]
+            );
+        }
+        let visible: Vec<_> = expected
+            .into_iter()
+            .map(|address| address.filter(|&address| is_visible(address)))
+            .collect();
+        assert_eq!(
+            index.get_many_with_filter(&queries, is_visible).unwrap(),
+            visible
+        );
     }
 
     #[test]
