@@ -38,7 +38,8 @@ use rstest::rstest;
 use uuid::Uuid;
 
 use crate::blob::{BlobArrayBuilder, blob_field};
-use crate::dataset::optimize::{CompactionOptions, compact_files};
+use crate::dataset::index::DatasetIndexRemapperOptions;
+use crate::dataset::optimize::{CompactionOptions, CompactionTask, TaskData, commit_compaction};
 use crate::dataset::transaction::Operation;
 use crate::dataset::{WriteDestination, WriteParams};
 use crate::index::DatasetIndexExt;
@@ -568,16 +569,26 @@ async fn assigned_scalar_omitted_overlapping_contributor(
     // Drop a matching row before compaction so stable IDs and physical offsets
     // diverge and both the scan and take must exclude the deleted match.
     ds.delete("id = 1").await.unwrap();
-    // Disjoint committed source segments become contributors to one destination
-    // through the existing deferred-remap compaction path.
-    compact_files(
+    // The default planner preserves segment boundaries. An explicit scalar
+    // rewrite task creates the overlapping destination contributors we test.
+    let options = CompactionOptions {
+        target_rows_per_fragment: 8,
+        defer_index_remap: true,
+        ..Default::default()
+    };
+    let rewritten = CompactionTask {
+        task: TaskData::rewrite_fragments(ds.fragments().as_ref().clone()),
+        read_version: ds.version().version,
+        options: options.clone(),
+    }
+    .execute(&ds)
+    .await
+    .unwrap();
+    commit_compaction(
         &mut ds,
-        CompactionOptions {
-            target_rows_per_fragment: 8,
-            defer_index_remap: true,
-            ..Default::default()
-        },
-        None,
+        vec![rewritten],
+        Arc::new(DatasetIndexRemapperOptions::default()),
+        &options,
     )
     .await
     .unwrap();
