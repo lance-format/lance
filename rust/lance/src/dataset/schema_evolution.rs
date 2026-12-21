@@ -7623,6 +7623,7 @@ mod test {
     #[rstest]
     #[case::list("list")]
     #[case::large_list("large")]
+    #[case::fixed_size_list("fixed")]
     #[tokio::test]
     async fn test_cast_list_struct_columns_with_swapped_names(#[case] layout: &str) -> Result<()> {
         let wrap = |children: RecordBatch| -> ArrayRef {
@@ -7646,6 +7647,7 @@ mod test {
                     values,
                     nulls,
                 )),
+                "fixed" => Arc::new(FixedSizeListArray::new(item, 1, values, nulls)),
                 _ => unreachable!(),
             }
         };
@@ -7684,6 +7686,150 @@ mod test {
         let expected = RecordBatch::try_from_iter([("parent", wrap(expected))])?;
         let dataset = Dataset::open(&test_dir).await?;
         assert_eq!(dataset.version().version, 2);
+        assert_eq!(dataset.scan().try_into_batch().await?, expected);
+        dataset.validate().await?;
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::two_fragments(false)]
+    #[case::delete_middle_row(true)]
+    #[tokio::test]
+    async fn test_cast_one_fixed_size_list_struct_child(
+        #[case] delete_middle_row: bool,
+    ) -> Result<()> {
+        let make_batch = |a_col: ArrayRef,
+                          a_type: DataType,
+                          b_vals: Vec<i32>,
+                          ids: Vec<i32>,
+                          list_nulls: Vec<bool>,
+                          item_nulls: Option<Vec<bool>>,
+                          child_nullable: bool|
+         -> Result<RecordBatch> {
+            let fields = ArrowFields::from(vec![
+                ArrowField::new("a", a_type, child_nullable),
+                ArrowField::new("b", DataType::Int32, child_nullable),
+            ]);
+            let values: ArrayRef = Arc::new(StructArray::new(
+                fields.clone(),
+                vec![a_col, Arc::new(Int32Array::from(b_vals))],
+                item_nulls.map(NullBuffer::from),
+            ));
+            let item = Arc::new(ArrowField::new("item", DataType::Struct(fields), true));
+            let v: ArrayRef = Arc::new(FixedSizeListArray::new(
+                item,
+                2,
+                values,
+                Some(NullBuffer::from(list_nulls)),
+            ));
+            let schema = Arc::new(ArrowSchema::new(vec![
+                ArrowField::new("id", DataType::Int32, false),
+                ArrowField::new("v", v.data_type().clone(), true),
+            ]));
+            Ok(RecordBatch::try_new(
+                schema,
+                vec![Arc::new(Int32Array::from(ids)), v],
+            )?)
+        };
+
+        let (batch, expected, max_rows_per_file) = if delete_middle_row {
+            // Non-nullable children with a null first live row: casting copies
+            // the first live row into the deleted slot, so the new file holds a
+            // null row where the old file holds a valid row.
+            let initial = make_batch(
+                Arc::new(Int32Array::from(vec![0, 0, 1, 2, 3, 4, 5, 6])),
+                DataType::Int32,
+                vec![0, 0, 10, 20, 30, 40, 50, 60],
+                vec![0, 1, 2, 3],
+                vec![false, true, true, true],
+                None,
+                false,
+            )?;
+            let expected = make_batch(
+                Arc::new(Int64Array::from(vec![0, 0, 1, 2, 5, 6])),
+                DataType::Int64,
+                vec![0, 0, 10, 20, 50, 60],
+                vec![0, 1, 3],
+                vec![false, true, true],
+                None,
+                false,
+            )?;
+            (initial, expected, 4)
+        } else {
+            let initial = make_batch(
+                Arc::new(Int32Array::from(vec![
+                    Some(1),
+                    None,
+                    Some(3),
+                    Some(4),
+                    Some(5),
+                    Some(6),
+                    Some(7),
+                    Some(8),
+                ])),
+                DataType::Int32,
+                vec![10, 20, 30, 40, 50, 60, 70, 80],
+                vec![0, 1, 2, 3],
+                vec![true, false, true, true],
+                Some(vec![true, true, true, true, false, true, true, true]),
+                true,
+            )?;
+            let expected = make_batch(
+                Arc::new(Int64Array::from(vec![
+                    Some(1),
+                    None,
+                    Some(3),
+                    Some(4),
+                    Some(5),
+                    Some(6),
+                    Some(7),
+                    Some(8),
+                ])),
+                DataType::Int64,
+                vec![10, 20, 30, 40, 50, 60, 70, 80],
+                vec![0, 1, 2, 3],
+                vec![true, false, true, true],
+                Some(vec![true, true, true, true, false, true, true, true]),
+                true,
+            )?;
+            (initial, expected, 2)
+        };
+
+        let test_dir = TempStrDir::default();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            &test_dir,
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::Stable),
+                max_rows_per_file,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        if delete_middle_row {
+            dataset.delete("id = 2").await?;
+        } else {
+            assert_eq!(dataset.get_fragments().len(), 2);
+        }
+
+        dataset
+            .alter_columns(&[ColumnAlteration::new("v.item.a".into()).cast_to(DataType::Int64)])
+            .await?;
+
+        let mut dataset = Dataset::open(&test_dir).await?;
+        assert_eq!(dataset.scan().try_into_batch().await?, expected);
+        let row_indices = (0..expected.num_rows() as u64).collect::<Vec<_>>();
+        assert_eq!(
+            dataset.take(&row_indices, dataset.schema().clone()).await?,
+            expected
+        );
+        dataset.validate().await?;
+
+        let metrics = compact_files(&mut dataset, Default::default(), None).await?;
+        if !delete_middle_row {
+            assert_eq!(metrics.fragments_removed, 2);
+            assert_eq!(metrics.fragments_added, 1);
+        }
         assert_eq!(dataset.scan().try_into_batch().await?, expected);
         dataset.validate().await?;
         Ok(())

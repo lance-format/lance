@@ -917,6 +917,12 @@ impl Field {
         }
     }
 
+    /// Whether both fields are `FixedSizeList<Struct>` of the same size, the only
+    /// fixed size lists whose item is stored as a child field.
+    fn same_fixed_size_list_struct(&self, other: &Self) -> bool {
+        self.logical_type.is_fixed_size_list_struct() && self.logical_type == other.logical_type
+    }
+
     /// Project by a field.
     ///
     pub fn project_by_field(&self, other: &Self, on_type_mismatch: OnTypeMismatch) -> Result<Self> {
@@ -975,8 +981,10 @@ impl Field {
                 cloned.children = vec![projected];
                 Ok(cloned)
             }
+            // Only a struct item is stored as a child field; a primitive item is
+            // part of the logical type and is compared by the next arm.
             (DataType::FixedSizeList(_, n), DataType::FixedSizeList(_, m))
-                if n == m && !self.children.is_empty() && !other.children.is_empty() =>
+                if n == m && self.same_fixed_size_list_struct(other) =>
             {
                 let projected =
                     self.children[0].project_by_field(&other.children[0], on_type_mismatch)?;
@@ -1092,7 +1100,8 @@ impl Field {
                 | (DataType::List(_), DataType::List(_))
                 | (DataType::LargeList(_), DataType::LargeList(_))
                 | (DataType::Map(_, _), DataType::Map(_, _))
-        ) {
+        ) || self.same_fixed_size_list_struct(other)
+        {
             // Blob v2 uses a struct logical type for descriptors, which differs from the logical
             // input struct (data/uri). When intersecting schemas for projection we want to keep
             // the projected blob layout instead of intersecting by child names.
@@ -1120,7 +1129,10 @@ impl Field {
             if children.is_empty()
                 && matches!(
                     self_type,
-                    DataType::List(_) | DataType::LargeList(_) | DataType::Map(_, _)
+                    DataType::List(_)
+                        | DataType::LargeList(_)
+                        | DataType::Map(_, _)
+                        | DataType::FixedSizeList(_, _)
                 )
             {
                 return Err(Error::arrow(format!(
@@ -1225,7 +1237,10 @@ impl Field {
                 DataType::FixedSizeList(_, self_list_size),
                 DataType::FixedSizeList(_, other_list_size),
             ) if self_list_size == other_list_size => {
-                // do nothing
+                // A primitive item has no child field, so there is nothing to merge.
+                if self.same_fixed_size_list_struct(other) {
+                    self.children[0].merge(&other.children[0])?;
+                }
             }
             (DataType::FixedSizeBinary(self_size), DataType::FixedSizeBinary(other_size))
                 if self_size == other_size =>
@@ -2157,6 +2172,24 @@ mod tests {
         DataType::Map(map_entries("entries"), false),
         DataType::Map(map_entries("pairs"), false)
     )]
+    #[case::fixed_size_list_struct_item_name(
+        DataType::FixedSizeList(
+            Arc::new(ArrowField::new(
+                "item",
+                DataType::Struct(vec![ArrowField::new("a", DataType::Int32, true)].into()),
+                true,
+            )),
+            2,
+        ),
+        DataType::FixedSizeList(
+            Arc::new(ArrowField::new(
+                "element",
+                DataType::Struct(vec![ArrowField::new("a", DataType::Int32, true)].into()),
+                true,
+            )),
+            2,
+        )
+    )]
     fn test_list_field_intersection_without_shared_children(
         #[case] self_type: DataType,
         #[case] other_type: DataType,
@@ -2174,6 +2207,74 @@ mod tests {
         assert!(
             err.to_string().contains("children do not intersect"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_fixed_size_list_struct_follows_its_children() {
+        fn child_names(field: &Field) -> Vec<&str> {
+            field.children[0]
+                .children
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect()
+        }
+        let fsl_struct = |size: i32, fields: Vec<(&str, DataType)>| -> Field {
+            let item = ArrowField::new(
+                "item",
+                DataType::Struct(
+                    fields
+                        .into_iter()
+                        .map(|(name, dt)| ArrowField::new(name, dt, true))
+                        .collect(),
+                ),
+                true,
+            );
+            ArrowField::new("v", DataType::FixedSizeList(Arc::new(item), size), true)
+                .try_into()
+                .unwrap()
+        };
+
+        let ab = fsl_struct(2, vec![("a", DataType::Int32), ("b", DataType::Utf8)]);
+        let a = fsl_struct(2, vec![("a", DataType::Int32)]);
+        let b = fsl_struct(2, vec![("b", DataType::Utf8)]);
+
+        let intersected = ab.intersection_ignore_types(&a).unwrap();
+        assert_eq!(child_names(&intersected), vec!["a"]);
+
+        let mut merged = a.clone();
+        merged.merge(&b).unwrap();
+        assert_eq!(child_names(&merged), vec!["a", "b"]);
+
+        let projected = ab.project_by_field(&a, OnTypeMismatch::Error).unwrap();
+        assert_eq!(child_names(&projected), vec!["a"]);
+
+        let size_mismatch = fsl_struct(3, vec![("b", DataType::Utf8)]);
+        let mut wrong_size = a;
+        assert!(wrong_size.merge(&size_mismatch).is_err());
+
+        let vec_field: Field = ArrowField::new(
+            "vec",
+            DataType::FixedSizeList(
+                Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                4,
+            ),
+            true,
+        )
+        .try_into()
+        .unwrap();
+        assert_eq!(
+            vec_field.intersection_ignore_types(&vec_field).unwrap(),
+            vec_field
+        );
+        let mut merged_vec = vec_field.clone();
+        merged_vec.merge(&vec_field).unwrap();
+        assert_eq!(merged_vec, vec_field);
+        assert_eq!(
+            vec_field
+                .project_by_field(&vec_field, OnTypeMismatch::Error)
+                .unwrap(),
+            vec_field
         );
     }
 
