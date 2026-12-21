@@ -842,9 +842,12 @@ mod tests {
     }
 
     /// Every summation task adds exactly the vectors of its clusters, whatever
-    /// the split: the batch statistics match a sequential pass.
+    /// the split: the batch statistics match a sequential pass. The default PQ
+    /// codebook (256 codes, sub-dim 8, batch-law batch of 256) splits the
+    /// assignment pass into 8 tasks but sums in one.
     #[rstest]
     #[case::one_sum_task(256, 16, 8)]
+    #[case::pq_default_codebook(256, 256, 8)]
     #[case::one_cluster_per_task(256, 16, 1_024)]
     #[case::cluster_ranges(4_096, 1_000, 64)]
     fn test_assign_batch_matches_sequential_sums(
