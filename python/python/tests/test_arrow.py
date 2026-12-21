@@ -134,6 +134,21 @@ def test_bf16_pandas(provide_pandas):
     pd.testing.assert_series_equal(arr_arrow.to_pandas(), arr_pandas)
 
 
+@pytest.mark.parametrize("dtype", ["Float32", "Int64", "float32[pyarrow]"])
+def test_bf16_pandas_nullable_input(dtype):
+    series = pd.Series([1, pd.NA, -2], dtype=dtype).astype("lance.bfloat16")
+    assert pa.array(series) == bfloat16_array([1, None, -2])
+
+
+def test_bf16_pandas_missing_scalars():
+    series = pd.Series([pd.NA, None, np.nan], dtype="lance.bfloat16")
+    assert series.isna().tolist() == [True, True, False]
+    assert math.isnan(series.iloc[2].as_float())
+
+    with pytest.raises(TypeError):
+        pd.Series([pd.NA, "invalid"], dtype="lance.bfloat16")
+
+
 def test_bf16_pandas_dataframe_ops(provide_pandas):
     table = pa.table({"x": bfloat16_array([1.0, 2.5, None, 4.0]), "i": [1, 2, 3, 4]})
     df = table.to_pandas()
