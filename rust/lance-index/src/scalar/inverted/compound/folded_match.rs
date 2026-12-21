@@ -1040,7 +1040,30 @@ mod tests {
         let required = || match_leaf("required", Operator::Or, 1.0);
         let alpha = || match_leaf("alpha", Operator::Or, 1.0);
         let beta = || match_leaf("beta", Operator::Or, 1.0);
+        let repeated = make_query(required(), [alpha(), alpha()]);
+        let (_, mut leaves) = prepare_compound_query(
+            std::slice::from_ref(&index),
+            &repeated,
+            &params,
+            &metrics,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(reqopt_bulk::query_eligibility(&repeated, &leaves).is_some());
+        let query = Arc::make_mut(&mut leaves[0].query);
+        Arc::make_mut(&mut query.scorer)
+            .token_docs
+            .insert("alpha".into(), 1);
+        assert!(reqopt_bulk::query_eligibility(&repeated, &leaves).is_none());
+
         let cases = [
+            FtsQuery::Boolean(BooleanQuery::new([
+                (Occur::Must, required()),
+                (Occur::Must, beta()),
+                (Occur::Should, alpha()),
+            ])),
             FtsQuery::Boolean(BooleanQuery::new([
                 (Occur::Must, required()),
                 (Occur::Should, match_leaf("alpha beta", Operator::Or, 1.0)),
@@ -1171,31 +1194,38 @@ mod tests {
                 .num_workers(1),
         )
         .await;
-        // The postings pass the cost checks in every case. Dispatch depends
-        // on distinct terms after analysis, including the required term.
-        for (terms, expected_bulk) in [
-            (&["alpha", "beta"][..], true),
-            (&["alpha", "beta", "gamma"], true),
-            (&["alpha", "beta", "alpha"], false),
-            (&["alpha", "alpha", "beta"], false),
-            (&["alpha", "REQUIRED"], false),
-            (&["required", "beta", "gamma"], false),
-            (&["alpha", "alpha"], false),
-            (&["alpha", "ALPHA", "alpha"], false),
+        // The driver is shared even when it occurs in both subtotals.
+        // Put repeats at different positions to catch reordered additions.
+        for (must, terms) in [
+            (1, &["alpha", "beta"][..]),
+            (1, &["alpha", "beta", "gamma"]),
+            (1, &["alpha", "beta", "alpha"]),
+            (1, &["alpha", "alpha", "beta"]),
+            (1, &["alpha", "REQUIRED"]),
+            (1, &["required", "beta", "gamma"]),
+            (1, &["alpha", "alpha"]),
+            (1, &["alpha", "ALPHA", "alpha"]),
+            (1, &["required"]),
+            (1, &["required", "required"]),
+            (2, &["alpha"]),
+            (2, &["alpha", "required", "alpha"]),
+            (3, &["required", "beta"]),
         ] {
             let query = FtsQuery::Boolean(BooleanQuery::new(
-                std::iter::once((Occur::Must, match_leaf("required", Operator::Or, 1.0))).chain(
-                    terms
-                        .iter()
-                        .map(|term| (Occur::Should, match_leaf(term, Operator::Or, 1.0))),
-                ),
+                (0..must)
+                    .map(|_| (Occur::Must, match_leaf("required", Operator::Or, 1.0)))
+                    .chain(
+                        terms
+                            .iter()
+                            .map(|term| (Occur::Should, match_leaf(term, Operator::Or, 1.0))),
+                    ),
             ));
             for limit in [10, 100] {
                 assert_reqopt_bulk_partition_parity(
                     &index,
                     &query,
                     RowAddrMask::all_rows(),
-                    expected_bulk,
+                    true,
                     Some(block_size),
                     limit,
                 )
@@ -1204,8 +1234,12 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::distinct("alpha")]
+    #[case::shared("beta")]
+    #[case::driver_alias("required")]
     #[tokio::test]
-    async fn reqopt_bulk_reverses_batch_for_one_locally_active_optional() {
+    async fn reqopt_bulk_reverses_batch_for_one_locally_active_optional(#[case] first: &str) {
         let block_size = 128;
         let total = 8 * block_size;
         let docs = (0..total)
@@ -1243,7 +1277,7 @@ mod tests {
         .await;
         let query = FtsQuery::Boolean(BooleanQuery::new([
             (Occur::Must, match_leaf("required", Operator::Or, 1.0)),
-            (Occur::Should, match_leaf("alpha", Operator::Or, 1.0)),
+            (Occur::Should, match_leaf(first, Operator::Or, 1.0)),
             (Occur::Should, match_leaf("beta", Operator::Or, 1.0)),
         ]));
         REVERSED_BATCH.set(false);
@@ -1262,10 +1296,15 @@ mod tests {
     }
 
     #[rstest]
-    #[case::block128(128)]
-    #[case::block256(256)]
+    #[case::block128(128, false)]
+    #[case::block256(256, false)]
+    #[case::shared128(128, true)]
+    #[case::shared256(256, true)]
     #[tokio::test]
-    async fn reqopt_bulk_reverses_batch_for_one_necessary_optional(#[case] block_size: usize) {
+    async fn reqopt_bulk_reverses_batch_for_one_necessary_optional(
+        #[case] block_size: usize,
+        #[case] repeat_beta: bool,
+    ) {
         let limit = 8;
         let total = 8 * block_size;
         let late_tie = block_size + 1;
@@ -1316,11 +1355,15 @@ mod tests {
                 .num_workers(1),
         )
         .await;
-        let query = FtsQuery::Boolean(BooleanQuery::new([
+        let mut clauses = vec![
             (Occur::Must, match_leaf("required", Operator::Or, 1.0)),
             (Occur::Should, match_leaf("alpha", Operator::Or, 1.0)),
             (Occur::Should, match_leaf("beta", Operator::Or, 1.0)),
-        ]));
+        ];
+        if repeat_beta {
+            clauses.push((Occur::Should, match_leaf("beta", Operator::Or, 1.0)));
+        }
+        let query = FtsQuery::Boolean(BooleanQuery::new(clauses));
         MULTI_REVERSED_BATCH.set(false);
         let rows = assert_reqopt_bulk_partition_parity(
             &index,
@@ -1391,7 +1434,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-            assert!(reqopt_bulk::eligible_required_cost(&partition.leaves).is_some());
+            assert!(eligibility.unwrap().partition(&partition.leaves).is_some());
             let required = &partition.leaves[2].postings[0];
             assert!(required.impact_block_size_for_test().is_some());
             let competitive_score = Arc::new(CompetitiveScore::default());
@@ -1512,7 +1555,12 @@ mod tests {
             .unwrap()
             .unwrap();
             assert!(
-                reqopt_bulk::eligible_required_cost(&partition.leaves).unwrap() > 2 * block_size
+                reqopt_bulk::query_eligibility(query, &leaves)
+                    .unwrap()
+                    .partition(&partition.leaves)
+                    .unwrap()
+                    .1
+                    > 2 * block_size
             );
             for leaf in &partition.leaves {
                 let [posting] = leaf.postings.as_slice() else {

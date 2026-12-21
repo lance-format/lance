@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Batch scoring for one required posting and two or three optional postings.
+//! Batch scoring for one distinct required posting and up to three optional clauses.
 
 use std::ops::ControlFlow;
 
@@ -24,10 +24,72 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
+/// Each SHOULD refers to the required term (zero) or a distinct optional
+/// posting (one-based). Keep logical order for both bounds and exact sums.
+#[derive(Clone, Copy)]
+pub(in crate::scalar::inverted) struct Layout {
+    required: u8,
+    slots: [u8; 3],
+    len: u8,
+    sources: u8,
+}
+
+impl Layout {
+    pub(in crate::scalar::inverted) fn new(required: usize) -> Self {
+        Self {
+            required: required as u8,
+            slots: [0; 3],
+            len: 0,
+            sources: 0,
+        }
+    }
+
+    pub(in crate::scalar::inverted) fn push_new(&mut self) {
+        self.sources |= 1 << self.len;
+        self.slots[self.len as usize] = self.sources.count_ones() as u8;
+        self.len += 1;
+    }
+
+    pub(in crate::scalar::inverted) fn push_repeat(&mut self, previous: usize) {
+        self.slots[self.len as usize] = self.slots[previous];
+        self.len += 1;
+    }
+
+    pub(in crate::scalar::inverted) fn push_required(&mut self) {
+        self.len += 1;
+    }
+
+    pub(in crate::scalar::inverted) fn is_source(self, index: usize) -> bool {
+        self.sources & (1 << index) != 0
+    }
+
+    pub(in crate::scalar::inverted) fn shared(self) -> bool {
+        self.required > 1 || self.sources.count_ones() != u32::from(self.len)
+    }
+
+    // Do not regroup equal terms or multiply weights. The two subtotals
+    // must round exactly as they do in the Boolean scorer. A missing term
+    // contributes zero. Bounds follow the same tree with outward rounding.
+    #[inline]
+    fn sum<const BOUND: bool>(self, values: [f32; 4]) -> f32 {
+        let add = |a: f32, b: f32| if BOUND { next_up_f32(a + b) } else { a + b };
+        let mut required = values[0];
+        for _ in 1..self.required {
+            required = add(required, values[0]);
+        }
+        let mut optional = 0.0;
+        for &slot in &self.slots[..self.len as usize] {
+            optional = add(optional, values[slot as usize]);
+        }
+        add(required, optional)
+    }
+}
+
 pub(in crate::scalar::inverted) fn eligible_required_cost<'a>(
     mut leaves: impl DoubleEndedIterator<Item = &'a [PostingIterator]> + ExactSizeIterator,
+    layout: Layout,
 ) -> Option<usize> {
-    if !matches!(leaves.len(), 3 | 4) {
+    if leaves.len() != usize::from(layout.required + layout.len) {
         return None;
     }
     let Some([required]) = leaves.next_back() else {
@@ -39,12 +101,15 @@ pub(in crate::scalar::inverted) fn eligible_required_cost<'a>(
     let required_cost = required.cost();
     let min_optional_cost = required_cost.div_ceil(VALID_BLOCK_SIZES[0]);
     let mut optional_cost = 0usize;
-    for postings in leaves {
+    for (index, postings) in leaves.enumerate() {
         let [posting] = postings else {
             return None;
         };
         if !posting.is_compressed() || posting.has_grouped_terms() {
             return None;
+        }
+        if !layout.is_source(index) {
+            continue;
         }
         let cost = posting.cost();
         // A SHOULD averaging fewer than one hit per smallest MUST block
@@ -56,7 +121,11 @@ pub(in crate::scalar::inverted) fn eligible_required_cost<'a>(
         optional_cost = optional_cost.saturating_add(cost);
     }
     // Scalar ReqOpt can seek among sparse SHOULD hits after raising the floor.
-    (required_cost <= optional_cost.saturating_mul(2)).then_some(required_cost)
+    // If a SHOULD repeats MUST, their union already covers all required
+    // hits. Otherwise count each optional posting only once.
+    (layout.slots[..layout.len as usize].contains(&0)
+        || required_cost <= optional_cost.saturating_mul(2))
+    .then_some(required_cost)
 }
 
 type Term<'a> = (&'a mut PostingIterator, &'a MemBM25Scorer);
@@ -109,7 +178,8 @@ fn intersect_required(
     targets.truncate(kept);
 }
 
-pub(in crate::scalar::inverted) fn score<'a, D: WandDocuments>(
+pub(in crate::scalar::inverted) fn score<'a, const SHARED: bool, D: WandDocuments>(
+    layout: Layout,
     documents: &D,
     (required, required_scorer): Term<'a>,
     optional: impl Iterator<Item = Term<'a>>,
@@ -120,17 +190,33 @@ pub(in crate::scalar::inverted) fn score<'a, D: WandDocuments>(
     let mut optional = optional
         .map(|(posting, scorer)| (posting, scorer, None))
         .collect::<SmallVec<[_; 3]>>();
-    debug_assert!(matches!(optional.len(), 2 | 3));
+    debug_assert_eq!(optional.len(), layout.sources.count_ones() as usize);
 
+    // A dense optional might have hundreds of blocks per required
+    // block. Keep the full forward batch in that case, even when only
+    // one optional is active. A global bound is safe across blocks.
+    // A small difference in document frequency should not force an
+    // otherwise comparable list onto global bounds. Budget up to two
+    // optional blocks per required block on average, per source.
+    let split_windows = SHARED
+        && optional
+            .iter()
+            .all(|(p, _, _)| p.cost() <= required.cost().saturating_mul(2));
     let mut entries = Vec::with_capacity(MAX_POSTING_BLOCK_SIZE);
     let mut targets = Vec::with_capacity(MAX_POSTING_BLOCK_SIZE);
     let mut frequencies = [[0; MAX_POSTING_BLOCK_SIZE]; 3];
     let mut comparisons = 0;
 
     while let Some(start) = required.current_doc_id() {
-        let end = required.block_end_doc();
+        let block_end = required.block_end_doc();
+        let mut end = block_end;
         let required_bound = required.block_max_score(required_scorer);
-        let mut bounds = [0.0; 3];
+        let mut bounds = [required_bound, 0.0, 0.0, 0.0];
+        let base_upper = if SHARED {
+            layout.sum::<true>(bounds)
+        } else {
+            required_bound
+        };
         let mut optional_bound = 0.0;
         let mut active = 0u8;
         let mut covered = 0u8;
@@ -139,36 +225,61 @@ pub(in crate::scalar::inverted) fn score<'a, D: WandDocuments>(
                 posting.next_doc_id(start, true);
             }
             if posting.current_doc_id().is_some_and(|doc| doc <= end) {
-                // Keep a full required block as the batch even if a dense
-                // optional posting spans many blocks within it.
+                // Repeated clauses can amplify a loose global bound. Cut
+                // their window at the first block end so each physical
+                // posting contributes its local bound and at most one block.
+                let optional_end = posting.block_end_doc();
+                if split_windows {
+                    end = end.min(optional_end);
+                }
                 active |= 1 << index;
-                let upper = if end <= posting.block_end_doc() {
+                let upper = if end <= optional_end {
                     covered |= 1 << index;
                     posting.block_max_score(*scorer)
                 } else {
                     *global.get_or_insert_with(|| posting.global_upper_bound(*scorer))
                 };
-                bounds[index] = upper;
-                optional_bound = next_up_f32(optional_bound + upper);
+                bounds[index + 1] = upper;
+                if !SHARED {
+                    optional_bound = next_up_f32(optional_bound + upper);
+                }
             }
         }
-        let upper = next_up_f32(required_bound + optional_bound);
+        let upper = if SHARED {
+            layout.sum::<true>(bounds)
+        } else {
+            next_up_f32(required_bound + optional_bound)
+        };
+        let advance = |posting: &mut PostingIterator| {
+            if SHARED && end < block_end {
+                posting.next_doc_id(end + 1, true);
+            } else {
+                posting.skip_current_block();
+            }
+        };
         let min_score = floor();
         if upper < min_score {
-            required.skip_current_block();
+            advance(required);
             continue;
         }
 
-        let driver = if required_bound < min_score {
+        let driver = if (!SHARED || split_windows) && base_upper < min_score {
             necessary_driver(
                 active,
                 covered,
                 min_score,
                 |omit| {
+                    if SHARED {
+                        // Exclude every occurrence of this source. Copies of
+                        // MUST are guaranteed and stay in the base score.
+                        let mut remaining = bounds;
+                        remaining[omit + 1] = 0.0;
+                        return layout.sum::<true>(remaining);
+                    }
                     // Recompute in query order. Subtracting from a rounded sum
                     // is not a conservative upper bound on the remaining terms.
                     let mut rest = 0.0;
-                    for (i, &bound) in bounds.iter().enumerate().take(optional.len()) {
+                    for (i, &bound) in bounds[1..].iter().enumerate().take(optional.len()) {
                         if i != omit && active & (1 << i) != 0 {
                             rest = next_up_f32(rest + bound);
                         }
@@ -206,7 +317,7 @@ pub(in crate::scalar::inverted) fn score<'a, D: WandDocuments>(
             );
             // A seek during the merge may already have left this window.
             if required.current_doc_id().is_some_and(|doc| doc <= end) {
-                required.skip_current_block();
+                advance(required);
             }
         }
         for (i, ((posting, _, _), out)) in optional.iter_mut().zip(&mut frequencies).enumerate() {
@@ -224,7 +335,7 @@ pub(in crate::scalar::inverted) fn score<'a, D: WandDocuments>(
             if upper < min_score {
                 break;
             }
-            if required_bound < min_score
+            if base_upper < min_score
                 && frequencies[..optional.len()]
                     .iter()
                     .all(|freqs| freqs[index] == 0)
@@ -238,17 +349,30 @@ pub(in crate::scalar::inverted) fn score<'a, D: WandDocuments>(
             comparisons += 1;
             let length = documents.scoring_num_tokens(doc_id);
             let mut score = 0.0 + required.score(required_scorer, required_freq, length);
-            let mut optional_score = 0.0;
-            let mut matched = false;
-            for ((posting, scorer, _), freqs) in optional.iter().zip(&frequencies) {
-                let freq = freqs[index];
-                if freq != 0 {
-                    matched = true;
-                    optional_score += posting.score(*scorer, freq, length);
+            if SHARED {
+                let mut values = [score, 0.0, 0.0, 0.0];
+                for (source, ((posting, scorer, _), freqs)) in
+                    optional.iter().zip(&frequencies).enumerate()
+                {
+                    let freq = freqs[index];
+                    if freq != 0 {
+                        values[source + 1] = posting.score(*scorer, freq, length);
+                    }
                 }
-            }
-            if matched {
-                score += optional_score;
+                score = layout.sum::<false>(values);
+            } else {
+                let mut optional_score = 0.0;
+                let mut matched = false;
+                for ((posting, scorer, _), freqs) in optional.iter().zip(&frequencies) {
+                    let freq = freqs[index];
+                    if freq != 0 {
+                        matched = true;
+                        optional_score += posting.score(*scorer, freq, length);
+                    }
+                }
+                if matched {
+                    score += optional_score;
+                }
             }
             if collect(key, score)?.is_break() {
                 metrics.record_comparisons(comparisons);
@@ -263,8 +387,7 @@ pub(in crate::scalar::inverted) fn score<'a, D: WandDocuments>(
 
 #[cfg(test)]
 mod tests {
-    use super::necessary_driver;
-
+    use super::{Layout, necessary_driver};
     #[test]
     fn only_strictly_necessary_covered_lists_can_drive() {
         let choose = |covered, without: [f32; 3]| {
@@ -274,5 +397,19 @@ mod tests {
         assert_eq!(choose(0b101, [10.0, 9.0, 11.0]), None);
         assert_eq!(choose(0b111, [9.0, 10.0, 8.0]), Some(2));
         assert_eq!(choose(0b111, [9.0, 8.0, 7.0]), Some(1));
+    }
+
+    #[test]
+    fn shared_values_keep_boolean_subtotals_and_occurrence_order() {
+        let mut layout = Layout::new(1);
+        layout.push_new();
+        layout.push_required();
+        let values = [1.0, 16_777_216.0, 0.0, 0.0];
+        // 1 + (2^24 + 1) rounds differently from (1 + 1) + 2^24.
+        assert_eq!(layout.sum::<false>(values), values[1]);
+        assert!(layout.sum::<true>(values) >= layout.sum::<false>(values));
+        layout.push_repeat(0);
+        assert_eq!(layout.sum::<false>(values), 33_554_432.0);
+        assert!(layout.sum::<true>(values) >= layout.sum::<false>(values));
     }
 }
