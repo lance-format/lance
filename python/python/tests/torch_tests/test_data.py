@@ -1535,6 +1535,27 @@ def test_nested_columns(tmp_path, options):
     np.testing.assert_array_equal(scores, order + 100)
 
 
+@pytest.mark.parametrize("granularity", ["fragment", "batch"])
+def test_nested_column_names_with_sql_syntax(tmp_path, granularity):
+    # Read as SQL, `meta.score-1` is `meta.score` minus 1.
+    meta = [
+        {"score": 10, "score-1": 42 + i, "a b": 60 + i, "x.y": 80 + i} for i in range(6)
+    ]
+    ds = lance.write_dataset(
+        pa.table({"id": range(6), "meta": meta}),
+        tmp_path / "data.lance",
+        max_rows_per_file=4,
+    )
+    columns = ["id", "meta.score-1", "meta.a b", "meta.`x.y`"]
+    dataset = LanceDataset(
+        ds, batch_size=3, columns=columns, shard_granularity=granularity
+    )
+    batches = list(dataset)
+    for column, start in zip(columns, [0, 42, 60, 80]):
+        values = torch.cat([batch[column] for batch in batches]).tolist()
+        assert values == list(range(start, start + 6)), column
+
+
 def test_nested_partial_sample(tmp_path):
     ds = lance.write_dataset(
         pa.table({"meta": [{"a": i, "b": -i} for i in range(20)]}),

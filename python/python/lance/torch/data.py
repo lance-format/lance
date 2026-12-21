@@ -30,6 +30,7 @@ from lance._dataset.cache import CachedDataset
 from lance.dependencies import _check_for_numpy, torch
 from lance.dependencies import numpy as np
 
+from ..lance import _parse_field_path
 from ..sampler import (
     FullScanSampler,
     Sampler,
@@ -672,12 +673,17 @@ class LanceDataset(torch.utils.data.IterableDataset):
         names = self.dataset.schema.names
         if not any("." in col and col not in names for col in self.columns):
             return self.columns
-        # Quote top-level names, which may hold SQL syntax. Leave a blob column
-        # bare: it is matched by name and read through the blob API instead.
-        return {
-            col: f"`{col}`" if col in names and col not in self._blob_columns else col
-            for col in self.columns
-        }
+
+        def expression(col: str) -> str:
+            # A blob column is matched by name and read through the blob API.
+            if col in self._blob_columns:
+                return col
+            # Quote every name, which may hold SQL syntax such as the "-" in
+            # "meta.score-1".
+            segments = [col] if col in names else _parse_field_path(col)
+            return ".".join(f"`{name.replace('`', '``')}`" for name in segments)
+
+        return {col: expression(col) for col in self.columns}
 
     def _blob_columns(self, schema: pa.Schema) -> Dict[str, str]:
         """Maps each projected Blob (v1 or v2) output column to its source column."""
