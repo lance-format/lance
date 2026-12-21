@@ -19,7 +19,7 @@ use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMerge
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::prelude::Expr;
 use lance_core::datatypes::OnMissing;
-use lance_core::{Error, Result};
+use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use tracing::instrument;
 
 use crate::dataset::Dataset;
@@ -27,17 +27,17 @@ use crate::dataset::scanner::Scanner;
 use crate::index::DatasetIndexExt;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::vector::details::vector_index_distance_scales;
-use crate::io::exec::TakeExec;
 use crate::io::exec::knn::scale_distance;
+use crate::io::exec::{AddRowAddrExec, TakeExec};
 
 use super::block_list::GenMembership;
 use super::collector::LsmDataSourceCollector;
-use super::data_source::LsmDataSource;
+use super::data_source::{LsmDataSource, LsmGeneration};
 use super::exec::{PkBlockFilterExec, SearchRefillExec};
 use super::generation_read::{GenerationRead, memtable_matches_table};
 use super::projection::{
-    DISTANCE_COLUMN, build_scanner_projection, canonical_output_schema, null_columns,
-    project_to_canonical, validate_projection_names, wants_row_id,
+    DISTANCE_COLUMN, SystemColumns, build_scanner_projection, canonical_output_schema,
+    null_columns, project_to_canonical, validate_projection_names, wants_row_address, wants_row_id,
 };
 use super::sstable_cache::{DatasetCache, SsTableWarmer, open_sstable};
 use crate::session::Session;
@@ -174,6 +174,7 @@ pub struct LsmVectorSearchPlanner {
     refine_factor: Option<u32>,
     /// See [`Self::with_distance_scale`].
     distance_scale: f32,
+    system_columns: SystemColumns,
 }
 
 /// Multiple of the exact distance a flushed generation's `IVF_HNSW_SQ` index
@@ -311,6 +312,7 @@ impl LsmVectorSearchPlanner {
             ef: None,
             refine_factor: None,
             distance_scale: 1.0,
+            system_columns: SystemColumns::default(),
         }
     }
 
@@ -319,6 +321,11 @@ impl LsmVectorSearchPlanner {
     /// normal filtered vector scan over base ∪ SSTables ∪ in-memory data.
     pub fn with_filter(mut self, filter: Option<Expr>) -> Self {
         self.filter = filter;
+        self
+    }
+
+    pub(super) fn with_system_columns(mut self, columns: SystemColumns) -> Self {
+        self.system_columns = columns;
         self
     }
 
@@ -533,7 +540,9 @@ impl LsmVectorSearchPlanner {
             .transpose()?;
 
         if sources.is_empty() || eligible_fsl_mask(query_vector, self.distance_type)?.is_some() {
-            return self.empty_plan(projection);
+            return Ok(self
+                .system_columns
+                .tag_generation(self.empty_plan(projection)?, LsmGeneration::BASE_TABLE));
         }
 
         // Per-source PK block sets (`NEWER(G)`; base = union of all gens).
@@ -546,12 +555,7 @@ impl LsmVectorSearchPlanner {
         ))
         .await?;
 
-        let canonical_schema = canonical_output_schema(
-            projection,
-            &self.base_schema,
-            &self.pk_columns,
-            true, // include _distance — KNN always produces it
-        )?;
+        let canonical_schema = self.canonical_schema(projection)?;
 
         // The merge needs every arm on one scale. A blocked base over-fetches
         // approximate candidates, so it refines.
@@ -575,7 +579,11 @@ impl LsmVectorSearchPlanner {
                 .get(&(source.shard_id(), source.generation()))
                 .filter(|_| !self.pk_columns.is_empty());
             Box::pin(async move {
-                let is_base = source.is_base_table();
+                let generation = source.generation();
+                let base = match &source {
+                    LsmDataSource::BaseTable { dataset } => Some(dataset.clone()),
+                    _ => None,
+                };
                 let fetch_k = match (blocked, overfetch_factor) {
                     (Some(_), Some(factor)) => ((k as f64) * factor).ceil() as usize,
                     _ => k,
@@ -636,14 +644,20 @@ impl LsmVectorSearchPlanner {
                         overfetch_factor.map_or(0, |_| k),
                     )),
                 };
-                // Source-local row IDs collide with the base's IDs. Keep
-                // only the base's real IDs for the post-rerank take.
-                let knn = if is_base {
-                    knn
-                } else {
-                    null_columns(knn, &[lance_core::ROW_ID])?
+                let knn = match base {
+                    // Flat KNN carries the address. ANN exposes a row ID, which
+                    // must be resolved in the searched snapshot after refill.
+                    Some(dataset)
+                        if canonical_schema.column_with_name(ROW_ADDR).is_some()
+                            && knn.schema().column_with_name(ROW_ADDR).is_none() =>
+                    {
+                        Arc::new(AddRowAddrExec::try_new(knn, dataset, 0)?)
+                    }
+                    Some(_) => knn,
+                    None => null_columns(knn, &[ROW_ID, ROW_ADDR])?,
                 };
-                project_to_canonical(knn, canonical_schema)
+                let plan = project_to_canonical(knn, canonical_schema)?;
+                Ok(self.system_columns.tag_generation(plan, generation))
             }) as futures::future::BoxFuture<'_, Result<_>>
         }))
         .await?;
@@ -703,7 +717,13 @@ impl LsmVectorSearchPlanner {
             let cols = build_scanner_projection(projection, &self.base_schema, &self.pk_columns);
             let output_projection = dataset
                 .empty_projection()
-                .union_columns(cols, OnMissing::Ignore)?;
+                .union_columns(cols, OnMissing::Ignore)?
+                // A generated tag can share the name of an unprojected storage
+                // field. Only the pre-tag projection describes carried data.
+                .subtract_arrow_schema(&canonical_schema, OnMissing::Ignore)?;
+            if !output_projection.has_data_fields() {
+                return Ok(merged_sorted);
+            }
             let coalesced: Arc<dyn ExecutionPlan> =
                 Arc::new(CoalesceBatchesExec::new(merged_sorted.clone(), 8192));
             if let Some(take_plan) =
@@ -752,13 +772,6 @@ impl LsmVectorSearchPlanner {
                     scanner.filter_expr(filter.clone());
                     scanner.prefilter(true);
                 }
-                // Only the base produces a meaningful `_rowid`. `_rowaddr`
-                // can't be combined with `fast_search()` — the IVF index
-                // doesn't preserve it and `TakeExec` refuses to insert it
-                // post-search — so it stays NULL across all arms.
-                if wants_row_id(projection) {
-                    scanner.with_row_id();
-                }
                 let query_arr = single_query_array(query_vector);
                 scanner.nearest(&self.vector_column, query_arr.as_ref(), k)?;
                 // The base may have no vector index on the column, one whose
@@ -772,6 +785,14 @@ impl LsmVectorSearchPlanner {
                     Some(name) => index_covers_all_fragments(dataset, name).await?,
                     None => false,
                 };
+                let return_address =
+                    self.system_columns.row_address || wants_row_address(projection);
+                if wants_row_id(projection) || (indexed && return_address) {
+                    scanner.with_row_id();
+                }
+                if !indexed && return_address {
+                    scanner.with_row_address();
+                }
                 let normalized_cosine = if indexed
                     && refine_factor.is_none()
                     && self.distance_type == lance_linalg::distance::DistanceType::Cosine
@@ -1053,12 +1074,21 @@ impl LsmVectorSearchPlanner {
         }
     }
 
-    /// Create an empty execution plan with the canonical KNN output schema.
+    fn canonical_schema(&self, projection: Option<&[String]>) -> Result<SchemaRef> {
+        self.system_columns
+            .append_row_address(canonical_output_schema(
+                projection,
+                &self.base_schema,
+                &self.pk_columns,
+                true,
+            )?)
+    }
+
+    /// Empty source before tagging with its generation.
     fn empty_plan(&self, projection: Option<&[String]>) -> Result<Arc<dyn ExecutionPlan>> {
         use datafusion::physical_plan::empty::EmptyExec;
 
-        let schema =
-            canonical_output_schema(projection, &self.base_schema, &self.pk_columns, true)?;
+        let schema = self.canonical_schema(projection)?;
         Ok(Arc::new(EmptyExec::new(schema)))
     }
 }
@@ -1092,7 +1122,7 @@ mod tests {
     };
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use datafusion::{physical_plan::collect, prelude::SessionContext};
-    use lance_arrow::RecordBatchExt;
+    use lance_arrow::{RecordBatchExt, SchemaExt};
     use lance_datafusion::exec::collect_execution_metrics;
     use lance_datafusion::utils::{PARTITIONS_SEARCHED_METRIC, ROWS_SCANNED_METRIC};
     use std::collections::HashMap;
@@ -1555,9 +1585,8 @@ mod tests {
             "output schema is missing `_distance` column. Got: {:?}",
             out_cols
         );
-        // Internal columns must not leak: `_rowid` (added by Lance's fast_search
-        // in the base/SSTable arms) and `_memtable_gen` (added by the LSM merge
-        // when bloom filters are present) are bookkeeping, not API.
+        // Ranking should not add unrequested metadata to the output.
+        assert!(out_schema.column_with_name(ROW_ADDR).is_none());
         assert!(
             out_schema.field_with_name("_rowid").is_err(),
             "`_rowid` leaked into output: {:?}",
@@ -1656,6 +1685,7 @@ mod tests {
             )
             .nearest("vector", &query, 1)
             .unwrap()
+            .with_row_address()
             .create_plan()
             .await
             .unwrap();
@@ -1666,6 +1696,10 @@ mod tests {
         let rows = collect_id_dist(&hits);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0, 2);
+        assert_eq!(
+            hits[0][ROW_ADDR].as_ref(),
+            &arrow_array::UInt64Array::from(vec![1])
+        );
         if !indexed {
             let mut metrics = Default::default();
             collect_execution_metrics(plan.as_ref(), &mut metrics);
@@ -2954,37 +2988,48 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::indexed(true)]
+    #[case::flat(false)]
     #[tokio::test]
-    async fn test_vector_search_system_columns_real_only_for_base() {
-        // Covers three properties of the per-source system columns:
-        //   1. base-hit `_rowid`/`_rowaddr` carry real values
-        //   2. SSTable arm runs without erroring
-        //   3. `_rowaddr` symmetry with `_rowid` (same code path, both are
-        //      surfaced when requested and NULL'd outside the base arm)
+    async fn test_vector_search_system_columns_real_only_for_base(#[case] indexed: bool) {
         use crate::dataset::mem_wal::index::IndexStore;
         use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
+        use crate::dataset::mem_wal::scanner::LsmScanner;
         use crate::dataset::mem_wal::scanner::collector::{InMemoryMemTableRef, InMemoryMemTables};
         use crate::dataset::mem_wal::scanner::data_source::ShardSnapshot;
         use crate::index::DatasetIndexExt;
         use crate::index::vector::VectorIndexParams;
-        use datafusion::prelude::SessionContext;
-        use futures::TryStreamExt;
+        use arrow_array::UInt64Array;
+        use lance_core::utils::address::RowAddress;
         use lance_index::IndexType;
 
         let schema = create_vector_schema();
         let temp_dir = tempfile::tempdir().unwrap();
         let base_uri = format!("{}/base", temp_dir.path().to_str().unwrap());
 
-        // Base: id=1 (vector closest to query). Index it so fast_search
-        // returns it.
-        let base_batch = create_test_batch(&schema, &[1]);
-        let mut base_dataset = create_dataset(&base_uri, vec![base_batch]).await;
+        // The nearest base row is in fragment 1, so its stable row ID (1)
+        // cannot accidentally satisfy the physical address assertion.
+        let base_batch = create_test_batch(&schema, &[99, 1]);
+        let reader = RecordBatchIterator::new([Ok(base_batch)], schema.clone());
+        let mut base_dataset = Dataset::write(
+            reader,
+            &base_uri,
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                max_rows_per_file: 1,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
         let ivf_flat = VectorIndexParams::ivf_flat(1, lance_linalg::distance::DistanceType::L2);
-        base_dataset
-            .create_index(&["vector"], IndexType::Vector, None, &ivf_flat, true)
-            .await
-            .unwrap();
-        let base_dataset = Arc::new(base_dataset);
+        if indexed {
+            base_dataset
+                .create_index(&["vector"], IndexType::Vector, None, &ivf_flat, true)
+                .await
+                .unwrap();
+        }
 
         // SSTable: id=2 (a separate Lance dataset under
         // {base_uri}/_mem_wal/{shard}/gen_1) with its own vector index.
@@ -3020,87 +3065,108 @@ mod tests {
             .with_current_generation(2)
             .with_sstable(1, "gen_1".to_string());
 
-        let collector = LsmDataSourceCollector::new(base_dataset, vec![shard_snapshot])
-            .with_in_memory_memtables(
-                shard_id,
-                InMemoryMemTables {
-                    active: InMemoryMemTableRef {
-                        batch_store,
-                        index_store,
-                        schema: schema.clone(),
-                        generation: 2,
-                    },
-                    frozen: vec![],
+        let scanner = LsmScanner::new(
+            Arc::new(base_dataset),
+            vec![shard_snapshot],
+            vec!["id".into()],
+        )
+        .with_in_memory_memtables(
+            shard_id,
+            InMemoryMemTables {
+                active: InMemoryMemTableRef {
+                    batch_store,
+                    index_store,
+                    schema: schema.clone(),
+                    generation: 2,
                 },
-            );
-
-        let planner = LsmVectorSearchPlanner::new(
-            collector,
-            vec!["id".to_string()],
-            schema,
-            "vector".to_string(),
-            lance_linalg::distance::DistanceType::L2,
+                frozen: vec![],
+            },
         );
 
-        // Project both system columns alongside data columns.
-        let query = create_query_vector();
-        let projection = vec![
-            "id".to_string(),
-            "_rowid".to_string(),
-            "_rowaddr".to_string(),
-            "vector".to_string(),
-        ];
-        let plan = planner
-            .plan_search(&query, 3, 1, Some(&projection), false, 1.0)
+        let batch = scanner
+            .project(&["id", "_rowid"])
+            .unwrap()
+            .with_row_address()
+            .with_memtable_gen()
+            .nearest("vector", create_query_vector().value(0).as_ref(), 3)
+            .unwrap()
+            .try_into_batch()
             .await
-            .expect("planner should produce a plan");
+            .unwrap();
+        assert_eq!(
+            batch.schema().field_names(),
+            ["id", "_rowid", "_distance", "_rowaddr", "_memtable_gen"]
+        );
+        assert_eq!(batch["id"].as_ref(), &Int32Array::from(vec![1, 2, 3]));
+        assert_eq!(
+            batch["_rowid"].as_ref(),
+            &UInt64Array::from(vec![Some(1), None, None])
+        );
+        let address = u64::from(RowAddress::new_from_parts(1, 0));
+        assert_eq!(
+            batch["_rowaddr"].as_ref(),
+            &UInt64Array::from(vec![Some(address), None, None])
+        );
+        assert_eq!(
+            batch["_memtable_gen"].as_ref(),
+            &UInt64Array::from(vec![0, 1, 2])
+        );
+    }
 
-        let ctx = SessionContext::new();
-        let stream = plan.execute(0, ctx.task_ctx()).unwrap();
-        let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
-        let total: usize = batches.iter().map(|b| b.num_rows()).sum();
-        // Top-3 over 3 ids, one per source. All should appear.
-        assert_eq!(total, 3, "expected one row per source");
+    #[tokio::test]
+    async fn test_vector_search_stored_generation_column() {
+        use crate::dataset::mem_wal::scanner::LsmScanner;
+        use arrow_array::UInt64Array;
 
-        // Group by id → (rowid_null, rowaddr_null).
-        let mut seen: std::collections::HashMap<i32, (bool, bool)> =
-            std::collections::HashMap::new();
-        for batch in &batches {
-            let ids = batch
-                .column_by_name("id")
+        let data = create_test_batch(&create_vector_schema(), &[1, 2])
+            .try_with_column(
+                Field::new("_memtable_gen", DataType::Int32, false),
+                Arc::new(Int32Array::from(vec![42, 43])),
+            )
+            .unwrap();
+        let base = Arc::new(
+            Dataset::write(
+                RecordBatchIterator::new([Ok(data.clone())], data.schema()),
+                "memory://",
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let scan = || {
+            LsmScanner::new(base.clone(), vec![], vec!["id".into()])
+                .nearest("vector", create_query_vector().value(0).as_ref(), 1)
                 .unwrap()
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .unwrap();
-            let rowid = batch.column_by_name("_rowid").unwrap();
-            let rowaddr = batch.column_by_name("_rowaddr").unwrap();
-            for i in 0..batch.num_rows() {
-                seen.insert(ids.value(i), (rowid.is_null(i), rowaddr.is_null(i)));
-            }
-        }
-
-        // id=1 (base): `_rowid` real (the index produces it). `_rowaddr` is
-        // always NULL across vector_search — Lance's `fast_search()` can't
-        // be combined with `with_row_address()`.
-        let (rid_null, raddr_null) = seen.get(&1).expect("base row id=1 missing");
-        assert!(
-            !rid_null,
-            "base row `_rowid` must be real (Lance row id), got NULL"
+                .filter("_memtable_gen = 43")
+                .unwrap()
+                .with_memtable_gen()
+        };
+        let stored = scan().try_into_batch().await.unwrap();
+        assert_eq!(
+            stored.schema().field_names(),
+            ["id", "vector", "_memtable_gen", "_distance"]
         );
-        assert!(
-            raddr_null,
-            "`_rowaddr` is incompatible with vector_search's fast_search; must be NULL"
+        assert_eq!(
+            stored["_memtable_gen"].as_ref(),
+            &Int32Array::from(vec![43])
         );
 
-        // id=2 (SSTable): both NULL — per-source values would collide with base.
-        let (rid_null, raddr_null) = seen.get(&2).expect("SSTable row id=2 missing");
-        assert!(rid_null, "SSTable row `_rowid` must be NULL");
-        assert!(raddr_null, "SSTable row `_rowaddr` must be NULL");
-
-        // id=3 (active): both NULL — BatchStore position is not a Lance row id.
-        let (rid_null, raddr_null) = seen.get(&3).expect("active row id=3 missing");
-        assert!(rid_null, "active row `_rowid` must be NULL");
-        assert!(raddr_null, "active row `_rowaddr` must be NULL");
+        let tagged = scan()
+            .project(&["_rowaddr"])
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(
+            tagged.schema().field_names(),
+            ["_rowaddr", "id", "_distance", "_memtable_gen"]
+        );
+        assert_eq!(
+            tagged["_memtable_gen"].as_ref(),
+            &UInt64Array::from(vec![0])
+        );
+        assert_eq!(tagged["_rowaddr"].as_ref(), &UInt64Array::from(vec![1]));
+        assert_eq!(tagged["id"].as_ref(), &Int32Array::from(vec![2]));
     }
 
     #[tokio::test]
@@ -3118,7 +3184,11 @@ mod tests {
             schema,
             "vector".to_string(),
             lance_linalg::distance::DistanceType::L2,
-        );
+        )
+        .with_system_columns(SystemColumns {
+            row_address: true,
+            memtable_gen: true,
+        });
 
         let projection = vec![
             "_rowid".to_string(),
@@ -3145,6 +3215,7 @@ mod tests {
                 "_rowaddr".to_string(),
                 "id".to_string(),        // PK auto-appended
                 "_distance".to_string(), // always-on for KNN
+                "_memtable_gen".to_string(),
             ],
             "empty KNN plan must honor user position for system cols and append PK + _distance"
         );
