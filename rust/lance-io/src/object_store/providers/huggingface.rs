@@ -11,6 +11,7 @@ use url::Url;
 
 use crate::object_store::dynamic_opendal::DynamicOpenDalStore;
 use crate::object_store::opendal_store::OpendalStore;
+use crate::object_store::storage_options::find_option;
 use crate::object_store::{
     DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, DEFAULT_MAX_IOP_SIZE,
     HF_DEFAULT_REVISION, HfRevisionResolution, ObjectStore, ObjectStoreParams, ObjectStoreProvider,
@@ -94,10 +95,7 @@ fn normalize_hf_config(options: &HashMap<String, String>) -> Result<HashMap<Stri
         config_map.insert("root".to_string(), root);
     }
 
-    if let Some(token) = options
-        .get("hf_token")
-        .cloned()
-        .or_else(|| options.get("token").cloned())
+    if let Some(token) = find_option(options, &["hf_token", "token"]).cloned()
         && !token.is_empty()
     {
         config_map.insert("token".to_string(), token);

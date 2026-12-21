@@ -243,6 +243,30 @@ pub fn resolve_base_scoped_options(
     resolved
 }
 
+/// The value of the first of `spellings` (in lowercase) that is set, in any
+/// case. The lowercase key wins over its case variants, and the
+/// lexicographically smallest key wins among those.
+#[cfg(any(
+    feature = "aws",
+    feature = "azure",
+    feature = "gcp",
+    feature = "huggingface"
+))]
+pub(crate) fn find_option<'a>(
+    options: &'a HashMap<String, String>,
+    spellings: &[&str],
+) -> Option<&'a String> {
+    spellings.iter().find_map(|spelling| {
+        options.get(*spelling).or_else(|| {
+            options
+                .iter()
+                .filter(|(key, _)| key.eq_ignore_ascii_case(spelling))
+                .min_by_key(|(key, _)| key.as_str())
+                .map(|(_, value)| value)
+        })
+    })
+}
+
 /// Whether two option keys configure the same setting of a cloud store.
 fn is_same_option(left: &str, right: &str) -> bool {
     if left.eq_ignore_ascii_case(right) {
