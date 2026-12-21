@@ -3373,6 +3373,59 @@ def test_count_fragments(tmp_path: Path):
     assert count_fragments == 1
 
 
+@pytest.mark.parametrize(
+    "cap,expected",
+    [(None, (3, "eq")), (2, (2, "gte")), (3, (3, "gte")), (4, (3, "eq"))],
+)
+def test_scan_total_hits_on_pinned_snapshot(tmp_path, cap, expected):
+    table = pa.table({"id": [0, 1, 2, 3], "visible": [True, True, False, True]})
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=2)
+    scan = ds.scanner(
+        columns=["id"], filter="visible", order_by=["id"], offset=1, limit=1
+    )
+    lance.write_dataset(table, tmp_path, mode="append")
+
+    page, hits = scan.to_table_with_total_hits(up_to=cap)
+    assert page == pa.table({"id": [1]})
+    assert (hits.value, hits.relation) == expected
+
+
+def test_scan_total_hits_empty_page(tmp_path):
+    data = pa.table({"id": [0, 1, 2]})
+    ds = lance.write_dataset(data, tmp_path)
+    table, hits = ds.scanner(offset=3, limit=1).to_table_with_total_hits()
+    assert table.schema == data.schema
+    assert table.num_rows == 0
+    assert hits == lance.query.TotalHits(3, "eq")
+
+
+def test_scan_total_hits_text(tmp_path):
+    data = pa.table({"id": [0, 1, 2], "text": ["pear", "apple", "pear"]})
+    ds = lance.write_dataset(data, tmp_path, max_rows_per_file=2)
+    ds.create_scalar_index("text", "INVERTED")
+    scan = ds.scanner(full_text_query=lance.query.MatchQuery("pear", "text"), limit=1)
+    page, hits = scan.to_table_with_total_hits()
+    assert page == scan.to_table()
+    assert hits == lance.query.TotalHits(2, "eq")
+
+
+def test_scan_total_hits_rejects_vector_search(tmp_path):
+    vectors = pa.array([[1.0], [2.0]], type=pa.list_(pa.float32(), 1))
+    ds = lance.write_dataset(pa.table({"v": vectors}), tmp_path)
+    scan = ds.scanner(nearest={"column": "v", "q": [1.0], "k": 1})
+    with pytest.raises(NotImplementedError, match="total_hits"):
+        scan.to_table_with_total_hits()
+
+
+@pytest.mark.parametrize(
+    "cap,error", [(0, ValueError), (2**64, ValueError), (True, TypeError)]
+)
+def test_scan_total_hits_rejects_invalid_cap(tmp_path, cap, error):
+    ds = lance.write_dataset(pa.table({"id": [1]}), tmp_path)
+    with pytest.raises(error, match="up_to"):
+        ds.scanner().to_table_with_total_hits(up_to=cap)
+
+
 def test_count_rows(tmp_path: Path):
     table = pa.Table.from_pydict({"a": range(100), "b": range(100)})
     base_dir = tmp_path / "test"

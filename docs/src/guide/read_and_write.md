@@ -1080,6 +1080,21 @@ the scan with the same options. A token from a different snapshot or query
 is rejected. A `None` token marks the final page. Do not combine pagination
 with `limit`, `offset`, or search.
 
+### Count matches while reading a page in Python
+
+Use `to_table_with_total_hits()` on a limited scanner when you need both the
+result rows and the number of matches in the same dataset snapshot. The total is
+independent of the offset and limit: even a page past the end can have matches.
+
+```python
+scan = ds.scanner(filter="label = 2", offset=100, limit=20)
+page, hits = scan.to_table_with_total_hits(up_to=10_000)
+```
+
+Omit `up_to` for an exact count. With a cap, `hits.relation == "eq"` means
+`hits.value` is exact, and `"gte"` means at least that many rows matched.
+This also works for simple row-level text searches, but not vector search.
+
 ### Count matches while reading a page in Rust
 
 Use `Scanner::try_into_stream_with_metadata` when a caller needs both a page

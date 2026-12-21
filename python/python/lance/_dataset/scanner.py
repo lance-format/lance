@@ -42,7 +42,7 @@ from ..lance import (
     _Scanner,
     _serialize_row_addrs,
 )
-from ..query import FullTextQuery, MinHashQuery
+from ..query import FullTextQuery, MinHashQuery, TotalHits
 from ..types import _cast_source, _coerce_source, _WriteSource
 from ..util import _normalize_index_segment_ids
 
@@ -1893,6 +1893,40 @@ class LanceScanner(pa.dataset.Scanner):
 
     def to_reader(self) -> pa.RecordBatchReader:
         return self._scanner.to_pyarrow()
+
+    def to_table_with_total_hits(
+        self, *, up_to: int | None = None
+    ) -> tuple[pa.Table, TotalHits]:
+        """Read the table and the number of matches from the same scan snapshot.
+
+        The total counts visible rows before offset and limit, even when the
+        returned table is empty. With no cap the total is exact. For a positive
+        ``up_to``, reaching the cap returns its value and relation ``"gte"``;
+        smaller totals have relation ``"eq"``.
+
+        Supports scalar scans and simple row-level term or positive OR text
+        searches. Unsupported queries, including vector search, raise
+        ``NotImplementedError``. Like ``to_table()``, this materializes the
+        result rows in memory.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> ds = lance.write_dataset(pa.table({"id": [1, 2, 3]}), "memory://")
+        >>> scan = ds.scanner(filter="id >= 2", limit=1)
+        >>> page, hits = scan.to_table_with_total_hits()
+        >>> page.num_rows, hits.value, hits.relation
+        (1, 2, 'eq')
+        """
+        if up_to is not None:
+            if isinstance(up_to, bool):
+                raise TypeError("up_to must be a positive integer, not bool")
+            up_to = operator.index(up_to)
+            if not 0 < up_to < 2**64:
+                raise ValueError("up_to must be between 1 and 2**64 - 1")
+        reader, value, relation = self._scanner._read_with_total_hits(up_to)
+        return reader.read_all(), TotalHits(value, relation)
 
     def to_page(
         self, page_size: int, *, page_token: str | None = None
