@@ -8350,6 +8350,145 @@ def test_merge_insert_subcols_with_json_column(tmp_path: Path):
             )
 
 
+@pytest.mark.parametrize(
+    ("version", "write_version"),
+    [("2.1", "2.1"), ("2.2", "2.2"), ("2.1", "2.2")],
+)
+@pytest.mark.parametrize("indexed", [False, True], ids=["scan", "index"])
+def test_merge_insert_rejects_null_partial_struct(
+    tmp_path, version, write_version, indexed
+):
+    full = pa.struct([("x", pa.int64()), ("y", pa.string())])
+    partial = pa.struct([("x", pa.int64())])
+    initial = pa.table(
+        {
+            "id": [1, 2, 3],
+            "info": pa.array(
+                [{"x": 1, "y": "one"}, {"x": 2, "y": "two"}, None], type=full
+            ),
+        }
+    )
+    ds = lance.write_dataset(
+        initial.slice(0, 1), tmp_path, data_storage_version=version
+    )
+    if indexed:
+        ds.create_scalar_index("id", "BTREE")
+    ds.insert(initial.slice(1))
+    assert len(ds.get_fragments()) == 2
+    before = ds.version
+
+    # The valid update comes first, in a different fragment from the ambiguous
+    # update. Failure must leave both fragments and the version unchanged.
+    updates = pa.table(
+        {"id": [1, 2], "info": pa.array([{"x": 10}, None], type=partial)}
+    )
+    source = updates.to_reader(max_chunksize=1)
+    with pytest.raises(OSError, match=r"null partial struct 'info'.*complete struct"):
+        (
+            ds.merge_insert("id")
+            .use_index(indexed)
+            .data_storage_version(write_version)
+            .when_matched_update_all()
+            .execute(source)
+        )
+    reopened = lance.dataset(tmp_path)
+    assert reopened.version == before
+    assert reopened.to_table().sort_by("id") == initial
+
+
+@pytest.mark.parametrize("null_parent", ["outer", "outer.info"])
+def test_merge_insert_rejects_null_partial_struct_ancestor(tmp_path, null_parent):
+    full = pa.struct([("x", pa.int64()), ("y", pa.string())])
+    partial = pa.struct([("x", pa.int64())])
+    initial = pa.table(
+        {
+            "id": [1],
+            "outer": pa.array(
+                [{"info": {"x": 1, "y": "one"}}], type=pa.struct([("info", full)])
+            ),
+        }
+    )
+    ds = lance.write_dataset(initial, tmp_path)
+    # The physical Arrow child of a null outer struct is masked. Diagnose the
+    # outer assignment itself, not a child that is invisible under it.
+    value = None if null_parent == "outer" else {"info": None}
+    updates = pa.table(
+        {
+            "id": [1],
+            "outer": pa.array([value], type=pa.struct([("info", partial)])),
+        }
+    )
+    before = ds.version
+    with pytest.raises(
+        OSError, match=rf"null partial struct '{re.escape(null_parent)}'"
+    ):
+        ds.merge_insert("id").when_matched_update_all().execute(updates)
+    reopened = lance.dataset(tmp_path)
+    assert reopened.version == before
+    assert reopened.to_table() == initial
+
+
+@pytest.mark.parametrize("indexed", [False, True], ids=["scan", "index"])
+def test_merge_insert_partial_struct_null_controls(tmp_path, indexed):
+    full = pa.struct([("x", pa.int64()), ("y", pa.string())])
+    partial = pa.struct([("x", pa.int64())])
+    initial = pa.table(
+        {
+            "id": [1, 2, 3],
+            "info": pa.array(
+                [{"x": 1, "y": "one"}, {"x": 2, "y": "two"}, None], type=full
+            ),
+        }
+    )
+    ds = lance.write_dataset(initial, tmp_path)
+    if indexed:
+        ds.create_scalar_index("id", "BTREE")
+    updates = pa.table(
+        {
+            "id": [1, 2, 3, 99],
+            "info": pa.array([{"x": None}, None, {"x": 30}, None], type=partial),
+        }
+    )
+    # id 2 is matched but excluded by the condition; id 99 is unmatched.
+    stats = (
+        ds.merge_insert("id")
+        .use_index(indexed)
+        .when_matched_update_all("target.id <> 2")
+        .execute(updates)
+    )
+    assert stats["num_updated_rows"] == 2
+    assert ds.to_table().sort_by("id").column("info").to_pylist() == [
+        {"x": None, "y": "one"},
+        {"x": 2, "y": "two"},
+        {"x": 30, "y": None},
+    ]
+
+    clear = pa.table({"id": [2], "info": pa.array([None], type=full)})
+    ds.merge_insert("id").when_matched_update_all().execute(clear)
+    assert ds.to_table(columns=["id"], filter="info IS NULL")["id"].to_pylist() == [2]
+
+
+def test_merge_insert_partial_struct_allows_unmatched_null(tmp_path):
+    full = pa.struct([("x", pa.int64()), ("y", pa.string())])
+    partial = pa.struct([("x", pa.int64())])
+    initial = pa.table({"id": [1], "info": pa.array([{"x": 1, "y": "one"}], type=full)})
+    ds = lance.write_dataset(initial, tmp_path)
+    updates = pa.table(
+        {"id": [1, 2], "info": pa.array([{"x": 10}, None], type=partial)}
+    )
+    stats = (
+        ds.merge_insert("id")
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .execute(updates)
+    )
+    assert stats["num_updated_rows"] == stats["num_inserted_rows"] == 1
+    assert ds.to_table().sort_by("id").column("info").to_pylist() == [
+        {"x": 10, "y": "one"},
+        None,
+    ]
+
+
 def test_merge_insert_defaults_to_pk_when_on_omitted(tmp_path):
     base_dir = tmp_path / "merge_insert_pk_default"
 
