@@ -377,6 +377,32 @@ def test_formatted_iterable_dataset_without_features(tmp_path: Path, format_type
     assert ds.to_table().to_pylist() == rows
 
 
+@pytest.mark.parametrize("format_type", FORMATS)
+def test_formatted_iterable_dataset_keeps_empty_rows(tmp_path: Path, format_type):
+    if format_type not in ("arrow", "numpy"):
+        pytest.importorskip(format_type)
+    rows = [{"id": 0}, {}, {"id": 2}]
+    source = datasets.IterableDataset.from_generator(lambda: iter(rows))
+    ds = lance.write_dataset(source.with_format(format_type), tmp_path)
+    assert ds.to_table()["id"].to_pylist() == [0, None, 2]
+
+
+@pytest.mark.parametrize("format_type", FORMATS)
+@pytest.mark.parametrize("rows_before", [0, 1000])
+def test_formatted_iterable_dataset_rejects_lossy_values(
+    tmp_path: Path, format_type, rows_before
+):
+    # Converted to Arrow one row at a time, the datetime becomes a date.
+    if format_type not in ("arrow", "numpy"):
+        pytest.importorskip(format_type)
+    day = date(2025, 1, 1)
+    rows = [{"values": [day]}] * rows_before
+    rows.append({"values": [day, datetime(2025, 1, 1, 12, 30)]})
+    source = datasets.IterableDataset.from_generator(lambda: iter(rows))
+    with pytest.raises((ValueError, OSError), match="do not fit"):
+        lance.write_dataset(source.with_format(format_type), tmp_path)
+
+
 @pytest.mark.parametrize("format_type", ["arrow", "numpy"])
 @pytest.mark.parametrize("arrow_backed", [False, True])
 def test_formatted_iterable_dataset_keeps_iteration_state(
@@ -393,8 +419,13 @@ def test_formatted_iterable_dataset_keeps_iteration_state(
         )
 
     resumed = _resumed(source().with_format(format_type), 4)
-    ds = lance.write_dataset(resumed, tmp_path / "resumed.lance")
-    assert ds.to_table()["id"].to_pylist() == list(range(4, 10))
+    if format_type == "arrow" and not arrow_backed:
+        # Its checkpoint cannot be applied to the Python examples.
+        with pytest.raises((ValueError, OSError), match="Cannot write a resumed"):
+            lance.write_dataset(resumed, tmp_path / "resumed.lance")
+    else:
+        ds = lance.write_dataset(resumed, tmp_path / "resumed.lance")
+        assert ds.to_table()["id"].to_pylist() == list(range(4, 10))
 
     shuffled = source().shuffle(seed=1, buffer_size=4)
     shuffled.set_epoch(1)
