@@ -26,6 +26,7 @@ use datafusion::common::Column;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::Expr;
 use futures::stream::{StreamExt, TryStreamExt};
+use lance_arrow::json::convert_lance_json_to_arrow;
 use lance_arrow::{
     ARROW_EXT_META_KEY, ARROW_EXT_NAME_KEY, BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY,
     BLOB_INLINE_SIZE_THRESHOLD_META_KEY, BLOB_META_KEY, BLOB_PACK_FILE_SIZE_THRESHOLD_META_KEY,
@@ -349,6 +350,8 @@ pub trait UDFCheckpointStore: Send + Sync {
 }
 
 pub struct BatchUDF {
+    /// Computes the new columns for a batch of existing data. JSON columns are
+    /// Arrow JSON text in that batch, as they are in a scan.
     #[allow(clippy::type_complexity)]
     pub mapper: Box<dyn Fn(&RecordBatch) -> Result<RecordBatch> + Send + Sync>,
     /// The schema of the returned RecordBatch
@@ -475,10 +478,12 @@ pub(super) async fn add_columns_to_fragments(
     let (output_schema, new_fragments, fragments_to_cleanup) = match transforms {
         NewColumnTransform::BatchUDF(udf) => {
             check_names(udf.output_schema.as_ref())?;
+            let mapper = udf.mapper;
+            let mapper = move |batch: &RecordBatch| mapper(&convert_lance_json_to_arrow(batch)?);
             let result = add_columns_impl(
                 fragments,
                 read_columns,
-                udf.mapper,
+                Box::new(mapper),
                 batch_size,
                 udf.result_checkpoint
                     .map(|cache| (cache, udf.output_schema.clone())),
@@ -3358,6 +3363,75 @@ mod test {
             sizes.push(blob.size() as usize);
         }
         assert_eq!(sizes, SIZES.to_vec());
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::selected_columns(Some(vec!["doc".to_string(), "s".to_string()]))]
+    #[case::all_columns(None)]
+    #[tokio::test]
+    async fn test_add_columns_udf_reads_json_as_text(
+        #[case] read_columns: Option<Vec<String>>,
+    ) -> Result<()> {
+        let json_field = |name: &str| {
+            ArrowField::new(name, DataType::Utf8, true).with_metadata(HashMap::from([(
+                ARROW_EXT_NAME_KEY.to_string(),
+                lance_arrow::json::ARROW_JSON_EXT_NAME.to_string(),
+            )]))
+        };
+        let docs: ArrayRef = Arc::new(StringArray::from(vec![
+            Some(r#"{"a":1}"#),
+            None,
+            Some(r#"[2]"#),
+        ]));
+        let nested = StructArray::from(vec![(Arc::new(json_field("j")), docs.clone())]);
+        let schema = Arc::new(ArrowSchema::new(vec![
+            json_field("doc"),
+            ArrowField::new("s", nested.data_type().clone(), false),
+        ]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![docs.clone(), Arc::new(nested)])?;
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            "memory://",
+            None,
+        )
+        .await?;
+
+        let inputs = Arc::new(Mutex::new(Vec::new()));
+        let seen = inputs.clone();
+        let output_schema = Arc::new(ArrowSchema::new(vec![json_field("copy")]));
+        let mapper_schema = output_schema.clone();
+        let mapper = move |batch: &RecordBatch| {
+            seen.lock().unwrap().push(batch.clone());
+            Ok(RecordBatch::try_new(
+                mapper_schema.clone(),
+                vec![batch["doc"].clone()],
+            )?)
+        };
+        let result = dataset
+            .add_columns(
+                NewColumnTransform::BatchUDF(BatchUDF {
+                    mapper: Box::new(mapper),
+                    output_schema,
+                    result_checkpoint: None,
+                }),
+                read_columns,
+                None,
+            )
+            .await;
+
+        let inputs = std::mem::take(&mut *inputs.lock().unwrap());
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(&inputs[0]["doc"], &docs);
+        assert_eq!(&inputs[0]["s"].as_struct()["j"], &docs);
+        let input_schema = inputs[0].schema();
+        assert!(lance_arrow::json::is_arrow_json_field(
+            input_schema.field_with_name("doc")?
+        ));
+
+        result?;
+        let data = dataset.scan().try_into_batch().await?;
+        assert_eq!(&data["copy"], &docs);
         Ok(())
     }
 
