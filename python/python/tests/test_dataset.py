@@ -13352,6 +13352,61 @@ def test_zone_statistics_multi_segment(tmp_path: Path):
     )
 
 
+@pytest.mark.parametrize("enable_stable_row_ids", [False, True])
+def test_zone_null_rows(tmp_path: Path, enable_stable_row_ids: bool):
+    table = pa.table(
+        {"x": pa.array([1, None, 2, None, 3, None, 4, 5], type=pa.int32())}
+    )
+    dataset = lance.write_dataset(
+        table,
+        tmp_path,
+        max_rows_per_file=4,
+        enable_stable_row_ids=enable_stable_row_ids,
+    )
+    dataset.create_scalar_index(
+        "x",
+        index_type=IndexConfig(
+            index_type="zonemap",
+            parameters={"rows_per_zone": 2, "store_null_bitmap": True},
+        ),
+        name="x_zonemap",
+    )
+    dataset.create_scalar_index("x", index_type="BTREE", name="x_btree")
+
+    null_rows = dataset.stats.zone_null_rows("x_zonemap")
+    assert null_rows is not None
+    id_column = "_rowid" if enable_stable_row_ids else "_rowaddr"
+    expected = dataset.to_table(
+        columns=["x"],
+        filter="x IS NULL",
+        with_row_id=enable_stable_row_ids,
+        with_row_address=not enable_stable_row_ids,
+    )[id_column].to_pylist()
+    assert sorted(null_rows.to_pylist()) == sorted(expected)
+    assert len(null_rows) == 3
+
+    with pytest.raises(ValueError, match="not found"):
+        dataset.stats.zone_null_rows("missing")
+    with pytest.raises(ValueError, match="not a ZoneMap"):
+        dataset.stats.zone_null_rows("x_btree")
+
+
+def test_zone_null_rows_without_bitmap(tmp_path: Path):
+    dataset = lance.write_dataset(
+        pa.table({"x": pa.array([1, None, 2, None], type=pa.int32())}),
+        tmp_path,
+    )
+    dataset.create_scalar_index(
+        "x",
+        index_type=IndexConfig(
+            index_type="zonemap",
+            parameters={"rows_per_zone": 2, "store_null_bitmap": False},
+        ),
+        name="x_zonemap",
+    )
+    assert dataset.stats.zone_null_rows("x_zonemap") is None
+
+
 def test_stats(tmp_path: Path):
     table = pa.table({"x": [1, 2, 3, 4], "y": ["foo", "bar", "baz", "qux"]})
     dataset = lance.write_dataset(table, tmp_path)

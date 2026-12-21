@@ -196,6 +196,41 @@ class LanceStats:
         """
         return pa.Table.from_batches([self._ds.zone_statistics(index_name)])
 
+    def zone_null_rows(self, index_name: str) -> Optional[pa.Array]:
+        """
+        Exact null row positions from a ZoneMap index.
+
+        The array is built from the persisted null bitmap and does not scan
+        data files. ``zone_statistics()`` reports per-zone ``null_count``;
+        this method returns the exact positions. Values are row addresses
+        when stable row ids are off, and row ids when they are on.
+
+        Parameters
+        ----------
+        index_name : str
+            Name of the ZoneMap index.
+
+        Returns
+        -------
+        pyarrow.Array or None
+            Sorted ``uint64`` positions of null rows. ``None`` when any
+            segment of the index has no persisted null bitmap.
+
+        Raises
+        ------
+        ValueError
+            If ``index_name`` does not exist or is not a ZoneMap index.
+
+        Examples
+        --------
+        .. code-block:: python
+
+            null_rows = dataset.stats.zone_null_rows("x_zonemap")
+            if null_rows is not None:
+                print(null_rows.to_pylist())
+        """
+        return self._ds.zone_null_rows(index_name)
+
     def column_layout_stats(self) -> List[FragmentColumnLayoutStats]:
         """
         How each fragment's columns are laid out across data files, in

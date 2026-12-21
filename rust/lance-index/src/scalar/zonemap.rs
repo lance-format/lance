@@ -483,6 +483,18 @@ impl ZoneMapIndex {
         self.null_rows.load(metrics).await
     }
 
+    /// Persisted exact null positions for this segment.
+    ///
+    /// `None` means the segment has no null bitmap: a legacy file, or an index
+    /// built with `store_null_bitmap = false`. The returned map is the stored
+    /// address-domain bitmap and is not remapped through fragment reuse.
+    pub async fn persisted_null_rows(&self) -> Result<Option<Arc<RowAddrTreeMap>>> {
+        if !self.has_null_bitmap() {
+            return Ok(None);
+        }
+        self.load_null_rows(None).await
+    }
+
     /// Number of zones in this index.
     pub fn num_zones(&self) -> usize {
         self.soa.len()

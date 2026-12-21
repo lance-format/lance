@@ -11,19 +11,22 @@ use std::{
     sync::Arc,
 };
 
-use arrow_array::RecordBatch;
+use arrow_array::{RecordBatch, UInt64Array};
 use arrow_select::concat::concat_batches;
 use datafusion::scalar::ScalarValue;
 use futures::{StreamExt, TryStreamExt};
+use lance_core::utils::address::RowAddress;
 use lance_core::{Error, Result};
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::scalar::zonemap::ZoneMapIndex;
 use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::utils::tracking_store::IoStats;
+use lance_select::{RowAddrSelection, RowAddrTreeMap};
 use roaring::RoaringBitmap;
 
 use super::overlay::{collect_overlay_stale_frags, overlaid_fragments};
+use super::rowids::load_row_id_sequence;
 use super::{Dataset, fragment::FileFragment, versions};
 use crate::index::{DatasetIndexExt, loading::DatasetIndexInternalExt};
 
@@ -362,6 +365,139 @@ impl<'a> DatasetStatistics<'a> {
             ))
         })
     }
+
+    /// Exact null row positions persisted by a ZoneMap index.
+    ///
+    /// Returns `None` when any segment of `index_name` has no persisted null
+    /// bitmap. Otherwise returns a sorted `uint64` array of the stored null
+    /// positions. Values are row addresses when the table does not use stable
+    /// row ids, and row ids when it does. The positions come from the index
+    /// bitmap and do not scan data files.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use lance::{Dataset, Result};
+    /// # async fn example(dataset: &Dataset) -> Result<()> {
+    /// let null_rows = dataset.statistics().zone_null_rows("x_zonemap").await?;
+    /// assert!(null_rows.is_some());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn zone_null_rows(&self, index_name: &str) -> Result<Option<UInt64Array>> {
+        let dataset = self.dataset;
+        let indices = dataset.load_indices().await?;
+        let segments: Vec<_> = indices
+            .iter()
+            .filter(|idx| idx.name == index_name)
+            .filter(|idx| {
+                idx.index_details
+                    .as_ref()
+                    .is_some_and(|details| details.type_url.ends_with("ZoneMapIndexDetails"))
+            })
+            .collect();
+        if segments.is_empty() {
+            if indices.iter().any(|idx| idx.name == index_name) {
+                return Err(Error::invalid_input(format!(
+                    "zone_null_rows: index '{index_name}' is not a ZoneMap index"
+                )));
+            }
+            return Err(Error::invalid_input(format!(
+                "zone_null_rows: index '{index_name}' not found"
+            )));
+        }
+
+        let mut null_addrs = RowAddrTreeMap::new();
+        for idx in &segments {
+            let Some(field_id) = idx.keyed_field() else {
+                return Err(Error::invalid_input(format!(
+                    "zone_null_rows: index '{index_name}' segment {} has no keyed field",
+                    idx.uuid
+                )));
+            };
+            let field_path = dataset.schema().field_path(field_id)?;
+            let opened = dataset
+                .open_generic_index(&field_path, &idx.uuid, &NoOpMetricsCollector)
+                .await?;
+            let Some(zonemap) = opened.as_any().downcast_ref::<ZoneMapIndex>() else {
+                return Err(Error::invalid_input(format!(
+                    "zone_null_rows: index '{index_name}' segment {} is not a ZoneMapIndex",
+                    idx.uuid
+                )));
+            };
+            let Some(segment_nulls) = zonemap.persisted_null_rows().await? else {
+                return Ok(None);
+            };
+            null_addrs |= segment_nulls.as_ref();
+        }
+
+        let mut values = expand_null_row_addrs(dataset, &null_addrs)?;
+        if dataset.manifest.uses_stable_row_ids() {
+            values = row_addrs_to_stable_row_ids(dataset, &values).await?;
+        }
+        values.sort_unstable();
+        Ok(Some(UInt64Array::from(values)))
+    }
+}
+
+fn expand_null_row_addrs(dataset: &Dataset, null_addrs: &RowAddrTreeMap) -> Result<Vec<u64>> {
+    let mut values = Vec::new();
+    for (fragment_id, selection) in null_addrs.iter() {
+        match selection {
+            RowAddrSelection::Full => {
+                let physical_rows = dataset
+                    .get_fragment(*fragment_id as usize)
+                    .and_then(|fragment| fragment.metadata().physical_rows)
+                    .ok_or_else(|| {
+                        Error::invalid_input(format!(
+                            "zone_null_rows: fragment {fragment_id} is fully selected but has no physical row count"
+                        ))
+                    })?;
+                values.reserve(physical_rows);
+                for offset in 0..physical_rows as u32 {
+                    values.push(RowAddress::new_from_parts(*fragment_id, offset).into());
+                }
+            }
+            RowAddrSelection::Partial(offsets) => {
+                values.reserve(offsets.len() as usize);
+                for offset in offsets {
+                    values.push(RowAddress::new_from_parts(*fragment_id, offset).into());
+                }
+            }
+        }
+    }
+    Ok(values)
+}
+
+async fn row_addrs_to_stable_row_ids(dataset: &Dataset, row_addrs: &[u64]) -> Result<Vec<u64>> {
+    let mut sequences = HashMap::new();
+    let mut row_ids = Vec::with_capacity(row_addrs.len());
+    for &row_addr in row_addrs {
+        let address = RowAddress::from(row_addr);
+        let fragment_id = address.fragment_id();
+        let sequence = if let Some(sequence) = sequences.get(&fragment_id) {
+            sequence
+        } else {
+            let fragment = dataset.get_fragment(fragment_id as usize).ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "zone_null_rows: fragment {fragment_id} is missing from the dataset"
+                ))
+            })?;
+            sequences.insert(
+                fragment_id,
+                load_row_id_sequence(dataset, fragment.metadata()).await?,
+            );
+            sequences.get(&fragment_id).expect("sequence just inserted")
+        };
+        let Some(row_id) = sequence.get(address.row_offset() as usize) else {
+            return Err(Error::invalid_input(format!(
+                "zone_null_rows: fragment {fragment_id} has no row id at offset {}",
+                address.row_offset()
+            )));
+        };
+        row_ids.push(row_id);
+    }
+    Ok(row_ids)
 }
 
 #[cfg(test)]
@@ -369,7 +505,9 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use arrow_array::{ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, record_batch};
+    use arrow_array::{
+        Array, ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, UInt64Array, record_batch,
+    };
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use lance_core::cache::LanceCache;
     use lance_core::utils::tempfile::TempStrDir;
@@ -380,6 +518,7 @@ mod tests {
 
     use crate::dataset::transaction::Operation;
     use crate::dataset::{WriteDestination, WriteParams};
+    use crate::index::DatasetIndexExt;
 
     use super::*;
 
@@ -613,5 +752,171 @@ mod tests {
             .find(|field| field.id == id)
             .unwrap_or_else(|| panic!("field {id} missing from data statistics"))
             .bytes_on_disk
+    }
+
+    async fn write_null_zonemap_dataset(
+        enable_stable_row_ids: bool,
+        store_null_bitmap: bool,
+    ) -> Dataset {
+        let batch = record_batch!(
+            (
+                "x",
+                Int32,
+                [
+                    Some(1),
+                    None,
+                    Some(2),
+                    None,
+                    Some(3),
+                    None,
+                    Some(4),
+                    Some(5)
+                ]
+            ),
+            ("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7])
+        )
+        .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let mut dataset = Dataset::write(
+            reader,
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 4,
+                enable_stable_row_ids,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let params = lance_index::scalar::ScalarIndexParams::for_builtin(
+            lance_index::scalar::BuiltinIndexType::ZoneMap,
+        )
+        .with_params(&serde_json::json!({
+            "rows_per_zone": 2,
+            "store_null_bitmap": store_null_bitmap
+        }));
+        dataset
+            .create_index(
+                &["x"],
+                lance_index::IndexType::ZoneMap,
+                Some("x_zonemap".to_string()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+        dataset
+    }
+
+    async fn expected_null_positions(dataset: &Dataset, stable_row_ids: bool) -> Vec<u64> {
+        let mut scanner = dataset.scan();
+        scanner.filter("x IS NULL").unwrap();
+        if stable_row_ids {
+            scanner.with_row_id();
+        } else {
+            scanner.with_row_address();
+        }
+        let batch = scanner.try_into_batch().await.unwrap();
+        let column = if stable_row_ids { "_rowid" } else { "_rowaddr" };
+        let mut values = batch[column]
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap()
+            .values()
+            .to_vec();
+        values.sort_unstable();
+        values
+    }
+
+    #[rstest::rstest]
+    #[case::row_address(false)]
+    #[case::stable_row_id(true)]
+    #[tokio::test]
+    async fn test_zone_null_rows_match_nulls(#[case] enable_stable_row_ids: bool) {
+        let dataset = write_null_zonemap_dataset(enable_stable_row_ids, true).await;
+        assert_eq!(dataset.fragments().len(), 2);
+
+        let rows = dataset
+            .statistics()
+            .zone_null_rows("x_zonemap")
+            .await
+            .unwrap()
+            .expect("default ZoneMap stores a null bitmap");
+        assert_eq!(
+            rows.values().as_ref(),
+            expected_null_positions(&dataset, enable_stable_row_ids)
+                .await
+                .as_slice()
+        );
+        assert_eq!(rows.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_zone_null_rows_absent_without_bitmap() {
+        let dataset = write_null_zonemap_dataset(false, false).await;
+        assert!(
+            dataset
+                .statistics()
+                .zone_null_rows("x_zonemap")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_zone_null_rows_legacy_fixture_without_bitmap() {
+        let dir = crate::utils::test::copy_test_data_to_tmp("v8.0.0/decimal_zonemap").unwrap();
+        let dataset = Dataset::open(&dir.path_str()).await.unwrap();
+        let indices = dataset.load_indices().await.unwrap();
+        let zonemap = indices
+            .iter()
+            .find(|idx| {
+                idx.index_details
+                    .as_ref()
+                    .is_some_and(|details| details.type_url.ends_with("ZoneMapIndexDetails"))
+            })
+            .expect("legacy fixture should contain a ZoneMap index");
+        assert!(
+            dataset
+                .statistics()
+                .zone_null_rows(&zonemap.name)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_zone_null_rows_rejects_missing_and_wrong_type() {
+        let mut dataset = write_null_zonemap_dataset(false, true).await;
+        dataset
+            .create_index(
+                &["id"],
+                lance_index::IndexType::Scalar,
+                Some("id_btree".to_string()),
+                &lance_index::scalar::ScalarIndexParams::for_builtin(
+                    lance_index::scalar::BuiltinIndexType::BTree,
+                ),
+                false,
+            )
+            .await
+            .unwrap();
+
+        let missing = dataset
+            .statistics()
+            .zone_null_rows("missing")
+            .await
+            .unwrap_err();
+        assert!(matches!(missing, Error::InvalidInput { .. }));
+        assert!(missing.to_string().contains("not found"));
+
+        let wrong = dataset
+            .statistics()
+            .zone_null_rows("id_btree")
+            .await
+            .unwrap_err();
+        assert!(matches!(wrong, Error::InvalidInput { .. }));
+        assert!(wrong.to_string().contains("not a ZoneMap"));
     }
 }
