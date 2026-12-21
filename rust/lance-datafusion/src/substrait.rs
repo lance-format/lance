@@ -1308,6 +1308,27 @@ pub async fn parse_substrait(
     Ok(decode_filter(&decode_state(state)?, &extended_expr).await?)
 }
 
+/// The number of names Substrait lists for the struct fields inside a value of
+/// `data_type`, not counting the name of the value itself.
+fn nested_name_count(data_type: &DataType) -> usize {
+    match data_type {
+        DataType::Struct(fields) => fields
+            .iter()
+            .map(|field| 1 + nested_name_count(field.data_type()))
+            .sum(),
+        DataType::List(item) | DataType::LargeList(item) => nested_name_count(item.data_type()),
+        // The key and value are not named, only the struct fields inside them.
+        DataType::Map(entries, _) => match entries.data_type() {
+            DataType::Struct(key_value) => key_value
+                .iter()
+                .map(|field| nested_name_count(field.data_type()))
+                .sum(),
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
 /// Parse Substrait Plan bytes containing an AggregateRel.
 pub async fn parse_substrait_aggregate(
     bytes: &[u8],
@@ -1318,24 +1339,23 @@ pub async fn parse_substrait_aggregate(
     let (aggregate_rel, output_names) = extract_aggregate_from_plan(&plan)?;
     let extensions = Extensions::try_from(&plan.extensions)?;
 
+    let df_schema = DFSchema::try_from(input_schema.as_ref().clone())?;
     let mut agg =
         parse_aggregate_rel_with_extensions(&aggregate_rel, input_schema, state, &extensions)
             .await?;
 
-    // Apply aliases from RelRoot.names to expressions
-    if !output_names.is_empty() {
-        let num_groups = agg.group_by.len();
-        for (i, expr) in agg.group_by.iter_mut().enumerate() {
-            if i < output_names.len() {
-                *expr = expr.clone().alias(&output_names[i]);
-            }
+    // Apply aliases from RelRoot.names to expressions. The names are depth-first:
+    // the fields inside a struct follow the name of the output column that holds
+    // them. Also accept plans that name only the output columns.
+    let has_nested_names = output_names.len() > agg.group_by.len() + agg.aggregates.len();
+    let mut names = output_names.into_iter();
+    for expr in agg.group_by.iter_mut().chain(&mut agg.aggregates) {
+        let Some(name) = names.next() else { break };
+        if has_nested_names {
+            let nested = nested_name_count(&expr.get_type(&df_schema)?);
+            names.by_ref().take(nested).for_each(drop);
         }
-        for (i, expr) in agg.aggregates.iter_mut().enumerate() {
-            let name_idx = num_groups + i;
-            if name_idx < output_names.len() {
-                *expr = expr.clone().alias(&output_names[name_idx]);
-            }
-        }
+        *expr = expr.clone().alias(name);
     }
 
     Ok(agg)
@@ -1610,6 +1630,7 @@ mod tests {
     };
     use datafusion_common::{Column, ScalarValue};
     use datafusion_functions::core::expr_ext::FieldAccessor;
+    use datafusion_substrait::logical_plan::producer::to_substrait_plan;
     use datafusion_substrait::substrait::proto::{
         Expression, ExpressionReference, ExtendedExpression, FunctionArgument, FunctionOption,
         NamedStruct, Type, Version,
@@ -3764,6 +3785,51 @@ mod tests {
         let bytes = encode_substrait(expr.clone(), schema.clone(), &state).unwrap();
         let decoded = parse_substrait(&bytes, schema, &state).await.unwrap();
         assert_eq!(decoded, expr);
+    }
+
+    /// A root lists the fields of a struct after the struct itself. They must not
+    /// become the names of the output columns that follow it.
+    #[rstest]
+    #[case::struct_key("SELECT place, count(id), sum(id) FROM source GROUP BY place")]
+    #[case::struct_measure("SELECT min(place), count(id) FROM source")]
+    #[case::list_key("SELECT visits, count(id) FROM source GROUP BY visits")]
+    #[tokio::test]
+    async fn aggregate_names_skip_struct_fields(#[case] sql: &str) {
+        let point = DataType::Struct(Fields::from(vec![Field::new("lat", DataType::Int32, true)]));
+        let place = DataType::Struct(Fields::from(vec![
+            Field::new("city", DataType::Utf8, true),
+            Field::new("point", point, true),
+        ]));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, true),
+            Field::new("place", place.clone(), true),
+            Field::new("visits", DataType::new_list(place, true), true),
+        ]));
+        let ctx = SessionContext::new();
+        ctx.register_batch("source", RecordBatch::new_empty(schema.clone()))
+            .unwrap();
+        let query = ctx.sql(sql).await.unwrap();
+        // The aggregate below the SELECT projection
+        let aggregate = query.logical_plan().inputs()[0].clone();
+        let bytes = to_substrait_plan(&aggregate, &ctx.state())
+            .unwrap()
+            .encode_to_vec();
+
+        let agg = crate::substrait::parse_substrait_aggregate(&bytes, schema, &ctx.state())
+            .await
+            .unwrap();
+
+        let names = agg
+            .group_by
+            .iter()
+            .chain(&agg.aggregates)
+            .map(|expr| expr.schema_name().to_string())
+            .collect::<Vec<_>>();
+        let expected = aggregate.schema().fields().iter();
+        let expected = expected
+            .map(|field| field.name().clone())
+            .collect::<Vec<_>>();
+        assert_eq!(names, expected);
     }
 
     /// Aggregate decoding resolves functions through its own consumer, so it has
