@@ -2407,35 +2407,36 @@ fn check_verdict(ours: &Operation, committed: &[Operation]) -> Verdict {
     Footprint::of(&Transaction::new(read.version, ours.clone(), None), &read).check(&window)
 }
 
+fn append_local(token: u32) -> Vec<Action> {
+    vec![
+        Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+            id: Ref::Local(token),
+            physical_rows: 3,
+            row_id_meta: None,
+            last_updated_at_version_meta: None,
+            created_at_version_meta: None,
+            clustering_id: None,
+            metadata: Default::default(),
+            data_change: true,
+        })),
+        Action::AddDataFile(
+            AddDataFile::try_new_unchecked(
+                Ref::Local(token),
+                DataFile {
+                    column_indices: vec![0, 1].into(),
+                    ..unbound(field_file(&format!("new-{token}"), A))
+                },
+                vec![FieldRef::Committed(A), FieldRef::Committed(C)],
+                None,
+                true,
+            )
+            .unwrap(),
+        ),
+    ]
+}
+
 #[test]
 fn test_composite_key_assertions_across_steps() {
-    let append_local = |token: u32| -> Vec<Action> {
-        vec![
-            Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
-                id: Ref::Local(token),
-                physical_rows: 3,
-                row_id_meta: None,
-                last_updated_at_version_meta: None,
-                created_at_version_meta: None,
-                clustering_id: None,
-                metadata: Default::default(),
-                data_change: true,
-            })),
-            Action::AddDataFile(
-                AddDataFile::try_new_unchecked(
-                    Ref::Local(token),
-                    DataFile {
-                        column_indices: vec![0, 1].into(),
-                        ..unbound(field_file(&format!("new-{token}"), A))
-                    },
-                    vec![FieldRef::Committed(A), FieldRef::Committed(C)],
-                    None,
-                    true,
-                )
-                .unwrap(),
-            ),
-        ]
-    };
     let keyed_step = |token: u32, hashes: &[u64]| {
         let mut actions = append_local(token);
         actions.push(key_assertion(hashes));
@@ -2514,6 +2515,67 @@ fn test_empty_key_assertion_and_key_schema_evolution_conflicts() {
         found.cause,
         ConflictCause::Changed(Part::FieldDefinition(A))
     );
+}
+
+#[rstest::rstest]
+#[case::shared_domain_disjoint(A, 99, true)]
+#[case::domain_missing_from_one_step(C, 99, false)]
+#[case::collision_in_two_domain_step(A, 11, false)]
+#[case::collision_in_one_domain_step(A, 23, false)]
+fn key_evidence_must_cover_every_inserting_step(
+    #[case] field: i32,
+    #[case] hash: u64,
+    #[case] compatible: bool,
+    #[values(false, true)] reverse_steps: bool,
+) {
+    let a = FieldRef::Committed(A);
+    let c = FieldRef::Committed(C);
+    let both_keys = keyed_insert(&[(a, &[11]), (c, &[41])]);
+    let mut only_a = append_local(1);
+    only_a.push(key_assertion(&[23]));
+    let mut steps = vec![
+        UserStep::new("both domains", both_keys),
+        UserStep::new("only a", only_a),
+    ];
+    if reverse_steps {
+        steps.reverse();
+    }
+    let committed = Operation::CompositeOperation(CompositeOperation::new(steps));
+    let ours = set(keyed_insert(&[(FieldRef::Committed(field), &[hash])]));
+    let verdict = check_verdict(&ours, &[committed]);
+    assert_eq!(
+        matches!(verdict, Verdict::Compatible(_)),
+        compatible,
+        "{verdict:?}"
+    );
+}
+
+#[rstest::rstest]
+#[case::first(Some(0), false)]
+#[case::middle(Some(1), false)]
+#[case::last(Some(2), false)]
+#[case::unknown_middle(Some(1), true)]
+#[case::all_disjoint(None, false)]
+fn key_conflict_in_an_intervening_commit(#[case] culprit: Option<usize>, #[case] unknown: bool) {
+    let ours = merge_insert(&[42]);
+    let committed = (0..3)
+        .map(|i| {
+            if culprit == Some(i) {
+                if unknown {
+                    append()
+                } else {
+                    merge_insert(&[42])
+                }
+            } else {
+                merge_insert(&[i as u64])
+            }
+        })
+        .collect::<Vec<_>>();
+    match (check_verdict(&ours, &committed), culprit) {
+        (Verdict::Conflict(found), Some(index)) => assert_eq!(found.committed, Some(index)),
+        (Verdict::Compatible(_), None) => {}
+        (verdict, _) => panic!("unexpected key verdict: {verdict:?}"),
+    }
 }
 
 fn v1_delete_frag0(at: &Manifest, df: Option<DeletionFile>) -> Operation {
