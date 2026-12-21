@@ -143,7 +143,14 @@ async fn interrupted_delete_blocks_only_its_branch_until_reconciled() {
 
     refs.tags().create("stable", 1).await.unwrap();
     refs.branches().create("other", 1, None).await.unwrap();
+    let target = table.checkout_branch("dev").await.unwrap();
     for result in [
+        refs.tags()
+            .observe("stable")
+            .await
+            .unwrap()
+            .publish(&target, HashMap::new())
+            .await,
         refs.tags().create("release", ("dev", 1)).await,
         refs.branches().delete("dev", true).await,
         refs.branches()
@@ -163,6 +170,35 @@ async fn interrupted_delete_blocks_only_its_branch_until_reconciled() {
     refs.tags().delete("release").await.unwrap();
     refs.tags().delete("alias").await.unwrap();
     refs.branches().delete("dev", false).await.unwrap();
+}
+
+#[tokio::test]
+async fn publication_rechecks_the_stored_manifest() {
+    let table = crate::test_util::test_commit_table(2, 2).await;
+    let tags = table.tags();
+    tags.create("stable", 1).await.unwrap();
+    let release = tags.observe("stable").await.unwrap();
+    let view = table.view().with_manifest_view(table.manifest.clone());
+    assert!(matches!(
+        tags.observe("stable")
+            .await
+            .unwrap()
+            .publish(&view, HashMap::new())
+            .await,
+        Err(Error::InvalidInput { .. })
+    ));
+
+    // Replace the object without changing its path, branch or version.
+    let mut changed = table.manifest.as_ref().clone();
+    changed.timestamp_nanos += 1;
+    crate::test_util::publish_manifest(&table.state.object_store, table.refs.base(), &mut changed)
+        .await;
+    let qa = HashMap::from([("qa".into(), "passed".into())]);
+    assert!(matches!(
+        release.publish(&table, qa).await,
+        Err(Error::RefConflict { .. })
+    ));
+    assert!(tags.get("stable").await.unwrap().metadata.is_empty());
 }
 
 #[tokio::test]
@@ -219,7 +255,13 @@ async fn stale_branch_handle_cannot_publish_tags_on_replacement() {
     let stale = table.checkout_branch("dev").await.unwrap();
     table.tags().create("stable", 1).await.unwrap();
     let promotion = stale.tags().observe("stable").await.unwrap();
+    let release = table.tags().observe("stable").await.unwrap();
+    let missing = table.tags().observe("stable").await.unwrap();
     table.branches().delete("dev", false).await.unwrap();
+    assert!(matches!(
+        missing.publish(&stale, HashMap::new()).await,
+        Err(Error::RefConflict { .. })
+    ));
     for reference in [Ref::from(1), Ref::from(("dev", 1))] {
         let err = stale.tags().update("stable", reference).await.unwrap_err();
         assert!(matches!(err, Error::RefConflict { .. }), "{err}");
@@ -233,12 +275,33 @@ async fn stale_branch_handle_cannot_publish_tags_on_replacement() {
         stale.tags().create("release", 1).await,
         Err(Error::RefNotFound { .. })
     ));
+    // The replacement has the same path, version and even the same manifest.
+    assert!(matches!(
+        release.publish(&stale, HashMap::new()).await,
+        Err(Error::RefConflict { .. })
+    ));
     let err = promotion.update(1).await.unwrap_err();
     assert!(matches!(err, Error::RefConflict { .. }), "{err}");
     assert!(err.to_string().contains("dev"), "{err}");
     assert!(table.tags().get("stable").await.unwrap().branch.is_none());
     assert!(table.tags().get("release").await.is_err());
     let fresh = table.checkout_branch("dev").await.unwrap();
+    let qa = HashMap::from([("qa".into(), "passed".into())]);
+    table
+        .tags()
+        .observe("stable")
+        .await
+        .unwrap()
+        .publish(&fresh, qa.clone())
+        .await
+        .unwrap();
+    let published = table.tags().get("stable").await.unwrap();
+    assert_eq!(published.branch.as_deref(), Some("dev"));
+    assert_eq!(published.metadata, qa);
+    assert!(matches!(
+        table.branches().delete("dev", false).await,
+        Err(Error::RefConflict { .. })
+    ));
     fresh.tags().create("release", 1).await.unwrap();
     assert_eq!(
         table.tags().get("release").await.unwrap().branch.as_deref(),

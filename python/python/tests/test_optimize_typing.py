@@ -8,7 +8,13 @@ from typing import TYPE_CHECKING
 
 import lance
 import pyarrow as pa
-from lance.optimize import Compaction, CompactionPlan, CompactionTask, RewriteResult
+from lance.optimize import (
+    Compaction,
+    CompactionPlan,
+    CompactionTask,
+    PackEvacuationMetrics,
+    RewriteResult,
+)
 
 if TYPE_CHECKING:
     from lance.fragment import FragmentMetadata
@@ -61,3 +67,19 @@ def test_compaction_json_types(tmp_path: Path) -> None:
         },
     )
     assert metrics.fragments_added == 1
+
+
+def test_pack_evacuation_metrics_types() -> None:
+    evac: PackEvacuationMetrics = PackEvacuationMetrics(1, 2, 300, 700, 1)
+    fragments_rewritten: int = evac.fragments_rewritten
+    objects_evacuated: int = evac.objects_evacuated
+    live_bytes_rewritten: int = evac.live_bytes_rewritten
+    estimated_bytes_reclaimed: int = evac.estimated_bytes_reclaimed
+    packs_written: int = evac.packs_written
+    assert (
+        fragments_rewritten,
+        objects_evacuated,
+        live_bytes_rewritten,
+        estimated_bytes_reclaimed,
+        packs_written,
+    ) == (1, 2, 300, 700, 1)

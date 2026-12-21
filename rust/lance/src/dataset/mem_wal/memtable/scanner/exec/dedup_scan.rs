@@ -18,7 +18,9 @@
 
 use std::collections::HashSet;
 use std::fmt::{Debug, Formatter};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use arrow_array::{Array, BooleanArray, RecordBatch, RecordBatchOptions, UInt64Array};
 use arrow_schema::SchemaRef;
@@ -34,16 +36,17 @@ use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
+    DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties, RecordBatchStream,
     SendableRecordBatchStream, Statistics,
 };
 use datafusion::prelude::Expr;
 use datafusion_physical_expr::{EquivalenceProperties, PhysicalExprRef};
+use futures::Stream;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use tokio::sync::watch;
 
 use crate::dataset::mem_wal::index::IndexStore;
-use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
+use crate::dataset::mem_wal::memtable::batch_store::{BatchStore, StoredBatch};
 use crate::dataset::mem_wal::memtable::scanner::exec::{scan_record_batch, take_projected_columns};
 use crate::dataset::mem_wal::scanner::exec::compute_pk_hash;
 
@@ -280,6 +283,71 @@ impl DedupOutput {
     }
 }
 
+/// Lazily deduplicates and filters the captured visible batches newest-first.
+struct MemTableDedupScanStream {
+    /// Visible batch handles snapshotted at `execute()`, newest first.
+    batches: std::vec::IntoIter<StoredBatch>,
+    /// Primary-key hashes already seen in newer batches.
+    seen: HashSet<u64>,
+    pk_indices: Vec<usize>,
+    output: DedupOutput,
+    schema: SchemaRef,
+    finished: bool,
+}
+
+impl MemTableDedupScanStream {
+    fn next_batch(&mut self) -> DataFusionResult<Option<RecordBatch>> {
+        let Self {
+            batches,
+            seen,
+            pk_indices,
+            output,
+            ..
+        } = self;
+        let pk_indices: &[usize] = pk_indices.as_slice();
+        for stored in batches.by_ref() {
+            let seen = &mut *seen;
+            if let Some(emitted) =
+                output.filter_batch(&stored.data, stored.row_offset, move |batch, row| {
+                    Ok(seen.insert(compute_pk_hash(batch, pk_indices, row)))
+                })?
+            {
+                return Ok(Some(emitted));
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl Stream for MemTableDedupScanStream {
+    type Item = DataFusionResult<RecordBatch>;
+
+    fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.finished {
+            return Poll::Ready(None);
+        }
+        match self.next_batch() {
+            Ok(Some(batch)) => Poll::Ready(Some(Ok(batch))),
+            Ok(None) => {
+                self.finished = true;
+                Poll::Ready(None)
+            }
+            Err(error) => {
+                // End the stream after an error so a later poll cannot keep
+                // scanning batches past the failed one.
+                self.finished = true;
+                Poll::Ready(Some(Err(error)))
+            }
+        }
+    }
+}
+
+impl RecordBatchStream for MemTableDedupScanStream {
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+}
+
 impl DisplayAs for MemTableDedupScanExec {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut Formatter<'_>) -> std::fmt::Result {
         let projection_names: Vec<&str> = self
@@ -366,29 +434,25 @@ impl ExecutionPlan for MemTableDedupScanExec {
             return Ok(self.execute_indexed_count(index.clone()));
         }
 
-        // Newest-first iteration: reverse batches here, rows are walked
-        // back-to-front below.
-        let mut batches = self
+        // Snapshot the visible prefix (batch handles + row offsets) now, then
+        // reverse for newest-first iteration. Rows are walked back-to-front
+        // within each batch by `filter_batch`.
+        let mut batches: Vec<StoredBatch> = self
             .batch_store
-            .visible_batches_with_offsets(self.readable_count);
+            .visible_batches(self.readable_count)
+            .into_iter()
+            .cloned()
+            .collect();
         batches.reverse();
 
-        let output = DedupOutput::from(self);
-        let mut seen: HashSet<u64> = HashSet::new();
-        let mut out = Vec::with_capacity(batches.len());
-        for (batch, row_offset) in batches {
-            if let Some(emitted) = output.filter_batch(&batch, row_offset, |batch, row| {
-                Ok(seen.insert(compute_pk_hash(batch, &self.pk_indices, row)))
-            })? {
-                out.push(Ok(emitted));
-            }
-        }
-
-        let stream = stream::iter(out).boxed();
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            self.output_schema.clone(),
-            stream,
-        )))
+        Ok(Box::pin(MemTableDedupScanStream {
+            batches: batches.into_iter(),
+            seen: HashSet::new(),
+            pk_indices: self.pk_indices.clone(),
+            output: DedupOutput::from(self),
+            schema: self.output_schema.clone(),
+            finished: false,
+        }))
     }
 
     fn partition_statistics(&self, _partition: Option<usize>) -> DataFusionResult<Arc<Statistics>> {
@@ -414,13 +478,15 @@ impl ExecutionPlan for MemTableDedupScanExec {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::CountingPredicate;
     use super::*;
-    use arrow_array::Int32Array;
+    use arrow_array::{BooleanArray, Int32Array};
     use arrow_schema::{DataType, Field, Schema};
-    use datafusion::prelude::col;
+    use datafusion::prelude::{col, lit};
     use futures::TryStreamExt;
     use lance_datafusion::planner::Planner;
     use std::collections::HashMap;
+    use std::sync::atomic::Ordering;
 
     fn source_schema() -> SchemaRef {
         Arc::new(Schema::new(vec![
@@ -549,6 +615,234 @@ mod tests {
         assert!(
             !is_null.contains_key(&40),
             "id=40 newest is 400; the stale NULL must not leak under value IS NULL"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_is_lazy_and_unconsumed_batches_are_not_touched() {
+        let store = Arc::new(BatchStore::with_capacity(32));
+        for i in 0..20 {
+            store.append(batch(&[(i, Some(i))])).unwrap();
+        }
+        let (predicate, evaluations) = CountingPredicate::instrumented(true, None);
+        let exec = MemTableDedupScanExec::new(
+            store,
+            20,
+            None,
+            output_schema(),
+            vec![0],
+            false,
+            true,
+            Some(predicate),
+            None,
+        );
+        let ctx = Arc::new(TaskContext::default());
+        let mut stream = exec.execute(0, ctx).unwrap();
+        assert_eq!(
+            evaluations.load(Ordering::SeqCst),
+            0,
+            "execute() must not evaluate any batch"
+        );
+
+        // Newest batch first: only id=19 is evaluated and emitted.
+        let first = stream.try_next().await.unwrap().unwrap();
+        let ids = first
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        assert_eq!(ids.values(), &[19]);
+        assert_eq!(evaluations.load(Ordering::SeqCst), 1);
+
+        let second = stream.try_next().await.unwrap().unwrap();
+        let ids = second
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        assert_eq!(ids.values(), &[18]);
+        assert_eq!(evaluations.load(Ordering::SeqCst), 2);
+
+        drop(stream);
+        assert_eq!(
+            evaluations.load(Ordering::SeqCst),
+            2,
+            "dropping the stream must leave the remaining 18 batches unread"
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_errors_surface_from_the_stream_and_end_it() {
+        let store = Arc::new(BatchStore::with_capacity(8));
+        for i in 0..3 {
+            store.append(batch(&[(i, Some(i))])).unwrap();
+        }
+        // First batch succeeds, second batch fails.
+        let (predicate, evaluations) = CountingPredicate::instrumented(true, Some(2));
+        let exec = MemTableDedupScanExec::new(
+            store,
+            3,
+            None,
+            output_schema(),
+            vec![0],
+            false,
+            true,
+            Some(predicate),
+            None,
+        );
+        let ctx = Arc::new(TaskContext::default());
+        let mut stream = exec.execute(0, ctx).unwrap();
+        assert!(stream.try_next().await.unwrap().is_some());
+        let error = stream.try_next().await.unwrap_err();
+        assert!(
+            error.to_string().contains("counting predicate failure"),
+            "{error}"
+        );
+        assert_eq!(evaluations.load(Ordering::SeqCst), 2);
+        assert!(
+            stream.try_next().await.unwrap().is_none(),
+            "the stream must stay finished after an error"
+        );
+        assert_eq!(evaluations.load(Ordering::SeqCst), 2);
+    }
+
+    fn tombstone_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("value", DataType::Int32, true),
+            Field::new("_tombstone", DataType::Boolean, false),
+        ]))
+    }
+
+    fn tombstone_batch(rows: &[(i32, Option<i32>, bool)]) -> RecordBatch {
+        let ids: Vec<i32> = rows.iter().map(|(id, _, _)| *id).collect();
+        let values: Vec<Option<i32>> = rows.iter().map(|(_, value, _)| *value).collect();
+        let tombstones: Vec<bool> = rows.iter().map(|(_, _, tomb)| *tomb).collect();
+        RecordBatch::try_new(
+            tombstone_schema(),
+            vec![
+                Arc::new(Int32Array::from(ids)),
+                Arc::new(Int32Array::from(values)),
+                Arc::new(BooleanArray::from(tombstones)),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn full_consume_over_20_batches_matches_latest_tombstone_filter_and_row_ids() {
+        let source_schema = tombstone_schema();
+        let out_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("value", DataType::Int32, true),
+            Field::new("_rowid", DataType::UInt64, true),
+            Field::new("_rowaddr", DataType::UInt64, true),
+        ]));
+        let store = Arc::new(BatchStore::with_capacity(32));
+        // Latest (position, value, tombstone) per PK over every appended row.
+        let mut latest: HashMap<i32, (u64, Option<i32>, bool)> = HashMap::new();
+        let mut batches: Vec<Vec<(i32, Option<i32>, bool)>> = Vec::new();
+        let mut offsets = Vec::new();
+        for b in 0..20i32 {
+            let mut rows = vec![
+                // Repeatedly rewrites keys 0..4 across batches.
+                (b % 5, Some(b), false),
+                // A unique key per batch.
+                (100 + b, Some(b * 10), false),
+            ];
+            if b == 3 {
+                rows.push((200, Some(7), false));
+            }
+            if b == 15 {
+                // Older live value for 200 must stay suppressed by this tombstone.
+                rows.push((200, None, true));
+            }
+            if b == 18 {
+                // Same-batch update order: this tombstone is newer than row 0's id=3.
+                rows.push((3, None, true));
+            }
+            if b == 19 {
+                // Same-batch update order: this value is newer than row 0's id=4.
+                rows.push((4, Some(999), false));
+            }
+            let (_, offset, _) = store.append(tombstone_batch(&rows)).unwrap();
+            offsets.push(offset);
+            for (row, &(id, value, tombstone)) in rows.iter().enumerate() {
+                latest.insert(id, (offset + row as u64, value, tombstone));
+            }
+            batches.push(rows);
+        }
+
+        let planner = Planner::new(source_schema);
+        let filter_expr = col("_tombstone")
+            .eq(lit(false))
+            .and(col("value").gt_eq(lit(5)));
+        let optimized = planner.optimize_expr(filter_expr).unwrap();
+        let predicate = planner.create_physical_expr(&optimized).unwrap();
+        let exec = MemTableDedupScanExec::new(
+            store,
+            20,
+            Some(vec![0, 1]),
+            out_schema,
+            vec![0],
+            true,
+            true,
+            Some(predicate),
+            None,
+        );
+        let ctx = Arc::new(TaskContext::default());
+        let stream = exec.execute(0, ctx).unwrap();
+        let emitted: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+
+        let mut actual = Vec::new();
+        for batch in &emitted {
+            let ids = batch
+                .column_by_name("id")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            let values = batch
+                .column_by_name("value")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            let row_ids = batch
+                .column_by_name("_rowid")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap();
+            let row_addrs = batch
+                .column_by_name("_rowaddr")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                assert_eq!(row_ids.value(row), row_addrs.value(row));
+                let value = (!values.is_null(row)).then(|| values.value(row));
+                actual.push((ids.value(row), value, row_ids.value(row)));
+            }
+        }
+
+        let mut expected = Vec::new();
+        for (b, rows) in batches.iter().enumerate().rev() {
+            for (row, &(id, value, tombstone)) in rows.iter().enumerate() {
+                let position = offsets[b] + row as u64;
+                if latest[&id].0 == position && !tombstone && value.is_some_and(|value| value >= 5)
+                {
+                    expected.push((id, value, position));
+                }
+            }
+        }
+        assert_eq!(actual, expected);
+        assert!(!actual.iter().any(|(id, _, _)| *id == 3 || *id == 200));
+        assert!(
+            actual
+                .iter()
+                .any(|(id, value, _)| *id == 4 && *value == Some(999))
         );
     }
 }

@@ -10,6 +10,7 @@ use lance_namespace::error::NamespaceError;
 use lance_namespace::models::{
     CreateTableVersionResponse, ListTableVersionsResponse, TableVersion,
 };
+use lance_table::format::{STAGED_VERSION, is_detached_version};
 use lance_table::io::commit::{ManifestNamingScheme, VERSIONS_DIR};
 use object_store::path::Path;
 use object_store::{Error as ObjectStoreError, ObjectMeta, ObjectStoreExt, PutMode, PutOptions};
@@ -181,7 +182,28 @@ impl DirectoryNamespace {
         ))
     }
 
-    /// Enforce version CAS: requested version must be `latest + 1` (or bootstrap).
+    /// Validate before the retry path can accept an existing manifest.
+    pub(super) fn version_manifest_path(
+        table_path: &Path,
+        version: u64,
+        naming_scheme: Option<&str>,
+    ) -> Result<Path> {
+        if version == STAGED_VERSION {
+            return Err(NamespaceError::InvalidInput {
+                message: format!(
+                    "Invalid version -1 (staged sentinel) for table at '{table_path}'"
+                ),
+            }
+            .into());
+        }
+        let scheme = match naming_scheme {
+            Some("V1") => ManifestNamingScheme::V1,
+            _ => ManifestNamingScheme::V2,
+        };
+        Ok(scheme.manifest_path(table_path, version))
+    }
+
+    /// Attached versions must advance the head by one. Detached versions require an existing V2 head.
     ///
     /// Empty-chain bootstrap:
     /// - main must start at v1
@@ -194,10 +216,40 @@ impl DirectoryNamespace {
         table_path: &Path,
         version: u64,
         table_uri: &str,
+        naming_scheme: Option<&str>,
         is_branch: bool,
         branch_parent_version: Option<u64>,
     ) -> Result<()> {
+        // Both schemes name detached manifests alike. Allow retries of an
+        // existing manifest, but require V2 before publishing a new one.
+        if is_detached_version(version) && naming_scheme == Some("V1") {
+            return Err(NamespaceError::InvalidInput {
+                message: format!(
+                    "Detached version {version} requires V2 manifest paths for table at '{table_path}'"
+                ),
+            }
+            .into());
+        }
         let latest = self.list_versions_under(table_path, true, Some(1)).await?;
+        if is_detached_version(version) {
+            let Some(head) = latest.first() else {
+                return Err(NamespaceError::ConcurrentModification {
+                    message: format!(
+                        "Cannot create detached version {version} for table at '{table_uri}' with no attached versions"
+                    ),
+                }.into());
+            };
+            let v2 = ManifestNamingScheme::V2.manifest_path(table_path, head.version as u64);
+            if head.manifest_path != v2.as_ref() {
+                return Err(NamespaceError::InvalidInput {
+                    message: format!(
+                        "Detached version {version} requires a V2 head for table at '{table_uri}'"
+                    ),
+                }
+                .into());
+            }
+            return Ok(());
+        }
         let expected = match latest.first() {
             Some(v) => (v.version as u64).checked_add(1).ok_or_else(|| {
                 lance_core::Error::from(NamespaceError::ConcurrentModification {
@@ -293,17 +345,14 @@ impl DirectoryNamespace {
             .await
     }
 
-    /// Resolve an attached version without listing the branch history for each tag.
+    /// Resolve an attached or detached version without listing the branch history for each tag.
     pub(super) async fn find_stored_version(
         &self,
         table_uri: &str,
         version: i64,
     ) -> Result<Option<TableVersion>> {
-        let Ok(number) = u64::try_from(version) else {
-            return Ok(None);
-        };
         let table_path = self.object_store_path_from_uri(table_uri)?;
-        let lookup = async |scheme: ManifestNamingScheme| {
+        let lookup = async |scheme: ManifestNamingScheme, number: u64| {
             let path = scheme.manifest_path(&table_path, number);
             match self.object_store.inner.head(&path).await {
                 Ok(mut meta) => {
@@ -318,9 +367,15 @@ impl DirectoryNamespace {
                 })),
             }
         };
+        if version < -1 {
+            return lookup(ManifestNamingScheme::V2, version as u64).await;
+        }
+        let Ok(number) = u64::try_from(version) else {
+            return Ok(None);
+        };
         let (v1, v2) = futures::try_join!(
-            lookup(ManifestNamingScheme::V1),
-            lookup(ManifestNamingScheme::V2)
+            lookup(ManifestNamingScheme::V1, number),
+            lookup(ManifestNamingScheme::V2, number)
         )?;
         match (v1, v2) {
             // A partial path migration may have both names. Preserve the

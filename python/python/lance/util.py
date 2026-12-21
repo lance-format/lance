@@ -247,7 +247,10 @@ class KMeans:
     def predict(
         self, data: Union[pa.FixedSizeListArray, "pa.FixedShapeTensorArray", np.ndarray]
     ) -> pa.UInt32Array:
-        """Predict the cluster for each vector in the data."""
+        """Predict the cluster for each vector in the data.
+
+        A null vector or a vector with a null coordinate gets a null cluster ID.
+        """
         arr = self._to_fixed_size_list(data)
         return self._kmeans.predict(arr)
 

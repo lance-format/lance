@@ -17,6 +17,8 @@ import org.lance.cleanup.CleanupExplanation;
 import org.lance.cleanup.CleanupPolicy;
 import org.lance.cleanup.RemovalStats;
 import org.lance.compaction.CompactionOptions;
+import org.lance.compaction.PackEvacuationMetrics;
+import org.lance.compaction.PackEvacuationOptions;
 import org.lance.delta.DatasetDelta;
 import org.lance.expire.ExpireVersionsPlan;
 import org.lance.expire.ExpireVersionsPolicy;
@@ -2693,6 +2695,41 @@ public class Dataset implements Closeable {
   private native void nativeCompact(CompactionOptions options);
 
   /**
+   * Repack sparse Managed Blob payloads at the current branch head without moving rows.
+   *
+   * <p>Routine mode skips objects protected by tags, branch heads or fork points, detached
+   * snapshots, and version hints. Ordinary unpinned history can expire normally.
+   *
+   * <p>When {@link PackEvacuationOptions#getForce()} is {@code true}, targeted Managed or Packed
+   * payloads are moved and deleted slots are cleared at the current branch head only, ignoring cost
+   * thresholds, {@code maxBytesToRewrite}, and snapshot pins. This may temporarily increase
+   * storage. Physical deletion still requires removing any remaining references, expiring old
+   * snapshots, and running cleanup.
+   *
+   * <p>On Lance file format 2.2, a rewrite that would separate a nested Blob column from its
+   * siblings is rejected before staging to preserve compatibility with older readers (format 2.3
+   * supports nested sibling splits). A concurrent commit rejects evacuation so a retry can reassess
+   * liveness.
+   *
+   * @param options pack evacuation options to control selection and purge mode
+   * @return payload accounting metrics for the committed evacuation
+   */
+  public PackEvacuationMetrics evacuateBlobPacks(PackEvacuationOptions options) {
+    Preconditions.checkNotNull(options, "options cannot be null");
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeEvacuateBlobPacks(options);
+    }
+  }
+
+  /** Repack sparse Managed Blob payloads with default options. */
+  public PackEvacuationMetrics evacuateBlobPacks() {
+    return evacuateBlobPacks(PackEvacuationOptions.builder().build());
+  }
+
+  private native PackEvacuationMetrics nativeEvacuateBlobPacks(PackEvacuationOptions options);
+
+  /**
    * Update the config of the dataset. This operation will only overwrite and NOT delete the
    * existing config.
    *
@@ -3525,7 +3562,7 @@ public class Dataset implements Closeable {
    * <p>{@link #initializeMemWal} must be called before using this method.
    *
    * @param shardId UUID string identifying the write shard
-   * @param config writer configuration; pass {@code null} to use the Lance default configuration
+   * @param config overrides for this writer. Pass {@code null} to use the table defaults.
    * @return a ShardWriter for the shard
    */
   public ShardWriter memWalWriter(String shardId, ShardWriterConfig config) {
@@ -3535,7 +3572,7 @@ public class Dataset implements Closeable {
     }
   }
 
-  /** Get a {@link ShardWriter} for the specified shard using the Lance default configuration. */
+  /** Get a {@link ShardWriter} for the specified shard using the table defaults. */
   public ShardWriter memWalWriter(String shardId) {
     return memWalWriter(shardId, null);
   }

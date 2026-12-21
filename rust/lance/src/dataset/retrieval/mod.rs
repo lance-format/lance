@@ -52,8 +52,8 @@ pub use fts::{
 };
 pub use materialize::{backfill_batch_candidates, can_take_physical, take_physical};
 pub use scalar::{
-    ExactScalarEval, can_evaluate_exact_scalar_filter, evaluate_exact_scalar_filter,
-    evaluate_scoped_exact_scalar_filter,
+    ExactScalarEval, can_evaluate_exact_scalar_filter, evaluate_assigned_scalar_filter,
+    evaluate_exact_scalar_filter, evaluate_scoped_exact_scalar_filter,
 };
 pub use snapshot::{
     QueryCoverageScope, ResolvedVectorSegment, ResolvedVectorTarget, VectorPreFilter,

@@ -2726,6 +2726,100 @@ async fn test_batch_knn_indexed_multiple_deltas() {
         .await;
 }
 
+#[rstest]
+#[case::single_partition_default(1, false)]
+#[case::fixed_full_probe(2, true)]
+#[tokio::test]
+async fn hamming_range_batch_shares_exhaustive_search_with_flat_tail(
+    #[case] partitions: usize,
+    #[case] fixed: bool,
+) {
+    use arrow_array::types::UInt8Type;
+
+    let root = TempStrDir::default();
+    let key = |first| std::array::from_fn::<_, 8, _>(|i| if i == 0 { first } else { 0 });
+    let rows = |start: i32, keys: &[Option<u8>]| {
+        let vectors = FixedSizeListArray::from_iter_primitive::<UInt8Type, _, _>(
+            keys.iter()
+                .map(|first| first.map(|first| key(first).map(Some))),
+            8,
+        );
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("vec", vectors.data_type().clone(), true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(
+                    start..start + keys.len() as i32,
+                )),
+                Arc::new(vectors),
+            ],
+        );
+        RecordBatchIterator::new([batch], schema)
+    };
+    let mut dataset = Dataset::write(
+        rows(0, &[Some(0xfe), Some(1), Some(0xf0), None]),
+        root.as_ref(),
+        None,
+    )
+    .await
+    .unwrap();
+    let centroids = FixedSizeListArray::try_new_from_values(
+        UInt8Array::from_iter_values((0..partitions as u8).flat_map(key)),
+        8,
+    )
+    .unwrap();
+    let ivf = IvfBuildParams::try_with_centroids(partitions, Arc::new(centroids)).unwrap();
+    dataset
+        .create_index(
+            &["vec"],
+            IndexType::Vector,
+            None,
+            &VectorIndexParams::with_ivf_flat_params(MetricType::Hamming, ivf),
+            true,
+        )
+        .await
+        .unwrap();
+    dataset
+        .append(rows(4, &[Some(3), None]), None)
+        .await
+        .unwrap();
+
+    let queries = FixedSizeListArray::try_new_from_values(
+        UInt8Array::from_iter_values([0, 0xf0].into_iter().flat_map(key)),
+        8,
+    )
+    .unwrap();
+    let mut scan = dataset.scan();
+    scan.nearest("vec", &queries, 1)
+        .unwrap()
+        .prefilter(true)
+        .filter("id >= 0")
+        .unwrap()
+        .project(&["id"])
+        .unwrap();
+    scan.distance_range(None, Some(8.5));
+    if fixed {
+        scan.minimum_nprobes(partitions).maximum_nprobes(partitions);
+    }
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert!(plan.contains("ANNIvfBatch"), "{plan}");
+    assert!(plan.contains("KNNVectorDistance: queries=2"), "{plan}");
+    // With two partitions, partition 0 already provides a match within the
+    // radius. The closer candidate for the zero key lives in partition 1.
+    let result = scan.try_into_batch().await.unwrap();
+    let distances = result[DIST_COL].as_primitive::<Float32Type>();
+    let queries = result[QUERY_INDEX_COL].as_primitive::<Int32Type>();
+    let ids = result["id"].as_primitive::<Int32Type>();
+    let mut hits = (0..result.num_rows())
+        .map(|row| (queries.value(row), ids.value(row), distances.value(row)))
+        .collect::<Vec<_>>();
+    hits.sort_by_key(|hit| hit.0);
+    assert_eq!(hits, [(0, 1, 1.0), (1, 2, 0.0)]);
+}
+
 #[tokio::test]
 async fn test_can_project_distance() {
     let test_ds = TestVectorDataset::new(LanceFileVersion::Stable, true)

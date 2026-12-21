@@ -46,6 +46,7 @@ from .._dataset.transaction import (
     UpdateResult,
 )
 from ..commit import CommitLock
+from ..dataset import LanceDataset
 from ..fragment import (
     DataFile,
     FragmentMetadata,
@@ -99,6 +100,9 @@ from .optimize import (
 )
 from .optimize import (
     OptimizeIndicesPlan as OptimizeIndicesPlan,
+)
+from .optimize import (
+    PackEvacuationMetrics as PackEvacuationMetrics,
 )
 from .optimize import (
     RewriteResult as RewriteResult,
@@ -507,6 +511,15 @@ def read_blob_file_ranges(
     io_buffer_size: Optional[int] = None,
     preserve_order: Optional[bool] = None,
 ) -> List[Tuple[int, Optional[bytes]]]: ...
+def _evacuate_blob_packs(
+    dataset: Any,
+    *,
+    columns: Optional[Iterable[str]] = None,
+    min_dead_bytes_ratio: Optional[float] = None,
+    min_reclaim_to_rewrite_ratio: Optional[float] = None,
+    max_bytes_to_rewrite: Optional[int] = None,
+    force: Optional[bool] = None,
+) -> PackEvacuationMetrics: ...
 
 class LanceBlobFile:
     def close(self): ...
@@ -528,6 +541,7 @@ class TagSnapshot:
     def update(
         self, reference: int | str | Tuple[Optional[str], Optional[int]]
     ) -> None: ...
+    def publish(self, target: LanceDataset, metadata: Dict[str, str]) -> None: ...
     def close(self) -> None: ...
 
 class _Dataset:
@@ -1098,6 +1112,9 @@ class _Scanner:
     def execute_aggregate_split(
         self, split: list[tuple[int, int, int]]
     ) -> pa.RecordBatchReader: ...
+    def _read_page(
+        self, page_size: int, page_token: str | None = None
+    ) -> tuple[pa.RecordBatchReader, str | None]: ...
     def to_pyarrow(self, output_limit: int | None = None) -> pa.RecordBatchReader: ...
 
 class _Fragment:
@@ -1192,10 +1209,38 @@ class _OverlayWriter:
 
 def iops_counter() -> int: ...
 def bytes_read_counter() -> int: ...
+
+class QueryCancelledError(RuntimeError):
+    """A blocking Lance call was stopped because its CancelToken was cancelled."""
+
+class CancelToken:
+    """Cancels blocking Lance calls made in Python contexts it is bound to.
+
+    ``with token:`` binds it to the current context; ``token.cancel()`` from any
+    thread makes the running call raise :class:`QueryCancelledError` within
+    about 100ms. Bindings follow ``contextvars`` propagation, including
+    ``asyncio.to_thread``. Readers surface cancellation as an Arrow error.
+    Meant for reads: a cancelled write may already have committed.
+    """
+
+    def __init__(self) -> None: ...
+    def cancel(self, reason: Optional[str] = None) -> bool: ...
+    @property
+    def cancelled(self) -> bool: ...
+    @property
+    def reason(self) -> Optional[str]: ...
+    def __enter__(self) -> "CancelToken": ...
+    def __exit__(self, *args: Any) -> bool: ...
+
+def _bound_cancel_tokens() -> int: ...
 def stable_version() -> str: ...
 def _write_dataset(
-    reader: pa.RecordBatchReader, uri: str | Path | _Dataset, params: Dict[str, Any]
-): ...
+    reader: pa.RecordBatchReader,
+    uri: str | Path | _Dataset,
+    params: Dict[str, Any],
+    *,
+    additional_readers: Optional[List[pa.RecordBatchReader]] = None,
+) -> _Dataset: ...
 def _write_fragments(
     dataset_uri: str | Path | _Dataset,
     reader: ReaderLike,
@@ -1363,6 +1408,7 @@ class BFloat16:
     @classmethod
     def from_bytes(cls, bytes: bytes) -> BFloat16: ...
     def as_float(self) -> float: ...
+    def __float__(self) -> float: ...
     def __lt__(self, other: BFloat16) -> bool: ...
     def __le__(self, other: BFloat16) -> bool: ...
     def __eq__(self, other: object) -> bool: ...

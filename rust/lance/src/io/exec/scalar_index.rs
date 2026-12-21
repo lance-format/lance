@@ -353,23 +353,18 @@ pub(crate) async fn finalize_to_row_ids(
         .map(|r| r.with_domain(MaskDomain::RowId))
 }
 
-/// Convert a physical-address upper bound to the row IDs used by vector indices.
-/// A shared scalar index segment can list addresses outside its query coverage;
-/// drop those allow-list entries before opening their row-id or deletion files.
+/// Bound a physical-address upper bound to the fragments its query covered,
+/// for use as a prefilter. A shared scalar index segment can list addresses
+/// outside its query coverage; those allow-list entries are dropped.
 /// Keep all exclusions: removing a block-list entry would admit that row.
-pub(crate) async fn prefilter_upper_to_row_ids(
-    dataset: &Dataset,
+pub(crate) fn prefilter_upper_in_coverage(
     mut upper: RowAddrMask,
     fragments_covered: &RoaringBitmap,
-) -> Result<RowAddrMask> {
+) -> RowAddrMask {
     if let RowAddrMask::AllowList(set) = &mut upper {
         set.retain_fragments(fragments_covered.iter());
     }
-    if dataset.manifest.uses_stable_row_ids() {
-        translate_mask_to_domain(dataset, &upper, MaskDomain::RowId).await
-    } else {
-        Ok(upper)
-    }
+    upper
 }
 
 /// An execution node that performs a scalar index search
@@ -564,9 +559,10 @@ impl ScalarIndexExec {
         async move { fut.await.map(|(mask, _)| mask) }.boxed()
     }
 
-    /// Evaluate the row-id upper bound consumed by a selection-vector prefilter,
-    /// also returning whether the resolved mask is an exact candidate set (not
-    /// an upper-bound overestimate).
+    /// Evaluate the upper bound consumed by a selection-vector prefilter, in the
+    /// row-address domain this node's results are in, also returning whether
+    /// the resolved mask is an exact candidate set (not an upper-bound
+    /// overestimate).
     ///
     /// This is only used when the physical prefilter input is this node itself.
     /// Wrapped or data-rechecked inputs must still execute their complete stream.
@@ -622,8 +618,7 @@ impl ScalarIndexExec {
             );
             let covered =
                 Self::result_coverage(&expr, dataset.as_ref(), fragment_scope.as_deref()).await?;
-            let mask = prefilter_upper_to_row_ids(dataset.as_ref(), mask, &covered).await?;
-            Ok((mask, is_exact))
+            Ok((prefilter_upper_in_coverage(mask, &covered), is_exact))
         }
         .boxed()
     }
@@ -2715,13 +2710,22 @@ mod tests {
             crate::dataset::rowids::row_ids_to_row_addrs(&dataset, &(0..16).collect::<Vec<_>>())
                 .await
                 .unwrap();
-        for (id, addr) in (0..16).zip(addrs) {
-            let addr = addr.expect("id should resolve to a live address");
-            assert_eq!(result.lower.selected(addr), [0, 8, 9, 10, 11].contains(&id));
-            assert_eq!(result.upper.selected(addr), [0, 8, 9, 10, 11].contains(&id));
+        let addrs = addrs
+            .into_iter()
+            .map(|addr| addr.expect("id should resolve to a live address"))
+            .collect::<Vec<_>>();
+        for (id, addr) in (0..16).zip(&addrs) {
+            assert_eq!(
+                result.lower.selected(*addr),
+                [0, 8, 9, 10, 11].contains(&id)
+            );
+            assert_eq!(
+                result.upper.selected(*addr),
+                [0, 8, 9, 10, 11].contains(&id)
+            );
         }
-        // The typed boundary must convert the combined physical mask back
-        // to stable row IDs for vector consumers.
+        // The typed boundary hands a prefilter consumer the same physical
+        // mask; the consumer translates it only if its index stores row ids.
         let plan = ScalarIndexExec::new(
             Arc::new(dataset),
             expression,
@@ -2731,7 +2735,12 @@ mod tests {
             plan.prefilter_mask_future(&Arc::new(datafusion::execution::TaskContext::default()))
                 .await
                 .unwrap(),
-            RowAddrMask::from_allowed([0, 8, 9, 10, 11].into_iter().collect()),
+            RowAddrMask::from_allowed(
+                [0, 8, 9, 10, 11]
+                    .into_iter()
+                    .map(|id: usize| addrs[id])
+                    .collect()
+            ),
         );
     }
 
@@ -2781,10 +2790,7 @@ mod tests {
             assert_eq!(batches.len(), 1);
             assert_eq!(batches[0].schema(), schema);
             let (decoded, fragments) = IndexExprResult::deserialize(&batches[0]).unwrap();
-            let streamed =
-                super::prefilter_upper_to_row_ids(&plan.dataset, decoded.upper, &fragments)
-                    .await
-                    .unwrap();
+            let streamed = super::prefilter_upper_in_coverage(decoded.upper, &fragments);
             assert_eq!(typed, streamed);
         };
 

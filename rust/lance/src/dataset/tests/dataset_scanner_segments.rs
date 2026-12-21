@@ -1484,31 +1484,33 @@ fn scores_match(actual: &[f32], expected: &[f32]) -> bool {
 #[rstest]
 #[tokio::test]
 async fn test_fts_fragment_split_merges_to_whole_scan_top_k(
-    #[values(
-        SplitQuery::ExactOr,
-        SplitQuery::ExactAnd,
-        SplitQuery::AutoFuzziness,
-        SplitQuery::Fuzzy,
-        SplitQuery::Phrase,
-        SplitQuery::BooleanShould,
-        SplitQuery::BooleanMustNot,
-        SplitQuery::MultiMatch
-    )]
-    shape: SplitQuery,
     #[values(false, true)] has_unindexed_tail: bool,
     #[values(false, true)] has_overlay: bool,
     #[values(false, true)] use_stable_row_ids: bool,
 ) {
     const TOP_K: usize = 5;
     let dataset = split_merge_dataset(has_unindexed_tail, has_overlay, use_stable_row_ids).await;
-    let query = shape.query();
     let fragments = dataset.fragments();
     // The subsets, as fragment positions, split the {0, 1} segment and join fragments of
     // different segments; with an unindexed tail, {3, 4} also joins an indexed and an
     // unindexed fragment.
     let subsets = [0..1, 1..3, 3..5, 5..6];
     let position = |id: i32| id as usize / SPLIT_ROWS_PER_FRAGMENT;
-    for fast_search in [false, true] {
+    // The query shape does not change the dataset, so one fixture serves every shape.
+    for (shape, fast_search) in itertools::iproduct!(
+        [
+            SplitQuery::ExactOr,
+            SplitQuery::ExactAnd,
+            SplitQuery::AutoFuzziness,
+            SplitQuery::Fuzzy,
+            SplitQuery::Phrase,
+            SplitQuery::BooleanShould,
+            SplitQuery::BooleanMustNot,
+            SplitQuery::MultiMatch,
+        ],
+        [false, true]
+    ) {
+        let query = shape.query();
         // Fast search scores only committed index segments, so no selection moves a
         // score. Without it, the unindexed rows of the shapes `has_global_unindexed_corpus`
         // excludes score with statistics that depend on the selection, and with an

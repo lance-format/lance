@@ -1666,7 +1666,7 @@ fn test_explicit_minichunk_size_reduces_to_fit_dense_levels(
         inspect_miniblock_frames(
             &layout,
             MiniBlockBuffers::try_new(&offsets, &layout).unwrap(),
-            0..num_values,
+            std::slice::from_ref(&(0..num_values)),
             &|range| Ok(bytes.slice(range.start as usize..range.end as usize)),
             |frame| {
                 let rows = (num_values - start).min(16_384);

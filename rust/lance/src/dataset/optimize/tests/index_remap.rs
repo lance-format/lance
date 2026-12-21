@@ -2011,3 +2011,203 @@ async fn test_bitmap_index_defer_compaction_with_deletions() {
     }
     assert!(returned > 0, "expected surviving category=3 rows");
 }
+
+async fn write_indexed_three_fragment_dataset(enable_stable_row_ids: bool) -> Dataset {
+    let batch = record_batch!(
+        ("id", Int32, (0..20).collect::<Vec<_>>()),
+        ("other", Int32, (100..120).collect::<Vec<_>>())
+    )
+    .unwrap();
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 10,
+            max_rows_per_group: 10,
+            enable_stable_row_ids,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            Some("id_idx".into()),
+            &params,
+            false,
+        )
+        .await
+        .unwrap();
+    let tail = record_batch!(
+        ("id", Int32, (20..40).collect::<Vec<_>>()),
+        ("other", Int32, (120..140).collect::<Vec<_>>())
+    )
+    .unwrap();
+    let tail_schema = tail.schema();
+    dataset
+        .append(RecordBatchIterator::new(vec![Ok(tail)], tail_schema), None)
+        .await
+        .unwrap();
+    let tail_fragment_id = dataset.get_fragments()[2].id() as u32;
+    dataset
+        .create_index_builder(&["other"], IndexType::BTree, &params)
+        .name("other_idx".into())
+        .fragments(vec![tail_fragment_id])
+        .await
+        .unwrap();
+    dataset
+}
+
+#[rstest]
+#[case::compact_first_eager_addr_ids(true, false, false)]
+#[case::compact_first_eager_stable_ids(true, false, true)]
+#[case::compact_first_deferred_addr_ids(true, true, false)]
+#[case::compact_first_deferred_stable_ids(true, true, true)]
+#[case::drop_first_eager_addr_ids(false, false, false)]
+#[case::drop_first_eager_stable_ids(false, false, true)]
+#[case::drop_first_deferred_addr_ids(false, true, false)]
+#[case::drop_first_deferred_stable_ids(false, true, true)]
+#[tokio::test]
+async fn test_concurrent_drop_index_and_compact_files(
+    #[case] is_compact_first: bool,
+    #[case] is_deferred: bool,
+    #[case] enable_stable_row_ids: bool,
+) {
+    let mut dataset = write_indexed_three_fragment_dataset(enable_stable_row_ids).await;
+    let initial_id_idx = dataset
+        .load_index_by_name("id_idx")
+        .await
+        .unwrap()
+        .expect("id_idx should exist");
+    let mut stale_drop = dataset.clone();
+    let mut stale_compact = dataset.clone();
+    let options = CompactionOptions {
+        target_rows_per_fragment: 20,
+        defer_index_remap: is_deferred,
+        ..Default::default()
+    };
+
+    if is_compact_first {
+        compact_files(&mut stale_compact, options, None)
+            .await
+            .unwrap();
+        let after_compact = stale_compact
+            .load_index_by_name("id_idx")
+            .await
+            .unwrap()
+            .expect("id_idx should survive compaction");
+        let result = stale_drop.drop_index("id_idx").await;
+        dataset.checkout_latest().await.unwrap();
+        if is_deferred {
+            assert_eq!(after_compact.uuid, initial_id_idx.uuid);
+            result.expect("drop_index should succeed when compaction deferred remap");
+            assert!(
+                dataset
+                    .load_index_by_name("id_idx")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        } else {
+            assert_ne!(after_compact.uuid, initial_id_idx.uuid);
+            let err = result.expect_err("drop_index must conflict after compaction remapped UUID");
+            assert!(
+                matches!(err, Error::RetryableCommitConflict { .. }),
+                "expected RetryableCommitConflict, got {err:?}"
+            );
+            let message = err.to_string();
+            assert!(
+                message.contains("preempted by concurrent transaction"),
+                "unexpected conflict message: {message}"
+            );
+            let surviving = dataset
+                .load_index_by_name("id_idx")
+                .await
+                .unwrap()
+                .expect("remapped id_idx must stay alive after rejected drop");
+            assert_eq!(surviving.uuid, after_compact.uuid);
+        }
+    } else {
+        stale_drop.drop_index("id_idx").await.unwrap();
+        compact_files(&mut stale_compact, options, None)
+            .await
+            .unwrap();
+        dataset.checkout_latest().await.unwrap();
+        assert!(
+            dataset
+                .load_index_by_name("id_idx")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            dataset
+                .load_index_by_name("other_idx")
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 40);
+}
+
+#[rstest]
+#[case::eager_addr_ids(false, false)]
+#[case::eager_stable_ids(false, true)]
+#[case::deferred_addr_ids(true, false)]
+#[case::deferred_stable_ids(true, true)]
+#[tokio::test]
+async fn test_drop_unrelated_index_compatible_with_compact_files(
+    #[case] is_deferred: bool,
+    #[case] enable_stable_row_ids: bool,
+) {
+    let mut dataset = write_indexed_three_fragment_dataset(enable_stable_row_ids).await;
+    let initial_id_idx = dataset
+        .load_index_by_name("id_idx")
+        .await
+        .unwrap()
+        .expect("id_idx should exist");
+    let mut stale_drop = dataset.clone();
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 20,
+            defer_index_remap: is_deferred,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let after_compact = dataset
+        .load_index_by_name("id_idx")
+        .await
+        .unwrap()
+        .expect("id_idx should survive compaction");
+    assert_eq!(after_compact.uuid != initial_id_idx.uuid, !is_deferred);
+
+    stale_drop.drop_index("other_idx").await.unwrap();
+    dataset.checkout_latest().await.unwrap();
+    assert_eq!(
+        dataset
+            .load_index_by_name("id_idx")
+            .await
+            .unwrap()
+            .expect("id_idx should stay alive")
+            .uuid,
+        after_compact.uuid
+    );
+    assert!(
+        dataset
+            .load_index_by_name("other_idx")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 40);
+}

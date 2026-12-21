@@ -4,6 +4,7 @@
 import os
 import pickle
 import re
+import sys
 from pathlib import Path
 
 import lance
@@ -30,6 +31,7 @@ def test_bf16_value():
     val = BFloat16(1.124565)
     assert val == BFloat16(1.124565)
     assert str(val) == "1.125"
+    assert float(val) == val.as_float() == 1.125
 
     should_be_true = [
         BFloat16(1.1) > BFloat16(1.0),
@@ -135,6 +137,9 @@ def test_bf16_pandas_dataframe_ops(provide_pandas):
     pos = df["i"].to_numpy().argmax()
     assert df["x"].iloc[pos] == BFloat16(4.0)
     assert df["x"].iloc[np.int64(-2)] is None
+    converted = df["x"].astype("float32")
+    assert converted.dtype == np.float32
+    np.testing.assert_array_equal(converted.to_numpy(), [1.0, 2.5, np.nan, 4.0])
     assert df.head(2)["x"].tolist() == [BFloat16(1.0), BFloat16(2.5)]
     assert df.copy()["x"].tolist() == [
         BFloat16(1.0),
@@ -200,6 +205,46 @@ def test_bf16_pandas_to_numpy_from_table(provide_pandas):
     )
 
 
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_bf16_pandas_nullable_float_export(provide_pandas, dtype):
+    chunks = [bfloat16_array([3.0, -0.0]), bfloat16_array([None, 1.5])]
+    series = pa.table({"x": pa.chunked_array(chunks)}).to_pandas()["x"]
+    result = series.to_numpy(dtype=dtype)
+    assert result.dtype == np.dtype(dtype)
+    np.testing.assert_array_equal(result, [3.0, -0.0, np.nan, 1.5])
+    assert np.signbit(result[1])
+    result[0] = 0
+    np.testing.assert_array_equal(
+        series.to_numpy(dtype=dtype, na_value=-2.5), [3.0, -0.0, -2.5, 1.5]
+    )
+
+
+@pytest.mark.parametrize(
+    "bits, fill",
+    [
+        pytest.param(0x7F81, None, id="signaling-nan"),
+        pytest.param(0x3F80, 1e-100, id="underflow"),
+    ],
+)
+def test_bf16_pandas_strict_float_export(provide_pandas, bits, fill):
+    values = np.array([bits, 0], dtype=np.uint16).view(np.dtype(bfloat16))
+    chunks = [BFloat16Array.from_numpy(values[:1]), bfloat16_array([None])]
+    series = pa.table({"x": pa.chunked_array(chunks)}).to_pandas()["x"]
+
+    # NumPy versions differ in which floating-point exceptions they report.
+    with np.errstate(all="raise"):
+        try:
+            expected = values.astype(object)
+            expected[1] = fill
+            expected = expected.astype("float32")
+        except FloatingPointError:
+            with pytest.raises(FloatingPointError):
+                series.to_numpy(dtype="float32", na_value=fill)
+        else:
+            result = series.to_numpy(dtype="float32", na_value=fill)
+            assert result.tobytes() == expected.tobytes()
+
+
 def test_bf16_numpy():
     import numpy as np
     from ml_dtypes import bfloat16
@@ -220,6 +265,12 @@ def test_bf16_numpy():
     arr_arrow = BFloat16Array.from_numpy(arr_numpy)
     assert arr == arr_arrow
     np.testing.assert_array_equal(arr_arrow.to_numpy(), expected)
+
+
+def test_float_cast_without_ml_dtypes(monkeypatch):
+    monkeypatch.setitem(sys.modules, "ml_dtypes", None)
+    values = pa.array([1.5, None, -2.0], type=pa.float64())
+    assert lance.arrow.cast(values, pa.float32()) == values.cast(pa.float32())
 
 
 def test_bf16_array_cast():

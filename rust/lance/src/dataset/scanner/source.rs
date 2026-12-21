@@ -57,10 +57,14 @@ use crate::io::exec::{
 };
 use crate::{Error, Result};
 
+use super::ordered::MAX_NON_COVERING_ORDERED_SCAN_LIMIT;
 use super::{
-    LEGACY_DEFAULT_FRAGMENT_READAHEAD, PlannedFilteredScan, ScalarIndexPolicy, Scanner,
-    default_io_buffer_size, validate_batch_size,
+    LEGACY_DEFAULT_FRAGMENT_READAHEAD, MaterializationStyle, PlannedFilteredScan,
+    ScalarIndexPolicy, Scanner, default_io_buffer_size, validate_batch_size,
 };
+
+/// Keep small appends quiet while flagging large scans hidden behind an index lookup.
+const UNINDEXED_ROWS_WARN_THRESHOLD: u64 = 1_000_000;
 
 // Carried descriptors and payloads share field identities but cannot satisfy each other's layout.
 fn blob_layout_differs(expected: &arrow_schema::Field, current: &arrow_schema::Field) -> bool {
@@ -550,10 +554,9 @@ impl Scanner {
                 .expect("checked is_some above");
             Some(self.mask_as_take_input(mask).await?)
         } else if let Some(index_query) = filter_plan.index_query.clone() {
-            let fragments_in_scope = read_options
-                .fragments
-                .as_ref()
-                .unwrap_or_else(|| self.dataset.fragments());
+            // A split can restrict the read through physical slices alone. Scope
+            // the index and its coverage to the same fragments as the read.
+            let fragments_in_scope = read_options.selected_fragments(&self.dataset);
             let target_fragments = fragments_in_scope
                 .iter()
                 .map(|fragment| fragment.id as u32)
@@ -573,8 +576,8 @@ impl Scanner {
                     fragments_in_scope.len()
                 )));
             }
-            // Manifest row counts are already in memory, so reporting coverage
-            // in rows needs no extra I/O. Unknown counts (legacy manifests,
+            // Manifest counts cover whole selected fragments, even for partial
+            // slices, and need no extra I/O. Unknown counts (legacy manifests,
             // unknown deletion sizes) leave the whole figure unreported.
             let mut indexed_rows = Some(0u64);
             let mut scan_rows = Some(0u64);
@@ -588,6 +591,14 @@ impl Scanner {
             let mut exec = ScalarIndexExec::new(self.dataset.clone(), index_query, result_format)
                 .with_fragment_scope(fragment_scope);
             if let Some((indexed_rows, scan_rows)) = indexed_rows.zip(scan_rows) {
+                let unindexed_rows = scan_rows - indexed_rows;
+                if !self.fast_search && unindexed_rows >= UNINDEXED_ROWS_WARN_THRESHOLD {
+                    log::warn!(
+                        "{unindexed_rows} rows are outside scalar index coverage for this scan \
+                         ({indexed_rows} of {scan_rows} rows indexed). Consider running \
+                         optimize_indices to cover newly appended data."
+                    );
+                }
                 exec = exec.with_row_coverage(indexed_rows, scan_rows);
             }
             if let Some(segment_uuids) = self
@@ -904,6 +915,43 @@ impl Scanner {
             } else {
                 eager.with_row_id()
             }
+        } else if let Some(ordering) = &self.ordering
+            && let Some(limit) = self.limit
+            && !self.include_deleted_rows
+            && self
+                .dataset
+                .manifest()
+                .data_storage_format
+                .lance_file_format()
+                != lance_file::version::ConcreteFileVersion::V1
+            && !self.top_k_keeps_every_row(limit)
+            && !self.top_k_exceeds_take_threshold(limit)
+        {
+            // A top-k keeps only `limit` rows, so the take after the limit can fetch the
+            // columns this read leaves out. Deleted rows have no row id to take by, legacy
+            // files keep their one-pass read, and so does a limit that keeps every row. By
+            // default a limit above the ordered path's take threshold also reads in one pass,
+            // since taking that many rows one by one is slower than the sequential read. The
+            // sort keys stay in the read whatever their width: deferring one would take it
+            // for every row before the sort.
+            let eager = self
+                .calc_eager_projection(&effective_filter, &effective_projection)?
+                .union_columns(
+                    ordering.iter().map(|col| &col.column_name),
+                    OnMissing::Error,
+                )?;
+            // Compare as the take does: a blob's descriptor children can differ in field ids
+            // while the read already returns everything the take would fetch.
+            let deferred = effective_projection
+                .clone()
+                .subtract_arrow_schema(&eager.to_arrow_schema(), OnMissing::Ignore)?;
+            if deferred.is_empty() {
+                effective_projection
+            } else if eager.with_row_addr && self.dataset.supports_physical_row_selection() {
+                eager
+            } else {
+                eager.with_row_id()
+            }
         } else {
             // If the filter plan only has one step then we just do a filtered read of all the
             // columns that the user asked for.
@@ -949,6 +997,27 @@ impl Scanner {
             session,
         )
         .await
+    }
+
+    /// Whether a top-k keeps every row of the scanned fragments, decided as
+    /// `TopKLateMaterialization` does: the sort then drops nothing and a take
+    /// would re-read every row. Unknown row counts keep the narrowed read.
+    fn top_k_keeps_every_row(&self, limit: i64) -> bool {
+        let fetch = self.offset.unwrap_or(0).saturating_add(limit);
+        self.fragments
+            .as_deref()
+            .unwrap_or_else(|| self.dataset.fragments())
+            .iter()
+            .map(|fragment| fragment.num_rows().or(fragment.physical_rows))
+            .sum::<Option<usize>>()
+            .is_some_and(|rows| usize::try_from(fetch).is_ok_and(|fetch| fetch >= rows))
+    }
+
+    /// Whether a top-k limit is above the take threshold of non-covering ordered reads,
+    /// which keeps a large limit on the sequential read under the default style.
+    fn top_k_exceeds_take_threshold(&self, limit: i64) -> bool {
+        matches!(self.materialization_style, MaterializationStyle::Heuristic)
+            && usize::try_from(limit).is_ok_and(|limit| limit > MAX_NON_COVERING_ORDERED_SCAN_LIMIT)
     }
 
     /// Conservatively union stale rows across the scalar expression's selected leaves.

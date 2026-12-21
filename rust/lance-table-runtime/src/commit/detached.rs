@@ -12,17 +12,14 @@ use lance_table::io::commit::{CommitError, CommitHandler, ManifestLocation, Mani
 use lance_table::transaction::action::Action;
 use lance_table::transaction::{
     FragReuseUpdate, Operation, Transaction, canonicalize_non_reusable_field_ids,
-    validate_detached_non_reusable_field_ids, validate_non_reusable_field_id_transition,
-    validate_operation,
+    validate_detached_non_reusable_field_ids, validate_operation,
 };
 use prost::Message;
 use rand::{Rng, rng};
 
 use crate::Table;
-use crate::frag_reuse::history::{ReadSnapshot, validate_frag_reuse_history};
+use crate::frag_reuse::history::ReadSnapshot;
 
-use super::index::{finalize_index_coverage, validate_new_segments};
-use super::migration::{check_fragment_ids, fix_schema, migrate_manifest};
 use super::publish::{
     CommitOutcome, cleanup_transaction_file, verify_commit_outcome,
     write_manifest_file_for_transaction, write_transaction_file,
@@ -30,6 +27,7 @@ use super::publish::{
 use super::retry::{maybe_timeout, timeout_error};
 use super::transaction::{
     build_config_for_attempt, commit_attempt_budget, finish_built_manifest, prepare_attempt,
+    prepare_manifest_for_commit,
 };
 use super::{CommitHooks, CommitTransactionOptions, ManifestPublication};
 
@@ -133,108 +131,76 @@ async fn do_commit_detached_transaction(
     while backoff.attempt() < num_attempts {
         let random_version = draw_detached_version(|| rng().random::<u64>());
 
-        let attempt_build_config =
-            build_config_for_attempt(dataset, transaction, build_config, hooks).await?;
-        let (mut manifest, mut indices) = match transaction.operation {
-            Operation::Restore { version } => {
-                Transaction::restore_old_manifest(
-                    object_store,
-                    commit_handler,
-                    &dataset.state.base,
-                    version,
-                    &attempt_build_config,
-                    &transaction_file,
-                    &dataset.manifest,
-                )
-                .await?
-            }
-            _ => {
-                // Nothing is settled about a tagged fragment reuse entry
-                // on a detached commit: a tagged rewrite entry was refused
-                // above and a trim never commits detached.
-                let prepared = prepare_attempt(
-                    dataset,
-                    transaction,
-                    &attempt_build_config,
-                    FragReuseUpdate::None,
-                    hooks.index,
-                )
-                .await?;
-                let (manifest, mut indices) = transaction.build_manifest_prepared(
-                    Some(dataset.manifest.as_ref()),
-                    prepared,
-                    &transaction_file,
-                    &attempt_build_config,
-                    None,
-                )?;
-                finish_built_manifest(dataset, transaction, &mut indices).await?;
-                (manifest, indices)
+        let staged = Box::pin(async {
+            let attempt_build_config =
+                build_config_for_attempt(dataset, transaction, build_config, hooks).await?;
+            let (mut manifest, mut indices) = match transaction.operation {
+                Operation::Restore { version } => {
+                    Transaction::restore_old_manifest(
+                        object_store,
+                        commit_handler,
+                        &dataset.state.base,
+                        version,
+                        &attempt_build_config,
+                        &transaction_file,
+                        &dataset.manifest,
+                    )
+                    .await?
+                }
+                _ => {
+                    // Nothing is settled about a tagged fragment reuse entry
+                    // on a detached commit: a tagged rewrite entry was refused
+                    // above and a trim never commits detached.
+                    let prepared = prepare_attempt(
+                        dataset,
+                        transaction,
+                        &attempt_build_config,
+                        FragReuseUpdate::None,
+                        hooks.index,
+                    )
+                    .await?;
+                    let (manifest, mut indices) = transaction.build_manifest_prepared(
+                        Some(dataset.manifest.as_ref()),
+                        prepared,
+                        &transaction_file,
+                        &attempt_build_config,
+                        None,
+                    )?;
+                    finish_built_manifest(dataset, transaction, &mut indices).await?;
+                    (manifest, indices)
+                }
+            };
+
+            // recompute_stats is always false so far because detached manifests are newer than
+            // the old stats bug.
+            prepare_manifest_for_commit(
+                dataset,
+                &mut manifest,
+                &mut indices,
+                random_version,
+                /*recompute_stats=*/ false,
+                &transaction.operation,
+                &transaction.operation,
+                ReadSnapshot::Version {
+                    base: dataset,
+                    version: transaction.read_version,
+                },
+                hooks.index,
+            )
+            .await?;
+            dataset.view().ensure_branch_exists().await?;
+            Ok((attempt_build_config, manifest, indices))
+        })
+        .await;
+        let (attempt_build_config, mut manifest, indices) = match staged {
+            Ok(staged) => staged,
+            Err(error) => {
+                cleanup_if_unpublished(may_still_land).await;
+                return Err(error);
             }
         };
 
-        manifest.version = random_version;
-
-        // recompute_stats is always false so far because detached manifests are newer than
-        // the old stats bug.
-        migrate_manifest(dataset, &mut manifest, /*recompute_stats=*/ false).await?;
-        // Validate before the fragment-id check to preserve legacy migration
-        // diagnostics. Finalization repeats this at the manifest write boundary.
-        fix_schema(&mut manifest)?;
-        validate_non_reusable_field_id_transition(
-            &dataset.manifest,
-            &manifest,
-            &transaction.operation,
-        )?;
-        lance_table::format::storage_contract::check_manifest_storage_version_for_commit(
-            &mut manifest,
-        )?;
-        check_fragment_ids(&manifest)?;
-        // Runs after the coverage derivation and can replace a fragment bitmap
-        // while keeping its UUID, so anything it narrowed loses its position.
-        Box::pin(async {
-            let checked = async {
-                let recovered = finalize_index_coverage(
-                    dataset,
-                    &transaction.operation,
-                    &mut indices,
-                    hooks.index,
-                )
-                .await?;
-                Transaction::withdraw_coverage_invalidated_after_build(
-                    &mut indices,
-                    &recovered,
-                    manifest.version,
-                )?;
-                validate_frag_reuse_history(
-                    &transaction.operation,
-                    dataset,
-                    ReadSnapshot::Version {
-                        base: dataset,
-                        version: transaction.read_version,
-                    },
-                    &manifest,
-                    &indices,
-                )
-                .await?;
-                validate_new_segments(
-                    hooks.index,
-                    dataset,
-                    &transaction.operation,
-                    &manifest,
-                    &indices,
-                )
-                .await
-            }
-            .await;
-            if checked.is_err() {
-                cleanup_if_unpublished(may_still_land).await;
-            }
-            checked
-        })
-        .await?;
-
         // Try to commit the manifest
-        dataset.view().ensure_branch_exists().await?;
         let prior_publication = *publication;
         *publication = ManifestPublication::Unknown;
         let mut submitted = false;

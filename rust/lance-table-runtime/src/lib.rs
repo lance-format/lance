@@ -44,6 +44,8 @@ pub use fragment::{
     BaseSchedulers, FileFragment, FragReadConfig, FragmentReadContext, FragmentReader,
     FragmentSession, ScanOptions, scan_fragments,
 };
+#[doc(hidden)]
+pub use manifest::AdmittedIndexSection;
 pub use session::TableSession;
 pub use table::{Table, TableState, TableView, Version, VersionRef, VersionTransaction};
 pub use take::{MissingRowPolicy, TakeOptions, TakeProjection, TakeSelection};

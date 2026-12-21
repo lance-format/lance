@@ -1162,7 +1162,7 @@ pub(super) fn compute_block_score_and_impact_block(
     let mut block_max_score = f32::MIN;
     for (doc_id, freq) in doc_ids.zip(frequencies) {
         let doc_len = docs.num_tokens(doc_id);
-        let doc_norm = K1 * (1.0 - B + B * doc_len as f32 / avgdl);
+        let doc_norm = bm25_length_norm(doc_len as f32, avgdl);
         let freq_f32 = freq as f32;
         let score = freq_f32 / (freq_f32 + doc_norm);
         block_max_score = block_max_score.max(score);

@@ -340,6 +340,7 @@ async fn test_lazy_reader_direct_projection_matches_eager_reader() {
 async fn test_lazy_reader_loads_only_requested_column_metadata() {
     let fs = FsFixture::default();
     let written_file = create_wide_direct_file(&fs, 512).await;
+    let cache = test_cache();
 
     let projection = versions::reader_projection_from_column_names(
         ConcreteFileVersion::V2_1,
@@ -356,11 +357,16 @@ async fn test_lazy_reader_loads_only_requested_column_metadata() {
         file_scheduler,
         Some(projection.clone()),
         Arc::<DecoderPlugins>::default(),
-        &test_cache(),
+        &cache,
         FileReaderOptions::default(),
     )
     .await
     .unwrap();
+    assert_eq!(
+        cache.size_bytes().await,
+        0,
+        "opening a lazy reader should not populate the column cache"
+    );
     let selected_column = projection.column_indices[0] as usize;
     let requested_metadata_bytes = lazy_reader
         .metadata_index()
@@ -401,6 +407,16 @@ async fn test_lazy_reader_loads_only_requested_column_metadata() {
         total_metadata_bytes
     );
 
+    // The empty range isolates column metadata from page data. Use the encoded
+    // metadata for all 512 columns as a loose bound independent of allocator layout.
+    let cached = cache.stats().await;
+    assert_eq!(cached.num_entries, 1);
+    assert!(
+        cached.size_bytes > 0 && (cached.size_bytes as u64) < total_metadata_bytes,
+        "one projected column cached {} bytes, entire metadata region is {total_metadata_bytes} bytes",
+        cached.size_bytes
+    );
+
     fs.object_store.io_stats_incremental();
     let tasks = lazy_reader
         .read_tasks(
@@ -422,6 +438,11 @@ async fn test_lazy_reader_loads_only_requested_column_metadata() {
     assert_eq!(
         stats.read_bytes, 0,
         "cached column metadata should avoid repeat metadata reads"
+    );
+    assert_eq!(
+        cache.size_bytes().await,
+        cached.size_bytes,
+        "repeating the same projection should not grow the cache"
     );
 }
 

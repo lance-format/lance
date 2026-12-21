@@ -10,6 +10,7 @@ mod dataset_clustering_metadata;
 mod dataset_common;
 mod dataset_concurrency_store;
 mod dataset_extension_types;
+mod dataset_fsl_fullzip;
 mod dataset_fts_combined_fields;
 mod dataset_fts_last_as_prefix;
 mod dataset_fts_plan_state;

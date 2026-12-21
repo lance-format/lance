@@ -265,15 +265,14 @@ def _dict_source(data_obj: dict[str, object], schema=None) -> _WriteSource:
     if _check_for_hugging_face(data_obj):
         _coerce_source.register(type(data_obj), _hugging_face_source)
         return _hugging_face_source(data_obj, schema)
-    batch = pa.RecordBatch.from_pydict(data_obj, schema=schema)
-    return _coerce_source(batch)
+    return _coerce_source(pa.Table.from_pydict(data_obj, schema=schema))
 
 
 def _fill_missing_keys(rows: list[object]) -> list[object]:
     # Arrow infers columns from the first row only, dropping keys that appear later.
     if not all(isinstance(row, dict) for row in rows):
         return rows
-    keys = dict.fromkeys(key for row in rows for key in row)
+    keys = dict.fromkeys(itertools.chain.from_iterable(rows))
     if all(len(row) == len(keys) for row in rows):
         return rows
     # Arrow fills absent values with null once the first row names every column.

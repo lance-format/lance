@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, TypedDict, Union
@@ -74,7 +75,8 @@ class VectorIndexReader:
     """
     This class allows you to initialize a reader for a specific vector index,
     retrieve the number of partitions,
-    and read specific partitions of the index.
+    and read specific partitions of the index. The reader keeps the dataset
+    version it was opened on. Open a new reader to inspect a later version.
 
     Parameters
     ----------
@@ -113,6 +115,7 @@ class VectorIndexReader:
     """
 
     def __init__(self, dataset: LanceDataset, index_name: str):
+        dataset = copy.copy(dataset)
         stats = dataset.stats.index_stats(index_name)
         self.dataset = dataset
         self.index_name = index_name
@@ -169,7 +172,8 @@ class VectorIndexReader:
         have to branch on :attr:`results_are_row_addrs` itself.
 
         Identifiers are translated exactly as a search's hits are, so the two
-        agree: an identifier whose row has since been deleted comes back as
+        agree on the reader's snapshot: an identifier whose row was deleted
+        by that version comes back as
         null, because no search reports a deleted row either, and so does one
         whose fragment the dataset no longer has.
 
@@ -230,7 +234,7 @@ class VectorIndexReader:
 
             partition = reader.read_partition(0)
             row_ids = reader.to_row_ids(partition.column(0))
-            rows = dataset.take_row_ids(row_ids.drop_null().to_pylist())
+            rows = reader.dataset.take_row_ids(row_ids.drop_null().to_pylist())
         """
 
         if partition_id < 0 or partition_id >= self.num_partitions():
