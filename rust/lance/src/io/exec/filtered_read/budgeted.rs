@@ -17,12 +17,12 @@ pub(super) type FragmentUnitStream = BoxStream<'static, Result<FragmentUnit>>;
 /// The plan may keep its shared stream after all returned partitions are gone.
 /// The last consumer closes and drains the queue even if the producer has
 /// already finished, since queued units own fragment readers and reservations.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct MultipartConsumers {
     state: Mutex<ConsumerState>,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct ConsumerState {
     active: usize,
     queue: Option<(
