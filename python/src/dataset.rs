@@ -3598,6 +3598,25 @@ impl Dataset {
         batch.to_pyarrow(py)
     }
 
+    /// Per-fragment value counts for a BITMAP index, as one Arrow record batch.
+    #[pyo3(signature = (index_name, fragment_ids=None))]
+    fn bitmap_value_counts<'py>(
+        &self,
+        py: Python<'py>,
+        index_name: String,
+        fragment_ids: Option<Vec<u32>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let batch = rt()
+            .block_on(
+                None,
+                self.ds
+                    .statistics()
+                    .bitmap_value_counts(&index_name, fragment_ids.as_deref()),
+            )?
+            .infer_error()?;
+        batch.to_pyarrow(py)
+    }
+
     #[pyo3(signature = (filter=None))]
     fn get_fragments(&self, filter: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<FileFragment>> {
         let candidates = filter

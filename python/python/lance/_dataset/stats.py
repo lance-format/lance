@@ -196,6 +196,49 @@ class LanceStats:
         """
         return pa.Table.from_batches([self._ds.zone_statistics(index_name)])
 
+    def bitmap_value_counts(
+        self, index_name: str, fragment_ids: Optional[List[int]] = None
+    ) -> pa.Table:
+        """
+        Per-fragment value counts from a BITMAP index.
+
+        The table is built from the index bitmaps and does not scan data files.
+        Counts are membership at index-build time: later deletions are not
+        subtracted. ``fragment_ids`` limits the result to those fragments.
+
+        Parameters
+        ----------
+        index_name : str
+            Name of the BITMAP index.
+        fragment_ids : list of int, optional
+            Fragments to count. ``None`` counts every fragment covered by the
+            index.
+
+        Returns
+        -------
+        pyarrow.Table
+            One row per ``(fragment_id, value)`` pair with a positive count.
+            Columns are ``fragment_id``, ``value``, and ``count``. ``value`` is
+            nullable; a null means the indexed column's null value.
+
+        Raises
+        ------
+        ValueError
+            If ``index_name`` does not exist or is not a BITMAP index.
+
+        Examples
+        --------
+        .. code-block:: python
+
+            counts = dataset.stats.bitmap_value_counts(
+                "status_bitmap", fragment_ids=[1]
+            )
+            print(counts.select(["fragment_id", "value", "count"]))
+        """
+        return pa.Table.from_batches(
+            [self._ds.bitmap_value_counts(index_name, fragment_ids)]
+        )
+
     def column_layout_stats(self) -> List[FragmentColumnLayoutStats]:
         """
         How each fragment's columns are laid out across data files, in

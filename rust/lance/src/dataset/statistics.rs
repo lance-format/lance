@@ -11,19 +11,27 @@ use std::{
     sync::Arc,
 };
 
-use arrow_array::RecordBatch;
+use arrow_array::{Array, ArrayRef, BinaryArray, RecordBatch, UInt64Array};
+use arrow_schema::{DataType, Field, Schema};
 use arrow_select::concat::concat_batches;
 use datafusion::scalar::ScalarValue;
 use futures::{StreamExt, TryStreamExt};
 use lance_core::{Error, Result};
 use lance_index::metrics::NoOpMetricsCollector;
+use lance_index::scalar::IndexStore;
+use lance_index::scalar::bitmap::{
+    BITMAP_LOOKUP_NAME, BITMAP_ROW_ADDR_DOMAIN_VERSION, BitmapIndex, is_bitmap_part_lookup_file,
+};
 use lance_index::scalar::zonemap::ZoneMapIndex;
 use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::utils::tracking_store::IoStats;
+use lance_select::{RowAddrSelection, RowAddrTreeMap};
 use roaring::RoaringBitmap;
 
+use super::index::open_index_store;
 use super::overlay::{collect_overlay_stale_frags, overlaid_fragments};
+use super::rowids::get_row_id_index_with;
 use super::{Dataset, fragment::FileFragment, versions};
 use crate::index::{DatasetIndexExt, loading::DatasetIndexInternalExt};
 
@@ -362,6 +370,381 @@ impl<'a> DatasetStatistics<'a> {
             ))
         })
     }
+
+    /// Per-fragment value counts from a BITMAP index.
+    ///
+    /// The table has columns `fragment_id`, `value`, and `count`. `value` is
+    /// nullable: a null means the indexed column's null value. Counts are
+    /// membership at index-build time and do not subtract later deletions.
+    ///
+    /// `fragment_ids` limits the result to those fragments. Segments of the
+    /// named index are opened and their `RowAddrTreeMap` postings decoded,
+    /// including legacy `part_*` shards. Row-address and row-id domains are
+    /// both attributed back to fragment ids.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use lance::{Dataset, Result};
+    /// # async fn example(dataset: &Dataset) -> Result<()> {
+    /// let counts = dataset
+    ///     .statistics()
+    ///     .bitmap_value_counts("status_bitmap", None)
+    ///     .await?;
+    /// assert_eq!(counts.schema().field(0).name(), "fragment_id");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn bitmap_value_counts(
+        &self,
+        index_name: &str,
+        fragment_ids: Option<&[u32]>,
+    ) -> Result<RecordBatch> {
+        let dataset = self.dataset;
+        let indices = dataset.load_indices().await?;
+        let segments: Vec<_> = indices
+            .iter()
+            .filter(|idx| idx.name == index_name)
+            .filter(|idx| {
+                idx.index_details
+                    .as_ref()
+                    .is_some_and(|details| details.type_url.ends_with("BitmapIndexDetails"))
+            })
+            .collect();
+        if segments.is_empty() {
+            if indices.iter().any(|idx| idx.name == index_name) {
+                return Err(Error::invalid_input(format!(
+                    "bitmap_value_counts: index '{index_name}' is not a BITMAP index"
+                )));
+            }
+            return Err(Error::invalid_input(format!(
+                "bitmap_value_counts: index '{index_name}' not found"
+            )));
+        }
+
+        let fragment_filter = fragment_ids.map(|ids| ids.iter().copied().collect::<HashSet<_>>());
+        let physical_rows = fragment_physical_rows(dataset);
+        let stable_row_ids = dataset.manifest.uses_stable_row_ids();
+        let row_id_index = if stable_row_ids {
+            get_row_id_index_with(dataset, false).await?
+        } else {
+            None
+        };
+
+        let mut value_type: Option<DataType> = None;
+        let mut counts: HashMap<(u32, CountKey), u64> = HashMap::new();
+        for idx in &segments {
+            let Some(field_id) = idx.keyed_field() else {
+                return Err(Error::invalid_input(format!(
+                    "bitmap_value_counts: index '{index_name}' segment {} has no keyed field",
+                    idx.uuid
+                )));
+            };
+            let field_path = dataset.schema().field_path(field_id)?;
+            let (segment_type, address_domain, value_bitmaps) =
+                load_segment_value_bitmaps(dataset, idx, &field_path, stable_row_ids).await?;
+            match &value_type {
+                Some(existing) if existing != &segment_type => {
+                    return Err(Error::invalid_input(format!(
+                        "bitmap_value_counts: index '{index_name}' segments disagree on value type ({existing:?} vs {segment_type:?})"
+                    )));
+                }
+                None => value_type = Some(segment_type),
+                Some(_) => {}
+            }
+
+            for (value, bitmap) in value_bitmaps {
+                let key = CountKey::from_scalar(&value);
+                add_bitmap_counts(
+                    &bitmap,
+                    &key,
+                    address_domain,
+                    fragment_filter.as_ref(),
+                    &physical_rows,
+                    row_id_index.as_deref(),
+                    &mut counts,
+                )?;
+            }
+        }
+
+        let value_type = value_type.unwrap_or(DataType::Null);
+        counts_to_batch(counts, &value_type)
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum CountKey {
+    Null,
+    Value(ScalarValue),
+}
+
+impl CountKey {
+    fn from_scalar(value: &ScalarValue) -> Self {
+        if value.is_null() {
+            Self::Null
+        } else {
+            Self::Value(value.clone())
+        }
+    }
+
+    fn to_scalar(&self, value_type: &DataType) -> Result<ScalarValue> {
+        match self {
+            Self::Null => ScalarValue::try_from(value_type).map_err(|err| {
+                Error::invalid_input(format!(
+                    "bitmap_value_counts: cannot build a null of type {value_type}: {err}"
+                ))
+            }),
+            Self::Value(value) => Ok(value.clone()),
+        }
+    }
+}
+
+async fn load_segment_value_bitmaps(
+    dataset: &Dataset,
+    idx: &lance_table::format::IndexMetadata,
+    field_path: &str,
+    stable_row_ids: bool,
+) -> Result<(DataType, bool, Vec<(ScalarValue, RowAddrTreeMap)>)> {
+    match dataset
+        .open_scalar_index(field_path, &idx.uuid, &NoOpMetricsCollector)
+        .await
+    {
+        Ok(opened) => {
+            let Some(bitmap_index) = opened.as_any().downcast_ref::<BitmapIndex>() else {
+                return Err(Error::invalid_input(format!(
+                    "bitmap_value_counts: index segment {} is not a BitmapIndex",
+                    idx.uuid
+                )));
+            };
+            Ok((
+                bitmap_index.value_type().clone(),
+                bitmap_index.stores_row_addresses() || !stable_row_ids,
+                bitmap_index.value_bitmaps().await?,
+            ))
+        }
+        Err(open_err) => {
+            // Legacy shards keep postings in part_* files, so the canonical
+            // lookup name may be absent and the normal open path fails.
+            let store = open_index_store(dataset, idx, None).await?;
+            match read_store_value_bitmaps(&store).await {
+                Ok((value_type, bitmaps)) => Ok((
+                    value_type,
+                    idx.index_version >= BITMAP_ROW_ADDR_DOMAIN_VERSION as i32 || !stable_row_ids,
+                    bitmaps,
+                )),
+                Err(_) => Err(open_err),
+            }
+        }
+    }
+}
+
+async fn read_store_value_bitmaps(
+    store: &dyn IndexStore,
+) -> Result<(DataType, Vec<(ScalarValue, RowAddrTreeMap)>)> {
+    let listed = store.list_files_with_sizes().await?;
+    let mut part_files = Vec::new();
+    let mut has_canonical = false;
+    for file in listed {
+        if file.path == BITMAP_LOOKUP_NAME {
+            has_canonical = true;
+        } else if is_bitmap_part_lookup_file(&file.path) {
+            part_files.push(file.path);
+        }
+    }
+    let files = if !part_files.is_empty() {
+        part_files.sort();
+        part_files
+    } else if has_canonical {
+        vec![BITMAP_LOOKUP_NAME.to_string()]
+    } else {
+        return Err(Error::invalid_input(
+            "bitmap_value_counts: bitmap lookup file not found",
+        ));
+    };
+
+    let mut value_type = None;
+    let mut merged: HashMap<CountKey, (ScalarValue, RowAddrTreeMap)> = HashMap::new();
+    for file_name in files {
+        let reader = store.open_index_file(&file_name).await?;
+        let total_rows = reader.num_rows();
+        if value_type.is_none() {
+            value_type = Some(reader.schema().fields[0].data_type());
+        }
+        if total_rows == 0 {
+            continue;
+        }
+        let mut stream = reader
+            .read_range_stream(0..total_rows, Some(&["keys", "bitmaps"]), 4096, 2)
+            .await?;
+        while let Some(batch) = stream.try_next().await? {
+            let keys = batch.column_by_name("keys").ok_or_else(|| {
+                Error::corrupt_file_named(
+                    &file_name,
+                    "bitmap lookup file is missing the keys column",
+                )
+            })?;
+            let bitmaps = batch
+                .column_by_name("bitmaps")
+                .and_then(|column| column.as_any().downcast_ref::<BinaryArray>())
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        &file_name,
+                        "bitmap lookup file has an invalid bitmaps column",
+                    )
+                })?;
+            for idx in 0..batch.num_rows() {
+                if bitmaps.is_null(idx) {
+                    return Err(Error::corrupt_file_named(
+                        &file_name,
+                        format!("bitmap lookup row {idx} has a null bitmap"),
+                    ));
+                }
+                let value = ScalarValue::try_from_array(keys, idx)?;
+                let bitmap =
+                    RowAddrTreeMap::deserialize_from(bitmaps.value(idx)).map_err(|err| {
+                        Error::corrupt_file_named(
+                            &file_name,
+                            format!("failed to deserialize bitmap bytes: {err}"),
+                        )
+                    })?;
+                let key = CountKey::from_scalar(&value);
+                merged
+                    .entry(key)
+                    .and_modify(|(_, existing)| *existing |= &bitmap)
+                    .or_insert((value, bitmap));
+            }
+        }
+    }
+    Ok((
+        value_type.unwrap_or(DataType::Null),
+        merged.into_values().collect(),
+    ))
+}
+
+fn fragment_physical_rows(dataset: &Dataset) -> HashMap<u32, u64> {
+    dataset
+        .fragments()
+        .iter()
+        .filter_map(|fragment| {
+            fragment
+                .physical_rows
+                .map(|rows| (fragment.id as u32, rows as u64))
+        })
+        .collect()
+}
+
+fn fragment_allowed(fragment_id: u32, fragment_filter: Option<&HashSet<u32>>) -> bool {
+    fragment_filter.is_none_or(|ids| ids.contains(&fragment_id))
+}
+
+fn add_bitmap_counts(
+    bitmap: &RowAddrTreeMap,
+    key: &CountKey,
+    address_domain: bool,
+    fragment_filter: Option<&HashSet<u32>>,
+    physical_rows: &HashMap<u32, u64>,
+    row_id_index: Option<&lance_table::rowids::RowIdIndex>,
+    counts: &mut HashMap<(u32, CountKey), u64>,
+) -> Result<()> {
+    if address_domain {
+        for (fragment_id, selection) in bitmap.iter() {
+            if !fragment_allowed(*fragment_id, fragment_filter) {
+                continue;
+            }
+            let count = match selection {
+                RowAddrSelection::Full => physical_rows.get(fragment_id).copied().ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "bitmap_value_counts: fragment {fragment_id} is fully selected but has no physical row count"
+                    ))
+                })?,
+                RowAddrSelection::Partial(rows) => rows.len(),
+            };
+            if count > 0 {
+                *counts.entry((*fragment_id, key.clone())).or_default() += count;
+            }
+        }
+        return Ok(());
+    }
+
+    let Some(row_ids) = bitmap.row_addrs() else {
+        return Err(Error::invalid_input(
+            "bitmap_value_counts: a row-id-domain bitmap used a whole-fragment marker",
+        ));
+    };
+    let Some(row_id_index) = row_id_index else {
+        return Err(Error::invalid_input(
+            "bitmap_value_counts: stable row id table is missing a row id index",
+        ));
+    };
+    for row_id in row_ids {
+        let Some(address) = row_id_index.get(u64::from(row_id))? else {
+            continue;
+        };
+        let fragment_id = address.fragment_id();
+        if fragment_allowed(fragment_id, fragment_filter) {
+            *counts.entry((fragment_id, key.clone())).or_default() += 1;
+        }
+    }
+    Ok(())
+}
+
+fn counts_to_batch(
+    counts: HashMap<(u32, CountKey), u64>,
+    value_type: &DataType,
+) -> Result<RecordBatch> {
+    let mut rows: Vec<_> = counts.into_iter().collect();
+    rows.sort_by(|left, right| {
+        left.0
+            .0
+            .cmp(&right.0.0)
+            .then_with(|| count_key_order(&left.0.1, &right.0.1))
+    });
+
+    let fragment_ids = UInt64Array::from_iter_values(
+        rows.iter()
+            .map(|((fragment_id, _), _)| u64::from(*fragment_id)),
+    );
+    let values = ScalarValue::iter_to_array(
+        rows.iter()
+            .map(|((_, key), _)| key.to_scalar(value_type))
+            .collect::<Result<Vec<_>>>()?,
+    )
+    .map_err(|err| {
+        Error::invalid_input(format!(
+            "bitmap_value_counts: failed to build the value column: {err}"
+        ))
+    })?;
+    let count_values = UInt64Array::from_iter_values(rows.iter().map(|(_, count)| *count));
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("fragment_id", DataType::UInt64, false),
+        Field::new("value", value_type.clone(), true),
+        Field::new("count", DataType::UInt64, false),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(fragment_ids) as ArrayRef,
+            values,
+            Arc::new(count_values) as ArrayRef,
+        ],
+    )
+    .map_err(|err| {
+        Error::invalid_input(format!(
+            "bitmap_value_counts: failed to build the result table: {err}"
+        ))
+    })
+}
+
+fn count_key_order(left: &CountKey, right: &CountKey) -> std::cmp::Ordering {
+    match (left, right) {
+        (CountKey::Null, CountKey::Null) => std::cmp::Ordering::Equal,
+        (CountKey::Null, CountKey::Value(_)) => std::cmp::Ordering::Less,
+        (CountKey::Value(_), CountKey::Null) => std::cmp::Ordering::Greater,
+        (CountKey::Value(left), CountKey::Value(right)) => {
+            left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -369,7 +752,9 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use arrow_array::{ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, record_batch};
+    use arrow_array::{
+        Array, ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, record_batch,
+    };
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use lance_core::cache::LanceCache;
     use lance_core::utils::tempfile::TempStrDir;
@@ -380,6 +765,7 @@ mod tests {
 
     use crate::dataset::transaction::Operation;
     use crate::dataset::{WriteDestination, WriteParams};
+    use crate::index::DatasetIndexExt;
 
     use super::*;
 
@@ -613,5 +999,236 @@ mod tests {
             .find(|field| field.id == id)
             .unwrap_or_else(|| panic!("field {id} missing from data statistics"))
             .bytes_on_disk
+    }
+
+    async fn write_status_dataset(
+        uri: &str,
+        enable_stable_row_ids: bool,
+    ) -> crate::dataset::Dataset {
+        let batch = record_batch!(
+            (
+                "status",
+                Utf8,
+                [
+                    Some("CREATED"),
+                    Some("PAID"),
+                    Some("CREATED"),
+                    None,
+                    Some("PAID"),
+                    Some("UNKNOWN"),
+                    Some("UNKNOWN"),
+                    Some("PAID")
+                ]
+            ),
+            ("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7])
+        )
+        .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let mut dataset = Dataset::write(
+            reader,
+            uri,
+            Some(WriteParams {
+                max_rows_per_file: 4,
+                enable_stable_row_ids,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index(
+                &["status"],
+                lance_index::IndexType::Bitmap,
+                Some("status_bitmap".to_string()),
+                &lance_index::scalar::ScalarIndexParams::for_builtin(
+                    lance_index::scalar::BuiltinIndexType::Bitmap,
+                ),
+                false,
+            )
+            .await
+            .unwrap();
+        dataset
+    }
+
+    fn counts_map(batch: &RecordBatch) -> BTreeMap<(u64, Option<String>), u64> {
+        let fragment_ids = batch["fragment_id"]
+            .as_any()
+            .downcast_ref::<arrow_array::UInt64Array>()
+            .unwrap();
+        let values = batch["value"]
+            .as_any()
+            .downcast_ref::<arrow_array::StringArray>()
+            .unwrap();
+        let counts = batch["count"]
+            .as_any()
+            .downcast_ref::<arrow_array::UInt64Array>()
+            .unwrap();
+        (0..batch.num_rows())
+            .map(|idx| {
+                let value = if values.is_null(idx) {
+                    None
+                } else {
+                    Some(values.value(idx).to_string())
+                };
+                ((fragment_ids.value(idx), value), counts.value(idx))
+            })
+            .collect()
+    }
+
+    #[rstest::rstest]
+    #[case::row_address(false)]
+    #[case::stable_row_id(true)]
+    #[tokio::test]
+    async fn test_bitmap_value_counts_multi_fragment_and_nulls(
+        #[case] enable_stable_row_ids: bool,
+    ) {
+        let dataset = write_status_dataset("memory://", enable_stable_row_ids).await;
+        assert_eq!(dataset.fragments().len(), 2);
+
+        let batch = dataset
+            .statistics()
+            .bitmap_value_counts("status_bitmap", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            batch
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| field.name().as_str())
+                .collect::<Vec<_>>(),
+            vec!["fragment_id", "value", "count"]
+        );
+        assert_eq!(
+            counts_map(&batch),
+            BTreeMap::from([
+                ((0, Some("CREATED".to_string())), 2),
+                ((0, Some("PAID".to_string())), 1),
+                ((0, None), 1),
+                ((1, Some("PAID".to_string())), 2),
+                ((1, Some("UNKNOWN".to_string())), 2),
+            ])
+        );
+
+        let filtered = dataset
+            .statistics()
+            .bitmap_value_counts("status_bitmap", Some(&[1]))
+            .await
+            .unwrap();
+        assert_eq!(
+            counts_map(&filtered),
+            BTreeMap::from([
+                ((1, Some("PAID".to_string())), 2),
+                ((1, Some("UNKNOWN".to_string())), 2),
+            ])
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::row_address(false)]
+    #[case::stable_row_id(true)]
+    #[tokio::test]
+    async fn test_bitmap_value_counts_keep_deleted_membership(#[case] enable_stable_row_ids: bool) {
+        let mut dataset = write_status_dataset("memory://", enable_stable_row_ids).await;
+        dataset.delete("status = 'UNKNOWN'").await.unwrap();
+        let batch = dataset
+            .statistics()
+            .bitmap_value_counts("status_bitmap", Some(&[1]))
+            .await
+            .unwrap();
+        assert_eq!(
+            counts_map(&batch).get(&(1, Some("UNKNOWN".to_string()))),
+            Some(&2)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bitmap_value_counts_rejects_missing_and_wrong_type() {
+        let mut dataset = write_status_dataset("memory://", false).await;
+        dataset
+            .create_index(
+                &["id"],
+                lance_index::IndexType::Scalar,
+                Some("id_btree".to_string()),
+                &lance_index::scalar::ScalarIndexParams::for_builtin(
+                    lance_index::scalar::BuiltinIndexType::BTree,
+                ),
+                false,
+            )
+            .await
+            .unwrap();
+
+        let missing = dataset
+            .statistics()
+            .bitmap_value_counts("missing", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(missing, Error::InvalidInput { .. }));
+        assert!(missing.to_string().contains("not found"));
+
+        let wrong = dataset
+            .statistics()
+            .bitmap_value_counts("id_btree", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(wrong, Error::InvalidInput { .. }));
+        assert!(wrong.to_string().contains("not a BITMAP"));
+    }
+
+    #[tokio::test]
+    async fn test_bitmap_value_counts_reads_part_shards() {
+        let test_dir = TempStrDir::default();
+        let dataset = write_status_dataset(&test_dir, false).await;
+        let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+        let index_dir = std::path::Path::new(test_dir.as_ref())
+            .join("_indices")
+            .join(uuid.to_string());
+        std::fs::rename(
+            index_dir.join("bitmap_page_lookup.lance"),
+            index_dir.join("part_0_bitmap_page_lookup.lance"),
+        )
+        .unwrap();
+
+        let dataset = Dataset::open(test_dir.as_ref()).await.unwrap();
+        let batch = dataset
+            .statistics()
+            .bitmap_value_counts("status_bitmap", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            counts_map(&batch).get(&(0, Some("CREATED".to_string()))),
+            Some(&2)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bitmap_value_counts_legacy_row_id_domain_fixture() {
+        let dir =
+            crate::utils::test::copy_test_data_to_tmp("v0.20.0/old_btree_bitmap_indices.lance")
+                .unwrap();
+        let dataset = Dataset::open(&dir.path_str()).await.unwrap();
+        let indices = dataset.load_indices().await.unwrap();
+        let bitmap = indices
+            .iter()
+            .find(|idx| {
+                idx.index_details
+                    .as_ref()
+                    .is_some_and(|details| details.type_url.ends_with("BitmapIndexDetails"))
+            })
+            .expect("legacy fixture should contain a bitmap index");
+        let batch = dataset
+            .statistics()
+            .bitmap_value_counts(&bitmap.name, None)
+            .await
+            .unwrap();
+        assert!(batch.num_rows() > 0);
+        let total: u64 = batch["count"]
+            .as_any()
+            .downcast_ref::<arrow_array::UInt64Array>()
+            .unwrap()
+            .values()
+            .iter()
+            .sum();
+        assert_eq!(total, dataset.count_rows(None).await.unwrap() as u64);
     }
 }

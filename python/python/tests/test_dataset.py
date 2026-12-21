@@ -13352,6 +13352,64 @@ def test_zone_statistics_multi_segment(tmp_path: Path):
     )
 
 
+@pytest.mark.parametrize("enable_stable_row_ids", [False, True])
+def test_bitmap_value_counts(tmp_path: Path, enable_stable_row_ids: bool):
+    table = pa.table(
+        {
+            "status": [
+                "CREATED",
+                "PAID",
+                "CREATED",
+                None,
+                "PAID",
+                "UNKNOWN",
+                "UNKNOWN",
+                "PAID",
+            ]
+        }
+    )
+    dataset = lance.write_dataset(
+        table,
+        tmp_path,
+        max_rows_per_file=4,
+        enable_stable_row_ids=enable_stable_row_ids,
+    )
+    dataset.create_scalar_index("status", index_type="BITMAP", name="status_bitmap")
+    dataset.create_scalar_index("status", index_type="BTREE", name="status_btree")
+
+    counts = dataset.stats.bitmap_value_counts("status_bitmap")
+    assert counts.column_names == ["fragment_id", "value", "count"]
+    rows = {
+        (row["fragment_id"], row["value"]): row["count"] for row in counts.to_pylist()
+    }
+    assert rows == {
+        (0, "CREATED"): 2,
+        (0, "PAID"): 1,
+        (0, None): 1,
+        (1, "PAID"): 2,
+        (1, "UNKNOWN"): 2,
+    }
+
+    filtered = dataset.stats.bitmap_value_counts("status_bitmap", fragment_ids=[1])
+    filtered_rows = {
+        (row["fragment_id"], row["value"]): row["count"] for row in filtered.to_pylist()
+    }
+    assert filtered_rows == {(1, "PAID"): 2, (1, "UNKNOWN"): 2}
+
+    dataset.delete("status = 'UNKNOWN'")
+    after_delete = dataset.stats.bitmap_value_counts("status_bitmap", fragment_ids=[1])
+    after_rows = {
+        (row["fragment_id"], row["value"]): row["count"]
+        for row in after_delete.to_pylist()
+    }
+    assert after_rows[(1, "UNKNOWN")] == 2
+
+    with pytest.raises(ValueError, match="not found"):
+        dataset.stats.bitmap_value_counts("missing")
+    with pytest.raises(ValueError, match="not a BITMAP"):
+        dataset.stats.bitmap_value_counts("status_btree")
+
+
 def test_stats(tmp_path: Path):
     table = pa.table({"x": [1, 2, 3, 4], "y": ["foo", "bar", "baz", "qux"]})
     dataset = lance.write_dataset(table, tmp_path)
