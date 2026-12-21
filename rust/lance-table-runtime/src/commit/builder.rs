@@ -31,8 +31,7 @@ use super::create::commit_new_dataset_with_publication;
 use super::detached::commit_detached_transaction;
 use super::retry::default_commit_retry_timeout;
 use super::transaction::{
-    ConcurrentVersion, check_versions_since_read, commit_attempt_budget,
-    ensure_prepared_on_published,
+    ConcurrentVersion, check_versions_since_read, commit_attempt_budget, validate_commit_input,
 };
 use super::{
     CommitArtifacts, CommitHooks, CommitIndexHook, CommitLifecycleHook, CommitTransactionOptions,
@@ -169,6 +168,7 @@ pub struct CommitBuilder<'a> {
     /// Whether the caller has opted in to committing a composite operation.
     allow_composite_operations: bool,
     expected_latest_version: Option<u64>,
+    branch_appends: Option<String>,
     pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
 }
 
@@ -208,6 +208,7 @@ impl<'a> CommitBuilder<'a> {
             inherited_field_ids: false,
             allow_composite_operations: false,
             expected_latest_version: None,
+            branch_appends: None,
             pending_data_uploads: None,
         }
     }
@@ -657,6 +658,16 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    pub(crate) fn with_branch_appends(mut self, version: u64, record: String) -> Result<Self> {
+        if self.detached || self.manifest_config.disable_transaction_file() {
+            return Err(Error::invalid_input(
+                "merge_appends requires an attached commit with transaction history",
+            ));
+        }
+        self.branch_appends = Some(record);
+        Ok(self.with_expected_latest_version(version))
+    }
+
     /// Use the supplied user index implementation during this commit.
     pub fn with_index_hook(mut self, hook: Arc<dyn CommitIndexHook>) -> Self {
         self.index_hook = Some(hook);
@@ -950,7 +961,7 @@ impl<'a> CommitBuilder<'a> {
                  transaction cannot have read version 0",
             ));
         }
-        ensure_prepared_on_published(&transaction)?;
+        validate_commit_input(&transaction)?;
         let hooks = CommitHooks {
             index: self.index_hook.as_deref(),
             lifecycle,
@@ -1239,6 +1250,7 @@ impl<'a> CommitBuilder<'a> {
                 .with_inserted_row_count(self.inserted_row_count)
                 .with_append_idempotency_key(append_idempotency_key);
                 options.publication = Some(publication);
+                options.branch_appends = self.branch_appends;
                 if let Some(version) = self.expected_latest_version {
                     options = options.with_expected_latest_version(version);
                 }
@@ -1376,7 +1388,7 @@ impl<'a> CommitBuilder<'a> {
         }
 
         for tx in &transactions {
-            ensure_prepared_on_published(tx)?;
+            validate_commit_input(tx)?;
         }
 
         // A keyed batch extends the keyed-append mechanism to the merged

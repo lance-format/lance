@@ -8161,17 +8161,30 @@ async fn merge_branch_appends_rejects_invalid_records_on_replay(#[case] value: &
     child.append(id_rows(1, 1), None).await.unwrap();
     let mut published = main.merge_appends(&child, 1, "batch").await.unwrap();
     let properties = HashMap::from([("lance.branch_appends".to_owned(), value.to_owned())]);
-    published
-        .append(
-            id_rows(2, 1),
-            Some(WriteParams {
-                transaction_properties: Some(Arc::new(properties)),
-                ..Default::default()
-            }),
-        )
+    // Ordinary writes reject the reserved key. Model an invalid record
+    // already present in storage and reopen it without the writer's cache.
+    published.append(id_rows(2, 1), None).await.unwrap();
+    let mut tx = published.read_transaction().await.unwrap().unwrap();
+    tx.transaction_properties = Some(Arc::new(properties));
+    let mut manifest = published.manifest().clone();
+    write_manifest_file_to_path(
+        &published.table_state.object_store,
+        &mut manifest,
+        None,
+        &published.manifest_location().path,
+        Some(
+            lance_table::format::pb::Transaction::try_from(&tx)
+                .unwrap()
+                .into(),
+        ),
+    )
+    .await
+    .unwrap();
+    let published = DatasetBuilder::from_uri(dir.path_str())
+        .with_session(Arc::new(crate::session::Session::default()))
+        .load()
         .await
         .unwrap();
-
     let err = published
         .merge_appends(&child, 1, "batch")
         .await
@@ -8209,7 +8222,7 @@ async fn merge_branch_appends_reads_cold_tips() {
     // transaction fits in a single tail read. Retry with a fresh session.
     for _ in 0..2 {
         let cold = DatasetBuilder::from_uri(&uri)
-            .with_session(Arc::new(Session::default()))
+            .with_session(Arc::new(crate::session::Session::default()))
             .with_block_size(64)
             .load()
             .await
@@ -8219,6 +8232,20 @@ async fn merge_branch_appends_reads_cold_tips() {
         assert_eq!(result.version_id(), 3);
         assert_eq!(result.count_rows(None).await.unwrap(), 3);
     }
+
+    // A warm retry must still prove that the external history exists.
+    let warm = main.merge_appends(&child, 1, "review").await.unwrap();
+    let path = child
+        .transactions_dir()
+        .join(child.manifest().transaction_file.as_deref().unwrap());
+    child.table_state.object_store.delete(&path).await.unwrap();
+    let err = warm.merge_appends(&child, 1, "review").await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("missing append history for checked version 2"),
+        "{err}"
+    );
+    assert_eq!(main.latest_version_id().await.unwrap(), 3);
 }
 
 #[tokio::test]
@@ -8276,6 +8303,21 @@ async fn merge_branch_appends_pins_range_and_retries_once() {
             "source_transaction": reviewed.read_transaction().await.unwrap().unwrap().uuid,
         })
     );
+    // Copying a real publication record cannot make an ordinary append
+    // stand in for the reviewed fragments.
+    let err = published
+        .clone()
+        .append(
+            id_rows(6, 1),
+            Some(WriteParams {
+                transaction_properties: Some(properties),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("lance.branch_appends"), "{err}");
+    assert_eq!(main.latest_version_id().await.unwrap(), 4);
     let batch = published
         .scan()
         .with_row_id()

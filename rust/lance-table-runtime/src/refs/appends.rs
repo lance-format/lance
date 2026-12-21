@@ -10,7 +10,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
 use lance_table::format::{DataFile, Fragment};
-use lance_table::transaction::{Operation, Transaction, TransactionBuilder};
+use lance_table::transaction::{Operation, Transaction};
 use serde::{Deserialize, Serialize};
 
 use super::{BranchIntent, Operation as Intent, standardize_branch};
@@ -19,7 +19,7 @@ use crate::fragment::write::generate_random_filename;
 use crate::{Table, TableView};
 
 // A key alone cannot distinguish a replay from a different reviewed range.
-const PUBLICATION: &str = "lance.branch_appends";
+pub const BRANCH_APPENDS: &str = "lance.branch_appends";
 
 #[derive(Serialize, Deserialize, PartialEq)]
 struct Publication {
@@ -42,7 +42,7 @@ impl Publication {
             || self.after >= self.through
         {
             return Err(Error::invalid_input(format!(
-                "invalid {PUBLICATION} identity or range at main version {version}"
+                "invalid {BRANCH_APPENDS} identity or range at main version {version}"
             )));
         }
         Ok(())
@@ -53,12 +53,12 @@ impl Publication {
         // the object directly to retain duplicate-field checks.
         if !raw.trim_start().starts_with('{') {
             return Err(Error::invalid_input(format!(
-                "expected a {PUBLICATION} object at main version {version}"
+                "expected a {BRANCH_APPENDS} object at main version {version}"
             )));
         }
         let record: Self = serde_json::from_str(raw).map_err(|err| {
             Error::invalid_input(format!(
-                "invalid {PUBLICATION} at main version {version}: {err}"
+                "invalid {BRANCH_APPENDS} at main version {version}: {err}"
             ))
         })?;
         record.validate(version)?;
@@ -99,13 +99,11 @@ impl CommitBuilder<'_> {
             else {
                 return Ok(table.clone());
             };
-            let properties = [(PUBLICATION.to_owned(), serde_json::to_string(&range)?)];
-            let (fragments, artifacts) = stage(target, source, selected).await?;
             let version = target.manifest.version;
-            let tx = TransactionBuilder::new(version, Operation::Append { fragments })
-                .transaction_properties(Some(Arc::new(properties.into())))
-                .build();
-            self.with_expected_latest_version(version)
+            let builder = self.with_branch_appends(version, serde_json::to_string(&range)?)?;
+            let (fragments, artifacts) = stage(target, source, selected).await?;
+            let tx = Transaction::new(version, Operation::Append { fragments }, None);
+            builder
                 .with_artifacts(artifacts)
                 .execute_with_publication(tx, Some(lifecycle), Some(&mut publication))
                 .await
@@ -263,7 +261,7 @@ async fn plan<'a>(
         let Some(raw) = tx
             .transaction_properties
             .as_ref()
-            .and_then(|p| p.get(PUBLICATION))
+            .and_then(|p| p.get(BRANCH_APPENDS))
         else {
             continue;
         };
