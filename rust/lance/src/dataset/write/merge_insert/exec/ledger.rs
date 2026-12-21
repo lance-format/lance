@@ -136,16 +136,7 @@ impl ControlColumnIndices {
             })?;
         let created_at = self
             .created_at
-            .map(|idx| {
-                batch
-                    .column(idx)
-                    .as_primitive_opt::<UInt64Type>()
-                    .ok_or_else(|| {
-                        DataFusionError::Internal(
-                            "Expected UInt64 created-at versions in merge insert input".to_string(),
-                        )
-                    })
-            })
+            .map(|idx| downcast_u64(batch, idx, ROW_CREATED_AT_VERSION))
             .transpose()?;
         Ok(ControlColumns {
             batch,
@@ -272,9 +263,9 @@ pub(super) struct MergeLedger {
     on: Vec<String>,
     dedupe: SourceDedupeBehavior,
     stable_row_ids: bool,
-    /// Target rows matched so far, by address or row id per `policy`. A
-    /// second match of the same target row means duplicate source keys.
-    matched_targets: RoaringTreemap,
+    /// Target rows updated or deleted so far, by address or row id per
+    /// `policy`. Only duplicate source keys reach the same target row twice.
+    affected_targets: RoaringTreemap,
     captured_row_ids: CapturedRowIds,
     inserted_keys: InsertedKeyTracker,
     inserted_rows_filter: Option<KeyExistenceFilterBuilder>,
@@ -296,7 +287,7 @@ impl MergeLedger {
             on,
             dedupe,
             stable_row_ids,
-            matched_targets: RoaringTreemap::new(),
+            affected_targets: RoaringTreemap::new(),
             captured_row_ids: CapturedRowIds::new(stable_row_ids),
             inserted_keys: InsertedKeyTracker::default(),
             inserted_rows_filter: None,
@@ -377,14 +368,14 @@ impl MergeLedger {
     /// unmatched targets yields each target row at most once.
     pub fn record_unmatched_deletes(&mut self, row_addrs: &UInt64Array) {
         debug_assert_eq!(self.policy, WriteNodePolicy::DeleteOnly);
-        self.matched_targets
+        self.affected_targets
             .extend(row_addrs.values().iter().copied());
         self.metrics.num_deleted_rows.add(row_addrs.len());
     }
 
     pub fn finish(self) -> LedgerOutcome {
         let removed_row_addrs = match self.policy {
-            WriteNodePolicy::RewriteRows | WriteNodePolicy::DeleteOnly => self.matched_targets,
+            WriteNodePolicy::RewriteRows | WriteNodePolicy::DeleteOnly => self.affected_targets,
             WriteNodePolicy::PatchColumns => RoaringTreemap::new(),
         };
         LedgerOutcome {
@@ -394,10 +385,15 @@ impl MergeLedger {
         }
     }
 
-    /// Records a match of `target` and returns whether it is the first. A
-    /// repeat match fails or is skipped per the dedupe behavior.
-    fn record_match(&mut self, target: u64, batch: &RecordBatch, row_idx: usize) -> DFResult<bool> {
-        if self.matched_targets.insert(target) {
+    /// Records that `target` is updated or deleted and returns whether this is
+    /// the first time. A repeat fails or is skipped per the dedupe behavior.
+    fn record_target(
+        &mut self,
+        target: u64,
+        batch: &RecordBatch,
+        row_idx: usize,
+    ) -> DFResult<bool> {
+        if self.affected_targets.insert(target) {
             return Ok(true);
         }
         match self.dedupe {
@@ -429,7 +425,7 @@ impl MergeLedger {
                     // also land here but never repeat, so only duplicate
                     // source keys trip the dedupe policy.
                     if columns.row_addr.is_valid(row_idx)
-                        && self.record_match(columns.row_addr.value(row_idx), batch, row_idx)?
+                        && self.record_target(columns.row_addr.value(row_idx), batch, row_idx)?
                     {
                         self.metrics.num_deleted_rows.add(1);
                     }
@@ -439,7 +435,7 @@ impl MergeLedger {
                     // never NULL. If one were, the created-at versions captured
                     // below would fall out of step with the row ids.
                     if columns.row_addr.is_valid(row_idx) {
-                        if !self.record_match(columns.row_addr.value(row_idx), batch, row_idx)? {
+                        if !self.record_target(columns.row_addr.value(row_idx), batch, row_idx)? {
                             continue;
                         }
                         if let Some(row_ids) = row_ids {
@@ -496,7 +492,7 @@ impl MergeLedger {
                                 .to_string(),
                         ));
                     }
-                    if !self.record_match(row_ids.value(row_idx), batch, row_idx)? {
+                    if !self.record_target(row_ids.value(row_idx), batch, row_idx)? {
                         continue;
                     }
                     self.metrics.num_updated_rows.add(1);
@@ -528,7 +524,7 @@ impl MergeLedger {
             // every delete is a source match.
             if columns.action(row_idx)? == Action::Delete
                 && columns.row_addr.is_valid(row_idx)
-                && self.record_match(columns.row_addr.value(row_idx), batch, row_idx)?
+                && self.record_target(columns.row_addr.value(row_idx), batch, row_idx)?
             {
                 self.metrics.num_deleted_rows.add(1);
             }
@@ -698,7 +694,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_only_records_unmatched_targets() {
+    fn delete_only_records_unaffected_targets() {
         let mut ledger = MergeLedger::delete_only(on(), SourceDedupeBehavior::Fail, metrics());
         ledger.record_unmatched_deletes(&UInt64Array::from(vec![30, 10]));
         ledger.record_unmatched_deletes(&UInt64Array::from(vec![20]));
