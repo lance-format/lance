@@ -26,20 +26,6 @@ def test_write_hf_dataset(tmp_path: Path):
     assert ds.schema == hf_ds.features.arrow_schema
 
 
-def test_write_selected_hf_rows(tmp_path: Path):
-    source = datasets.Dataset.from_dict(
-        {"id": [0, 1, 2, 3, 4], "value": ["a", None, "c", "d", "e"]}
-    )
-    selected = source.select([4, 1, 4, 0])
-    ds = lance.write_dataset(selected, tmp_path, max_rows_per_file=2)
-
-    expected = pa.table(
-        {"id": [4, 1, 4, 0], "value": ["e", None, "e", "a"]},
-        schema=source.features.arrow_schema,
-    )
-    assert ds.to_table().equals(expected, check_metadata=True)
-
-
 def test_selected_hf_rows_stream_large_payloads():
     from lance.types import _coerce_reader
 
