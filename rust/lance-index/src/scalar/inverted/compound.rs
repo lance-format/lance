@@ -4656,7 +4656,7 @@ struct OverflowedCompoundPartition {
 }
 
 fn collect_partition_with_documents<D, K>(
-    bulk_required_cost: Option<usize>,
+    bulk_plan: Option<(reqopt_bulk::Eligible, usize)>,
     documents: &D,
     leaves: Vec<LoadedLeaf>,
     plan: &CompoundScorerPlan,
@@ -4668,15 +4668,8 @@ where
     D: WandDocuments + Sync,
     K: Copy + Ord,
 {
-    if let Some(required_cost) = bulk_required_cost {
-        return reqopt_bulk::collect(
-            documents,
-            leaves,
-            required_cost,
-            metrics,
-            collector,
-            map_document,
-        );
+    if let Some(plan) = bulk_plan {
+        return reqopt_bulk::collect(documents, leaves, plan, metrics, collector, map_document);
     }
     let mut leaf_scorers = leaves
         .into_iter()
@@ -4755,14 +4748,14 @@ fn collect_single_partition(
             projection,
         } => {
             let documents = ModernWandDocuments::filtered(lengths.as_ref(), &visibility);
-            let bulk_required_cost = bulk
+            let bulk_plan = bulk
                 .filter(|_| visibility.is_all())
-                .and_then(|_| reqopt_bulk::eligible_required_cost(&leaves));
+                .and_then(|plan| plan.partition(&leaves));
             if let Some(projection) = projection {
                 let mut local_collector =
                     TopKCollector::with_competitive_score(limit, competitive_score);
                 let status = collect_partition_with_documents(
-                    bulk_required_cost,
+                    bulk_plan,
                     &documents,
                     leaves,
                     plan,
@@ -4792,7 +4785,7 @@ fn collect_single_partition(
                 let mut local_collector =
                     TopKCollector::retaining_score_floor(limit, competitive_score, max_buffered);
                 let status = collect_partition_with_documents(
-                    bulk_required_cost,
+                    bulk_plan,
                     &documents,
                     leaves,
                     plan,
