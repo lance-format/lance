@@ -373,3 +373,98 @@ async fn test_moved_rows_conflict_with_concurrent_column_patch() {
         "{result:?}"
     );
 }
+
+/// A `struct<a, b>` value, or a list of one such struct, per id, with the
+/// children in the order of `names`. `a` holds the id and `b` holds `100 * id`.
+fn nested_values(ids: &[i64], names: [&str; 2], in_list: bool) -> (Field, ArrayRef) {
+    let fields: arrow_schema::Fields = names
+        .iter()
+        .map(|name| Field::new(*name, DataType::Int64, true))
+        .collect();
+    let children = names
+        .iter()
+        .map(|name| {
+            let scale = if *name == "a" { 1 } else { 100 };
+            Arc::new(Int64Array::from_iter_values(
+                ids.iter().map(|id| id * scale),
+            )) as ArrayRef
+        })
+        .collect();
+    let mut array: ArrayRef = Arc::new(StructArray::new(fields, children, None));
+    if in_list {
+        let item = Arc::new(Field::new("item", array.data_type().clone(), true));
+        let offsets = arrow_buffer::OffsetBuffer::from_lengths(ids.iter().map(|_| 1));
+        array = Arc::new(arrow_array::ListArray::new(item, offsets, array, None));
+    }
+    (Field::new("info", array.data_type().clone(), true), array)
+}
+
+/// A source may order struct children differently from the table. Moving the
+/// matched rows must still store every child under its own name.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_moved_rows_keep_reordered_struct_children(#[values(false, true)] in_list: bool) {
+    let ids: Vec<i64> = (0..ROWS_PER_FRAGMENT).collect();
+    let (info_field, info) = nested_values(&ids, ["a", "b"], in_list);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("note", DataType::Utf8, true),
+        info_field,
+    ]));
+    let initial = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(ids.clone())),
+            Arc::new(StringArray::from_iter_values(
+                ids.iter().map(|id| format!("note{id}")),
+            )),
+            info,
+        ],
+    )
+    .unwrap();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new([Ok(initial)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["id"],
+        IndexType::BTree,
+        None,
+        &ScalarIndexParams::default(),
+        false,
+    )
+    .await
+    .unwrap();
+
+    // Row 3 receives the values of id 7, with `b` before `a`.
+    let (source_field, source_info) = nested_values(&[7], ["b", "a"], in_list);
+    let source_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, true),
+        source_field,
+    ]));
+    let batch = RecordBatch::try_new(
+        source_schema.clone(),
+        vec![Arc::new(Int64Array::from(vec![3])), source_info],
+    )
+    .unwrap();
+    let (merged, _) = merge_job(&Arc::new(ds), false, MergeInsertWriteMode::Auto)
+        .execute_reader(RecordBatchIterator::new([Ok(batch)], source_schema))
+        .await
+        .unwrap();
+    assert_eq!(update_mode(&merged).await, Some(UpdateMode::RewriteRows));
+
+    let row = merged
+        .scan()
+        .filter("id = 3")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(row.num_rows(), 1);
+    assert_eq!(row["note"].as_string::<i32>().value(0), "note3");
+    let (_, expected) = nested_values(&[7], ["a", "b"], in_list);
+    assert_eq!(&row["info"], &expected);
+}
