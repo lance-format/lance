@@ -13,7 +13,7 @@ use crate::expr::safe_coerce_scalar;
 use crate::logical_expr::{
     ColumnTypes, coerce_filter_type_to_boolean, get_as_string_scalar_opt, resolve_expr,
 };
-use crate::membership::simplify_membership_regions;
+use crate::membership::{preserve_membership_semantics, simplify_membership_regions};
 use crate::numeric_coercion::unwrap_widening_casts;
 use crate::signed_zero::{normalize_float_comparisons, rewrite_float_comparisons};
 use crate::sql::{parse_sql_expr, parse_sql_filter};
@@ -1553,6 +1553,11 @@ impl Planner {
         // Group compatible memberships before DataFusion shortens small IN lists
         // to equality/OR expressions and loses their set structure.
         let expr = simplify_membership_regions(expr, &|group| simplifier.simplify(group))?;
+        // DataFusion's rules for memberships left side by side lose NULLs and
+        // compare list items that are columns by name.
+        let expr = preserve_membership_semantics(expr, &df_schema, &|operand| {
+            simplifier.simplify(operand)
+        })?;
         let expr = simplifier.simplify(expr)?;
 
         // Again after simplify, which is what expands `BETWEEN` into two
@@ -1716,6 +1721,48 @@ mod tests {
             );
         }
         optimized
+    }
+
+    #[rstest]
+    #[case::disjoint_in("i IN (1,2) AND i IN (3,4)")]
+    #[case::disjoint_not_in("i NOT IN (1,2) OR i NOT IN (3,4)")]
+    #[case::excluded("i IN (1,2) AND i NOT IN (2,1,3)")]
+    #[case::excluded_reversed("i NOT IN (2,1,3) AND i IN (1,2)")]
+    #[case::overlapping("i IN (1,2,3) AND i IN (2,3,4)")]
+    #[case::three_lists("i IN (1,2) AND i IN (2,3) AND i IN (3,4)")]
+    #[case::constant_between("i IN (1,2) AND TRUE AND i IN (3,4)")]
+    #[case::constant_comparison("i IN (1,2) AND (1 = 1 AND i IN (3,4))")]
+    #[case::negated_region("NOT (i NOT IN (1,2) OR i IN (1,2,3))")]
+    #[case::string("s NOT IN ('a','b') OR s NOT IN ('c','d')")]
+    #[case::float("f NOT IN (1.0,2.0) OR f NOT IN (3.0,4.0)")]
+    #[case::computed("i + 1 IN (1,2) AND i + 1 IN (3,4)")]
+    #[case::null_item("s IN ('a',NULL) AND s IN ('a','b','c')")]
+    #[case::null_item_negated("s NOT IN ('a',NULL) OR s NOT IN ('a','b','c')")]
+    #[case::column_items("i IN (j,100) AND i IN (k,200)")]
+    #[case::column_items_excluded("i IN (j,100) AND i NOT IN (k,200)")]
+    #[case::column_items_negated("i NOT IN (j,100) OR i NOT IN (k,200)")]
+    fn test_adjacent_memberships_preserve_values(#[case] filter: &str) {
+        let batch = arrow_array::record_batch!(
+            ("i", Int64, [Some(1), Some(2), Some(3), Some(9), None]),
+            ("j", Int64, [Some(1), Some(7), Some(3), None, Some(1)]),
+            ("k", Int64, [Some(1), Some(2), Some(8), Some(9), None]),
+            (
+                "s",
+                Utf8,
+                [Some("a"), Some("c"), Some("z"), Some("b"), None]
+            ),
+            (
+                "f",
+                Float64,
+                [Some(1.0), Some(3.0), Some(9.0), Some(2.0), None]
+            )
+        )
+        .unwrap();
+        let planner = Planner::new(batch.schema());
+        let expr = planner.parse_filter(filter).unwrap();
+        for original in [expr.clone(), !expr.clone(), expr.is_null()] {
+            assert_optimization_preserves_values(&planner, &batch, original);
+        }
     }
 
     #[rstest]

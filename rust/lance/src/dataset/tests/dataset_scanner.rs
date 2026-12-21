@@ -195,6 +195,59 @@ async fn test_partial_projection_with_filter_on_same_column(
     assert_eq!(result, expected, "{filter}");
 }
 
+#[rstest]
+#[case::disjoint_lists("x NOT IN (1, 2) OR x NOT IN (3, 4)", vec![1, 2, 3])]
+#[case::negated_disjoint_lists("NOT (x IN (1, 2) AND x IN (3, 4))", vec![1, 2, 3])]
+#[case::column_items("x IN (y, 100) AND x IN (z, 200)", vec![1])]
+#[tokio::test]
+async fn test_filter_and_delete_with_two_in_lists(
+    #[case] filter: &str,
+    #[case] matching: Vec<i32>,
+    #[values(false, true)] indexed: bool,
+) {
+    // SQL leaves the row whose `x` is NULL out of every filter.
+    let batch = record_batch!(
+        ("id", Int32, [1, 2, 3, 4]),
+        ("x", Int32, [Some(1), Some(3), Some(5), None]),
+        ("y", Int32, [1, 3, 9, 9]),
+        ("z", Int32, [1, 9, 5, 9])
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    if indexed {
+        dataset
+            .create_index(
+                &["x"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+
+    let mut scan = dataset.scan();
+    scan.filter(filter).unwrap();
+    let result = scan.try_into_batch().await.unwrap();
+    let ids = result["id"].as_primitive::<Int32Type>().values().to_vec();
+    assert_eq!(ids, matching);
+
+    dataset.delete(filter).await.unwrap();
+    let kept = dataset.scan().try_into_batch().await.unwrap();
+    let ids = kept["id"].as_primitive::<Int32Type>().values().to_vec();
+    let expected = (1..=4)
+        .filter(|id| !matching.contains(id))
+        .collect::<Vec<_>>();
+    assert_eq!(ids, expected);
+}
+
 /// A scan reports the most bytes its plan held reserved in DataFusion's memory
 /// pool, to its stats callback and in its `lance::execution` event: a sort
 /// reserves memory there, a plain scan reserves nothing.
