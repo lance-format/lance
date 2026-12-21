@@ -1097,15 +1097,29 @@ async fn merge_scalar_indices<'a>(
         }
     }
 
+    let mut learned_json_reference = None;
     let json_requires_rebuild = if index_type == IndexType::Scalar {
         let reference = selected_old_indices
             .first()
             .copied()
             .unwrap_or(old_indices[old_indices.len() - 1]);
+        let learned = super::scalar::json::reference_with_learned_type(
+            dataset.as_ref(),
+            field_path,
+            reference,
+            old_indices,
+        )
+        .await?;
+        if learned.uuid != reference.uuid {
+            learned_json_reference = Some(learned);
+        }
         let index = dataset
-            .open_scalar_index_for_maintenance(field_path, &reference.uuid, &NoOpMetricsCollector)
+            .open_scalar_index_for_maintenance(field_path, &learned.uuid, &NoOpMetricsCollector)
             .await?;
-        index.as_any().is::<json::JsonIndex>() && index.is_all_null().await?
+        index
+            .as_any()
+            .downcast_ref::<json::JsonIndex>()
+            .is_some_and(json::JsonIndex::needs_type_inference)
     } else {
         false
     };
@@ -1149,9 +1163,8 @@ async fn merge_scalar_indices<'a>(
 
     // For the delta case (`selected` empty) the reference is purely
     // for reading params; fall back to the last old index then.
-    let reference_idx = selected_old_indices
-        .first()
-        .copied()
+    let reference_idx = learned_json_reference
+        .or_else(|| selected_old_indices.first().copied())
         .unwrap_or(old_indices[old_indices.len() - 1]);
 
     // A list-element index whose key fields were dropped or changed type is no
@@ -6331,6 +6344,242 @@ mod tests {
             .optimize_indices(&OptimizeOptions::default().num_indices_to_merge(Some(usize::MAX)))
             .await
             .unwrap();
+    }
+
+    #[rstest]
+    #[case::int64(r#"{"x":1}"#, JsonTargetDataType::Int64, "json_get_int(doc, 'x') = 1")]
+    #[case::utf8(
+        r#"{"x":"value"}"#,
+        JsonTargetDataType::Utf8,
+        "json_get_string(doc, 'x') = 'value'"
+    )]
+    #[tokio::test]
+    #[serial_test::serial(LANCE_DF_SPILL_POOL)]
+    async fn test_json_append_after_typed_null_delta(
+        #[case] doc: &str,
+        #[case] target_type: JsonTargetDataType,
+        #[case] predicate: &str,
+        #[values("btree", "bitmap", "zonemap", "bloomfilter")] target: &str,
+    ) {
+        let (schema, _) = json_btree_schema_and_batch(0..0);
+        let make_batch = |id, doc: &str| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(vec![id])),
+                    Arc::new(StringArray::from(vec![doc])),
+                ],
+            )
+            .unwrap()
+        };
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(make_batch(0, doc))], schema.clone()),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index_builder(&["doc"], IndexType::Scalar, &json_wrapped_params(target))
+            .name("doc_idx".into())
+            .await
+            .unwrap();
+
+        // Repeated sparse deltas must not turn append maintenance into a scan
+        // of the growing history, even when a null-only delta is the reference.
+        for (offset, value) in ["{}", doc, "{}", doc].into_iter().enumerate() {
+            dataset
+                .append(
+                    RecordBatchIterator::new(
+                        [Ok(make_batch(offset as i32 + 1, value))],
+                        schema.clone(),
+                    ),
+                    None,
+                )
+                .await
+                .unwrap();
+            let old_files = indexed_data_files(&dataset, "doc_idx").await;
+            dataset
+                .optimize_indices(&OptimizeOptions::append())
+                .await
+                .unwrap();
+            let reads = dataset
+                .table_state
+                .object_store
+                .io_stats_incremental()
+                .requests
+                .into_iter()
+                .filter(|request| {
+                    old_files
+                        .iter()
+                        .any(|file| request.path.as_ref().ends_with(file.as_str()))
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                reads.is_empty(),
+                "append maintenance reread old JSON data for {target}: {reads:?}"
+            );
+
+            let segments = dataset.load_indices_by_name("doc_idx").await.unwrap();
+            assert_eq!(segments.len(), offset + 2);
+            for segment in segments {
+                let details = JsonIndexDetails::decode(
+                    segment.index_details.as_ref().unwrap().value.as_slice(),
+                )
+                .unwrap();
+                assert_eq!(details.target_data_type, target_type as i32);
+            }
+        }
+        let mut scan = dataset.scan();
+        scan.filter(predicate).unwrap();
+        assert!(
+            scan.explain_plan(false)
+                .await
+                .unwrap()
+                .contains("ScalarIndex")
+        );
+        assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), 3);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    #[serial_test::serial(LANCE_DF_SPILL_POOL)]
+    async fn test_json_infers_type_with_deleted_zone_gaps(
+        #[values("zonemap", "bloomfilter")] target: &str,
+    ) {
+        let (schema, _) = json_btree_schema_and_batch(0..0);
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2])),
+                Arc::new(StringArray::from(vec![
+                    "{}",
+                    r#"{"x":"deleted"}"#,
+                    r#"{"x":null}"#,
+                ])),
+            ],
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema.clone()),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        dataset.delete("id = 1").await.unwrap();
+        dataset
+            .create_index_builder(&["doc"], IndexType::Scalar, &json_wrapped_params(target))
+            .name("doc_idx".into())
+            .await
+            .unwrap();
+        let (_, batch) = json_btree_schema_and_batch(3..4);
+        dataset
+            .append(RecordBatchIterator::new([Ok(batch)], schema), None)
+            .await
+            .unwrap();
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+
+        let segments = dataset.load_indices_by_name("doc_idx").await.unwrap();
+        assert_eq!(segments.len(), 1);
+        let details =
+            JsonIndexDetails::decode(segments[0].index_details.as_ref().unwrap().value.as_slice())
+                .unwrap();
+        assert_eq!(details.target_data_type, JsonTargetDataType::Int64 as i32);
+        for (predicate, expected) in [
+            ("json_get_int(doc, 'x') = 3", 1),
+            ("json_get_int(doc, 'x') IS NULL", 2),
+        ] {
+            let mut scan = dataset.scan();
+            scan.filter(predicate).unwrap();
+            let plan = scan.explain_plan(false).await.unwrap();
+            assert!(plan.contains("ScalarIndex"), "{plan}");
+            assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), expected);
+        }
+    }
+
+    #[rstest]
+    #[case::task_bound(OptimizeOptions::append().max_rows_per_task(Some(1)))]
+    #[case::segment_bound(OptimizeOptions::append().max_rows_per_segment(Some(1)))]
+    #[tokio::test]
+    #[serial_test::serial(LANCE_DF_SPILL_POOL)]
+    async fn test_json_split_after_typed_null_delta(
+        #[case] mut options: OptimizeOptions,
+        #[values(false, true)] is_named: bool,
+        #[values(
+            (r#"{"x":1}"#, "json_get_int(doc, 'x')"),
+            (r#"{"x":"value"}"#, "json_get_string(doc, 'x')")
+        )]
+        value: (&str, &str),
+    ) {
+        let (doc, accessor) = value;
+        let (schema, _) = json_btree_schema_and_batch(0..0);
+        let make_batch = |id, doc: &str| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(vec![id])),
+                    Arc::new(StringArray::from(vec![doc])),
+                ],
+            )
+            .unwrap()
+        };
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(make_batch(0, doc))], schema.clone()),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index_builder(&["doc"], IndexType::Scalar, &json_wrapped_params("btree"))
+            .name("doc_idx".into())
+            .await
+            .unwrap();
+        dataset
+            .append(
+                RecordBatchIterator::new([Ok(make_batch(1, "{}"))], schema.clone()),
+                None,
+            )
+            .await
+            .unwrap();
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        assert_eq!(
+            dataset.load_indices_by_name("doc_idx").await.unwrap().len(),
+            2
+        );
+        dataset
+            .append(
+                RecordBatchIterator::new([Ok(make_batch(2, doc))], schema.clone()),
+                None,
+            )
+            .await
+            .unwrap();
+        if is_named {
+            options.index_names = Some(vec!["doc_idx".into()]);
+        }
+        dataset.optimize_indices(&options).await.unwrap();
+
+        let stats: serde_json::Value =
+            serde_json::from_str(&dataset.index_statistics("doc_idx").await.unwrap()).unwrap();
+        assert_eq!(stats["num_unindexed_rows"], 0, "{stats}");
+        for (predicate, expected) in [
+            (format!("id = 2 AND {accessor} IS NOT NULL"), 1),
+            (format!("{accessor} IS NOT NULL"), 2),
+            (format!("{accessor} IS NULL"), 1),
+        ] {
+            let mut scan = dataset.scan();
+            scan.filter(&predicate).unwrap();
+            let plan = scan.explain_plan(false).await.unwrap();
+            assert!(plan.contains("ScalarIndex"), "{plan}");
+            assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), expected);
+        }
     }
 
     /// A JSON-wrapped BITMAP must keep working without stable row ids, where a

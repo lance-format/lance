@@ -11404,12 +11404,20 @@ async fn test_load_scalar_segment_params(#[case] index_type: &str, #[case] zone_
     assert_eq!(result["value"].null_count(), 2);
 }
 
+#[rstest]
+#[case::int64([r#"{"val": 1}"#, r#"{"val": 2}"#], DataType::Int64, "json_get_int")]
+#[case::float64([r#"{"val": 1.5}"#, r#"{"val": 2.5}"#], DataType::Float64, "json_get_float")]
+#[case::boolean([r#"{"val": true}"#, r#"{"val": false}"#], DataType::Boolean, "json_get_bool")]
 #[tokio::test]
-async fn test_load_scalar_segment_params_json_rebuild_preserves_type() {
+async fn test_load_scalar_segment_params_json_rebuild_preserves_type(
+    #[case] docs: [&str; 2],
+    #[case] target_type: DataType,
+    #[case] accessor: &str,
+) {
     let test_uri = TempStrDir::default();
     let batch = json_batch(vec![
-        r#"{"val": 1}"#,
-        r#"{"val": 2}"#,
+        docs[0],
+        docs[1],
         r#"{"val": null}"#,
         r#"{"other": 3}"#,
         r#"{"val": null}"#,
@@ -11460,12 +11468,15 @@ async fn test_load_scalar_segment_params_json_rebuild_preserves_type() {
         serde_json::from_str(recovered.params.as_deref().unwrap()).unwrap();
     assert_eq!(recovered_json["path"], "val");
     assert_eq!(recovered_json["target_index_type"], "btree");
-    assert_eq!(recovered_json["target_data_type"], "Int64");
+    assert_eq!(
+        recovered_json["target_data_type"],
+        format!("{target_type:?}")
+    );
     let recovered_target: BTreeParameters =
         serde_json::from_str(recovered_json["target_index_parameters"].as_str().unwrap()).unwrap();
     assert_eq!(recovered_target.zone_size, Some(2));
 
-    // These fragments have no non-null path values from which to infer Int64.
+    // These fragments have no non-null path values from which to recover the learned type.
     dataset
         .create_index_builder(&["json"], IndexType::Scalar, &recovered)
         .name("json_idx".to_string())
@@ -11492,12 +11503,12 @@ async fn test_load_scalar_segment_params_json_rebuild_preserves_type() {
         .open_scalar_index("json", &segments[0].uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
-    assert_eq!(opened.training_data_type(), Some(DataType::Int64));
+    assert_eq!(opened.training_data_type(), Some(target_type));
 
-    let predicate = "json_get_int(json, 'val') IS NULL";
+    let predicate = format!("{accessor}(json, 'val') IS NULL");
     let result = dataset
         .scan()
-        .filter(predicate)
+        .filter(&predicate)
         .unwrap()
         .try_into_batch()
         .await
@@ -11505,7 +11516,7 @@ async fn test_load_scalar_segment_params_json_rebuild_preserves_type() {
     let mut baseline = dataset.scan();
     baseline.use_scalar_index(false);
     let baseline = baseline
-        .filter(predicate)
+        .filter(&predicate)
         .unwrap()
         .try_into_batch()
         .await

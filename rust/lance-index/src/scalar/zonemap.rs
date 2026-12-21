@@ -1394,11 +1394,7 @@ impl ScalarIndex for ZoneMapIndex {
     }
 
     async fn is_all_null(&self) -> Result<bool> {
-        Ok(self
-            .soa
-            .zone_bounds()
-            .zip(self.soa.null_counts())
-            .all(|(bound, &null_count)| bound.length as u64 == u64::from(null_count)))
+        Ok(self.soa.is_all_null())
     }
 
     /// Single-segment `[min, max]` folded from this index's zones; see

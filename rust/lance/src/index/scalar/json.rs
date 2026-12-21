@@ -16,7 +16,41 @@ use prost::Message;
 
 use super::segment_merge::{SegmentMerge, empty_value_row_addr_stream};
 use crate::index::frag_reuse::{OpenPurpose, StagedRemappingPlans};
+use crate::index::loading::DatasetIndexInternalExt;
 use crate::{Dataset, Error, Result};
+
+/// Prefer a learned type over a null-only Utf8 delta that looks like a fallback.
+pub(in crate::index) async fn reference_with_learned_type<'a>(
+    dataset: &Dataset,
+    field_path: &str,
+    preferred: &'a IndexMetadata,
+    segments: &[&'a IndexMetadata],
+) -> Result<&'a IndexMetadata> {
+    if !preferred.index_details.as_ref().is_some_and(|details| {
+        IndexDetailsType::from_url(&details.type_url) == Some(IndexDetailsType::Json)
+    }) {
+        return Ok(preferred);
+    }
+    for candidate in std::iter::once(preferred).chain(
+        segments
+            .iter()
+            .rev()
+            .copied()
+            .filter(|segment| segment.uuid != preferred.uuid),
+    ) {
+        let index = dataset
+            .open_scalar_index_for_maintenance(field_path, &candidate.uuid, &NoOpMetricsCollector)
+            .await?;
+        if index
+            .as_any()
+            .downcast_ref::<JsonIndex>()
+            .is_some_and(|index| !index.needs_type_inference())
+        {
+            return Ok(candidate);
+        }
+    }
+    Ok(preferred)
+}
 
 /// Only targets with an incremental N:1 merge participate in the split plan.
 pub(in crate::index) fn merge_target_type(details: &prost_types::Any) -> Option<IndexType> {

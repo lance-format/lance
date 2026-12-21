@@ -174,7 +174,7 @@ pub struct JsonIndex {
     /// `Unspecified` for an index built before the field existed.
     recorded_target_data_type: i32,
     target_plugin_name: Option<String>,
-    /// The target contains no values whose type would constrain a rebuild.
+    /// The target contains no non-null values.
     is_target_all_null: bool,
 }
 
@@ -199,6 +199,25 @@ impl JsonIndex {
         self
     }
 
+    /// Whether maintenance must infer a type for an empty or all-null target.
+    ///
+    /// Utf8 is the fallback when training sees no values. Numeric and boolean
+    /// types were learned earlier and remain usable for null-only segments.
+    ///
+    /// ```
+    /// # use lance_index::scalar::json::JsonIndex;
+    /// fn needs_source_values(index: &JsonIndex) -> bool {
+    ///     index.needs_type_inference()
+    /// }
+    /// ```
+    pub fn needs_type_inference(&self) -> bool {
+        self.is_target_all_null
+            && matches!(
+                JsonTargetDataType::try_from(self.target_data_type_to_record()),
+                Ok(JsonTargetDataType::Unspecified | JsonTargetDataType::Utf8)
+            )
+    }
+
     /// The raw `JsonTargetDataType` to write into details this index produces.
     ///
     /// Prefers what the details already recorded, so a variant this build does
@@ -220,9 +239,9 @@ impl JsonIndex {
             .unwrap_or(crate::pb::JsonTargetDataType::Unspecified as i32)
     }
 
-    /// The type the target index was trained on, or `None` when the target
-    /// contains no non-null values or its type cannot be recovered. In either
-    /// case a rebuild has to infer the type from the data again.
+    /// The type the target index was trained on, or `None` when an all-null
+    /// target has the fallback Utf8 type or its type cannot be recovered. In
+    /// either case a rebuild has to infer the type from the data again.
     ///
     /// Prefers the value the details recorded. Indices built before that field
     /// existed record `Unspecified`, and so does a value this build does not
@@ -233,7 +252,7 @@ impl JsonIndex {
     /// here, because a rebuild driven by the result must not silently use the
     /// wrong type.
     fn resolve_target_data_type(&self) -> Result<Option<JsonIndexTargetType>> {
-        if self.is_target_all_null {
+        if self.needs_type_inference() {
             return Ok(None);
         }
         if let Some(recorded) = JsonIndexTargetType::from_pb(self.recorded_target_data_type) {
@@ -493,7 +512,7 @@ impl ScalarIndex for JsonIndex {
         UpdateCriteria {
             // Retrain the target instead of merging new keys into its fallback
             // schema. Rescanning also preserves the old rows' null entries.
-            requires_old_data: target_criteria.requires_old_data || self.is_target_all_null,
+            requires_old_data: target_criteria.requires_old_data || self.needs_type_inference(),
             data_criteria: json_scan_criteria(&target_criteria.data_criteria),
         }
     }
@@ -2123,11 +2142,12 @@ impl ScalarIndexPlugin for JsonIndexPlugin {
         let target_plugin_name = target_plugin.name().to_string();
         let mut index = JsonIndex::new(target_index, json_details.path)
             .with_target_data_type(json_details.target_data_type);
-        // Unknown recorded types must survive maintenance unchanged. Only a
-        // supported scalar type (or legacy unspecified type) can be inferred again.
-        if let Ok(target_type) = JsonTargetDataType::try_from(json_details.target_data_type)
-            && target_type != JsonTargetDataType::LargeBinary
-        {
+        // Only fallback or unrecoverable types need all-null detection. Learned
+        // types, including unknown future variants, survive maintenance unchanged.
+        if matches!(
+            JsonTargetDataType::try_from(index.target_data_type_to_record()),
+            Ok(JsonTargetDataType::Unspecified | JsonTargetDataType::Utf8)
+        ) {
             index.is_target_all_null = index.target_index.is_all_null().await?;
         }
         index.target_plugin_name = Some(target_plugin_name);

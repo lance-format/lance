@@ -807,7 +807,7 @@ impl ScalarIndex for BloomFilterIndex {
         let Some(null_rows) = null_rows else {
             return Ok(false);
         };
-        Ok(bounds.iter().all(|bound| {
+        let all_null = bounds.iter().all(|bound| {
             if bound.length == 0 {
                 return true;
             }
@@ -829,7 +829,19 @@ impl ScalarIndex for BloomFilterIndex {
                 }
                 None => false,
             }
-        }))
+        });
+        if all_null {
+            return Ok(true);
+        }
+        // Bounds include gaps from deletions made before training. An empty
+        // filter proves no non-null keys were inserted, regardless of the span.
+        if let Some(lazy) = &self.lazy {
+            return lazy.has_no_values().await;
+        }
+        Ok(self
+            .zones
+            .iter()
+            .all(|zone| zone.bloom_filter.to_bytes().iter().all(|&byte| byte == 0)))
     }
 }
 
