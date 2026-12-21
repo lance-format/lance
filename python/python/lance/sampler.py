@@ -160,8 +160,9 @@ def _filtered_efficient_sample(
     limit = defaults.get("limit")
     total_records = len(dataset)
     # len(dataset) counts live rows, not physical rows in a deletion scan.
-    if not defaults.get("include_deleted_rows"):
-        total_records = max(0, total_records - offset)
+    if defaults.get("include_deleted_rows") and hasattr(dataset, "_ds"):
+        total_records += dataset._ds.count_deleted_rows()
+    total_records = max(0, total_records - offset)
     if limit is not None:
         if limit < 0:
             raise ValueError("Limit must be non-negative")
