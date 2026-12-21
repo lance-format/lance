@@ -382,17 +382,46 @@
 </span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a><span class="n">stats</span> <span class="o">=</span> <span class="n">dataset</span><span class="o">.</span><span class="n">stats</span><span class="o">.</span><span class="n">index_stats</span><span class="p">(</span><span class="s2">"text_idx"</span><span class="p">)</span>
 </span><span id="__span-3-5"><a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a><span class="nb">print</span><span class="p">(</span><span class="n">stats</span><span class="p">[</span><span class="s2">"num_indexed_rows"</span><span class="p">],</span> <span class="n">stats</span><span class="p">[</span><span class="s2">"num_unindexed_rows"</span><span class="p">])</span>
 </span></code></pre></div>
+<p><code>index_stats</code> also returns a <code>segment_formats</code> list with one entry per segment, in the same order as <code>segments</code>:</p>
+<table>
+<thead>
+<tr>
+<th>Key</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>uuid</code></td>
+<td>The UUID of the segment.</td>
+</tr>
+<tr>
+<td><code>results_are_row_addrs</code></td>
+<td><code>True</code> if the segment stores row addresses (<code>(fragment_id &lt;&lt; 32) \| offset</code>) rather than stable row IDs. It is only meaningful on a dataset with stable row IDs. Without stable row IDs a row ID is a row address, yet the value is <code>False</code> for every segment, so do not read <code>False</code> there as "stores stable row IDs".</td>
+</tr>
+<tr>
+<td><code>minor_version</code>, <code>current_minor_version</code>, <code>behind</code></td>
+<td>The minor version of the layout the segment was written in, the minor version its index type writes now, and whether the segment is behind. Only a dataset that tracks minor versions (see <code>start_tracking_index_minor_versions()</code>) has segments behind; <code>optimize_indices(max_rows_to_upgrade=...)</code> rebuilds them within a row budget.</td>
+</tr>
+</tbody>
+</table>
+<p>On a dataset with stable row IDs, <a href="../compaction/">deferred compaction</a> requires every index to store row addresses. Before running <code>compact_files(defer_index_remap=True)</code>, check that every segment of every index does:</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="k">for</span> <span class="n">index</span> <span class="ow">in</span> <span class="n">dataset</span><span class="o">.</span><span class="n">describe_indices</span><span class="p">():</span>
+</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>    <span class="n">stats</span> <span class="o">=</span> <span class="n">dataset</span><span class="o">.</span><span class="n">stats</span><span class="o">.</span><span class="n">index_stats</span><span class="p">(</span><span class="n">index</span><span class="o">.</span><span class="n">name</span><span class="p">)</span>
+</span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>    <span class="k">if</span> <span class="ow">not</span> <span class="nb">all</span><span class="p">(</span><span class="n">s</span><span class="p">[</span><span class="s2">"results_are_row_addrs"</span><span class="p">]</span> <span class="k">for</span> <span class="n">s</span> <span class="ow">in</span> <span class="n">stats</span><span class="p">[</span><span class="s2">"segment_formats"</span><span class="p">]):</span>
+</span><span id="__span-4-4"><a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a>        <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">index</span><span class="o">.</span><span class="n">name</span><span class="si">}</span><span class="s2"> does not store row addresses"</span><span class="p">)</span>
+</span></code></pre></div>
 <p>To verify that a query uses a scalar index, inspect the execution plan. Scalar-index acceleration appears as <code>ScalarIndexQuery</code> or <code>MaterializeIndex</code>:</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="nb">print</span><span class="p">(</span><span class="n">dataset</span><span class="o">.</span><span class="n">scanner</span><span class="p">(</span><span class="nb">filter</span><span class="o">=</span><span class="s2">"id &gt;= 100"</span><span class="p">)</span><span class="o">.</span><span class="n">explain_plan</span><span class="p">())</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="nb">print</span><span class="p">(</span><span class="n">dataset</span><span class="o">.</span><span class="n">scanner</span><span class="p">(</span><span class="nb">filter</span><span class="o">=</span><span class="s2">"id &gt;= 100"</span><span class="p">)</span><span class="o">.</span><span class="n">explain_plan</span><span class="p">())</span>
 </span></code></pre></div>
 <h3 id="maintain-indexes-after-appends">Maintain Indexes after Appends<a class="headerlink" href="#maintain-indexes-after-appends" title="Permanent link">&para;</a></h3>
 <p>Appending data does not automatically add it to existing indexes. By default, searches combine indexed results with unindexed scans, so newly appended rows remain visible. As unindexed data grows, latency can increase.</p>
 <p>Call <code>optimize_indices()</code> periodically to index new data. This does not retrain vector models by default:</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="n">dataset</span><span class="o">.</span><span class="n">insert</span><span class="p">(</span><span class="n">new_rows</span><span class="p">)</span>
-</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="n">dataset</span><span class="o">.</span><span class="n">optimize</span><span class="o">.</span><span class="n">optimize_indices</span><span class="p">(</span><span class="n">index_names</span><span class="o">=</span><span class="p">[</span><span class="s2">"text_idx"</span><span class="p">,</span> <span class="s2">"vector_idx"</span><span class="p">])</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="n">dataset</span><span class="o">.</span><span class="n">insert</span><span class="p">(</span><span class="n">new_rows</span><span class="p">)</span>
+</span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="n">dataset</span><span class="o">.</span><span class="n">optimize</span><span class="o">.</span><span class="n">optimize_indices</span><span class="p">(</span><span class="n">index_names</span><span class="o">=</span><span class="p">[</span><span class="s2">"text_idx"</span><span class="p">,</span> <span class="s2">"vector_idx"</span><span class="p">])</span>
 </span></code></pre></div>
 <p>Omit <code>index_names</code> to optimize all indexes. For vector indexes, use <code>retrain=True</code> when the data distribution has changed enough that existing IVF centroids or quantizer models no longer provide good recall:</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="n">dataset</span><span class="o">.</span><span class="n">optimize</span><span class="o">.</span><span class="n">optimize_indices</span><span class="p">(</span><span class="n">index_names</span><span class="o">=</span><span class="p">[</span><span class="s2">"vector_idx"</span><span class="p">],</span> <span class="n">retrain</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="n">dataset</span><span class="o">.</span><span class="n">optimize</span><span class="o">.</span><span class="n">optimize_indices</span><span class="p">(</span><span class="n">index_names</span><span class="o">=</span><span class="p">[</span><span class="s2">"vector_idx"</span><span class="p">],</span> <span class="n">retrain</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
 </span></code></pre></div>
 <p>Retraining rebuilds the selected indexes and can be expensive. See <a href="../vector_search/#index-maintenance">Index Maintenance</a> for the vector-specific tradeoff.</p>
 <p><code>fast_search=True</code> limits searches to indexed coverage and can skip recently appended unindexed data. Use it only when lower latency is more important than seeing every newly appended row.</p>
@@ -424,7 +453,7 @@
 <p>See <a href="../read_and_write/#table-maintenance">Table Maintenance</a>, <a href="../compaction/">Compaction Algorithm</a>, and <a href="../performance/">Performance Guide</a> for compaction, remapping, memory, and cache details.</p>
 <h3 id="drop-or-replace-an-index">Drop or Replace an Index<a class="headerlink" href="#drop-or-replace-an-index" title="Permanent link">&para;</a></h3>
 <p>Drop an index by name:</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="n">dataset</span><span class="o">.</span><span class="n">drop_index</span><span class="p">(</span><span class="s2">"id_idx"</span><span class="p">)</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="n">dataset</span><span class="o">.</span><span class="n">drop_index</span><span class="p">(</span><span class="s2">"id_idx"</span><span class="p">)</span>
 </span></code></pre></div>
 <p>To change tokenizer settings, index type, distance metric, or training parameters, create the index again with <code>replace=True</code> and the same name. For scalar indexes, <code>replace=True</code> is the default; for vector indexes, pass it explicitly.</p>
       </article>
