@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use arrow_array::{Int32Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
+use lance_core::Error;
 use rstest::rstest;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -1015,7 +1016,7 @@ async fn test_writer_teardown_cancels_blob_pack(#[case] drop_writer: bool) {
         ],
     )
     .unwrap();
-    let _ = writer.put_no_wait(vec![batch]).await.unwrap();
+    let (_, watcher) = writer.put_no_wait(vec![batch]).await.unwrap();
 
     // Wait until Stage 1 is actively suspended inside the `.blob` sidecar PUT.
     tokio::time::timeout(Duration::from_secs(5), entered_blob_put)
@@ -1024,10 +1025,19 @@ async fn test_writer_teardown_cancels_blob_pack(#[case] drop_writer: bool) {
         .unwrap();
 
     if drop_writer {
+        let mut watcher = watcher.unwrap();
+        let mut wait = std::pin::pin!(watcher.wait());
+        assert!(futures::poll!(&mut wait).is_pending());
         drop(writer);
         tokio::time::timeout(Duration::from_secs(5), release_blob_put.closed())
             .await
             .expect("dropping the writer must cancel a blocked Blob v2 upload");
+        let error = tokio::time::timeout(Duration::from_secs(1), wait)
+            .await
+            .expect("dropping the writer must wake the durability watcher")
+            .expect_err("the blocked write never became durable");
+        assert!(matches!(error, Error::IO { .. }));
+        assert!(error.to_string().contains("ShardWriter stopped"), "{error}");
     } else {
         tokio::time::timeout(Duration::from_secs(5), writer.abort())
             .await

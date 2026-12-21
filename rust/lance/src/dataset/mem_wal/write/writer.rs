@@ -1082,6 +1082,13 @@ pub struct ShardWriter {
     mode: WriterMode,
 }
 
+impl Drop for ShardWriter {
+    fn drop(&mut self) {
+        // Watchers can outlive the writer and keep the notification channel open.
+        self.wal_flusher.cursors().stop();
+    }
+}
+
 impl ShardWriter {
     /// Open or create a ShardWriter.
     ///
