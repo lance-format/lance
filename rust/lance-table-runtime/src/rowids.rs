@@ -32,7 +32,7 @@ use crate::fragment::FragmentReadContext;
 use crate::io::deletion::read_table_deletion_file;
 
 #[doc(hidden)]
-pub use capture::{CapturedRowIds, make_rowid_capture_stream};
+pub use capture::{CapturedRowIds, capture_unordered_rowids, make_rowid_capture_stream};
 #[doc(hidden)]
 pub use spill::lineage_field;
 pub(crate) use spill::open_spilled_column;
