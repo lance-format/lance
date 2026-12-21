@@ -46,7 +46,8 @@ use dataset::cleanup::{
 use dataset::io_stats::IoStats;
 use dataset::merge_insert::MergeInsertBuilder;
 use dataset::optimize::{
-    PyCompaction, PyCompactionMetrics, PyCompactionPlan, PyCompactionTask, PyRewriteResult,
+    PyCompaction, PyCompactionMetrics, PyCompactionPlan, PyCompactionTask, PyPackEvacuationMetrics,
+    PyRewriteResult,
 };
 use dataset::optimize_indices::{
     PyIndexSegmentResult, PyOptimizeIndexMerge, PyOptimizeIndexTask, PyOptimizeIndices,
@@ -333,6 +334,7 @@ fn lance(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCompactionPlan>()?;
     m.add_class::<PyRewriteResult>()?;
     m.add_class::<PyCompactionMetrics>()?;
+    m.add_class::<PyPackEvacuationMetrics>()?;
     m.add_class::<PyOptimizeIndices>()?;
     m.add_class::<PyOptimizeIndicesPlan>()?;
     m.add_class::<PyOptimizeIndexTask>()?;
@@ -369,6 +371,7 @@ fn lance(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_wrapped(wrap_pyfunction!(write_dataset))?;
     m.add_wrapped(wrap_pyfunction!(dataset::blob::read_blob_files))?;
     m.add_wrapped(wrap_pyfunction!(dataset::blob::read_blob_file_ranges))?;
+    m.add_wrapped(wrap_pyfunction!(dataset::optimize::evacuate_blob_packs))?;
     m.add_wrapped(wrap_pyfunction!(serialize_row_addrs))?;
     m.add_wrapped(wrap_pyfunction!(write_fragments))?;
     m.add_wrapped(wrap_pyfunction!(write_fragments_transaction))?;
