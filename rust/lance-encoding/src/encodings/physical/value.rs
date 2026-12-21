@@ -1423,16 +1423,18 @@ mod tests {
             DataType::FixedSizeList(Arc::new(Field::new("", DataType::Int32, false)), 128);
         let field = Field::new("", data_type, false);
         // Full-zip selection depends on the 512-byte value width, not the row
-        // count. 2,500 rows still fill more than one 1 MiB page. A single ingested
-        // array always encodes to one page, so only the largest run is checked.
+        // count. 5,000 rows split into separate batches still fill more than one
+        // 1 MiB page, so a sparse page can start past the first buffered batch. A
+        // single ingested array always encodes to one page, so only the largest run
+        // is checked.
         let max_pages = Arc::new(AtomicUsize::new(0));
         let max_pages_seen = max_pages.clone();
         let test_cases = TestCases::default()
-            .with_num_rows(2500)
+            .with_num_rows(5000)
             .with_range(0..50)
             .with_range(1000..1300)
             .with_indices(vec![0])
-            .with_indices(vec![2499])
+            .with_indices(vec![4999])
             .with_indices(vec![10, 1210, 2400])
             .with_indices((100..500).map(|i| i * 3).collect())
             .with_encoding(encoding)
