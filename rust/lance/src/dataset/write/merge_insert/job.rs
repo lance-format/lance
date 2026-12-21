@@ -2323,16 +2323,18 @@ impl MergeInsertJob {
                 summary: Default::default(),
                 operators: Vec::new(),
             };
-            // Under `Auto`, the column patch may price the matched fragments
-            // and rewrite their rows instead, which only the result shows.
-            let mode = match &result {
-                Ok(MergeInsertOutput {
-                    write_result:
-                        MergeInsertWriteResult::RewriteColumns {
-                            rewritten_fragments,
-                            inserted_fragments,
-                            ..
-                        },
+            // Only the result shows when a column patch ended up writing whole
+            // rows: `Auto` priced moving the matched rows as cheaper, or nothing
+            // matched and the merge only inserted.
+            let mode = match result.as_ref().map(|output| &output.write_result) {
+                Ok(MergeInsertWriteResult::RewriteRows { .. })
+                    if route.write == MergeInsertWriteStrategy::RewriteColumns =>
+                {
+                    MergeInsertWriteStrategy::RewriteRows
+                }
+                Ok(MergeInsertWriteResult::RewriteColumns {
+                    rewritten_fragments,
+                    inserted_fragments,
                     ..
                 }) if rewritten_fragments.is_empty() && !inserted_fragments.is_empty() => {
                     MergeInsertWriteStrategy::RewriteRows
