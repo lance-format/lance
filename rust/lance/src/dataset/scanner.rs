@@ -52,7 +52,7 @@ pub use pagination::{
     encode_page_token,
 };
 pub use source::TakeOperation;
-pub use split::SplitOptions;
+pub use split::{IndexSplitPolicy, SplitOptions};
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
