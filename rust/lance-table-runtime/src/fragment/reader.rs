@@ -1010,7 +1010,10 @@ impl FragmentReader {
         };
 
         let merged = self.merge_overlays(merged, overlay_read).await?;
+        // Keep lineage futures out of the generic read future's layout.
+        // Compaction and take compose this path with several other readers.
         self.finalize_read_tasks(merged, params, selected_rows)
+            .boxed()
             .await
     }
 
