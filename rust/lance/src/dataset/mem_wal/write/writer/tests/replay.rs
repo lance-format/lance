@@ -79,8 +79,14 @@ async fn test_dictionary_capacity_survives_replay_and_flush() {
     assert!(matches!(error, Error::InvalidInput { .. }));
     assert!(error.to_string().contains("capacity of 128"));
     assert_eq!(writer.memtable_stats().await.unwrap().row_count, 0);
-    writer.put(vec![batch(0, 100)]).await.unwrap();
+    let (_, watcher) = writer.put_no_wait(vec![batch(0, 100)]).await.unwrap();
+    let mut watcher = watcher.unwrap();
+    watcher.wait().await.unwrap();
     drop(writer);
+    watcher
+        .wait()
+        .await
+        .expect("a completed write must stay observable after dropping the writer");
 
     // Reopening rebuilds the budget from the accepted WAL batches.
     let writer = ShardWriter::open(
