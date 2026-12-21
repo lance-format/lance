@@ -2438,6 +2438,85 @@ async fn test_concurrent_merge_analysis_scopes() {
     assert_eq!(dataset.count_rows(None).await.unwrap(), 4);
 }
 
+/// Row counts are live: a merge that fails partway reports the rows it applied.
+#[rstest::rstest]
+#[case::rewrite_rows(
+    WhenMatched::UpdateAll,
+    false,
+    "FullSchemaMergeInsertExec",
+    "num_updated_rows"
+)]
+#[case::patch_columns(
+    WhenMatched::UpdateAll,
+    true,
+    "InPlaceMergeInsertExec",
+    "num_updated_rows"
+)]
+#[case::delete_only(
+    WhenMatched::Delete,
+    false,
+    "DeleteOnlyMergeInsertExec",
+    "num_deleted_rows"
+)]
+#[tokio::test]
+async fn test_failed_analysis_reports_partial_row_counts(
+    #[case] when_matched: WhenMatched,
+    #[case] rewrite_columns: bool,
+    #[case] node: &str,
+    #[case] metric_name: &str,
+) {
+    let target = record_batch!(
+        ("key", UInt32, [1, 2]),
+        ("value", UInt32, [10, 20]),
+        ("other", UInt32, [5, 6])
+    )
+    .unwrap();
+    let dataset = Arc::new(
+        InsertBuilder::new("memory://")
+            .execute(vec![target])
+            .await
+            .unwrap(),
+    );
+    // The second match of key 1 fails the merge after the first was applied.
+    let mut source = record_batch!(
+        ("key", UInt32, [1, 1]),
+        ("value", UInt32, [100, 200]),
+        ("other", UInt32, [7, 8])
+    )
+    .unwrap();
+    let mut builder = MergeInsertBuilder::try_new(dataset, vec!["key".to_owned()]).unwrap();
+    builder
+        .when_matched(when_matched)
+        .when_not_matched(WhenNotMatched::DoNothing);
+    if rewrite_columns {
+        source = source.project(&[0, 1]).unwrap();
+        builder.write_mode(MergeInsertWriteMode::RewriteColumns);
+    }
+    let job = builder.try_build().unwrap();
+
+    let report = job.analyze_plan_report_batches(vec![source]).await.unwrap();
+
+    assert_eq!(report.execution.outcome, ExecutionOutcome::Failed);
+    let error = report.execution.error.as_ref().unwrap();
+    assert!(error.contains("Ambiguous merge insert"), "{error}");
+    let operator = report
+        .execution
+        .operators
+        .iter()
+        .find(|operator| operator.name == node)
+        .unwrap_or_else(|| panic!("no {node} in {:?}", report.execution.operators));
+    let counts = operator
+        .metrics
+        .iter()
+        .filter(|metric| metric.name == metric_name)
+        .map(|metric| &metric.value)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        counts,
+        vec![&lance_datafusion::exec::ExecutionMetricValue::Count(1)]
+    );
+}
+
 #[tokio::test]
 async fn test_structured_analysis_failure_after_writing() {
     #[derive(Debug, Default)]
