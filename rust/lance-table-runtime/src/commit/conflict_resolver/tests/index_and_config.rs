@@ -762,6 +762,7 @@ fn test_create_index_vs_deferred_rewrite_bitmap_and_fri_checks() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        overlay_events: Vec::new(),
     };
     let fri = make_index(
         FRAG_REUSE_INDEX_NAME,
@@ -1045,6 +1046,7 @@ fn test_create_index_conflicts_with_committed_deferred_rewrite_under_stable_row_
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            overlay_events: Vec::new(),
         };
         let result = rebase.check_txn(&rewrite, 2);
         if expect_conflict {
