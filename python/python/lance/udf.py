@@ -102,6 +102,10 @@ def _has_other_struct_fields(source: pa.DataType, target: pa.DataType) -> bool:
             or _has_other_struct_fields(field.type, targets[field.name])
             for field in source
         )
+    if pa.types.is_map(source) and pa.types.is_map(target):
+        return _has_other_struct_fields(
+            source.key_type, target.key_type
+        ) or _has_other_struct_fields(source.item_type, target.item_type)
     if hasattr(source, "value_type") and hasattr(target, "value_type"):
         return _has_other_struct_fields(source.value_type, target.value_type)
     return False

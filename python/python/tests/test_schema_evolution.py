@@ -481,6 +481,24 @@ def test_add_columns_udf_pandas_rejects_lossy_values(tmp_path, data_type, values
     assert lance.dataset(tmp_path).schema.names == ["a"]
 
 
+def test_add_columns_udf_pandas_rejects_other_field_in_map(tmp_path):
+    dataset = lance.write_dataset(pa.table({"a": [0, 1]}), tmp_path)
+    point = pa.struct([("x", pa.int64())])
+    returned = pa.map_(pa.string(), pa.struct([("x", pa.int64()), ("y", pa.int64())]))
+    values = pa.array([[("p", {"x": 1, "y": 2})], [("q", {"x": 3, "y": 4})]], returned)
+
+    @lance.batch_udf(
+        output_schema=pa.schema([pa.field("b", pa.map_(pa.string(), point))])
+    )
+    def func(batch):
+        column = values.take(batch["a"])
+        return pd.DataFrame({"b": pd.Series(column, dtype=pd.ArrowDtype(returned))})
+
+    with pytest.raises(Exception, match="does not match the expected schema"):
+        dataset.add_columns(func)
+    assert lance.dataset(tmp_path).schema.names == ["a"]
+
+
 @pytest.mark.parametrize("decorated", [False, True])
 def test_add_columns_pandas_inferred_schema_rejects_new_field(tmp_path, decorated):
     # The schema is inferred from the first row, which lacks `y`.
