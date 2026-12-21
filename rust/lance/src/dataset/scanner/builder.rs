@@ -60,9 +60,9 @@ use crate::{Error, Result};
 use super::aggregate::AggregateExpr;
 use super::vector::VectorRefinement;
 use super::{
-    BATCH_SIZE_FALLBACK, ColumnOrdering, DecodedColumnWidths, ExprFilter, LanceFilter,
-    MaterializationStyle, OrderedIndexMode, QueryFilter, ScalarIndexPolicy, ScalarIndexSelection,
-    Scanner, get_default_batch_size,
+    BATCH_SIZE_FALLBACK, ColumnOrdering, DecodedColumnWidths, ExprFilter, FlatKnnPrefilter,
+    LanceFilter, MaterializationStyle, OrderedIndexMode, QueryFilter, ScalarIndexPolicy,
+    ScalarIndexSelection, Scanner, get_default_batch_size,
 };
 
 impl Scanner {
@@ -404,6 +404,20 @@ impl Scanner {
     pub fn prefilter(&mut self, should_prefilter: bool) -> &mut Self {
         self.prefilter = should_prefilter;
         self
+    }
+
+    /// Read the filter's columns with the vector and apply it before flat KNN.
+    /// Call after `nearest` so disabling the index applies to the vector query.
+    pub(in crate::dataset) fn with_flat_knn_prefilter(
+        &mut self,
+        columns: Vec<String>,
+        filter: impl Fn(Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> + Send + Sync + 'static,
+    ) {
+        self.flat_knn_prefilter = Some(FlatKnnPrefilter {
+            columns,
+            filter: Arc::new(filter),
+        });
+        self.use_index(false);
     }
 
     /// Set an external [`RowAddrMask`] allow/block prefilter.

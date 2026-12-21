@@ -86,29 +86,7 @@ pub(super) struct VectorRefinement {
     pub(super) metric: MetricType,
 }
 
-type FilterFlatKnnInput = dyn Fn(Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> + Send + Sync;
-
-#[derive(Clone)]
-pub(super) struct FlatKnnPrefilter {
-    columns: Vec<String>,
-    filter: Arc<FilterFlatKnnInput>,
-}
-
 impl Scanner {
-    /// Read the filter's columns with the vector and apply it before flat KNN.
-    /// This disables index use so every candidate goes through the filter.
-    pub(crate) fn with_flat_knn_prefilter(
-        &mut self,
-        columns: Vec<String>,
-        filter: impl Fn(Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> + Send + Sync + 'static,
-    ) {
-        self.flat_knn_prefilter = Some(FlatKnnPrefilter {
-            columns,
-            filter: Arc::new(filter),
-        });
-        self.use_index(false);
-    }
-
     pub(super) async fn vector_search_source(
         &self,
         filter_plan: &mut FilterPlan,
