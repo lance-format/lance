@@ -410,16 +410,24 @@ async fn stage_file(
     }
     output.path = format!("{}.lance", generate_random_filename());
     let to = output.path_in(directory, destination);
-    let written = store.copy_bulk(&path, destination, &to).await?;
-    if file
-        .file_size_bytes
-        .get()
-        .is_some_and(|n| n.get() != written.size as u64)
+    let failure = match store.copy_bulk(&path, destination, &to).await {
+        Ok(written)
+            if file
+                .file_size_bytes
+                .get()
+                .is_some_and(|n| n.get() != written.size as u64) =>
+        {
+            Error::invalid_input(format!("source file {path} changed size"))
+        }
+        Ok(_) => return Ok((output, true)),
+        Err(err) => err,
+    };
+    // The copy may have written its destination before validation failed.
+    // This fresh path has not yet been handed to CommitArtifacts.
+    if let Err(err) = destination.delete(&to).await
+        && !err.is_not_found()
     {
-        let _ = destination.delete(&to).await;
-        return Err(Error::invalid_input(format!(
-            "source file {path} changed size"
-        )));
+        log::warn!("Failed to remove unpublished branch copy {to}: {err}");
     }
-    Ok((output, true))
+    Err(failure)
 }

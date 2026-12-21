@@ -8249,6 +8249,60 @@ async fn merge_branch_appends_reads_cold_tips() {
 }
 
 #[tokio::test]
+async fn merge_branch_appends_reclaims_copies_after_failed_validation() {
+    MockClock::set_system_time(Duration::from_secs(1));
+    let dir = TempDir::default();
+    let mut main = Dataset::write(id_rows(0, 1), &dir.path_str(), None)
+        .await
+        .unwrap();
+    let mut child = main.create_branch("checked", 1, None).await.unwrap();
+    child.append(id_rows(1, 1), None).await.unwrap();
+    child.append(id_rows(2, 1), None).await.unwrap();
+
+    // Fail only after the destination exists. A sibling copy can already
+    // have succeeded when validation of this one fails.
+    let data = main.data_dir();
+    let heads = AtomicUsize::new(0);
+    let mut policy = ProxyObjectStorePolicy::new();
+    policy.set_obj_meta_policy(
+        "fail_copy_validation",
+        Arc::new(move |method, meta| {
+            if method == "head"
+                && meta.location.prefix_matches(&data)
+                && heads.fetch_add(1, AtomicOrdering::Relaxed) == 1
+            {
+                return Err(Error::io("destination HEAD failed"));
+            }
+            Ok(meta)
+        }),
+    );
+    let wrapper = BranchTagReadPolicy(Arc::new(Mutex::new(policy)));
+    let target = main.with_object_store_wrappers([
+        Arc::new(wrapper) as Arc<dyn lance_io::object_store::WrappingObjectStore>
+    ]);
+    let files = || {
+        std::fs::read_dir(to_local_path(&main.data_dir()))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<HashSet<_>>()
+    };
+    let before = files();
+    let err = target.merge_appends(&child, 1, "batch").await.unwrap_err();
+    assert!(err.to_string().contains("destination HEAD failed"), "{err}");
+    assert_eq!(main.latest_version_id().await.unwrap(), 1);
+    assert_eq!(files(), before);
+
+    let result = target.merge_appends(&child, 1, "batch").await.unwrap();
+    assert_eq!(result.version_id(), 2);
+    let batch = result.scan().try_into_batch().await.unwrap();
+    assert_eq!(
+        batch["id"].as_primitive::<Int32Type>().values().as_ref(),
+        &[0, 1, 2]
+    );
+    assert_eq!(files().len(), before.len() + 2);
+}
+
+#[tokio::test]
 async fn merge_branch_appends_pins_range_and_retries_once() {
     MockClock::set_system_time(Duration::from_secs(1));
     let dir = TempDir::default();
