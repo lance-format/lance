@@ -4498,6 +4498,7 @@ mod tests {
     // Below a tenth of the rows, basic traversal scans instead.
     #[case::sparse_basic_mask(1637, 16384, 16384, false, FilteredSearch::Flat)]
     #[case::basic_mask_at_a_tenth(1638, 16384, 16384, false, FilteredSearch::Basic)]
+    // ACORN has no sparse-mask safeguard.
     #[case::sparse_acorn_mask_traverses(1024, 16384, 16384, true, FilteredSearch::Acorn)]
     #[case::rows_beyond_graph(2000, 16384, 16383, true, FilteredSearch::Flat)]
     #[case::graph_covers_rows(2000, 16384, 16384, true, FilteredSearch::Acorn)]
@@ -4516,7 +4517,8 @@ mod tests {
 
     /// The passing rows sit at the far end of the graph from its entry point,
     /// so basic traversal would score every rejected row before reaching them.
-    /// The sparse mask scans the passing rows instead, also once loaded.
+    /// The sparse mask scans the passing rows instead, in both the built and the
+    /// reloaded graph.
     #[test]
     fn sparse_tail_mask_bounds_basic_search_work() {
         const ROWS: u32 = 16_384;

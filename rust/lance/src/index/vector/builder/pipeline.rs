@@ -1588,8 +1588,8 @@ pub(super) async fn load_partition_graphs<S: IvfSubIndex + 'static, Q: Quantizat
 /// Node `i` addresses storage position `node_positions[i]`, or position `i`
 /// when no rows were dropped: deferred compaction drops deleted rows while the
 /// storage loads, but graph nodes keep addressing the stored rows by position.
-/// A stable-row-id update keeps the row id but supersedes the vector, so a row
-/// the old index no longer `owned` must not claim the current copy's position.
+/// A stable-row-id update keeps the row id but supersedes the vector, so a
+/// position `owned` marks false must not claim the current copy's row.
 /// Nor may a row in `reassign_ids`: a reindexed multivector row can bring a
 /// different vector into this partition under the same row id.
 fn old_graph_row_ids(
@@ -2248,9 +2248,9 @@ pub(in crate::index::vector) mod tests {
         Ok(())
     }
 
-    /// Storage rows 7, 9, 11 and 13: the old index no longer owns row 11, the
-    /// update reindexes row 9, and after a deferred compaction node 1 addresses
-    /// a dropped row. Each of those nodes keeps no row.
+    /// Storage rows 7, 9, 11 and 13: the old index no longer owns row 11 and
+    /// the split reindexes row 9, so their nodes keep no row. In `dropped_rows`,
+    /// node 1 also addresses a row deferred compaction dropped.
     #[rstest::rstest]
     #[case::stored_positions(None, vec![Some(7), None, None, Some(13)])]
     #[case::dropped_rows(

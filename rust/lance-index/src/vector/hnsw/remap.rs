@@ -897,7 +897,7 @@ mod tests {
     use crate::vector::v3::subindex::IvfSubIndex;
 
     const DIM: usize = 16;
-    /// Large enough that a repaired graph's recall is measurably below a broken one's.
+    /// Large enough that a broken repair's recall falls measurably below a rebuild's.
     const RECALL_TOTAL: usize = 2000;
     /// Large enough for a few upper levels; the structural tests need no more.
     const TOTAL: usize = 512;
