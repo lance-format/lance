@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use arrow_array::{Int32Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
+use rstest::rstest;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -947,8 +948,11 @@ fn test_dictionary_replacement_ipc_estimate_covers_actual_wire_size() {
     );
 }
 
+#[rstest]
+#[case::abort(false)]
+#[case::drop(true)]
 #[tokio::test]
-async fn test_abort_cancels_in_flight_blob_v2_stage1_pack_before_returning() {
+async fn test_writer_teardown_cancels_blob_pack(#[case] drop_writer: bool) {
     use crate::blob::{BlobArrayBuilder, BlobFieldOptions, blob_field_with_options};
     use std::num::NonZeroUsize;
 
@@ -996,7 +1000,7 @@ async fn test_abort_cancels_in_flight_blob_v2_stage1_pack_before_returning() {
     .unwrap();
 
     // Hold the `.blob` sidecar PUT that Stage 1 triggers inside `finish_blob_pack()`.
-    let (entered_blob_put, release_blob_put) = controls.hold_next_blob_put();
+    let (entered_blob_put, mut release_blob_put) = controls.hold_next_blob_put();
 
     // 6-byte blob sits between inline (4) and dedicated (8), so `put_no_wait`
     // buffers it into the shared Blob v2 pack and Stage 1 finalizes the `.blob`
@@ -1019,17 +1023,21 @@ async fn test_abort_cancels_in_flight_blob_v2_stage1_pack_before_returning() {
         .expect("Stage 1 must start finish_blob_pack() .blob PUT")
         .unwrap();
 
-    // `abort()` must cancel and join the spawned Stage-1 task before returning.
-    tokio::time::timeout(Duration::from_secs(5), writer.abort())
-        .await
-        .expect("abort() must not hang on a blocked Stage-1 Blob v2 upload")
-        .unwrap();
+    if drop_writer {
+        drop(writer);
+        tokio::time::timeout(Duration::from_secs(5), release_blob_put.closed())
+            .await
+            .expect("dropping the writer must cancel a blocked Blob v2 upload");
+    } else {
+        tokio::time::timeout(Duration::from_secs(5), writer.abort())
+            .await
+            .expect("abort() must not hang on a blocked Blob v2 upload")
+            .unwrap();
+    }
 
-    // The `.blob` PUT future must already be dropped (receiver closed) so no
-    // background upload can land after `abort()` returns.
     assert!(
-        release_blob_put.send(()).is_err(),
-        "Stage-1 Blob v2 upload task was still alive after ShardWriter::abort() returned"
+        release_blob_put.is_closed(),
+        "writer teardown must stop the blocked Blob v2 upload"
     );
 }
 

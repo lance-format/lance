@@ -1064,6 +1064,9 @@ enum WriterMode {
 
 /// Main writer for a MemWAL shard.
 ///
+/// Dropping the writer requests cancellation of its background tasks. Call
+/// [`Self::close`] to flush buffered writes and wait for the tasks to finish.
+///
 /// Transient SSTable flush failures are retried before any later generation flushes.
 /// A terminal failure, including when close cancels retries, poisons the writer:
 /// subsequent reads, writes, freezes, drains, and close report a terminal error.
