@@ -259,18 +259,25 @@ impl MiniBlockScheduler {
             .iter()
             .map(|l| EncodingUtils::try_repdef_layer_to_def_interp(*l))
             .collect::<Result<Vec<_>>>()?;
-        let value_decompressor = decompressors.create_miniblock_decompressor(
-            layout.value_compression.as_ref().unwrap(),
-            decompressors,
-        )?;
+        let value_compression = layout.value_compression.as_ref().ok_or_else(|| {
+            Error::corrupt_file_named("miniblock", "value compression descriptor is missing")
+        })?;
+        let value_decompressor =
+            decompressors.create_miniblock_decompressor(value_compression, decompressors)?;
 
         let dictionary = if let Some(dictionary_encoding) = layout.dictionary.as_ref() {
             let num_dictionary_items = layout.num_dictionary_items;
+            let dictionary_compression =
+                dictionary_encoding.compression.as_ref().ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        "miniblock",
+                        "dictionary compression descriptor is missing",
+                    )
+                })?;
             let dictionary_decompressor = decompressors
                 .create_block_decompressor(dictionary_encoding)?
                 .into();
-            let dictionary_data_alignment = match dictionary_encoding.compression.as_ref().unwrap()
-            {
+            let dictionary_data_alignment = match dictionary_compression {
                 // The header is two offsets wide, so this aligns the offsets too
                 Compression::Variable(variable) => match variable
                     .offsets
@@ -297,7 +304,7 @@ impl MiniBlockScheduler {
                     return Err(Error::invalid_input_source(
                         format!(
                             "Unsupported mini-block dictionary encoding: {:?}",
-                            dictionary_encoding.compression.as_ref().unwrap()
+                            dictionary_compression
                         )
                         .into(),
                     ));
