@@ -198,6 +198,53 @@ async fn store_scoped_file_metadata_is_reused_without_aliasing() {
         assert_eq!(metadata.num_rows, expected_rows);
         assert!(Arc::ptr_eq(&metadata, &cached));
     }
+
+    // The spill reader uses a different projection path from ordinary scans.
+    // Give its two files the same relative key and different physical layouts.
+    let table = dataset.table_view().to_table();
+    for (base, expected_ids) in bases.iter().zip([100..102, 300..301]) {
+        let ids = lance_table::rowids::RowIdSequence::from(expected_ids.clone());
+        let created =
+            lance_table::format::RowDatasetVersionSequence::from_uniform_row_count(ids.len(), 1);
+        let lineage =
+            crate::dataset::rowids::place_carried_row_lineage(&dataset, 0, &ids, &created)
+                .await
+                .unwrap();
+        let mut fragment = Fragment::new(u64::from(base.id));
+        fragment.physical_rows = Some(ids.len() as usize);
+        lineage.apply(&mut fragment);
+        let [file] = fragment.files.as_mut_slice() else {
+            panic!("expected one spilled lineage file");
+        };
+        let (primary, original) = dataset.resolve_data_file_location(file).await.unwrap();
+        let (store, root) = ObjectStore::from_uri_and_params(
+            session.store_registry(),
+            &base.path,
+            &ObjectStoreParams::default(),
+        )
+        .await
+        .unwrap();
+        let data = primary
+            .inner
+            .get(&original)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        file.path = "shared-lineage.lance".into();
+        file.base_id = Some(base.id);
+        store
+            .inner
+            .put(&root.join("data").join(file.path.as_str()), data.into())
+            .await
+            .unwrap();
+
+        let actual = lance_table_runtime::rowids::read_spilled_row_ids(&table, &fragment)
+            .await
+            .unwrap();
+        assert!(actual.iter().eq(expected_ids));
+    }
 }
 
 pub(super) fn file_object_store_uri(path: &std::path::Path) -> String {
