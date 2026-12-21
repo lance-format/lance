@@ -1152,6 +1152,9 @@ mod tests {
                         text.push_str(" beta beta");
                     }
                 }
+                if doc % 3 == 0 {
+                    text.push_str(" gamma");
+                }
                 text.push_str(&" padding".repeat(doc % 7));
                 text
             })
@@ -1168,22 +1171,36 @@ mod tests {
                 .num_workers(1),
         )
         .await;
-        let query = FtsQuery::Boolean(BooleanQuery::new([
-            (Occur::Must, match_leaf("required", Operator::Or, 1.0)),
-            (Occur::Should, match_leaf("alpha", Operator::Or, 1.0)),
-            (Occur::Should, match_leaf("beta", Operator::Or, 1.0)),
-            (Occur::Should, match_leaf("alpha", Operator::Or, 1.0)),
-        ]));
-        for limit in [10, 100] {
-            assert_reqopt_bulk_partition_parity(
-                &index,
-                &query,
-                RowAddrMask::all_rows(),
-                true,
-                Some(block_size),
-                limit,
-            )
-            .await;
+        // The postings pass the cost checks in every case. Dispatch depends
+        // on distinct terms after analysis, including the required term.
+        for (terms, expected_bulk) in [
+            (&["alpha", "beta"][..], true),
+            (&["alpha", "beta", "gamma"], true),
+            (&["alpha", "beta", "alpha"], false),
+            (&["alpha", "alpha", "beta"], false),
+            (&["alpha", "REQUIRED"], false),
+            (&["required", "beta", "gamma"], false),
+            (&["alpha", "alpha"], false),
+            (&["alpha", "ALPHA", "alpha"], false),
+        ] {
+            let query = FtsQuery::Boolean(BooleanQuery::new(
+                std::iter::once((Occur::Must, match_leaf("required", Operator::Or, 1.0))).chain(
+                    terms
+                        .iter()
+                        .map(|term| (Occur::Should, match_leaf(term, Operator::Or, 1.0))),
+                ),
+            ));
+            for limit in [10, 100] {
+                assert_reqopt_bulk_partition_parity(
+                    &index,
+                    &query,
+                    RowAddrMask::all_rows(),
+                    expected_bulk,
+                    Some(block_size),
+                    limit,
+                )
+                .await;
+            }
         }
     }
 

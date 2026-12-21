@@ -46,6 +46,13 @@ pub(super) fn query_eligibility(query: &FtsQuery, leaves: &[PreparedLeaf]) -> Op
                 && !leaf.params.expands_vocabulary()
                 && leaf.params.wand_factor == 1.0
                 && leaf.query.tokens().len() == 1
+        })
+        // Repeated terms contribute separate scores but do not add candidate
+        // documents. Counting the same posting twice can inflate the cost
+        // estimate and prevent intersection from a single active SHOULD.
+        && leaves.iter().enumerate().all(|(i, leaf)| {
+            let term = leaf.query.tokens().get_token(0);
+            leaves[..i].iter().all(|prev| prev.query.tokens().get_token(0) != term)
         }))
     .then_some(Eligible(()))
 }
