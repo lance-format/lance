@@ -1272,9 +1272,12 @@ pub struct CleanupPolicy {
     /// transaction and deletion files of a failed commit, even if they are recent.
     /// Only safe when no other operation is in progress on the dataset.
     ///
-    /// Exception: on a table with a MemWAL, objects under `_blobs/` that may
-    /// belong to data not yet compacted into the table are kept regardless of
-    /// this flag. Compact the MemWAL and run cleanup again to reclaim them.
+    /// Exception: objects under `_blobs/` modified within the Blob v2 upload
+    /// deadline (five minutes by default) before cleanup starts are kept
+    /// regardless of this flag or the unverified minimum age, because a MemWAL
+    /// writer may not have recorded them yet. On a table with a MemWAL, cleanup
+    /// also keeps those that may belong to data not yet compacted into the
+    /// table. Compact the MemWAL and run cleanup again to reclaim them.
     pub delete_unverified: bool,
     /// If true, return an Error if a tagged version is old
     pub error_if_tagged_old_versions: bool,

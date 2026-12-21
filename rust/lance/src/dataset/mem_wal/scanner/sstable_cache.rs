@@ -32,10 +32,8 @@ use crate::session::Session;
 
 /// Build a [`DatasetBuilder`] configured to open an SSTable at `uri`.
 ///
-/// Adapts `store_params` with [`derived_store_params`] so path-bound bindings
-/// from the base table do not redirect the SSTable open. Managed Blob v2 bases
-/// under `{shard_uri}/blobs_{generation}` share the same storage authority as
-/// the SSTable and reuse its store configuration automatically.
+/// Adapts `store_params` so path-bound bindings from the base table do not
+/// redirect the SSTable open.
 pub fn sstable_dataset_builder(
     uri: &str,
     session: Option<Arc<Session>>,

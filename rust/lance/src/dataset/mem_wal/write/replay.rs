@@ -60,8 +60,8 @@ pub(super) struct ReplayResult {
 ///
 /// `make_memtable(generation, global_offset)` builds a fresh, cursor-bound
 /// memtable. Generation-bearing entries rotate at their persisted generation
-/// boundary, never by reconstructed size thresholds, so managed Blob v2
-/// descriptors stay paired with their generation's `blobs_{generation}` base.
+/// boundary, never by reconstructed size thresholds, so each SSTable holds
+/// exactly the rows its writer assigned to that generation.
 #[allow(clippy::too_many_arguments)]
 #[tracing::instrument(name = "mem_wal_replay", level = "debug", skip_all, fields(%shard_id))]
 pub(super) async fn replay_memtable_from_wal(
@@ -231,9 +231,8 @@ pub(super) async fn replay_memtable_from_wal(
                 if !entry.batches.is_empty() && !already_flushed {
                     // Start a new memtable where the entry's recorded generation
                     // changes. Entries with no generation use the size rule below.
-                    // Reject any gap (`generation > expected_generation`) rather
-                    // than silently folding a later generation's managed blobs
-                    // into an earlier generation's `blobs_{generation}` base.
+                    // Reject any gap (`generation > expected_generation`): the
+                    // WAL is missing a generation the writer started.
                     if let Some(generation) = entry.generation
                         && generation > active.generation()
                     {

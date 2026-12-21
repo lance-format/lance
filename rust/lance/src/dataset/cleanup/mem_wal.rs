@@ -24,7 +24,7 @@ use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
 use lance_table::io::manifest::ManifestIndex;
 use lance_table::system_index::mem_wal::{MEM_WAL_INDEX_NAME, load_mem_wal_index_details};
-use object_store::ObjectStoreExt;
+use object_store::GetOptions;
 use object_store::path::Path;
 use tracing::warn;
 use uuid::Uuid;
@@ -41,6 +41,9 @@ use crate::dataset::mem_wal::{
 /// WAL positions a guard reads before failing closed. Each restart of a
 /// caught-up shard leaves one more sentinel ahead of the first data entry.
 const MAX_WAL_PROBE_POSITIONS: u64 = 1024;
+/// Prefix of a WAL entry fetched to read its schema header. An entry whose
+/// header does not fit fails closed rather than buffering record batches.
+const WAL_HEADER_PROBE_BYTES: u64 = 1024 * 1024;
 
 /// Snapshot of MemWAL `_blobs/` protection computed for one cleanup owner.
 #[derive(Clone, Debug)]
@@ -452,7 +455,8 @@ async fn probe_wal(
     let mut missing_in_a_row = 0;
     for position in (start..).take(MAX_WAL_PROBE_POSITIONS as usize) {
         let wal_path = wal_dir.clone().join(wal_entry_filename(position));
-        let bytes = match store.inner.get(&wal_path).await {
+        let header_range = GetOptions::new().with_range(Some(0..WAL_HEADER_PROBE_BYTES));
+        let bytes = match store.inner.get_opts(&wal_path, header_range).await {
             Ok(data) => data.bytes().await.map_err(|error| {
                 Error::io(format!(
                     "failed to read WAL entry {position} for shard {shard_id}: {error}"
@@ -476,7 +480,21 @@ async fn probe_wal(
             }
         };
         missing_in_a_row = 0;
-        match read_entry_stamp(bytes)? {
+        let fetched = bytes.len() as u64;
+        let stamp = match read_entry_stamp(bytes) {
+            Ok(stamp) => stamp,
+            Err(_) if fetched >= WAL_HEADER_PROBE_BYTES => {
+                warn!(
+                    target: "lance::dataset::cleanup",
+                    %shard_id,
+                    position,
+                    "MemWAL entry schema header exceeds {WAL_HEADER_PROBE_BYTES} bytes; skipping unverified _blobs/ orphan GC"
+                );
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        match stamp {
             EntryStamp::Sentinel => {}
             EntryStamp::Data(stamp) => {
                 let Some(ts) = stamp.and_then(DateTime::from_timestamp_millis) else {

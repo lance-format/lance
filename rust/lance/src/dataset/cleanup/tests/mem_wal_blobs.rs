@@ -769,3 +769,68 @@ async fn no_memwal_index_keeps_recent_uploads() -> Result<()> {
     assert!(exists(&ds, &recent).await?);
     Ok(())
 }
+
+/// The guard reads only a WAL entry's schema header, never its batches, and
+/// fails closed when the header does not fit the probe.
+#[rstest]
+#[tokio::test]
+async fn guard_reads_only_the_wal_entry_header(
+    #[values(false, true)] oversized_header: bool,
+) -> Result<()> {
+    let dir_id = "d_header";
+    let shard_id = Uuid::new_v4();
+    let (_fixture, ds) = new_mem_wal_dataset(dir_id, vec![]).await?;
+    write_shard_manifest(&ds, dir_id, shard_id, 1, vec![]).await?;
+
+    let mut metadata = HashMap::from([(
+        OLDEST_WRITE_MILLIS_KEY.to_string(),
+        utc_now().timestamp_millis().to_string(),
+    )]);
+    if oversized_header {
+        metadata.insert("padding".into(), "x".repeat(2 * 1024 * 1024));
+    }
+    let schema = Arc::new(arrow_schema::Schema::new_with_metadata(
+        vec![arrow_schema::Field::new(
+            "text",
+            arrow_schema::DataType::Utf8,
+            false,
+        )],
+        metadata,
+    ));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(arrow_array::StringArray::from(vec![
+            "x".repeat(8 * 1024 * 1024),
+        ]))],
+    )?;
+    let mut bytes = Vec::new();
+    let mut writer = arrow_ipc::writer::StreamWriter::try_new(&mut bytes, &schema)?;
+    writer.write(&batch)?;
+    writer.finish()?;
+    drop(writer);
+    let path = shard_wal_path(&ds.table_state.base, dir_id, &shard_id).join(wal_entry_filename(2));
+    ds.table_state.object_store.put(&path, &bytes).await?;
+
+    let before = ds
+        .table_state
+        .object_store
+        .io_stats_snapshot()
+        .requests
+        .len();
+    let guard =
+        super::super::mem_wal::MemWalBlobsGuard::inspect(&ds, utc_now(), TimeDelta::days(7)).await;
+    assert_eq!(guard.skip_orphan_gc, oversized_header);
+    let stats = ds.table_state.object_store.io_stats_snapshot();
+    let read: u64 = stats.requests[before..]
+        .iter()
+        .filter(|request| request.path == path)
+        .filter_map(|request| request.range.as_ref())
+        .map(|range| range.end - range.start)
+        .sum();
+    assert!(
+        read < bytes.len() as u64,
+        "read {read} of a {}-byte entry",
+        bytes.len()
+    );
+    Ok(())
+}
