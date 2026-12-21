@@ -11066,6 +11066,58 @@ def test_update_with_retry_parameters(tmp_path: Path):
     check_update_stats(update_dict, (10,))
 
 
+@pytest.mark.parametrize("operation", ["update", "delete"])
+@pytest.mark.parametrize(
+    "matches_remain", [True, False], ids=["new-matches", "no-matches"]
+)
+def test_retry_rechecks_predicate_on_named_branch(tmp_path, operation, matches_remain):
+    original = pa.table({"id": [0, 1, 2], "value": [10, 0, 20]})
+    main = lance.write_dataset(original, tmp_path)
+    pinned = main.create_branch("dev", main.version)
+    stale = main.checkout_version(("dev", None))
+    winner = main.checkout_version(("dev", None))
+    main.update({"value": "value + 100"})
+    main_rows = pa.table({"id": [0, 1, 2], "value": [110, 100, 120]})
+
+    # Row 0 leaves the predicate. In the first case row 1 enters and row 2 stays.
+    assignment = "CASE WHEN id = 1 THEN 30 ELSE 1 END" if matches_remain else "1"
+    winner.update({"value": assignment}, where="id < 2" if matches_remain else None)
+    winning_rows = pa.table(
+        {"id": [0, 1, 2], "value": [1, 30, 20] if matches_remain else [1, 1, 1]}
+    )
+
+    def run(retries):
+        if operation == "delete":
+            return stale.delete("value >= 10", conflict_retries=retries)[
+                "num_deleted_rows"
+            ]
+        return stale.update(
+            {"value": "value + 1"}, where="value >= 10", conflict_retries=retries
+        )["num_rows_updated"]
+
+    with pytest.raises(OSError, match="Too many concurrent writers"):
+        run(0)
+    head = main.checkout_version(("dev", None))
+    assert head.version == winner.version
+    assert head.to_table().sort_by("id") == winning_rows
+    assert run(1) == (2 if matches_remain else 0)
+    if matches_remain and operation == "update":
+        expected = pa.table({"id": [0, 1, 2], "value": [1, 31, 21]})
+    elif matches_remain:
+        expected = pa.table({"id": [0], "value": [1]})
+    else:
+        expected = winning_rows
+    latest = main.checkout_version(("dev", None))
+    if matches_remain:
+        assert latest.version == winner.version + 1
+    assert stale.version == latest.version
+    assert latest.to_table().sort_by("id") == expected
+    assert pinned.to_table().sort_by("id") == original
+    reopened_main = lance.dataset(tmp_path)
+    assert reopened_main.version == main.version
+    assert reopened_main.to_table().sort_by("id") == main_rows
+
+
 def test_conflict_retries_rejects_negative(tmp_path: Path):
     dataset = lance.write_dataset(pa.table({"a": range(4)}), tmp_path / "dataset")
     with pytest.raises(ValueError, match="conflict_retries must be non-negative"):
