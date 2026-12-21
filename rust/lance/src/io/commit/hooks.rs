@@ -27,7 +27,7 @@ use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::provenance::{unverified_coverage_at_commit, validate_srid_fri_staged_coverage};
 use crate::index::segment::index_is_usable;
 use crate::index::vector::details::{infer_missing_vector_details, needs_vector_details_inference};
-use crate::index::vector::ivf::validate_committed_vector_segments;
+use crate::index::vector::ivf::{PrevalidatedVectorContracts, validate_committed_vector_segments};
 use crate::utils::temporal::timestamp_to_nanos;
 use crate::{Dataset, session::Session};
 
@@ -37,6 +37,7 @@ pub struct LanceCommitHook {
     transaction_read_version: Option<u64>,
     initial_history_lock: Option<InitialHistoryLock>,
     local_built_indices: Vec<IndexMetadata>,
+    prevalidated_vector_contracts: Option<PrevalidatedVectorContracts>,
 }
 
 impl LanceCommitHook {
@@ -47,6 +48,7 @@ impl LanceCommitHook {
             transaction_read_version: None,
             initial_history_lock: None,
             local_built_indices: Vec::new(),
+            prevalidated_vector_contracts: None,
         }
     }
 
@@ -67,6 +69,14 @@ impl LanceCommitHook {
 
     pub(crate) fn with_local_built_indices(mut self, indices: Vec<IndexMetadata>) -> Self {
         self.local_built_indices = indices;
+        self
+    }
+
+    pub(crate) fn with_prevalidated_vector_contracts(
+        mut self,
+        contracts: Option<PrevalidatedVectorContracts>,
+    ) -> Self {
+        self.prevalidated_vector_contracts = contracts;
         self
     }
 
@@ -202,7 +212,14 @@ impl CommitIndexHook for LanceCommitHook {
                 }
             }
         }
-        validate_committed_vector_segments(&dataset, operation, candidate, indices).await
+        validate_committed_vector_segments(
+            &dataset,
+            operation,
+            candidate,
+            indices,
+            self.prevalidated_vector_contracts.as_ref(),
+        )
+        .await
     }
 
     async fn supports_batch_remapping(
