@@ -2255,15 +2255,31 @@ class LanceScanner(pa.dataset.Scanner):
         return self._scanner.count_rows()
 
     def plan_splits(
-        self, max_rows: Optional[int] = None, max_bytes: Optional[int] = None
+        self,
+        max_rows: Optional[int] = None,
+        max_bytes: Optional[int] = None,
+        *,
+        indexed_max_fragments: Optional[int] = None,
+        unindexed_max_fragments: Optional[int] = None,
+        unindexed_max_rows: Optional[int] = None,
+        unindexed_max_bytes: Optional[int] = None,
     ) -> list[list[FragmentSlice]]:
         """Divide this scan into splits that workers can scan independently.
 
         Consecutive fragments the filter cannot rule out share a split while
         they fit the caps, and a larger fragment is cut into ranges of physical
-        rows. With neither cap, each fragment is one split. A worker scans a
-        split with ``fragment_slices=split``, at the same dataset version and
-        with the same filter and columns as this scanner.
+        rows. A worker scans a split with ``fragment_slices=split``, at the same
+        dataset version and with the same filter and columns as this scanner.
+
+        Set any keyword-only cap to group fragments by scalar index coverage.
+        A fragment counts as indexed if all indices selected for the scan
+        filter cover it. Fragments with overlays, unknown coverage or no
+        applicable index use the unindexed caps. Each change in coverage
+        starts a new split in manifest order.
+
+        The general caps ``max_rows`` and ``max_bytes`` apply to both groups.
+        All caps must be positive integers that fit in an unsigned 64-bit
+        integer. With no applicable cap, each nonempty fragment gets its own split.
 
         Parameters
         ----------
@@ -2276,6 +2292,16 @@ class LanceScanner(pa.dataset.Scanner):
             files and separately stored Blob V2 payloads. Sizes come from
             the manifest without file IO. A split holds at least one row,
             so its estimate can exceed this cap.
+        indexed_max_fragments : int, optional
+            Maximum number of fragments per indexed split.
+        unindexed_max_fragments : int, optional
+            Maximum number of fragments per unindexed split.
+        unindexed_max_rows : int, optional
+            Physical row cap for unindexed splits. Cannot exceed ``max_rows``
+            when both are set.
+        unindexed_max_bytes : int, optional
+            Estimated byte cap for unindexed splits, with the same single-row
+            exception as ``max_bytes``. Cannot exceed ``max_bytes`` when both are set.
 
         Returns
         -------
@@ -2296,24 +2322,66 @@ class LanceScanner(pa.dataset.Scanner):
         ...     for split in splits
         ... )
         7
+
+        Group indexed fragments and split newly appended data into smaller tasks.
+
+        >>> ds.create_scalar_index("id", "BTREE")
+        >>> ds = lance.write_dataset(pa.table({"id": [10, 11]}), ds, mode="append")
+        >>> splits = ds.scanner(filter="id > 2").plan_splits(
+        ...     indexed_max_fragments=3, unindexed_max_rows=1
+        ... )
+        >>> [[s.row_count for s in split] for split in splits]
+        [[4, 4, 2], [1], [1]]
         """
-        return _fragment_splits(self._scanner.plan_splits(max_rows, max_bytes))
+        return _fragment_splits(
+            self._scanner.plan_splits(
+                max_rows,
+                max_bytes,
+                indexed_max_fragments=indexed_max_fragments,
+                unindexed_max_fragments=unindexed_max_fragments,
+                unindexed_max_rows=unindexed_max_rows,
+                unindexed_max_bytes=unindexed_max_bytes,
+            )
+        )
 
     def plan_aggregate_splits(
-        self, max_rows: Optional[int] = None, max_bytes: Optional[int] = None
+        self,
+        max_rows: Optional[int] = None,
+        max_bytes: Optional[int] = None,
+        *,
+        indexed_max_fragments: Optional[int] = None,
+        unindexed_max_fragments: Optional[int] = None,
+        unindexed_max_rows: Optional[int] = None,
+        unindexed_max_bytes: Optional[int] = None,
     ) -> AggregateSplitPlan:
         """Plan a distributed aggregate with the caps of :meth:`plan_splits`.
 
         Configure ``substrait_aggregate`` on :meth:`LanceDataset.scanner`.
-        The byte estimate includes grouping, argument, sort and filter columns.
-        See :class:`AggregateSplitPlan` for a complete example.
+        Only the scan filter determines index coverage. Filters on individual
+        aggregates still contribute to the byte estimate, along with grouping,
+        argument and sort columns. The byte cap does not bound aggregate state.
+
+        For example, group indexed fragments and cap unindexed rows per split::
+
+            plan = scanner.plan_aggregate_splits(
+                indexed_max_fragments=100, unindexed_max_rows=50_000
+            )
+
+        See :class:`AggregateSplitPlan` for execution and merging.
 
         Unsupported scans, including averages over negative-scale decimals,
         raise ``NotImplementedError`` here. A single scan raises ``ValueError``
         for those averages when opening the reader.
         """
         return AggregateSplitPlan(
-            self._scanner.plan_aggregate_splits(max_rows, max_bytes)
+            self._scanner.plan_aggregate_splits(
+                max_rows,
+                max_bytes,
+                indexed_max_fragments=indexed_max_fragments,
+                unindexed_max_fragments=unindexed_max_fragments,
+                unindexed_max_rows=unindexed_max_rows,
+                unindexed_max_bytes=unindexed_max_bytes,
+            )
         )
 
     def execute_aggregate_split(
