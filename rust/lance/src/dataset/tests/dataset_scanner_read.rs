@@ -1389,6 +1389,95 @@ async fn automatic_byte_batches_follow_the_projected_width() {
     assert_eq!(rows, [3, 3, 2]);
 }
 
+/// Columns read after the filter are combined across fragments. When the fragments'
+/// dictionaries hold more values together than the key type addresses, the rows have
+/// to come back in several batches instead of failing the query.
+#[rstest]
+#[case::v2_0(LanceFileVersion::V2_0)]
+#[case::v2_1(LanceFileVersion::V2_1)]
+#[case::v2_2(LanceFileVersion::V2_2)]
+#[tokio::test]
+async fn late_read_splits_batches_whose_dictionaries_exceed_the_key_type(
+    #[case] version: LanceFileVersion,
+    #[values(false, true)] nested: bool,
+) {
+    const NUM_FRAGMENTS: i32 = 3;
+    const ROWS_PER_FRAGMENT: i32 = 100;
+    // An int8 key addresses 128 values: each fragment fits, two do not.
+    let tag = |id: i32| format!("tag-{id}");
+    let batches = (0..NUM_FRAGMENTS)
+        .map(|fragment| {
+            let ids = fragment * ROWS_PER_FRAGMENT..(fragment + 1) * ROWS_PER_FRAGMENT;
+            let tags = ids.clone().map(tag).collect::<Vec<_>>();
+            let tags: ArrayRef = Arc::new(
+                tags.iter()
+                    .map(|tag| Some(tag.as_str()))
+                    .collect::<DictionaryArray<arrow_array::types::Int8Type>>(),
+            );
+            let tags = if nested {
+                Arc::new(StructArray::from(vec![(
+                    Arc::new(ArrowField::new("tag", tags.data_type().clone(), true)),
+                    tags,
+                )])) as ArrayRef
+            } else {
+                tags
+            };
+            RecordBatch::try_from_iter([
+                (
+                    "id",
+                    Arc::new(Int32Array::from_iter_values(ids)) as ArrayRef,
+                ),
+                ("value", tags),
+            ])
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let schema = batches[0].schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(batches.into_iter().map(Ok), schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: ROWS_PER_FRAGMENT as usize,
+            max_rows_per_group: ROWS_PER_FRAGMENT as usize,
+            data_storage_version: Some(version),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), NUM_FRAGMENTS as usize);
+
+    let mut scan = dataset.scan();
+    scan.filter("id >= 10 AND id != 150").unwrap();
+    scan.materialization_style(MaterializationStyle::AllLate);
+    let batches = scan
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+
+    let mut actual = Vec::new();
+    for batch in &batches {
+        let value = if nested {
+            batch["value"].as_struct().column(0).clone()
+        } else {
+            batch["value"].clone()
+        };
+        let tags = arrow_cast::cast(&value, &DataType::Utf8).unwrap();
+        let ids = batch["id"].as_primitive::<Int32Type>();
+        for (id, tag) in ids.values().iter().zip(tags.as_string::<i32>()) {
+            actual.push((*id, tag.unwrap().to_string()));
+        }
+    }
+    let expected = (10..NUM_FRAGMENTS * ROWS_PER_FRAGMENT)
+        .filter(|id| *id != 150)
+        .map(|id| (id, tag(id)))
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+}
+
 #[tokio::test]
 async fn dictionary_projection_uses_the_width_of_its_other_columns() {
     let tags = structural_list_test_values("dictionary");
