@@ -31,6 +31,7 @@ mod source;
 mod split;
 #[cfg(test)]
 pub mod test_dataset;
+mod total_order;
 mod vector;
 
 pub(crate) use filter_schema::TableFilterSchema;
