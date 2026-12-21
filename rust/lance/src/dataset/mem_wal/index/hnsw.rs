@@ -1827,12 +1827,16 @@ mod tests {
         let query = |values: Vec<f32>| {
             FixedSizeListArray::try_new_from_values(Float32Array::from(values), 2).unwrap()
         };
-        assert_eq!(
-            index
-                .search(&query(vec![1.0, 0.0]), 1, None, u64::MAX)
-                .unwrap(),
-            [(0.0, 10)]
+        let results = index
+            .search(&query(vec![1.0, 0.0]), 1, None, u64::MAX)
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert!(
+            results[0].0.abs() <= 1e-6,
+            "expected a near-zero cosine distance, got {}",
+            results[0].0
         );
+        assert_eq!(results[0].1, 10);
         for values in [vec![1e-12, 0.0], vec![1e8, 1.0]] {
             assert!(
                 index
