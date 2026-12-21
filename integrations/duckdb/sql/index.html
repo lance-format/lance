@@ -1214,9 +1214,11 @@ a literal default, issue <code>ADD COLUMN ... DEFAULT ...</code> and then
 - <code>lance_config</code> is read-only, accepts either a dataset path string literal or an attached Lance table name, and returns <code>(key VARCHAR, value VARCHAR)</code> sorted lexicographically by <code>key</code>.</p>
 <h2 id="index-ddl">Index DDL<a class="headerlink" href="#index-ddl" title="Permanent link">&para;</a></h2>
 <p>Index DDL accepts a dataset path or an attached table name. On an attached
-table, an explicit transaction can create one BTREE index or drop one index.
-<code>SHOW INDEXES</code> on the table reflects that change in the writing connection.
-<code>COMMIT</code> publishes the new version and <code>ROLLBACK</code> discards the change.
+table, an explicit transaction can create one BTREE or INVERTED index or
+drop one index. The writing connection sees the pending change in
+<code>SHOW INDEXES</code>. Searches and other connections use committed indexes until
+<code>COMMIT</code> publishes the new version. <code>ROLLBACK</code> discards the change.
+Unpublished index files may remain until Lance cleans them up.
 Run other writes in a separate transaction. Index DDL on a path takes effect
 immediately.</p>
 <p>Use double quotes around a table name that contains a dot. For example,
