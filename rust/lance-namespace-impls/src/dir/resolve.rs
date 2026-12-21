@@ -14,8 +14,9 @@ use lance::dataset::{Dataset, WriteMode, WriteParams};
 use lance_core::{Error, Result};
 use lance_io::object_store::throttle::is_throttle_error;
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry, ReadDirOptions};
+use lance_namespace::LanceNamespace;
 use lance_namespace::error::NamespaceError;
-use lance_namespace::models::{DescribeTableRequest, Identity};
+use lance_namespace::models::{DescribeTableRequest, Identity, TableExistsRequest};
 use object_store::Error as ObjectStoreError;
 use object_store::path::Path;
 
@@ -53,6 +54,37 @@ impl DirectoryNamespace {
             })
             .await?;
         Ok(Some(manifest_ns.clone()))
+    }
+
+    /// The manifest namespace to run a schema change on table `id` through, or
+    /// `None` when reads find that table by directory listing.
+    ///
+    /// Reads resolve a root table to its listed directory, either always or, in
+    /// migration mode, when the manifest does not have it. The change must reach
+    /// that same directory: the manifest may not know the table, or may register
+    /// its name at another location.
+    pub(super) async fn manifest_ns_for_schema_change(
+        &self,
+        id: &Option<Vec<String>>,
+    ) -> Result<Option<Arc<manifest::ManifestNamespace>>> {
+        let is_listed_root = self.table_discovery_mode.has_directory_listing()
+            && id.as_ref().is_some_and(|id| id.len() == 1);
+        if is_listed_root && !self.table_discovery_mode.uses_manifest_for_root() {
+            return Ok(None);
+        }
+        let manifest_ns = self.manifest_ns_for_write().await?;
+        if is_listed_root && let Some(manifest_ns) = &manifest_ns {
+            let request = TableExistsRequest {
+                id: id.clone(),
+                ..Default::default()
+            };
+            match manifest_ns.table_exists(request).await {
+                Ok(()) => {}
+                Err(e) if Self::is_manifest_table_absent_error(&e) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(manifest_ns)
     }
 
     /// Lazily open the `__manifest` dataset (read-only) into the read cell.

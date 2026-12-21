@@ -1449,6 +1449,131 @@ async fn test_explain_table_query_plan() {
     );
 }
 
+/// A namespace with directory listing over tables written without a manifest.
+async fn create_listed_tables_namespace(
+    root: &str,
+    migration_enabled: bool,
+    table_names: &[&str],
+) -> DirectoryNamespace {
+    let directory_only = DirectoryNamespaceBuilder::new(root)
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap();
+    for table_name in table_names {
+        create_scalar_table(&directory_only, table_name).await;
+    }
+    DirectoryNamespaceBuilder::new(root)
+        .dir_listing_to_manifest_migration_enabled(migration_enabled)
+        .build()
+        .await
+        .unwrap()
+}
+
+fn column_names(dataset: &Dataset) -> Vec<&str> {
+    dataset
+        .schema()
+        .fields
+        .iter()
+        .map(|field| field.name.as_str())
+        .collect()
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_alter_columns_of_table_missing_from_manifest(
+    #[values(false, true)] migration_enabled: bool,
+) {
+    use lance_namespace::models::{
+        AddColumnsEntry, AlterColumnsEntry, AlterTableAddColumnsRequest,
+        AlterTableAlterColumnsRequest, AlterTableDropColumnsRequest,
+    };
+
+    let temp_dir = TempStdDir::default();
+    let namespace =
+        create_listed_tables_namespace(temp_dir.to_str().unwrap(), migration_enabled, &["users"])
+            .await;
+    let id = Some(vec!["users".to_string()]);
+
+    let mut column = AddColumnsEntry::new("doubled".to_string());
+    column.expression = Some(Some("id * 2".to_string()));
+    let mut request = AlterTableAddColumnsRequest::new(vec![column]);
+    request.id = id.clone();
+    let response = namespace.alter_table_add_columns(request).await.unwrap();
+    assert_eq!(response.version, 2);
+    let dataset = open_dataset(&namespace, "users").await;
+    assert_eq!(column_names(&dataset), ["id", "name", "doubled"]);
+    let doubled = dataset
+        .count_rows(Some("doubled = id * 2".to_string()))
+        .await
+        .unwrap();
+    assert_eq!(doubled, 3);
+
+    let mut column = AlterColumnsEntry::new("name".to_string());
+    column.rename = Some(Some("full_name".to_string()));
+    let mut request = AlterTableAlterColumnsRequest::new(vec![column]);
+    request.id = id.clone();
+    let response = namespace.alter_table_alter_columns(request).await.unwrap();
+    assert_eq!(response.version, 3);
+    let dataset = open_dataset(&namespace, "users").await;
+    assert_eq!(column_names(&dataset), ["id", "full_name", "doubled"]);
+
+    let mut request = AlterTableDropColumnsRequest::new(vec!["doubled".to_string()]);
+    request.id = id.clone();
+    let response = namespace.alter_table_drop_columns(request).await.unwrap();
+    assert_eq!(response.version, 4);
+    let dataset = open_dataset(&namespace, "users").await;
+    assert_eq!(column_names(&dataset), ["id", "full_name"]);
+
+    // A bad request stays a bad request on this path.
+    let mut request = AlterTableDropColumnsRequest::new(vec!["missing".to_string()]);
+    request.id = id;
+    let error = namespace
+        .alter_table_drop_columns(request)
+        .await
+        .unwrap_err();
+    assert_eq!(mutation_error_code(error), ErrorCode::InvalidInput);
+}
+
+/// The manifest can register a root name at another table's location. The change
+/// goes to the table that reads of that name return.
+#[rstest]
+#[case::directory_first(false, "users")]
+#[case::manifest_first(true, "other")]
+#[tokio::test]
+async fn test_alter_columns_changes_the_table_that_reads_resolve(
+    #[case] migration_enabled: bool,
+    #[case] read_table: &str,
+) {
+    use lance_namespace::models::{AlterTableDropColumnsRequest, RegisterTableRequest};
+
+    let temp_dir = TempStdDir::default();
+    let root = temp_dir.to_str().unwrap();
+    let namespace =
+        create_listed_tables_namespace(root, migration_enabled, &["users", "other"]).await;
+    let mut request = RegisterTableRequest::new("other.lance".to_string());
+    request.id = Some(vec!["users".to_string()]);
+    namespace.register_table(request).await.unwrap();
+
+    let mut request = AlterTableDropColumnsRequest::new(vec!["name".to_string()]);
+    request.id = Some(vec!["users".to_string()]);
+    namespace.alter_table_drop_columns(request).await.unwrap();
+
+    let dataset = open_dataset(&namespace, "users").await;
+    assert_eq!(column_names(&dataset), ["id"]);
+    for table in ["users", "other"] {
+        let dataset = Dataset::open(&format!("{root}/{table}.lance"))
+            .await
+            .unwrap();
+        let expected: &[&str] = if table == read_table {
+            &["id"]
+        } else {
+            &["id", "name"]
+        };
+        assert_eq!(column_names(&dataset), expected, "{table}");
+    }
+}
+
 #[tokio::test]
 async fn test_alter_table_alter_columns_missing_id() {
     use lance_namespace::models::{AlterColumnsEntry, AlterTableAlterColumnsRequest};
