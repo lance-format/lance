@@ -554,10 +554,9 @@ impl Scanner {
                 .expect("checked is_some above");
             Some(self.mask_as_take_input(mask).await?)
         } else if let Some(index_query) = filter_plan.index_query.clone() {
-            let fragments_in_scope = read_options
-                .fragments
-                .as_ref()
-                .unwrap_or_else(|| self.dataset.fragments());
+            // A split can restrict the read through physical slices alone. Scope
+            // the index and its coverage to the same fragments as the read.
+            let fragments_in_scope = read_options.selected_fragments(&self.dataset);
             let target_fragments = fragments_in_scope
                 .iter()
                 .map(|fragment| fragment.id as u32)
@@ -577,8 +576,8 @@ impl Scanner {
                     fragments_in_scope.len()
                 )));
             }
-            // Manifest row counts are already in memory, so reporting coverage
-            // in rows needs no extra I/O. Unknown counts (legacy manifests,
+            // Manifest counts cover whole selected fragments, even for partial
+            // slices, and need no extra I/O. Unknown counts (legacy manifests,
             // unknown deletion sizes) leave the whole figure unreported.
             let mut indexed_rows = Some(0u64);
             let mut scan_rows = Some(0u64);
