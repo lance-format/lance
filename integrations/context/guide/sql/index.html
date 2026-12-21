@@ -1079,6 +1079,11 @@ references immediately. Existing partition streams retain their own references.<
 <td>The largest build side, in estimated bytes, another plan of a streaming query's hash joins may collect into one hash table in every task that reads it (see <a href="#routing">Routing</a>).</td>
 </tr>
 <tr>
+<td><code>SQL_ROUTING_ORDER_CANDIDATES</code></td>
+<td><code>1</code></td>
+<td>Orders a streaming query's trees of three to eight inner joins are chosen among, for its topology, the routed one included (see <a href="#routing">Routing</a>); <code>1</code> joins every streaming query's inputs in the order DataFusion plans them.</td>
+</tr>
+<tr>
 <td><code>SQL_ROUTING_SHARED_CPUS</code></td>
 <td><code>true</code></td>
 <td>Whether distributed candidates are priced on the CPUs the ready members report they share (one container's CPU quota, one host), and <code>auto</code> runs a query on one node when a distributed mode is estimated slower there (see <a href="#routing">Routing</a>); <code>false</code> prices every member as a reference node of its own.</td>
@@ -1616,6 +1621,63 @@ had the predicted stages (<code>replanned</code>), and the microseconds the chec
 fewer than three ready members, or <code>SQL_ROUTING_TOPOLOGY_CANDIDATES=1</code>, every
 streaming query plans as routed. Staged (<code>scales</code>) queries always plan as
 routed.</p>
+<p><strong>Join order.</strong> DataFusion joins a tree of inner joins in the order the
+query names its inputs, made connected (it joins next the first input that
+shares a key with what is already joined), and then only swaps each join's
+two inputs to build on the smaller one. A query that names a large table
+before the small, selective ones it joins with therefore joins, and moves
+between tasks, rows that later joins drop. With
+<code>SQL_ROUTING_ORDER_CANDIDATES</code> above <code>1</code>, once a query's topology is chosen
+(on two or more ready members), up to that many orders are priced for its
+trees of three to eight inner joins on keys whose nulls never match (seen
+through projections that only select columns), the routed one included.
+Each input of such a tree is planned on its own for its estimate, which reads
+no data. The orders listed are left-deep, and join at every step on a key
+presumed unique in one side, through the equalities the query writes between
+the two sides or, when there are none, those the equalities imply between
+columns of the same type (<code>a = b</code> and <code>b = c</code> imply <code>a = c</code>), so that no step
+can multiply rows. A key is presumed as the estimates presume it: of two
+inputs joined on columns, the one whose largest table has fewer rows holds
+it, and a column counts only when its input is that side of every equality
+it appears in; the group-by columns of an aggregation are a key of it. Their
+joins' output and moved bytes are estimated (a build side estimated at most
+the larger of <code>SQL_JOIN_COLLECT_MAX_BYTES</code> and
+<code>SQL_ROUTING_BUILD_COLLECT_MAX_BYTES</code>, or the former alone with
+<code>SQL_ROUTING_BUILD_CANDIDATES=1</code>, is sent to every task, otherwise both
+inputs move once), and the orders estimated below the routed one, best
+first, are planned again from the query's optimized logical plan with the
+tree rebuilt in that order: its inputs stay as they were, so do the bound
+table versions, parameters, constants, scan filters and session, and each
+other join condition is applied at the lowest join that reads every input it
+reads. A tree is kept as routed when it joins fewer than three or more than
+eight inputs, a key is not a column of one input, two inputs have a column of
+the same name, a join condition could fail or differ on rows another order
+joins (only comparisons, boolean logic, null tests, <code>LIKE</code> without an escape
+character, <code>IN</code> lists and <code>BETWEEN</code> of columns and literals qualify), or a
+join as routed joins on no presumed key. Each order is priced like a
+topology, with the chosen tasks per stage, once with the routed join
+threshold and, unless <code>SQL_ROUTING_BUILD_CANDIDATES=1</code>, once with the
+threshold the build step would try first for it, so that an order is
+credited with the build sides it makes small enough to collect; the routed
+order is priced alike. Among the plans that can run,
+those whose tasks fit the free slots come first, then those estimated to
+finish before the deadline, and an order's fastest plan stands for it;
+another order replaces the routed one only when it is estimated at least a
+fifth faster. Listing and planning stop after 250 ms or at the deadline. The
+build step below then chooses how the chosen order's hash joins build. When
+the plan DataFusion Distributed makes does not have the stages predicted for
+it, the query plans as routed. The mode, the routed estimates and the
+single-node estimate stay the routed plan's; a race runs the routed plan on
+one node, and admission holds the chosen plan's estimate. The decision's
+<code>join_order</code> reports the tasks per stage, each tree (its inputs, its joins as
+routed, how many orders were listed or why it was kept), the routed
+(<code>initial</code>) and <code>chosen</code> orders (each tree's order, the estimated bytes and
+the plans priced), the others priced, the reason, the microseconds listing,
+planning and pricing took, whether planning stopped early (<code>truncated</code>) and
+whether the plan had the predicted stages (<code>revalidated</code>); <code>EXPLAIN</code> prints
+the choice, and its logical plan shows the order. Orders are not tried for
+<code>single</code> and <code>scales</code> queries, joins planned without the estimates
+(<code>SQL_COST_BASED_JOINS=false</code>), or with fewer than two ready members.</p>
 <p><strong>Hash join builds.</strong> A streaming query's hash joins are planned with the
 fixed <code>SQL_JOIN_COLLECT_MAX_BYTES</code> before routing (see
 <a href="#join-planning">Join planning</a>), which knows neither how many tasks a
