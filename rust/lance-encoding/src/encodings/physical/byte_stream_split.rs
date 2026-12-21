@@ -763,7 +763,7 @@ unsafe fn split_streams(src: *const u8, dst: *mut u8, num_values: usize, bytes_p
             }
         }
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         match bytes_per_value {
             2 => aarch64_neon::split_w2(src, dst, num_values),
@@ -772,9 +772,10 @@ unsafe fn split_streams(src: *const u8, dst: *mut u8, num_values: usize, bytes_p
             _ => unreachable!("ByteStreamSplit only supports 2, 4, or 8 byte values"),
         }
     }
-    // NEON is mandatory on aarch64 and covers every supported width, so the
-    // scalar fallback is unreachable there and must not be compiled.
-    #[cfg(not(target_arch = "aarch64"))]
+    // NEON is mandatory on little-endian aarch64 and covers every supported
+    // width, so the scalar fallback is unreachable there and must not be
+    // compiled.
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     match bytes_per_value {
         2 => split_scalar_range::<2>(src, dst, num_values, 0),
         4 => split_scalar_range::<4>(src, dst, num_values, 0),
@@ -812,7 +813,7 @@ unsafe fn unsplit_streams_range(
             }
         }
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         match bytes_per_value {
             2 => aarch64_neon::unsplit_w2(src, dst, count, stream_stride),
@@ -821,9 +822,10 @@ unsafe fn unsplit_streams_range(
             _ => unreachable!("ByteStreamSplit only supports 2, 4, or 8 byte values"),
         }
     }
-    // NEON is mandatory on aarch64 and covers every supported width, so the
-    // scalar fallback is unreachable there and must not be compiled.
-    #[cfg(not(target_arch = "aarch64"))]
+    // NEON is mandatory on little-endian aarch64 and covers every supported
+    // width, so the scalar fallback is unreachable there and must not be
+    // compiled.
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     match bytes_per_value {
         2 => unsplit_scalar_range::<2>(src, dst, count, stream_stride, 0),
         4 => unsplit_scalar_range::<4>(src, dst, count, stream_stride, 0),
@@ -1188,7 +1190,7 @@ mod x86_64_avx2 {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod aarch64_neon {
     use std::arch::aarch64::*;
 
