@@ -4170,9 +4170,9 @@ async fn test_fts_coverage_survives_write_of_other_field(
     );
 }
 
-/// Compacting fragment 1 alone, after a write of `id` into fragment 0, keeps
-/// the full-text index on `text` covering both fragments: neither the write
-/// nor the compaction changed any indexed document.
+/// Compacting the other fragment alone, once or twice, after a write of `id`
+/// into fragment 0 keeps the full-text index on `text` covering both
+/// fragments: neither the write nor a compaction changed an indexed document.
 #[rstest]
 #[tokio::test]
 async fn test_fts_coverage_survives_compaction_after_write_of_other_field(
@@ -4184,20 +4184,27 @@ async fn test_fts_coverage_survives_compaction_after_write_of_other_field(
     write: Option<OtherFieldWrite>,
     #[values(false, true)] stable_row_ids: bool,
     #[values(false, true)] cloned: bool,
+    #[values(1, 2)] compactions: u64,
 ) {
     let (mut dataset, _dirs) = indexed_text_dataset(stable_row_ids, cloned).await;
     if let Some(write) = write {
         dataset = write_other_field(dataset, write).await;
     }
-    dataset.delete("id = 11").await.unwrap();
-    let options = CompactionOptions {
-        excluded_fragment_ids: vec![0],
-        materialize_deletions_threshold: 0.0,
-        ..Default::default()
-    };
-    compact_files(&mut dataset, options, None).await.unwrap();
+    // Each compaction remaps the segment under a new uuid.
+    for round in 0..compactions {
+        dataset
+            .delete(&format!("id = {}", 11 - round))
+            .await
+            .unwrap();
+        let options = CompactionOptions {
+            excluded_fragment_ids: vec![0],
+            materialize_deletions_threshold: 0.0,
+            ..Default::default()
+        };
+        compact_files(&mut dataset, options, None).await.unwrap();
+    }
     let fragment_ids: Vec<u64> = dataset.fragments().iter().map(|f| f.id).collect();
-    assert_eq!(fragment_ids, vec![0, 2]);
+    assert_eq!(fragment_ids, vec![0, 1 + compactions]);
 
     let stats = dataset.index_statistics("text_idx").await.unwrap();
     let stats: serde_json::Value = serde_json::from_str(&stats).unwrap();

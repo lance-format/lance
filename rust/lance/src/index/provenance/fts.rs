@@ -17,7 +17,9 @@ use roaring::RoaringBitmap;
 use tokio::sync::{Mutex, OnceCell};
 use uuid::Uuid;
 
-use crate::dataset::transaction::{Operation, RewriteGroup, Transaction, UpdateMode};
+use crate::dataset::transaction::{
+    Operation, RewriteGroup, RewrittenIndex, Transaction, UpdateMode,
+};
 use crate::index::DatasetIndexInternalExt;
 use crate::index::frag_reuse_reader::FragmentReuseIndex;
 use crate::index::loading::load_all_indices;
@@ -320,9 +322,12 @@ impl Dataset {
         proof
             .get_or_try_init(|| async {
                 let stored = load_all_indices(base).await?;
-                Box::pin(unverified_plain_fts_coverage(base, &stored, name, 0))
-                    .await
-                    .map(Arc::new)
+                let proofs = RemapProofs::default();
+                Box::pin(unverified_plain_fts_coverage(
+                    base, &stored, name, 0, &proofs,
+                ))
+                .await
+                .map(Arc::new)
             })
             .await
             .cloned()
@@ -364,6 +369,7 @@ async fn unverified_plain_fts_coverage(
     indices: &[IndexMetadata],
     name: &str,
     depth: usize,
+    proofs: &RemapProofs,
 ) -> Result<Withdrawals> {
     let fri = indices
         .iter()
@@ -476,7 +482,8 @@ async fn unverified_plain_fts_coverage(
             && depth < MAX_REMAP_DEPTH
             && !(candidates - &proven).is_empty()
         {
-            proven |= prove_remapped_fts_coverage(dataset, index, depth).await? & candidates;
+            proven |=
+                prove_remapped_fts_coverage(dataset, index, depth, proofs).await? & candidates;
         }
         proven_coverage.push(proven);
     }
@@ -509,6 +516,58 @@ async fn unverified_plain_fts_coverage(
 /// proof can open.
 const MAX_REMAP_DEPTH: usize = 4;
 
+type RewriteRecord = Arc<(Vec<RewriteGroup>, Vec<RewrittenIndex>)>;
+/// A checked-out version and its index metadata; `None` when not held.
+type HeldSnapshot = Option<(Dataset, Arc<Vec<IndexMetadata>>)>;
+
+/// Reads and proofs shared by the remap proofs of one index name, so each
+/// version is read once and each earlier snapshot is proven once per depth.
+#[derive(Default)]
+struct RemapProofs {
+    snapshots: Mutex<HashMap<u64, HeldSnapshot>>,
+    rewrites: Mutex<HashMap<u64, Option<RewriteRecord>>>,
+    withdrawals: Mutex<HashMap<(u64, usize), Arc<Withdrawals>>>,
+}
+
+impl RemapProofs {
+    async fn snapshot(&self, dataset: &Dataset, version: u64) -> Result<HeldSnapshot> {
+        let cached = self.snapshots.lock().await.get(&version).cloned();
+        if let Some(cached) = cached {
+            return Ok(cached);
+        }
+        let loaded = match checkout_if_present(dataset, version).await? {
+            Some(snapshot) => {
+                let indices = load_all_indices(&snapshot).await?;
+                Some((snapshot, indices))
+            }
+            None => None,
+        };
+        self.snapshots.lock().await.insert(version, loaded.clone());
+        Ok(loaded)
+    }
+
+    async fn rewrite(&self, dataset: &Dataset, version: u64) -> Result<Option<RewriteRecord>> {
+        let cached = self.rewrites.lock().await.get(&version).cloned();
+        if let Some(cached) = cached {
+            return Ok(cached);
+        }
+        let rewrite = match dataset.read_transaction_by_version(version).await? {
+            Some(Transaction {
+                operation:
+                    Operation::Rewrite {
+                        groups,
+                        rewritten_indices,
+                        ..
+                    },
+                ..
+            }) => Some(Arc::new((groups, rewritten_indices))),
+            _ => None,
+        };
+        self.rewrites.lock().await.insert(version, rewrite.clone());
+        Ok(rewrite)
+    }
+}
+
 /// Prove a segment that an eager compaction remap published under a new uuid,
 /// which no index publication names. Find the rewrite that published it,
 /// prove its source segments on the snapshot just before, and carry that
@@ -519,23 +578,16 @@ fn prove_remapped_fts_coverage<'a>(
     dataset: &'a Dataset,
     index: &'a IndexMetadata,
     depth: usize,
+    proofs: &'a RemapProofs,
 ) -> BoxFuture<'a, Result<RoaringBitmap>> {
     async move {
-        let Some(version) = remap_version(dataset, index).await? else {
+        let Some(version) = remap_version(dataset, index, proofs).await? else {
             return Ok(RoaringBitmap::new());
         };
-        let Some(Transaction {
-            operation:
-                Operation::Rewrite {
-                    groups,
-                    rewritten_indices,
-                    ..
-                },
-            ..
-        }) = dataset.read_transaction_by_version(version).await?
-        else {
+        let Some(rewrite) = proofs.rewrite(dataset, version).await? else {
             return Ok(RoaringBitmap::new());
         };
+        let (groups, rewritten_indices) = rewrite.as_ref();
         let sources: Vec<Uuid> = rewritten_indices
             .iter()
             .filter(|rewritten| rewritten.new_id == index.uuid)
@@ -544,12 +596,32 @@ fn prove_remapped_fts_coverage<'a>(
         if sources.is_empty() {
             return Ok(RoaringBitmap::new());
         }
-        let Some(before) = checkout_if_present(dataset, version - 1).await? else {
+        let Some((before, indices)) = proofs.snapshot(dataset, version - 1).await? else {
             return Ok(RoaringBitmap::new());
         };
-        let indices = load_all_indices(&before).await?;
-        let withdrawals =
-            unverified_plain_fts_coverage(&before, &indices, &index.name, depth + 1).await?;
+        let key = (version - 1, depth + 1);
+        let cached = proofs.withdrawals.lock().await.get(&key).cloned();
+        let withdrawals = match cached {
+            Some(withdrawals) => withdrawals,
+            None => {
+                let withdrawals = Arc::new(
+                    unverified_plain_fts_coverage(
+                        &before,
+                        &indices,
+                        &index.name,
+                        depth + 1,
+                        proofs,
+                    )
+                    .await?,
+                );
+                proofs
+                    .withdrawals
+                    .lock()
+                    .await
+                    .insert(key, withdrawals.clone());
+                withdrawals
+            }
+        };
         let mut covered = RoaringBitmap::new();
         for source in &sources {
             let Some(bitmap) = indices
@@ -563,14 +635,18 @@ fn prove_remapped_fts_coverage<'a>(
                 .get(source)
                 .map_or_else(|| bitmap.clone(), |removed| bitmap - removed);
         }
-        Ok(carry_through_rewrite(&covered, &groups))
+        Ok(carry_through_rewrite(&covered, groups))
     }
     .boxed()
 }
 
 /// The version whose commit added `index`, found by bisecting the versions
 /// after its build watermark. `None` when that commit is no longer held.
-async fn remap_version(dataset: &Dataset, index: &IndexMetadata) -> Result<Option<u64>> {
+async fn remap_version(
+    dataset: &Dataset,
+    index: &IndexMetadata,
+    proofs: &RemapProofs,
+) -> Result<Option<u64>> {
     let mut low = index.dataset_version + 1;
     let mut high = dataset.manifest.version;
     if low > high {
@@ -578,13 +654,10 @@ async fn remap_version(dataset: &Dataset, index: &IndexMetadata) -> Result<Optio
     }
     while low < high {
         let middle = low + (high - low) / 2;
-        let present = match checkout_if_present(dataset, middle).await? {
-            Some(snapshot) => load_all_indices(&snapshot)
-                .await?
-                .iter()
-                .any(|segment| segment.uuid == index.uuid),
-            None => false,
-        };
+        let present = proofs
+            .snapshot(dataset, middle)
+            .await?
+            .is_some_and(|(_, indices)| indices.iter().any(|segment| segment.uuid == index.uuid));
         if present {
             high = middle;
         } else {
