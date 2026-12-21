@@ -708,6 +708,345 @@ fn test_create_index_conflicts_with_deferred_rewrite_under_stable_row_ids() {
     }
 }
 
+#[test]
+fn test_create_index_vs_deferred_rewrite_bitmap_and_fri_checks() {
+    let make_index =
+        |name: &str, fragment_bitmap: Option<RoaringBitmap>, version: u64| IndexMetadata {
+            uuid: Uuid::new_v4(),
+            name: name.to_string(),
+            fields: vec![0],
+            covering_fields: vec![],
+            dataset_version: version,
+            fragment_bitmap,
+            index_details: None,
+            index_version: 0,
+            created_at: None,
+            base_id: None,
+            files: None,
+            clustering_id: None,
+            metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
+        };
+    let make_rebase = |new_indices, removed_indices, untagged_reuse| TransactionRebase {
+        row_history: None,
+        transaction: Transaction::new(
+            1,
+            Operation::CreateIndex {
+                new_indices,
+                removed_indices,
+            },
+            None,
+        ),
+        initial_fragments: HashMap::new(),
+        modified_fragment_ids: HashSet::new(),
+        affected_rows: None,
+        frag_reuse_base: None,
+        conflicting_mem_wal_compacted_sstables: Vec::new(),
+        current_lineage: None,
+        untagged_reuse,
+        current_live: None,
+        current_schema: None,
+        read_fragments: None,
+        read_schema: None,
+        reuse: Default::default(),
+        staged_replay: false,
+    };
+    let fri = make_index(
+        FRAG_REUSE_INDEX_NAME,
+        Some(RoaringBitmap::from_iter([3u32])),
+        2,
+    );
+    let old_fri = make_index(FRAG_REUSE_INDEX_NAME, None, 1);
+    let make_rewrite = |old_ids: &[u64], new_id: u64, with_fri: bool| {
+        Transaction::new(
+            1,
+            Operation::Rewrite {
+                groups: vec![RewriteGroup {
+                    old_fragments: old_ids.iter().copied().map(Fragment::new).collect(),
+                    new_fragments: vec![Fragment::new(new_id)],
+                }],
+                rewritten_indices: vec![],
+                frag_reuse_index: with_fri.then(|| fri.clone()),
+            },
+            None,
+        )
+    };
+    let schema = lance_core::datatypes::Schema::try_from(&Schema::new(vec![Field::new(
+        "x",
+        DataType::Int32,
+        false,
+    )]))
+    .unwrap();
+
+    // Missing bitmap, single straddle, full group, disjoint coverage.
+    let rewrite = make_rewrite(&[1, 2], 3, true);
+    for (label, bitmap, expect_retryable) in [
+        ("missing_bitmap", None, true),
+        (
+            "single_straddle",
+            Some(RoaringBitmap::from_iter([1u32])),
+            true,
+        ),
+        (
+            "full_group",
+            Some(RoaringBitmap::from_iter([1u32, 2u32])),
+            false,
+        ),
+        ("disjoint", Some(RoaringBitmap::from_iter([5u32])), false),
+    ] {
+        let mut rebase = make_rebase(vec![make_index("idx", bitmap, 1)], vec![], None);
+        let result = rebase.check_txn(&rewrite, 2);
+        if expect_retryable {
+            assert!(
+                matches!(result, Err(Error::RetryableCommitConflict { .. })),
+                "{label}: expected RetryableCommitConflict, got {result:?}"
+            );
+        } else {
+            assert!(result.is_ok(), "{label}: expected Ok, got {result:?}");
+        }
+    }
+
+    // Pure drop passes.
+    let mut pure_drop = make_rebase(
+        vec![],
+        vec![make_index("idx", Some(RoaringBitmap::from_iter([1u32])), 1)],
+        None,
+    );
+    assert!(pure_drop.check_txn(&rewrite, 2).is_ok());
+
+    // 1-for-1 FRI cleanup passes; mixed FRI + user index is incompatible.
+    let cleanup_fri = make_index(FRAG_REUSE_INDEX_NAME, None, 2);
+    let mut fri_cleanup = make_rebase(vec![cleanup_fri.clone()], vec![old_fri.clone()], None);
+    assert!(fri_cleanup.check_txn(&rewrite, 2).is_ok());
+    let mut mixed_fri = make_rebase(
+        vec![
+            cleanup_fri,
+            make_index("idx", Some(RoaringBitmap::from_iter([1u32])), 1),
+        ],
+        vec![old_fri],
+        None,
+    );
+    assert!(matches!(
+        mixed_fri.check_txn(&rewrite, 2),
+        Err(Error::IncompatibleTransaction { .. })
+    ));
+
+    // Chained deferred compactions: [1, 2] -> [3], then [3, 4] -> [5].
+    let chained_reuse = UntaggedReuse {
+        groups: HashSet::from([Arc::from([1u64, 2u64]), Arc::from([3u64, 4u64])]),
+        sources: HashMap::from([(3, Arc::from([1u64, 2u64])), (5, Arc::from([3u64, 4u64]))]),
+        manifest: Arc::new(lance_table::format::Manifest::new(
+            schema.clone(),
+            Arc::new(vec![]),
+            Default::default(),
+            HashMap::new(),
+        )),
+    };
+    let mut chained = make_rebase(
+        vec![make_index(
+            "idx",
+            Some(RoaringBitmap::from_iter([1u32, 2u32])),
+            1,
+        )],
+        vec![],
+        Some(Box::new(chained_reuse)),
+    );
+    let second_rewrite = make_rewrite(&[3, 4], 5, false);
+    assert!(matches!(
+        chained.check_txn(&second_rewrite, 3),
+        Err(Error::RetryableCommitConflict { .. })
+    ));
+
+    // Folded overlay withdraws the group before the straddle check, so no false conflict fires.
+    let overlay_reuse = UntaggedReuse {
+        groups: HashSet::from([Arc::from([0u64, 1u64])]),
+        sources: HashMap::from([(2, Arc::from([0u64, 1u64]))]),
+        manifest: Arc::new(lance_table::format::Manifest::new(
+            schema,
+            Arc::new(vec![]),
+            Default::default(),
+            HashMap::new(),
+        )),
+    };
+    let mut overlaid = Fragment::new(0);
+    overlaid.overlays = vec![lance_table::format::overlay::DataOverlayFile {
+        data_file: DataFile::new_legacy_from_fields("overlay.lance", vec![0], None),
+        coverage: lance_table::format::overlay::OverlayCoverage::dense(RoaringBitmap::from_iter([
+            0u32,
+        ])),
+        committed_version: 2,
+    }];
+    let overlay_rewrite = Transaction::new(
+        1,
+        Operation::Rewrite {
+            groups: vec![RewriteGroup {
+                old_fragments: vec![overlaid, Fragment::new(1)],
+                new_fragments: vec![Fragment::new(2)],
+            }],
+            rewritten_indices: vec![],
+            frag_reuse_index: None,
+        },
+        None,
+    );
+    let mut folded = make_rebase(
+        vec![make_index("idx", Some(RoaringBitmap::from_iter([0u32])), 1)],
+        vec![],
+        Some(Box::new(overlay_reuse)),
+    );
+    assert!(folded.check_txn(&overlay_rewrite, 2).is_ok());
+    let Operation::CreateIndex { new_indices, .. } = &folded.transaction.operation else {
+        panic!("expected CreateIndex");
+    };
+    assert!(
+        !new_indices[0].fragment_bitmap.as_ref().unwrap().contains(0),
+        "folded overlay should have withdrawn fragment 0"
+    );
+}
+
+#[test]
+fn test_create_index_conflicts_with_committed_deferred_rewrite_under_stable_row_ids() {
+    let row_id_domain_index = IndexMetadata {
+        uuid: Uuid::new_v4(),
+        name: "vector_ivf".to_string(),
+        fields: vec![0],
+        covering_fields: vec![],
+        dataset_version: 1,
+        fragment_bitmap: Some(RoaringBitmap::from_iter([5u32])),
+        index_details: Some(Arc::new(prost_types::Any {
+            type_url: "lance.index.IvfPqIndexDetails".to_string(),
+            value: Vec::new(),
+        })),
+        index_version: 0,
+        created_at: None,
+        base_id: None,
+        files: None,
+        clustering_id: None,
+        metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
+    };
+    let row_addr_domain_index = IndexMetadata {
+        name: "btree_idx".to_string(),
+        index_details: Some(Arc::new(prost_types::Any {
+            type_url: "type.googleapis.com/lance.table.BTreeIndexDetails".to_string(),
+            value: Vec::new(),
+        })),
+        index_version: 1,
+        ..row_id_domain_index.clone()
+    };
+    let fri = IndexMetadata {
+        uuid: Uuid::new_v4(),
+        name: FRAG_REUSE_INDEX_NAME.to_string(),
+        fields: vec![],
+        covering_fields: vec![],
+        dataset_version: 2,
+        fragment_bitmap: Some(RoaringBitmap::from_iter([2u32])),
+        index_details: None,
+        index_version: 0,
+        created_at: None,
+        base_id: None,
+        files: None,
+        clustering_id: None,
+        metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
+    };
+    let schema = lance_core::datatypes::Schema::try_from(&Schema::new(vec![Field::new(
+        "vec",
+        DataType::Int32,
+        false,
+    )]))
+    .unwrap();
+
+    for (label, index, row_id_meta, manifest_srid, expect_conflict) in [
+        (
+            "row_id_meta_only",
+            &row_id_domain_index,
+            Some(RowIdMeta::Inline(InlineRowIds::from(vec![7]))),
+            false,
+            true,
+        ),
+        ("manifest_flag_only", &row_id_domain_index, None, true, true),
+        (
+            "row_addr_under_manifest_flag",
+            &row_addr_domain_index,
+            None,
+            true,
+            false,
+        ),
+        (
+            "no_stable_row_ids",
+            &row_id_domain_index,
+            None,
+            false,
+            false,
+        ),
+    ] {
+        let mut old_fragment = Fragment::new(1);
+        old_fragment.row_id_meta = row_id_meta;
+        let untagged_reuse = manifest_srid.then(|| {
+            let mut manifest = lance_table::format::Manifest::new(
+                schema.clone(),
+                Arc::new(vec![]),
+                Default::default(),
+                HashMap::new(),
+            );
+            manifest.reader_feature_flags |= lance_table::feature_flags::FLAG_STABLE_ROW_IDS;
+            Box::new(UntaggedReuse {
+                groups: HashSet::from([Arc::from([1u64])]),
+                sources: HashMap::from([(2, Arc::from([1u64]))]),
+                manifest: Arc::new(manifest),
+            })
+        });
+        let rewrite = Transaction::new(
+            1,
+            Operation::Rewrite {
+                groups: vec![RewriteGroup {
+                    old_fragments: vec![old_fragment],
+                    new_fragments: vec![Fragment::new(2)],
+                }],
+                rewritten_indices: vec![],
+                frag_reuse_index: untagged_reuse.is_none().then(|| fri.clone()),
+            },
+            None,
+        );
+        let mut rebase = TransactionRebase {
+            row_history: None,
+            transaction: Transaction::new(
+                1,
+                Operation::CreateIndex {
+                    new_indices: vec![index.clone()],
+                    removed_indices: vec![],
+                },
+                None,
+            ),
+            initial_fragments: HashMap::new(),
+            modified_fragment_ids: HashSet::new(),
+            affected_rows: None,
+            frag_reuse_base: None,
+            conflicting_mem_wal_compacted_sstables: Vec::new(),
+            current_lineage: None,
+            untagged_reuse,
+            current_live: None,
+            current_schema: None,
+            read_fragments: None,
+            read_schema: None,
+            reuse: Default::default(),
+            staged_replay: false,
+        };
+        let result = rebase.check_txn(&rewrite, 2);
+        if expect_conflict {
+            assert!(
+                matches!(result, Err(Error::RetryableCommitConflict { .. })),
+                "{label}: expected RetryableCommitConflict, got {result:?}"
+            );
+        } else {
+            assert!(result.is_ok(), "{label}: expected Ok, got {result:?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_add_bases_non_conflicting() {
     let dataset = test_dataset(10, 2).await;
