@@ -234,13 +234,14 @@ fn generate_lance(
             proto_dir.join("fts.proto"),
             proto_dir.join("cache_diagnostics.proto"),
             proto_dir.join("merge_analysis.proto"),
+            proto_dir.join("scan_task.proto"),
         ],
         &[&proto_dir],
     )?;
     install_generated(
         &out_dir,
         &repo_root.join("rust/lance/src/pb"),
-        &["lance.pb.rs", "lance.cache.rs"],
+        &["lance.pb.rs", "lance.cache.rs", "lance.scan_task.rs"],
         check,
     )
 }

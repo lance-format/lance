@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+syntax = "proto3";
+
+package lance.scan_task;
+
+import "table.proto";
+import "table_identifier.proto";
+
+/* Experimental protocol for distributed scans, defined in docs/src/format/scan_task.md.
+ * The coordinator sends each worker the same descriptor and one assignment
+ * per task. Incompatible changes require a new protocol_version in both messages.
+ */
+
+// What the scan reads, independent of how it is divided into tasks.
+message ScanRequestProto {
+  /* The table version every task reads. manifest_etag is required,
+   * storage_options is empty and serialized_manifest is unset.
+   */
+  lance.datafusion.TableIdentifier table = 1;
+  /* Entries in output order. Each must be a top-level field name, a dot-separated
+   * nested field path, a system column name such as `_rowid` or `_rowaddr`, or
+   * `*` for all stored fields in table order. An empty list projects zero columns.
+   */
+  repeated string columns = 2;
+  /* Boolean Substrait ExtendedExpression messages joined by AND. Version 1
+   * excludes top-level fields containing FixedSizeList, Decimal32 or Decimal64
+   * from the predicate base schema, preserving the order of the remaining fields.
+   */
+  repeated bytes predicates = 3;
+  /* The coordinator must set the snapshot identity when the manifest has a
+   * valid transaction filename with a non-nil UUID and a nonzero commit
+   * timestamp, and omit it otherwise. Workers must match presence and value.
+   */
+  optional string snapshot_id = 4;
+  /* Persistent table UUID, absent for tables created without one.
+   * Workers must match presence and value.
+   */
+  optional lance.table.UUID table_uuid = 5;
+}
+
+// Shared description of a planned scan, sent unchanged to every worker.
+message ScanDescriptorProto {
+  // Must be 1 for this protocol.
+  uint32 protocol_version = 1;
+  /* Encoded ScanRequestProto. Workers derive the task-set ID from exactly
+   * these bytes and task_digests.
+   */
+  bytes request = 2;
+  /* BLAKE3 digest of each encoded ScanTaskProto in task ID order. Task IDs
+   * are 0 through the number of digests minus one.
+   */
+  repeated bytes task_digests = 3;
+}
+
+// Physical row offsets [row_offset, row_offset + row_count) of one fragment.
+message FragmentSliceProto {
+  uint32 fragment_id = 1;
+  // Deleted rows still occupy offsets.
+  uint64 row_offset = 2;
+  uint64 row_count = 3;
+}
+
+/* The coordinator must supply at least one slice per task, each with a
+ * positive row_count. Slices of the same fragment must be disjoint within
+ * and across tasks.
+ */
+message ScanTaskProto {
+  repeated FragmentSliceProto slices = 1;
+}
+
+// One encoded task and the index of its digest in the shared descriptor.
+message AssignedScanTaskProto {
+  uint32 task_id = 1;
+  // Encoded ScanTaskProto, the bytes the descriptor's digest for task_id covers.
+  bytes task = 2;
+}
+
+// One task assigned to a worker.
+message ScanAssignmentProto {
+  // Must be 1 for this protocol.
+  uint32 protocol_version = 1;
+  // ID derived from the descriptor's request and ordered task digests.
+  bytes task_set_id = 2;
+  /* Version 1 requires exactly one entry. A repeated field preserves
+   * duplicate entries so workers can reject them.
+   */
+  repeated AssignedScanTaskProto tasks = 3;
+}

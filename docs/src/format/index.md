@@ -49,3 +49,4 @@ The main specification entry points are:
 3. **Index Formats**: [Scalar, vector, and system index formats](index/index.md)
 4. **Catalog Specs**: [Directory and REST catalog specs](catalog/index.md)
 5. **Namespace Client Spec**: [Lance namespace interface](namespace/index.md)
+6. **Portable Scan Tasks**: [Experimental distributed scan protocol](scan_task.md)

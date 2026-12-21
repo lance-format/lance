@@ -34,6 +34,7 @@ nav:
   - Index Formats: index
   - Catalog Specs: catalog
   - Namespace Client Spec: namespace
+  - Portable Scan Tasks: scan_task.md
 EOF
 
 cat > "$docs_src/integrations/.pages" <<'EOF'
