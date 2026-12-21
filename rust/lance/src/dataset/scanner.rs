@@ -574,6 +574,14 @@ struct ScalarIndexSelection {
     segment_uuids: Option<Arc<HashSet<Uuid>>>,
 }
 
+type FilterFlatKnnInput = dyn Fn(Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> + Send + Sync;
+
+#[derive(Clone)]
+struct FlatKnnPrefilter {
+    columns: Vec<String>,
+    filter: Arc<FilterFlatKnnInput>,
+}
+
 #[derive(Clone)]
 pub struct Scanner {
     dataset: Arc<Dataset>,
@@ -666,6 +674,8 @@ pub struct Scanner {
     sort_input_batch_bytes: Option<usize>,
 
     nearest: Option<Query>,
+    /// A filter over the rows of a wholly flat vector search, before scoring.
+    flat_knn_prefilter: Option<FlatKnnPrefilter>,
     /// When set, score coarse candidates in this separate vector space.
     nearest_refine: Option<vector::VectorRefinement>,
     probe_params: ProbeParams,

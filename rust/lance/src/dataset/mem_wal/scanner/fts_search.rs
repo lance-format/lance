@@ -59,11 +59,13 @@ use lance_index::scalar::inverted::query::{
 use lance_index::scalar::inverted::{DOC_INDEX_COL, DOC_INDEX_FIELD, DocumentGranularity};
 use tracing::instrument;
 
-use self::refill::{FtsRefillExec, SourceScanner, SourceSearch};
+use self::refill::{SourceScanner, SourceSearch};
 use super::block_list::{GenMembership, compute_source_block_lists};
 use super::collector::LsmDataSourceCollector;
 use super::data_source::{LsmDataSource, LsmGeneration};
-use super::exec::{FirstByPkExec, MEMTABLE_GEN_COLUMN, MemtableGenTagExec, PkBlockFilterExec};
+use super::exec::{
+    FirstByPkExec, MEMTABLE_GEN_COLUMN, MemtableGenTagExec, PkBlockFilterExec, SearchRefillExec,
+};
 use super::generation_read::{GenerationRead, memtable_matches_table};
 use super::planner::fold_not_tombstone;
 use super::projection::{
@@ -1494,9 +1496,14 @@ impl LsmFtsSearchPlanner {
             return Ok(first);
         };
         if let Some(k) = fetch.filter(|&k| k > 0 && overfetch.is_none()) {
-            return Ok(Arc::new(FtsRefillExec::new(
+            let search = Arc::new(search);
+            return Ok(Arc::new(SearchRefillExec::new(
+                "FtsRefillExec",
                 first,
-                search,
+                move |budget| {
+                    let search = search.clone();
+                    Box::pin(async move { search.plan(Some(budget)).await })
+                },
                 k,
                 self.pk_columns.clone(),
                 blocked.to_vec(),
