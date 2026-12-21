@@ -1089,6 +1089,11 @@ references immediately. Existing partition streams retain their own references.<
 <td>Whether distributed candidates are priced on the CPUs the ready members report they share (one container's CPU quota, one host), and <code>auto</code> runs a query on one node when a distributed mode is estimated slower there (see <a href="#routing">Routing</a>); <code>false</code> prices every member as a reference node of its own.</td>
 </tr>
 <tr>
+<td><code>SQL_ROUTING_GRANTED_PARTITIONS</code></td>
+<td><code>false</code></td>
+<td>Whether a streaming query's tasks on members that share CPUs plan with the partitions the CPUs granted to each allow (a stage's CPUs over its tasks, rounded down to a power of two, at least two), when that is fewer than <code>SQL_TARGET_PARTITIONS</code> (see <a href="#routing">Routing</a>).</td>
+</tr>
+<tr>
 <td><code>SQL_RACE</code></td>
 <td><code>off</code></td>
 <td>Which <code>auto</code> queries also run in the other of <code>single</code> and <code>streaming</code> when their first mode has not finished after <code>SQL_RACE_DELAY_MS</code>: <code>off</code>, <code>uncertain</code> (queries whose plausible estimated range spans the single threshold) or <code>always</code>. See <a href="#racing">Racing</a>.</td>
@@ -1721,6 +1726,41 @@ With broadcasts off (<code>SQL_BROADCAST_JOINS=false</code>), joins planned with
 estimates (<code>SQL_COST_BASED_JOINS=false</code>), <code>SQL_JOIN_COLLECT_MAX_BYTES=0</code>, or
 <code>SQL_ROUTING_BUILD_CANDIDATES=1</code>, every streaming query's joins plan as
 routed.</p>
+<p><strong>Partitions per task.</strong> DataFusion plans a query with <code>SQL_TARGET_PARTITIONS</code>
+partitions, for the CPUs of one node, and a streaming query runs a task of
+each of its stages on each member at once, each with that many partitions, so
+members that share CPUs run several times more partitions than they have
+CPUs. With <code>SQL_ROUTING_GRANTED_PARTITIONS=true</code>, once a streaming query's
+topology, join order and hash join builds are chosen, its tasks on members
+that share CPUs plan with the partitions the CPUs granted to each allow: the
+members' worth of CPUs a stage's tasks run on (see the shared CPUs above;
+with <code>SQL_ROUTING_SHARED_CPUS=false</code> the step does not run), over the most
+tasks one of its predicted stages runs (one per ready member, or as the
+topology or <code>SQL_STAGE_MAX_TASKS</code> caps them), rounded down to a power of two
+and at least two. Two members of one 15-CPU pool grant each of a stage's two
+tasks 7.5 CPUs: four partitions. When that is fewer partitions than the query
+planned with, the query is planned again with them from its optimized plan,
+keeping its join order and builds, and that plan replaces the one chosen
+before unless its schema or output ordering differ, it would run in other
+stages, or the plan DataFusion Distributed makes from it does not have the
+stages predicted for it. The cost model prices fewer partitions as idle cores
+and does not price partitions contending for shared CPUs, so the choice
+follows the CPUs granted: the estimates, the mode, the topology and what
+admission holds stay those of the plan chosen before. The decision's
+<code>partitions</code> reports the tasks per stage, the CPUs they run on and those
+granted to each, the partitions the query planned with (<code>initial</code>) and runs
+with (<code>chosen</code>), the reason, the microseconds planning again and checking the
+stages took, and whether the plan had the predicted stages (<code>revalidated</code>);
+<code>EXPLAIN</code> prints it. Members that share no CPUs, or report none, queries
+planned with two partitions or fewer, and plans without stages (which run as
+one task on their owner) keep their partitions. Off by default.</p>
+<p>Several server processes that share one CPU quota each run their own query
+runtime (<code>SQL_THREADS</code>, one thread per CPU by default) and Lance's CPU pool
+(<code>LANCE_CPU_THREADS</code>, by default one thread per CPU less
+<code>LANCE_IO_CORE_RESERVATION</code>, two), and their threads together are several
+times the quota. Setting both to each process's share of the quota (for two
+processes on 15 CPUs, 8 each) lets the same CPUs do the work with less
+contention; <code>SQL_TARGET_PARTITIONS</code> follows <code>SQL_THREADS</code> unless it is set.</p>
 <p>Window aggregates with <code>FILTER</code>, such as
 <code>count(*) FILTER (WHERE v &gt; 5) OVER (PARTITION BY k)</code>, never run in
 distributed tasks: tasks run encoded plans, and DataFusion 54's plan encoding
@@ -3176,7 +3216,7 @@ History is off by default, and disabled SQL never opens a history writer.</p>
 <td>Initial/final stage dependencies, task profiles and available stage counters.</td>
 </tr>
 <tr>
-<td><code>GET /api/v1/queries/{id}/series?deltas=true</code></td>
+<td><code>GET /api/v1/queries/{id}/series?deltas=true&amp;rates=true</code></td>
 <td>A sampled query's operator samples as JSON lines (see <a href="#operator-samples">Operator samples</a>).</td>
 </tr>
 </tbody>
@@ -3390,7 +3430,7 @@ query without samples returns <code>query_not_found</code>. The lines are, in or
 </tr>
 <tr>
 <td><code>sample</code></td>
-<td><code>revision</code>, <code>at_ms</code> since submission, <code>wall_ms</code>, <code>event_seq</code> (the last history event then), <code>cost_us</code>, <code>node</code> (<code>cpu_ns</code>, <code>rss_bytes</code>, <code>pool_reserved_bytes</code>, <code>query_reserved_bytes</code>, <code>spill_bytes</code> and <code>lance</code>: <code>requested_bytes</code>, <code>read_bytes</code>, <code>discarded_bytes</code>, <code>reads_by_size</code>, <code>queue_ns</code>, <code>reserve_ns</code>, <code>read_ns</code>), and <code>ops</code>: <code>[id, rows, bytes, batches, compute_ns, spilled_bytes]</code> for each operator whose counters changed since the previous sample, null where the operator does not count it. With <code>?deltas=true</code>, <code>deltas</code> gives each change and <code>across_gap</code> marks a change that spans a gap.</td>
+<td><code>revision</code>, <code>at_ms</code> since submission, <code>wall_ms</code>, <code>event_seq</code> (the last history event then), <code>cost_us</code>, <code>node</code> (<code>cpu_ns</code>, <code>rss_bytes</code>, <code>pool_reserved_bytes</code>, <code>query_reserved_bytes</code>, <code>spill_bytes</code> and <code>lance</code>: <code>requested_bytes</code>, <code>read_bytes</code>, <code>discarded_bytes</code>, <code>reads_by_size</code>, <code>queue_ns</code>, <code>reserve_ns</code>, <code>read_ns</code>), and <code>ops</code>: <code>[id, rows, bytes, batches, compute_ns, spilled_bytes]</code> for each operator whose counters changed since the previous sample, null where the operator does not count it. With <code>?deltas=true</code>, <code>deltas</code> gives each change and <code>across_gap</code> marks a change that spans a gap. With <code>?rates=true</code>, <code>elapsed_ms</code> gives the time since the sample before (null for the first), <code>rates</code> each operator's change over it per second, as <code>[id, rows, bytes, batches, busy, spilled_bytes]</code> where <code>busy</code> is its compute time per elapsed time (its partitions computing on average), for the operators <code>deltas</code> would list, and <code>node_rates</code> the node's: <code>cpu</code> (the process's CPU time per elapsed time) and <code>lance</code> (<code>requested_bytes</code>, <code>read_bytes</code>, <code>discarded_bytes</code> and <code>reads</code> per second, and <code>queue</code>, <code>reserve</code> and <code>read</code>: the reads waiting for an I/O slot, for native memory and for storage on average), null unless both samples have Lance reads; with <code>across_gap</code> too. Samples are timed in whole milliseconds, so rates need at least 10 ms between the two samples: the first sample, and one taken sooner after the one before (often the last, taken when execution ends), have empty <code>rates</code> and null <code>node_rates</code>. Memory and spill figures are levels: the samples give them. Rates are rounded to the thousandth. An owner running an earlier version refuses <code>rates</code> as an unknown parameter.</td>
 </tr>
 <tr>
 <td><code>gap</code></td>
