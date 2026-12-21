@@ -420,6 +420,7 @@ impl<'a> DatasetStatistics<'a> {
         let stable_row_ids = dataset.manifest.uses_stable_row_ids();
         let mut values = Vec::new();
         let mut lineage_snapshots = HashMap::new();
+        let mut remaining_fragments = None;
         for idx in &segments {
             let Some(field_id) = idx.keyed_field() else {
                 return Err(Error::invalid_input(format!(
@@ -451,6 +452,7 @@ impl<'a> DatasetStatistics<'a> {
                     idx.dataset_version,
                     &aliased,
                     &mut lineage_snapshots,
+                    &mut remaining_fragments,
                 )
                 .await?;
                 values.extend(segment_ids);
@@ -520,7 +522,16 @@ async fn stable_row_ids_for_segment(
     dataset_version: u64,
     aliased_nulls: &RowAddrTreeMap,
     lineage_snapshots: &mut HashMap<u64, Dataset>,
+    remaining_fragments: &mut Option<HashMap<u32, Fragment>>,
 ) -> Result<Vec<u64>> {
+    // Live fragments still hold the stored addresses, including after cleanup
+    // removes the training snapshot. Resolve IDs from the current snapshot and
+    // skip retained-history reconstruction.
+    if segment_fragments_present(dataset, aliased_nulls) {
+        let addresses = expand_null_row_addrs(dataset, aliased_nulls)?;
+        return row_addrs_to_stable_row_ids(dataset, &addresses).await;
+    }
+
     // Persisted IDs come from the segment's own lineage: stored addresses,
     // after alias translation, belong to the fragments that existed when the
     // segment was trained or last updated. Compaction removes those fragments
@@ -536,8 +547,10 @@ async fn stable_row_ids_for_segment(
     // Cleanup can delete the training snapshot while leaving rewrite
     // transactions that still carry the retired fragments' row-id sequences.
     // Those sequences recover the stored ids, including rows deleted before
-    // compaction.
-    if let Some(row_ids) = stable_row_ids_from_remaining_fragments(dataset, aliased_nulls).await? {
+    // compaction. Share one history scan across every affected segment.
+    if let Some(row_ids) =
+        stable_row_ids_from_remaining_fragments(dataset, aliased_nulls, remaining_fragments).await?
+    {
         return Ok(row_ids);
     }
 
@@ -569,25 +582,34 @@ fn count_null_row_addrs(null_addrs: &RowAddrTreeMap) -> Option<usize> {
     null_addrs.row_addrs().map(|addrs| addrs.count())
 }
 
-async fn remaining_fragments_for_row_ids(dataset: &Dataset) -> Result<HashMap<u32, Fragment>> {
-    let mut fragments = HashMap::new();
-    for fragment in dataset.fragments().iter() {
-        fragments.insert(fragment.id as u32, fragment.clone());
-    }
-    for version in dataset.versions().await? {
-        let Some(transaction) = dataset.read_transaction_by_version(version.version).await? else {
-            continue;
-        };
-        let Operation::Rewrite { groups, .. } = transaction.operation else {
-            continue;
-        };
-        for group in groups {
-            for fragment in group.old_fragments {
-                fragments.entry(fragment.id as u32).or_insert(fragment);
+async fn remaining_fragments_for_row_ids<'a>(
+    dataset: &Dataset,
+    cache: &'a mut Option<HashMap<u32, Fragment>>,
+) -> Result<&'a HashMap<u32, Fragment>> {
+    if cache.is_none() {
+        let mut fragments = HashMap::new();
+        for fragment in dataset.fragments().iter() {
+            fragments.insert(fragment.id as u32, fragment.clone());
+        }
+        for version in dataset.versions().await? {
+            let Some(transaction) = dataset.read_transaction_by_version(version.version).await?
+            else {
+                continue;
+            };
+            let Operation::Rewrite { groups, .. } = transaction.operation else {
+                continue;
+            };
+            for group in groups {
+                for fragment in group.old_fragments {
+                    fragments.entry(fragment.id as u32).or_insert(fragment);
+                }
             }
         }
+        *cache = Some(fragments);
     }
-    Ok(fragments)
+    cache.as_ref().ok_or_else(|| {
+        Error::internal("zone_null_rows: missing cached remaining fragment metadata")
+    })
 }
 
 fn fragment_map_covers_nulls(
@@ -602,9 +624,10 @@ fn fragment_map_covers_nulls(
 async fn stable_row_ids_from_remaining_fragments(
     dataset: &Dataset,
     aliased_nulls: &RowAddrTreeMap,
+    remaining_fragments: &mut Option<HashMap<u32, Fragment>>,
 ) -> Result<Option<Vec<u64>>> {
-    let fragments = remaining_fragments_for_row_ids(dataset).await?;
-    if !fragment_map_covers_nulls(&fragments, aliased_nulls) {
+    let fragments = remaining_fragments_for_row_ids(dataset, remaining_fragments).await?;
+    if !fragment_map_covers_nulls(fragments, aliased_nulls) {
         return Ok(None);
     }
     let mut sequences = HashMap::new();
@@ -733,6 +756,7 @@ mod tests {
     use crate::dataset::transaction::{Operation, Transaction};
     use crate::dataset::{WriteDestination, WriteParams};
     use crate::index::DatasetIndexExt;
+    use lance_index::optimize::OptimizeOptions;
 
     use super::*;
 
@@ -1348,8 +1372,12 @@ mod tests {
     }
 
     async fn cleanup_retaining_latest(dataset: &Dataset) {
+        cleanup_retaining(dataset, 1).await;
+    }
+
+    async fn cleanup_retaining(dataset: &Dataset, versions: usize) {
         let policy = crate::dataset::cleanup::CleanupPolicyBuilder::default()
-            .retain_n_versions(dataset, 1)
+            .retain_n_versions(dataset, versions)
             .await
             .unwrap()
             .delete_unverified(true)
@@ -1357,6 +1385,105 @@ mod tests {
             .build();
         let removed = dataset.cleanup_with_policy(policy).await.unwrap();
         assert!(removed.old_versions > 0);
+    }
+
+    fn zonemap_null_bitmap_params() -> lance_index::scalar::ScalarIndexParams {
+        lance_index::scalar::ScalarIndexParams::for_builtin(
+            lance_index::scalar::BuiltinIndexType::ZoneMap,
+        )
+        .with_params(&serde_json::json!({
+            "rows_per_zone": 2,
+            "store_null_bitmap": true
+        }))
+    }
+
+    async fn write_two_segment_stable_null_zonemap(dir: &TempStrDir) -> Dataset {
+        let batch = record_batch!(
+            (
+                "x",
+                Int32,
+                [
+                    Some(1),
+                    None,
+                    Some(2),
+                    None,
+                    Some(3),
+                    None,
+                    Some(4),
+                    Some(5)
+                ]
+            ),
+            ("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7])
+        )
+        .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let mut dataset = Dataset::write(
+            reader,
+            dir,
+            Some(WriteParams {
+                max_rows_per_file: 4,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.fragments().len(), 2);
+        let params = zonemap_null_bitmap_params();
+        dataset
+            .create_index(
+                &["x"],
+                lance_index::IndexType::ZoneMap,
+                Some("x_zonemap".to_string()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+        let append = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        dataset
+            .append(
+                append,
+                Some(WriteParams {
+                    max_rows_per_file: 4,
+                    enable_stable_row_ids: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        let segments = dataset
+            .load_indices()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|idx| idx.name == "x_zonemap")
+            .count();
+        assert_eq!(segments, 2);
+        dataset
+    }
+
+    async fn append_retained_versions(dataset: &mut Dataset, versions: usize) {
+        for offset in 0..versions {
+            let value = 100 + offset as i32;
+            let batch = record_batch!(("x", Int32, [Some(value)]), ("id", Int32, [value])).unwrap();
+            let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+            dataset
+                .append(
+                    reader,
+                    Some(WriteParams {
+                        max_rows_per_file: 4,
+                        enable_stable_row_ids: true,
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap();
+        }
     }
 
     #[rstest::rstest]
@@ -1464,6 +1591,118 @@ mod tests {
                 .values()
                 .as_ref(),
             &[1, 3, 5]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_zone_null_rows_skips_history_when_live_fragments_cover() {
+        let dir = TempStrDir::default();
+        let mut dataset = write_two_segment_stable_null_zonemap(&dir).await;
+        let training_versions: Vec<u64> = dataset
+            .load_indices()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|idx| idx.name == "x_zonemap")
+            .map(|idx| idx.dataset_version)
+            .collect();
+        append_retained_versions(&mut dataset, 16).await;
+        cleanup_retaining(&dataset, 16).await;
+        let checked = Dataset::open(dir.as_ref()).await.unwrap();
+        for version in training_versions {
+            assert!(checked.checkout_version(version).await.is_err());
+        }
+        assert_eq!(checked.versions().await.unwrap().len(), 16);
+
+        let history_probe = Dataset::open(dir.as_ref()).await.unwrap();
+        let _ = history_probe.io_stats_incremental();
+        let _ = history_probe.versions().await.unwrap();
+        let history_iops = history_probe.io_stats_incremental().read_iops;
+        assert!(
+            history_iops >= 16,
+            "versions() should read every retained manifest, got {history_iops} reads"
+        );
+
+        let reopened = Dataset::open(dir.as_ref()).await.unwrap();
+        let _ = reopened.io_stats_incremental();
+        let rows = reopened
+            .statistics()
+            .zone_null_rows("x_zonemap")
+            .await
+            .unwrap()
+            .unwrap();
+        let lookup_iops = reopened.io_stats_incremental().read_iops;
+        assert_eq!(rows.values().as_ref(), &[1, 3, 5, 9, 11, 13]);
+        assert!(
+            lookup_iops < history_iops,
+            "live fragment coverage should skip retained history; lookup reads={lookup_iops}, history reads={history_iops}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_zone_null_rows_shares_history_lookup_across_segments() {
+        let dir = TempStrDir::default();
+        let mut dataset = write_two_segment_stable_null_zonemap(&dir).await;
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 32,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        append_retained_versions(&mut dataset, 15).await;
+        cleanup_retaining(&dataset, 16).await;
+        let checked = Dataset::open(dir.as_ref()).await.unwrap();
+        assert!(
+            [0usize, 1, 2, 3]
+                .into_iter()
+                .all(|fragment_id| checked.get_fragment(fragment_id).is_none()),
+            "compaction should retire the stored fragment addresses"
+        );
+        let segments = checked
+            .load_indices()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|idx| idx.name == "x_zonemap")
+            .count();
+        assert_eq!(segments, 2);
+        assert_eq!(checked.versions().await.unwrap().len(), 16);
+
+        let history_probe = Dataset::open(dir.as_ref()).await.unwrap();
+        let _ = history_probe.io_stats_incremental();
+        let versions = history_probe.versions().await.unwrap();
+        let manifest_iops = history_probe.io_stats_incremental().read_iops;
+        assert!(
+            manifest_iops >= 16,
+            "versions() should read every retained manifest, got {manifest_iops} reads"
+        );
+        let _ = history_probe.io_stats_incremental();
+        for version in &versions {
+            let _ = history_probe
+                .read_transaction_by_version(version.version)
+                .await
+                .unwrap();
+        }
+        let history_scan_iops = manifest_iops + history_probe.io_stats_incremental().read_iops;
+
+        let reopened = Dataset::open(dir.as_ref()).await.unwrap();
+        let _ = reopened.io_stats_incremental();
+        let rows = reopened
+            .statistics()
+            .zone_null_rows("x_zonemap")
+            .await
+            .unwrap()
+            .unwrap();
+        let lookup_iops = reopened.io_stats_incremental().read_iops;
+        assert_eq!(rows.values().as_ref(), &[1, 3, 5, 9, 11, 13]);
+        assert!(
+            lookup_iops < history_scan_iops + manifest_iops,
+            "history lookup should be shared across segments; lookup reads={lookup_iops}, one history scan reads={history_scan_iops}, manifest reads={manifest_iops}"
         );
     }
 }
