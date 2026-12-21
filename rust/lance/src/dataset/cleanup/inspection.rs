@@ -872,6 +872,41 @@ impl<'a> CleanupTask<'a> {
         Ok(())
     }
 
+    async fn frag_reuse_resolve_concurrency(
+        &self,
+        entries: &[(uuid::Uuid, (lance_table::format::IndexMetadata, bool))],
+    ) -> usize {
+        if entries.len() <= 1 {
+            return 1;
+        }
+        let mut cap = self
+            .dataset
+            .table_state
+            .object_store
+            .io_parallelism()
+            .max(1);
+        let mut seen_bases = HashSet::new();
+        for (_, (entry, _)) in entries {
+            let Some(base_id) = entry.base_id else {
+                continue;
+            };
+            if !seen_bases.insert(base_id) {
+                continue;
+            }
+            match self.dataset.object_store(Some(base_id)).await {
+                Ok(store) => {
+                    cap = cap.min(store.io_parallelism().max(1));
+                }
+                Err(_) => {
+                    // Defer resolution errors to the per-entry loop: inline entries
+                    // never open their base store, and detached NotFound entries skip.
+                    return 1;
+                }
+            }
+        }
+        cap.min(entries.len()).max(1)
+    }
+
     #[instrument(
         target = "lance::dataset::cleanup",
         level = "debug",
@@ -894,41 +929,48 @@ impl<'a> CleanupTask<'a> {
         &self,
         inspection: &mut CleanupInspection,
     ) -> bool {
-        let entries = std::mem::take(&mut inspection.frag_reuse_entries);
-        for (uuid, (entry, in_working_set)) in entries.iter() {
-            let map_ids = async {
-                let content =
-                    crate::index::frag_reuse::load_raw_frag_reuse_content(self.dataset, entry)
-                        .await?;
-                let ledger = crate::index::frag_reuse::decode_frag_reuse_ledger_from_content(
-                    entry.index_version,
-                    &content,
-                )
-                .await?;
-                if ledger.has_unsupported_transitions() {
-                    return Err(Error::not_supported(
-                        "the tagged FRI history carries transitions this client cannot interpret",
-                    ));
+        let mut entries: Vec<_> = std::mem::take(&mut inspection.frag_reuse_entries)
+            .into_iter()
+            .collect();
+        entries.sort_unstable_by_key(|(uuid, _)| *uuid.as_bytes());
+        let cap = self.frag_reuse_resolve_concurrency(&entries).await;
+        let mut resolutions = stream::iter(entries)
+            .map(|(uuid, (entry, in_working_set))| async move {
+                let map_ids = async {
+                    let content =
+                        crate::index::frag_reuse::load_raw_frag_reuse_content(self.dataset, &entry)
+                            .await?;
+                    let ledger = crate::index::frag_reuse::decode_frag_reuse_ledger_from_content(
+                        entry.index_version,
+                        &content,
+                    )
+                    .await?;
+                    if ledger.has_unsupported_transitions() {
+                        return Err(Error::not_supported(
+                            "the tagged FRI history carries transitions this client cannot interpret",
+                        ));
+                    }
+                    Ok::<Vec<String>, Error>(
+                        ledger
+                            .transitions()
+                            .iter()
+                            .filter_map(|transition| match transition.mapping() {
+                                lance_table::system_index::frag_reuse::ledger::Mapping::StablePartition(
+                                    partition,
+                                ) => Some(partition.map_id.clone()),
+                                _ => None,
+                            })
+                            .collect(),
+                    )
                 }
-                Ok::<Vec<String>, Error>(
-                    ledger
-                        .transitions()
-                        .iter()
-                        .filter_map(|transition| {
-                            match transition.mapping() {
-                            lance_table::system_index::frag_reuse::ledger::Mapping::StablePartition(
-                                partition,
-                            ) => Some(partition.map_id.clone()),
-                            _ => None,
-                        }
-                        })
-                        .collect(),
-                )
-            }
-            .await;
+                .await;
+                (uuid, in_working_set, map_ids)
+            })
+            .buffered(cap);
+        while let Some((uuid, in_working_set, map_ids)) = resolutions.next().await {
             match map_ids {
                 Ok(map_ids) => {
-                    let target = if *in_working_set {
+                    let target = if in_working_set {
                         &mut inspection.referenced_files
                     } else {
                         &mut inspection.verified_files
@@ -940,7 +982,7 @@ impl<'a> CleanupTask<'a> {
                 // row maps need no protection from it.
                 Err(error)
                     if error.is_not_found()
-                        && !inspection.attached_frag_reuse_entries.contains(uuid) =>
+                        && !inspection.attached_frag_reuse_entries.contains(&uuid) =>
                 {
                     warn!(target: "lance::dataset::cleanup",
                         entry_uuid = %uuid,
