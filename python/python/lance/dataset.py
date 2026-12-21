@@ -4575,7 +4575,7 @@ class LanceDataset(pa.dataset.Dataset):
         index_uuid: Optional[str] = None,
         progress_callback: Optional[Callable[[IndexProgress], None]] = None,
         format_version: Optional[Union[int, str]] = None,
-        document_granularity: DocumentGranularity = DocumentGranularity.ROW,
+        document_granularity: Optional[DocumentGranularity] = None,
         covering_columns: Optional[list[str]] = None,
         commit_message: Optional[str] = None,
         **kwargs: Any,
@@ -4714,10 +4714,12 @@ class LanceDataset(pa.dataset.Dataset):
             that projects these columns can read them from the index. For example,
             use ``covering_columns=["id", "tenant"]`` to carry both fields.
             The default and an empty list create an ordinary FTS index.
-        document_granularity: DocumentGranularity, default ROW
+        document_granularity: DocumentGranularity, optional
             This is for the ``INVERTED`` / ``FTS`` index. ``ROW`` treats all
             selected text in one dataset row as one document. ``LIST_ELEMENT``
             treats each element of the deepest list on ``column`` as one document.
+            If unset, uses the ``document_granularity`` parameter of an
+            ``IndexConfig``, or ``ROW`` when there is none.
 
         with_position: bool, default False
             This is for the ``INVERTED`` index. If True, the index will store the
@@ -4855,13 +4857,14 @@ class LanceDataset(pa.dataset.Dataset):
         ``MaterializeIndex`` operator.
 
         """
-        if not isinstance(document_granularity, DocumentGranularity):
-            raise TypeError(
-                "document_granularity must be a lance.query.DocumentGranularity"
-            )
+        if document_granularity is not None:
+            if not isinstance(document_granularity, DocumentGranularity):
+                raise TypeError(
+                    "document_granularity must be a lance.query.DocumentGranularity"
+                )
+            kwargs["document_granularity"] = document_granularity.value
         if covering_columns is not None:
             kwargs["covering_columns"] = covering_columns
-        kwargs["document_granularity"] = document_granularity.value
         column, index_type, logical_index_type = self._prepare_scalar_index_request(
             column, index_type, kwargs
         )
