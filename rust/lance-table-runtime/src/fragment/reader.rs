@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+mod lineage;
+
 use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
@@ -10,7 +12,7 @@ use arrow_schema::Schema as ArrowSchema;
 use arrow_select::concat::concat_batches;
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt, join, stream};
-use lance_arrow::{RecordBatchExt, SchemaExt};
+use lance_arrow::SchemaExt;
 use lance_core::datatypes::Schema;
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::io_stats::IoStatsRecorder;
@@ -24,12 +26,10 @@ use lance_file::version::ConcreteFileVersion;
 use lance_io::ReadBatchParams;
 use lance_table::format::{Fragment, InlineRowIds, ROW_ID_FIELD_ID, RowIdMeta};
 use lance_table::rowids::RowIdSequence;
-use lance_table::utils::stream::{
-    ReadBatchFutStream, ReadBatchTask, ReadBatchTaskStream, RowIdAndDeletesConfig,
-    wrap_with_row_id_and_delete, wrap_with_row_id_and_delete_tasks,
-};
+use lance_table::utils::stream::{ReadBatchFutStream, ReadBatchTask, ReadBatchTaskStream};
 use tokio::sync::OnceCell;
 
+use self::lineage::{SparseLineageRead, SpilledLineage};
 use super::{
     FileFragment, FragReadConfig, FragmentOpenCache, FragmentReadContext, GenericFileReader,
 };
@@ -233,7 +233,15 @@ impl FragmentReader {
         // can defer the sequence until a read actually requests stable row IDs.
         let needs_row_ids =
             read_config.with_row_id || ctx.data_storage_format() == ConcreteFileVersion::V1;
-        let row_id_load = if ctx.uses_stable_row_ids() && needs_row_ids {
+        let spilled_field_ids = if ctx.uses_stable_row_ids() {
+            fragment.spilled_row_lineage_field_ids()
+        } else {
+            Vec::new()
+        };
+        let row_id_load = if ctx.uses_stable_row_ids()
+            && needs_row_ids
+            && !spilled_field_ids.contains(&ROW_ID_FIELD_ID)
+        {
             futures::future::Either::Left(
                 load_row_id_sequence_from_context(ctx, fragment).map_ok(Some),
             )
@@ -242,7 +250,7 @@ impl FragmentReader {
         };
 
         let version_load = |kind: RowVersionKind, wanted: bool| {
-            if wanted {
+            if wanted && !spilled_field_ids.contains(&kind.field_id()) {
                 futures::future::Either::Left(load_row_version_sequence_from_context(
                     ctx, fragment, kind,
                 ))
@@ -336,6 +344,15 @@ impl FragmentReader {
             num_live_rows,
             num_physical_rows,
         );
+        if !spilled_field_ids.is_empty() {
+            reader.spilled_lineage = Some(Arc::new(SpilledLineage::new(
+                ctx.clone(),
+                read_config.clone(),
+                fragment.clone(),
+                spilled_field_ids,
+            )));
+        }
+        reader.io_stats = io_stats.clone();
 
         // Plan overlay resolution from coverage metadata (no files opened here); the
         // readers are opened lazily on read, pruned to the rows each read touches.
@@ -388,6 +405,8 @@ pub struct FragmentReader {
     deletion_vec: Option<Arc<DeletionVector>>,
 
     row_ids: ReaderRowIds,
+    spilled_lineage: Option<Arc<SpilledLineage>>,
+    io_stats: Option<Arc<dyn IoStatsRecorder>>,
 
     /// ID of the fragment
     fragment_id: usize,
@@ -499,6 +518,8 @@ impl Clone for FragmentReader {
             output_schema: self.output_schema.clone(),
             deletion_vec: self.deletion_vec.clone(),
             row_ids: self.row_ids.clone(),
+            spilled_lineage: self.spilled_lineage.clone(),
+            io_stats: self.io_stats.clone(),
             fragment_id: self.fragment_id,
             with_row_id: self.with_row_id,
             with_row_addr: self.with_row_addr,
@@ -525,8 +546,9 @@ impl FragmentReader {
             .map(|reader| reader.with_io_stats(stats.clone()))
             .collect();
         if let Some(overlay) = &mut reader.overlay {
-            overlay.io_stats = Some(stats);
+            overlay.io_stats = Some(stats.clone());
         }
+        reader.io_stats = Some(stats);
         reader
     }
 
@@ -606,7 +628,28 @@ impl FragmentReader {
             .await
         };
         let (base, overlays) = futures::try_join!(base, overlays)?;
-        base.into_iter().try_fold(overlays, ReadEstimates::try_add)
+        let mut estimate = base
+            .into_iter()
+            .try_fold(overlays, ReadEstimates::try_add)?;
+        let selected_rows = ranges.iter().map(|range| range.end - range.start).sum();
+        for (_, column) in self.open_sparse_lineage(selected_rows).await? {
+            let SparseLineageRead::Projected(reader) = column else {
+                continue;
+            };
+            let read = reader.estimate_read(&ranges, None).await?;
+            estimate = estimate.try_add(read.into())?;
+            // The task keeps the projected values while building the column
+            // that is attached to the payload batch.
+            let decoded_bytes = selected_rows * size_of::<u64>() as u64;
+            estimate = estimate.try_add(
+                ReadEstimate {
+                    decoded_bytes,
+                    ..Default::default()
+                }
+                .into(),
+            )?;
+        }
+        Ok(estimate)
     }
 }
 
@@ -631,6 +674,8 @@ impl FragmentReader {
             output_schema,
             deletion_vec,
             row_ids,
+            spilled_lineage: None,
+            io_stats: None,
             fragment_id,
             with_row_id: false,
             with_row_addr: false,
@@ -911,6 +956,16 @@ impl FragmentReader {
         //
         // We could potentially delete the support for no-columns in the wrap function or
         // we can delete this path once we migrate away from any support of v1.
+        let selected_rows = match &params {
+            ReadBatchParams::Range(range) => range.len() as u64,
+            ReadBatchParams::Ranges(ranges) => {
+                ranges.iter().map(|range| range.end - range.start).sum()
+            }
+            ReadBatchParams::RangeFull => u64::from(total_num_rows),
+            ReadBatchParams::RangeTo(range) => range.end as u64,
+            ReadBatchParams::RangeFrom(range) => u64::from(total_num_rows) - range.start as u64,
+            ReadBatchParams::Indices(indices) => indices.len() as u64,
+        };
         let system_columns_only = self.num_system_cols() == self.output_schema.fields.len();
         let overlay_read = if system_columns_only {
             None
@@ -929,11 +984,7 @@ impl FragmentReader {
         let merged = if system_columns_only || base_reads.is_empty() {
             // An overlay-only read already knows its row count; expanding the
             // selection to offsets would allocate one u32 per row.
-            let selected_rows = match &overlay_read {
-                Some(overlay_read) => overlay_read.selection.num_rows(),
-                None => params.to_offsets_total(total_num_rows).len(),
-            };
-            Self::row_count_tasks(selected_rows as u64, batch_size)
+            Self::row_count_tasks(selected_rows, batch_size)
         } else {
             // Read each data file, these reads should produce streams of equal sized
             // tasks.  In other words, if we get 3 tasks of 20 rows and then a task
@@ -959,46 +1010,8 @@ impl FragmentReader {
         };
 
         let merged = self.merge_overlays(merged, overlay_read).await?;
-
-        // Add the row id column (if needed) and delete rows (if a deletion
-        // vector is present).
-        let config = RowIdAndDeletesConfig {
-            deletion_vector: self.deletion_vec.clone(),
-            row_id_sequence: self.row_id_sequence().await?,
-            make_deletions_null: self.make_deletions_null,
-            with_row_id: self.with_row_id,
-            with_row_addr: self.with_row_addr,
-            with_row_last_updated_at_version: self.with_row_last_updated_at_version,
-            with_row_created_at_version: self.with_row_created_at_version,
-            last_updated_at_sequence: self.last_updated_at_sequence.clone(),
-            created_at_sequence: self.created_at_sequence.clone(),
-            params,
-            total_num_rows,
-        };
-        let output_schema = Arc::new(self.output_schema.clone());
-        Ok(
-            wrap_with_row_id_and_delete_tasks(merged, self.fragment_id as u32, config)
-                // Finally, reorder the columns to match the order specified in the projection
-                .map(move |batch_task| {
-                    let output_schema = output_schema.clone();
-                    let num_rows = batch_task.num_rows;
-                    let task = batch_task
-                        .task
-                        .map(move |batch| {
-                            let batch = batch?;
-                            if system_columns_only
-                                && batch.schema().as_ref() == output_schema.as_ref()
-                            {
-                                Ok(batch)
-                            } else {
-                                batch.project_by_schema(&output_schema).map_err(Error::from)
-                            }
-                        })
-                        .boxed();
-                    ReadBatchTask { task, num_rows }
-                })
-                .boxed(),
-        )
+        self.finalize_read_tasks(merged, params, selected_rows)
+            .await
     }
 
     fn patch_range_for_deletions(&self, range: Range<u32>, dv: &DeletionVector) -> Range<u32> {
@@ -1165,43 +1178,11 @@ impl FragmentReader {
         };
 
         let merged_stream = self.merge_overlays(merged_stream, overlay_read).await?;
-
-        // Add the row id column (if needed) and delete rows (if a deletion
-        // vector is present).
-        let config = RowIdAndDeletesConfig {
-            deletion_vector: self.deletion_vec.clone(),
-            row_id_sequence: self.row_id_sequence().await?,
-            make_deletions_null: self.make_deletions_null,
-            with_row_id: self.with_row_id,
-            with_row_addr: self.with_row_addr,
-            with_row_last_updated_at_version: self.with_row_last_updated_at_version,
-            with_row_created_at_version: self.with_row_created_at_version,
-            last_updated_at_sequence: self.last_updated_at_sequence.clone(),
-            created_at_sequence: self.created_at_sequence.clone(),
-            params,
-            total_num_rows,
-        };
-        let output_schema = Arc::new(self.output_schema.clone());
-        Ok(
-            wrap_with_row_id_and_delete(merged_stream, self.fragment_id as u32, config)
-                // Finally, reorder the columns to match the order specified in the projection
-                .map(move |batch_fut| {
-                    let output_schema = output_schema.clone();
-                    batch_fut
-                        .map(move |batch| {
-                            let batch = batch?;
-                            if system_columns_only
-                                && batch.schema().as_ref() == output_schema.as_ref()
-                            {
-                                Ok(batch)
-                            } else {
-                                batch.project_by_schema(&output_schema).map_err(Error::from)
-                            }
-                        })
-                        .boxed()
-                })
-                .boxed(),
-        )
+        Ok(self
+            .finalize_read_tasks(merged_stream, params, num_requested_rows)
+            .await?
+            .map(|task| task.task)
+            .boxed())
     }
 
     /// Reads a range and concatenates the result into one batch.

@@ -19,16 +19,16 @@ use lance_file::LanceEncodingsIo;
 use lance_file::reader::{FileReader, FileReaderOptions, ProjectedFileReader, ReaderProjection};
 use lance_file::{version::ConcreteFileVersion, versions};
 use lance_io::ReadBatchParams;
-use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::scheduler::{FileScheduler, ScanScheduler, SchedulerConfig};
 use lance_table::format::{
-    Fragment, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
+    DataFile, Fragment, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
     ROW_LAST_UPDATED_AT_VERSION_FIELD_ID, RowDatasetVersionSequence,
 };
 use lance_table::rowids::RowIdSequence;
 
 use crate::{
     Table,
-    fragment::{FileFragment, FragmentReadContext},
+    fragment::{FileFragment, FragReadConfig, FragmentReadContext},
 };
 
 use ordered::{MIN_ORDERED_ROWS, RowIdBuffer};
@@ -138,18 +138,11 @@ impl DecodedLineage {
     }
 }
 
-/// Read the hidden `UInt64` column `field_id` of `fragment` in full: one
-/// value per physical row, from the one data file that carries the id.
-///
-/// Callers box this future: it drives the data file reader, and inlined
-/// into the row id index build (reached from `take`, and from there from index
-/// builds and `optimize_indices`) it makes those futures too deep for the trait
-/// solver to prove `Send`/`Sync` (E0275).
-async fn read_spilled_column(
+fn spilled_projection<'a>(
     ctx: &FragmentReadContext,
-    fragment: &Fragment,
+    fragment: &'a Fragment,
     field_id: i32,
-) -> Result<DecodedLineage> {
+) -> Result<(&'a DataFile, ReaderProjection)> {
     let data_file = fragment.row_lineage_file(field_id)?.ok_or_else(|| {
         Error::corrupt_file(
             ctx.storage().base.clone(),
@@ -192,7 +185,23 @@ async fn read_spilled_column(
         }),
         column_indices: vec![column_index],
     };
+    Ok((data_file, projection))
+}
 
+/// Read the hidden `UInt64` column `field_id` of `fragment` in full: one
+/// value per physical row, from the one data file that carries the id.
+///
+/// Callers box this future: it drives the data file reader, and inlined
+/// into the row id index build (reached from `take`, and from there from index
+/// builds and `optimize_indices`) it makes those futures too deep for the trait
+/// solver to prove `Send`/`Sync` (E0275).
+async fn read_spilled_column(
+    ctx: &FragmentReadContext,
+    fragment: &Fragment,
+    field_id: i32,
+) -> Result<DecodedLineage> {
+    let (data_file, projection) = spilled_projection(ctx, fragment, field_id)?;
+    let column_index = projection.column_indices[0];
     let (object_store, path) = ctx
         .storage()
         .resolve_data_file_location(data_file, ctx.base_paths())
@@ -293,6 +302,86 @@ async fn read_spilled_column(
         )
         .await;
     }
+    let reader = open_spilled_projection(ctx, data_file, projection, file, options).await?;
+
+    let batches = reader
+        .read_tasks(
+            ReadBatchParams::RangeFull,
+            READ_BATCH_ROWS,
+            None,
+            FilterExpression::no_filter(),
+        )
+        .await?
+        .map(|task| task.task)
+        .buffered(8);
+    collect_spilled_values(
+        batches,
+        reader.num_rows(),
+        fragment,
+        &data_file.path,
+        field_id,
+        false,
+    )
+    .await
+}
+
+/// Open an independently projected lineage column for sparse reads.
+pub async fn open_spilled_column(
+    ctx: &FragmentReadContext,
+    fragment: &Fragment,
+    field_id: i32,
+    read_config: &FragReadConfig,
+) -> Result<ProjectedFileReader> {
+    let (data_file, projection) = spilled_projection(ctx, fragment, field_id)?;
+    let (object_store, path) = ctx
+        .storage()
+        .resolve_data_file_location(data_file, ctx.base_paths())
+        .await?;
+    let (scheduler, priority) = read_config.scheduler_for_file(data_file.base_id, &object_store);
+    let file_size = data_file.file_size_bytes.get().map(|value| value.get());
+    // The small-file reader caches the entire object, including other
+    // columns. A sparse replay should only fetch its projected ranges.
+    let range_reader = object_store.open_range_reader(&path, file_size).await?;
+    let file = scheduler
+        .open_reader(range_reader.into())
+        .with_priority(u64::from(priority))
+        .with_metadata_read_size(lance_file::reader::FOOTER_LEN)?
+        .without_prefetch();
+    let options = read_config
+        .file_reader_options
+        .clone()
+        .or_else(|| {
+            ctx.file_reader_options()
+                .map(|options| options.as_ref().clone())
+        })
+        .unwrap_or_default();
+    open_spilled_projection(ctx, data_file, projection, file, options).await
+}
+
+async fn open_spilled_projection(
+    ctx: &FragmentReadContext,
+    data_file: &DataFile,
+    projection: ReaderProjection,
+    file: FileScheduler,
+    options: FileReaderOptions,
+) -> Result<ProjectedFileReader> {
+    let path = file.reader().path().clone();
+    let cache = ctx.storage().metadata_cache.file_metadata_cache(&path);
+    let io =
+        Arc::new(LanceEncodingsIo::new(file.clone()).with_read_chunk_size(options.read_chunk_size));
+    let file_version = data_file.file_version()?;
+    let column_index = projection.column_indices[0] as usize;
+    let check_column_index = |num_columns: usize| {
+        if column_index >= num_columns {
+            return Err(Error::corrupt_file_named(
+                &data_file.path,
+                format!(
+                    "spilled row lineage column index {column_index} exceeds {num_columns} file columns",
+                ),
+            ));
+        }
+        Ok(())
+    };
     // A compaction output holds the lineage next to every user column, and
     // decoding all their metadata to read one column would cost as much as
     // opening the file for a scan. Past a few columns, only the one read here
@@ -302,7 +391,7 @@ async fn read_spilled_column(
         .iter()
         .filter(|column_index| **column_index >= 0)
         .count();
-    let reader = versions::open_projected_reader(
+    versions::open_projected_reader(
         file_version,
         &projection,
         projection.column_indices.len().saturating_mul(4) < live_columns,
@@ -335,26 +424,6 @@ async fn read_spilled_column(
             )
             .await
         },
-    )
-    .await?;
-
-    let batches = reader
-        .read_tasks(
-            ReadBatchParams::RangeFull,
-            READ_BATCH_ROWS,
-            None,
-            FilterExpression::no_filter(),
-        )
-        .await?
-        .map(|task| task.task)
-        .buffered(8);
-    collect_spilled_values(
-        batches,
-        reader.num_rows(),
-        fragment,
-        &data_file.path,
-        field_id,
-        false,
     )
     .await
 }

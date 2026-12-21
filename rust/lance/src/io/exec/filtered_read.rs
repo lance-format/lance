@@ -976,10 +976,11 @@ impl FilteredReadStream {
     //    row that still needs a recheck
     // Returns: FilteredReadInternalPlan
     #[instrument(name = "plan_scan", skip_all)]
-    fn plan_scan(
-        fragments: Vec<LoadedFragment>,
+    async fn plan_scan(
+        fragments: impl Stream<Item = Result<LoadedFragment>>,
         evaluated_index: &Option<Arc<EvaluatedIndex>>,
         options: &FilteredReadOptions,
+        defer_deletions: bool,
     ) -> Result<FilteredReadInternalPlan> {
         // For pushing down scan_range_after_filter.
         //
@@ -1022,13 +1023,14 @@ impl FilteredReadStream {
 
         // The current offset, includes filtered rows, but not deleted rows
         let mut range_offset = 0;
-        for LoadedFragment {
+        let mut fragments = std::pin::pin!(fragments);
+        while let Some(LoadedFragment {
             fragment,
             num_logical_rows,
             num_physical_rows,
             deletion_vector,
             ..
-        } in fragments.iter()
+        }) = fragments.try_next().await?
         {
             if let Some(range_before_filter) = &options.scan_range_before_filter
                 && range_offset >= range_before_filter.end
@@ -1036,31 +1038,36 @@ impl FilteredReadStream {
                 break;
             }
 
-            let mut to_read: Vec<Range<u64>> =
-                Self::full_frag_range(*num_physical_rows, deletion_vector);
-
-            if let Some(rows) = &options.physical_row_addr_prefilter {
-                let fragment_id = fragment.id() as u32;
-                let Some(selection) = rows.get(&fragment_id) else {
-                    continue;
-                };
-                if let RowAddrSelection::Partial(bitmap) = selection {
-                    let requested = bitmap_to_ranges(bitmap);
-                    to_read = Self::intersect_ranges(&to_read, &requested);
-                    if to_read.is_empty() {
-                        continue;
+            let mut to_read = if let Some(rows) = &options.physical_row_addr_prefilter {
+                match rows.get(&(fragment.id() as u32)) {
+                    Some(RowAddrSelection::Partial(bitmap)) => {
+                        let ranges = RowStreamRead::partial_fragment_ranges(
+                            bitmap,
+                            num_physical_rows,
+                            deletion_vector.as_deref(),
+                        );
+                        if ranges.is_empty() {
+                            continue;
+                        }
+                        ranges
                     }
+                    Some(RowAddrSelection::Full) => {
+                        Self::full_frag_range(num_physical_rows, &deletion_vector)
+                    }
+                    None => continue,
                 }
-            }
+            } else {
+                Self::full_frag_range(num_physical_rows, &deletion_vector)
+            };
 
             if let Some(range_before_filter) = &options.scan_range_before_filter {
                 let range_start = range_offset;
                 let range_end = if options.with_deleted_rows {
-                    range_offset += *num_physical_rows;
-                    range_start + *num_physical_rows
+                    range_offset += num_physical_rows;
+                    range_start + num_physical_rows
                 } else {
-                    range_offset += *num_logical_rows;
-                    range_start + *num_logical_rows
+                    range_offset += num_logical_rows;
+                    range_start + num_logical_rows
                 };
                 to_read = Self::trim_ranges(to_read, range_start..range_end, range_before_filter);
                 if to_read.is_empty() {
@@ -1071,7 +1078,7 @@ impl FilteredReadStream {
             // Apply index and apply scan range after filter if applicable
             Self::apply_index_to_fragment(
                 evaluated_index,
-                fragment,
+                &fragment,
                 to_read,
                 &mut to_skip,
                 &mut to_take,
@@ -1102,50 +1109,34 @@ impl FilteredReadStream {
         let full_filter = options.full_filter.clone().map(Arc::new);
         let refine_filter = options.refine_filter.clone().map(Arc::new);
         let mut filters = HashMap::new();
-        for fragment in fragments.iter() {
-            let fragment_id = fragment.fragment.id() as u32;
-            if let Some(to_read) = fragments_to_read.get(&fragment_id) {
-                if !to_read.is_empty() {
-                    // Resolve filter for this fragment
-                    let filter = if let Some(evaluated_index) = evaluated_index {
-                        if evaluated_index.applicable_fragments.contains(fragment_id) {
-                            let r = &evaluated_index.index_result;
-                            // `Exact` results don't need a recheck. `AtLeast`
-                            // results can also skip recheck when the
-                            // skip/take pushdown is in play (we only read the
-                            // guaranteed-match ranges in that case).
-                            let can_skip_recheck = r.is_exact()
-                                || (r.is_at_least() && scan_planned_with_limit_pushed_down);
-                            if can_skip_recheck {
-                                refine_filter.clone()
-                            } else {
-                                full_filter.clone()
-                            }
-                        } else {
-                            full_filter.clone()
-                        }
-                    } else {
-                        full_filter.clone()
-                    };
-
-                    if let Some(f) = filter {
-                        filters.insert(fragment_id, f);
-                    }
-
-                    log::trace!(
-                        "Planning {} ranges ({} rows) from fragment {} with filter: {:?}",
-                        to_read.len(),
-                        to_read.iter().map(|r| r.end - r.start).sum::<u64>(),
-                        fragment_id,
-                        filters.get(&fragment_id)
-                    );
-                } else {
-                    log::trace!(
-                        "Skipping fragment {} because it was outside the scan range",
-                        fragment_id
-                    );
-                }
+        for (&fragment_id, to_read) in &fragments_to_read {
+            if to_read.is_empty() {
+                continue;
             }
+            let can_skip_recheck = evaluated_index.as_ref().is_some_and(|index| {
+                let result = &index.index_result;
+                index.applicable_fragments.contains(fragment_id)
+                    && (result.is_exact()
+                        || (result.is_at_least() && scan_planned_with_limit_pushed_down))
+            });
+            let filter = if can_skip_recheck {
+                &refine_filter
+            } else {
+                &full_filter
+            };
+            if let Some(filter) = filter {
+                filters.insert(fragment_id, filter.clone());
+            }
+            log::trace!(
+                "Planning {} ranges ({} rows) from fragment {} with filter: {:?}",
+                to_read.len(),
+                to_read
+                    .iter()
+                    .map(|range| range.end - range.start)
+                    .sum::<u64>(),
+                fragment_id,
+                filters.get(&fragment_id)
+            );
         }
 
         // If scan_range_after_filter was pushed down, don't include it in the plan
@@ -1156,7 +1147,9 @@ impl FilteredReadStream {
         };
 
         Ok(FilteredReadInternalPlan {
-            ranges_exclude_deletions: options.fragments.is_none() && !options.with_deleted_rows,
+            ranges_exclude_deletions: options.fragments.is_none()
+                && !options.with_deleted_rows
+                && !defer_deletions,
             rows: fragments_to_read,
             filters,
             scan_range_after_filter,
@@ -3046,6 +3039,12 @@ impl FilteredReadExec {
                 // fragments before opening their full metadata.
                 let needs_fragment_offsets = options.scan_range_before_filter.is_some();
                 let only_indexed_fragments = options.only_indexed_fragments;
+                // Physical replays do not need live row ordinals or an index
+                // cardinality. Load each deletion vector with its fragment
+                // reader instead of retaining all of them during planning.
+                let defer_deletions = evaluated_index.is_none()
+                    && options.physical_row_addr_prefilter.is_some()
+                    && !needs_fragment_offsets;
                 let frag_futs = fragments
                     .iter()
                     .filter(|fragment| {
@@ -3064,20 +3063,28 @@ impl FilteredReadExec {
                             dataset.clone(),
                             table.clone(),
                             fragment.clone(),
-                            with_deleted_rows,
+                            with_deleted_rows || defer_deletions,
                             false,
                         )
                     })
                     .collect::<Vec<_>>();
-                let loaded_fragments = futures::stream::iter(frag_futs)
-                    .buffered(io_parallelism)
-                    .try_collect::<Vec<_>>()
-                    .await?;
-
-                // Plan the scan; the metadata loaded here drops when planning
-                // finishes — stream construction rebuilds I/O-free handles
-                // from the manifest descriptors
-                FilteredReadStream::plan_scan(loaded_fragments, &evaluated_index, options)
+                // An explicit physical selection only needs one deletion
+                // vector at a time during planning. Do not hold every
+                // selected fragment's vectors until the plan is constructed.
+                let metadata_readahead = if options.physical_row_addr_prefilter.is_some() {
+                    1
+                } else {
+                    io_parallelism
+                };
+                let loaded_fragments =
+                    futures::stream::iter(frag_futs).buffered(metadata_readahead);
+                FilteredReadStream::plan_scan(
+                    loaded_fragments,
+                    &evaluated_index,
+                    options,
+                    defer_deletions,
+                )
+                .await
             })
             .await
     }

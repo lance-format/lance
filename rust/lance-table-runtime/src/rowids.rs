@@ -34,6 +34,7 @@ use crate::io::deletion::read_table_deletion_file;
 pub use capture::{CapturedRowIds, make_rowid_capture_stream};
 #[doc(hidden)]
 pub use spill::lineage_field;
+pub(crate) use spill::open_spilled_column;
 #[doc(hidden)]
 pub use spill::write::{
     CarriedRowLineage, DEFAULT_INLINE_ROW_LINEAGE_MAX_BYTES,
@@ -176,6 +177,87 @@ impl RowVersionKind {
     }
 }
 
+fn spilled_version_sequence_key<'a>(
+    ctx: &FragmentReadContext,
+    fragment: &'a Fragment,
+    kind: RowVersionKind,
+) -> Result<RowVersionSequenceKey<'a>> {
+    let data_file = fragment.row_lineage_file(kind.field_id())?.ok_or_else(|| {
+        Error::corrupt_file(
+            ctx.storage().base.clone(),
+            format!(
+                "fragment {} marks its {kind:?} versions as spilled but none of its \
+                 data files carries field {}",
+                fragment.id,
+                kind.field_id()
+            ),
+        )
+    })?;
+    Ok(RowVersionSequenceKey {
+        fragment_id: fragment.id,
+        field_id: kind.field_id(),
+        data_file,
+    })
+}
+
+/// The cached whole sequence of a spilled system column, when already resident.
+#[derive(Clone, Debug)]
+pub(crate) enum SpilledColumnValues {
+    RowIds(Arc<RowIdSequence>),
+    Versions(Arc<RowDatasetVersionSequence>),
+}
+
+pub(crate) async fn cached_spilled_column(
+    ctx: &FragmentReadContext,
+    fragment: &Fragment,
+    field_id: i32,
+) -> Result<Option<SpilledColumnValues>> {
+    let cache = &ctx.storage().metadata_cache;
+    if field_id == ROW_ID_FIELD_ID {
+        return Ok(cache
+            .get_with_key(&row_id_sequence_key(ctx, fragment)?)
+            .await
+            .map(SpilledColumnValues::RowIds));
+    }
+    let kind = spilled_version_kind(field_id)?;
+    Ok(cache
+        .get_with_key(&spilled_version_sequence_key(ctx, fragment, kind)?)
+        .await
+        .map(SpilledColumnValues::Versions))
+}
+
+pub(crate) async fn load_whole_spilled_column(
+    ctx: &FragmentReadContext,
+    fragment: &Fragment,
+    field_id: i32,
+) -> Result<SpilledColumnValues> {
+    if field_id == ROW_ID_FIELD_ID {
+        return load_row_id_sequence_from_context(ctx, fragment)
+            .await
+            .map(SpilledColumnValues::RowIds);
+    }
+    let kind = spilled_version_kind(field_id)?;
+    load_row_version_sequence_from_context(ctx, fragment, kind)
+        .await?
+        .map(SpilledColumnValues::Versions)
+        .ok_or_else(|| {
+            Error::internal(format!(
+                "fragment {} has no versions for spilled lineage column {field_id}",
+                fragment.id
+            ))
+        })
+}
+
+fn spilled_version_kind(field_id: i32) -> Result<RowVersionKind> {
+    match field_id {
+        ROW_CREATED_AT_VERSION_FIELD_ID => Ok(RowVersionKind::CreatedAt),
+        ROW_LAST_UPDATED_AT_VERSION_FIELD_ID => Ok(RowVersionKind::LastUpdatedAt),
+        _ => Err(Error::internal(format!(
+            "unknown spilled lineage column {field_id}"
+        ))),
+    }
+}
+
 /// Load one of `fragment`'s per-row version sequences using a commit-free
 /// [`FragmentReadContext`].
 pub async fn load_row_version_sequence_from_context(
@@ -194,22 +276,7 @@ pub async fn load_row_version_sequence_from_context(
     };
     match meta {
         RowDatasetVersionMeta::Column => {
-            let data_file = fragment.row_lineage_file(kind.field_id())?.ok_or_else(|| {
-                Error::corrupt_file(
-                    ctx.storage().base.clone(),
-                    format!(
-                        "fragment {} marks its {kind:?} versions as spilled but none of its \
-                         data files carries field {}",
-                        fragment.id,
-                        kind.field_id()
-                    ),
-                )
-            })?;
-            let key = RowVersionSequenceKey {
-                fragment_id: fragment.id,
-                field_id: kind.field_id(),
-                data_file,
-            };
+            let key = spilled_version_sequence_key(ctx, fragment, kind)?;
             ctx.storage()
                 .metadata_cache
                 .get_or_insert_with_key(key, || {

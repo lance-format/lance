@@ -18,6 +18,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use chrono::DateTime;
 use lance_core::utils::address::RowAddress;
+use lance_core::{ROW_ADDR, ROW_ID};
 use lance_index::IndexType;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::optimize::OptimizeOptions;
@@ -36,7 +37,10 @@ use lance_linalg::distance::MetricType;
 use lance_select::RowSetOps;
 use lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
-use lance_table::format::{DataFile, IndexMetadata};
+use lance_table::format::{DataFile, IndexMetadata, RowIdMeta};
+use lance_table_runtime::rowids::{
+    INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY, SPILL_ROW_LINEAGE_CONFIG_KEY,
+};
 use roaring::RoaringBitmap;
 use rstest::rstest;
 
@@ -45,7 +49,7 @@ use lance_file::version::LanceFileVersion;
 use lance_file::writer::FileWriterOptions;
 
 use crate::Dataset;
-use crate::dataset::optimize::{CompactionOptions, compact_files, remapping};
+use crate::dataset::optimize::{CompactionMode, CompactionOptions, compact_files, remapping};
 use crate::dataset::scanner::{RowAddrMask, RowAddrTreeMap};
 use crate::dataset::transaction::{DataOverlayGroup, Operation, RewriteGroup, Transaction};
 use crate::dataset::{
@@ -62,6 +66,7 @@ use crate::io::exec::filtered_read_proto::{
     filtered_read_exec_from_proto_v2, filtered_read_exec_to_proto_v2,
 };
 use crate::io::exec::fts::FlatMatchQueryExec;
+use crate::session::Session;
 #[cfg(feature = "substrait")]
 use datafusion::execution::{SessionState, TaskContext};
 #[cfg(feature = "substrait")]
@@ -843,6 +848,104 @@ async fn test_overlay_matches_respect_physical_row_selection(
         ids_from_batches(&[scanner.try_into_batch().await.unwrap()]),
         vec![1]
     );
+}
+
+#[tokio::test]
+async fn test_sparse_negated_overlay_replay_with_spilled_row_ids() {
+    const ROWS: i32 = 70_000;
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("age", DataType::Int32, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..ROWS)),
+            Arc::new(Int32Array::from_iter_values(
+                (0..ROWS).map(|id| if (4..=8).contains(&id) { 42 } else { 0 }),
+            )),
+        ],
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: (ROWS / 2) as usize,
+            enable_stable_row_ids: true,
+            session: Some(Arc::new(Session::default().with_read_memory_limit(1 << 20))),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .update_config([
+            (SPILL_ROW_LINEAGE_CONFIG_KEY, "true"),
+            (INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY, "0"),
+        ])
+        .await
+        .unwrap();
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: ROWS as usize,
+            compaction_mode: Some(CompactionMode::ForceBinaryCopy),
+            num_threads: Some(1),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let fragments = dataset.get_fragments();
+    assert_eq!(fragments.len(), 1);
+    assert!(matches!(
+        fragments[0].metadata().row_id_meta,
+        Some(RowIdMeta::Column)
+    ));
+    let fragment_id = fragments[0].id() as u32;
+    build_age_index(&mut dataset).await;
+    dataset.delete("id % 2 = 1").await.unwrap();
+    let dataset = commit_overlay(
+        dataset,
+        "age_spilled_replay",
+        u64::from(fragment_id),
+        &[1],
+        OverlayCoverage::dense(RoaringBitmap::from_iter([4, 6, 8, 10])),
+        vec![i32_array([Some(54), Some(0), Some(58), Some(50)])],
+    )
+    .await;
+    let address = |offset| u64::from(RowAddress::new_from_parts(fragment_id, offset));
+    let selection = RowAddrTreeMap::from_iter([4, 5, 6, 10, 12].map(address));
+    for use_index in [false, true] {
+        let mut scanner = dataset.scan();
+        scanner
+            .with_physical_row_addr_prefilter(selection.clone())
+            .filter("age NOT IN (0)")
+            .unwrap()
+            .project(&["id", "age"])
+            .unwrap()
+            .with_row_id()
+            .with_row_address()
+            .use_scalar_index(use_index);
+        let result = scanner.try_into_batch().await.unwrap();
+        let mut identities: Vec<_> = (0..result.num_rows())
+            .map(|row| {
+                (
+                    result["id"].as_primitive::<Int32Type>().value(row),
+                    result["age"].as_primitive::<Int32Type>().value(row),
+                    result[ROW_ID].as_primitive::<UInt64Type>().value(row),
+                    result[ROW_ADDR].as_primitive::<UInt64Type>().value(row),
+                )
+            })
+            .collect();
+        identities.sort_unstable();
+        assert_eq!(
+            identities,
+            [(4, 54, 4, address(4)), (10, 50, 10, address(10))]
+        );
+    }
 }
 
 /// A column repack moves base values without changing them, so an overlay on
