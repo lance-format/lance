@@ -199,7 +199,7 @@ impl JsonIndex {
         self
     }
 
-    /// Whether maintenance must infer a type for an empty or all-null target.
+    /// Whether maintenance must check new values for a fallback type change.
     ///
     /// Utf8 is the fallback when training sees no values. Numeric and boolean
     /// types were learned earlier and remain usable for null-only segments.
@@ -216,6 +216,36 @@ impl JsonIndex {
                 JsonTargetDataType::try_from(self.target_data_type_to_record()),
                 Ok(JsonTargetDataType::Unspecified | JsonTargetDataType::Utf8)
             )
+    }
+
+    /// Whether newly indexed values require rebuilding this fallback target.
+    ///
+    /// Consumes input up to the first non-null path value without retaining
+    /// batches. Null-only input and values of the existing type can be merged
+    /// incrementally. A type change requires rebuilding every segment to keep
+    /// their null entries in the same query domain.
+    ///
+    /// ```
+    /// # use lance_index::scalar::json::JsonIndex;
+    /// # use datafusion_execution::SendableRecordBatchStream;
+    /// # async fn check(index: &JsonIndex, new_rows: SendableRecordBatchStream)
+    /// #     -> lance_core::Result<bool> {
+    /// index.needs_type_rebuild(new_rows).await
+    /// # }
+    /// ```
+    pub async fn needs_type_rebuild(&self, new_data: SendableRecordBatchStream) -> Result<bool> {
+        if !self.needs_type_inference() {
+            return Ok(false);
+        }
+        let target_type = self.resolve_target_data_type()?.map(DataType::from);
+        let mut values = JsonIndexPlugin::extract_json(new_data, self.path.clone())?;
+        while let Some(batch) = values.try_next().await? {
+            if let Some(inferred_type) = JsonIndexPlugin::infer_type_from_batch(&batch, &self.path)?
+            {
+                return Ok(Some(inferred_type) != target_type);
+            }
+        }
+        Ok(false)
     }
 
     /// The raw `JsonTargetDataType` to write into details this index produces.
@@ -239,9 +269,8 @@ impl JsonIndex {
             .unwrap_or(crate::pb::JsonTargetDataType::Unspecified as i32)
     }
 
-    /// The type the target index was trained on, or `None` when an all-null
-    /// target has the fallback Utf8 type or its type cannot be recovered. In
-    /// either case a rebuild has to infer the type from the data again.
+    /// The type the target index was trained on, including a fallback Utf8
+    /// type. Returns `None` only when the type cannot be recovered.
     ///
     /// Prefers the value the details recorded. Indices built before that field
     /// existed record `Unspecified`, and so does a value this build does not
@@ -252,9 +281,6 @@ impl JsonIndex {
     /// here, because a rebuild driven by the result must not silently use the
     /// wrong type.
     fn resolve_target_data_type(&self) -> Result<Option<JsonIndexTargetType>> {
-        if self.needs_type_inference() {
-            return Ok(None);
-        }
         if let Some(recorded) = JsonIndexTargetType::from_pb(self.recorded_target_data_type) {
             return Ok(Some(recorded));
         }
@@ -510,9 +536,9 @@ impl ScalarIndex for JsonIndex {
     fn update_criteria(&self) -> UpdateCriteria {
         let target_criteria = self.target_index.update_criteria();
         UpdateCriteria {
-            // Retrain the target instead of merging new keys into its fallback
-            // schema. Rescanning also preserves the old rows' null entries.
-            requires_old_data: target_criteria.requires_old_data || self.needs_type_inference(),
+            // The maintenance planner checks new values for a type change
+            // before deciding whether the fallback target needs rebuilding.
+            requires_old_data: target_criteria.requires_old_data,
             data_criteria: json_scan_criteria(&target_criteria.data_criteria),
         }
     }
@@ -524,7 +550,11 @@ impl ScalarIndex for JsonIndex {
     fn derive_index_params(&self) -> Result<ScalarIndexParams> {
         let target_params = self.target_index.derive_index_params()?;
         let params = JsonIndexParameters {
-            target_data_type: self.resolve_target_data_type()?,
+            target_data_type: if self.needs_type_inference() {
+                None
+            } else {
+                self.resolve_target_data_type()?
+            },
             ..JsonIndexParameters::new(self.path.clone(), target_params)
         };
         Ok(params.into())

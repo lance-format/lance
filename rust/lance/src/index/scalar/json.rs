@@ -10,14 +10,40 @@ use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::pb::{JsonIndexDetails, JsonTargetDataType};
 use lance_index::scalar::json::JsonIndex;
 use lance_index::scalar::lance_format::LanceIndexStore;
-use lance_index::scalar::{CreatedIndex, OldIndexDataFilter};
+use lance_index::scalar::{CreatedIndex, OldIndexDataFilter, ScalarIndex};
 use lance_table::format::{IndexDetailsType, IndexMetadata};
 use prost::Message;
 
 use super::segment_merge::{SegmentMerge, empty_value_row_addr_stream};
+use super::{TrainingRows, TrainingScanOptions, scan_training_data};
 use crate::index::frag_reuse::{OpenPurpose, StagedRemappingPlans};
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::{Dataset, Error, Result};
+
+/// Inspect only newly indexed rows before expanding a JSON rebuild's coverage.
+pub(in crate::index) async fn needs_type_rebuild(
+    dataset: &Dataset,
+    field_path: &str,
+    index: &dyn ScalarIndex,
+    rows: TrainingRows,
+) -> Result<bool> {
+    let Some(json) = index
+        .as_any()
+        .downcast_ref::<JsonIndex>()
+        .filter(|json| json.needs_type_inference())
+    else {
+        return Ok(false);
+    };
+    let data = scan_training_data(
+        dataset,
+        field_path,
+        &index.update_criteria().data_criteria,
+        Some(rows),
+        TrainingScanOptions::default(),
+    )
+    .await?;
+    json.needs_type_rebuild(data).await
+}
 
 /// Prefer a learned type over a null-only Utf8 delta that looks like a fallback.
 pub(in crate::index) async fn reference_with_learned_type<'a>(
