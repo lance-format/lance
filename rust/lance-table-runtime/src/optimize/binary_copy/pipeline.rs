@@ -408,6 +408,26 @@ async fn run_synchronous(
     writer.finish().await
 }
 
+async fn next_open<T>(
+    opens: &mut (impl futures::Stream<Item = T> + Unpin),
+    reads: &mut (impl futures::Stream<Item = Result<FetchedUnit>> + Unpin),
+    tx: &mpsc::Sender<FetchedUnit>,
+) -> Result<Option<T>> {
+    // A later footer may need bytes held by an earlier page response.
+    // Keep consuming ordered reads so the scheduler can refund those bytes.
+    loop {
+        tokio::select! {
+            biased;
+            opened = opens.next() => return Ok(opened),
+            Some(unit) = reads.next() => {
+                if tx.send(unit?).await.is_err() {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+}
+
 async fn run_pipelined(
     ctx: &CopyContext<'_>,
     open_items: Vec<(usize, &DataFile, Option<BinaryCopyInput>)>,
@@ -441,7 +461,7 @@ async fn run_pipelined(
         let mut producer_baseline_encodings = Vec::new();
         let mut col_has_pages = vec![false; column_count];
 
-        while let Some(opened) = open_stream.next().await {
+        while let Some(opened) = next_open(&mut open_stream, &mut in_flight, &tx).await? {
             let (file_idx, df, input) = opened?;
             let work_items = plan_file_work(
                 ctx,
@@ -607,4 +627,31 @@ pub(super) async fn run_binary_copy_pipeline(
         return Err(err);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pending_open_does_not_block_earlier_reads() {
+        // Model a footer waiting for scheduler bytes held by a page response.
+        let (refund, footer) = tokio::sync::oneshot::channel();
+        let mut reads = FuturesOrdered::new();
+        reads.push_back(async move {
+            refund.send(()).unwrap();
+            Ok(FetchedUnit::StartFile(vec![]))
+        });
+        let mut opens = futures::stream::once(footer).map(|r| r.unwrap());
+        let (tx, mut rx) = mpsc::channel(1);
+        let opened = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            next_open(&mut opens, &mut reads, &tx),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(opened, Some(()));
+        assert!(matches!(rx.try_recv(), Ok(FetchedUnit::StartFile(_))));
+    }
 }

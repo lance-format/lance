@@ -65,16 +65,18 @@ impl CompactionIoPool {
             store.io_parallelism().max(1)
         };
         let block_size = store.block_size();
-        // Under a constrained policy, force the standard scheduler with
-        // concurrency 1 so multi-page spilled reads and prefetches never
-        // exceed one in-flight request per store.
-        let scheduler = match self.io_buffer_bytes {
-            Some(bytes) => ScanScheduler::new_with_io_parallelism(
-                store.clone(),
-                SchedulerConfig::new(bytes),
-                NonZeroU32::MIN,
-            ),
-            None => ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store)),
+        // The lite scheduler limits bytes but not physical reads. A single
+        // page batch can submit several disjoint ranges, even on file+uring.
+        let config = SchedulerConfig {
+            io_buffer_size_bytes: self
+                .io_buffer_bytes
+                .unwrap_or_else(SchedulerConfig::default_io_buffer_bytes),
+            use_lite_scheduler: Some(false),
+        };
+        let scheduler = if self.constrained {
+            ScanScheduler::new_with_io_parallelism(store.clone(), config, NonZeroU32::MIN)
+        } else {
+            ScanScheduler::new(store.clone(), config)
         };
         StoreSlot {
             store,

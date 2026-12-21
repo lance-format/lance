@@ -709,7 +709,7 @@ async fn test_binary_copy_pipeline_overlaps_reads_within_byte_budget(
     let expected = read_ids_and_payloads(&base_table).await;
 
     let counters = Arc::new(ProbeCounters::default());
-    let mut table = open_with_probe(&uri, 4, counters.clone()).await;
+    let mut table = open_with_probe(&uri, 2, counters.clone()).await;
     let original_fragments = table.fragments().as_ref().clone();
     // Force >= 2 output files so V2_0 structural header-column reset is exercised.
     let options = CompactionOptions {
@@ -744,8 +744,8 @@ async fn test_binary_copy_pipeline_overlaps_reads_within_byte_budget(
     .unwrap();
     let peak = counters.peak_in_flight_gets.load(Ordering::SeqCst);
     assert!(
-        (2..=4).contains(&peak),
-        "expected copy peak in 2..=4 for {version:?}, got {peak}"
+        peak == 2,
+        "expected copy peak of 2 for {version:?}, got {peak}"
     );
     assert!(new_fragments.len() >= 2);
     let result = RewriteResult {
