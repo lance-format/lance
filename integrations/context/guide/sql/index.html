@@ -3712,6 +3712,21 @@ in labels.</p>
 <td>Microseconds this process's Lance reads spent, summed over reads: <code>queue</code> (waiting to be issued), <code>reserve</code> (waiting for the native budget) and <code>read</code> (on storage, retries included).</td>
 </tr>
 <tr>
+<td><code>sql_lance_cache_lookups_total{cache, outcome}</code></td>
+<td>counter</td>
+<td>Lookups in this node's caches of what Lance reads: the opened dataset versions it keeps for reuse (<code>dataset</code>), and Lance's <code>metadata</code> cache (manifests, deletion files, file metadata) and <code>index</code> cache, which every dataset the node opens shares. <code>outcome</code>: <code>hit</code>, or <code>miss</code> (loaded instead). Published every quarter second.</td>
+</tr>
+<tr>
+<td><code>sql_lance_cache_entries{cache}</code></td>
+<td>gauge</td>
+<td>Entries these caches hold.</td>
+</tr>
+<tr>
+<td><code>sql_lance_cache_bytes{cache}</code></td>
+<td>gauge</td>
+<td>Bytes the entries of the <code>metadata</code> and <code>index</code> caches take (<code>SQL_METADATA_CACHE_BYTES</code> and <code>SQL_INDEX_CACHE_BYTES</code> bound them).</td>
+</tr>
+<tr>
 <td><code>sql_spill_swept_directories_total</code></td>
 <td>counter</td>
 <td>Spill directories of stopped servers that this server's sweeps removed (see <strong>Spill directories</strong> under <a href="#enabling-sql">Enabling SQL</a>).</td>
