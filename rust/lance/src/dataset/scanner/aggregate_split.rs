@@ -26,7 +26,7 @@ use lance_datafusion::aggregate::Aggregate;
 use lance_datafusion::exec::{LanceExecutionOptions, OneShotExec, execute_plan};
 
 use super::plan::PlanTarget;
-use super::{DatasetRecordBatchStream, FragmentSlice, Scanner, SplitOptions};
+use super::{DatasetRecordBatchStream, FragmentSlice, IndexSplitPolicy, Scanner, SplitOptions};
 use crate::{Error, Result};
 
 /// Coordinator state for a distributed aggregate. See [`Scanner::plan_aggregate_splits`]
@@ -168,7 +168,34 @@ impl Scanner {
         &self,
         options: &SplitOptions,
     ) -> Result<AggregateSplitPlan> {
-        options.validate()?;
+        self.plan_aggregate_splits_by_index(options, &IndexSplitPolicy::default())
+            .await
+    }
+
+    /// Plan partial aggregates with separate split sizes for indexed and unindexed input.
+    ///
+    /// Only the scan filter determines index coverage. A filter on an individual
+    /// aggregate can still contribute columns to the byte estimate. Execute and
+    /// merge the splits as for [`Self::plan_aggregate_splits`].
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # use lance::dataset::scanner::{AggregateExpr, IndexSplitPolicy, SplitOptions};
+    /// # async fn example(dataset: &Dataset) -> Result<()> {
+    /// let mut scan = dataset.scan();
+    /// scan.filter("id LIKE 'abc%'")?
+    ///     .aggregate(AggregateExpr::builder().count_star().alias("n").build())?;
+    /// let policy = IndexSplitPolicy::default().with_unindexed_max_rows(50_000);
+    /// let plan = scan.plan_aggregate_splits_by_index(&SplitOptions::default(), &policy).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn plan_aggregate_splits_by_index(
+        &self,
+        options: &SplitOptions,
+        policy: &IndexSplitPolicy,
+    ) -> Result<AggregateSplitPlan> {
+        policy.validate(options)?;
         let aggregate = self.split_aggregate()?;
         self.validate_options()?;
         let projection = self.source_projection()?;
@@ -177,7 +204,9 @@ impl Scanner {
             aggregate,
             AggregateMode::Partial,
         )?;
-        let splits = self.plan_fragment_slices(options, &projection).await?;
+        let splits = self
+            .plan_fragment_slices(options, policy, &projection)
+            .await?;
         Ok(AggregateSplitPlan {
             splits,
             partial,

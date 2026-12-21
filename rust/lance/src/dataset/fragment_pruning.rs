@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use arrow_schema::DataType;
 use async_recursion::async_recursion;
@@ -31,6 +32,12 @@ use crate::index::scalar::{
     IndexDetails, fragment_pruning_has_file_size, open_scalar_index_for_pruning,
 };
 
+struct PruningIndices {
+    listing: Arc<Vec<IndexMetadata>>,
+    pruning: Vec<IndexMetadata>,
+    info: ScalarIndexInfo,
+}
+
 impl Dataset {
     /// Return the physical fragment IDs that may contain rows matching `filter`
     /// in this dataset snapshot.
@@ -59,6 +66,15 @@ impl Dataset {
     /// # }
     /// ```
     pub async fn candidate_fragment_ids(&self, filter: ExprFilter) -> Result<RoaringBitmap> {
+        Ok(self.candidates_and_indices(filter).await?.0)
+    }
+
+    // Split sizing can reuse the snapshot listing if pruning needed it.
+    // Address-only filters still avoid loading indices altogether.
+    pub(super) async fn candidates_and_indices(
+        &self,
+        filter: ExprFilter,
+    ) -> Result<(RoaringBitmap, Option<Arc<Vec<IndexMetadata>>>)> {
         let schema = self.scan().filterable_schema()?;
         let expr = filter.to_datafusion_with_arrow(
             self.schema(),
@@ -75,14 +91,16 @@ impl Dataset {
         if all_fragments.is_empty()
             || self.manifest.data_storage_format.lance_file_format() == ConcreteFileVersion::V1
         {
-            return Ok(all_fragments.clone());
+            return Ok((all_fragments.clone(), None));
         }
 
         let expr = Planner::new(schema).optimize_expr(expr)?;
-        self.evaluate_fragment_filter(&expr, &OnceCell::new()).await
+        let indices = OnceCell::new();
+        let candidates = self.evaluate_fragment_filter(&expr, &indices).await?;
+        Ok((candidates, indices.into_inner().map(|i| i.listing)))
     }
 
-    async fn fragment_pruning_index_info(&self) -> Result<(Vec<IndexMetadata>, ScalarIndexInfo)> {
+    async fn fragment_pruning_index_info(&self) -> Result<PruningIndices> {
         let indices = self.load_indices().await?;
         let pruning_indices: Vec<_> = indices
             .iter()
@@ -99,14 +117,18 @@ impl Dataset {
         let index_info = self
             .scalar_index_info_for_segments_ignoring(&pruning_indices, &HashSet::new())
             .await?;
-        Ok((pruning_indices, index_info))
+        Ok(PruningIndices {
+            listing: indices,
+            pruning: pruning_indices,
+            info: index_info,
+        })
     }
 
     #[async_recursion]
     async fn evaluate_fragment_filter(
         &self,
         expr: &Expr,
-        indices: &OnceCell<(Vec<IndexMetadata>, ScalarIndexInfo)>,
+        indices: &OnceCell<PruningIndices>,
     ) -> Result<RoaringBitmap> {
         let all_fragments = self.fragment_bitmap().as_ref();
         let columns = expr.column_refs();
@@ -150,13 +172,13 @@ impl Dataset {
             return Ok(all_fragments.clone());
         }
 
-        let (pruning_indices, index_info) = indices
+        let indices = indices
             .get_or_try_init(|| self.fragment_pruning_index_info())
             .await?;
-        let Some(query) = create_filter_plan(expr.clone(), index_info, true)?.index_query else {
+        let Some(query) = create_filter_plan(expr.clone(), &indices.info, true)?.index_query else {
             return Ok(all_fragments.clone());
         };
-        self.evaluate_fragment_query(&query, pruning_indices).await
+        self.evaluate_fragment_query(&query, &indices.pruning).await
     }
 
     #[async_recursion]
