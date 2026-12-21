@@ -540,9 +540,12 @@ public class WriteDatasetBuilder {
     // enableNamespaceStorageOptions to JNI.
     // Rust installs ExternalManifestCommitHandler when namespaceClientManagedVersioning is true,
     // and installs LanceNamespaceStorageOptionsProvider only when enableNamespaceStorageOptions is
-    // true.
+    // true. Managed-versioning writes keep credential refresh enabled even when the initial
+    // response omits storageOptions, unless the caller explicitly sets
+    // ignoreNamespaceStorageOptions(true).
     boolean enableNamespaceStorageOptions =
-        !ignoreNamespaceStorageOptions && namespaceStorageOptions != null;
+        !ignoreNamespaceStorageOptions
+            && (namespaceClientManagedVersioning || namespaceStorageOptions != null);
     if (namespaceClientManagedVersioning || enableNamespaceStorageOptions) {
       return createDatasetWithStreamAndNamespaceClient(
           effectiveAllocator,
