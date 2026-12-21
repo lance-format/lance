@@ -147,8 +147,10 @@ impl<'a> Window<'a> {
                         != latest.schema.field_by_id(*id).is_some()
             }
             Part::FieldDefinition(id) => {
-                since.schema.field_by_id(*id).map(definition)
-                    != latest.schema.field_by_id(*id).map(definition)
+                // A new field can reuse both the old id and its exact definition.
+                self.removed_fields.contains(id)
+                    || since.schema.field_by_id(*id).map(definition)
+                        != latest.schema.field_by_id(*id).map(definition)
             }
             Part::FieldTypeIdentity(id) => match (
                 since.schema.field_by_id(*id),

@@ -18,24 +18,29 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema};
 use arrow_select::concat::concat_batches;
 use datafusion::scalar::ScalarValue;
-use futures::{StreamExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, Result};
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::scalar::bitmap::BitmapIndex;
-use lance_index::scalar::zonemap::ZoneMapIndex;
+use lance_index::scalar::{ScalarIndex, zonemap::ZoneMapIndex};
 use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::utils::tracking_store::IoStats;
 use lance_select::{RowAddrSelection, RowAddrTreeMap};
-use lance_table::format::Fragment;
+use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 
+use super::index::IndexReadSchedulers;
 use super::overlay::{collect_overlay_stale_frags, overlaid_fragments};
 use super::rowids::{get_row_id_index_with, load_row_id_sequence};
 use super::transaction::Operation;
 use super::{Dataset, fragment::FileFragment, versions};
-use crate::index::{DatasetIndexExt, loading::DatasetIndexInternalExt};
+use crate::index::{
+    DatasetIndexExt,
+    loading::{DatasetIndexInternalExt, load_all_indices},
+    scalar::open_scalar_index_for_pruning,
+};
 
 impl Dataset {
     /// Read IO counters without resetting them.
@@ -266,14 +271,7 @@ impl<'a> DatasetStatistics<'a> {
 
         // Keep the opened indices alive so the `ZoneMapIndex` refs we fold over
         // stay borrowed.
-        let mut opened = Vec::with_capacity(segments.len());
-        for idx in &segments {
-            opened.push(
-                dataset
-                    .open_generic_index(&field_path, &idx.uuid, &NoOpMetricsCollector)
-                    .await?,
-            );
-        }
+        let opened = open_zonemap_segments(dataset, &segments, |_| Ok(field_path.clone())).await?;
         let Some(zonemaps) = opened
             .iter()
             .map(|index| index.as_any().downcast_ref::<ZoneMapIndex>())
@@ -335,20 +333,21 @@ impl<'a> DatasetStatistics<'a> {
             )));
         }
 
-        let mut batches = Vec::with_capacity(segments.len());
-        let mut rows_per_zone = Vec::with_capacity(segments.len());
-        for idx in &segments {
+        let opened = open_zonemap_segments(dataset, &segments, |idx| {
             let Some(field_id) = idx.keyed_field() else {
                 return Err(Error::invalid_input(format!(
                     "zone_statistics: index '{index_name}' segment {} has no keyed field",
                     idx.uuid
                 )));
             };
-            let field_path = dataset.schema().field_path(field_id)?;
-            let opened = dataset
-                .open_generic_index(&field_path, &idx.uuid, &NoOpMetricsCollector)
-                .await?;
-            let Some(zonemap) = opened.as_any().downcast_ref::<ZoneMapIndex>() else {
+            dataset.schema().field_path(field_id)
+        })
+        .await?;
+
+        let mut batches = Vec::with_capacity(segments.len());
+        let mut rows_per_zone = Vec::with_capacity(segments.len());
+        for (idx, index) in segments.iter().zip(&opened) {
+            let Some(zonemap) = index.as_any().downcast_ref::<ZoneMapIndex>() else {
                 return Err(Error::invalid_input(format!(
                     "zone_statistics: index '{index_name}' segment {} is not a ZoneMapIndex",
                     idx.uuid
@@ -848,6 +847,66 @@ async fn row_addrs_to_stable_row_ids(dataset: &Dataset, row_addrs: &[u64]) -> Re
         row_ids.push(row_id);
     }
     Ok(row_ids)
+}
+
+/// Compute the tightest `io_parallelism` across the distinct object stores
+/// backing `segments`, resolving bases in manifest traversal order.
+async fn zonemap_open_concurrency(dataset: &Dataset, segments: &[&IndexMetadata]) -> Result<usize> {
+    if segments.len() <= 1 {
+        return Ok(1);
+    }
+    let mut seen_bases = Vec::<Option<u32>>::new();
+    let mut min_parallelism = usize::MAX;
+    for idx in segments {
+        if !seen_bases.contains(&idx.base_id) {
+            seen_bases.push(idx.base_id);
+            let store = dataset.object_store_for_index(idx).await?;
+            min_parallelism = min_parallelism.min(store.io_parallelism().max(1));
+        }
+    }
+    Ok(min_parallelism.min(segments.len()).max(1))
+}
+
+/// Open ZoneMap segments using a shared scheduler per resolved object store,
+/// bounded by the tightest store `io_parallelism` and yielding in manifest order.
+async fn open_zonemap_segments<F>(
+    dataset: &Dataset,
+    segments: &[&IndexMetadata],
+    resolve_field_path: F,
+) -> Result<Vec<Arc<dyn ScalarIndex>>>
+where
+    F: Fn(&IndexMetadata) -> Result<String> + Sync,
+{
+    match segments {
+        [] => return Ok(Vec::new()),
+        [idx] => {
+            let field_path = resolve_field_path(idx)?;
+            let opened = dataset
+                .open_scalar_index(&field_path, &idx.uuid, &NoOpMetricsCollector)
+                .await?;
+            return Ok(vec![opened]);
+        }
+        _ => {}
+    }
+
+    // Reuse one manifest index listing across all segments so manifests without
+    // an ETag do not re-read storage on every segment open.
+    let stored = load_all_indices(dataset).await?;
+    let stored = stored.as_slice();
+    let concurrency = zonemap_open_concurrency(dataset, segments).await?;
+    let schedulers = IndexReadSchedulers::default();
+    let schedulers = &schedulers;
+    let resolve_field_path = &resolve_field_path;
+
+    stream::iter(0..segments.len())
+        .map(|i| async move {
+            let idx = segments[i];
+            let field_path = resolve_field_path(idx)?;
+            open_scalar_index_for_pruning(dataset, &field_path, idx, stored, Some(schedulers)).await
+        })
+        .buffered(concurrency)
+        .try_collect()
+        .await
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -2653,5 +2712,19 @@ mod tests {
             other => panic!("unexpected value type {other}"),
         };
         check_variable_width_offsets(&scalars, &value_type).unwrap();
+    }
+
+    #[test]
+    fn zonemap_statistics_futures_are_send() {
+        fn assert_send<F: std::future::Future + Send>(_: F)
+        where
+            F::Output: Send,
+        {
+        }
+        fn check(dataset: &Dataset) {
+            assert_send(dataset.statistics().column_value_range("id"));
+            assert_send(dataset.statistics().zone_statistics("id_idx"));
+        }
+        let _ = check;
     }
 }

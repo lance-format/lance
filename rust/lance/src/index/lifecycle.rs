@@ -1558,7 +1558,7 @@ pub(in crate::index) async fn decide_segment_commit(
         if let Some(fragment_bitmap) = &segment.fragment_bitmap {
             let mut bitmap = fragment_bitmap.clone();
             if let Some(reuse) = &recovered_v0 {
-                reuse.remap_fragment_bitmap(&mut bitmap)?;
+                reuse.remap_fragment_bitmap_for_index(&mut bitmap, index_name)?;
                 bitmap &= &dataset_fragments;
                 if !incoming_fragments.is_disjoint(&bitmap) {
                     let overlap = &incoming_fragments & &bitmap;

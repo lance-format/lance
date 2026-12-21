@@ -387,9 +387,10 @@ async fn listing_with_v0_coverage(
     }
     let history = open_v0_frag_reuse_index(table, fri).await?;
     let mut remapped = raw.as_ref().clone();
-    for index in &mut remapped {
+    // System bitmaps describe internal state, not user-index coverage.
+    for index in remapped.iter_mut().filter(|index| !is_system_index(index)) {
         if let Some(bitmap) = &mut index.fragment_bitmap {
-            history.remap_fragment_bitmap(bitmap)?;
+            history.remap_fragment_bitmap_for_index(bitmap, &index.name)?;
         }
     }
     let remapped = Arc::new(remapped);
@@ -868,6 +869,96 @@ async fn indexed_fragment_unchanged(
 mod tests {
     use super::*;
     use crate::TableBuilder;
+    use crate::frag_reuse::build_frag_reuse_index_metadata;
+    use crate::test_util::test_commit_table;
+    use lance_core::utils::address::RowAddress;
+    use lance_table::system_index::frag_reuse::{
+        FragDigest, FragReuseGroup, FragReuseIndexDetails, FragReuseVersion,
+    };
+    use lance_table::system_index::mem_wal::MEM_WAL_INDEX_NAME;
+    use roaring::RoaringTreemap;
+    use tracing::instrument::WithSubscriber;
+    use tracing_mock::{expect, subscriber};
+
+    #[rstest::rstest]
+    #[case::fully_indexed(false)]
+    #[case::straddling_user_index(true)]
+    #[tokio::test]
+    async fn v0_coverage_preserves_system_metadata(#[case] is_straddling: bool) {
+        let table = test_commit_table(2, 2).await;
+        let digest = |id, physical_rows| FragDigest {
+            id,
+            physical_rows,
+            num_deleted_rows: 0,
+        };
+        let changed = RoaringTreemap::from_iter(
+            [10, 11].map(|id| u64::from(RowAddress::new_from_parts(id, 0))),
+        );
+        let mut changed_row_addrs = Vec::new();
+        changed.serialize_into(&mut changed_row_addrs).unwrap();
+        // Fragment 10 came from an earlier deferred compaction. The FRI's
+        // own bitmap describes that output, not user-index coverage of [10, 11].
+        let fri = build_frag_reuse_index_metadata(
+            &table,
+            None,
+            FragReuseIndexDetails {
+                versions: vec![FragReuseVersion {
+                    dataset_version: 2,
+                    groups: vec![FragReuseGroup {
+                        changed_row_addrs,
+                        old_frags: vec![digest(10, 1), digest(11, 1)],
+                        new_frags: vec![digest(12, 2)],
+                    }],
+                }],
+            },
+            RoaringBitmap::from_iter([10]),
+        )
+        .await
+        .unwrap();
+        let mut mem_wal = fri.clone();
+        mem_wal.uuid = Uuid::new_v4();
+        mem_wal.name = MEM_WAL_INDEX_NAME.to_string();
+        mem_wal.index_details = None;
+        let mut user_index = mem_wal.clone();
+        user_index.uuid = Uuid::new_v4();
+        user_index.name = "user_idx".to_string();
+        if !is_straddling {
+            user_index.fragment_bitmap.as_mut().unwrap().insert(11);
+        }
+        let raw = Arc::new(vec![fri.clone(), mem_wal.clone(), user_index]);
+        let key = DerivedIndexListingKey {
+            version: table.version_id(),
+            store_identity: &table.state.object_store.store_prefix,
+            e_tag: table.state.manifest_location.e_tag.as_deref(),
+        };
+        let mut mock = subscriber::mock().with_filter(|metadata| {
+            metadata.target() == "lance_table::system_index::frag_reuse"
+                && *metadata.level() == tracing::Level::WARN
+        });
+        if is_straddling {
+            mock = mock.event(
+                expect::event()
+                    .at_level(tracing::Level::WARN)
+                    .with_fields(expect::field("index_name").with_value(&"user_idx")),
+            );
+        }
+        let (subscriber, handle) = mock.only().run_with_handle();
+        let actual = listing_with_v0_coverage(&table, raw, key)
+            .with_subscriber(subscriber)
+            .await
+            .unwrap();
+        handle.assert_finished();
+        assert_eq!(actual[0], fri);
+        assert_eq!(actual[1], mem_wal);
+        assert_eq!(
+            actual[2].fragment_bitmap,
+            Some(if is_straddling {
+                RoaringBitmap::new()
+            } else {
+                RoaringBitmap::from_iter([12])
+            })
+        );
+    }
 
     #[test]
     fn restore_v0_coverage_across_groups_and_withdraw_invalidated_sources() {
