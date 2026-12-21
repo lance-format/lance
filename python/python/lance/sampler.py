@@ -257,6 +257,23 @@ def _sample_scan(
         yield from result.to_batches(max_chunksize=batch_size)
 
 
+def _has_saved_row_selection(dataset: lance.LanceDataset) -> bool:
+    """Whether the default scan options select a subset of the dataset's rows."""
+    defaults = getattr(dataset, "_default_scan_options", None) or {}
+    return any(
+        defaults.get(key) is not None
+        for key in (
+            "filter",
+            "fragments",
+            "fragment_slices",
+            "limit",
+            "offset",
+            "row_addr_allowlist",
+            "row_addr_blocklist",
+        )
+    )
+
+
 def maybe_sample(
     dataset: Union[str, Path, lance.LanceDataset],
     n: int,
@@ -326,11 +343,7 @@ def maybe_sample(
         columns = [columns]
 
     full_scan = n >= len(dataset)
-    defaults = getattr(dataset, "_default_scan_options", None) or {}
-    scoped_sample = filt is None and any(
-        defaults.get(key) is not None
-        for key in ("filter", "fragments", "fragment_slices", "limit", "offset")
-    )
+    scoped_sample = filt is None and _has_saved_row_selection(dataset)
     if full_scan or scoped_sample:
         batches = dataset.to_batches(
             columns=columns,
@@ -623,6 +636,10 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
     Setting ``randomize=True`` shuffles batches within each rank using a
     bounded shuffle buffer. Each row stays on the same rank across epochs.
 
+    If the dataset's ``default_scan_options`` select a subset of the rows and no
+    filter is passed, the batches cover that subset. Each rank then stores the
+    row IDs of the subset in memory.
+
     Set ``materialize_row_ids=True`` to collect the matching row IDs on each
     rank before fetching any batches. With ``randomize=True``, all ranks
     shuffle the same IDs using the seed plus epoch, then each rank reads
@@ -832,18 +849,8 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
             ids = pa.array(shard[start : start + batch_size])
             yield from snapshot.take_row_ids(ids, columns=columns).to_batches()
 
-    def _sample_all(
-        self,
-        dataset: lance.LanceDataset,
-        batch_size: int,
-        columns: Optional[Union[List[str], Dict[str, str]]],
-        batch_readahead: int,
-    ) -> Generator[pa.RecordBatch, None, None]:
-        # A computed projection calls take once per batch, unlike native take_scan.
-        # Keep every take on the version used to plan the ranges.
-        if isinstance(columns, dict):
-            dataset = copy.copy(dataset)
-        total = dataset.count_rows()
+    def _batch_starts(self, total: int, batch_size: int) -> Union[range, List[int]]:
+        """Offsets of the batches this rank reads out of ``total`` rows."""
         stop = total
         if not self._even_batches:
             num_batches = -(-total // batch_size)
@@ -857,6 +864,42 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         if self._randomize:
             starts = list(starts)
             random.Random(self._seed + self._epoch).shuffle(starts)
+        return starts
+
+    def _sample_saved_selection(
+        self,
+        dataset: lance.LanceDataset,
+        batch_size: int,
+        columns: Optional[Union[List[str], Dict[str, str]]],
+        batch_readahead: int,
+    ) -> Generator[pa.RecordBatch, None, None]:
+        # Offsets passed to take and take_scan address the whole dataset, not the
+        # saved scan, so resolve the selected rows once and take them by ID.
+        snapshot = copy.copy(dataset)
+        row_ids = snapshot.to_table(
+            columns=[],
+            with_row_id=True,
+            scan_in_order=True,
+            batch_readahead=batch_readahead,
+            include_deleted_rows=False,
+        )["_rowid"].combine_chunks()
+        for start in self._batch_starts(len(row_ids), batch_size):
+            ids = row_ids.slice(start, batch_size)
+            yield from snapshot.take_row_ids(ids, columns=columns).to_batches()
+
+    def _sample_all(
+        self,
+        dataset: lance.LanceDataset,
+        batch_size: int,
+        columns: Optional[Union[List[str], Dict[str, str]]],
+        batch_readahead: int,
+    ) -> Generator[pa.RecordBatch, None, None]:
+        # A computed projection calls take once per batch, unlike native take_scan.
+        # Keep every take on the version used to plan the ranges.
+        if isinstance(columns, dict):
+            dataset = copy.copy(dataset)
+        total = dataset.count_rows()
+        starts = self._batch_starts(total, batch_size)
 
         if isinstance(columns, dict):
             # take_scan reads plain columns only; take evaluates the expressions.
@@ -906,6 +949,10 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         if filter is not None:
             return self._sample_by_row_id(
                 dataset, batch_size, columns, batch_readahead, filter
+            )
+        if _has_saved_row_selection(dataset):
+            return self._sample_saved_selection(
+                dataset, batch_size, columns, batch_readahead
             )
         return self._sample_all(dataset, batch_size, columns, batch_readahead)
 
