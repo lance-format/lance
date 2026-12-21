@@ -4050,31 +4050,10 @@ enum OtherFieldWrite {
     Replacement,
 }
 
-/// A write of a field an index does not index leaves that index's fragment
-/// coverage alone: the full-text query keeps using the index, without a flat
-/// scan of the written fragment.
-#[rstest]
-#[tokio::test]
-async fn test_fts_coverage_survives_write_of_other_field(
-    #[values(OtherFieldWrite::Overlay, OtherFieldWrite::Replacement)] write: OtherFieldWrite,
-    #[values(false, true)] stable_row_ids: bool,
-    #[values(false, true)] cloned: bool,
-) {
-    let (dataset, _dirs) = indexed_text_dataset(stable_row_ids, cloned).await;
-    let covered = |dataset: &Dataset| {
-        let dataset = dataset.clone();
-        async move {
-            let indices = dataset.load_indices().await.unwrap();
-            indices
-                .iter()
-                .filter(|index| index.fields == vec![1])
-                .map(|index| index.fragment_bitmap.clone().unwrap_or_default())
-                .fold(RoaringBitmap::new(), |all, bitmap| all | bitmap)
-        }
-    };
-    assert_eq!(covered(&dataset).await, RoaringBitmap::from_iter([0, 1]));
-
-    let dataset = match write {
+/// Write new values of `id` into fragment 0: row 1 for an overlay, every row
+/// for a column replacement.
+async fn write_other_field(dataset: Dataset, write: OtherFieldWrite) -> Dataset {
+    match write {
         OtherFieldWrite::Overlay => {
             commit_overlay(
                 dataset,
@@ -4111,7 +4090,34 @@ async fn test_fts_coverage_survives_write_of_other_field(
             .await
             .unwrap()
         }
+    }
+}
+
+/// A write of a field an index does not index leaves that index's fragment
+/// coverage alone: the full-text query keeps using the index, without a flat
+/// scan of the written fragment.
+#[rstest]
+#[tokio::test]
+async fn test_fts_coverage_survives_write_of_other_field(
+    #[values(OtherFieldWrite::Overlay, OtherFieldWrite::Replacement)] write: OtherFieldWrite,
+    #[values(false, true)] stable_row_ids: bool,
+    #[values(false, true)] cloned: bool,
+) {
+    let (dataset, _dirs) = indexed_text_dataset(stable_row_ids, cloned).await;
+    let covered = |dataset: &Dataset| {
+        let dataset = dataset.clone();
+        async move {
+            let indices = dataset.load_indices().await.unwrap();
+            indices
+                .iter()
+                .filter(|index| index.fields == vec![1])
+                .map(|index| index.fragment_bitmap.clone().unwrap_or_default())
+                .fold(RoaringBitmap::new(), |all, bitmap| all | bitmap)
+        }
     };
+    assert_eq!(covered(&dataset).await, RoaringBitmap::from_iter([0, 1]));
+
+    let dataset = write_other_field(dataset, write).await;
 
     assert_eq!(
         covered(&dataset).await,
@@ -4139,6 +4145,47 @@ async fn test_fts_coverage_survives_write_of_other_field(
         fts_ids_matching(&dataset, "apple").await,
         vec![expected_first, expected_id]
     );
+}
+
+/// Compacting fragment 1 alone, after a write of `id` into fragment 0, keeps
+/// the full-text index on `text` covering both fragments: neither the write
+/// nor the compaction changed any indexed document.
+#[rstest]
+#[tokio::test]
+async fn test_fts_coverage_survives_compaction_after_write_of_other_field(
+    #[values(
+        None,
+        Some(OtherFieldWrite::Overlay),
+        Some(OtherFieldWrite::Replacement)
+    )]
+    write: Option<OtherFieldWrite>,
+    #[values(false, true)] stable_row_ids: bool,
+    #[values(false, true)] cloned: bool,
+) {
+    let (mut dataset, _dirs) = indexed_text_dataset(stable_row_ids, cloned).await;
+    if let Some(write) = write {
+        dataset = write_other_field(dataset, write).await;
+    }
+    dataset.delete("id = 11").await.unwrap();
+    let options = CompactionOptions {
+        excluded_fragment_ids: vec![0],
+        materialize_deletions_threshold: 0.0,
+        ..Default::default()
+    };
+    compact_files(&mut dataset, options, None).await.unwrap();
+    let fragment_ids: Vec<u64> = dataset.fragments().iter().map(|f| f.id).collect();
+    assert_eq!(fragment_ids, vec![0, 2]);
+
+    let stats = dataset.index_statistics("text_idx").await.unwrap();
+    let stats: serde_json::Value = serde_json::from_str(&stats).unwrap();
+    assert_eq!(stats["num_indexed_fragments"], 2, "{stats}");
+    let mut scanner = dataset.scan();
+    scanner
+        .full_text_search(FullTextSearchQuery::new("apple".to_owned()))
+        .unwrap();
+    let plan = scanner.explain_plan(true).await.unwrap();
+    assert!(!plan.contains("FlatMatchQuery"), "{plan}");
+    assert_eq!(fts_ids_matching(&dataset, "mango").await, vec![6]);
 }
 
 fn combined_fields_query(terms: &str, columns: &[&str]) -> FullTextSearchQuery {
