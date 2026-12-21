@@ -41,6 +41,7 @@ mod topk_late_materialization;
 mod transaction_file;
 #[cfg(feature = "slow_tests")]
 mod utils;
+mod zonemap_statistics_concurrency;
 
 #[tokio::test]
 async fn add_columns_udf_rejects_swapped_struct_children() -> Result<()> {
