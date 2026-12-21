@@ -7,16 +7,17 @@
 //! [`Action`]. [`MergeLedger`] turns those tags into the rows a write node must
 //! write, and keeps the bookkeeping every node needs: duplicate detection under
 //! [`SourceDedupeBehavior`], the rows to delete, the row ids carried by updated
-//! rows, the keys of inserted rows and the row counts. It performs no I/O, so a
-//! write node only decides what to do with the rows the ledger selects.
+//! rows, the keys of inserted rows and the row counts, which go to the node's
+//! metrics as rows are applied. It performs no I/O, so a write node only decides
+//! what to do with the rows the ledger selects.
 //!
 //! ```text
 //! joined batch ──► ControlColumns ──► MergeLedger::apply ──► RowSelection
 //!                                          │                 (updates, inserts)
 //!                                          ▼
 //!                                 MergeLedger::finish ──► LedgerOutcome
-//!                                                         (deletions,
-//!                                                          key filter)
+//!                                                         (deletions, key filter,
+//!                                                          captured row ids)
 //! ```
 
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -74,8 +75,8 @@ pub(super) struct ControlColumnIndices {
 
 impl ControlColumnIndices {
     /// Locates `_rowaddr`, `_rowid`, `__action` and, if present,
-    /// `_row_created_at_version`. `input` names the node's
-    /// input in the error for a missing column.
+    /// `_row_created_at_version`. `input` names the node's input in the error
+    /// for a missing column.
     pub fn locate(schema: &Schema, input: &str) -> DFResult<Self> {
         let row_addr = control_column_index(schema, ROW_ADDR, input)?;
         let row_id = control_column_index(schema, ROW_ID, input)?;
@@ -357,8 +358,9 @@ impl MergeLedger {
 
     /// Applies the actions of one batch and returns the rows to write.
     ///
-    /// Errors on a `Fail` action, on a duplicate match under
-    /// `SourceDedupeBehavior::Fail`, and on actions this node cannot handle.
+    /// Errors on a duplicate match under `SourceDedupeBehavior::Fail`. A `Fail`
+    /// action, or one the node cannot handle, is also an error, except in a
+    /// delete-only ledger, which ignores every action but `Delete`.
     pub fn apply(&mut self, columns: &ControlColumns<'_>) -> DFResult<RowSelection> {
         match self.policy {
             WriteNodePolicy::RewriteRows => self.apply_rewrite_rows(columns),
@@ -433,6 +435,9 @@ impl MergeLedger {
                     }
                 }
                 Action::UpdateAll => {
+                    // An update always has a matched target, so its address is
+                    // never NULL. If one were, the created-at versions captured
+                    // below would fall out of step with the row ids.
                     if columns.row_addr.is_valid(row_idx) {
                         if !self.record_match(columns.row_addr.value(row_idx), batch, row_idx)? {
                             continue;

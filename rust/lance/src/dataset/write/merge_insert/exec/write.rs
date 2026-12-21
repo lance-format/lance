@@ -1009,6 +1009,9 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                 (Vec::new(), groups.into_iter().next().unwrap_or_default())
             };
             let finish_result: lance_core::Result<(LedgerOutcome, DeletionArtifacts)> = async {
+                // The writers have dropped their streams, and the splitter drops
+                // its ledger before its last senders, so no stream can end
+                // while the ledger is still shared.
                 let ledger = Arc::into_inner(ledger)
                     .ok_or_else(|| {
                         Error::internal("Merge ledger is still shared after the write completed")
