@@ -13,6 +13,7 @@ import time
 import warnings
 from contextlib import nullcontext
 from datetime import datetime, timedelta
+from numbers import Integral
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import (
@@ -586,14 +587,38 @@ class LanceDataset(pa.dataset.Dataset):
         """Returns index information for all indices in the dataset."""
         return self._ds.describe_indices()
 
-    def remap_row_addrs(self, addrs: "pa.Array") -> "Optional[pa.Array]":
+    def remap_row_addrs(
+        self, addrs: Union[List[int], pa.Array, pa.ChunkedArray]
+    ) -> Optional[pa.Array]:
         """Remap row addresses across compactions still recorded in the
         fragment-reuse index. Rows a compaction dropped become null. The index
         retains only recent rounds (older ones are pruned as index remap catches
         up), so remap promptly: an address whose round was pruned is returned
         unchanged, not remapped. Returns ``None`` when there is no fragment-reuse
         index.
+
+        Pass a list of integers or an Arrow integer array, including a chunked
+        column. Addresses must fit in uint64. Arrow nulls remain null.
         """
+        if isinstance(addrs, list):
+            # Arrow can silently truncate floats when given an explicit integer type.
+            if any(
+                isinstance(addr, bool) or not isinstance(addr, Integral)
+                for addr in addrs
+            ):
+                raise TypeError("Row addresses must be integers")
+            try:
+                addrs = pa.array(addrs, type=pa.uint64())
+            except OverflowError as exc:
+                raise ValueError("Row addresses must fit in uint64") from exc
+        elif isinstance(addrs, (pa.Array, pa.ChunkedArray)) and pa.types.is_integer(
+            addrs.type
+        ):
+            if isinstance(addrs, pa.ChunkedArray):
+                addrs = addrs.combine_chunks()
+            addrs = addrs.cast(pa.uint64())
+        else:
+            raise TypeError("Expected a list of integers or an Arrow integer array")
         return self._ds.remap_row_addrs(addrs)
 
     def index_scan_statistics(
