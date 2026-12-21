@@ -3381,7 +3381,44 @@ def test_count_rows_with_pagination_or_ordering_defaults(tmp_path, options, scan
     assert reopened.to_table()["id"].to_pylist() == scan_ids
 
 
-def test_count_rows_pagination_with_fragment_scope(tmp_path):
+@pytest.mark.parametrize(
+    ("scope", "expected_ids"),
+    [
+        pytest.param("unscoped", [1, 2, 3, 4, 5], id="unscoped"),
+        pytest.param("fragment", [3, 4, 5], id="fragment"),
+        pytest.param("slice", [4], id="slice"),
+        pytest.param("empty-fragments", [], id="empty-fragments"),
+        pytest.param("empty-slices", [], id="empty-slices"),
+    ],
+)
+def test_count_rows_with_saved_fragment_scope(tmp_path, scope, expected_ids):
+    dataset = lance.write_dataset(
+        pa.table({"id": range(6)}), tmp_path, max_rows_per_file=3
+    )
+    last = dataset.get_fragments()[-1]
+    defaults = {
+        "unscoped": {},
+        "fragment": {"fragments": [last]},
+        "slice": {"fragment_slices": [lance.FragmentSlice(last.fragment_id, 1, 1)]},
+        "empty-fragments": {"fragments": []},
+        "empty-slices": {"fragment_slices": []},
+    }[scope]
+    scoped = lance.dataset(tmp_path, default_scan_options=defaults)
+    sql = "id >= 1"
+    expected = len(expected_ids)
+    scanner = scoped.scanner(filter=sql)
+
+    assert scanner.to_table()["id"].to_pylist() == expected_ids
+    assert scanner.count_rows() == expected
+    assert scoped.count_rows(filter=pc.field("id") >= 1) == expected
+    assert scoped.count_rows(filter=sql, scalar_index_policy="auto") == expected
+    assert scoped.count_rows(filter=sql) == expected
+
+
+@pytest.mark.parametrize(
+    "predicate", ["id >= 1", pc.field("id") >= 1], ids=["sql", "arrow"]
+)
+def test_count_rows_pagination_with_fragment_scope(tmp_path, predicate):
     dataset = lance.write_dataset(
         pa.table({"id": range(6)}), tmp_path, max_rows_per_file=3
     )
@@ -3390,7 +3427,6 @@ def test_count_rows_pagination_with_fragment_scope(tmp_path):
     paginated = lance.dataset(
         tmp_path, default_scan_options={**fragment_scope, "limit": 1}
     )
-    predicate = pc.field("id") >= 1
     assert scoped.count_rows(filter=predicate) == 3
     assert paginated.count_rows(filter=predicate) == 3
     assert paginated.to_table()["id"].to_pylist() == [3]
@@ -6365,6 +6401,27 @@ def _substrait_aggregate(table, sql):
     return Plan.from_json(json.dumps(plan)).encode()
 
 
+@pytest.mark.parametrize("saved_max", [False, True])
+def test_to_batches_forwards_substrait_aggregate(tmp_path, saved_max):
+    data = pa.table({"x": [4, 5, 6]})
+    ds = lance.write_dataset(data, tmp_path, max_rows_per_file=2)
+    total = _substrait_aggregate(data, "SELECT sum(x) AS value FROM source")
+    if saved_max:
+        maximum = _substrait_aggregate(data, "SELECT max(x) AS value FROM source")
+        ds = lance.dataset(
+            ds.uri, default_scan_options={"substrait_aggregate": maximum}
+        )
+        assert pa.Table.from_batches(ds.to_batches()).to_pylist() == [{"value": 6}]
+    else:
+        assert pa.Table.from_batches(ds.to_batches()).equals(data)
+
+    expected = ds.scanner(substrait_aggregate=total).to_table()
+    assert expected.to_pylist() == [{"value": 15}]
+    assert pa.Table.from_batches(ds.to_batches(substrait_aggregate=total)).equals(
+        expected
+    )
+
+
 @pytest.fixture
 def aggregate_split_data(tmp_path):
     data = pa.table(
@@ -6757,6 +6814,65 @@ def test_merge_data(tmp_path: Path):
     # Verify we can also load from fresh instance
     dataset = lance.dataset(tmp_path / "dataset")
     assert dataset.to_table() == expected
+
+
+@pytest.mark.parametrize("right_on", [None, "source_id"])
+def test_merge_ignore_overlapping_columns(tmp_path: Path, right_on):
+    left = pa.table(
+        {"id": [1, 2, 3, 4], "status": ["a", "b", None, "d"], "source_id": range(4)}
+    )
+    ds = lance.write_dataset(left, tmp_path, max_rows_per_file=2)
+    score = pa.field("score", pa.int64(), metadata={b"unit": b"points"})
+    right = pa.table(
+        {"status": [10, 20], right_on or "id": [3, 1], "tag": ["c", "a"]}
+    ).add_column(1, score, pa.array([30, 10]))
+    with pytest.raises(OSError, match="Column status exists in both sides"):
+        ds.merge(right, "id", right_on=right_on)
+    assert ds.version == 1
+
+    ds.merge(
+        right.to_reader(max_chunksize=1),
+        "id",
+        right_on=right_on,
+        ignore_overlapping_columns=True,
+        commit_message="Add scores",
+    )
+    reopened = lance.dataset(tmp_path)
+    expected = left.append_column(score, pa.array([10, None, 30, None]))
+    expected = expected.append_column("tag", pa.array(["a", None, "c", None]))
+    assert reopened.to_table().equals(expected, check_metadata=True)
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Add scores"
+    }
+
+
+@pytest.mark.parametrize(
+    "columns, message",
+    [
+        ({"status": [0], "id": [1]}, "nothing to merge"),
+        (
+            {"status": [0, 1], "id": [1, 1], "score": [3, 4]},
+            "Duplicate right-side join key",
+        ),
+        ({"status": [0], "other_id": [1], "score": [3]}, "Column id does not exist"),
+    ],
+)
+def test_merge_ignore_overlapping_columns_preserves_validation(columns, message):
+    left = pa.table({"id": [1, 2], "status": ["a", "b"]})
+    ds = lance.write_dataset(left, "memory://")
+    right = pa.table(columns)
+    with pytest.raises(OSError, match=message):
+        ds.merge(right, "id", ignore_overlapping_columns=True)
+    assert ds.version == 1
+    assert ds.to_table() == left
+
+
+def test_merge_ignore_overlapping_columns_requires_bool():
+    ds = lance.write_dataset(pa.table({"id": [1], "value": [2]}), "memory://")
+    right = pa.table({"id": [1], "value": [3], "score": [4]})
+    with pytest.raises(TypeError, match="ignore_overlapping_columns must be a bool"):
+        ds.merge(right, "id", ignore_overlapping_columns="false")
+    assert ds.version == 1
 
 
 def test_merge_from_dataset(tmp_path: Path):
@@ -14641,8 +14757,8 @@ def test_create_table_from_pylist(tmp_path):
 @pytest.mark.parametrize("operation", ["create", "append", "merge"])
 @pytest.mark.parametrize(
     "first",
-    [{"id": 1}, {"id": 1, "score": None, "label": None}],
-    ids=["late_keys", "complete_first_row"],
+    [{"id": 1}, {"id": 1, "score": None}, {"id": 1, "score": None, "label": None}],
+    ids=["late_keys", "equal_width_different_keys", "complete_first_row"],
 )
 def test_pylist_keeps_keys_from_later_rows(tmp_path, operation, first):
     rows = [first.copy(), {"id": 2, "score": 42}, {"id": 3, "label": "new"}]
@@ -14651,7 +14767,7 @@ def test_pylist_keeps_keys_from_later_rows(tmp_path, operation, first):
     )
 
     if operation == "create":
-        ds = lance.write_dataset(rows, tmp_path)
+        ds = lance.write_dataset(rows, tmp_path, max_rows_per_file=2)
     elif operation == "append":
         ds = lance.write_dataset(expected.slice(0, 0), tmp_path)
         ds.insert(rows)

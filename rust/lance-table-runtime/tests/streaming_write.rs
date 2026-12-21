@@ -16,9 +16,10 @@ use bytes::Bytes;
 use futures::{TryStreamExt, stream};
 use lance_core::datatypes::BlobHandling;
 use lance_core::{
-    ROW_ADDR, ROW_ID, Result, datatypes::BlobKind, datatypes::Schema, utils::address::RowAddress,
+    Error, ROW_ADDR, ROW_ID, Result, datatypes::BlobKind, datatypes::Schema,
+    utils::address::RowAddress,
 };
-use lance_file::blob_ref_summary::{ManagedBlobObject, ManagedBlobRefSummary};
+use lance_file::blob_ref_summary::{FieldIdBlobRefSummary, ManagedBlobObject};
 use lance_file::reader::{FileReader, FileReaderOptions};
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_io::object_store::ObjectStoreParams;
@@ -125,7 +126,56 @@ async fn create_append_overwrite_and_reopen(#[case] version: LanceFileVersion) {
     assert_eq!(initial.count_rows().await.unwrap(), 5);
 }
 
-async fn check_blob_summaries(table: &Table, created: bool) -> Vec<ManagedBlobRefSummary> {
+#[tokio::test]
+async fn open_and_append_report_only_unsupported_feature_flags() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let uri = dir.path().to_str().unwrap();
+    let batch = record_batch!(("value", Int32, [1, 2]))?;
+    let table = InsertBuilder::new(uri)
+        .with_params(&WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: 1,
+            ..Default::default()
+        })
+        .execute(vec![batch.clone()])
+        .await?;
+    let mut manifest = table.manifest().clone();
+    manifest.writer_feature_flags |= (1 << 61) | (1 << 63);
+
+    // Writer-only requirements must not prevent opening the snapshot.
+    let readable = TableBuilder::from_uri(uri)
+        .with_serialized_manifest(&manifest.serialized())?
+        .load()
+        .await?;
+    let error = InsertBuilder::new(&readable)
+        .with_params(&WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        })
+        .execute_uncommitted(vec![batch])
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+    assert!(
+        error.to_string().contains("Unsupported flags: 2^61, 2^63."),
+        "{error}"
+    );
+
+    manifest.reader_feature_flags |= 1 << 62;
+    let error = TableBuilder::from_uri(uri)
+        .with_serialized_manifest(&manifest.serialized())?
+        .load()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+    assert!(
+        error.to_string().contains("Unsupported flags: 2^62."),
+        "{error}"
+    );
+    Ok(())
+}
+
+async fn check_blob_summaries(table: &Table, created: bool) -> Vec<FieldIdBlobRefSummary> {
     let store = table.object_store(None).await.unwrap();
     let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
     let mut names = table
@@ -175,9 +225,9 @@ async fn check_blob_summaries(table: &Table, created: bool) -> Vec<ManagedBlobRe
         );
         let rows = (0..fragment.fast_physical_rows().unwrap() as u32).collect::<Vec<_>>();
         let decoded = fragment.take(&rows, &projection).await.unwrap();
-        let mut expected = ManagedBlobRefSummary::new();
+        let mut expected = FieldIdBlobRefSummary::new();
         for (id, path) in blob_leaf_paths(table.schema()) {
-            let objects = expected.entry(id).or_default();
+            let objects = expected.get_or_insert_default(id);
             for row in stored_blob_rows(&decoded, &path).unwrap() {
                 if let (
                     _,
@@ -337,10 +387,10 @@ async fn managed_blob_summary_reordered_update(#[case] batches: usize) -> Result
             lance_encoding::decoder::FilterExpression::no_filter(),
         )
         .await?;
-    let mut expected = ManagedBlobRefSummary::new();
+    let mut expected = FieldIdBlobRefSummary::new();
     while let Some(decoded) = stream.try_next().await? {
         for field in &reader.schema().fields {
-            let objects = expected.entry(field.id).or_default();
+            let objects = expected.get_or_insert_default(field.id);
             let descriptors = decoded[field.name.as_str()].as_struct();
             for row in 0..decoded.num_rows() {
                 if let Some(StoredBlob::Managed {
@@ -363,8 +413,8 @@ async fn managed_blob_summary_reordered_update(#[case] batches: usize) -> Result
     }
     let a = reader.schema().field("a").unwrap().id;
     let b = reader.schema().field("b").unwrap().id;
-    assert_eq!(expected[&a].len(), batches);
-    assert!(expected[&b].is_empty());
+    assert_eq!(expected.get(a).unwrap().len(), batches);
+    assert!(expected.get(b).unwrap().is_empty());
     // Simulate an import swapping manifest IDs, leaving physical columns intact.
     let a_index = data_file.fields.iter().position(|id| *id == a).unwrap();
     let b_index = data_file.fields.iter().position(|id| *id == b).unwrap();
@@ -377,8 +427,8 @@ async fn managed_blob_summary_reordered_update(#[case] batches: usize) -> Result
     let summary = reader.read_managed_blob_ref_summary().await?.unwrap();
     assert_eq!(summary, expected);
     assert_eq!(local_id, a);
-    assert!(summary[&manifest_a].is_empty());
-    assert_eq!(summary[&local_id].len(), batches);
+    assert!(summary.get(manifest_a).unwrap().is_empty());
+    assert_eq!(summary.get(local_id).unwrap().len(), batches);
     Ok(())
 }
 
@@ -459,12 +509,17 @@ async fn managed_blob_summary_omits_only_overflowing_fields() {
         metadata_size + reader.metadata().file_buffers[1].size
     );
     assert_eq!(summary.len(), 2);
-    assert!(!summary.contains_key(&table.schema().field("many").unwrap().id));
+    assert!(!summary.contains_key(table.schema().field("many").unwrap().id));
     assert_eq!(
-        summary[&table.schema().field("exact").unwrap().id].len(),
+        summary
+            .get(table.schema().field("exact").unwrap().id)
+            .unwrap()
+            .len(),
         4096
     );
-    let objects = &summary[&table.schema().field("one").unwrap().id];
+    let objects = summary
+        .get(table.schema().field("one").unwrap().id)
+        .unwrap();
     assert_eq!(objects.len(), 1);
     assert_eq!(objects.values().next().unwrap().max_end, 4098);
 }

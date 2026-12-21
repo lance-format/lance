@@ -101,6 +101,8 @@ pub struct TableState {
     pub base: Path,
     pub manifest_location: ManifestLocation,
     snapshot_manifest: Option<Weak<Manifest>>,
+    /// A cold cursor snapshot's manifest and table binding share one lease.
+    pub(crate) _admitted_snapshot: Option<Arc<dyn Send + Sync>>,
     pub(crate) tagged_manifest: Option<Arc<TaggedManifest>>,
     pub(crate) catch_up_snapshot: Option<Arc<CatchUpSnapshot>>,
     pub(crate) loaded_index_metadata: Arc<Mutex<Option<SnapshotIndexMetadata>>>,
@@ -158,6 +160,7 @@ impl TableState {
             uri,
             manifest_location,
             snapshot_manifest: None,
+            _admitted_snapshot: None,
             tagged_manifest: None,
             catch_up_snapshot: None,
             loaded_index_metadata: Default::default(),

@@ -391,6 +391,15 @@ impl Manifest {
             EncodedFragmentCache::new(&self.fragments, encoded, retained_bytes);
     }
 
+    /// Detach cached encodings matching the current fragment list so the caller
+    /// can mutate `fragments` in place without cloning the `Vec`.
+    pub(crate) fn take_encoded_fragments(&mut self) -> Option<(Vec<Option<Bytes>>, usize)> {
+        let retained_bytes = self.encoded_fragments.retained_bytes();
+        let encoded = self.encoded_fragments.get(&self.fragments)?.to_vec();
+        self.encoded_fragments = EncodedFragmentCache::default();
+        Some((encoded, retained_bytes))
+    }
+
     /// Reuse `previous`'s encoded bytes for every fragment of this manifest
     /// that was taken unchanged from `previous`.
     ///

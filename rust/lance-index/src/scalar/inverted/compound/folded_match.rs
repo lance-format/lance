@@ -376,6 +376,7 @@ pub(super) async fn try_fold_compound_query(
     base_scorer: Option<Arc<MemBM25Scorer>>,
     prepared_leaves: Option<&[Arc<PreparedBm25Query>]>,
 ) -> Result<FoldedMatchOutcome> {
+    super::super::reject_admitted_compound_inputs(indices, prepared_leaves)?;
     if !can_dispatch_to_wand(indices, params) {
         return Ok(FoldedMatchOutcome::NotFoldable);
     }
@@ -469,6 +470,7 @@ fn fold_prepared_leaves(
     params: &FtsSearchParams,
     prepared_leaves: &[Arc<PreparedBm25Query>],
 ) -> Result<FoldedMatchOutcome> {
+    super::super::reject_admitted_compound_inputs(indices, Some(prepared_leaves))?;
     if group.operator == Operator::And
         && prepared_leaves
             .iter()
@@ -1109,6 +1111,50 @@ mod tests {
             "{label}: results must be 0-ULP bit-exact with unfolded scorer"
         );
         actual
+    }
+
+    #[rstest]
+    #[case::exact_128(128, 65_536, [65_534, 65_518, 65_535])]
+    #[case::quantized_256(256, 33_440, [32_755, 32_754, 32_767])]
+    #[tokio::test]
+    async fn bm25_top_one_keeps_the_strictly_higher_score(
+        #[case] block_size: usize,
+        #[case] doc_len: usize,
+        #[case] frequencies: [usize; 3],
+        #[values(false, true)] winner_first: bool,
+    ) {
+        let params = InvertedIndexParams::default()
+            .block_size(block_size)
+            .unwrap()
+            .num_workers(1);
+        // At these lengths the highest frequency in B scores two ULPs below
+        // the winner. Visiting A first sets a threshold between those scores.
+        let [runner_up, winner, retained] = frequencies.map(|freq| {
+            let mut tokens = vec!["needle"; freq];
+            tokens.resize(doc_len, "filler");
+            tokens.join(" ")
+        });
+        let (_dir_a, a) = build_segment(&[&runner_up], &[2000], params.clone()).await;
+        let (_dir_b, b) = build_segment(&[&winner, &retained], &[1000, 1001], params).await;
+        let indices = if winner_first { [b, a] } else { [a, b] };
+        let query = match_leaf("needle", Operator::Or, 1.0);
+        let search = async |limit| {
+            compound_search(
+                &indices,
+                &query,
+                &FtsSearchParams::new().with_limit(limit),
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+            )
+            .await
+            .unwrap()
+        };
+
+        let full = search(None).await;
+        assert_eq!(full.0, [1000, 2000, 1001]);
+        assert!(full.1[0] > full.1[1] && full.1[1] > full.1[2]);
+        let top_one = search(Some(1)).await;
+        assert_eq!(to_bit_pairs(top_one), to_bit_pairs(full)[..1]);
     }
 
     #[rstest]

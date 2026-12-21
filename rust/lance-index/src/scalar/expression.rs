@@ -1545,11 +1545,14 @@ impl IndexedExpression {
     ///
     /// If the expression contains both an index query and a refine expression then it
     /// cannot be negated today and None will be returned (we give up trying to use indices)
+    ///
+    /// An inexact index query and one that reports NULL rows as FALSE cannot be negated
+    /// either, because the negation would claim rows that do not match.
     fn maybe_not(self) -> Option<Self> {
         match (self.scalar_query, self.refine_expr) {
             (Some(_), Some(_)) => None,
             (Some(scalar_query), None) => {
-                if scalar_query.needs_recheck() {
+                if scalar_query.needs_recheck() || !scalar_query.reports_null_rows() {
                     return None;
                 }
                 Some(Self {

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use std::cell::LazyCell;
 
 pub fn doc_index_storage_column(rank: usize) -> String {
     format!("{DOC_INDEX_STORAGE_PREFIX}{rank}")
@@ -60,6 +61,7 @@ pub(super) fn do_flat_full_text_search(
     let mut tokenizer =
         tokenizer.unwrap_or_else(|| InvertedIndexParams::default().build().unwrap());
     let query_tokens = try_collect_query_tokens(query, &mut tokenizer)?;
+    let query_groups = LazyCell::new(|| query_position_groups(&query_tokens, true));
 
     for batch in batches {
         let row_id_array = batch[fts_identity_column_of(batch)].as_primitive::<UInt64Type>();
@@ -68,7 +70,18 @@ pub(super) fn do_flat_full_text_search(
             let Some(doc) = doc else {
                 continue;
             };
-            if document_matches_flat_query(doc, &mut tokenizer, &query_tokens, phrase_slop)? {
+            let matches = if let Some(slop) = phrase_slop {
+                document_matches_flat_phrase(
+                    doc,
+                    &mut tokenizer,
+                    &query_tokens,
+                    &query_groups,
+                    slop,
+                )?
+            } else {
+                has_query_token(doc, &mut tokenizer, &query_tokens)
+            };
+            if matches {
                 results.push(*row_id);
             }
         }
@@ -88,6 +101,7 @@ pub(super) fn do_flat_full_text_search_list<ListOffset: OffsetSizeTrait>(
     let mut tokenizer =
         tokenizer.unwrap_or_else(|| InvertedIndexParams::default().build().unwrap());
     let query_tokens = try_collect_query_tokens(query, &mut tokenizer)?;
+    let query_groups = LazyCell::new(|| query_position_groups(&query_tokens, true));
 
     for batch in batches {
         let row_id_array = batch[fts_identity_column_of(batch)].as_primitive::<UInt64Type>();
@@ -106,12 +120,18 @@ pub(super) fn do_flat_full_text_search_list<ListOffset: OffsetSizeTrait>(
                 continue;
             }
             let elements = doc_array.value(i);
-            let matches = if phrase_slop.is_some() {
+            let matches = if let Some(slop) = phrase_slop {
                 let document = iter_str_array(elements.as_ref())
                     .flatten()
                     .collect::<Vec<_>>()
                     .join(" ");
-                document_matches_flat_query(&document, &mut tokenizer, &query_tokens, phrase_slop)?
+                document_matches_flat_phrase(
+                    &document,
+                    &mut tokenizer,
+                    &query_tokens,
+                    &query_groups,
+                    slop,
+                )?
             } else {
                 iter_str_array(elements.as_ref())
                     .flatten()
@@ -126,16 +146,13 @@ pub(super) fn do_flat_full_text_search_list<ListOffset: OffsetSizeTrait>(
     Ok(results)
 }
 
-pub(super) fn document_matches_flat_query(
+fn document_matches_flat_phrase(
     document: &str,
     tokenizer: &mut Box<dyn LanceTokenizer>,
     query_tokens: &Tokens,
-    phrase_slop: Option<u32>,
+    query_groups: &[Vec<usize>],
+    slop: u32,
 ) -> Result<bool> {
-    let Some(slop) = phrase_slop else {
-        return Ok(has_query_token(document, tokenizer, query_tokens));
-    };
-
     let mut document_positions = (0..query_tokens.len())
         .map(|_| Vec::new())
         .collect::<Vec<_>>();
@@ -155,7 +172,7 @@ pub(super) fn document_matches_flat_query(
     }
     Ok(phrase_matches_positions(
         query_tokens,
-        &query_position_groups(query_tokens, true),
+        query_groups,
         &document_positions,
         slop,
     ))
@@ -1071,10 +1088,21 @@ pub(super) fn flat_bm25_score(
         .values()
         .as_primitive::<UInt64Type>()
         .values();
-    let query_weights = query_tokens
+    let mut query_weights = query_tokens
         .into_iter()
         .map(|token| idf(scorer.num_docs_containing_token(token), scorer.num_docs()))
         .collect::<Vec<_>>();
+    if query_tokens.has_repeated_terms() {
+        // The inverted scan loads each term once per logical position. Keep
+        // the flat count slots aligned while suppressing duplicate weights.
+        let mut seen = HashSet::with_capacity(query_tokens.len());
+        for (idx, (token, weight)) in query_tokens.into_iter().zip(&mut query_weights).enumerate() {
+            let position = query_tokens.position_for_query(idx, phrase_slop.is_some());
+            if !seen.insert((position, token)) {
+                *weight = 0.0;
+            }
+        }
+    }
     let phrase_matches = phrase_slop
         .map(|_| {
             counted_input
@@ -1109,11 +1137,10 @@ pub(super) fn flat_bm25_score(
         if phrase_matches.is_some_and(|matches| !matches.value(input_index)) {
             continue;
         }
-        let doc_norm = K1 * (1.0 - B + B * num_tokens_in_doc as f32 / scorer.avg_doc_length());
+        let doc_norm = bm25_length_norm(num_tokens_in_doc as f32, scorer.avg_doc_length());
         let mut score = 0.0;
         for (weight, freq) in query_weights.iter().zip(query_token_counts) {
-            let freq = *freq as f32;
-            score += weight * (freq * (K1 + 1.0) / (freq + doc_norm));
+            score += weight * bm25_tf_factor(*freq as f32, doc_norm);
         }
         if score > 0.0 {
             row_ids_builder.append_value(row_id);
@@ -1154,6 +1181,16 @@ pub(super) fn query_position_groups(
     let mut current_position = None;
     for idx in 0..query_tokens.len() {
         let position = query_tokens.position_for_query(idx, is_phrase_query);
+        if is_phrase_query && current_position.is_some_and(|previous| position < previous) {
+            // Some tokenizers emit phrase offsets out of order. Sort token
+            // indices so each group still addresses the original token columns.
+            return (0..query_tokens.len())
+                .sorted_unstable_by_key(|&index| (query_tokens.position(index), index))
+                .chunk_by(|&index| query_tokens.position(index))
+                .into_iter()
+                .map(|(_, group)| group.collect())
+                .collect();
+        }
         if current_position != Some(position) {
             current_position = Some(position);
             groups.push(Vec::new());
@@ -1360,6 +1397,13 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
     let input_domain = fts_identity_domain_of(input.schema().as_ref());
     // 1. Canonical prepared-query replay (exact or fuzzy, e.g. distributed flat).
     if let Some(prepared) = fuzzy.prepared_query {
+        if prepared.is_admitted() {
+            return Err(datafusion_common::DataFusionError::External(Box::new(
+                lance_core::Error::invalid_input(
+                    "an admitted prepared FTS scorer requires the same admitted index reader",
+                ),
+            )));
+        }
         let FlatBm25SearchOptions {
             target_batch_size,
             elapsed_compute,
@@ -1863,15 +1907,14 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
         if doc.all_tokens == 0 {
             continue;
         }
-        let doc_norm = K1 * (1.0 - B + B * doc.all_tokens as f32 / avg_dl);
+        let doc_norm = bm25_length_norm(doc.all_tokens as f32, avg_dl);
         let mut score = 0.0f32;
         let mut any_match = false;
         matched_groups_set.clear();
         for (term, freq) in &doc.term_freqs {
             if let Some(indices) = term_to_expanded_indices.get(term.as_str()) {
                 any_match = true;
-                let freq_f = *freq as f32;
-                let tf_factor = freq_f * (K1 + 1.0) / (freq_f + doc_norm);
+                let tf_factor = bm25_tf_factor(*freq as f32, doc_norm);
                 for &idx in indices {
                     score += query_weights[idx] * tf_factor;
                     if operator == Operator::And {

@@ -1095,7 +1095,9 @@ class LanceDataset(pa.dataset.Dataset):
             If True, then rows that have been deleted, but are still present in the
             fragment, will be returned.  These rows will have the _rowid column set
             to null.  All other columns will reflect the value stored on disk and may
-            not be null.
+            not be null.  A cast that rewrites part of a list of structs stores no
+            items for rows that were already deleted, so those rows have an empty
+            list in that column.
 
             Note: if this is a search operation, or a take operation (including scalar
             indexed scans) then deleted rows cannot be returned.
@@ -1595,7 +1597,9 @@ class LanceDataset(pa.dataset.Dataset):
             If True, then rows that have been deleted, but are still present in the
             fragment, will be returned.  These rows will have the _rowid column set
             to null.  All other columns will reflect the value stored on disk and may
-            not be null.
+            not be null.  A cast that rewrites part of a list of structs stores no
+            items for rows that were already deleted, so those rows have an empty
+            list in that column.
 
             Note: if this is a search operation, or a take operation (including scalar
             indexed scans) then deleted rows cannot be returned.
@@ -2248,12 +2252,15 @@ class LanceDataset(pa.dataset.Dataset):
         row_addr_allowlist: Optional[bytes] = None,
         row_addr_blocklist: Optional[bytes] = None,
         fragment_slices: Optional[Iterable[FragmentSlice]] = None,
+        substrait_aggregate: Optional[bytes] = None,
         **kwargs,
     ) -> Iterator[pa.RecordBatch]:
         """Read the dataset as materialized record batches.
 
         Parameters
         ----------
+        substrait_aggregate : bytes, optional
+            Serialized aggregate plan to pass to :py:meth:`~LanceDataset.scanner`.
         **kwargs : dict, optional
             Arguments for :py:meth:`~LanceDataset.scanner`.
 
@@ -2296,6 +2303,7 @@ class LanceDataset(pa.dataset.Dataset):
             row_addr_allowlist=row_addr_allowlist,
             row_addr_blocklist=row_addr_blocklist,
             fragment_slices=fragment_slices,
+            substrait_aggregate=substrait_aggregate,
         ).to_batches()
 
     def sample(
@@ -2835,8 +2843,9 @@ class LanceDataset(pa.dataset.Dataset):
     ) -> int:
         """Count rows in the dataset matching the filter.
 
-        Ordinary scans with an Arrow filter or a scalar index policy ignore
-        saved ``limit``, ``offset``, and ``order_by``.
+        Filtered counts honor saved fragment and fragment-slice selections.
+        Counts on ordinary scans ignore saved ``limit``, ``offset``, and
+        ``order_by``.
 
         Parameters
         ----------
@@ -2861,12 +2870,22 @@ class LanceDataset(pa.dataset.Dataset):
                 "LanceDataset.count_rows() does not support fragments. "
                 "Call LanceFragment.count_rows() on the selected fragments."
             )
-        # Native SQL counts create a fresh scanner without the saved scan scope.
+        # The native count path cannot carry a saved fragment selection.
         defaults = self._default_scan_options or {}
         if (
             isinstance(filter, pa.compute.Expression)
             or scalar_index_policy is not None
-            or (filter is not None and defaults.get("scalar_index_policy") is not None)
+            or (
+                filter is not None
+                and any(
+                    defaults.get(option) is not None
+                    for option in (
+                        "scalar_index_policy",
+                        "fragments",
+                        "fragment_slices",
+                    )
+                )
+            )
         ):
             scanner = self.scanner(
                 columns=[],
@@ -3003,14 +3022,14 @@ class LanceDataset(pa.dataset.Dataset):
         schema=None,
         *,
         commit_message: Optional[str] = None,
+        ignore_overlapping_columns: bool = False,
     ):
         """
         Merge another dataset into this one.
 
-        Performs a left join, where the dataset is the left side and data_obj
-        is the right side. Rows existing in the dataset but not on the left will
-        be filled with null values, unless Lance doesn't support null values for
-        some types, in which case an error will be raised.
+        Performs a left join with the dataset on the left and ``data_obj`` on
+        the right. For rows without a match, new columns are filled with nulls.
+        If a new column cannot contain nulls, the merge raises an error.
         The right-side join column must contain unique keys; null counts as a
         key, so at most one null value is allowed. Duplicate right-side keys
         raise an error.
@@ -3029,6 +3048,11 @@ class LanceDataset(pa.dataset.Dataset):
         commit_message : str, optional
             Message to store on the merge transaction. It is available in the
             transaction properties returned by :meth:`read_transaction`.
+        ignore_overlapping_columns : bool, default False
+            By default, a non-key column in ``data_obj`` with the same name as
+            a dataset column raises an error. Set this to True to keep the
+            dataset's values and add only new columns from ``data_obj``.
+            At least one new column is required.
 
         Examples
         --------
@@ -3050,15 +3074,38 @@ class LanceDataset(pa.dataset.Dataset):
         1  2  b  e
         2  3  c  f
 
+        >>> extra = pa.table({"x": [2], "y": ["other"], "score": [5]})
+        >>> dataset.merge(extra, "x", ignore_overlapping_columns=True)
+        >>> dataset.to_table(columns=["y", "score"]).to_pydict()
+        {'y': ['a', 'b', 'c'], 'score': [None, 5, None]}
+
         See Also
         --------
         LanceDataset.add_columns :
             Add new columns by computing batch-by-batch.
         """
+        if not isinstance(ignore_overlapping_columns, bool):
+            raise TypeError("ignore_overlapping_columns must be a bool")
         if right_on is None:
             right_on = left_on
 
         reader = _coerce_merge_reader(data_obj, schema)
+        if ignore_overlapping_columns:
+            left_names = set(self.schema.names)
+            right_schema = reader.schema
+            keep = [
+                i
+                for i, name in enumerate(right_schema.names)
+                if name == right_on or name not in left_names
+            ]
+            if len(keep) < len(right_schema):
+                # Project each batch before the join sizes or spills its input.
+                projected = pa.schema(
+                    [right_schema[i] for i in keep], metadata=right_schema.metadata
+                )
+                reader = pa.RecordBatchReader.from_batches(
+                    projected, (batch.select(keep) for batch in reader)
+                )
 
         self._ds.merge(reader, left_on, right_on, commit_message=commit_message)
 
@@ -5430,12 +5477,13 @@ class LanceDataset(pa.dataset.Dataset):
         kwargs :
             Parameters passed to the index building process.
 
-
-
-        The SQ (Scalar Quantization) is available for only ``IVF_HNSW_SQ`` index type,
-        this quantization method is used to reduce the memory usage of the index,
-        it maps the float vectors to integer vectors, each integer is of ``num_bits``,
-        now only 8 bits are supported.
+        ``IVF_SQ`` and ``IVF_HNSW_SQ`` use 8-bit scalar quantization (SQ).
+        The ``sample_rate`` option (default 256) controls both IVF and SQ
+        training. Set ``sq_sample_rate`` to a positive integer to override
+        the SQ rate only. If omitted or ``None``, it follows ``sample_rate``.
+        For example, ``sample_rate=32, sq_sample_rate=4``
+        requests up to ``32 * num_partitions`` vectors for IVF clustering
+        and ``4 * 256`` vectors for SQ training.
 
         If ``index_type`` is "IVF_*", then the following parameters are required:
             num_partitions

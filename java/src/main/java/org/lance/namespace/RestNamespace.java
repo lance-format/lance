@@ -107,6 +107,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import org.apache.arrow.memory.BufferAllocator;
+import org.openapitools.jackson.nullable.JsonNullableModule;
 
 import java.io.Closeable;
 import java.lang.reflect.Constructor;
@@ -159,7 +160,9 @@ public class RestNamespace implements LanceNamespace, Closeable {
   }
 
   private static final ObjectMapper OBJECT_MAPPER =
-      new ObjectMapper().registerModule(new JavaTimeModule());
+      new ObjectMapper()
+          .registerModule(new JavaTimeModule())
+          .registerModule(new JsonNullableModule());
 
   private long nativeRestNamespaceHandle;
   // Native calls hold the read lock so close() cannot free the handle underneath them.

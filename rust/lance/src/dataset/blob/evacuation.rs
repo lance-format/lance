@@ -2,13 +2,19 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use futures::{StreamExt, TryStreamExt, stream};
+use lance_table::io::commit::ManifestLocation;
 use lance_table::io::manifest::read_manifest;
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
 
 use lance_table::transaction::{Operation, Transaction};
+use lance_table_runtime::Table;
 use lance_table_runtime::blob::evacuation::{
-    PackEvacuationMetrics, PackEvacuationOptions, PinnedObjects, pinned_paths, stage,
+    PackEvacuationMetrics, PackEvacuationOptions, PinnedObjects, PinnedScanner, stage,
 };
+use lance_table_runtime::refs::BranchContents;
 
 use crate::{
     Dataset, Result,
@@ -18,56 +24,122 @@ use crate::{
     },
 };
 
-async fn retained_objects(dataset: &Dataset) -> Result<PinnedObjects> {
-    let mut pinned = PinnedObjects::default();
-    let branches = dataset.branches().list().await?;
-    let tags = RetentionTags::resolve(dataset).await?;
-    let mut names = branches.keys().map(String::as_str).collect::<HashSet<_>>();
-    names.insert("main");
-    for name in names {
-        let head = if dataset.manifest.branch.as_deref().unwrap_or("main") == name {
-            dataset.clone()
-        } else {
-            dataset.checkout_branch(name).await?
-        };
-        let protected = ProtectedVersions::from_tags(&head, &tags).await?;
-        let mut versions = protected.tagged;
-        versions.extend(protected.branch_referenced);
-        if let Some(floor) = protected.hint_floor
-            && floor < protected.latest
-        {
-            versions.extend(
-                head.version_refs()
-                    .await?
-                    .into_iter()
-                    .map(|v| v.version)
-                    .filter(|&v| v >= floor && v < protected.latest),
-            );
-        }
-        // Catalog tags may identify a different physical manifest at the same
-        // version. Bind listed detached copies directly to avoid finalizing them.
-        let detached =
-            stream::iter(head.list_detached_manifests().await?.into_iter().map(Ok)).boxed();
-        let mut locations = tags.include_manifests(head.manifest.branch.as_deref(), detached);
-        while let Some(location) = locations.try_next().await? {
+// Kept aligned with `MAX_CONCURRENT_SNAPSHOTS` inside `PinnedScanner`.
+const MAX_CONCURRENT_SNAPSHOTS: usize = 8;
+
+enum RetainedTarget {
+    Detached {
+        head: Arc<Dataset>,
+        location: ManifestLocation,
+    },
+    Version {
+        head: Arc<Dataset>,
+        version: u64,
+    },
+}
+
+async fn discover_branch_targets(
+    dataset: &Dataset,
+    name: String,
+    current_branch: &str,
+    branches: &HashMap<String, BranchContents>,
+    tags: &RetentionTags,
+) -> Result<Vec<RetainedTarget>> {
+    let head = if current_branch == name {
+        dataset.clone()
+    } else {
+        dataset.checkout_branch(&name).await?
+    };
+    let protected = ProtectedVersions::from_tags_and_branches(&head, tags, branches).await?;
+    let mut versions: BTreeSet<u64> = protected.tagged.into_iter().collect();
+    versions.extend(protected.branch_referenced);
+    if let Some(floor) = protected.hint_floor
+        && floor < protected.latest
+    {
+        let refs = head.version_refs().await?;
+        versions.extend(
+            refs.into_iter()
+                .map(|v| v.version)
+                .filter(|&v| v >= floor && v < protected.latest),
+        );
+    }
+    let detached_locations = head.list_detached_manifests().await?;
+    // Catalog tags may identify a different physical manifest at the same
+    // version. Bind listed detached copies directly to avoid finalizing them.
+    let detached_stream = stream::iter(detached_locations.into_iter().map(Ok)).boxed();
+    let locations: Vec<ManifestLocation> = tags
+        .include_manifests(head.manifest.branch.as_deref(), detached_stream)
+        .try_collect()
+        .await?;
+    let head = Arc::new(head);
+    let mut targets = Vec::with_capacity(locations.len() + versions.len() + 1);
+    for location in locations {
+        targets.push(RetainedTarget::Detached {
+            head: head.clone(),
+            location,
+        });
+    }
+    if head.manifest.branch != dataset.manifest.branch {
+        versions.insert(head.version_id());
+    }
+    for version in versions {
+        targets.push(RetainedTarget::Version {
+            head: head.clone(),
+            version,
+        });
+    }
+    Ok(targets)
+}
+
+async fn open_retained_snapshot(target: RetainedTarget) -> Result<Table> {
+    match target {
+        RetainedTarget::Detached { head, location } => {
             let manifest = read_manifest(
                 &head.table_state.object_store,
                 &location.path,
                 location.size,
             )
             .await?;
-            let snapshot = head
-                .table_view()
+            head.table_view()
                 .open_manifest_at(Arc::new(manifest), location)
-                .await?;
-            pinned_paths(&snapshot, &mut pinned).await?;
+                .await
         }
-        if head.manifest.branch != dataset.manifest.branch {
-            versions.insert(head.version_id());
-        }
-        for version in versions {
+        RetainedTarget::Version { head, version } => {
             let snapshot = head.checkout_version(version).await?;
-            pinned_paths(&snapshot.table_view().to_table(), &mut pinned).await?;
+            Ok(snapshot.table_view().to_table())
+        }
+    }
+}
+
+async fn retained_objects(dataset: &Dataset) -> Result<PinnedObjects> {
+    let branches = dataset.list_branches().await?;
+    let tags = RetentionTags::resolve(dataset).await?;
+    let mut names = branches.keys().cloned().collect::<BTreeSet<_>>();
+    names.insert("main".to_string());
+    let current_branch = dataset.manifest.branch.as_deref().unwrap_or("main");
+    let cap = dataset.table_state.object_store.io_parallelism().max(1);
+
+    // Discovery, opening and scanning share the same store budget. Finish
+    // each batch before admitting more requests, including on single-IO stores.
+    let snapshot_cap = cap.min(MAX_CONCURRENT_SNAPSHOTS);
+    let mut pinned = PinnedObjects::default();
+    for name in names {
+        let targets =
+            discover_branch_targets(dataset, name, current_branch, &branches, &tags).await?;
+        let mut remaining = targets.into_iter();
+        while remaining.len() > 0 {
+            let snapshots = futures::future::try_join_all(
+                remaining
+                    .by_ref()
+                    .take(snapshot_cap)
+                    .map(open_retained_snapshot),
+            )
+            .await?;
+            let mut scanner = PinnedScanner::new(&mut pinned);
+            for snapshot in snapshots {
+                scanner.scan_table(snapshot).await?;
+            }
+            scanner.finish().await?;
         }
     }
     Ok(pinned)
@@ -102,7 +174,7 @@ impl Dataset {
         let pinned = if options.force {
             PinnedObjects::default()
         } else {
-            retained_objects(self).await?
+            Box::pin(retained_objects(self)).await?
         };
         let mut artifacts = CommitArtifacts::new();
         let (replacements, metrics) = match Box::pin(stage(
@@ -154,5 +226,7 @@ impl Dataset {
     }
 }
 
+#[cfg(test)]
+mod pipeline_test;
 #[cfg(test)]
 mod tests;

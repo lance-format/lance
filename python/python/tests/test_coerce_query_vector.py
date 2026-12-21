@@ -72,6 +72,18 @@ def test_coerce_numpy_batch_owns_values(contiguous, dtype):
     assert query.equals(pa.array([[2, 3], [1, None]], type=pa.list_(pa.float32())))
 
 
+@pytest.mark.parametrize("target", [pa.float32(), pa.float64()])
+def test_list_batch_matches_individual_queries(target):
+    rows = [[1, 2.5, None], [0.0, float("nan"), 1.0 + 2**-24]]
+    query, dim = _coerce_query_vector(rows, target_element_type=target)
+
+    assert dim == 3
+    assert query.type == pa.list_(target)
+    for vector, row in zip(query, rows):
+        expected, _ = _coerce_query_vector(row, target_element_type=target)
+        assert vector.values.equals(expected)
+
+
 def test_float64_batch_matches_individual_queries_with_strict_numpy_errors():
     matrix = np.array([[1e100, 1e-80], [-1e100, 1.0 + 2**-24]], dtype=np.float64)
     with np.errstate(all="raise"):
@@ -283,6 +295,88 @@ def test_arrow_query_batches_preserve_float64_precision(tmp_path, query_type):
     assert batch["query_index"].to_pylist() == [0, 1]
     assert batch["id"].to_pylist() == [2, 1]
     assert batch.drop_columns(["query_index"]).equals(individual)
+
+
+@pytest.fixture(params=[False, True], ids=["flat", "ivf-flat"])
+def float64_dataset(tmp_path, request):
+    low = 100_000_000.0
+    vectors = [[low, 0.0], [low + 1.0, 0.0]]
+    # Enough vectors to train a one-partition IVF_FLAT index.
+    vectors += [[low + 20.0 * i, 0.0] for i in range(2, 64)]
+    dataset = lance.write_dataset(
+        pa.table(
+            {
+                "id": list(range(len(vectors))),
+                "vector": pa.array(vectors, type=pa.list_(pa.float64(), 2)),
+            }
+        ),
+        tmp_path / "float64_vectors",
+    )
+    if request.param:
+        dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
+    return dataset
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["list", "integer-list", "numpy", "arrow"],
+)
+def test_nearest_on_float64_vectors(float64_dataset, kind):
+    values = [100_000_001.0, 0.0]
+    if kind == "integer-list":
+        values = [int(value) for value in values]
+    elif kind == "numpy":
+        values = np.array(values, dtype=np.float64)
+    elif kind == "arrow":
+        values = pa.array(values, type=pa.float64())
+    result = float64_dataset.to_table(
+        columns=["id", "_distance"],
+        nearest={"column": "vector", "q": values, "k": 1, "nprobes": 1},
+    )
+    assert result.to_pydict() == {"id": [1], "_distance": [0.0]}
+
+
+@pytest.mark.parametrize("kind", ["list", "numpy", "strided-numpy", "arrow"])
+def test_batch_nearest_on_float64_vectors(float64_dataset, kind):
+    values = [[100_000_000.0, 0.0], [100_000_001.0, 0.0]]
+    if kind == "numpy":
+        values = np.array(values, dtype=np.float64)
+    elif kind == "strided-numpy":
+        backing = np.zeros((2, 4), dtype=np.float64)
+        backing[:, ::2] = values
+        values = backing[:, ::2]
+    elif kind == "arrow":
+        values = pa.array(values, type=pa.list_(pa.float64(), 2))
+    scanner = float64_dataset.scanner(
+        columns=["id", "_distance"],
+        nearest={"column": "vector", "q": values, "k": 1, "nprobes": 1},
+    )
+    if isinstance(values, np.ndarray):
+        # The scanner must own its inputs even when no dtype conversion is needed.
+        values[:] = 0.0
+    assert scanner.to_table().to_pydict() == {
+        "query_index": [0, 1],
+        "id": [0, 1],
+        "_distance": [0.0, 0.0],
+    }
+
+
+def test_multivector_search_on_float64_vectors(tmp_path):
+    vectors = [[[1.0, 0.0], [0.0, 2.0]], [[1.0 + 2**-26, 0.0], [0.0, 2.0]]]
+    dataset = lance.write_dataset(
+        pa.table(
+            {
+                "id": [0, 1],
+                "vector": pa.array(vectors, type=pa.list_(pa.list_(pa.float64(), 2))),
+            }
+        ),
+        tmp_path / "float64_multivectors",
+    )
+    result = dataset.to_table(
+        columns=["id", "_distance"],
+        nearest={"column": "vector", "q": vectors[1], "k": 1, "use_index": False},
+    )
+    assert result.to_pydict() == {"id": [1], "_distance": [0.0]}
 
 
 def test_batch_binary_search_with_large_list_queries(tmp_path):

@@ -989,14 +989,28 @@ fn merge_list_values(left: &ArrayRef, right: &ArrayRef) -> Result<ArrayRef> {
     })
 }
 
+/// `list` with offsets from zero and without the items outside them. A slice keeps
+/// both, so two slices with the same lists need not share offsets or item counts.
+fn trim_list<T: OffsetSizeTrait>(list: &GenericListArray<T>) -> GenericListArray<T> {
+    let (DataType::List(item) | DataType::LargeList(item)) = list.data_type() else {
+        unreachable!()
+    };
+    GenericListArray::new(
+        item.clone(),
+        list.trimmed_offsets(),
+        list.trimmed_values(),
+        list.nulls().cloned(),
+    )
+}
+
 fn merge_list_struct_helper<T: OffsetSizeTrait>(
     left: &dyn Array,
     right: &dyn Array,
     null_left: bool,
     null_right: bool,
 ) -> Result<ArrayRef> {
-    let left_list: &GenericListArray<T> = left.as_list();
-    let right_list: &GenericListArray<T> = right.as_list();
+    let left_list = &trim_list::<T>(left.as_list());
+    let right_list = &trim_list::<T>(right.as_list());
     let ((DataType::List(left_item), DataType::List(right_item))
     | (DataType::LargeList(left_item), DataType::LargeList(right_item))) =
         (left.data_type(), right.data_type())
@@ -1148,13 +1162,13 @@ fn merge_list_child_values(
                 .expect("right list values should be ListArray");
             let merged_values = merge_list_child_values(
                 grandchild.as_ref(),
-                left_list.values().clone(),
-                right_list.values().clone(),
+                left_list.trimmed_values(),
+                right_list.trimmed_values(),
             );
             let merged_validity = merge_struct_validity(left_list.nulls(), right_list.nulls());
             Arc::new(ListArray::new(
                 grandchild.clone(),
-                left_list.offsets().clone(),
+                left_list.trimmed_offsets(),
                 merged_values,
                 merged_validity,
             )) as ArrayRef
@@ -1170,13 +1184,13 @@ fn merge_list_child_values(
                 .expect("right list values should be LargeListArray");
             let merged_values = merge_list_child_values(
                 grandchild.as_ref(),
-                left_list.values().clone(),
-                right_list.values().clone(),
+                left_list.trimmed_values(),
+                right_list.trimmed_values(),
             );
             let merged_validity = merge_struct_validity(left_list.nulls(), right_list.nulls());
             Arc::new(LargeListArray::new(
                 grandchild.clone(),
-                left_list.offsets().clone(),
+                left_list.trimmed_offsets(),
                 merged_values,
                 merged_validity,
             )) as ArrayRef
@@ -2200,6 +2214,60 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, ArrowError::InvalidArgumentError(_)));
         assert!(error.to_string().contains("different offsets"), "{error}");
+    }
+
+    #[rstest::rstest]
+    fn test_merge_list_struct_slices(
+        #[values(false, true)] large: bool,
+        #[values(false, true)] nested: bool,
+        #[values(1..4, 0..2, 2..2, 3..6)] rows: std::ops::Range<usize>,
+    ) {
+        // Lists of 2, 0, 3, null, 1 and 2 items, each below a list of one if `nested`.
+        let column = |names: &[&str]| -> ArrayRef {
+            let list = |items: ArrayRef, lengths: Vec<usize>, nulls| -> ArrayRef {
+                let item = Arc::new(Field::new("item", items.data_type().clone(), true));
+                if large {
+                    let offsets = OffsetBuffer::from_lengths(lengths);
+                    Arc::new(LargeListArray::new(item, offsets, items, nulls))
+                } else {
+                    let offsets = OffsetBuffer::from_lengths(lengths);
+                    Arc::new(ListArray::new(item, offsets, items, nulls))
+                }
+            };
+            let values = Arc::new(Int32Array::from_iter_values(0..8)) as ArrayRef;
+            let fields = names
+                .iter()
+                .map(|name| Field::new(*name, DataType::Int32, true));
+            let items = StructArray::new(fields.collect(), vec![values; names.len()], None);
+            let nulls = NullBuffer::from(vec![true, true, true, false, true, true]);
+            let lists = list(Arc::new(items), vec![2, 0, 3, 0, 1, 2], Some(nulls));
+            if nested {
+                list(lists, vec![1; 6], None)
+            } else {
+                lists
+            }
+        };
+        // One side is a slice of a larger column and the other holds only these rows.
+        let slice = |names: &[&str]| {
+            RecordBatch::try_from_iter_with_nullable([("l", column(names), true)])
+                .unwrap()
+                .slice(rows.start, rows.len())
+        };
+        let compact = |names: &[&str]| {
+            let indices = Int32Array::from_iter_values(rows.clone().map(|row| row as i32));
+            let taken = take(&column(names), &indices, None).unwrap();
+            RecordBatch::try_from_iter_with_nullable([("l", taken, true)]).unwrap()
+        };
+        let expected = slice(&["a", "b"]);
+        let schema = expected.schema();
+        for (left, right) in [
+            (slice(&["a"]), compact(&["b"])),
+            (compact(&["a"]), slice(&["b"])),
+            (slice(&["a"]), slice(&["b"])),
+        ] {
+            assert_eq!(left.merge(&right).unwrap(), expected);
+            assert_eq!(left.merge_with_schema(&right, &schema).unwrap(), expected);
+        }
     }
 
     #[test]

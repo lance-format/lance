@@ -107,6 +107,7 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import org.apache.arrow.memory.BufferAllocator;
+import org.openapitools.jackson.nullable.JsonNullableModule;
 
 import java.io.Closeable;
 import java.lang.reflect.Constructor;
@@ -245,6 +246,7 @@ public class DirectoryNamespace implements LanceNamespace, Closeable {
   private static ObjectMapper createObjectMapper() {
     ObjectMapper mapper = new ObjectMapper();
     mapper.registerModule(new JavaTimeModule());
+    mapper.registerModule(new JsonNullableModule());
     mapper.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
     return mapper;
   }

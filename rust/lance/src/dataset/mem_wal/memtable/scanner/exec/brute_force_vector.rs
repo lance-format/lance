@@ -15,6 +15,7 @@ use std::collections::HashSet;
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
 
+use arrow_array::types::{Float16Type, Float32Type};
 use arrow_array::{Array, BooleanArray, Float32Array, RecordBatch, UInt64Array, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::ScalarValue;
@@ -41,10 +42,13 @@ use lance_linalg::distance::DistanceType;
 use super::super::builder::VectorQuery;
 use super::newest_pk_positions;
 use super::vector::DISTANCE_COLUMN;
+
+use crate::dataset::mem_wal::hnsw::{HnswElement, is_f32_slice_eligible, is_fsl_row_eligible};
 use crate::dataset::mem_wal::index::IndexStore;
 use crate::dataset::mem_wal::index::{SearchContext, evaluate_index_filter};
 use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
 use crate::dataset::mem_wal::memtable::scanner::exec::{scan_record_batch, take_projected_columns};
+use crate::dataset::mem_wal::scanner::eligible_fsl_mask;
 use crate::dataset::mem_wal::scanner::exec::resolve_pk_indices;
 
 /// Distance metric used when [`VectorQuery::distance_type`] is `None`. The
@@ -244,6 +248,7 @@ impl MemTableBruteForceVectorExec {
     /// row if that's how the caller built it.
     fn query_as_flat(&self) -> Result<Arc<dyn Array>> {
         let query_array = self.query.query_vector.as_ref();
+        crate::dataset::mem_wal::scanner::validate_query_non_null(query_array)?;
         if let Some(fsl) = query_array.as_fixed_size_list_opt() {
             if fsl.len() != 1 {
                 return Err(Error::invalid_input(format!(
@@ -370,6 +375,20 @@ impl MemTableBruteForceVectorExec {
         let query_flat = self.query_as_flat()?;
         let column_name = self.query.column.as_str();
         let distance_type = self.query.distance_type.unwrap_or(DEFAULT_DISTANCE_TYPE);
+        let query_is_eligible = match query_flat.data_type() {
+            DataType::Float16 => Float16Type::row_eligible(
+                query_flat.as_primitive::<Float16Type>().values(),
+                distance_type,
+            ),
+            DataType::Float32 => is_f32_slice_eligible(
+                query_flat.as_primitive::<Float32Type>().values(),
+                distance_type,
+            ),
+            _ => true,
+        };
+        if !query_is_eligible {
+            return Ok(Vec::new());
+        }
 
         let passed = self.prefiltered_rows(max_readable_row)?;
         // When PK columns are configured, only the newest version of each PK is
@@ -427,6 +446,13 @@ impl MemTableBruteForceVectorExec {
                 ))
             })?;
 
+            let dim = column_fsl.value_length() as usize;
+            let values_f32 = column_fsl.values().as_primitive_opt::<Float32Type>();
+            let non_f32_mask = if values_f32.is_none() {
+                eligible_fsl_mask(column_fsl, distance_type)?
+            } else {
+                None
+            };
             let distances = distance_type
                 .batch(query_flat.as_ref(), column_fsl)
                 .map_err(|e| {
@@ -437,10 +463,27 @@ impl MemTableBruteForceVectorExec {
                 })?;
 
             for row in rows {
-                if distances.is_null(row as usize) {
+                let row_usize = row as usize;
+                if let Some(vals) = values_f32
+                    && !is_fsl_row_eligible::<Float32Type>(
+                        column_fsl,
+                        vals,
+                        dim,
+                        row_usize,
+                        distance_type,
+                    )
+                {
                     continue;
                 }
-                let dist = distances.value(row as usize);
+                if let Some(ref mask) = non_f32_mask
+                    && !mask.value(row_usize)
+                {
+                    continue;
+                }
+                if distances.is_null(row_usize) {
+                    continue;
+                }
+                let dist = distances.value(row_usize);
                 if !dist.is_finite() {
                     continue;
                 }
@@ -796,7 +839,7 @@ mod tests {
             let dists = batch
                 .column_by_name(DISTANCE_COLUMN)
                 .unwrap()
-                .as_primitive::<arrow_array::types::Float32Type>();
+                .as_primitive::<Float32Type>();
             for i in 0..batch.num_rows() {
                 id_dist.push((ids.value(i), dists.value(i)));
             }
