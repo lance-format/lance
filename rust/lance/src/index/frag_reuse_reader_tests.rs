@@ -25,6 +25,7 @@ use geo_types::line_string;
 use geoarrow_array::{GeoArrowArray, builder::LineStringBuilder};
 #[cfg(feature = "geo")]
 use geoarrow_schema::{Dimension, LineStringType};
+use lance_core::utils::address::RowAddress;
 use lance_index::IndexType;
 use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_index::frag_reuse::row_map::ROW_MAP_CACHE_CHUNK_BYTES;
@@ -726,7 +727,10 @@ async fn scalar_queries_translate_deleted_sources_and_lazy_blocks(
         u64::from(RowAddress::new_from_parts(0, 3)),
     ];
     assert_eq!(
-        mapping.remap_row_ids(&inputs).await.unwrap(),
+        mapping
+            .translate(&inputs, &RoaringBitmap::new(), None)
+            .await
+            .unwrap(),
         vec![
             Some(u64::from(RowAddress::new_from_parts(11, 2))),
             Some(u64::from(RowAddress::new_from_parts(10, 1))),
@@ -2494,7 +2498,9 @@ async fn tagged_remapping_plans_coverage_once_per_snapshot() {
     );
     let mapping = FragmentReuseIndex::open(&dataset, fri).await.unwrap();
     let empty = RoaringBitmap::new();
-    let no_coverage = mapping.translation_fingerprint(&empty, &empty, &[]);
+    let no_coverage = mapping
+        .ledger()
+        .translation_fingerprint(&empty, &empty, None, &[]);
     let planned = match &plan.segments[&siblings[1].uuid] {
         crate::index::frag_reuse::SegmentRemappingPlan::Translate { fingerprint, .. } => {
             *fingerprint
@@ -4983,7 +4989,9 @@ async fn segment_state_matrix_at_the_open_layer() {
         .collect();
     let mapping = FragmentReuseIndex::open(&dataset, &fri).await.unwrap();
     let empty = RoaringBitmap::new();
-    let no_coverage = mapping.translation_fingerprint(&empty, &empty, &[]);
+    let no_coverage = mapping
+        .ledger()
+        .translation_fingerprint(&empty, &empty, None, &[]);
 
     #[derive(Debug, PartialEq)]
     enum Cell {

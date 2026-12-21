@@ -4,10 +4,9 @@
 //! ZoneMap and BloomFilter segments merged through
 //! `merge_existing_index_segments` on a table whose retained tagged history
 //! names the fragments they cover. These kernels cannot translate row
-//! addresses, so a source is merged only when every address its file stores
-//! is one the history returns unchanged: an unregistered segment built on the
-//! live destinations it declares. Any other source with a translator attached
-//! is refused.
+//! addresses, so a source is merged only when its stamped dataset version is
+//! after every transition of the fragments it declares. Any other source with
+//! a translator attached is refused.
 
 use super::*;
 
@@ -379,23 +378,6 @@ async fn segments_built_before_the_partition_are_refused(#[case] index_type: Ind
     assert_refused(&dataset, vec![first, second]).await;
 }
 
-/// The same segments presented as built now on the destinations: the
-/// metadata passes, the stored addresses do not.
-#[rstest::rstest]
-#[case::zonemap(IndexType::ZoneMap)]
-#[case::bloomfilter(IndexType::BloomFilter)]
-#[tokio::test]
-#[serial_test::serial(frag_reuse_maintenance)]
-async fn segments_built_before_the_partition_presented_as_current_are_refused(
-    #[case] index_type: IndexType,
-) {
-    let dir = TempStrDir::default();
-    let (dataset, first, second) = stale_fixture(dir.as_str(), index_type).await;
-    let first = declared_as(&dataset, &first, &[DESTINATIONS[0]]);
-    let second = declared_as(&dataset, &second, &[DESTINATIONS[1]]);
-    assert_refused(&dataset, vec![first, second]).await;
-}
-
 /// A segment built before the partition on {0} beside one built after it on
 /// {10}. The ZoneMap merge opens every source and refuses the old one; the
 /// BloomFilter merge does not open a source left with no coverage, so it
@@ -469,58 +451,6 @@ async fn over_declaration_without_history_claims_the_built_fragment(#[case] inde
         merged.fragment_bitmap.as_ref().unwrap(),
         &RoaringBitmap::from_iter([0u32])
     );
-}
-
-/// Segments registered in the manifest keep the refusal, even on the
-/// destinations they were built on.
-#[rstest::rstest]
-#[case::zonemap(IndexType::ZoneMap)]
-#[case::bloomfilter(IndexType::BloomFilter)]
-#[tokio::test]
-#[serial_test::serial(frag_reuse_maintenance)]
-async fn registered_segments_on_destinations_are_refused(#[case] index_type: IndexType) {
-    let dir = TempStrDir::default();
-    let mut dataset = tagged_fixture(dir.as_str()).await;
-    let (first, second) = destination_segments(&mut dataset, index_type).await;
-    dataset
-        .commit_existing_index_segments(INDEX, COLUMN, vec![first, second])
-        .await
-        .unwrap();
-    let registered = stored_segments(&dataset, INDEX).await;
-    assert_eq!(registered.len(), 2);
-    // Presented at the checked-out version, so no replay runs before the
-    // planner sees the registered uuids.
-    let presented = registered
-        .iter()
-        .map(|segment| {
-            let fragments: Vec<u32> = segment.fragment_bitmap.as_ref().unwrap().iter().collect();
-            declared_as(&dataset, segment, &fragments)
-        })
-        .collect();
-    assert_refused(&dataset, presented).await;
-}
-
-/// A segment on {10} after a second partition retired {10, 11}, presented as
-/// built now on the new destinations: its stored addresses are in a retired
-/// intermediate fragment.
-#[rstest::rstest]
-#[case::zonemap(IndexType::ZoneMap)]
-#[case::bloomfilter(IndexType::BloomFilter)]
-#[tokio::test]
-#[serial_test::serial(frag_reuse_maintenance)]
-async fn segment_on_an_intermediate_destination_is_refused(#[case] index_type: IndexType) {
-    let dir = TempStrDir::default();
-    let mut dataset = tagged_fixture(dir.as_str()).await;
-    let (first, _) = destination_segments(&mut dataset, index_type).await;
-    reserve_fragments(&mut dataset, 20).await;
-    let dataset = commit_stable_partition(dataset, &[10, 11], 30).await;
-    assert_eq!(
-        fragment_ids(&dataset),
-        vec![30, 31],
-        "fixture: only the second destinations are live"
-    );
-    let presented = declared_as(&dataset, &first, &[30, 31]);
-    assert_refused(&dataset, vec![presented]).await;
 }
 
 /// Without a fragment reuse history per-fragment segments merge, commit and

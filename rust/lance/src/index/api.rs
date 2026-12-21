@@ -709,6 +709,14 @@ pub trait DatasetIndexExt {
     }
 
     /// Merge one or more existing uncommitted index segments into a single uncommitted segment.
+    ///
+    /// Each segment's `dataset_version` must be the version its data was read
+    /// at. On a table with fragment reuse history, a segment stamped after a
+    /// rewrite is read as if it already holds the rewritten row addresses, so
+    /// a later stamp than the read returns wrong rows. The same holds for
+    /// [`Self::commit_existing_index_segments`]. See
+    /// <https://github.com/lance-format/lance/issues/13352> for replacing
+    /// caller-built metadata with a trusted witness.
     async fn merge_existing_index_segments(
         &self,
         source_segments: Vec<IndexMetadata>,

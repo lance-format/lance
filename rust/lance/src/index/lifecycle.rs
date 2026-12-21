@@ -1476,7 +1476,14 @@ pub(in crate::index) async fn decide_segment_commit(
             IndexDetailsType::backing_type(segment.index_details()) == Some(IndexDetailsType::NGram)
         })
         .collect();
-    if !ngram_segments.is_empty() {
+    // On a tagged table `replay_staged_segments` below decides instead: it
+    // prunes deleted fragments and keeps rewritten ones as provenance, which
+    // the reader leaves to a scan for a kind it cannot translate.
+    let tagged = load_all_indices(dataset)
+        .await?
+        .iter()
+        .any(lance_table::system_index::frag_reuse::metadata::is_tagged);
+    if !ngram_segments.is_empty() && !tagged {
         let frag_reuse_index = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
         if let Some(segment) = ngram_segments.into_iter().find(|segment| {
             !segment.fragment_bitmap().is_subset(&dataset_fragments)
