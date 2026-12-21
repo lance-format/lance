@@ -852,7 +852,7 @@ async fn test_overlay_matches_respect_physical_row_selection(
 
 #[tokio::test]
 async fn test_sparse_negated_overlay_replay_with_spilled_row_ids() {
-    const ROWS: i32 = 70_000;
+    const ROWS: i32 = 140_000;
     let schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("id", DataType::Int32, false),
         ArrowField::new("age", DataType::Int32, false),
@@ -907,7 +907,7 @@ async fn test_sparse_negated_overlay_replay_with_spilled_row_ids() {
     let fragment_id = fragments[0].id() as u32;
     build_age_index(&mut dataset).await;
     dataset.delete("id % 2 = 1").await.unwrap();
-    let dataset = commit_overlay(
+    let mut dataset = commit_overlay(
         dataset,
         "age_spilled_replay",
         u64::from(fragment_id),
@@ -946,6 +946,42 @@ async fn test_sparse_negated_overlay_replay_with_spilled_row_ids() {
             [(4, 54, 4, address(4)), (10, 50, 10, address(10))]
         );
     }
+
+    // System-only reads over the deleted suffix must have no read windows,
+    // even when the request spans multiple windows or looks dense before deletes.
+    dataset.delete("id >= 66000").await.unwrap();
+    for step in [1, 5] {
+        let selection = RowAddrTreeMap::from_iter((66_000..ROWS as u32).step_by(step).map(address));
+        let mut scanner = dataset.scan();
+        scanner
+            .empty_project()
+            .unwrap()
+            .with_physical_row_addr_prefilter(selection)
+            .with_row_id()
+            .use_scalar_index(false);
+        assert_eq!(scanner.try_into_batch().await.unwrap().num_rows(), 0);
+    }
+
+    let selection =
+        RowAddrTreeMap::from_iter([4, 65_531, 65_534, 65_536, 65_538, 66_000].map(address));
+    let mut scanner = dataset.scan();
+    scanner
+        .empty_project()
+        .unwrap()
+        .with_physical_row_addr_prefilter(selection)
+        .with_row_id()
+        .use_scalar_index(false)
+        .scan_in_order(true)
+        .limit(Some(3), Some(1))
+        .unwrap();
+    let output = scanner.try_into_batch().await.unwrap();
+    assert_eq!(
+        output[ROW_ID]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .as_ref(),
+        &[65_534, 65_536, 65_538]
+    );
 }
 
 /// A column repack moves base values without changing them, so an overlay on

@@ -73,7 +73,11 @@ impl FilteredReadStream {
         BoxStream<'static, Result<MaterializedReadBatchesFut>>,
         Option<SharedUnits>,
     ) {
-        if scan_budget.is_whole_read() {
+        if scan_budget.is_whole_read()
+            && !scoped_fragments
+                .iter()
+                .any(|fragment| fragment.physical_selection.is_some())
+        {
             let tasks =
                 Self::budgeted_whole_read_stream(opener, scoped_fragments, readahead, scan_budget);
             return (tasks, None);
@@ -107,12 +111,18 @@ impl FilteredReadStream {
                 SpawnedTask::spawn(capture_compute_concurrency(
                     async move {
                         let fragment = opener.open(scoped_fragment).await?;
+                        if let Some(units) = fragment.window_units(scan.clone()) {
+                            return Ok::<_, Error>(units);
+                        }
                         let units = fragment.plan_units(&scan).await?;
-                        Ok::<_, Error>(futures::stream::iter(
-                            units
-                                .into_iter()
-                                .map(move |unit| Ok((fragment.clone(), unit))),
-                        ))
+                        Ok::<_, Error>(
+                            futures::stream::iter(
+                                units
+                                    .into_iter()
+                                    .map(move |unit| Ok((fragment.clone(), unit))),
+                            )
+                            .boxed(),
+                        )
                     }
                     .in_current_span(),
                 ))
