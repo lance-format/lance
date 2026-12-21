@@ -1806,8 +1806,10 @@ type PreparedKernel = unsafe fn(&[f32], &[f32], usize, &mut [f32]);
 
 lance_core::dispatch! {
     /// The x86 kernels hold a block of targets' sums in registers across all
-    /// dimensions and fuse each square into its sum; the portable kernel adds
-    /// separately rounded squares, one dimension at a time.
+    /// dimensions and fuse each square into its sum; the NEON kernel holds
+    /// a block of targets' sums in registers across all dimensions without
+    /// FMA contraction; the portable kernel adds separately rounded squares,
+    /// one dimension at a time.
     static L2_PREPARED: Dispatch<PreparedKernel> = {
         #[cfg(target_arch = "x86_64")]
         {
@@ -1817,7 +1819,14 @@ lance_core::dispatch! {
                 L2_PREPARED_PORTABLE,
             ]
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            &[neon::L2_PREPARED_NEON, L2_PREPARED_PORTABLE]
+        }
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        )))]
         {
             &[L2_PREPARED_PORTABLE]
         }
@@ -2175,6 +2184,98 @@ mod neon {
                     row_idx += 1;
                 }
             }
+        }
+    }
+
+    /// Targets whose sums one block of the prepared L2 NEON kernel holds in
+    /// registers across every dimension: 16 NEON `float32x4_t` registers.
+    const PREPARED_BLOCK: usize = 64;
+
+    lance_core::target_kernel! {
+        #[target_features("neon")]
+        #[candidate(pub(super) L2_PREPARED_NEON: super::PreparedKernel)]
+        /// Non-FMA aarch64 NEON register-tiled prepared squared L2 distance.
+        ///
+        /// Keeps each block of target accumulators in NEON registers across
+        /// all dimensions and uses strictly `vsubq_f32` + `vmulq_f32` +
+        /// `vaddq_f32` (never `vfmaq_f32`) so results are bit-identical to
+        /// [`super::L2_PREPARED_PORTABLE`].
+        pub(super) fn l2_prepared_neon(
+            transposed: &[f32],
+            query: &[f32],
+            num_targets: usize,
+            out: &mut [f32],
+        ) {
+            assert!(
+                out.len() >= num_targets,
+                "output slice length {} is smaller than num_targets {}",
+                out.len(),
+                num_targets
+            );
+            if out.len() > num_targets {
+                out[num_targets..].fill(0.0);
+            }
+            let wide_end = num_targets / PREPARED_BLOCK * PREPARED_BLOCK;
+            let narrow_end = num_targets / 4 * 4;
+            prepared_blocks_neon::<{ PREPARED_BLOCK / 4 }>(
+                transposed,
+                query,
+                num_targets,
+                0..wide_end,
+                out,
+            );
+            prepared_blocks_neon::<1>(transposed, query, num_targets, wide_end..narrow_end, out);
+            prepared_tail_neon(transposed, query, num_targets, narrow_end, out);
+        }
+    }
+
+    /// Writes the distances of `targets`, whose length is a multiple of
+    /// `REGS * 4`, keeping each block's sums in `REGS` NEON registers.
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn prepared_blocks_neon<const REGS: usize>(
+        transposed: &[f32],
+        query: &[f32],
+        num_targets: usize,
+        targets: std::ops::Range<usize>,
+        out: &mut [f32],
+    ) {
+        for start in targets.step_by(REGS * 4) {
+            let mut sums = [vdupq_n_f32(0.0); REGS];
+            for (d, &q) in query.iter().enumerate() {
+                let qv = vdupq_n_f32(q);
+                let row = &transposed[d * num_targets + start..][..REGS * 4];
+                for (i, sum) in sums.iter_mut().enumerate() {
+                    // SAFETY: `row` holds `REGS * 4` values.
+                    let t = unsafe { vld1q_f32(row.as_ptr().add(i * 4)) };
+                    // SAFETY: `neon` target feature is enabled on this function.
+                    *sum = vaddq_f32(*sum, unsafe { diff_sq(qv, t) });
+                }
+            }
+            let block = &mut out[start..][..REGS * 4];
+            for (i, sum) in sums.iter().enumerate() {
+                // SAFETY: `block` holds `REGS * 4` values.
+                unsafe { vst1q_f32(block.as_mut_ptr().add(i * 4), *sum) };
+            }
+        }
+    }
+
+    /// The distances of the targets from `start` on, one at a time, with the
+    /// same non-fused per-dimension accumulation order as the register blocks.
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn prepared_tail_neon(
+        transposed: &[f32],
+        query: &[f32],
+        num_targets: usize,
+        start: usize,
+        out: &mut [f32],
+    ) {
+        for (target, distance) in out.iter_mut().enumerate().take(num_targets).skip(start) {
+            *distance = query.iter().enumerate().fold(0.0, |sum, (d, &q)| {
+                let diff = q - transposed[d * num_targets + target];
+                sum + diff * diff
+            });
         }
     }
 }
@@ -2911,6 +3012,99 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[test]
+    fn test_l2_prepared_neon_adversarial() {
+        let neon_kernel = neon::L2_PREPARED_NEON
+            .kernel()
+            .expect("NEON prepared L2 kernel must be available on aarch64");
+        let portable_kernel = L2_PREPARED_PORTABLE
+            .kernel()
+            .expect("portable prepared L2 kernel must be available");
+
+        let assert_bits_eq = |got: &[f32], want: &[f32], ctx: &str| {
+            assert_eq!(got.len(), want.len(), "{ctx}: length mismatch");
+            for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+                if w.is_nan() {
+                    assert!(g.is_nan(), "{ctx} idx {i}: expected NaN, got {g}");
+                } else {
+                    assert_eq!(
+                        g.to_bits(),
+                        w.to_bits(),
+                        "{ctx} idx {i}: neon={g} ({:#x}) != portable={w} ({:#x})",
+                        g.to_bits(),
+                        w.to_bits()
+                    );
+                }
+            }
+        };
+
+        // Sweep tile boundaries and dimensions against portable bit-for-bit.
+        let target_counts = [
+            0, 1, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 256, 259,
+        ];
+        let dims = [0, 1, 8, 16, 32, 128];
+        for &num_targets in &target_counts {
+            for &dim in &dims {
+                let mut state =
+                    0x517C_C1B7_2722_0A95_u64 ^ (dim as u64 * 1009 + num_targets as u64);
+                let mut next = || {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state >> 40) as f32 / (1u64 << 24) as f32 * 4.0 - 2.0
+                };
+                let query: Vec<f32> = (0..dim).map(|_| next()).collect();
+                let transposed: Vec<f32> = (0..dim * num_targets).map(|_| next()).collect();
+
+                // Pre-populate dirty output buffers (including trailing slots when out.len() > num_targets).
+                let mut got = vec![f32::NAN; num_targets + 3];
+                let mut want = vec![999.0f32; num_targets + 3];
+                neon_kernel.call(&transposed, &query, num_targets, &mut got);
+                portable_kernel.call(&transposed, &query, num_targets, &mut want);
+                assert_bits_eq(
+                    &got,
+                    &want,
+                    &format!("n={num_targets} d={dim} dirty_oversized"),
+                );
+            }
+        }
+
+        // Non-FMA rounding check: wide block, narrow block, and scalar tail.
+        // For da = 2.0 and db = f32::from_bits(0x3f80_0001):
+        //   fused:   db.mul_add(db, da * da) == 0x40a0_0001
+        //   unfused: da * da + (db * db)     == 0x40a0_0000
+        let da = 2.0f32;
+        let db = f32::from_bits(0x3f80_0001);
+        let fused = db.mul_add(db, da * da);
+        let unfused = da * da + (db * db);
+        assert_ne!(fused.to_bits(), unfused.to_bits());
+        let n_fma = 64 + 4 + 3;
+        let query_fma = [0.0f32, 0.0];
+        let mut transposed_fma = Vec::with_capacity(2 * n_fma);
+        transposed_fma.extend(std::iter::repeat_n(da, n_fma));
+        transposed_fma.extend(std::iter::repeat_n(db, n_fma));
+        let mut got_fma = vec![-1.0f32; n_fma];
+        let mut want_fma = vec![-1.0f32; n_fma];
+        neon_kernel.call(&transposed_fma, &query_fma, n_fma, &mut got_fma);
+        portable_kernel.call(&transposed_fma, &query_fma, n_fma, &mut want_fma);
+        assert_bits_eq(&got_fma, &want_fma, "non_fma_rounding");
+        assert!(got_fma.iter().all(|&v| v.to_bits() == unfused.to_bits()));
+
+        // Special IEEE-754 values: NaN, +Inf, -Inf, -0.0 across wide, narrow, and tail.
+        let n_spec = 69;
+        let specials = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0, 0.0, 1.5];
+        let query_spec = [-0.0f32, 1.0, f32::INFINITY];
+        let transposed_spec: Vec<f32> = (0..query_spec.len() * n_spec)
+            .map(|i| specials[(i * 7 + i / n_spec) % specials.len()])
+            .collect();
+        let mut got_spec = vec![999.0f32; n_spec];
+        let mut want_spec = vec![f32::NAN; n_spec];
+        neon_kernel.call(&transposed_spec, &query_spec, n_spec, &mut got_spec);
+        portable_kernel.call(&transposed_spec, &query_spec, n_spec, &mut want_spec);
+        assert_bits_eq(&got_spec, &want_spec, "ieee_specials");
     }
 
     /// `l2_batch_into` must agree with the per-vector `l2` for the f32 batch
