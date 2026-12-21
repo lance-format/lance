@@ -400,7 +400,7 @@ fn pack(fragments: &[FragmentSize], options: SplitOptions) -> Result<Vec<Vec<Fra
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use arrow::compute::{concat_batches, sort_to_indices, take_record_batch};
     use arrow_array::cast::AsArray;
@@ -429,6 +429,7 @@ mod tests {
     use datafusion::logical_expr::{ExprFunctionExt, cast, col, expr::NullTreatment, lit};
     use futures::{StreamExt, TryStreamExt, stream};
     use lance_arrow::json::{JsonArray, is_arrow_json_field, is_json_field, json_field};
+    use lance_datafusion::utils::SCALAR_INDEX_EVALUATIONS_METRIC;
     use lance_datagen::{Dimension, array, gen_batch};
     use lance_file::version::LanceFileVersion;
     use lance_index::IndexType;
@@ -442,12 +443,14 @@ mod tests {
 
     use super::*;
     use crate::Dataset;
+    use crate::dataset::scanner::test_dataset::{TestVectorDataset, find_filtered_read};
     use crate::dataset::scanner::{
         AggregateExpr, AggregateSplitPlan, ColumnOrdering, PageRequest, QueryFilter, RowAddrMask,
         RowAddrTreeMap,
     };
     use crate::dataset::{NewColumnTransform, WriteParams};
     use crate::index::DatasetIndexExt;
+    use crate::io::exec::scalar_index::ScalarIndexExec;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 
     fn slice(fragment_id: u32, row_offset: u64, row_count: u64) -> FragmentSlice {
@@ -709,6 +712,79 @@ mod tests {
         }
         scanned.sort_unstable();
         assert_eq!(scanned, expected);
+    }
+
+    fn track_index_evaluations(scan: &mut Scanner) -> Arc<Mutex<Vec<usize>>> {
+        let evaluations = Arc::new(Mutex::new(Vec::new()));
+        let captured = evaluations.clone();
+        scan.scan_stats_callback(Arc::new(move |stats| {
+            let count = stats
+                .all_counts
+                .get(SCALAR_INDEX_EVALUATIONS_METRIC)
+                .copied()
+                .unwrap_or(0);
+            captured.lock().unwrap().push(count);
+        }));
+        evaluations
+    }
+
+    #[rstest]
+    #[case::indexed(&[slice(1, 198, 2)], &[1], (200, 200), &[398, 399])]
+    #[case::unindexed(&[slice(2, 1, 3)], &[], (0, 10), &[401])]
+    #[case::mixed(&[slice(1, 199, 1), slice(2, 0, 3)], &[1], (200, 210), &[399, 400, 401])]
+    #[case::disjoint(&[slice(0, 0, 1)], &[], (0, 0), &[])]
+    #[case::empty(&[], &[], (0, 0), &[])]
+    #[tokio::test]
+    async fn scalar_index_scope_follows_fragment_slices(
+        #[case] slices: &[FragmentSlice],
+        #[case] indexed: &[u32],
+        #[case] coverage: (u64, u64),
+        #[case] expected: &[i32],
+    ) -> Result<()> {
+        let mut fixture = TestVectorDataset::new(LanceFileVersion::Stable, true).await?;
+        fixture.make_scalar_index().await?;
+        fixture.append_new_data().await?;
+
+        // Fragment 0 is outside the scan, 1 is indexed and 2 was appended.
+        let mut scan = fixture.dataset.scan();
+        scan.with_fragments(fixture.dataset.fragments()[1..].to_vec());
+        scan.filter("i < 402")?.project(&["i"])?;
+        scan.with_fragment_slices(slices).await?;
+        let plan = scan.create_plan().await?;
+        let index = find_filtered_read(plan.as_ref())
+            .and_then(|read| read.index_input())
+            .and_then(|input| input.downcast_ref::<ScalarIndexExec>())
+            .unwrap();
+        let expected_scope = RoaringBitmap::from_iter(indexed.iter().copied());
+        assert_eq!(index.fragment_scope(), Some(&expected_scope));
+        assert_eq!(index.row_coverage(), Some(coverage));
+
+        let evaluations = track_index_evaluations(&mut scan);
+        let batch = scan.try_into_batch().await?;
+        assert_eq!(batch["i"].as_primitive::<Int32Type>().values(), expected);
+        assert_eq!(
+            *evaluations.lock().unwrap(),
+            [usize::from(!indexed.is_empty())]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn aggregate_workers_skip_unrelated_scalar_indices() -> Result<()> {
+        let mut fixture = TestVectorDataset::new(LanceFileVersion::Stable, false).await?;
+        fixture.make_scalar_index().await?;
+        fixture.append_new_data().await?;
+        let mut scan = fixture.dataset.scan();
+        scan.filter("i >= 2")?
+            .aggregate(AggregateExpr::builder().count_star().alias("n").build())?;
+        let plan = scan.plan_aggregate_splits(&SplitOptions::default()).await?;
+        let evaluations = track_index_evaluations(&mut scan);
+
+        let merged = merged_splits(&scan, &plan).await;
+        assert_eq!(merged["n"].as_primitive::<Int64Type>().value(0), 408);
+        // merged_splits runs the appended fragment first, then the two indexed ones.
+        assert_eq!(*evaluations.lock().unwrap(), [0, 1, 1]);
+        Ok(())
     }
 
     async fn dataset_from_batch(data: RecordBatch) -> Dataset {
