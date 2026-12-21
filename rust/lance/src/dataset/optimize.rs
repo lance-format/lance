@@ -111,7 +111,7 @@ pub use runtime::{
 
 use hooks::LanceCompactionHooks;
 
-/// Compacts the files in the dataset without reordering them.
+/// Compacts the files in the dataset.
 ///
 /// By default, this does a few things:
 ///  * Removes deleted rows from fragments.
@@ -125,7 +125,8 @@ use hooks::LanceCompactionHooks;
 /// [`commit_compaction`]). [`CompactionOptions::scope`] limits a run to one
 /// kind of task.
 ///
-/// This method tries to preserve the insertion order of rows in the dataset.
+/// Each rewrite task preserves the relative order of surviving rows. Rewritten
+/// fragments receive new IDs, so compaction can change row order across the dataset.
 ///
 /// If no compaction is needed, this method will not make a new version of the table.
 pub async fn compact_files(
