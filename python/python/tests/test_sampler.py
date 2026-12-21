@@ -1165,6 +1165,21 @@ def test_torch_sampled_row_ids(
     ]
 
 
+def test_filtered_sample_after_deleted_prefix(tmp_path, preserve_random_state):
+    ds = lance.write_dataset(
+        pa.table({"id": range(20), "value": [None] * 15 + list(range(15, 20))}),
+        tmp_path,
+    )
+    ds.delete("id < 10")
+    ds = lance.dataset(
+        tmp_path, default_scan_options={"include_deleted_rows": True, "offset": 2}
+    )
+    expected = ds.to_table(columns=["value"], with_row_id=True).drop_null()
+    batches = maybe_sample(ds, 5, "value", filt="value is not null", with_row_id=True)
+    actual = pa.Table.from_batches(list(batches), schema=expected.schema)
+    assert actual.sort_by("value").equals(expected)
+
+
 @pytest.mark.parametrize("limit,max_takes", [(3, 1), (3, 100), (0, 1), (None, 100)])
 def test_filtered_sample_respects_saved_window(
     tmp_path, limit, max_takes, preserve_random_state
