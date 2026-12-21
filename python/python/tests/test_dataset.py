@@ -14703,6 +14703,115 @@ def test_overlay_writer_rejects_offsets_descending_across_batches(
     writer.abort()
 
 
+def _stage_val_overlay(dataset, ids: List[int]):
+    """Stage `val` = 1000 + id for `ids` against `dataset`, one group per
+    fragment, as an enrichment job pinned to `dataset.version` would."""
+    groups = []
+    for fragment in dataset.get_fragments():
+        rows = fragment.to_table(columns=["id"], with_row_address=True)
+        picked = [i for i, v in enumerate(rows["id"].to_pylist()) if v in ids]
+        if not picked:
+            continue
+        with fragment.write_overlay(["val"]) as writer:
+            writer.write_batch(
+                pa.table(
+                    {
+                        "_rowaddr": rows["_rowaddr"].take(picked),
+                        "val": pa.array(
+                            [1000 + rows["id"][i].as_py() for i in picked], pa.int32()
+                        ),
+                    }
+                )
+            )
+            groups.append(writer.finish())
+    return groups
+
+
+def test_data_overlay_commit_follows_compaction(
+    tmp_path: Path, enable_unstable_data_overlay_files
+):
+    base_dir = tmp_path / "test"
+    pinned = _overlay_writer_dataset(base_dir)
+    addrs = pinned.to_table(columns=["id"], with_row_address=True)
+    addr_of = dict(zip(addrs["id"].to_pylist(), addrs["_rowaddr"].to_pylist()))
+    groups = _stage_val_overlay(pinned, [1, 3, 6, 8])
+
+    # Under the job: delete a covered row, then compact both fragments into one.
+    latest = lance.dataset(base_dir)
+    latest.delete("id = 3")
+    latest.optimize.compact_files(target_rows_per_fragment=100)
+    assert len(lance.dataset(base_dir).get_fragments()) == 1
+
+    dataset = lance.LanceDataset.commit(
+        base_dir,
+        lance.LanceOperation.DataOverlay(groups),
+        read_version=pinned.version,
+    )
+    result = dataset.to_table()
+    assert dict(zip(result["id"].to_pylist(), result["val"].to_pylist())) == {
+        i: 1000 + i if i in (1, 6, 8) else i * 10 for i in range(10) if i != 3
+    }
+
+    rebase = dataset.read_transaction(dataset.version).operation.rebase
+    assert isinstance(rebase, lance.LanceOperation.DataOverlayRebase)
+    assert rebase.read_version == pinned.version
+    assert rebase.rows_translated == 3
+    assert rebase.bytes_written > 0
+    assert rebase.deleted_rows == [addr_of[3]]
+    assert rebase.replaced_rows == []
+    assert rebase.conflicting_rows == []
+
+
+def test_data_overlay_declared_inputs_report_conflicts(
+    tmp_path: Path, enable_unstable_data_overlay_files
+):
+    base_dir = tmp_path / "test"
+    pinned = _overlay_writer_dataset(base_dir)
+    addrs = pinned.to_table(columns=["id"], with_row_address=True)
+    addr_of = dict(zip(addrs["id"].to_pylist(), addrs["_rowaddr"].to_pylist()))
+    # `val` is computed from `tag`.
+    groups = _stage_val_overlay(pinned, [1, 2, 7])
+    inputs = [pinned.lance_schema.field("tag").id()]
+
+    # Under the job: an update rewrites `tag` of row 2, moving the row, and an
+    # overlay rewrites `id`, which is not an input, of row 7.
+    lance.dataset(base_dir).update({"tag": "'changed'"}, where="id = 2")
+    fragment = pinned.get_fragment(1)
+    with fragment.write_overlay(["id"]) as writer:
+        writer.write_batch(
+            pa.table(
+                {"_rowaddr": [addr_of[7]], "id": pa.array([-7], pa.int32())},
+                schema=pa.schema(
+                    [pa.field("_rowaddr", pa.uint64()), pa.field("id", pa.int32())]
+                ),
+            )
+        )
+        id_overlay = writer.finish()
+    lance.LanceDataset.commit(
+        base_dir,
+        lance.LanceOperation.DataOverlay([id_overlay]),
+        read_version=pinned.version,
+    )
+
+    dataset = lance.LanceDataset.commit(
+        base_dir,
+        lance.LanceOperation.DataOverlay(groups, input_fields=inputs),
+        read_version=pinned.version,
+    )
+    txn = dataset.read_transaction(dataset.version)
+    assert txn.operation.input_fields == inputs
+    rebase = txn.operation.rebase
+    # Only the row whose `tag` changed conflicts; the others commit.
+    assert rebase.conflicting_rows == [addr_of[2]]
+    assert rebase.deleted_rows == []
+    assert rebase.replaced_rows == []
+    result = dataset.to_table()
+    values = dict(zip(result["id"].to_pylist(), result["val"].to_pylist()))
+    expected = {i: i * 10 for i in range(10) if i != 7}
+    expected.update({1: 1001, -7: 1007})
+    assert values == expected
+
+
 def test_schema_project_drop_column(tmp_path: Path):
     table = pa.Table.from_pydict({"a": range(100, 200), "b": range(300, 400)})
     base_dir = tmp_path / "test"

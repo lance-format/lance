@@ -1198,9 +1198,7 @@ async fn test_update_staging_with_deletions_and_overlay_markers() {
     let overlay_group = writer.finish().await.unwrap().unwrap();
     let overlay_tx = Transaction::new(
         ds.version().version,
-        Operation::DataOverlay {
-            groups: vec![overlay_group],
-        },
+        Operation::data_overlay(vec![overlay_group]),
         None,
     );
     let ds = Arc::new(

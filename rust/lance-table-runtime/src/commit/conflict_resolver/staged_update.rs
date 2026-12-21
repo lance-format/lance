@@ -376,7 +376,7 @@ fn changes_key_domain(
             || (inserted_row_count != Some(0)
                 && !new_fragments.is_empty()
                 && !key_filters_cover_inserts(read, filter, other))),
-        Operation::DataOverlay { groups } => {
+        Operation::DataOverlay { groups, .. } => {
             for overlay in groups.iter().flat_map(|group| &group.overlays) {
                 for (pos, field) in overlay.data_file.fields.iter().enumerate() {
                     if affects_key(field) && !overlay.coverage_for_field(pos)?.is_empty() {

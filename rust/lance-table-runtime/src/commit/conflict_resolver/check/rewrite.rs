@@ -51,7 +51,7 @@ impl<'a> TransactionRebase<'a> {
                         Ok(())
                     }
                 }
-                Operation::DataOverlay { groups } => {
+                Operation::DataOverlay { groups, .. } => {
                     // Rewriting a fragment changes its physical row addresses, so
                     // an overlay addressed by physical offset on that fragment is
                     // invalidated and must be re-applied against the new base.

@@ -95,7 +95,7 @@ impl Footprint {
             }
             // Overlays are appended to the fragment as it is at commit, so this
             // is the same edit as the action's.
-            Operation::DataOverlay { groups } => {
+            Operation::DataOverlay { groups, .. } => {
                 for group in groups {
                     AddOverlays::new_unchecked(
                         Ref::Committed(group.fragment_id),

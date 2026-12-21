@@ -6651,7 +6651,7 @@ async fn an_overlay_commits_on_a_legacy_nullable_primary_key() {
 
     let dataset = Dataset::commit(
         WriteDestination::Dataset(Arc::new(dataset)),
-        Operation::DataOverlay { groups: vec![] },
+        Operation::data_overlay(vec![]),
         Some(read_version),
         None,
         None,

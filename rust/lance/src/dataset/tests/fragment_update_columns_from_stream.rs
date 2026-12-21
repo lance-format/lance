@@ -691,9 +691,7 @@ async fn test_rewrite_supersedes_overlay() {
     let group = overlay.finish().await.unwrap().unwrap();
     let dataset = Dataset::commit(
         WriteDestination::Dataset(Arc::new(dataset.clone())),
-        Operation::DataOverlay {
-            groups: vec![group],
-        },
+        Operation::data_overlay(vec![group]),
         Some(dataset.manifest.version),
         None,
         None,

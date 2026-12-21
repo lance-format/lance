@@ -6158,9 +6158,7 @@ async fn test_quantized_refinement_cache_vector_update(
         let group = writer.finish().await.unwrap().unwrap();
         fixture.dataset = Dataset::commit(
             WriteDestination::Dataset(Arc::new(fixture.dataset.clone())),
-            Operation::DataOverlay {
-                groups: vec![group],
-            },
+            Operation::data_overlay(vec![group]),
             Some(fixture.dataset.version().version),
             None,
             None,

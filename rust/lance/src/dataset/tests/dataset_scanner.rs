@@ -3018,12 +3018,10 @@ async fn test_any_element_nested_hidden_values_under_null_struct() {
     let read_version = dataset.version().version;
     dataset = Dataset::commit(
         WriteDestination::Dataset(Arc::new(dataset)),
-        Operation::DataOverlay {
-            groups: vec![DataOverlayGroup {
-                fragment_id: 0,
-                overlays: group.overlays,
-            }],
-        },
+        Operation::data_overlay(vec![DataOverlayGroup {
+            fragment_id: 0,
+            overlays: group.overlays,
+        }]),
         Some(read_version),
         None,
         None,

@@ -271,9 +271,7 @@ async fn write_overlay(dataset: Dataset) -> Dataset {
     let group = overlay.finish().await.unwrap().unwrap();
     Dataset::commit(
         WriteDestination::Dataset(dataset),
-        Operation::DataOverlay {
-            groups: vec![group],
-        },
+        Operation::data_overlay(vec![group]),
         Some(read_version),
         None,
         None,

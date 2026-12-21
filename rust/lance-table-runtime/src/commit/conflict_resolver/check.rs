@@ -238,7 +238,7 @@ impl<'a> TransactionRebase<'a> {
                 | Operation::Append { .. }
                 | Operation::UpdateConfig { .. }
                 | Operation::UpdateBases { .. } => Ok(()),
-                Operation::DataOverlay { groups } => {
+                Operation::DataOverlay { groups, .. } => {
                     // An overlay preserves physical offsets and is inert on a
                     // deleted row, so the two commute structurally. But we
                     // chose our rows by reading values at our read version,
@@ -484,7 +484,7 @@ impl<'a> TransactionRebase<'a> {
                     }
                     Ok(())
                 }
-                Operation::DataOverlay { groups } => {
+                Operation::DataOverlay { groups, .. } => {
                     // Our update recomputed rows from the pre-overlay base, so if
                     // it commits over an overlay it would silently undo the
                     // overlay's values for any cell it recomputed.
@@ -953,21 +953,34 @@ impl<'a> TransactionRebase<'a> {
     /// they stack with other overlays and tolerate appends, index builds, data
     /// replacement, deletes, and in-place column rewrites (Update with
     /// `RewriteColumns`), because overlay coverage is addressed by physical offset
-    /// and the version gate keeps indexes correct. A concurrent operation
-    /// conflicts when it takes precedence over the overlay for cells the overlay
-    /// covers, dropping the overlay's values: retryably when it rewrites the
-    /// physical layout of one of our fragments (Rewrite, Merge), drops a field
-    /// we overlay (Project), or re-creates the covered rows from the pre-overlay
-    /// base (a row-moving Update — checked row-by-row in `finish_data_overlay`),
-    /// or removes an overlaid fragment outright (a Delete / Update that drops the
-    /// fragment); and incompatibly for whole-dataset replacements (Overwrite /
-    /// Restore) and MemWAL state updates (UpdateMemWalState), which do not rebase
-    /// against data operations.
+    /// and the version gate keeps indexes correct.
+    ///
+    /// A commit that moves or removes covered rows does not refuse the overlay:
+    /// a compaction (Rewrite) of an overlaid fragment, a row move (a row-moving
+    /// Update), and a delete that removes a whole overlaid fragment are recorded
+    /// as [`OverlayEvent`]s, and `finish_data_overlay` translates the covered
+    /// rows, drops the deleted and replaced ones, and rebuilds only the overlay
+    /// files that must change. So are the changes to the overlay's declared input
+    /// fields, which make the rows they touch conflict.
+    ///
+    /// The rest keep their outcomes: retryable when the commit drops a field we
+    /// overlay (Project) or rewrites the fragment list (Merge), and incompatible
+    /// for whole-dataset replacements (Overwrite / Restore) and MemWAL state
+    /// updates (UpdateMemWalState), which do not rebase against data operations.
     fn check_data_overlay_txn(
         &mut self,
         other_transaction: &Transaction,
         other_version: u64,
     ) -> Result<()> {
+        let Operation::DataOverlay {
+            groups,
+            input_fields,
+            ..
+        } = &self.transaction.operation
+        else {
+            return Err(wrong_operation_err(&self.transaction.operation));
+        };
+        let has_inputs = !input_fields.is_empty();
         match &other_transaction.operation {
             // Checked alone, a mixed named/action pair fails closed; see check_action_txn.
             Operation::CompositeOperation(_) => {
@@ -978,16 +991,49 @@ impl<'a> TransactionRebase<'a> {
             | Operation::ReserveFragments { .. }
             | Operation::UpdateConfig { .. }
             | Operation::UpdateBases { .. }
-            | Operation::Clone { .. }
-            | Operation::DataReplacement { .. }
-            | Operation::DataOverlay { .. } => Ok(()),
+            | Operation::Clone { .. } => Ok(()),
+            Operation::DataOverlay {
+                groups: their_groups,
+                ..
+            } => {
+                if has_inputs {
+                    for group in their_groups {
+                        for overlay in &group.overlays {
+                            for (position, &field) in overlay.data_file.fields.iter().enumerate() {
+                                if field < 0 {
+                                    continue;
+                                }
+                                self.overlay_events.push(OverlayEvent::FieldsChanged {
+                                    fields: vec![field],
+                                    fragment_id: Some(group.fragment_id),
+                                    rows: Some(overlay.coverage_for_field(position)?),
+                                });
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Operation::DataReplacement {
+                replacements,
+                data_change,
+            } => {
+                if has_inputs && *data_change {
+                    for replacement in replacements {
+                        self.overlay_events.push(OverlayEvent::FieldsChanged {
+                            fields: replacement.1.fields.iter().copied().collect(),
+                            fragment_id: Some(replacement.0),
+                            rows: None,
+                        });
+                    }
+                }
+                Ok(())
+            }
             // A concurrent Project that dropped a field we overlay discards our
             // values for it. Project only prunes the overlays already committed,
             // so ours would otherwise land covering a field that no longer exists.
+            // One that drops a declared input field makes every covered row conflict.
             Operation::Project { schema, .. } => {
-                let Operation::DataOverlay { groups } = &self.transaction.operation else {
-                    return Err(wrong_operation_err(&self.transaction.operation));
-                };
                 let remaining_field_ids = schema
                     .fields_pre_order()
                     .map(|f| f.id)
@@ -996,80 +1042,107 @@ impl<'a> TransactionRebase<'a> {
                     .iter()
                     .flat_map(|g| g.overlays.iter())
                     .flat_map(|o| o.data_file.fields.iter())
-                    .any(|id| !remaining_field_ids.contains(id));
+                    .any(|id| *id >= 0 && !remaining_field_ids.contains(id));
                 if drops_our_field {
-                    Err(self.retryable_conflict_err(other_transaction, other_version))
-                } else {
-                    Ok(())
+                    return Err(self.retryable_conflict_err(other_transaction, other_version));
                 }
+                // A dropped child of a declared struct input changes the input.
+                let mut dropped_inputs =
+                    input_field_ids(input_fields, &self.read_schema.iter().collect::<Vec<_>>())
+                        .into_iter()
+                        .filter(|id| !remaining_field_ids.contains(id))
+                        .collect::<Vec<_>>();
+                dropped_inputs.sort_unstable();
+                if !dropped_inputs.is_empty() {
+                    self.overlay_events.push(OverlayEvent::FieldsChanged {
+                        fields: dropped_inputs,
+                        fragment_id: None,
+                        rows: None,
+                    });
+                }
+                Ok(())
             }
-            // A concurrent Delete only tombstones rows via a deletion vector,
-            // which preserves physical offsets; the overlay value for a deleted
-            // offset is simply inert. Conflict only if the whole overlaid
-            // fragment was removed, orphaning the overlay.
+            // A Delete only tombstones rows via a deletion vector, which preserves
+            // physical offsets: the overlay value for a deleted offset is inert.
+            // The rebase reports covered rows it deleted, and drops the overlay of
+            // a fragment it removed outright.
             Operation::Delete {
+                updated_fragments,
                 deleted_fragment_ids,
                 ..
             } => {
-                if deleted_fragment_ids
-                    .iter()
-                    .any(|id| self.modified_fragment_ids.contains(id))
-                {
-                    Err(self.retryable_conflict_err(other_transaction, other_version))
-                } else {
-                    Ok(())
-                }
+                self.record_overlay_deletions(
+                    updated_fragments,
+                    deleted_fragment_ids,
+                    RowRemoval::Deleted,
+                );
+                Ok(())
             }
-            // A concurrent Update that removed an overlaid fragment orphans the
-            // overlay outright — conflict. A row-moving update (RewriteRows)
-            // deletes the rows it touches and re-creates them in new fragments;
-            // the update took precedence and the re-created rows were computed
-            // from the pre-overlay base, so the overlay's values for those cells
-            // are lost. That is a per-row problem, not an offset one: only the
-            // moved rows are affected. Comparing the moved rows against the
-            // overlay's coverage needs the update's deletion vectors, so we mark
-            // the fragment here and verify row-by-row in `finish_data_overlay`.
-            // An in-place column rewrite (RewriteColumns) preserves rows and just
-            // tombstones the overlaid fields at build time, so it never conflicts.
+            // A row-moving update (RewriteRows) deletes the rows it touches and
+            // re-creates them in new fragments; the replay decides from the
+            // fields it assigned whether a row moved or was replaced. An in-place
+            // column rewrite (RewriteColumns) preserves rows and tombstones the
+            // overlaid fields at build time, so it only matters when it rewrote a
+            // declared input field.
             Operation::Update {
                 removed_fragment_ids,
                 updated_fragments,
                 new_fragments,
+                fields_modified,
                 update_mode,
+                updated_fragment_offsets,
+                fields_for_preserving_frag_bitmap,
                 ..
             } => {
-                let removed_ours = removed_fragment_ids
-                    .iter()
-                    .any(|id| self.modified_fragment_ids.contains(id));
-                if removed_ours {
-                    return Err(self.retryable_conflict_err(other_transaction, other_version));
-                }
                 let moves_rows = !new_fragments.is_empty()
                     && matches!(update_mode, Some(UpdateMode::RewriteRows) | None);
-                if moves_rows {
-                    for updated in updated_fragments {
-                        if let Some((_, needs_row_check)) =
-                            self.initial_fragments.get_mut(&updated.id)
-                        {
-                            *needs_row_check = true;
-                        }
+                // Without new fragments (a delete-only merge insert) the removed
+                // rows are deleted rather than moved.
+                let removal = if moves_rows {
+                    RowRemoval::Moved {
+                        assigned: fields_for_preserving_frag_bitmap
+                            .iter()
+                            .map(|&id| id as i32)
+                            .collect(),
+                        new_fragments: new_fragments.clone(),
+                        version: other_version,
+                    }
+                } else {
+                    RowRemoval::Deleted
+                };
+                self.record_overlay_deletions(updated_fragments, removed_fragment_ids, removal);
+                if has_inputs && !fields_modified.is_empty() && !moves_rows {
+                    let fields = fields_modified
+                        .iter()
+                        .map(|&id| id as i32)
+                        .collect::<Vec<_>>();
+                    for fragment in updated_fragments {
+                        let rows = updated_fragment_offsets
+                            .as_ref()
+                            .and_then(|offsets| offsets.0.get(&fragment.id))
+                            .map(|rows| Arc::new(rows.clone()));
+                        self.overlay_events.push(OverlayEvent::FieldsChanged {
+                            fields: fields.clone(),
+                            fragment_id: Some(fragment.id),
+                            rows,
+                        });
                     }
                 }
                 Ok(())
             }
-            Operation::Rewrite { groups, .. } => {
-                // A rewrite (compaction / fold) of a fragment we are overlaying
-                // changes its physical row addresses, so our offsets would be
-                // invalid. Conflict only if it touches one of our fragments.
-                let touches_our_fragment = groups
-                    .iter()
-                    .flat_map(|g| g.old_fragments.iter())
-                    .any(|f| self.modified_fragment_ids.contains(&f.id));
-                if touches_our_fragment {
-                    Err(self.retryable_conflict_err(other_transaction, other_version))
-                } else {
-                    Ok(())
-                }
+            // A rewrite (compaction) of an overlaid fragment moves its rows; the
+            // rebase translates the covered rows to their new addresses. Every
+            // rewrite is recorded: one may compact the fragments an earlier one
+            // wrote, whose ids its transaction need not carry.
+            Operation::Rewrite {
+                groups: rewrite_groups,
+                ..
+            } => {
+                self.overlay_events.push(OverlayEvent::Rewrite {
+                    groups: rewrite_groups.clone(),
+                    version: other_version,
+                });
+                Ok(())
             }
             Operation::Merge { .. } => {
                 // Merge rewrites the whole fragment list; always conflict.
@@ -1087,6 +1160,25 @@ impl<'a> TransactionRebase<'a> {
             Operation::Unknown { .. } => {
                 Err(self.incompatible_conflict_err(other_transaction, other_version))
             }
+        }
+    }
+
+    /// Record the deletion vectors a Delete or Update committed, and the
+    /// fragments it removed. `removal` says what became of the removed rows.
+    /// Not filtered by the fragments we overlay: an earlier rewrite may have
+    /// moved our rows onto these.
+    fn record_overlay_deletions(
+        &mut self,
+        updated_fragments: &[Fragment],
+        removed_fragment_ids: &[u64],
+        removal: RowRemoval,
+    ) {
+        if !updated_fragments.is_empty() || !removed_fragment_ids.is_empty() {
+            self.overlay_events.push(OverlayEvent::Deletions {
+                fragments: updated_fragments.to_vec(),
+                removed_fragment_ids: removed_fragment_ids.to_vec(),
+                removal,
+            });
         }
     }
 

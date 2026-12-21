@@ -927,9 +927,7 @@ async fn commit_overlay_row(
     Arc::new(
         Dataset::commit(
             WriteDestination::Dataset(dataset),
-            Operation::DataOverlay {
-                groups: vec![group],
-            },
+            Operation::data_overlay(vec![group]),
             Some(read_version),
             None,
             None,

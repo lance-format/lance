@@ -15,14 +15,14 @@ use crate::format::{BasePath, Fragment, IndexFile, IndexMetadata, overlay::DataO
 use crate::system_index::mem_wal::CompactedSsTable;
 use crate::transaction::action::{Action, CompositeOperation};
 use crate::transaction::{
-    DataOverlayGroup, DataReplacementGroup, Operation, RewriteGroup, RewrittenIndex, Transaction,
-    UpdateMap, UpdateMapEntry, UpdateMode, UpdatedFragmentOffsets, translate_config_updates,
-    translate_schema_metadata_updates,
+    DataOverlayGroup, DataOverlayRebase, DataReplacementGroup, Operation, RewriteGroup,
+    RewrittenIndex, Transaction, UpdateMap, UpdateMapEntry, UpdateMode, UpdatedFragmentOffsets,
+    translate_config_updates, translate_schema_metadata_updates,
 };
 use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
 use lance_file::datatypes::Fields;
-use roaring::RoaringBitmap;
+use roaring::{RoaringBitmap, RoaringTreemap};
 use std::collections::HashMap;
 use std::num::NonZero;
 use std::sync::Arc;
@@ -79,6 +79,54 @@ impl TryFrom<pb::transaction::DataOverlayGroup> for DataOverlayGroup {
                 .into_iter()
                 .map(DataOverlayFile::try_from)
                 .collect::<Result<Vec<_>>>()?,
+        })
+    }
+}
+
+fn serialize_treemap(rows: &RoaringTreemap) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(rows.serialized_size());
+    // Writing to a Vec is infallible.
+    rows.serialize_into(&mut bytes)
+        .expect("serializing a treemap into a Vec cannot fail");
+    bytes
+}
+
+fn deserialize_treemap(bytes: &[u8], name: &str) -> Result<RoaringTreemap> {
+    if bytes.is_empty() {
+        return Ok(RoaringTreemap::new());
+    }
+    RoaringTreemap::deserialize_from(bytes).map_err(|e| {
+        Error::invalid_input(format!(
+            "DataOverlayRebase.{name} is not a valid Roaring treemap: {e}"
+        ))
+    })
+}
+
+impl From<&DataOverlayRebase> for pb::transaction::DataOverlayRebase {
+    fn from(rebase: &DataOverlayRebase) -> Self {
+        Self {
+            read_version: rebase.read_version,
+            rows_translated: rebase.rows_translated,
+            bytes_written: rebase.bytes_written,
+            deleted_rows: serialize_treemap(&rebase.deleted_rows),
+            replaced_rows: serialize_treemap(&rebase.replaced_rows),
+            conflicting_rows: serialize_treemap(&rebase.conflicting_rows),
+        }
+    }
+}
+
+impl TryFrom<pb::transaction::DataOverlayRebase> for DataOverlayRebase {
+    type Error = Error;
+
+    fn try_from(message: pb::transaction::DataOverlayRebase) -> Result<Self> {
+        Ok(Self {
+            read_version: message.read_version,
+            rows_translated: message.rows_translated,
+            bytes_written: message.bytes_written,
+            deleted_rows: deserialize_treemap(&message.deleted_rows, "deleted_rows")?,
+            replaced_rows: deserialize_treemap(&message.replaced_rows, "replaced_rows")?,
+            conflicting_rows: deserialize_treemap(&message.conflicting_rows, "conflicting_rows")?,
+            moved_rows: Default::default(),
         })
     }
 }
@@ -408,11 +456,18 @@ impl TryFrom<pb::Transaction> for Transaction {
             },
             Some(pb::transaction::Operation::DataOverlay(pb::transaction::DataOverlay {
                 groups,
+                input_fields,
+                rebase,
             })) => Operation::DataOverlay {
                 groups: groups
                     .into_iter()
                     .map(DataOverlayGroup::try_from)
                     .collect::<Result<Vec<_>>>()?,
+                input_fields,
+                rebase: rebase
+                    .map(DataOverlayRebase::try_from)
+                    .transpose()?
+                    .map(Box::new),
             },
             Some(pb::transaction::Operation::CompositeOperation(composite_operation)) => {
                 // Action-based transactions (Transaction V2, discussion #5960).
@@ -731,14 +786,20 @@ impl TryFrom<&Transaction> for pb::Transaction {
                 // changing replacement stays byte-identical to an older writer's.
                 data_change: (!data_change).then_some(false),
             }),
-            Operation::DataOverlay { groups } => {
-                pb::transaction::Operation::DataOverlay(pb::transaction::DataOverlay {
-                    groups: groups
-                        .iter()
-                        .map(pb::transaction::DataOverlayGroup::from)
-                        .collect(),
-                })
-            }
+            Operation::DataOverlay {
+                groups,
+                input_fields,
+                rebase,
+            } => pb::transaction::Operation::DataOverlay(pb::transaction::DataOverlay {
+                groups: groups
+                    .iter()
+                    .map(pb::transaction::DataOverlayGroup::from)
+                    .collect(),
+                input_fields: input_fields.clone(),
+                rebase: rebase
+                    .as_deref()
+                    .map(pb::transaction::DataOverlayRebase::from),
+            }),
             Operation::UpdateMemWalState {
                 compacted_sstables,
                 dir_id,
@@ -1118,6 +1179,7 @@ mod tests {
                         fragment_id: 7,
                         overlays: vec![pb_overlay],
                     }],
+                    ..Default::default()
                 },
             )),
             ..Default::default()
@@ -1125,7 +1187,13 @@ mod tests {
 
         let txn = Transaction::try_from(message).unwrap();
         match txn.operation {
-            Operation::DataOverlay { groups } => {
+            Operation::DataOverlay {
+                groups,
+                input_fields,
+                rebase,
+            } => {
+                assert!(input_fields.is_empty());
+                assert!(rebase.is_none());
                 assert_eq!(groups.len(), 1);
                 assert_eq!(groups[0].fragment_id, 7);
                 assert_eq!(groups[0].overlays.len(), 1);
@@ -1137,6 +1205,43 @@ mod tests {
             }
             other => panic!("expected DataOverlay, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_data_overlay_inputs_and_rebase_roundtrip() {
+        let rebase = DataOverlayRebase {
+            read_version: 4,
+            rows_translated: 12,
+            bytes_written: 2048,
+            deleted_rows: RoaringTreemap::from_iter([1u64, 7]),
+            replaced_rows: RoaringTreemap::new(),
+            conflicting_rows: RoaringTreemap::from_iter([(3u64 << 32) | 5]),
+            ..Default::default()
+        };
+        let transaction = Transaction::new(
+            9,
+            Operation::DataOverlay {
+                groups: vec![],
+                input_fields: vec![2, 5],
+                rebase: Some(Box::new(rebase.clone())),
+            },
+            None,
+        );
+        let message = pb::Transaction::try_from(&transaction).unwrap();
+        let back = Transaction::try_from(message).unwrap();
+        let Operation::DataOverlay {
+            input_fields,
+            rebase: Some(back_rebase),
+            ..
+        } = back.operation
+        else {
+            panic!(
+                "expected a DataOverlay with a rebase, got {:?}",
+                back.operation
+            );
+        };
+        assert_eq!(input_fields, vec![2, 5]);
+        assert_eq!(*back_rebase, rebase);
     }
 
     /// `data_change` survives the round trip, and a transaction written

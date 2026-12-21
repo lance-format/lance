@@ -6225,9 +6225,7 @@ mod test {
         let read_version = dataset.version().version;
         let mut dataset = Dataset::commit(
             WriteDestination::Dataset(dataset),
-            Operation::DataOverlay {
-                groups: vec![group],
-            },
+            Operation::data_overlay(vec![group]),
             Some(read_version),
             None,
             None,

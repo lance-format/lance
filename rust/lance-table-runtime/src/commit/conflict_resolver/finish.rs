@@ -282,90 +282,6 @@ impl<'a> TransactionRebase<'a> {
         }
     }
 
-    /// Verify no concurrent row-moving Update dropped the values of any cell
-    /// this overlay covers. `check_data_overlay_txn` flags (via the
-    /// `initial_fragments` needs-check bool) each overlaid fragment on which a
-    /// concurrent RewriteRows update relocated rows; here we read the deletion
-    /// vectors and conflict only when the moved rows intersect the overlay's
-    /// coverage.
-    ///
-    /// The moved rows are computed as the current deletion vector minus the
-    /// read-time one. In the rare case where both a concurrent Delete and a
-    /// concurrent Update touched the same flagged fragment, the Delete's rows are
-    /// also counted and may trigger an unnecessary retry — never data loss. Pure
-    /// concurrent deletes leave the fragment unflagged and are not examined here.
-    async fn finish_data_overlay(self, dataset: &Table) -> Result<Transaction> {
-        let fragments_to_check: HashSet<u64> = self
-            .initial_fragments
-            .iter()
-            .filter_map(|(id, (_, needs_check))| needs_check.then_some(*id))
-            .collect();
-        if fragments_to_check.is_empty() {
-            return Ok(Transaction {
-                read_version: dataset.manifest.version,
-                ..self.transaction
-            });
-        }
-
-        // Coverage (physical offsets, unioned across fields) per flagged fragment.
-        let Operation::DataOverlay { groups } = &self.transaction.operation else {
-            return Err(wrong_operation_err(&self.transaction.operation));
-        };
-        let mut coverage_by_fragment: HashMap<u64, RoaringBitmap> = HashMap::new();
-        for group in groups {
-            if !fragments_to_check.contains(&group.fragment_id) {
-                continue;
-            }
-            *coverage_by_fragment.entry(group.fragment_id).or_default() |=
-                overlay_group_coverage(group);
-        }
-
-        for (fragment_id, coverage) in coverage_by_fragment {
-            let Some(current_fragment) = dataset
-                .fragments()
-                .as_slice()
-                .iter()
-                .find(|f| f.id == fragment_id)
-            else {
-                // The fragment is gone entirely; the overlay is orphaned.
-                return Err(Error::retryable_commit_conflict_source(
-                    dataset.manifest.version,
-                    format!(
-                        "This {} transaction was preempted: overlaid fragment {} was removed by a concurrent transaction. Please retry.",
-                        self.transaction.uuid, fragment_id
-                    )
-                    .into(),
-                ));
-            };
-            let current_deletions =
-                read_fragment_deletion_bitmap(dataset, current_fragment).await?;
-            let initial_deletions = match self.initial_fragments.get(&fragment_id) {
-                Some((initial_fragment, _)) => {
-                    read_fragment_deletion_bitmap(dataset, initial_fragment).await?
-                }
-                None => RoaringBitmap::new(),
-            };
-            let moved_rows = &current_deletions - &initial_deletions;
-            let conflicting = &moved_rows & &coverage;
-            if !conflicting.is_empty() {
-                let sample: Vec<u32> = conflicting.iter().take(5).collect();
-                return Err(Error::retryable_commit_conflict_source(
-                    dataset.manifest.version,
-                    format!(
-                        "This {} transaction was preempted by a concurrent update that moved overlaid rows on fragment {} (offsets {:?}). Please retry.",
-                        self.transaction.uuid, fragment_id, sample.as_slice()
-                    )
-                    .into(),
-                ));
-            }
-        }
-
-        Ok(Transaction {
-            read_version: dataset.manifest.version,
-            ..self.transaction
-        })
-    }
-
     async fn finish_create_index(
         mut self,
         dataset: &Table,
@@ -893,7 +809,7 @@ impl<'a> TransactionRebase<'a> {
 
 /// Read a fragment's deletion vector as a bitmap of physical offsets, or an
 /// empty bitmap when the fragment has no deletion file.
-async fn read_fragment_deletion_bitmap(
+pub(super) async fn read_fragment_deletion_bitmap(
     dataset: &Table,
     fragment: &Fragment,
 ) -> Result<RoaringBitmap> {

@@ -1310,7 +1310,7 @@ impl FileFragment {
     /// if let Some(group) = overlay.finish().await? {
     ///     Dataset::commit(
     ///         WriteDestination::Dataset(dataset),
-    ///         Operation::DataOverlay { groups: vec![group] },
+    ///         Operation::data_overlay(vec![group]),
     ///         Some(read_version),
     ///         None,
     ///         None,
@@ -1676,12 +1676,10 @@ pub(crate) mod tests {
             };
             Dataset::commit(
                 WriteDestination::Dataset(Arc::new(dataset)),
-                Operation::DataOverlay {
-                    groups: vec![DataOverlayGroup {
-                        fragment_id,
-                        overlays: vec![overlay],
-                    }],
-                },
+                Operation::data_overlay(vec![DataOverlayGroup {
+                    fragment_id,
+                    overlays: vec![overlay],
+                }]),
                 Some(read_version),
                 None,
                 None,

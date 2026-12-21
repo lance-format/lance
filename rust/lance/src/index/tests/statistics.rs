@@ -2300,12 +2300,10 @@ async fn test_index_scan_statistics_missing_live_rows(
     let read_version = dataset.manifest.version;
     let mut dataset = Dataset::commit(
         WriteDestination::Dataset(Arc::new(dataset)),
-        Operation::DataOverlay {
-            groups: vec![DataOverlayGroup {
-                fragment_id: 2,
-                overlays: group.overlays,
-            }],
-        },
+        Operation::data_overlay(vec![DataOverlayGroup {
+            fragment_id: 2,
+            overlays: group.overlays,
+        }]),
         Some(read_version),
         None,
         None,

@@ -69,6 +69,7 @@ fn test_mem_wal_install_conflicts_with_merge() {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            overlay_events: Vec::new(),
         };
         let result = rebase.check_txn(&merge, 1);
         assert_eq!(result.is_err(), conflicts, "{result:?}");
@@ -99,6 +100,7 @@ fn test_mem_wal_install_conflicts_with_merge() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        overlay_events: Vec::new(),
     };
     let result = rebase.check_txn(&install, 1);
     assert!(
@@ -156,6 +158,7 @@ fn test_create_index_conflicts_only_on_same_name() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        overlay_events: Vec::new(),
     };
 
     let same_name = Transaction::new(
@@ -224,6 +227,7 @@ fn test_create_index_conflicts_only_on_same_name() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        overlay_events: Vec::new(),
     };
     let different_name_result = rebase.check_txn(&different_name, 1);
     assert!(
@@ -295,6 +299,7 @@ fn test_create_index_conflicts_with_concurrent_drop(
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        overlay_events: Vec::new(),
     };
     let result = rebase.check_txn(&Transaction::new(0, committed_operation, None), 1);
 
@@ -348,6 +353,7 @@ fn test_concurrent_index_drops_are_compatible() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        overlay_events: Vec::new(),
     };
 
     let result = rebase.check_txn(&Transaction::new(0, drop_operation, None), 1);
@@ -403,6 +409,7 @@ fn test_index_replacement_compatible_with_removing_disjoint_segment() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        overlay_events: Vec::new(),
     };
 
     let result = rebase.check_txn(&Transaction::new(0, removal_operation, None), 1);
@@ -489,6 +496,7 @@ fn test_create_ngram_index_conflicts_with_overlapping_deferred_rewrite() {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            overlay_events: Vec::new(),
         };
         let result = rebase.check_txn(&rewrite, 2);
         if expect_conflict {
@@ -590,6 +598,7 @@ fn test_create_json_indices_checks_tagged_rewrite_per_segment(
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        overlay_events: Vec::new(),
     };
 
     let result = rebase.check_txn(&rewrite, 2);
@@ -680,6 +689,8 @@ fn test_create_index_conflicts_with_deferred_rewrite_under_stable_row_ids() {
             reuse: Default::default(),
 
             staged_replay: false,
+
+            overlay_events: Vec::new(),
         };
         // Disjoint from the rewritten fragment, so this only exercises the
         // stable-row-ids check and not the group-straddling check below it.
@@ -751,6 +762,7 @@ fn test_create_index_vs_deferred_rewrite_bitmap_and_fri_checks() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        overlay_events: Vec::new(),
     };
     let fri = make_index(
         FRAG_REUSE_INDEX_NAME,
@@ -1034,6 +1046,7 @@ fn test_create_index_conflicts_with_committed_deferred_rewrite_under_stable_row_
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            overlay_events: Vec::new(),
         };
         let result = rebase.check_txn(&rewrite, 2);
         if expect_conflict {
@@ -1186,7 +1199,7 @@ fn tombstone_txn(fragment: u64, field: i32) -> Transaction {
     false
 )]
 #[case::data_replacement(Operation::DataReplacement { replacements: vec![], data_change: true }, false)]
-#[case::data_overlay(Operation::DataOverlay { groups: vec![] }, false)]
+#[case::data_overlay(Operation::data_overlay(vec![]), false)]
 #[case::reserve_fragments(Operation::ReserveFragments { num_fragments: 1 }, false)]
 // Opaque: it restates the MemWAL state, which no part describes yet.
 #[case::update_mem_wal_state(
@@ -1870,6 +1883,7 @@ fn test_compacted_sstables_conflict_lower_generation_fails() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        overlay_events: Vec::new(),
     };
 
     let result = rebase.check_txn(&committed_txn, 1);
@@ -1919,6 +1933,7 @@ fn test_compacted_sstables_conflict_equal_generation_fails() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        overlay_events: Vec::new(),
     };
 
     let result = rebase.check_txn(&committed_txn, 1);
@@ -1969,6 +1984,7 @@ fn test_compacted_sstables_conflict_higher_generation_retryable() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        overlay_events: Vec::new(),
     };
 
     let result = rebase.check_txn(&committed_txn, 1);
@@ -2019,6 +2035,7 @@ fn test_compacted_sstables_different_shards_ok() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        overlay_events: Vec::new(),
     };
 
     let result = rebase.check_txn(&committed_txn, 1);
@@ -2079,6 +2096,7 @@ fn test_update_mem_wal_state_vs_create_index_with_compacted_sstables() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        overlay_events: Vec::new(),
     };
 
     let result = rebase.check_txn(&committed_txn, 1);
@@ -2114,6 +2132,7 @@ fn test_update_mem_wal_state_vs_create_index_with_compacted_sstables() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        overlay_events: Vec::new(),
     };
 
     let result_higher = rebase_higher.check_txn(&committed_txn, 1);
@@ -2170,6 +2189,7 @@ fn test_create_index_vs_update_mem_wal_state_rebase() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        overlay_events: Vec::new(),
     };
 
     // CreateIndex of MemWalIndex should be compatible with UpdateMemWalState
@@ -2305,6 +2325,7 @@ fn test_create_index_removal_vs_rewrite(
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        overlay_events: Vec::new(),
     };
 
     let result = rebase.check_txn(&Transaction::new(1, committed_op, None), 2);

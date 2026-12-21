@@ -7,6 +7,8 @@ use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use arrow_schema::DataType;
+use futures::FutureExt;
+use futures::future::BoxFuture;
 use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_table::format::overlay::staleness::remove_overlay_stale_frags;
@@ -15,13 +17,15 @@ use roaring::RoaringBitmap;
 use tokio::sync::{Mutex, OnceCell};
 use uuid::Uuid;
 
-use crate::dataset::transaction::{Operation, UpdateMode};
+use crate::dataset::transaction::{
+    Operation, RewriteGroup, RewrittenIndex, Transaction, UpdateMode,
+};
 use crate::index::DatasetIndexInternalExt;
 use crate::index::frag_reuse_reader::FragmentReuseIndex;
 use crate::index::loading::load_all_indices;
 use crate::index::scalar::inverted::{FtsDocumentProofBudget, prove_fts_document_coverage};
 use crate::index::segment::{index_is_usable, segment_has_inverted_details};
-use crate::{Dataset, Result};
+use crate::{Dataset, Error, Result};
 
 use super::{read_index_publication, same_optimize_source_metadata, same_physical_segment};
 
@@ -318,9 +322,12 @@ impl Dataset {
         proof
             .get_or_try_init(|| async {
                 let stored = load_all_indices(base).await?;
-                Box::pin(unverified_plain_fts_coverage(base, &stored, name))
-                    .await
-                    .map(Arc::new)
+                let proofs = RemapProofs::default();
+                Box::pin(unverified_plain_fts_coverage(
+                    base, &stored, name, 0, &proofs,
+                ))
+                .await
+                .map(Arc::new)
             })
             .await
             .cloned()
@@ -361,6 +368,8 @@ async fn unverified_plain_fts_coverage(
     dataset: &Dataset,
     indices: &[IndexMetadata],
     name: &str,
+    depth: usize,
+    proofs: &RemapProofs,
 ) -> Result<Withdrawals> {
     let fri = indices
         .iter()
@@ -407,10 +416,22 @@ async fn unverified_plain_fts_coverage(
     let mut doc_budget = FtsDocumentProofBudget::default();
     let mut unverified = HashMap::new();
 
+    let mut earliest: Option<Option<Dataset>> = None;
     let mut proven_coverage = Vec::with_capacity(group.len());
     for (index, candidates) in &group {
         let mut proven = RoaringBitmap::new();
-        if let Some(version) = local_build_version(dataset, index)
+        if index.base_id.is_some() && tagged.is_none() && legacy.is_none() {
+            if earliest.is_none() {
+                // Boxed as a trait object: checking out a version nests deep
+                // enough to overflow `Send` proofs in callers' crates.
+                earliest = Some(earliest_local_snapshot(dataset).boxed().await?);
+            }
+            if let Some(Some(baseline)) = &earliest {
+                proven = prove_inherited_fts_coverage(baseline, index, candidates)
+                    .boxed()
+                    .await?;
+            }
+        } else if let Some(version) = local_build_version(dataset, index)
             .filter(|&version| version < dataset.manifest.version)
         {
             let published = match publications.entry(version) {
@@ -455,6 +476,15 @@ async fn unverified_plain_fts_coverage(
                 }
             }
         }
+        if tagged.is_none()
+            && legacy.is_none()
+            && index.base_id.is_none()
+            && depth < MAX_REMAP_DEPTH
+            && !(candidates - &proven).is_empty()
+        {
+            proven |=
+                prove_remapped_fts_coverage(dataset, index, depth, proofs).await? & candidates;
+        }
         proven_coverage.push(proven);
     }
     if let Some(tagged) = &tagged {
@@ -480,6 +510,243 @@ async fn unverified_plain_fts_coverage(
         }
     }
     Ok(unverified)
+}
+
+/// Remapped segments traced back per proof, which bounds the snapshots one
+/// proof can open.
+const MAX_REMAP_DEPTH: usize = 4;
+
+type RewriteRecord = Arc<(Vec<RewriteGroup>, Vec<RewrittenIndex>)>;
+/// A checked-out version and its index metadata; `None` when not held.
+type HeldSnapshot = Option<(Dataset, Arc<Vec<IndexMetadata>>)>;
+
+/// Reads and proofs shared by the remap proofs of one index name, so each
+/// version is read once and each earlier snapshot is proven once per depth.
+#[derive(Default)]
+struct RemapProofs {
+    snapshots: Mutex<HashMap<u64, HeldSnapshot>>,
+    rewrites: Mutex<HashMap<u64, Option<RewriteRecord>>>,
+    withdrawals: Mutex<HashMap<(u64, usize), Arc<Withdrawals>>>,
+}
+
+impl RemapProofs {
+    async fn snapshot(&self, dataset: &Dataset, version: u64) -> Result<HeldSnapshot> {
+        let cached = self.snapshots.lock().await.get(&version).cloned();
+        if let Some(cached) = cached {
+            return Ok(cached);
+        }
+        let loaded = match checkout_if_present(dataset, version).await? {
+            Some(snapshot) => {
+                let indices = load_all_indices(&snapshot).await?;
+                Some((snapshot, indices))
+            }
+            None => None,
+        };
+        self.snapshots.lock().await.insert(version, loaded.clone());
+        Ok(loaded)
+    }
+
+    async fn rewrite(&self, dataset: &Dataset, version: u64) -> Result<Option<RewriteRecord>> {
+        let cached = self.rewrites.lock().await.get(&version).cloned();
+        if let Some(cached) = cached {
+            return Ok(cached);
+        }
+        let rewrite = match dataset.read_transaction_by_version(version).await? {
+            Some(Transaction {
+                operation:
+                    Operation::Rewrite {
+                        groups,
+                        rewritten_indices,
+                        ..
+                    },
+                ..
+            }) => Some(Arc::new((groups, rewritten_indices))),
+            _ => None,
+        };
+        self.rewrites.lock().await.insert(version, rewrite.clone());
+        Ok(rewrite)
+    }
+}
+
+/// Prove a segment that an eager compaction remap published under a new uuid,
+/// which no index publication names. Find the rewrite that published it,
+/// prove its source segments on the snapshot just before, and carry that
+/// coverage through the rewrite groups: a fragment the rewrite kept is the
+/// same fragment, and a fragment it wrote holds only rows of its group.
+// Boxed: the proof of the earlier snapshot recurses into this one.
+fn prove_remapped_fts_coverage<'a>(
+    dataset: &'a Dataset,
+    index: &'a IndexMetadata,
+    depth: usize,
+    proofs: &'a RemapProofs,
+) -> BoxFuture<'a, Result<RoaringBitmap>> {
+    async move {
+        let Some(version) = remap_version(dataset, index, proofs).await? else {
+            return Ok(RoaringBitmap::new());
+        };
+        let Some(rewrite) = proofs.rewrite(dataset, version).await? else {
+            return Ok(RoaringBitmap::new());
+        };
+        let (groups, rewritten_indices) = rewrite.as_ref();
+        let sources: Vec<Uuid> = rewritten_indices
+            .iter()
+            .filter(|rewritten| rewritten.new_id == index.uuid)
+            .map(|rewritten| rewritten.old_id)
+            .collect();
+        if sources.is_empty() {
+            return Ok(RoaringBitmap::new());
+        }
+        let Some((before, indices)) = proofs.snapshot(dataset, version - 1).await? else {
+            return Ok(RoaringBitmap::new());
+        };
+        let key = (version - 1, depth + 1);
+        let cached = proofs.withdrawals.lock().await.get(&key).cloned();
+        let withdrawals = match cached {
+            Some(withdrawals) => withdrawals,
+            None => {
+                let withdrawals = Arc::new(
+                    unverified_plain_fts_coverage(
+                        &before,
+                        &indices,
+                        &index.name,
+                        depth + 1,
+                        proofs,
+                    )
+                    .await?,
+                );
+                proofs
+                    .withdrawals
+                    .lock()
+                    .await
+                    .insert(key, withdrawals.clone());
+                withdrawals
+            }
+        };
+        let mut covered = RoaringBitmap::new();
+        for source in &sources {
+            let Some(bitmap) = indices
+                .iter()
+                .find(|segment| segment.uuid == *source && segment.name == index.name)
+                .and_then(|segment| segment.fragment_bitmap.as_ref())
+            else {
+                return Ok(RoaringBitmap::new());
+            };
+            covered |= withdrawals
+                .get(source)
+                .map_or_else(|| bitmap.clone(), |removed| bitmap - removed);
+        }
+        Ok(carry_through_rewrite(&covered, groups))
+    }
+    .boxed()
+}
+
+/// The version whose commit added `index`, found by bisecting the versions
+/// after its build watermark. `None` when that commit is no longer held.
+async fn remap_version(
+    dataset: &Dataset,
+    index: &IndexMetadata,
+    proofs: &RemapProofs,
+) -> Result<Option<u64>> {
+    let mut low = index.dataset_version + 1;
+    let mut high = dataset.manifest.version;
+    if low > high {
+        return Ok(None);
+    }
+    while low < high {
+        let middle = low + (high - low) / 2;
+        let present = proofs
+            .snapshot(dataset, middle)
+            .await?
+            .is_some_and(|(_, indices)| indices.iter().any(|segment| segment.uuid == index.uuid));
+        if present {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    Ok(Some(low))
+}
+
+async fn checkout_if_present(dataset: &Dataset, version: u64) -> Result<Option<Dataset>> {
+    match dataset.checkout_version(version).await {
+        Ok(snapshot) => Ok(Some(snapshot)),
+        Err(
+            Error::DatasetNotFound { .. } | Error::NotFound { .. } | Error::VersionNotFound { .. },
+        ) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Coverage after a rewrite: an output fragment is covered only when every
+/// fragment of its group was.
+fn carry_through_rewrite(covered: &RoaringBitmap, groups: &[RewriteGroup]) -> RoaringBitmap {
+    let mut carried = covered.clone();
+    for group in groups {
+        let complete = !group.old_fragments.is_empty()
+            && group
+                .old_fragments
+                .iter()
+                .all(|fragment| covered.contains(fragment.id as u32));
+        for fragment in &group.old_fragments {
+            carried.remove(fragment.id as u32);
+        }
+        if complete {
+            carried.extend(
+                group
+                    .new_fragments
+                    .iter()
+                    .map(|fragment| fragment.id as u32),
+            );
+        }
+    }
+    carried
+}
+
+/// The earliest version this dataset still holds, when it predates `dataset`.
+async fn earliest_local_snapshot(dataset: &Dataset) -> Result<Option<Dataset>> {
+    let Some(earliest) = dataset
+        .versions_with_options(0, Some(1), false)
+        .await?
+        .into_iter()
+        .next()
+        .filter(|earliest| earliest.version < dataset.manifest.version)
+    else {
+        return Ok(None);
+    };
+    // Cleaned up since the listing: nothing to prove against.
+    checkout_if_present(dataset, earliest.version).await
+}
+
+/// Prove the claims of a segment a shallow clone inherited from its source,
+/// whose build publication is not in this dataset's history. A candidate is
+/// proven when `baseline`, an earlier local snapshot, already held a fragment
+/// of the same id that the same segment claimed and that no row move had
+/// written: row moves and compactions write their rows to new fragment ids, so
+/// every later change to that fragment (an overlay, a column replacement, a
+/// delete) happened in place and left the indexed documents where they were.
+async fn prove_inherited_fts_coverage(
+    baseline: &Dataset,
+    index: &IndexMetadata,
+    candidates: &RoaringBitmap,
+) -> Result<RoaringBitmap> {
+    let baseline_indices = load_all_indices(baseline).await?;
+    let Some(claimed) = baseline_indices
+        .iter()
+        .find(|segment| segment.uuid == index.uuid)
+        .and_then(|segment| segment.fragment_bitmap.as_ref())
+    else {
+        return Ok(RoaringBitmap::new());
+    };
+    let fragments = baseline.fragments();
+    Ok(candidates
+        .iter()
+        .filter(|&id| {
+            claimed.contains(id)
+                && fragments
+                    .binary_search_by_key(&u64::from(id), |fragment| fragment.id)
+                    .is_ok_and(|position| can_rule_out_late_row_rewrite(&fragments[position], None))
+        })
+        .collect())
 }
 
 fn can_rule_out_late_row_rewrite(fragment: &Fragment, build_version: Option<u64>) -> bool {

@@ -871,7 +871,18 @@ impl PartialEq for Operation {
             (Self::Clone { .. }, Self::UpdateBases { .. }) => {
                 std::mem::discriminant(self) == std::mem::discriminant(other)
             }
-            (Self::DataOverlay { groups: a }, Self::DataOverlay { groups: b }) => compare_vec(a, b),
+            (
+                Self::DataOverlay {
+                    groups: a,
+                    input_fields: a_inputs,
+                    rebase: a_rebase,
+                },
+                Self::DataOverlay {
+                    groups: b,
+                    input_fields: b_inputs,
+                    rebase: b_rebase,
+                },
+            ) => compare_vec(a, b) && a_inputs == b_inputs && a_rebase == b_rebase,
             (Self::CompositeOperation(a), Self::CompositeOperation(b)) => a == b,
             (Self::CompositeOperation(_), _) | (_, Self::CompositeOperation(_)) => false,
             (Self::DataOverlay { .. }, _) | (_, Self::DataOverlay { .. }) => false,
@@ -1112,11 +1123,11 @@ mod tests {
 
     #[test]
     fn test_data_overlay_operation_eq() {
-        let overlay = |field: i32| Operation::DataOverlay {
-            groups: vec![DataOverlayGroup {
+        let overlay = |field: i32| {
+            Operation::data_overlay(vec![DataOverlayGroup {
                 fragment_id: 0,
                 overlays: vec![overlay_with_field(field, 1)],
-            }],
+            }])
         };
         // Reflexive and value-based (the arm previously returned false for self).
         assert_eq!(overlay(1), overlay(1));

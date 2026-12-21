@@ -383,9 +383,7 @@ async fn test_ivf_rq_cosine_scanner_distance_range(
             let group = writer.finish().await.unwrap().unwrap();
             dataset = Dataset::commit(
                 WriteDestination::Dataset(Arc::new(dataset.clone())),
-                Operation::DataOverlay {
-                    groups: vec![group],
-                },
+                Operation::data_overlay(vec![group]),
                 Some(dataset.version().version),
                 None,
                 None,
@@ -738,9 +736,7 @@ async fn test_cosine_pq_sq_scanner_scales_scores_and_bounds(
         let group = writer.finish().await.unwrap().unwrap();
         dataset = Dataset::commit(
             WriteDestination::Dataset(Arc::new(dataset.clone())),
-            Operation::DataOverlay {
-                groups: vec![group],
-            },
+            Operation::data_overlay(vec![group]),
             Some(dataset.version().version),
             None,
             None,

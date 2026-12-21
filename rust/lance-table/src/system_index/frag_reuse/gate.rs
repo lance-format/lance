@@ -540,12 +540,10 @@ mod tests {
                 )],
                 data_change: true,
             },
-            "data_overlay" => Operation::DataOverlay {
-                groups: vec![DataOverlayGroup {
-                    fragment_id: 0,
-                    overlays: vec![overlay_with_field(0, 1)],
-                }],
-            },
+            "data_overlay" => Operation::data_overlay(vec![DataOverlayGroup {
+                fragment_id: 0,
+                overlays: vec![overlay_with_field(0, 1)],
+            }]),
             "merge_new_column" => Operation::Merge {
                 fragments: manifest.fragments.as_ref().clone(),
                 schema: manifest.schema.clone(),

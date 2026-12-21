@@ -55,8 +55,9 @@ pub use builder::{Transaction, TransactionBuilder};
 pub use manifest_build::RANGE_SEGMENTS_CONFIG_KEY;
 pub use manifest_seal::{check_fragment_ids, fix_schema, seal_manifest_after_migration};
 pub use operation::{
-    DataOverlayGroup, DataReplacementGroup, FragmentColumnRewrite, Operation, RewriteGroup,
-    RewrittenIndex, TaggedRewriteAssembly, UpdateMode, UpdatedFragmentOffsets, reordered_sources,
+    DataOverlayGroup, DataOverlayRebase, DataReplacementGroup, FragmentColumnRewrite, Operation,
+    RewriteGroup, RewrittenIndex, TaggedRewriteAssembly, UpdateMode, UpdatedFragmentOffsets,
+    reordered_sources,
 };
 pub use prepare::{FragReuseUpdate, PreparedIndices};
 pub use row_version::has_writer_placed_lineage;

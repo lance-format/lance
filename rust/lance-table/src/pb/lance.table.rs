@@ -2577,6 +2577,18 @@ pub mod transaction {
     pub struct DataOverlay {
         #[prost(message, repeated, tag = "1")]
         pub groups: ::prost::alloc::vec::Vec<DataOverlayGroup>,
+        /// The field ids the overlay's values were computed from (its declared
+        /// inputs). A commit after the read version that changed one of these
+        /// fields in a covered row makes that row conflict: its values are left
+        /// out of the commit and listed in DataOverlayRebase.conflicting_rows.
+        /// Empty means a blind write, where the later commit of a cell wins.
+        #[prost(int32, repeated, tag = "2")]
+        pub input_fields: ::prost::alloc::vec::Vec<i32>,
+        /// What the commit did to land over commits made after the overlay's read
+        /// version. Set by the committing writer, never by the overlay writer;
+        /// absent when the overlay landed as written.
+        #[prost(message, optional, tag = "3")]
+        pub rebase: ::core::option::Option<DataOverlayRebase>,
     }
     impl ::prost::Name for DataOverlay {
         const NAME: &'static str = "DataOverlay";
@@ -2586,6 +2598,46 @@ pub mod transaction {
         }
         fn type_url() -> ::prost::alloc::string::String {
             "/lance.table.Transaction.DataOverlay".into()
+        }
+    }
+    /// How a DataOverlay commit was rebased over commits made after its read
+    /// version. Row sets are 64-bit Roaring treemaps of row addresses at
+    /// read_version, the addresses the overlay was written against.
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+    pub struct DataOverlayRebase {
+        /// The version the overlay was written against.
+        #[prost(uint64, tag = "1")]
+        pub read_version: u64,
+        /// Covered rows whose values moved to a new address because a compaction
+        /// rewrote their fragment, or, with stable row ids, an update that assigned
+        /// only some fields moved the row.
+        #[prost(uint64, tag = "2")]
+        pub rows_translated: u64,
+        /// Bytes of overlay files written in place of the originals.
+        #[prost(uint64, tag = "3")]
+        pub bytes_written: u64,
+        /// Covered rows deleted since read_version; their values are dropped.
+        #[prost(bytes = "vec", tag = "4")]
+        pub deleted_rows: ::prost::alloc::vec::Vec<u8>,
+        /// Covered rows replaced by a newer version of the row (an upsert, an update
+        /// that assigned every field, or any row move without stable row ids) when
+        /// no input fields are declared; their values are dropped.
+        #[prost(bytes = "vec", tag = "5")]
+        pub replaced_rows: ::prost::alloc::vec::Vec<u8>,
+        /// Covered rows whose declared input fields changed since read_version,
+        /// including rows a row move replaced or moved with a new input value;
+        /// their values are left out of the commit.
+        #[prost(bytes = "vec", tag = "6")]
+        pub conflicting_rows: ::prost::alloc::vec::Vec<u8>,
+    }
+    impl ::prost::Name for DataOverlayRebase {
+        const NAME: &'static str = "DataOverlayRebase";
+        const PACKAGE: &'static str = "lance.table";
+        fn full_name() -> ::prost::alloc::string::String {
+            "lance.table.Transaction.DataOverlayRebase".into()
+        }
+        fn type_url() -> ::prost::alloc::string::String {
+            "/lance.table.Transaction.DataOverlayRebase".into()
         }
     }
     /// Update SSTable compaction progress in the MemWAL index.
