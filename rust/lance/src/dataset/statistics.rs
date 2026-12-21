@@ -6,7 +6,7 @@
 mod blob_objects;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
     future::Future,
     sync::Arc,
 };
@@ -407,7 +407,13 @@ impl<'a> DatasetStatistics<'a> {
             )));
         }
 
-        let mut null_addrs = RowAddrTreeMap::new();
+        // Resolve each segment in its own address and lineage context before
+        // combining results. Stored bitmaps keep training-time fragment ids, so
+        // unioning them first would treat provisional or compacted addresses as
+        // current dataset rows.
+        let stable_row_ids = dataset.manifest.uses_stable_row_ids();
+        let mut values = Vec::new();
+        let mut lineage_snapshots = HashMap::new();
         for idx in &segments {
             let Some(field_id) = idx.keyed_field() else {
                 return Err(Error::invalid_input(format!(
@@ -425,19 +431,111 @@ impl<'a> DatasetStatistics<'a> {
                     idx.uuid
                 )));
             };
-            let Some(segment_nulls) = zonemap.persisted_null_rows().await? else {
-                return Ok(None);
-            };
-            null_addrs |= segment_nulls.as_ref();
+            if stable_row_ids {
+                let Some(segment_nulls) = zonemap.persisted_null_rows().await? else {
+                    return Ok(None);
+                };
+                let aliased = apply_local_fragment_aliases(
+                    segment_nulls.as_ref(),
+                    &idx.local_fragment_aliases,
+                );
+                let segment_ids = stable_row_ids_for_segment(
+                    dataset,
+                    zonemap,
+                    idx.dataset_version,
+                    &aliased,
+                    &mut lineage_snapshots,
+                )
+                .await?;
+                values.extend(segment_ids);
+            } else {
+                let Some(segment_nulls) = zonemap.remapped_null_rows().await? else {
+                    return Ok(None);
+                };
+                values.extend(expand_null_row_addrs(dataset, &segment_nulls)?);
+            }
         }
 
-        let mut values = expand_null_row_addrs(dataset, &null_addrs)?;
-        if dataset.manifest.uses_stable_row_ids() {
-            values = row_addrs_to_stable_row_ids(dataset, &values).await?;
-        }
         values.sort_unstable();
+        values.dedup();
         Ok(Some(UInt64Array::from(values)))
     }
+}
+
+fn apply_local_fragment_aliases(
+    null_addrs: &RowAddrTreeMap,
+    aliases: &BTreeMap<u32, u32>,
+) -> RowAddrTreeMap {
+    if aliases.is_empty() {
+        return null_addrs.clone();
+    }
+    let mut translated = RowAddrTreeMap::new();
+    for (fragment, selection) in null_addrs.iter() {
+        let fragment = aliases.get(fragment).copied().unwrap_or(*fragment);
+        let mut selected = RowAddrTreeMap::new();
+        match selection {
+            RowAddrSelection::Full => selected.insert_fragment(fragment),
+            RowAddrSelection::Partial(offsets) => {
+                selected.insert_bitmap(fragment, offsets.clone());
+            }
+        }
+        translated |= selected;
+    }
+    translated
+}
+
+fn segment_fragments_present(dataset: &Dataset, null_addrs: &RowAddrTreeMap) -> bool {
+    null_addrs
+        .iter()
+        .all(|(fragment_id, _)| dataset.get_fragment(*fragment_id as usize).is_some())
+}
+
+async fn lineage_snapshot<'a>(
+    dataset: &'a Dataset,
+    dataset_version: u64,
+    cache: &'a mut HashMap<u64, Dataset>,
+) -> Result<&'a Dataset> {
+    if dataset_version == 0 || dataset_version == dataset.version().version {
+        return Ok(dataset);
+    }
+    if let Entry::Vacant(entry) = cache.entry(dataset_version) {
+        entry.insert(dataset.checkout_version(dataset_version).await?);
+    }
+    cache.get(&dataset_version).ok_or_else(|| {
+        Error::internal(format!(
+            "zone_null_rows: missing cached lineage snapshot for dataset version {dataset_version}"
+        ))
+    })
+}
+
+async fn stable_row_ids_for_segment(
+    dataset: &Dataset,
+    zonemap: &ZoneMapIndex,
+    dataset_version: u64,
+    aliased_nulls: &RowAddrTreeMap,
+    lineage_snapshots: &mut HashMap<u64, Dataset>,
+) -> Result<Vec<u64>> {
+    // Persisted IDs come from the segment's own lineage: stored addresses,
+    // after alias translation, belong to the fragments that existed when the
+    // segment was trained or last updated. Compaction removes those fragments
+    // from the current snapshot, so looking them up on the live dataset would
+    // either miss the fragment or read IDs from an unrelated replacement.
+    if let Ok(lineage) = lineage_snapshot(dataset, dataset_version, lineage_snapshots).await
+        && segment_fragments_present(lineage, aliased_nulls)
+    {
+        let addresses = expand_null_row_addrs(lineage, aliased_nulls)?;
+        return row_addrs_to_stable_row_ids(lineage, &addresses).await;
+    }
+
+    // If that historical version is gone, remap through the same alias and
+    // fragment-reuse path queries use, then read IDs from the current layout.
+    let Some(remapped) = zonemap.remapped_null_rows().await? else {
+        return Err(Error::invalid_input(
+            "zone_null_rows: persisted null bitmap disappeared while resolving stable row ids",
+        ));
+    };
+    let addresses = expand_null_row_addrs(dataset, &remapped)?;
+    row_addrs_to_stable_row_ids(dataset, &addresses).await
 }
 
 fn expand_null_row_addrs(dataset: &Dataset, null_addrs: &RowAddrTreeMap) -> Result<Vec<u64>> {
@@ -516,7 +614,8 @@ mod tests {
     use lance_file::version::LanceFileVersion;
     use lance_table::format::DataFile;
 
-    use crate::dataset::transaction::Operation;
+    use crate::dataset::optimize::{CompactionOptions, compact_files};
+    use crate::dataset::transaction::{Operation, Transaction};
     use crate::dataset::{WriteDestination, WriteParams};
     use crate::index::DatasetIndexExt;
 
@@ -918,5 +1017,167 @@ mod tests {
             .unwrap_err();
         assert!(matches!(wrong, Error::InvalidInput { .. }));
         assert!(wrong.to_string().contains("not a ZoneMap"));
+    }
+
+    #[rstest::rstest]
+    #[case::eager(false)]
+    #[case::deferred(true)]
+    #[tokio::test]
+    async fn test_zone_null_rows_stable_ids_after_compaction(#[case] defer_index_remap: bool) {
+        let mut dataset = write_null_zonemap_dataset(true, true).await;
+        assert_eq!(
+            dataset
+                .statistics()
+                .zone_null_rows("x_zonemap")
+                .await
+                .unwrap()
+                .unwrap()
+                .values()
+                .as_ref(),
+            &[1, 3, 5]
+        );
+
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 32,
+                defer_index_remap,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.fragments().len(), 1);
+        assert_eq!(
+            dataset
+                .statistics()
+                .zone_null_rows("x_zonemap")
+                .await
+                .unwrap()
+                .unwrap()
+                .values()
+                .as_ref(),
+            &[1, 3, 5]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_zone_null_rows_aliased_segments_use_committed_fragments() {
+        let dir = TempStrDir::default();
+        let batch = record_batch!(
+            (
+                "x",
+                Int32,
+                [
+                    Some(1),
+                    None,
+                    Some(2),
+                    None,
+                    Some(3),
+                    None,
+                    Some(4),
+                    Some(5)
+                ]
+            ),
+            ("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7])
+        )
+        .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let mut dataset = Dataset::write(
+            reader,
+            &dir,
+            Some(WriteParams {
+                max_rows_per_file: 4,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let params = lance_index::scalar::ScalarIndexParams::for_builtin(
+            lance_index::scalar::BuiltinIndexType::ZoneMap,
+        )
+        .with_params(&serde_json::json!({
+            "rows_per_zone": 2,
+            "store_null_bitmap": true
+        }));
+        dataset
+            .create_index(
+                &["x"],
+                lance_index::IndexType::ZoneMap,
+                Some("x_zonemap".to_string()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            dataset
+                .statistics()
+                .zone_null_rows("x_zonemap")
+                .await
+                .unwrap()
+                .unwrap()
+                .values()
+                .as_ref(),
+            &[1, 3, 5]
+        );
+
+        let original = dataset
+            .load_indices()
+            .await
+            .unwrap()
+            .iter()
+            .find(|idx| idx.name == "x_zonemap")
+            .cloned()
+            .unwrap();
+
+        let append = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        dataset
+            .append(
+                append,
+                Some(WriteParams {
+                    max_rows_per_file: 4,
+                    enable_stable_row_ids: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        let live_nulls = expected_null_positions(&dataset, true).await;
+        assert_eq!(live_nulls, vec![1, 3, 5, 9, 11, 13]);
+
+        let mut aliased = original.clone();
+        aliased.dataset_version = dataset.version().version;
+        aliased.fragment_bitmap = Some(RoaringBitmap::from_iter([2u32, 3]));
+        aliased.local_fragment_aliases = BTreeMap::from([(0, 2), (1, 3)]);
+        dataset
+            .apply_commit(
+                Transaction::new(
+                    dataset.manifest.version,
+                    Operation::CreateIndex {
+                        new_indices: vec![aliased],
+                        removed_indices: vec![original],
+                    },
+                    None,
+                ),
+                &Default::default(),
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            dataset
+                .statistics()
+                .zone_null_rows("x_zonemap")
+                .await
+                .unwrap()
+                .unwrap()
+                .values()
+                .as_ref(),
+            &[9, 11, 13]
+        );
     }
 }

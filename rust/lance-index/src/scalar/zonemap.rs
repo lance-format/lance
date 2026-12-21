@@ -495,6 +495,25 @@ impl ZoneMapIndex {
         self.load_null_rows(None).await
     }
 
+    /// Persisted null positions translated into the current dataset address domain.
+    ///
+    /// Applies the same fragment-alias and fragment-reuse remapping as query
+    /// search. `None` has the same meaning as [`Self::persisted_null_rows`].
+    pub async fn remapped_null_rows(&self) -> Result<Option<RowAddrTreeMap>> {
+        let Some(stored) = self.persisted_null_rows().await? else {
+            return Ok(None);
+        };
+        if let Some(remapper) = &self.fri {
+            Ok(Some(remapper.remap_row_addrs_tree_map(stored.as_ref())))
+        } else if let Some(remapper) = &self.batch_remapper {
+            Ok(Some(
+                remap_row_addrs_tree_map_async(remapper.as_ref(), stored.as_ref()).await?,
+            ))
+        } else {
+            Ok(Some(stored.as_ref().clone()))
+        }
+    }
+
     /// Number of zones in this index.
     pub fn num_zones(&self) -> usize {
         self.soa.len()

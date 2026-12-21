@@ -13391,6 +13391,58 @@ def test_zone_null_rows(tmp_path: Path, enable_stable_row_ids: bool):
         dataset.stats.zone_null_rows("x_btree")
 
 
+@pytest.mark.parametrize("defer", [False, True])
+def test_stable_null_positions_after_compaction(tmp_path: Path, defer: bool):
+    ds = lance.write_dataset(
+        pa.table({"x": pa.array([1, None, 2, None, 3, None, 4, 5], type=pa.int32())}),
+        tmp_path,
+        max_rows_per_file=4,
+        enable_stable_row_ids=True,
+    )
+    ds.create_scalar_index("x", index_type="ZONEMAP", name="x_zm")
+    assert ds.stats.zone_null_rows("x_zm").to_pylist() == [1, 3, 5]
+    ds.optimize.compact_files(target_rows_per_fragment=32, defer_index_remap=defer)
+    assert len(ds.get_fragments()) == 1
+    assert ds.stats.zone_null_rows("x_zm").to_pylist() == [1, 3, 5]
+
+
+def test_zone_null_rows_aliased_segments(tmp_path: Path):
+    from dataclasses import replace
+
+    table = pa.table(
+        {"x": pa.array([1, None, 2, None, 3, None, 4, 5], type=pa.int32())}
+    )
+    dataset = lance.write_dataset(
+        table,
+        tmp_path,
+        max_rows_per_file=4,
+        enable_stable_row_ids=True,
+    )
+    dataset.create_scalar_index("x", index_type="ZONEMAP", name="x_zm")
+    original = dataset.read_transaction(dataset.version).operation.new_indices[0]
+    dataset = lance.write_dataset(
+        table,
+        tmp_path,
+        mode="append",
+        max_rows_per_file=4,
+        enable_stable_row_ids=True,
+    )
+    aliased = replace(
+        original,
+        dataset_version=dataset.version,
+        fragment_ids={2, 3},
+        local_fragment_aliases={0: 2, 1: 3},
+    )
+    dataset = lance.LanceDataset.commit(
+        dataset.uri,
+        lance.LanceOperation.CreateIndex(
+            new_indices=[aliased], removed_indices=[original]
+        ),
+        read_version=dataset.version,
+    )
+    assert dataset.stats.zone_null_rows("x_zm").to_pylist() == [9, 11, 13]
+
+
 def test_zone_null_rows_without_bitmap(tmp_path: Path):
     dataset = lance.write_dataset(
         pa.table({"x": pa.array([1, None, 2, None], type=pa.int32())}),
