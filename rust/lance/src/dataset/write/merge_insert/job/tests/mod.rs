@@ -64,6 +64,15 @@ impl MergeInsertJob {
             .plan)
     }
 
+    /// The plan engine's route for `source`, or `None` on the legacy engine.
+    async fn plan_route(&self, source: &Schema) -> Result<Option<PlanRoute>> {
+        let (route, _) = self.resolve_route(source).await?;
+        Ok(match route.engine {
+            EngineRoute::Plan(route) => Some(route),
+            EngineRoute::Legacy(_) => None,
+        })
+    }
+
     /// [`Self::create_plan_with_source`] on the route resolved for `provider`.
     async fn plan_with_source(
         self,
@@ -72,8 +81,11 @@ impl MergeInsertJob {
         prepared_source: Option<&PreparedSource>,
         build_side: BuildSideChoice,
     ) -> Result<PlannedMerge> {
-        let (route, _) = self.resolve_route(provider.schema().as_ref()).await?;
-        self.create_plan_with_source(&route, provider, source_mode, prepared_source, build_side)
+        let route = self
+            .plan_route(provider.schema().as_ref())
+            .await?
+            .expect("the merge should run on the plan engine");
+        self.create_plan_with_source(route, provider, source_mode, prepared_source, build_side)
             .await
     }
 }

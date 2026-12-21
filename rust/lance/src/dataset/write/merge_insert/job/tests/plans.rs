@@ -1053,11 +1053,7 @@ async fn test_merge_insert_reordered_columns() {
         .try_build()
         .unwrap();
     assert!(
-        job.resolve_route(&new_data.schema())
-            .await
-            .unwrap()
-            .0
-            .uses_plan(),
+        job.plan_route(&new_data.schema()).await.unwrap().is_some(),
         "Reordered schema should be able to use fast path"
     );
 

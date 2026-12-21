@@ -61,19 +61,6 @@ pub(super) enum SourceShape {
     Unplannable,
 }
 
-/// How source and target rows are brought together.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum JoinStrategy {
-    /// Plan engine: `source JOIN target` with this join type. The physical
-    /// planner may still swap the sides or pick another algorithm.
-    Plan { join_type: JoinType },
-    /// Legacy engine: take the matched target rows through the scalar index on
-    /// every join key.
-    IndexProbe,
-    /// Legacy engine: join the source against a scan of the whole target.
-    FullTable,
-}
-
 /// A merge the legacy engine cannot express.
 ///
 /// Kept as a value because the reporting entry points reject a legacy route
@@ -103,22 +90,47 @@ impl Rejection {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct MergeRoute {
     pub shape: SourceShape,
-    pub join: JoinStrategy,
-    /// The physical write. On the legacy engine, `RewriteColumns` under
-    /// [`MergeInsertWriteMode::Auto`] may still rewrite rows once the matched
-    /// fragments have been priced.
+    pub engine: EngineRoute,
+}
+
+/// The engine a merge runs on, with what that engine needs to run it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EngineRoute {
+    Plan(PlanRoute),
+    Legacy(LegacyRoute),
+}
+
+/// How the plan engine runs a merge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PlanRoute {
+    /// The type of `source JOIN target`. The physical planner may still swap
+    /// the sides or pick another algorithm.
+    pub join_type: JoinType,
     pub write: MergeInsertWriteStrategy,
-    /// Set when the legacy engine cannot express the merge.
+}
+
+/// How the legacy engine runs a merge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct LegacyRoute {
+    pub join: LegacyJoin,
+    /// `RewriteColumns` under [`MergeInsertWriteMode::Auto`] may still rewrite
+    /// rows once the matched fragments have been priced.
+    pub write: MergeInsertWriteStrategy,
+    /// Set when the engine cannot express the merge.
     pub rejection: Option<Rejection>,
 }
 
-impl MergeRoute {
-    /// Whether the merge runs on the DataFusion plan engine.
-    pub fn uses_plan(&self) -> bool {
-        matches!(self.join, JoinStrategy::Plan { .. })
-    }
+/// How the legacy engine brings source and target rows together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LegacyJoin {
+    /// Take the matched target rows through the scalar index on every join key.
+    IndexProbe,
+    /// Join the source against a scan of the whole target.
+    FullTable,
+}
 
-    /// Errors if the route's engine cannot express the merge.
+impl LegacyRoute {
+    /// Errors if the legacy engine cannot express the merge.
     pub fn check_supported(&self) -> Result<()> {
         match self.rejection {
             Some(rejection) => Err(rejection.into_error()),
@@ -142,7 +154,7 @@ pub(super) fn may_probe_index(params: &MergeInsertParams) -> bool {
 /// Errors only for a merge that neither engine can run: an insert from a
 /// partial-schema source that leaves a non-nullable column unset, or a
 /// `RewriteColumns` write mode the plan engine cannot honor. What the legacy
-/// engine cannot express is reported in [`MergeRoute::rejection`] instead.
+/// engine cannot express is reported in [`LegacyRoute::rejection`] instead.
 pub(super) fn resolve_route(
     params: &MergeInsertParams,
     source: &Schema,
@@ -203,16 +215,12 @@ pub(super) fn resolve_route(
             .all(|key| target.indexed_keys.contains(key));
 
     if !probes_index && shape != SourceShape::Unplannable {
-        let join_type = if params.deletes_only_unmatched_targets() {
-            JoinType::RightAnti
-        } else {
-            plan_join_type(params)
-        };
         return Ok(MergeRoute {
             shape,
-            join: JoinStrategy::Plan { join_type },
-            write: plan_write(params, source, target.schema)?,
-            rejection: None,
+            engine: EngineRoute::Plan(PlanRoute {
+                join_type: plan_join_type(params),
+                write: plan_write(params, source, target.schema)?,
+            }),
         });
     }
 
@@ -248,13 +256,15 @@ pub(super) fn resolve_route(
     };
     Ok(MergeRoute {
         shape,
-        join: if probes_index {
-            JoinStrategy::IndexProbe
-        } else {
-            JoinStrategy::FullTable
-        },
-        write,
-        rejection,
+        engine: EngineRoute::Legacy(LegacyRoute {
+            join: if probes_index {
+                LegacyJoin::IndexProbe
+            } else {
+                LegacyJoin::FullTable
+            },
+            write,
+            rejection,
+        }),
     })
 }
 
@@ -344,9 +354,11 @@ fn classify_source(
     })
 }
 
-/// Join type for `source JOIN target` on the plan engine, unless the merge only
-/// deletes unmatched target rows (see [`resolve_route`]).
+/// Join type for `source JOIN target` on the plan engine.
 fn plan_join_type(params: &MergeInsertParams) -> JoinType {
+    if params.deletes_only_unmatched_targets() {
+        return JoinType::RightAnti;
+    }
     let keep_unmatched_source_rows = params.insert_not_matched;
     let keep_unmatched_target_rows = !matches!(
         params.delete_not_matched_by_source,
@@ -369,7 +381,7 @@ fn plan_join_type(params: &MergeInsertParams) -> JoinType {
 ///
 /// Errors if `RewriteColumns` is asked for and cannot express the merge
 /// (see [`write_sink_blockers`]).
-pub(super) fn plan_write(
+fn plan_write(
     params: &MergeInsertParams,
     source: &Schema,
     target_schema: &lance_core::datatypes::Schema,
@@ -691,8 +703,16 @@ mod tests {
         resolve_route(params, source, &facts)
     }
 
-    fn plan(join_type: JoinType) -> JoinStrategy {
-        JoinStrategy::Plan { join_type }
+    fn plan(join_type: JoinType, write: MergeInsertWriteStrategy) -> EngineRoute {
+        EngineRoute::Plan(PlanRoute { join_type, write })
+    }
+
+    fn legacy(join: LegacyJoin, write: MergeInsertWriteStrategy) -> EngineRoute {
+        EngineRoute::Legacy(LegacyRoute {
+            join,
+            write,
+            rejection: None,
+        })
     }
 
     /// Every when_matched x when_not_matched x when_not_matched_by_source
@@ -824,9 +844,7 @@ mod tests {
             route,
             MergeRoute {
                 shape: SourceShape::Full,
-                join: plan(join_type),
-                write,
-                rejection: None,
+                engine: plan(join_type, write),
             }
         );
     }
@@ -848,7 +866,10 @@ mod tests {
     ) {
         let route = resolve(&params, &source, &target_schema(), &[]).unwrap();
         assert_eq!(route.shape, shape);
-        assert_eq!(route.uses_plan(), shape != SourceShape::Unplannable);
+        assert_eq!(
+            matches!(route.engine, EngineRoute::Plan(_)),
+            shape != SourceShape::Unplannable
+        );
     }
 
     fn with_keys(mut params: MergeInsertParams, on: &[&str]) -> MergeInsertParams {
@@ -877,33 +898,32 @@ mod tests {
     }
 
     #[rstest]
-    #[case::indexed_upsert(upsert(), full_source(), &["key"], JoinStrategy::IndexProbe, MergeInsertWriteStrategy::RewriteRows)]
-    #[case::use_index_false(without_index(upsert()), full_source(), &["key"], plan(JoinType::Left), MergeInsertWriteStrategy::RewriteRows)]
-    #[case::unindexed_key(upsert(), full_source(), &["key2"], plan(JoinType::Left), MergeInsertWriteStrategy::RewriteRows)]
-    #[case::delete_by_source(params(WhenMatched::UpdateAll, true, WhenNotMatchedBySource::Delete), full_source(), &["key"], plan(JoinType::Full), MergeInsertWriteStrategy::RewriteRows)]
-    #[case::composite_partially_indexed(with_keys(upsert(), &["key", "key2"]), full_source(), &["key"], plan(JoinType::Left), MergeInsertWriteStrategy::RewriteRows)]
-    #[case::composite_fully_indexed(with_keys(upsert(), &["key", "key2"]), full_source(), &["key2", "key"], JoinStrategy::IndexProbe, MergeInsertWriteStrategy::RewriteRows)]
-    #[case::indexed_matched_delete(params(WhenMatched::Delete, false, WhenNotMatchedBySource::Keep), source(&["key"]), &["key"], JoinStrategy::IndexProbe, MergeInsertWriteStrategy::DeleteOnly)]
-    #[case::indexed_partial_update(update(), source(&["key", "a"]), &["key"], JoinStrategy::IndexProbe, MergeInsertWriteStrategy::RewriteColumns)]
-    #[case::indexed_partial_upsert(upsert(), source(&["key", "a"]), &["key"], JoinStrategy::IndexProbe, MergeInsertWriteStrategy::RewriteColumns)]
+    #[case::indexed_upsert(upsert(), full_source(), &["key"], legacy(LegacyJoin::IndexProbe, MergeInsertWriteStrategy::RewriteRows))]
+    #[case::use_index_false(without_index(upsert()), full_source(), &["key"], plan(JoinType::Left, MergeInsertWriteStrategy::RewriteRows))]
+    #[case::unindexed_key(upsert(), full_source(), &["key2"], plan(JoinType::Left, MergeInsertWriteStrategy::RewriteRows))]
+    #[case::delete_by_source(params(WhenMatched::UpdateAll, true, WhenNotMatchedBySource::Delete), full_source(), &["key"], plan(JoinType::Full, MergeInsertWriteStrategy::RewriteRows))]
+    #[case::composite_partially_indexed(with_keys(upsert(), &["key", "key2"]), full_source(), &["key"], plan(JoinType::Left, MergeInsertWriteStrategy::RewriteRows))]
+    #[case::composite_fully_indexed(with_keys(upsert(), &["key", "key2"]), full_source(), &["key2", "key"], legacy(LegacyJoin::IndexProbe, MergeInsertWriteStrategy::RewriteRows))]
+    #[case::indexed_matched_delete(params(WhenMatched::Delete, false, WhenNotMatchedBySource::Keep), source(&["key"]), &["key"], legacy(LegacyJoin::IndexProbe, MergeInsertWriteStrategy::DeleteOnly))]
+    #[case::indexed_partial_update(update(), source(&["key", "a"]), &["key"], legacy(LegacyJoin::IndexProbe, MergeInsertWriteStrategy::RewriteColumns))]
+    #[case::indexed_partial_upsert(upsert(), source(&["key", "a"]), &["key"], legacy(LegacyJoin::IndexProbe, MergeInsertWriteStrategy::RewriteColumns))]
     // Naming RewriteRows gives up the probe, which only patches partial sources.
-    #[case::indexed_partial_update_rewrite_rows(with_write_mode(update(), MergeInsertWriteMode::RewriteRows), source(&["key", "a"]), &["key"], plan(JoinType::Inner), MergeInsertWriteStrategy::RewriteRows)]
-    #[case::indexed_full_update_rewrite_rows(with_write_mode(update(), MergeInsertWriteMode::RewriteRows), full_source(), &["key"], JoinStrategy::IndexProbe, MergeInsertWriteStrategy::RewriteRows)]
-    #[case::indexed_partial_delete_with_insert(params(WhenMatched::Delete, true, WhenNotMatchedBySource::Keep), source(&["key", "a"]), &["key"], plan(JoinType::Left), MergeInsertWriteStrategy::RewriteRows)]
-    #[case::partial_struct_update(update(), partial_struct(), &[], JoinStrategy::FullTable, MergeInsertWriteStrategy::RewriteColumns)]
-    #[case::partial_struct_indexed(update(), partial_struct(), &["key"], JoinStrategy::IndexProbe, MergeInsertWriteStrategy::RewriteColumns)]
+    #[case::indexed_partial_update_rewrite_rows(with_write_mode(update(), MergeInsertWriteMode::RewriteRows), source(&["key", "a"]), &["key"], plan(JoinType::Inner, MergeInsertWriteStrategy::RewriteRows))]
+    #[case::indexed_full_update_rewrite_rows(with_write_mode(update(), MergeInsertWriteMode::RewriteRows), full_source(), &["key"], legacy(LegacyJoin::IndexProbe, MergeInsertWriteStrategy::RewriteRows))]
+    #[case::indexed_partial_delete_with_insert(params(WhenMatched::Delete, true, WhenNotMatchedBySource::Keep), source(&["key", "a"]), &["key"], plan(JoinType::Left, MergeInsertWriteStrategy::RewriteRows))]
+    #[case::partial_struct_update(update(), partial_struct(), &[], legacy(LegacyJoin::FullTable, MergeInsertWriteStrategy::RewriteColumns))]
+    #[case::partial_struct_indexed(update(), partial_struct(), &["key"], legacy(LegacyJoin::IndexProbe, MergeInsertWriteStrategy::RewriteColumns))]
     fn test_join_and_write(
         #[case] params: MergeInsertParams,
         #[case] source: Schema,
         #[case] indexed_keys: &[&str],
-        #[case] join: JoinStrategy,
-        #[case] write: MergeInsertWriteStrategy,
+        #[case] engine: EngineRoute,
     ) {
         let route = resolve(&params, &source, &target_schema(), indexed_keys).unwrap();
-        assert_eq!(route.join, join);
-        assert_eq!(route.write, write);
-        assert_eq!(route.rejection, None);
-        route.check_supported().unwrap();
+        assert_eq!(route.engine, engine);
+        if let EngineRoute::Legacy(route) = route.engine {
+            route.check_supported().unwrap();
+        }
     }
 
     #[test]
@@ -934,7 +954,10 @@ mod tests {
         #[case] message: &str,
     ) {
         let route = resolve(&params, &partial_struct(), &target_schema(), &[]).unwrap();
-        assert_eq!(route.join, JoinStrategy::FullTable);
+        let EngineRoute::Legacy(route) = route.engine else {
+            panic!("expected a legacy route, got {route:?}");
+        };
+        assert_eq!(route.join, LegacyJoin::FullTable);
         assert_eq!(route.rejection, Some(rejection));
         let error = route.check_supported().unwrap_err();
         assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
@@ -957,8 +980,7 @@ mod tests {
     ) {
         let params = with_write_mode(update(), mode);
         let route = resolve(&params, &source(&["key", "a"]), &target_schema(), &[]).unwrap();
-        assert_eq!(route.join, plan(JoinType::Inner));
-        assert_eq!(route.write, write);
+        assert_eq!(route.engine, plan(JoinType::Inner, write));
     }
 
     #[rstest]

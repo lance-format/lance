@@ -10,7 +10,10 @@ use super::exec::{
     MergeInsertOutput, MergeInsertWriteResult, all_preserving_field_ids, take_exec_output,
 };
 use super::merger::{Merger, MergerCondition};
-use super::route::{self, JoinStrategy, MergeRoute, SchemaComparison, TargetFacts};
+use super::route::{
+    self, EngineRoute, LegacyJoin, LegacyRoute, MergeRoute, PlanRoute, SchemaComparison,
+    SourceShape, TargetFacts,
+};
 use super::{
     DeduplicatingSourcePartitionStream, INDEXED_JOIN_BATCH_ROWS, MERGE_ACTION_COLUMN,
     MERGE_SOURCE_SENTINEL, MergeInsertAnalysis, MergeInsertBudget, MergeInsertJob,
@@ -649,10 +652,36 @@ impl MergeInsertJob {
     // If the join keys are not indexed then we need to do a full scan of the table
     async fn create_full_table_joined_stream(
         &self,
-        source: SendableRecordBatchStream,
+        source_provider: Arc<dyn TableProvider>,
+        source_projection: Option<Arc<Schema>>,
         source_comparison: SchemaComparison,
         condition_columns: &[String],
     ) -> Result<SendableRecordBatchStream> {
+        if !matches!(
+            self.params.delete_not_matched_by_source,
+            WhenNotMatchedBySource::Keep
+        ) {
+            info!(
+                "The merge insert operation is configured to delete rows from the target table, this requires a potentially costly full table scan"
+            );
+        }
+
+        let source = self.scan_source(source_provider).await?;
+        let source = if let Some(projection_schema) = source_projection {
+            let output_schema = projection_schema.clone();
+            let projected = source.map(move |batch| {
+                batch.and_then(|batch| {
+                    batch
+                        .project_by_schema(projection_schema.as_ref())
+                        .map_err(DataFusionError::from)
+                })
+            });
+            Box::pin(RecordBatchStreamAdapter::new(output_schema, projected))
+                as SendableRecordBatchStream
+        } else {
+            source
+        };
+
         // This join leaves the build side to DataFusion.
         let session_ctx = merge_session_context(self, Some(1), true);
         let schema = source.schema();
@@ -706,75 +735,6 @@ impl MergeInsertJob {
                 Ok(joined.execute_stream().await?)
             }
         }
-    }
-
-    /// Join the source and target data streams as the route's `join` says:
-    /// through the scalar index on every join key, or against a scan of the
-    /// whole table.
-    ///
-    /// Datafusion doesn't allow duplicate column names so during this join we rename the columns from target and
-    /// prefix them with _target.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "The legacy join takes the resolved route alongside the source it joins"
-    )]
-    async fn create_joined_stream(
-        &self,
-        join: &JoinStrategy,
-        indexed_keys: Vec<(String, IndexMetadata)>,
-        source_provider: Arc<dyn TableProvider>,
-        source_mode: SourceProviderMode,
-        source_projection: Option<Arc<Schema>>,
-        source_comparison: SchemaComparison,
-        condition_columns: &[String],
-    ) -> Result<SendableRecordBatchStream> {
-        match join {
-            JoinStrategy::IndexProbe => {
-                return self
-                    .create_indexed_scan_joined_stream(
-                        source_provider,
-                        source_mode,
-                        indexed_keys,
-                        source_projection,
-                        source_comparison,
-                        condition_columns,
-                    )
-                    .await;
-            }
-            JoinStrategy::FullTable => {}
-            JoinStrategy::Plan { .. } => {
-                return Err(Error::internal(
-                    "merge insert legacy join was given a plan route",
-                ));
-            }
-        }
-
-        if !matches!(
-            self.params.delete_not_matched_by_source,
-            WhenNotMatchedBySource::Keep
-        ) {
-            info!(
-                "The merge insert operation is configured to delete rows from the target table, this requires a potentially costly full table scan"
-            );
-        }
-
-        let source = self.scan_source(source_provider).await?;
-        let source = if let Some(projection_schema) = source_projection {
-            let output_schema = projection_schema.clone();
-            let projected = source.map(move |batch| {
-                batch.and_then(|batch| {
-                    batch
-                        .project_by_schema(projection_schema.as_ref())
-                        .map_err(DataFusionError::from)
-                })
-            });
-            Box::pin(RecordBatchStreamAdapter::new(output_schema, projected))
-                as SendableRecordBatchStream
-        } else {
-            source
-        };
-        self.create_full_table_joined_stream(source, source_comparison, condition_columns)
-            .await
     }
 
     /// Executes the merge insert job from a one-shot stream source.
@@ -1105,7 +1065,7 @@ impl MergeInsertJob {
     /// memory scales with the smaller input rather than always with the table.
     async fn create_plan_with_source(
         self,
-        route: &MergeRoute,
+        route: PlanRoute,
         provider: Arc<dyn TableProvider>,
         source_mode: SourceProviderMode,
         prepared_source: Option<&PreparedSource>,
@@ -1116,13 +1076,6 @@ impl MergeInsertJob {
         //       projection pushdown for us.
         // Goal: we shouldn't have to add new branches in this code to handle
         //       indexed vs non-indexed cases. That should be handled by optimizer rules.
-        let JoinStrategy::Plan { join_type } = route.join else {
-            return Err(Error::internal(format!(
-                "merge insert plan was given a route that joins with {:?}",
-                route.join
-            )));
-        };
-        let write = route.write;
         let dataset_schema: Schema = self.dataset.schema().into();
         // Parse conditions before probing a reader that can only be consumed once.
         let update_condition = parse_update_condition(&self.params, &dataset_schema)?;
@@ -1149,7 +1102,7 @@ impl MergeInsertJob {
         if let Some(batch_rows) = source_budget.scan.batch_rows {
             target_provider = target_provider.with_batch_size(batch_rows);
         }
-        if write != MergeInsertWriteStrategy::RewriteColumns
+        if route.write != MergeInsertWriteStrategy::RewriteColumns
             && self
                 .params
                 .carried_lineage_spill_budget(&self.dataset)?
@@ -1184,8 +1137,7 @@ impl MergeInsertJob {
             deduplicated_source,
             source_skipped_duplicates,
             target: target_provider,
-            join_type,
-            write,
+            route,
             update_condition,
             delete_condition,
         };
@@ -1264,8 +1216,7 @@ impl MergeInsertJob {
         budget: &MergeBudget,
     ) -> Result<LogicalPlan> {
         let session_ctx = &budget.session_ctx;
-        let write = inputs.write;
-        let join_type = inputs.join_type;
+        let PlanRoute { join_type, write } = inputs.route;
         let scan = session_ctx.read_table(inputs.target.clone())?;
         let dataset_schema: Schema = self.dataset.schema().into();
         let provider = inputs.source.clone();
@@ -1432,7 +1383,7 @@ impl MergeInsertJob {
     /// [`choose_build_side`]), so it is scanned once per attempt.
     async fn execute_uncommitted_v2(
         self,
-        route: &MergeRoute,
+        route: PlanRoute,
         provider: Arc<dyn TableProvider>,
         source_mode: SourceProviderMode,
         prepared_source: Option<&PreparedSource>,
@@ -1469,7 +1420,7 @@ impl MergeInsertJob {
     )]
     async fn run_with_target_fallback<T, RunFuture, RetryFuture>(
         &self,
-        route: &MergeRoute,
+        route: PlanRoute,
         provider: Arc<dyn TableProvider>,
         source_mode: SourceProviderMode,
         prepared_source: Option<&PreparedSource>,
@@ -1729,17 +1680,39 @@ impl MergeInsertJob {
         )?;
         self.validate_source(provider.schema().as_ref())?;
         let (route, indexed_keys) = self.resolve_route(provider.schema().as_ref()).await?;
-        if route.uses_plan() {
-            return self
-                .execute_uncommitted_v2(&route, provider, source_mode, prepared_source)
-                .await;
+        match route.engine {
+            EngineRoute::Plan(plan_route) => {
+                self.execute_uncommitted_v2(plan_route, provider, source_mode, prepared_source)
+                    .await
+            }
+            EngineRoute::Legacy(legacy_route) => {
+                self.execute_legacy(
+                    &route.shape,
+                    legacy_route,
+                    indexed_keys,
+                    provider,
+                    source_mode,
+                )
+                .await
+            }
         }
+    }
 
+    /// Run the merge on the legacy engine. The source must have passed
+    /// [`Self::validate_source`].
+    async fn execute_legacy(
+        self,
+        source_shape: &SourceShape,
+        route: LegacyRoute,
+        indexed_keys: Vec<(String, IndexMetadata)>,
+        provider: Arc<dyn TableProvider>,
+        source_mode: SourceProviderMode,
+    ) -> Result<MergeInsertOutput> {
         let target_bases_info = resolve_target_bases(&self.dataset, &self.params).await?;
 
         let source_schema = provider.schema();
         let full_schema = self.dataset.schema();
-        let is_full_schema = route.shape == route::SourceShape::Full;
+        let is_full_schema = *source_shape == SourceShape::Full;
         let source_projection = if is_full_schema {
             Some(Arc::new(canonical_source_schema(
                 source_schema.as_ref(),
@@ -1762,17 +1735,30 @@ impl MergeInsertJob {
             self.params.write_version(&self.dataset),
         )?;
         route.check_supported()?;
-        let joined = self
-            .create_joined_stream(
-                &route.join,
-                indexed_keys,
-                provider,
-                source_mode,
-                source_projection,
-                source_comparison,
-                &condition_columns,
-            )
-            .await?;
+        // Datafusion doesn't allow duplicate column names, so both joins prefix
+        // the target's columns with `target_`.
+        let joined = match route.join {
+            LegacyJoin::IndexProbe => {
+                self.create_indexed_scan_joined_stream(
+                    provider,
+                    source_mode,
+                    indexed_keys,
+                    source_projection,
+                    source_comparison,
+                    &condition_columns,
+                )
+                .await?
+            }
+            LegacyJoin::FullTable => {
+                self.create_full_table_joined_stream(
+                    provider,
+                    source_projection,
+                    source_comparison,
+                    &condition_columns,
+                )
+                .await?
+            }
+        };
         let inserted_rows_filter = self
             .params
             .primary_key_field_ids(full_schema)
@@ -2050,9 +2036,9 @@ impl MergeInsertJob {
         .unwrap_or(schema);
 
         let (route, _) = self.resolve_route(&schema).await?;
-        if !route.uses_plan() {
+        let EngineRoute::Plan(route) = route.engine else {
             return Err(Error::not_supported_source("This merge insert configuration does not support explain_plan: either the source schema is not one the plan path accepts, or the join takes the scalar-index execution path.".into()));
-        }
+        };
 
         // Create an empty batch with the provided schema to pass to create_plan
         let empty_batch = RecordBatch::new_empty(Arc::new(schema.clone()));
@@ -2067,7 +2053,7 @@ impl MergeInsertJob {
         let source_mode = cloned_job.stream_source_mode();
         let plan = cloned_job
             .create_plan_with_source(
-                &route,
+                route,
                 one_shot_provider(Box::pin(stream))?,
                 source_mode,
                 None,
@@ -2237,9 +2223,9 @@ impl MergeInsertJob {
         // Create replay in the reporting session so it shares the disk quota
         // and its spill traffic is attributed to this analysis.
         let (provider, source_mode) = job.prepare_analysis_source(source).await?;
-        let (route, _) = job.resolve_route(provider.schema().as_ref()).await?;
-        let indexed = !route.uses_plan();
-        if indexed {
+        let (route, indexed_keys) = job.resolve_route(provider.schema().as_ref()).await?;
+        let indexed = matches!(route.engine, EngineRoute::Legacy(_));
+        if let EngineRoute::Legacy(legacy_route) = route.engine {
             route::classify_legacy_source(
                 provider.schema().as_ref(),
                 job.dataset.schema(),
@@ -2247,7 +2233,7 @@ impl MergeInsertJob {
             )?;
             if job.dataset.manifest.data_storage_format.lance_file_format()
                 == ConcreteFileVersion::V1
-                || route.join != JoinStrategy::IndexProbe
+                || legacy_route.join != LegacyJoin::IndexProbe
             {
                 return Err(Error::not_supported_source("Structured merge analysis requires a supported current-format plan or a fully indexed scalar join with when_not_matched_by_source=Keep".into()));
             }
@@ -2257,99 +2243,117 @@ impl MergeInsertJob {
         let memory_pool = context.memory_pool().clone();
         let started = std::time::Instant::now();
         let span = tracing::info_span!("merge_insert_analysis", operation_id = %operation_id);
-        let (mut execution, mut stats, output, write_mode, mut joins) = if !indexed {
-            if matches!(
-                source_mode,
-                SourceProviderMode::OneShot | SourceProviderMode::RetryReplay
-            ) {
-                job.validate_source(provider.schema().as_ref())?;
-            }
-            let prepared =
-                (source_mode == SourceProviderMode::RetryReplay).then(PreparedSource::new);
-            // Report the plan that completes the merge: like execution, a
-            // source build that exhausts the pool retries once with the target.
-            // The report describes only that retry, so the failed attempt's
-            // target reads and pool peak are left out.
-            let (options_ref, memory_pool_ref) = (&options, &memory_pool);
-            let (planned, analysis) = job
-                .run_with_target_fallback(
-                    &route,
-                    provider,
+        let (mut execution, mut stats, output, write_mode, mut joins) = match route.engine {
+            EngineRoute::Plan(plan_route) => {
+                if matches!(
                     source_mode,
-                    prepared.as_ref(),
-                    move |planned| {
-                        let context = planned.budget.session_ctx.task_ctx();
-                        analyze_plan_report_with_error(planned.plan, options_ref.clone(), context)
-                    },
-                    |analysis| {
-                        analysis.as_ref().is_ok_and(|(_, error)| {
-                            error.as_ref().is_some_and(is_hash_join_resource_exhausted)
-                        })
-                    },
-                    move |failed| async move {
-                        self.discard_analyzed_attempt(failed.plan.as_ref()).await;
-                        if let Some(pool) = PeakRecordingPool::from_pool(memory_pool_ref.as_ref()) {
-                            pool.reset_peak();
-                        }
-                    },
-                )
-                .instrument(span.clone())
-                .await?;
-            let (execution, _) = analysis?;
-            let plan = planned.plan;
-            let joins = collect_merge_joins(plan.as_ref());
-            scope.record_target_reads(plan.as_ref());
-            let output = take_exec_output(plan.as_ref());
-            let stats = output.as_ref().map(|output| output.stats.clone());
-            if output.is_none()
-                && let Some(payloads) = created_blob_payloads(plan.as_ref())
-            {
-                payloads.delete_all().instrument(span.clone()).await;
+                    SourceProviderMode::OneShot | SourceProviderMode::RetryReplay
+                ) {
+                    job.validate_source(provider.schema().as_ref())?;
+                }
+                let prepared =
+                    (source_mode == SourceProviderMode::RetryReplay).then(PreparedSource::new);
+                // Report the plan that completes the merge: like execution, a
+                // source build that exhausts the pool retries once with the target.
+                // The report describes only that retry, so the failed attempt's
+                // target reads and pool peak are left out.
+                let (options_ref, memory_pool_ref) = (&options, &memory_pool);
+                let (planned, analysis) = job
+                    .run_with_target_fallback(
+                        plan_route,
+                        provider,
+                        source_mode,
+                        prepared.as_ref(),
+                        move |planned| {
+                            let context = planned.budget.session_ctx.task_ctx();
+                            analyze_plan_report_with_error(
+                                planned.plan,
+                                options_ref.clone(),
+                                context,
+                            )
+                        },
+                        |analysis| {
+                            analysis.as_ref().is_ok_and(|(_, error)| {
+                                error.as_ref().is_some_and(is_hash_join_resource_exhausted)
+                            })
+                        },
+                        move |failed| async move {
+                            self.discard_analyzed_attempt(failed.plan.as_ref()).await;
+                            if let Some(pool) =
+                                PeakRecordingPool::from_pool(memory_pool_ref.as_ref())
+                            {
+                                pool.reset_peak();
+                            }
+                        },
+                    )
+                    .instrument(span.clone())
+                    .await?;
+                let (execution, _) = analysis?;
+                let plan = planned.plan;
+                let joins = collect_merge_joins(plan.as_ref());
+                scope.record_target_reads(plan.as_ref());
+                let output = take_exec_output(plan.as_ref());
+                let stats = output.as_ref().map(|output| output.stats.clone());
+                if output.is_none()
+                    && let Some(payloads) = created_blob_payloads(plan.as_ref())
+                {
+                    payloads.delete_all().instrument(span.clone()).await;
+                }
+                (execution, stats, output, plan_route.write, joins)
             }
-            (execution, stats, output, route.write, joins)
-        } else {
-            // Reuse the current indexed writer and its physical execution machinery.
-            // No alternate join, retries, or commits are introduced for diagnostics.
-            let result = job
-                .execute_uncommitted_output_impl(provider, source_mode, None)
+            EngineRoute::Legacy(legacy_route) => {
+                // Reuse the current indexed writer and its physical execution machinery.
+                // No alternate join, retries, or commits are introduced for diagnostics.
+                let result = async {
+                    job.validate_source(provider.schema().as_ref())?;
+                    job.execute_legacy(
+                        &route.shape,
+                        legacy_route,
+                        indexed_keys,
+                        provider,
+                        source_mode,
+                    )
+                    .await
+                }
                 .instrument(span.clone())
                 .await;
-            let mut execution = ExecutionAnalysis {
-                plan: "Indexed merge execution (see subplans)".to_owned(),
-                outcome: ExecutionOutcome::Complete,
-                error: None,
-                elapsed: started.elapsed(),
-                pool_peak_reserved_bytes: None,
-                summary: Default::default(),
-                operators: Vec::new(),
-            };
-            // Only the result shows when a column patch ended up writing whole
-            // rows: `Auto` priced moving the matched rows as cheaper, or nothing
-            // matched and the merge only inserted.
-            let mode = match result.as_ref().map(|output| &output.write_result) {
-                Ok(MergeInsertWriteResult::RewriteRows { .. })
-                    if route.write == MergeInsertWriteStrategy::RewriteColumns =>
-                {
-                    MergeInsertWriteStrategy::RewriteRows
-                }
-                Ok(MergeInsertWriteResult::RewriteColumns {
-                    rewritten_fragments,
-                    inserted_fragments,
-                    ..
-                }) if rewritten_fragments.is_empty() && !inserted_fragments.is_empty() => {
-                    MergeInsertWriteStrategy::RewriteRows
-                }
-                _ => route.write,
-            };
-            let (stats, output) = match result {
-                Ok(output) => (Some(output.stats.clone()), Some(output)),
-                Err(error) => {
-                    execution.outcome = ExecutionOutcome::Failed;
-                    execution.error = Some(error.to_string());
-                    (None, None)
-                }
-            };
-            (execution, stats, output, mode, Vec::new())
+                let mut execution = ExecutionAnalysis {
+                    plan: "Indexed merge execution (see subplans)".to_owned(),
+                    outcome: ExecutionOutcome::Complete,
+                    error: None,
+                    elapsed: started.elapsed(),
+                    pool_peak_reserved_bytes: None,
+                    summary: Default::default(),
+                    operators: Vec::new(),
+                };
+                // Only the result shows when a column patch ended up writing whole
+                // rows: `Auto` priced moving the matched rows as cheaper, or nothing
+                // matched and the merge only inserted.
+                let mode = match result.as_ref().map(|output| &output.write_result) {
+                    Ok(MergeInsertWriteResult::RewriteRows { .. })
+                        if legacy_route.write == MergeInsertWriteStrategy::RewriteColumns =>
+                    {
+                        MergeInsertWriteStrategy::RewriteRows
+                    }
+                    Ok(MergeInsertWriteResult::RewriteColumns {
+                        rewritten_fragments,
+                        inserted_fragments,
+                        ..
+                    }) if rewritten_fragments.is_empty() && !inserted_fragments.is_empty() => {
+                        MergeInsertWriteStrategy::RewriteRows
+                    }
+                    _ => legacy_route.write,
+                };
+                let (stats, output) = match result {
+                    Ok(output) => (Some(output.stats.clone()), Some(output)),
+                    Err(error) => {
+                        execution.outcome = ExecutionOutcome::Failed;
+                        execution.error = Some(error.to_string());
+                        (None, None)
+                    }
+                };
+                (execution, stats, output, mode, Vec::new())
+            }
         };
         let fragments_touched = output.as_ref().map(MergeInsertOutput::fragments_touched);
         if indexed && let (Some(stats), Some(output)) = (&mut stats, &output) {
@@ -2528,9 +2532,9 @@ impl MergeInsertJob {
         let job = self.clone();
         let (provider, source_mode) = job.prepare_analysis_source(source).await?;
         let (route, _) = job.resolve_route(provider.schema().as_ref()).await?;
-        if !route.uses_plan() {
+        let EngineRoute::Plan(route) = route.engine else {
             return Err(Error::not_supported_source("This merge insert configuration does not support plan reporting: either the source schema is not one the plan path accepts, or the join takes the scalar-index execution path.".into()));
-        }
+        };
 
         if matches!(
             source_mode,
@@ -2544,7 +2548,7 @@ impl MergeInsertJob {
         let job_ref = &job;
         let (_, full_analysis) = job
             .run_with_target_fallback(
-                &route,
+                route,
                 provider,
                 source_mode,
                 prepared.as_ref(),
@@ -2767,10 +2771,7 @@ struct MergePlanInputs {
     deduplicated_source: Option<Arc<dyn TableProvider>>,
     source_skipped_duplicates: Arc<AtomicU64>,
     target: Arc<dyn TableProvider>,
-    /// The route's `source JOIN target` join type.
-    join_type: JoinType,
-    /// The route's write strategy.
-    write: MergeInsertWriteStrategy,
+    route: PlanRoute,
     update_condition: Option<Expr>,
     delete_condition: Option<Expr>,
 }

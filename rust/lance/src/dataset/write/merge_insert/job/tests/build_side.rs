@@ -647,9 +647,13 @@ async fn test_source_build_exhaustion_retries_with_target() {
     assert!(peak < MIB as usize, "{peak}");
     assert_eq!(report.target_rows_read, Some(4));
 
-    let (route, _) = job.resolve_route(provider.schema().as_ref()).await.unwrap();
+    let route = job
+        .plan_route(provider.schema().as_ref())
+        .await
+        .unwrap()
+        .unwrap();
     let stats = job
-        .execute_uncommitted_v2(&route, provider, SourceProviderMode::StableSnapshot, None)
+        .execute_uncommitted_v2(route, provider, SourceProviderMode::StableSnapshot, None)
         .await
         .unwrap()
         .stats;
@@ -897,9 +901,13 @@ async fn test_target_build_fallback_ignores_underestimated_source() {
         datafusion::physical_plan::displayable(fallback.plan.as_ref()).indent(true)
     );
 
-    let (route, _) = job.resolve_route(provider.schema().as_ref()).await.unwrap();
+    let route = job
+        .plan_route(provider.schema().as_ref())
+        .await
+        .unwrap()
+        .unwrap();
     let stats = job
-        .execute_uncommitted_v2(&route, provider, SourceProviderMode::StableSnapshot, None)
+        .execute_uncommitted_v2(route, provider, SourceProviderMode::StableSnapshot, None)
         .await
         .unwrap()
         .stats;
@@ -1024,11 +1032,10 @@ async fn test_indexed_conditional_update_under_a_small_pool() {
     job.spill_execution_options.mem_pool_size = Some(16 * MIB);
     job.spill_session_context = new_session_context(&job.spill_execution_options);
     assert!(
-        !job.resolve_route(source.schema().as_ref())
+        job.plan_route(source.schema().as_ref())
             .await
             .unwrap()
-            .0
-            .uses_plan()
+            .is_none()
     );
     let reader = RecordBatchIterator::new([Ok(source.clone())], source.schema());
     let (merged, stats) = job.execute_reader(reader).await.unwrap();

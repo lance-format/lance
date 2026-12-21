@@ -422,19 +422,17 @@ async fn test_concurrent_insert_same_new_key(
     let b1 = build_job(first_uses_index, 0);
     let b2 = build_job(second_uses_index, conflict_retries);
     assert_eq!(
-        b1.resolve_route(source_batch(1).schema().as_ref())
+        b1.plan_route(source_batch(1).schema().as_ref())
             .await
             .unwrap()
-            .0
-            .uses_plan(),
+            .is_some(),
         !first_uses_index,
     );
     assert_eq!(
-        b2.resolve_route(source_batch(2).schema().as_ref())
+        b2.plan_route(source_batch(2).schema().as_ref())
             .await
             .unwrap()
-            .0
-            .uses_plan(),
+            .is_some(),
         !second_uses_index,
     );
     let (_, stats) = b1.execute_batches(vec![source_batch(1)]).await.unwrap();
