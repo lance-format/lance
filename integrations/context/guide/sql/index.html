@@ -3295,9 +3295,13 @@ sampled query executes, a task on the query runtime reads, once per
 interval, the cumulative counters of the operators the owner executes:
 output rows, bytes and batches, compute time and spilled bytes. Each sample
 also reads the owner process's CPU time and resident memory (Linux), what the
-node's memory pool and the query's part of it hold, and the node's spill
-bytes. These node figures are shared by every query on the node, except the
-query's reservation. The samples stay in memory, within
+node's memory pool and the query's part of it hold, the node's spill bytes,
+and the process's Lance reads so far (<code>lance</code>: bytes requested, read from
+storage and discarded as unwanted read-ahead, reads by size up to 64 KiB,
+1 MiB, 8 MiB and larger, and the time reads waited for an I/O slot, then for
+native memory, then for storage, summed over reads). These node figures are
+shared by every query on the node, except the query's reservation, and stay
+cumulative with <code>?deltas=true</code>. The samples stay in memory, within
 <code>SQL_HISTORY_SAMPLE_BYTES</code> and 4 096 samples. They join the query's history
 record in its final write, when the query settles, with no history write of
 their own. A query that settles before its execution stops, a cancelled one
@@ -3378,7 +3382,7 @@ query without samples returns <code>query_not_found</code>. The lines are, in or
 <tbody>
 <tr>
 <td><code>header</code></td>
-<td><code>version</code> (3; 2 before streaming tasks were sampled), <code>query_id</code>, <code>clock</code> (<code>owner_monotonic_ms_since_submit</code>), <code>task_clock</code> (<code>member_monotonic_ms_since_task_start</code>), <code>status</code> (<code>sampled</code>, <code>truncated</code> or <code>shed</code>), <code>requested_interval_ms</code>, <code>interval_ms</code>, <code>stride</code>, and the names of the <code>ops</code> columns.</td>
+<td><code>version</code> (4; 3 before node figures had Lance reads, 2 before streaming tasks were sampled), <code>query_id</code>, <code>clock</code> (<code>owner_monotonic_ms_since_submit</code>), <code>task_clock</code> (<code>member_monotonic_ms_since_task_start</code>), <code>status</code> (<code>sampled</code>, <code>truncated</code> or <code>shed</code>), <code>requested_interval_ms</code>, <code>interval_ms</code>, <code>stride</code>, and the names of the <code>ops</code> columns.</td>
 </tr>
 <tr>
 <td><code>plan</code></td>
@@ -3386,7 +3390,7 @@ query without samples returns <code>query_not_found</code>. The lines are, in or
 </tr>
 <tr>
 <td><code>sample</code></td>
-<td><code>revision</code>, <code>at_ms</code> since submission, <code>wall_ms</code>, <code>event_seq</code> (the last history event then), <code>cost_us</code>, <code>node</code>, and <code>ops</code>: <code>[id, rows, bytes, batches, compute_ns, spilled_bytes]</code> for each operator whose counters changed since the previous sample, null where the operator does not count it. With <code>?deltas=true</code>, <code>deltas</code> gives each change and <code>across_gap</code> marks a change that spans a gap.</td>
+<td><code>revision</code>, <code>at_ms</code> since submission, <code>wall_ms</code>, <code>event_seq</code> (the last history event then), <code>cost_us</code>, <code>node</code> (<code>cpu_ns</code>, <code>rss_bytes</code>, <code>pool_reserved_bytes</code>, <code>query_reserved_bytes</code>, <code>spill_bytes</code> and <code>lance</code>: <code>requested_bytes</code>, <code>read_bytes</code>, <code>discarded_bytes</code>, <code>reads_by_size</code>, <code>queue_ns</code>, <code>reserve_ns</code>, <code>read_ns</code>), and <code>ops</code>: <code>[id, rows, bytes, batches, compute_ns, spilled_bytes]</code> for each operator whose counters changed since the previous sample, null where the operator does not count it. With <code>?deltas=true</code>, <code>deltas</code> gives each change and <code>across_gap</code> marks a change that spans a gap.</td>
 </tr>
 <tr>
 <td><code>gap</code></td>
