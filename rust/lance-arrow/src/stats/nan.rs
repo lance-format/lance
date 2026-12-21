@@ -16,7 +16,8 @@ pub struct NanCounts {
 }
 
 /// Chunk size for branchless inner accumulation so LLVM auto-vectorizes the
-/// scan with narrow counters before widening into `u64`.
+/// scan with lane-width-matched counters (`u16`/`u32`/`u64`) before widening
+/// into `u64`.
 const CHUNK_LEN: usize = 256;
 
 /// Scan a contiguous slice of float values for NaNs and negative NaNs using
@@ -88,7 +89,7 @@ pub fn count_nans_signed(array: &ArrayRef) -> NanCounts {
         Float64 => count_nans_typed!(
             array,
             Float64Type,
-            u32,
+            u64,
             0xFFE0_0000_0000_0000,
             0x8000_0000_0000_0000
         ),
