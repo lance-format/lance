@@ -1526,11 +1526,12 @@ deleting many rows will lead to slower queries due to the need to filter out
 deleted rows.</p>
 <p>To address this, Lance provides methods for optimizing dataset layout.</p>
 <h3 id="compact-data-files">Compact data files<a class="headerlink" href="#compact-data-files" title="Permanent link">&para;</a></h3>
-<p>Data files can be rewritten so there are fewer files. When passing a
-<code>target_rows_per_fragment</code> to <code>dataset.optimize.compact_files(...)</code>,
-Lance will skip any fragments that are already above that row count, and rewrite
-others. Fragments will be merged according to their fragment ids, so the inherent
-ordering of the data will be preserved. See <a href="../compaction/">Compaction Algorithm</a>
+<p><code>dataset.optimize.compact_files(...)</code> can merge adjacent small fragments into
+fewer files. The <code>target_rows_per_fragment</code> option sets the target row count
+for each output fragment.</p>
+<p>Each rewrite task preserves the relative order of surviving rows. Rewritten
+fragments receive new IDs, so compaction can change row order across the
+dataset. See <a href="../compaction/">Compaction Algorithm</a>
 for details on candidate selection, boundary splitting, source budgets, and
 re-encode vs. binary copy execution.</p>
 <div class="admonition note">
