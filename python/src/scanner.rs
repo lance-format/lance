@@ -32,7 +32,7 @@ use arrow_data::ArrayData;
 use arrow_schema::ArrowError;
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use lance::dataset::scanner::{
-    AggregateSplitPlan, ColumnOrdering, ExecutionSummaryCounts, FragmentSlice,
+    AggregateSplitPlan, ColumnOrdering, ExecutionSummaryCounts, FragmentSlice, IndexSplitPolicy,
     MetadataExecutionError, MetadataRequest, PageRequest, PaginationError, QueryFilter,
     RowAddrTreeMap, SplitOptions,
 };
@@ -78,6 +78,28 @@ pub(crate) fn fragment_slices(slices: Vec<(u32, u64, u64)>) -> Vec<FragmentSlice
             row_count,
         })
         .collect()
+}
+
+fn index_split_policy(
+    indexed_max_fragments: Option<u64>,
+    unindexed_max_fragments: Option<u64>,
+    unindexed_max_rows: Option<u64>,
+    unindexed_max_bytes: Option<u64>,
+) -> IndexSplitPolicy {
+    let mut policy = IndexSplitPolicy::default();
+    if let Some(limit) = indexed_max_fragments {
+        policy = policy.with_indexed_max_fragments(limit);
+    }
+    if let Some(limit) = unindexed_max_fragments {
+        policy = policy.with_unindexed_max_fragments(limit);
+    }
+    if let Some(limit) = unindexed_max_rows {
+        policy = policy.with_unindexed_max_rows(limit);
+    }
+    if let Some(limit) = unindexed_max_bytes {
+        policy = policy.with_unindexed_max_bytes(limit);
+    }
+    policy
 }
 
 fn split_tuples(splits: &[Vec<FragmentSlice>]) -> Vec<Vec<(u32, u64, u64)>> {
@@ -310,40 +332,69 @@ impl Scanner {
     }
 
     /// Plan splits as `(fragment_id, row_offset, row_count)` slices.
-    #[pyo3(signature = (max_rows=None, max_bytes=None))]
+    #[pyo3(signature = (
+        max_rows=None, max_bytes=None, *,
+        indexed_max_fragments=None, unindexed_max_fragments=None,
+        unindexed_max_rows=None, unindexed_max_bytes=None,
+    ))]
     fn plan_splits(
         self_: PyRef<'_, Self>,
         max_rows: Option<u64>,
         max_bytes: Option<u64>,
+        indexed_max_fragments: Option<u64>,
+        unindexed_max_fragments: Option<u64>,
+        unindexed_max_rows: Option<u64>,
+        unindexed_max_bytes: Option<u64>,
     ) -> PyResult<Vec<Vec<(u32, u64, u64)>>> {
         let scanner = self_.scanner.clone();
         let options = SplitOptions {
             max_rows,
             max_bytes,
         };
+        let policy = index_split_policy(
+            indexed_max_fragments,
+            unindexed_max_fragments,
+            unindexed_max_rows,
+            unindexed_max_bytes,
+        );
         let splits = rt()
             .spawn(Some(self_.py()), async move {
-                scanner.plan_splits(&options).await
+                scanner.plan_splits_by_index(&options, &policy).await
             })?
             .infer_error()?;
         Ok(split_tuples(&splits))
     }
 
-    #[pyo3(signature = (max_rows=None, max_bytes=None))]
+    #[pyo3(signature = (
+        max_rows=None, max_bytes=None, *,
+        indexed_max_fragments=None, unindexed_max_fragments=None,
+        unindexed_max_rows=None, unindexed_max_bytes=None,
+    ))]
     fn plan_aggregate_splits(
-        &self,
-        py: Python<'_>,
+        self_: PyRef<'_, Self>,
         max_rows: Option<u64>,
         max_bytes: Option<u64>,
+        indexed_max_fragments: Option<u64>,
+        unindexed_max_fragments: Option<u64>,
+        unindexed_max_rows: Option<u64>,
+        unindexed_max_bytes: Option<u64>,
     ) -> PyResult<PyAggregateSplitPlan> {
-        let scanner = self.scanner.clone();
+        let scanner = self_.scanner.clone();
         let options = SplitOptions {
             max_rows,
             max_bytes,
         };
+        let policy = index_split_policy(
+            indexed_max_fragments,
+            unindexed_max_fragments,
+            unindexed_max_rows,
+            unindexed_max_bytes,
+        );
         let plan = rt()
-            .spawn(Some(py), async move {
-                scanner.plan_aggregate_splits(&options).await
+            .spawn(Some(self_.py()), async move {
+                scanner
+                    .plan_aggregate_splits_by_index(&options, &policy)
+                    .await
             })?
             .infer_error()?;
         Ok(PyAggregateSplitPlan {

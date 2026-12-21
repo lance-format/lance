@@ -721,26 +721,43 @@ not supported. Neither are candidate fragments that share an ID, which
 manifests from Lance 0.16 and earlier can contain. A plan holds at most
 100,000 splits.
 
-### Size splits by scalar index coverage in Rust
+### Size splits by scalar index coverage
 
 A recently appended fragment may need a full scan while older fragments
-can use a scalar index. Use `IndexSplitPolicy` to group more indexed
-fragments per worker and give the remaining workers smaller tasks.
+can use a scalar index. Group more indexed fragments per worker and give
+the remaining workers smaller tasks.
 
-```rust
-use lance::dataset::scanner::{AggregateExpr, IndexSplitPolicy, SplitOptions};
+=== "Python"
 
-let mut scan = ds.scan();
-scan.filter("id LIKE 'abc%'")?;
-let options = SplitOptions::default();
-let policy = IndexSplitPolicy::default()
-    .with_indexed_max_fragments(3_000)
-    .with_unindexed_max_fragments(100);
-let splits = scan.plan_splits_by_index(&options, &policy).await?;
+    Both `plan_splits` and `plan_aggregate_splits` accept the same
+    keyword-only limits. For aggregates, supply a
+    [Substrait aggregate](#aggregate-scan-splits-in-python) as well.
 
-scan.aggregate(AggregateExpr::builder().count_star().alias("n").build())?;
-let plan = scan.plan_aggregate_splits_by_index(&options, &policy).await?;
-```
+    ```python
+    predicate = "id LIKE 'abc%'"
+    limits = {"indexed_max_fragments": 3_000, "unindexed_max_fragments": 100}
+    splits = ds.scanner(filter=predicate).plan_splits(**limits)
+
+    scanner = ds.scanner(filter=predicate, substrait_aggregate=aggregate_bytes)
+    plan = scanner.plan_aggregate_splits(**limits)
+    ```
+
+=== "Rust"
+
+    ```rust
+    use lance::dataset::scanner::{AggregateExpr, IndexSplitPolicy, SplitOptions};
+
+    let mut scan = ds.scan();
+    scan.filter("id LIKE 'abc%'")?;
+    let options = SplitOptions::default();
+    let policy = IndexSplitPolicy::default()
+        .with_indexed_max_fragments(3_000)
+        .with_unindexed_max_fragments(100);
+    let splits = scan.plan_splits_by_index(&options, &policy).await?;
+
+    scan.aggregate(AggregateExpr::builder().count_star().alias("n").build())?;
+    let plan = scan.plan_aggregate_splits_by_index(&options, &policy).await?;
+    ```
 
 For 9,000 consecutive fragments covered by a BTree on `id`, followed by
 1,000 uncovered fragments, this produces 3 indexed splits and 10
@@ -755,12 +772,16 @@ use the unindexed limits. A filter on an individual aggregate has no
 effect on coverage. Workers still apply the same scan filter at the same
 dataset version.
 
-`SplitOptions` limits apply to both groups. Use `with_unindexed_max_rows`
-and `with_unindexed_max_bytes` to set tighter limits for unindexed splits.
-All limits must be positive. The byte estimate can exceed the limit for
-a single row and does not bound aggregate state. A group with no limits
-gets one split per nonempty fragment. With an empty policy, planning
-preserves the original split boundaries.
+The general `max_rows` and `max_bytes` limits apply to both groups.
+Use `unindexed_max_rows` and `unindexed_max_bytes` in Python, or
+`with_unindexed_max_rows` and `with_unindexed_max_bytes` in Rust, to
+limit unindexed splits further. All limits must be positive. Unindexed
+row and byte limits cannot exceed the corresponding general limits.
+A single row can exceed the byte limit, which does not bound aggregate
+state.
+
+A group with no limits gets one split per nonempty fragment. Omitting
+all four index-specific limits preserves the original split boundaries.
 
 ### Aggregate scan splits in Rust
 
