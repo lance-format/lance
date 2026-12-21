@@ -1513,6 +1513,115 @@ mod tests {
         assert_minichunk_scan_and_take(&reader, &batch).await;
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum Layer {
+        List,
+        Fsl(i32),
+    }
+
+    /// Fixed-size lists repeat the levels of an empty or null list once per item. A column
+    /// that is mostly such lists has to be split into pages, as it is without them.
+    #[rstest]
+    #[case::list_of_fsl(&[Layer::List, Layer::Fsl(2)])]
+    #[case::fsl_of_list(&[Layer::Fsl(2), Layer::List])]
+    #[case::list_of_fsl_of_list(&[Layer::List, Layer::Fsl(2), Layer::List])]
+    #[case::list_between_fsls(&[Layer::Fsl(2), Layer::List, Layer::Fsl(3)])]
+    #[tokio::test]
+    async fn test_sparse_lists_with_fixed_size_list_layers(
+        #[case] layers: &[Layer],
+        #[values(ConcreteFileVersion::V2_2, ConcreteFileVersion::V2_3)]
+        version: ConcreteFileVersion,
+    ) {
+        const NUM_ROWS: usize = 70_000;
+
+        #[derive(Clone, Copy)]
+        enum Slots {
+            Lists(usize),
+            Fixed(usize, i32),
+        }
+
+        // Size every layer from the outside in. Few lists have items, and the others
+        // alternate between null and empty.
+        let has_items = |index: usize| index.is_multiple_of(9_000);
+        let mut num_slots = NUM_ROWS;
+        let mut slots = Vec::new();
+        for layer in layers {
+            match layer {
+                Layer::List => {
+                    slots.push(Slots::Lists(num_slots));
+                    num_slots = 2 * (0..num_slots).filter(|index| has_items(*index)).count();
+                }
+                Layer::Fsl(dimension) => {
+                    slots.push(Slots::Fixed(num_slots, *dimension));
+                    num_slots *= *dimension as usize;
+                }
+            }
+        }
+
+        let wrap = |child: ArrayRef| -> ArrayRef {
+            Arc::new(StructArray::new(
+                vec![ArrowField::new("x", child.data_type().clone(), true)].into(),
+                vec![child],
+                None,
+            ))
+        };
+        let mut column = wrap(Arc::new(Int32Array::from_iter_values(0..num_slots as i32)));
+        for slot in slots.into_iter().rev() {
+            let item = Arc::new(ArrowField::new("item", column.data_type().clone(), true));
+            column = wrap(match slot {
+                Slots::Lists(len) => Arc::new(ListArray::new(
+                    item,
+                    OffsetBuffer::from_lengths(
+                        (0..len).map(|index| if has_items(index) { 2 } else { 0 }),
+                    ),
+                    column,
+                    Some(NullBuffer::from_iter(
+                        (0..len).map(|index| has_items(index) || index % 2 == 0),
+                    )),
+                )),
+                Slots::Fixed(len, dimension) => {
+                    assert_eq!(column.len(), len * dimension as usize);
+                    Arc::new(FixedSizeListArray::new(item, dimension, column, None))
+                }
+            });
+        }
+        // 2.3 only plans dense pages for these columns when mini-block is requested.
+        let mut metadata = HashMap::new();
+        if version == ConcreteFileVersion::V2_3 {
+            metadata.insert(
+                STRUCTURAL_ENCODING_META_KEY.to_string(),
+                STRUCTURAL_ENCODING_MINIBLOCK.to_string(),
+            );
+        }
+        let field = ArrowField::new("a", column.data_type().clone(), true).with_metadata(metadata);
+        let batch =
+            RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![field])), vec![column]).unwrap();
+        assert_eq!(batch.num_rows(), NUM_ROWS);
+
+        let fs = FsFixture::default();
+        let reader = write_minichunk_fixture(&fs, version, &batch, CompressionParams::new()).await;
+        let pages = &reader.metadata().column_infos[0].page_infos;
+        assert!(pages.len() > 1);
+        // Pages count every fixed-size list item as a row, and must not split a real row.
+        let page_rows_per_row = layers
+            .iter()
+            .map(|layer| match layer {
+                Layer::List => 1,
+                Layer::Fsl(dimension) => *dimension as u64,
+            })
+            .product::<u64>();
+        assert!(
+            pages
+                .iter()
+                .all(|page| page.num_rows.is_multiple_of(page_rows_per_row))
+        );
+        assert_eq!(
+            pages.iter().map(|page| page.num_rows).sum::<u64>(),
+            NUM_ROWS as u64 * page_rows_per_row
+        );
+        assert_minichunk_scan_and_take(&reader, &batch).await;
+    }
+
     #[rstest]
     #[tokio::test]
     async fn test_stable_miniblock_rejects_all_null_fixed_size_list_children(
