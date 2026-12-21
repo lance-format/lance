@@ -174,7 +174,7 @@ the read version.
 An overwrite preserves config keys it does not upsert. When a pending overwrite rebases,
 the following named operations can conflict with it.
 
-- An UpdateConfig that makes a conflicting edit to a config key the overwrite upserts is incompatible.
+- An UpdateConfig that explicitly sets or deletes a dataset config key the overwrite upserts is incompatible.
   An overwrite without config upserts can proceed after a config update.
 - Concurrent overwrites are retryable unless they upsert the same config key,
   in which case they are incompatible.
@@ -472,12 +472,17 @@ Modifies table configuration, table metadata, schema metadata, or field metadata
 An UpdateConfig operation does not change data and tends to be compatible with other operations. Here
 are the operations that conflict with UpdateConfig:
 
-- Overwrite (if the pending UpdateConfig changes schema or field metadata, or its dataset
-  config edits conflict with keys upserted by the overwrite)
+- Overwrite (if the pending UpdateConfig changes schema or field metadata, or explicitly sets or deletes
+  a dataset config key that the overwrite upserts)
 - Restore (only if the UpdateConfig changes schema or field metadata, or changes table
   metadata by setting `table_metadata_updates.replace` or providing an `update_entries`
   entry)
 - UpdateConfig (only if the two operations modify the same config)
+
+A writer that checks only the keys listed in `config_updates.update_entries` can miss a conflict when
+replacing the whole map. If an overwrite sets `k`, a pending update that explicitly deletes `k` is
+incompatible. A stale full replacement (`config_updates.replace = true`) with no entries can pass
+that check, rebase over the overwrite, and clear `k`.
 
 ### DataReplacement
 
