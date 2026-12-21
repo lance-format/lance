@@ -18,7 +18,7 @@
 //! Python scanner configuration and search filter bindings.
 
 use std::collections::HashMap;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
 use arrow::compute::take;
@@ -34,7 +34,7 @@ use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use lance::dataset::scanner::{
     AggregateSplitPlan, ColumnOrdering, ExecutionSummaryCounts, FragmentSlice, IndexSplitPolicy,
     MetadataExecutionError, MetadataRequest, PageRequest, PaginationError, QueryFilter,
-    RowAddrTreeMap, SplitOptions,
+    QueryMetadata, RowAddrTreeMap, SplitOptions, TrackTotalHits,
 };
 use lance_arrow::RecordBatchExt;
 use lance_index::scalar::FullTextSearchQuery;
@@ -68,6 +68,35 @@ use crate::utils::PyLance;
 import_exception!(pyarrow, ArrowInvalid);
 
 type PyBatchReader = PyArrowType<Box<dyn RecordBatchReader + Send>>;
+
+fn read_with_metadata(
+    py: Python<'_>,
+    scanner: Arc<LanceScanner>,
+    request: MetadataRequest,
+) -> PyResult<(PyBatchReader, QueryMetadata)> {
+    let (schema, batches, metadata) = rt().spawn(Some(py), async move {
+        let mut result = scanner
+            .try_into_stream_with_metadata(request)
+            .await
+            .or_else(|error| match error {
+                MetadataExecutionError::Execution(error) => Err(error).infer_error(),
+                MetadataExecutionError::UnsupportedMetadata(_)
+                | MetadataExecutionError::Pagination(PaginationError::Unsupported { .. }) => {
+                    Err(PyNotImplementedError::new_err(error.to_string()))
+                }
+                _ => Err(PyValueError::new_err(error.to_string())),
+            })?;
+        let schema = result.schema();
+        let batches: Vec<RecordBatch> = result.by_ref().try_collect().await.infer_error()?;
+        let metadata = result
+            .metadata()
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?
+            .clone();
+        Ok::<_, PyErr>((schema, batches, metadata))
+    })??;
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    Ok((PyArrowType(Box::new(reader)), metadata))
+}
 
 pub(crate) fn fragment_slices(slices: Vec<(u32, u64, u64)>) -> Vec<FragmentSlice> {
     slices
@@ -435,28 +464,26 @@ impl Scanner {
         let mut scanner = self.scanner.as_ref().clone();
         scanner.paginate(request);
 
-        let (schema, batches, token) = rt().spawn(Some(py), async move {
-            let mut result = scanner
-                .try_into_stream_with_metadata(MetadataRequest::new())
-                .await
-                .or_else(|error| match error {
-                    MetadataExecutionError::Execution(error) => Err(error).infer_error(),
-                    MetadataExecutionError::Pagination(PaginationError::Unsupported { .. }) => {
-                        Err(PyNotImplementedError::new_err(error.to_string()))
-                    }
-                    _ => Err(PyValueError::new_err(error.to_string())),
-                })?;
-            let schema = result.schema();
-            let batches: Vec<RecordBatch> = result.by_ref().try_collect().await.infer_error()?;
-            let token = result
-                .metadata()
-                .map_err(|error| PyRuntimeError::new_err(error.to_string()))?
-                .next_page_token
-                .clone();
-            Ok::<_, PyErr>((schema, batches, token))
-        })??;
-        let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
-        Ok((PyArrowType(Box::new(reader)), token))
+        let (reader, metadata) = read_with_metadata(py, Arc::new(scanner), MetadataRequest::new())?;
+        Ok((reader, metadata.next_page_token))
+    }
+
+    #[pyo3(signature = (up_to=None))]
+    fn _read_with_total_hits(
+        &self,
+        py: Python<'_>,
+        up_to: Option<NonZeroU64>,
+    ) -> PyResult<(PyBatchReader, u64, &'static str)> {
+        let mode = up_to.map_or(TrackTotalHits::Exact, TrackTotalHits::UpTo);
+        let (reader, metadata) = read_with_metadata(
+            py,
+            self.scanner.clone(),
+            MetadataRequest::new().track_total_hits(mode),
+        )?;
+        let hits = metadata.total_hits.ok_or_else(|| {
+            PyRuntimeError::new_err("requested total_hits missing after end of stream")
+        })?;
+        Ok((reader, hits.value, hits.relation.as_str()))
     }
 
     #[pyo3(signature = (output_limit=None))]
