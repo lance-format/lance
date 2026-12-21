@@ -31,6 +31,7 @@ use crate::io::exec::knn::scale_distance;
 
 use super::collector::LsmDataSourceCollector;
 use super::data_source::LsmDataSource;
+use super::exec::{PkBlockFilterExec, SearchRefillExec};
 use super::generation_read::{GenerationRead, memtable_matches_table};
 use super::projection::{
     DISTANCE_COLUMN, build_scanner_projection, canonical_output_schema, null_columns,
@@ -61,10 +62,11 @@ impl ProbeBounds {
 /// memtable via exact brute-force KNN when PK rewrites or a filter require it
 /// (append-only active data can still use HNSW),
 /// SSTables via their within-generation deletion vector — and the
-/// cross-generation block-list ([`super::exec::PkBlockFilterExec`]) drops any
-/// PK superseded by a newer generation. So each PK reaches the union from
-/// exactly one source and a distance-ordered merge yields the global top-k; no
-/// cross-source dedup is needed.
+/// cross-generation block-list drops any PK superseded by a newer generation.
+/// The scanner refills a source's candidates if shadowed rows exhaust its
+/// candidate budget. An explicit over-fetch factor fixes the budget instead.
+/// Each PK reaches the union from exactly one source, and a distance-ordered
+/// merge yields the global top-k.
 ///
 /// # Query Plan Structure
 ///
@@ -79,12 +81,12 @@ impl ProbeBounds {
 ///               MemTableBruteForceVectorExec or VectorIndexExec: active memtable KNN
 ///         ProjectionExec (canonical output schema)
 ///           ProjectionExec (null_columns _rowid)
-///             PkBlockFilterExec: block-list                   (SSTable)
+///             VectorRefillExec / PkBlockFilterExec: block-list (SSTable)
 ///               ProjectionExec (_distance rescaled, unrefined only)
-///                 KNNExec: SSTable gen N, fetch=ceil(k*overfetch) (fast_search|flat)[.refine()?]
+///                 KNNExec: SSTable gen N (indexed or flat)
 ///         … one per SSTable gen …
 ///         ProjectionExec (canonical output schema)
-///           PkBlockFilterExec: block-list                     (base)
+///           VectorRefillExec / PkBlockFilterExec: block-list   (base)
 ///             ProjectionExec (_distance rescaled, flat unrefined only;
 ///                             never under a block-list, which refines)
 ///               KNNExec: base table, k (fast_search|flat)[.refine()?]
@@ -101,9 +103,10 @@ impl ProbeBounds {
 /// usable, covering index returns nothing for the rows it cannot see, so gating
 /// it is what keeps an unindexed base or generation visible instead of silently
 /// dropping its rows.
+#[derive(Clone)]
 pub struct LsmVectorSearchPlanner {
     /// Data source collector.
-    collector: LsmDataSourceCollector,
+    collector: Arc<LsmDataSourceCollector>,
     /// Primary key column names (used by within-source dedup and block-list).
     pk_columns: Vec<String>,
     /// Schema of the base table.
@@ -266,7 +269,7 @@ impl LsmVectorSearchPlanner {
         distance_type: lance_linalg::distance::DistanceType,
     ) -> Self {
         Self {
-            collector,
+            collector: Arc::new(collector),
             pk_columns,
             identity_schema: base_schema.clone(),
             base_schema,
@@ -438,7 +441,7 @@ impl LsmVectorSearchPlanner {
             ProbeBounds::exact(nprobes),
             projection,
             refine_base_table,
-            overfetch_factor,
+            Some(overfetch_factor),
         )
         .await
     }
@@ -451,7 +454,7 @@ impl LsmVectorSearchPlanner {
         probe_bounds: ProbeBounds,
         projection: Option<&[String]>,
         refine_base_table: bool,
-        overfetch_factor: f64,
+        overfetch_factor: Option<f64>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         if k == 0 {
             return Err(Error::invalid_input("k must be positive".to_string()));
@@ -499,7 +502,9 @@ impl LsmVectorSearchPlanner {
         // The block-list is the sole cross-generation dedup mechanism, so it
         // runs unconditionally; `overfetch_factor` only tunes the over-fetch
         // multiple for blocked sources.
-        let overfetch_factor = super::validate_overfetch_factor(overfetch_factor)?;
+        let overfetch_factor = overfetch_factor
+            .map(super::validate_overfetch_factor)
+            .transpose()?;
 
         if sources.is_empty() || eligible_fsl_mask(query_vector, self.distance_type)?.is_some() {
             return self.empty_plan(projection);
@@ -532,80 +537,84 @@ impl LsmVectorSearchPlanner {
             .refine_factor
             .or_else(|| (refine_base_table || (has_base && !block_lists.is_empty())).then_some(1));
 
-        // Stage per-source over-fetch decisions, then build every KNN plan
-        // concurrently — the builds are independent and a sequential loop was
-        // the dominant serial planning cost at multiple generations.
-        let arm_inputs: Vec<_> = sources
-            .iter()
-            .map(|source| {
-                let generation = source.generation();
-                let is_base = matches!(source, LsmDataSource::BaseTable { .. });
-                let is_active = matches!(source, LsmDataSource::ActiveMemTable { .. });
-                // Over-fetch when the post-source block-list can drop
-                // candidates. Active memtable PK recency is handled inside the
-                // exact brute-force exec before top-k, so it does not need
-                // source over-fetch.
-                let blocked = block_lists.get(&(source.shard_id(), generation));
-                let fetch_k = if blocked.is_some() && !self.pk_columns.is_empty() {
-                    ((k as f64) * overfetch_factor).ceil() as usize
-                } else {
-                    k
+        let refill_planner =
+            (overfetch_factor.is_none() && !block_lists.is_empty() && !self.pk_columns.is_empty())
+                .then(|| Arc::new(self.clone()));
+        // Build each independent source concurrently. Type erasure keeps the
+        // Send proof from traversing each source's scanner planning future.
+        let knn_plans = futures::future::try_join_all(sources.into_iter().map(|source| {
+            let canonical_schema = &canonical_schema;
+            let refill_planner = refill_planner.as_ref();
+            let blocked = block_lists
+                .get(&(source.shard_id(), source.generation()))
+                .filter(|_| !self.pk_columns.is_empty());
+            Box::pin(async move {
+                let is_base = source.is_base_table();
+                let fetch_k = match (blocked, overfetch_factor) {
+                    (Some(_), Some(factor)) => ((k as f64) * factor).ceil() as usize,
+                    _ => k,
                 };
-                (source, is_base, is_active, blocked, fetch_k)
-            })
-            .collect();
-        // Type-erased, not merely boxed: the `Send` proof recurses through a
-        // boxed future's concrete type but stops at a trait object, and an arm
-        // resolves a generation's schema before it searches.
-        let built =
-            futures::future::try_join_all(arm_inputs.iter().map(|(source, _, _, _, fetch_k)| {
-                let arm: futures::future::BoxFuture<'_, Result<Arc<dyn ExecutionPlan>>> =
-                    Box::pin(self.build_knn_plan(
-                        source,
-                        query_vector,
-                        k,
-                        *fetch_k,
-                        probe_bounds,
-                        projection,
-                        refine_factor,
-                    ));
-                arm
-            }))
-            .await?;
-
-        let mut knn_plans = Vec::new();
-        for ((_, is_base, _, blocked, _), knn) in arm_inputs.iter().zip(built) {
-            let is_base = *is_base;
-            let blocked = *blocked;
-            // Make each source independently newest-per-PK before the union:
-            //  * active: append-only memtables can use HNSW directly; once a
-            //    PK rewrite is observed, `MemTableBruteForceVectorExec` drops
-            //    superseded versions before the top-k cut.
-            //  * SSTable/base: drop cross-gen superseded rows via the
-            //    block-list (within-gen is handled by the SSTable DV).
-            let knn = match blocked {
-                Some(_) if self.pk_columns.is_empty() => knn,
-                Some(set) => Arc::new(super::exec::PkBlockFilterExec::new(
-                    knn,
-                    self.pk_columns.clone(),
-                    set.clone(),
+                let first = Box::pin(self.build_knn_plan(
+                    &source,
+                    query_vector,
                     k,
-                )) as Arc<dyn ExecutionPlan>,
-                None => knn,
-            };
-            // Lance's `fast_search()` and the active scan both produce a
-            // per-source `_rowid` that would collide with base row ids in the
-            // canonical output, so NULL it on non-base arms. The base arm keeps
-            // its real `_rowid` to drive the post-rerank take.
-            let after_null = if is_base {
-                knn
-            } else {
-                null_columns(knn, &[lance_core::ROW_ID])?
-            };
-            // Normalize each source to the canonical output schema.
-            let normalized = project_to_canonical(after_null, &canonical_schema)?;
-            knn_plans.push(normalized);
-        }
+                    fetch_k,
+                    probe_bounds,
+                    projection,
+                    refine_factor,
+                ))
+                .await?;
+                let knn: Arc<dyn ExecutionPlan> = match (blocked, refill_planner) {
+                    (Some(blocked), Some(planner)) => {
+                        // Keep the collected dataset version or memtable prefix
+                        // and the same memberships for every candidate budget.
+                        let planner = planner.clone();
+                        let source = Arc::new(source);
+                        let query = query_vector.clone();
+                        let projection = projection.map(Arc::<[String]>::from);
+                        Arc::new(SearchRefillExec::new(
+                            "VectorRefillExec",
+                            first,
+                            move |budget| {
+                                let (planner, source) = (planner.clone(), source.clone());
+                                let (query, projection) = (query.clone(), projection.clone());
+                                Box::pin(async move {
+                                    Box::pin(planner.build_knn_plan(
+                                        &source,
+                                        &query,
+                                        k,
+                                        budget,
+                                        probe_bounds,
+                                        projection.as_deref(),
+                                        refine_factor,
+                                    ))
+                                    .await
+                                })
+                            },
+                            k,
+                            self.pk_columns.clone(),
+                            blocked.clone(),
+                        ))
+                    }
+                    (Some(blocked), None) => Arc::new(PkBlockFilterExec::new(
+                        first,
+                        self.pk_columns.clone(),
+                        blocked.clone(),
+                        k,
+                    )),
+                    (None, _) => first,
+                };
+                // Source-local row IDs collide with the base's IDs. Keep
+                // only the base's real IDs for the post-rerank take.
+                let knn = if is_base {
+                    knn
+                } else {
+                    null_columns(knn, &[lance_core::ROW_ID])?
+                };
+                project_to_canonical(knn, canonical_schema)
+            }) as futures::future::BoxFuture<'_, Result<_>>
+        }))
+        .await?;
 
         // No cross-source dedup needed (see struct doc): SortExec(per partition)
         // + SortPreservingMerge does the p-way distance-ordered top-k merge.
@@ -676,7 +685,6 @@ impl LsmVectorSearchPlanner {
             merged_sorted
         };
 
-        // Under-fetch is warned per-source inside `PkBlockFilterExec`.
         Ok(result)
     }
 
@@ -1242,7 +1250,7 @@ mod tests {
                 },
                 None,
                 false,
-                1.0,
+                Some(1.0),
             )
             .await
             .unwrap_err();
@@ -1261,7 +1269,7 @@ mod tests {
                 },
                 None,
                 false,
-                1.0,
+                Some(1.0),
             )
             .await
             .unwrap_err();
@@ -1522,15 +1530,21 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::flat_update(false, Some([10.0; 4]), false)]
+    #[case::indexed_delete(true, None, true)]
     #[tokio::test]
-    async fn test_vector_search_active_tombstone_masks_base_hit() {
+    async fn test_vector_search_refills_shadowed_base_hit(
+        #[case] indexed: bool,
+        #[case] new_vector: Option<[f32; 4]>,
+        #[case] tombstone: bool,
+    ) {
         use crate::dataset::mem_wal::index::IndexStore;
         use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
+        use crate::dataset::mem_wal::scanner::LsmScanner;
         use crate::dataset::mem_wal::scanner::collector::{InMemoryMemTableRef, InMemoryMemTables};
         use crate::index::DatasetIndexExt;
         use crate::index::vector::VectorIndexParams;
-        use datafusion::prelude::SessionContext;
-        use futures::TryStreamExt;
         use lance_index::IndexType;
 
         let base_schema = create_vector_schema();
@@ -1545,57 +1559,45 @@ mod tests {
             vec![batch_rows(&base_schema, &[(1, q), (2, near)])],
         )
         .await;
-        let ivf_flat = VectorIndexParams::ivf_flat(1, lance_linalg::distance::DistanceType::L2);
-        base_dataset
-            .create_index(&["vector"], IndexType::Vector, None, &ivf_flat, true)
-            .await
-            .unwrap();
-        let base_dataset = Arc::new(base_dataset);
+        if indexed {
+            let ivf_flat = VectorIndexParams::ivf_flat(1, lance_linalg::distance::DistanceType::L2);
+            base_dataset
+                .create_index(&["vector"], IndexType::Vector, None, &ivf_flat, true)
+                .await
+                .unwrap();
+        }
 
-        let active_tombstone = tombstone_vector_batch(&mem_schema, &[(1, None, true)]);
+        let update = tombstone_vector_batch(&mem_schema, &[(1, new_vector, tombstone)]);
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut index_store = IndexStore::new();
         index_store.enable_pk_index(&[("id".to_string(), 0)]);
-        let (_, row_offset, batch_position) = batch_store.append(active_tombstone.clone()).unwrap();
+        let (_, row_offset, batch_position) = batch_store.append(update.clone()).unwrap();
         index_store
-            .insert_with_batch_position(&active_tombstone, row_offset, Some(batch_position))
+            .insert_with_batch_position(&update, row_offset, Some(batch_position))
             .unwrap();
-        let index_store = Arc::new(index_store);
-
-        let collector = LsmDataSourceCollector::new(base_dataset, vec![]).with_in_memory_memtables(
-            uuid::Uuid::new_v4(),
-            InMemoryMemTables {
-                active: InMemoryMemTableRef {
-                    batch_store,
-                    index_store,
-                    schema: mem_schema,
-                    generation: 1,
-                },
-                frozen: vec![],
-            },
-        );
-        let planner = LsmVectorSearchPlanner::new(
-            collector,
-            vec!["id".to_string()],
-            base_schema,
-            "vector".to_string(),
-            lance_linalg::distance::DistanceType::L2,
-        );
 
         let query = create_query_vector();
-        let plan = planner
-            .plan_search(&query, 1, 1, None, false, 2.0)
+        let hits = LsmScanner::new(Arc::new(base_dataset), vec![], vec!["id".to_string()])
+            .with_in_memory_memtables(
+                uuid::Uuid::new_v4(),
+                InMemoryMemTables {
+                    active: InMemoryMemTableRef {
+                        batch_store,
+                        index_store: Arc::new(index_store),
+                        schema: mem_schema,
+                        generation: 1,
+                    },
+                    frozen: vec![],
+                },
+            )
+            .nearest("vector", &query, 1)
+            .unwrap()
+            .try_into_batch()
             .await
             .unwrap();
-        let stream = plan.execute(0, SessionContext::new().task_ctx()).unwrap();
-        let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
-        let rows = collect_id_dist(&batches);
 
-        assert_eq!(rows.len(), 1, "expected one backfilled hit, got {rows:?}");
-        assert_eq!(
-            rows[0].0, 2,
-            "active tombstone for id=1 must block the older base vector hit; got {rows:?}"
-        );
+        assert_eq!(hits.num_rows(), 1);
+        assert_eq!(collect_id_dist(&[hits])[0].0, 2);
     }
 
     /// A prefilter on a vector search must restrict the KNN to rows matching the
@@ -1973,15 +1975,14 @@ mod tests {
     /// The SSTable arm must also apply the filter as a true prefilter, and that
     /// prefiltered candidate set must compose with cross-generation block-list
     /// filtering plus over-fetch. Gen 1's closest predicate-matching row (id=3)
-    /// is superseded by gen 2; with over-fetch, gen 1 should still contribute
+    /// is superseded by gen 2; a refill lets gen 1 still contribute
     /// the next live predicate match (id=4).
     #[tokio::test]
     async fn test_vector_search_sstable_prefilter_composes_with_block_list() {
+        use crate::dataset::mem_wal::scanner::LsmScanner;
         use crate::dataset::mem_wal::scanner::data_source::ShardSnapshot;
         use crate::index::DatasetIndexExt;
         use crate::index::vector::VectorIndexParams;
-        use datafusion::prelude::{SessionContext, col, lit};
-        use futures::TryStreamExt;
         use lance_index::IndexType;
 
         let schema = create_vector_schema();
@@ -2017,26 +2018,18 @@ mod tests {
             .with_current_generation(3)
             .with_sstable(1, "gen_1".to_string())
             .with_sstable(2, "gen_2".to_string());
-        let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![snapshot]);
-
-        let planner = LsmVectorSearchPlanner::new(
-            collector,
-            vec!["id".to_string()],
-            schema,
-            "vector".to_string(),
-            lance_linalg::distance::DistanceType::L2,
-        )
-        .with_filter(Some(col("id").gt_eq(lit(3i32))));
 
         let query = create_query_vector();
-        let plan = planner
-            .plan_search(&query, 1, 1, None, false, 2.0)
-            .await
-            .unwrap();
-        let ctx = SessionContext::new();
-        let stream = plan.execute(0, ctx.task_ctx()).unwrap();
-        let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
-        let rows = collect_id_dist(&batches);
+        let hits =
+            LsmScanner::without_base_table(schema, base_uri, vec![snapshot], vec!["id".into()])
+                .filter("id >= 3")
+                .unwrap()
+                .nearest("vector", &query, 1)
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap();
+        let rows = collect_id_dist(&[hits]);
 
         assert_eq!(rows.len(), 1, "expected one result, got {:?}", rows);
         assert_eq!(
