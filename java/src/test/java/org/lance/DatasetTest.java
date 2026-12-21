@@ -1753,6 +1753,34 @@ public class DatasetTest {
   }
 
   @Test
+  @SuppressWarnings("deprecation")
+  void testUpdateConfigMethodKeepsOtherKeys(@TempDir Path tempDir) {
+    String datasetPath = tempDir.resolve("testUpdateConfigMethodKeepsOtherKeys").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      try (Dataset created = testDataset.createEmptyDataset()) {
+        Map<String, String> expected = new HashMap<>(created.getConfig());
+
+        created.updateConfig(Map.of("lance.auto_cleanup.interval", "20", "key1", "value1"));
+        expected.put("lance.auto_cleanup.interval", "20");
+        expected.put("key1", "value1");
+        assertEquals(expected, created.getConfig());
+
+        created.updateConfig(Map.of("key1", "value2", "key2", "value3"));
+        expected.put("key1", "value2");
+        expected.put("key2", "value3");
+        assertEquals(expected, created.getConfig());
+      }
+      try (Dataset reopened = Dataset.open(datasetPath, allocator)) {
+        assertEquals("20", reopened.getConfig().get("lance.auto_cleanup.interval"));
+        assertEquals("value2", reopened.getConfig().get("key1"));
+        assertEquals("value3", reopened.getConfig().get("key2"));
+      }
+    }
+  }
+
+  @Test
   void testDeleteConfigKeys(@TempDir Path tempDir) {
     String testMethodName = new Object() {}.getClass().getEnclosingMethod().getName();
     String datasetPath = tempDir.resolve(testMethodName).toString();
