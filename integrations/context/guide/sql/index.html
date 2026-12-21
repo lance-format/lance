@@ -405,7 +405,7 @@ scans rather than being loaded into memory first.</p>
 <tr>
 <td><code>SQL_MEMORY_LIMIT_BYTES</code></td>
 <td>25% of the effective memory limit</td>
-<td>Memory pool shared by all queries. Operators that can spill do so before they take its last eighth, which stays for those that cannot (see <strong>Memory</strong> below); others fail with <code>resources_exhausted</code> at the limit.</td>
+<td>Memory pool shared by all queries. Operators that can spill, once their query holds more than an eighth of it, do so before they take its last eighth, which stays for those that cannot (see <strong>Memory</strong> below); others fail with <code>resources_exhausted</code> at the limit.</td>
 </tr>
 <tr>
 <td><code>SQL_QUERY_MEMORY_LIMIT_BYTES</code></td>
@@ -593,10 +593,15 @@ most a sixteenth of the query's memory (<code>SQL_EXCHANGE_BUFFER_BYTES</code>).
 it, a sort could hold the whole limit just when an exchange buffer of the same
 query needs more, and the query would fail although the sort could have
 spilled. An operator that holds nothing still takes whatever fits, so it can
-always make progress. Reservations that cannot spill and need more than the
-eighth while spilling operators hold the rest still fail the query. With
-spilling disabled (<code>SQL_SPILL_LIMIT_BYTES</code> set to <code>0</code>), spilling operators fail
-instead of spilling, so they may use the whole limit.</p>
+always make progress. The pool's eighth binds only queries that hold more than
+an eighth of the pool, so the queries holding the most spill first. A query
+holding less would free little, and its aggregations could not spill at all
+while other queries hold the pool past seven eighths: an aggregation spills by
+releasing its state and then reserving memory to sort it, and the eighth would
+refuse that reservation too. Reservations that cannot spill and need more than
+is left of the eighth while spilling operators hold the rest still fail the
+query. With spilling disabled (<code>SQL_SPILL_LIMIT_BYTES</code> set to <code>0</code>), spilling
+operators fail instead of spilling, so they may use the whole limit.</p>
 <p>A sort can still fail with <code>resources_exhausted</code> instead of spilling. Before
 each spill, a sorting partition merges the runs it buffered, and that merge
 cannot spill: it holds a batch of every run along with that batch's sort keys.
@@ -3506,7 +3511,8 @@ aggregations, which spill, never wait for memory. The last eighth of the pool
 stays for the operators that spill, which need memory to spill too (an
 aggregation sorts its state before writing it out), and for estimates that
 fall short. (While queries run, the pool also keeps an eighth the other way:
-operators that spill leave it to reservations that cannot; see <strong>Memory</strong>.)
+operators that spill, in queries holding more than an eighth, leave it to
+reservations that cannot; see <strong>Memory</strong>.)
 The first heavy query waiting for memory holds its place:
 interactive queries are admitted next to it only within what it leaves. A
 query estimated to need more than those seven eighths runs when nothing else
