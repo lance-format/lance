@@ -2647,7 +2647,11 @@ impl ManifestNamespace {
     // Validate the recursive delete before removing the manifest row. Registrations
     // can share storage across namespaces, and unsafe aliases must remain available
     // for deregister_table to remove without deleting data.
-    async fn validate_drop_location(&self, object_id: &str, location: &str) -> Result<Path> {
+    pub(crate) async fn validate_drop_location(
+        &self,
+        object_id: &str,
+        location: &str,
+    ) -> Result<Path> {
         let table_path = Self::join_location(&self.base_path, location)?;
         if table_path == self.base_path {
             return Err(NamespaceError::InvalidInput {

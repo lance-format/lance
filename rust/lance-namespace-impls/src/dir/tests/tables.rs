@@ -693,6 +693,79 @@ async fn test_drop_table() {
     assert!(namespace.table_exists(exists_request).await.is_err());
 }
 
+/// Write tables without a manifest, then reopen the root with both the manifest
+/// and directory listing enabled.
+async fn reopen_with_manifest(
+    root: &str,
+    migration_enabled: bool,
+    table_names: &[&str],
+) -> DirectoryNamespace {
+    let directory_only = DirectoryNamespaceBuilder::new(root)
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap();
+    for table_name in table_names {
+        create_scalar_table(&directory_only, table_name).await;
+    }
+    DirectoryNamespaceBuilder::new(root)
+        .dir_listing_to_manifest_migration_enabled(migration_enabled)
+        .build()
+        .await
+        .unwrap()
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_drop_table_missing_from_manifest(#[values(false, true)] migration_enabled: bool) {
+    let temp_dir = TempStdDir::default();
+    let namespace = reopen_with_manifest(
+        temp_dir.to_str().unwrap(),
+        migration_enabled,
+        &["users", "orders"],
+    )
+    .await;
+
+    let mut request = DropTableRequest::new();
+    request.id = Some(vec!["users".to_string()]);
+    let response = namespace.drop_table(request.clone()).await.unwrap();
+    assert!(response.location.unwrap().ends_with("users.lance"));
+    assert!(!temp_dir.join("users.lance").exists());
+
+    let mut list_request = ListTablesRequest::new();
+    list_request.id = Some(vec![]);
+    let tables = namespace.list_tables(list_request).await.unwrap().tables;
+    assert_eq!(tables, ["orders"]);
+    let orders = open_dataset(&namespace, "orders").await;
+    assert_eq!(orders.count_rows(None).await.unwrap(), 3);
+
+    let error = namespace.drop_table(request).await.unwrap_err();
+    assert_eq!(mutation_error_code(error), ErrorCode::TableNotFound);
+}
+
+/// Dropping a table by its directory must not delete what a table registered
+/// under another ID reads.
+#[tokio::test]
+async fn test_drop_table_missing_from_manifest_keeps_registered_directory() {
+    use lance_namespace::models::RegisterTableRequest;
+
+    let temp_dir = TempStdDir::default();
+    let namespace = reopen_with_manifest(temp_dir.to_str().unwrap(), false, &["users"]).await;
+    let mut request = CreateNamespaceRequest::new();
+    request.id = Some(vec!["team".to_string()]);
+    namespace.create_namespace(request).await.unwrap();
+    let mut request = RegisterTableRequest::new("users.lance".to_string());
+    request.id = Some(vec!["team".to_string(), "people".to_string()]);
+    namespace.register_table(request).await.unwrap();
+
+    let mut request = DropTableRequest::new();
+    request.id = Some(vec!["users".to_string()]);
+    let error = namespace.drop_table(request).await.unwrap_err();
+    assert_eq!(mutation_error_code(error), ErrorCode::InvalidInput);
+    let users = open_dataset(&namespace, "users").await;
+    assert_eq!(users.count_rows(None).await.unwrap(), 3);
+}
+
 /// The namespace must find a table under the directory the writer created,
 /// whether the store keeps the name as written (local) or percent-encodes it
 /// (in-memory).
