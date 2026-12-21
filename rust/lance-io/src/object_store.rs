@@ -958,6 +958,39 @@ pub fn uri_to_url(uri: &str) -> Result<Url> {
     }
 }
 
+/// Resolve a relative or `~` local path to an absolute path.
+///
+/// Use this for a location that outlives the process, such as a base path
+/// recorded in a manifest: a relative path would name another directory for
+/// every reader with a different working directory. URIs and paths that are
+/// already absolute are returned unchanged, so their spelling is preserved.
+///
+/// ```
+/// # use lance_io::object_store::absolute_uri;
+/// assert_eq!(absolute_uri("s3://bucket/path").unwrap(), "s3://bucket/path");
+/// assert_eq!(absolute_uri("/tmp/data").unwrap(), "/tmp/data");
+///
+/// let absolute = absolute_uri("data").unwrap();
+/// assert!(std::path::Path::new(absolute.as_ref()).is_absolute());
+/// ```
+pub fn absolute_uri(uri: &str) -> Result<Cow<'_, str>> {
+    // On Windows a drive letter parses as a URL scheme, and a path that starts
+    // with a separator has a root but no drive. Neither needs resolving.
+    if Url::parse(uri).is_ok() || std::path::Path::new(uri).has_root() {
+        return Ok(Cow::Borrowed(uri));
+    }
+    expand_path(uri)?
+        .into_os_string()
+        .into_string()
+        .map(Cow::Owned)
+        .map_err(|path| {
+            Error::invalid_input(format!(
+                "Local path '{uri}' resolves to a path that is not valid UTF-8: {}",
+                path.to_string_lossy()
+            ))
+        })
+}
+
 fn expand_path(str_path: impl AsRef<str>) -> Result<std::path::PathBuf> {
     let str_path = str_path.as_ref();
     let expanded = expand_tilde_path(str_path).unwrap_or_else(|| str_path.into());

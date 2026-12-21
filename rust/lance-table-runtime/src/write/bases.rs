@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use lance_core::{Error, Result, datatypes::Schema};
-use lance_io::object_store::{ObjectStore, ObjectStoreParams};
+use lance_io::object_store::{ObjectStore, ObjectStoreParams, absolute_uri};
 use lance_table::format::BasePath;
 use object_store::path::Path;
 
@@ -201,6 +201,15 @@ pub async fn validate_and_resolve_target_bases<S: AsRef<TableSession> + Clone>(
                 .iter()
                 .filter(|(_, base)| base.name.as_deref() == Some(ref_str) || base.path == ref_str)
                 .collect();
+            if matching.is_empty() {
+                // Manifests record a relative base as an absolute path.
+                let absolute_ref = absolute_uri(ref_str)?;
+                matching.extend(
+                    all_bases
+                        .iter()
+                        .filter(|(_, base)| base.path == absolute_ref),
+                );
+            }
             match matching.as_slice() {
                 [] => {
                     return Err(Error::invalid_input(format!(

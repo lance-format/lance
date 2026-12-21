@@ -72,7 +72,7 @@ use lance_core::datatypes::{
 use lance_core::utils::parse::str_is_truthy;
 use lance_core::{Error, Result};
 use lance_file::version::{ConcreteFileVersion, warn_if_legacy_storage_version};
-use lance_io::object_store::ObjectStore;
+use lance_io::object_store::{ObjectStore, absolute_uri};
 use object_store::path::Path;
 use roaring::RoaringBitmap;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1034,7 +1034,9 @@ impl Transaction {
                             base_path.id
                         )));
                     }
-                    reference_paths.insert(base_path.id, base_path.clone());
+                    let mut base_path = base_path.clone();
+                    base_path.path = absolute_uri(&base_path.path)?.into_owned();
+                    reference_paths.insert(base_path.id, base_path);
                 }
             } else {
                 // OVERWRITE mode with initial_bases should have been rejected by validation
@@ -2228,10 +2230,13 @@ impl Transaction {
         if let Operation::UpdateBases { new_bases } = &self.operation {
             // Validate and add new base paths to the manifest
             for new_base in new_bases {
-                // Check for conflicts with existing base paths
+                let absolute_path = absolute_uri(&new_base.path)?;
+                // Check for conflicts with existing base paths. Older manifests
+                // can hold a relative path, so compare the given spelling too.
                 if let Some(existing_base) = manifest.base_paths.values().find(|bp| {
                     (new_base.name.is_some() && bp.name == new_base.name)
                         || bp.path == new_base.path
+                        || bp.path == absolute_path
                 }) {
                     return Err(Error::invalid_input(format!(
                         "Conflict detected: Base path with name '{:?}' or path '{}' already exists. Existing: name='{:?}', path='{}'",
@@ -2241,6 +2246,7 @@ impl Transaction {
 
                 // Assign a new ID if not already assigned
                 let mut base_to_add = new_base.clone();
+                base_to_add.path = absolute_path.into_owned();
                 if base_to_add.id == 0 {
                     base_to_add.id = crate::format::BasePath::unused_id(
                         manifest
