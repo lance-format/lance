@@ -784,8 +784,9 @@ where
     let schedulers = &schedulers;
     let resolve_field_path = &resolve_field_path;
 
-    stream::iter(segments.iter().copied())
-        .map(|idx| async move {
+    stream::iter(0..segments.len())
+        .map(|i| async move {
+            let idx = segments[i];
             let field_path = resolve_field_path(idx)?;
             open_scalar_index_for_pruning(dataset, &field_path, idx, stored, Some(schedulers)).await
         })
@@ -1762,5 +1763,19 @@ mod tests {
             lookup_iops < history_scan_iops + manifest_iops,
             "history lookup should be shared across segments; lookup reads={lookup_iops}, one history scan reads={history_scan_iops}, manifest reads={manifest_iops}"
         );
+    }
+
+    #[test]
+    fn zonemap_statistics_futures_are_send() {
+        fn assert_send<F: std::future::Future + Send>(_: F)
+        where
+            F::Output: Send,
+        {
+        }
+        fn check(dataset: &Dataset) {
+            assert_send(dataset.statistics().column_value_range("id"));
+            assert_send(dataset.statistics().zone_statistics("id_idx"));
+        }
+        let _ = check;
     }
 }
