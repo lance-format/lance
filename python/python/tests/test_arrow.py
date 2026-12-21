@@ -210,16 +210,44 @@ def test_bf16_pandas_to_numpy_from_table(provide_pandas):
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
-def test_bf16_pandas_nullable_float_export(provide_pandas, dtype):
+def test_bf16_pandas_astype_empty(provide_pandas, dtype):
+    storage = pa.Array.from_buffers(pa.binary(2), 0, [None, None])
+    array = pa.ExtensionArray.from_storage(BFloat16Type(), storage)
+    result = array.to_pandas().astype(dtype)
+    assert result.empty
+    assert result.dtype == np.dtype(dtype)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_bf16_pandas_astype_signaling_nan(provide_pandas, dtype):
+    values = np.array([0x7F81], dtype=np.uint16).view(np.dtype(bfloat16))
+    series = BFloat16Array.from_numpy(values).to_pandas()
+    with np.errstate(all="raise"):
+        expected = np.array(series.tolist(), dtype=dtype)
+        assert series.astype(dtype).to_numpy().tobytes() == expected.tobytes()
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_bf16_pandas_nullable_float_export(provide_pandas, dtype, monkeypatch):
     chunks = [bfloat16_array([3.0, -0.0]), bfloat16_array([None, 1.5])]
     series = pa.table({"x": pa.chunked_array(chunks)}).to_pandas()["x"]
     result = series.to_numpy(dtype=dtype)
     assert result.dtype == np.dtype(dtype)
     np.testing.assert_array_equal(result, [3.0, -0.0, np.nan, 1.5])
     assert np.signbit(result[1])
+    cast = series.astype(dtype)
+    assert cast.dtype == result.dtype
+    np.testing.assert_array_equal(cast.to_numpy(), result)
+    assert np.signbit(cast.iloc[1])
+    cast.iloc[0] = 0
     result[0] = 0
     np.testing.assert_array_equal(
         series.to_numpy(dtype=dtype, na_value=-2.5), [3.0, -0.0, -2.5, 1.5]
+    )
+
+    monkeypatch.setitem(sys.modules, "ml_dtypes", None)
+    np.testing.assert_array_equal(
+        series.astype(dtype).to_numpy(), [3.0, -0.0, np.nan, 1.5]
     )
 
 

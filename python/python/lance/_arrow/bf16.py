@@ -240,6 +240,25 @@ if _PANDAS_AVAILABLE:
         def isna(self):
             return self.data.is_null().to_numpy(zero_copy_only=False)
 
+        def astype(self, dtype, copy=True):
+            if (
+                len(self)
+                and isinstance(dtype, np.dtype)
+                and dtype in (np.float32, np.float64)
+            ):
+                try:
+                    # Scalar conversion quiets signaling NaNs. Only use the bulk
+                    # result when all its NaNs came from Arrow nulls.
+                    with np.errstate(invalid="ignore"):
+                        result = self.to_numpy(dtype=dtype)
+                        if np.count_nonzero(np.isnan(result)) == self.data.null_count:
+                            return result
+                        del result
+                except ImportError:
+                    # pandas casts also work without the optional ml_dtypes.
+                    pass
+            return super().astype(dtype, copy=copy)
+
         def to_numpy(self, dtype=None, copy=False, na_value=no_default):
             from ml_dtypes import bfloat16
 
