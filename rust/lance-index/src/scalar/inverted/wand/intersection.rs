@@ -12,11 +12,14 @@ lance_core::dispatch! {
         {
             &[x86::INTERSECT_AVX2, INTERSECT_SCALAR]
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         {
             &[aarch64::INTERSECT_NEON, INTERSECT_SCALAR]
         }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        )))]
         {
             &[INTERSECT_SCALAR]
         }
@@ -106,7 +109,7 @@ mod x86 {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod aarch64 {
     use std::arch::aarch64::{
         vaddvq_u32, vandq_u32, vceqq_u32, vextq_u32, vld1q_u8, vld1q_u32, vorrq_u32, vqtbl1q_u8,
@@ -271,7 +274,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[test]
     fn selects_neon_kernel() {
         assert_eq!(INTERSECT.selected().name(), "intersect_neon");
