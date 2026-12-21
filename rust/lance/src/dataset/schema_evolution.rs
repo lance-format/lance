@@ -580,12 +580,16 @@ pub(super) async fn add_columns_to_fragments(
             check_names(output_schema.as_ref())?;
 
             // AllNulls is metadata-only; missing columns are synthesized as nulls at
-            // read time, so only each new top-level column needs to be nullable.
-            if let Some(field) = output_schema.fields().iter().find(|f| !f.is_nullable()) {
+            // read time. The first new node on each path must be nullable: a new
+            // nullable container masks its own subtree, while a non-nullable child
+            // under an existing container would read as unmasked null on existing rows.
+            if let Some(field_path) =
+                find_non_nullable_new_field(dataset.schema(), output_schema.as_ref())
+            {
                 return Err(Error::invalid_input_source(
                     format!(
                         "All-null columns must be nullable, but field '{}' is not.",
-                        field.name()
+                        field_path
                     )
                     .into(),
                 ));
@@ -619,6 +623,70 @@ pub(super) async fn add_columns_to_fragments(
         fragments_to_cleanup,
         preserves_nullability,
     ))
+}
+
+/// Find the first newly introduced field path in `incoming` that is not nullable.
+///
+/// The first new node on each path decides: a brand-new nullable container is
+/// synthesized as all-null on existing fragments and masks its entire subtree
+/// (such as a new nullable `Map`, `List`, or `Struct` with non-nullable inner
+/// fields), whereas a non-nullable new field beneath an existing container
+/// would read as unmasked null on existing rows that supply the container.
+fn find_non_nullable_new_field(existing: &Schema, incoming: &ArrowSchema) -> Option<String> {
+    fn check_existing_container(
+        existing_field: &Field,
+        incoming_field: &ArrowField,
+        path: &str,
+    ) -> Option<String> {
+        match (existing_field.data_type(), incoming_field.data_type()) {
+            (DataType::Struct(_), DataType::Struct(incoming_children)) => {
+                check_fields(&existing_field.children, incoming_children, path)
+            }
+            (DataType::List(_), DataType::List(incoming_item))
+            | (DataType::LargeList(_), DataType::LargeList(incoming_item))
+            | (DataType::FixedSizeList(_, _), DataType::FixedSizeList(incoming_item, _)) => {
+                // Match list elements positionally, mirroring `Field::merge`, so an
+                // incoming item named differently (e.g. "element" vs "item") cannot
+                // disguise an existing list element as a brand-new container.
+                existing_field.children.first().and_then(|existing_item| {
+                    let item_path = format!("{path}.{}", existing_item.name);
+                    check_existing_container(existing_item, incoming_item, &item_path)
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn check_fields(
+        existing_fields: &[Field],
+        incoming_fields: &[Arc<ArrowField>],
+        prefix: &str,
+    ) -> Option<String> {
+        for incoming in incoming_fields {
+            let path = if prefix.is_empty() {
+                incoming.name().clone()
+            } else {
+                format!("{prefix}.{}", incoming.name())
+            };
+            match existing_fields.iter().find(|f| f.name == *incoming.name()) {
+                Some(existing_field) => {
+                    if let Some(non_nullable) =
+                        check_existing_container(existing_field, incoming, &path)
+                    {
+                        return Some(non_nullable);
+                    }
+                }
+                None => {
+                    if !incoming.is_nullable() {
+                        return Some(path);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    check_fields(&existing.fields, incoming.fields(), "")
 }
 
 /// Whether `merged` introduces a field that data staged against `old` cannot
