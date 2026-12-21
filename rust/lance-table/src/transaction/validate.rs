@@ -409,6 +409,9 @@ pub fn validate_operation(manifest: Option<&Manifest>, operation: &Operation) ->
             // Fragments must contain all fields in the schema
             schema_fragments_valid(Some(manifest), &manifest.schema, fragments)
         }
+        Operation::Rewrite { groups, .. } => groups.iter().try_for_each(|group| {
+            schema_fragments_valid(Some(manifest), &manifest.schema, &group.new_fragments)
+        }),
         Operation::Project { schema, .. } => {
             // Recheck the actual input files after rebasing over other commits.
             validate_packed_struct_drop(manifest, schema)?;
@@ -705,8 +708,7 @@ pub fn schema_fragments_modern_valid(schema: &Schema, fragments: &[Fragment]) ->
     }
     fn missing(field: &Field, fragment: &Fragment) -> Error {
         Error::invalid_input(format!(
-            "Fragment {} does not contain non-nullable field \"{}\" (id {}); \
-             appending data that omits a non-nullable column is not allowed",
+            "Fragment {} does not contain non-nullable field \"{}\" (id {})",
             fragment.id, field.name, field.id
         ))
     }
@@ -1474,10 +1476,11 @@ mod tests {
     #[case::missing_required_parent(vec![vec![0]], false, Some("value"))]
     #[case::split_files(vec![vec![0, 2], vec![3]], true, None)]
     #[case::empty_fragment(vec![], true, Some("id"))]
-    fn test_modern_append_field_coverage(
+    fn test_modern_output_field_coverage(
         #[case] file_fields: Vec<Vec<i32>>,
         #[case] parent_nullable: bool,
         #[case] missing_field: Option<&str>,
+        #[values(false, true)] rewrite: bool,
         #[values(
             ConcreteFileVersion::V2_0,
             ConcreteFileVersion::V2_1,
@@ -1508,30 +1511,45 @@ mod tests {
                 lance_file::versions::data_file_columns(version, file_schema);
             DataFile::new("data.lance", fields, column_indices, version, None, None)
         };
-        let mut complete = Fragment::new(1);
-        complete.files.push(make_file(&schema));
-        let mut partial = Fragment::new(2);
+        let complete = |id| Fragment {
+            files: vec![make_file(&schema)],
+            ..Fragment::new(id)
+        };
+        let inputs = [complete(0), complete(1)];
+        let mut partial = Fragment::new(3);
         partial.files = file_fields
             .iter()
             .map(|fields| make_file(&schema.project_by_ids(fields, false)))
             .collect();
+        let outputs = vec![complete(2), partial];
+        let operation = if rewrite {
+            Operation::Rewrite {
+                groups: inputs
+                    .iter()
+                    .zip(outputs)
+                    .map(|(old, new)| crate::transaction::RewriteGroup {
+                        old_fragments: vec![old.clone()],
+                        new_fragments: vec![new],
+                    })
+                    .collect(),
+                rewritten_indices: vec![],
+                frag_reuse_index: None,
+            }
+        } else {
+            Operation::Append { fragments: outputs }
+        };
         let manifest = Manifest::new(
             schema,
-            Arc::new(vec![]),
+            Arc::new(inputs.into()),
             DataStorageFormat::new(version),
             HashMap::new(),
         );
-        let result = validate_operation(
-            Some(&manifest),
-            &Operation::Append {
-                fragments: vec![complete, partial],
-            },
-        );
+        let result = validate_operation(Some(&manifest), &operation);
         if let Some(missing_field) = missing_field {
             let error = result.unwrap_err();
             assert!(matches!(error, Error::InvalidInput { .. }));
             let message = error.to_string();
-            assert!(message.contains("Fragment 2"), "{message}");
+            assert!(message.contains("Fragment 3"), "{message}");
             assert!(message.contains(missing_field), "{message}");
         } else {
             result.unwrap();
