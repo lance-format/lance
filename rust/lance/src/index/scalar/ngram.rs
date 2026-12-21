@@ -75,7 +75,7 @@ pub(in crate::index) async fn merge_segments(
         frag_reuse_index
             .as_ref()
             .expect("requires_rebuild implies a fragment-reuse index")
-            .remap_fragment_bitmap(&mut fragment_bitmap)?;
+            .remap_fragment_bitmap_for_index(&mut fragment_bitmap, &segments[0].name)?;
         fragment_bitmap &= dataset.table_state.fragment_bitmap.as_ref();
         let new_uuid = Uuid::new_v4();
         let params = if let Some(details) = json_details {
