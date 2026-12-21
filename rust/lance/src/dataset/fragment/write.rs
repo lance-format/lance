@@ -192,9 +192,10 @@ mod tests {
                 "{:?}",
                 result
             );
-            let data_files = std::fs::read_dir(tmp_dir.std_path().join("data"))
-                .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
-                .unwrap_or_else(|_| Vec::new());
+            let data_files: Vec<_> = std::fs::read_dir(tmp_dir.std_path().join("data"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
             assert!(data_files.is_empty(), "{data_files:?}");
         }
 
