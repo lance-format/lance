@@ -6666,6 +6666,53 @@ async fn test_quantized_refinement_scores_selective_prefilter_shortcut_rows() {
     );
 }
 
+/// When the index covers none of the searched fragments, quantized refinement
+/// uses flat search like it does for the unindexed part of a mixed search.
+#[rstest]
+#[tokio::test]
+async fn test_quantized_refinement_searches_only_unindexed_fragments(
+    #[values(RefinementIndex::Rq(4), RefinementIndex::Sq, RefinementIndex::HnswSq)]
+    index: RefinementIndex,
+    #[values(false, true)] delete_indexed_rows: bool,
+    #[values(None, Some(2))] refine_factor: Option<u32>,
+) {
+    let mut test_ds = TestVectorDataset::new(LanceFileVersion::Stable, false)
+        .await
+        .unwrap();
+    index.build(&mut test_ds.dataset).await;
+    let indexed_fragments = test_ds.dataset.fragments().len();
+    test_ds.append_new_data().await.unwrap();
+    let appended = test_ds.dataset.fragments()[indexed_fragments..].to_vec();
+    if delete_indexed_rows {
+        test_ds.dataset.delete("i < 400").await.unwrap();
+        assert_eq!(test_ds.dataset.fragments().as_slice(), appended);
+    }
+
+    let query = Float32Array::from_iter_values((0..32).map(|value| value as f32));
+    let search = async |use_index: bool| {
+        let mut scan = test_ds.dataset.scan();
+        scan.nearest("vec", &query, 5)
+            .unwrap()
+            .use_index(use_index)
+            .with_row_id()
+            .project(&["i"])
+            .unwrap();
+        if use_index {
+            scan.quantized_refine(4);
+        }
+        if let Some(factor) = refine_factor {
+            scan.refine(factor);
+        }
+        if !delete_indexed_rows {
+            scan.with_fragments(appended.clone());
+        }
+        scan.try_into_batch().await.unwrap()
+    };
+    let expected = search(false).await;
+    assert_eq!(expected.num_rows(), 5);
+    assert_eq!(search(true).await, expected);
+}
+
 #[tokio::test]
 async fn sq_hnsw_quantized_refinement_reuses_distances() {
     let path = TempStrDir::default();
