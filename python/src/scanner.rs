@@ -18,18 +18,22 @@
 //! Python scanner configuration and search filter bindings.
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use arrow::compute::take;
 use arrow::ffi_stream::ArrowArrayStreamReader;
 use arrow::pyarrow::*;
 use arrow_array::cast::AsArray;
-use arrow_array::{RecordBatch, RecordBatchReader, StructArray, UInt64Array, make_array};
+use arrow_array::{
+    RecordBatch, RecordBatchIterator, RecordBatchReader, StructArray, UInt64Array, make_array,
+};
 use arrow_data::ArrayData;
 use arrow_schema::ArrowError;
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use lance::dataset::scanner::{
-    AggregateSplitPlan, ColumnOrdering, ExecutionSummaryCounts, FragmentSlice, QueryFilter,
+    AggregateSplitPlan, ColumnOrdering, ExecutionSummaryCounts, FragmentSlice,
+    MetadataExecutionError, MetadataRequest, PageRequest, PaginationError, QueryFilter,
     RowAddrTreeMap, SplitOptions,
 };
 use lance_arrow::RecordBatchExt;
@@ -45,7 +49,7 @@ use lance_index::vector::{
 };
 use lance_io::stream::reader_to_stream;
 use lance_linalg::distance::MetricType;
-use pyo3::exceptions::{PyKeyError, PyValueError};
+use pyo3::exceptions::{PyKeyError, PyNotImplementedError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pyclass;
 use pyo3::types::{PyBytes, PyDict};
@@ -62,6 +66,8 @@ use crate::schema::logical_arrow_schema;
 use crate::utils::PyLance;
 
 import_exception!(pyarrow, ArrowInvalid);
+
+type PyBatchReader = PyArrowType<Box<dyn RecordBatchReader + Send>>;
 
 pub(crate) fn fragment_slices(slices: Vec<(u32, u64, u64)>) -> Vec<FragmentSlice> {
     slices
@@ -360,6 +366,46 @@ impl Scanner {
             })?
             .infer_error()?;
         Ok(PyArrowType(Box::new(reader)))
+    }
+
+    #[pyo3(signature = (page_size, page_token=None))]
+    fn _read_page(
+        &self,
+        py: Python<'_>,
+        page_size: usize,
+        page_token: Option<String>,
+    ) -> PyResult<(PyBatchReader, Option<String>)> {
+        let page_size = NonZeroUsize::new(page_size)
+            .ok_or_else(|| PyValueError::new_err("page_size must be positive"))?;
+        let mut request = PageRequest::new(page_size);
+        if let Some(token) = page_token {
+            request = request.with_page_token(token);
+        }
+        let mut scanner = self.scanner.as_ref().clone();
+        scanner.paginate(request);
+
+        let (schema, batches, token) = rt().spawn(Some(py), async move {
+            let mut result = scanner
+                .try_into_stream_with_metadata(MetadataRequest::new())
+                .await
+                .or_else(|error| match error {
+                    MetadataExecutionError::Execution(error) => Err(error).infer_error(),
+                    MetadataExecutionError::Pagination(PaginationError::Unsupported { .. }) => {
+                        Err(PyNotImplementedError::new_err(error.to_string()))
+                    }
+                    _ => Err(PyValueError::new_err(error.to_string())),
+                })?;
+            let schema = result.schema();
+            let batches: Vec<RecordBatch> = result.by_ref().try_collect().await.infer_error()?;
+            let token = result
+                .metadata()
+                .map_err(|error| PyRuntimeError::new_err(error.to_string()))?
+                .next_page_token
+                .clone();
+            Ok::<_, PyErr>((schema, batches, token))
+        })??;
+        let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+        Ok((PyArrowType(Box::new(reader)), token))
     }
 
     #[pyo3(signature = (output_limit=None))]

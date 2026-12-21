@@ -29,7 +29,6 @@ use lance::dataset::mem_wal::{
     evaluate_sharding_spec,
 };
 use lance::dataset::scanner::DatasetRecordBatchStream;
-use lance_arrow::deepcopy::deep_copy_batch;
 use lance_index::mem_wal::{
     CompactedSsTable as LanceCompactedSsTable, ShardingField, ShardingSpec,
 };
@@ -328,13 +327,8 @@ impl PyShardWriter {
             let Some(batch) = reader.next() else {
                 break;
             };
-            // FFI buffer lengths cannot reveal opaque owners such as NumPy
-            // allocations. Copy every buffer, including nulls and dictionary
-            // children, so buffered batches cannot retain those foreign owners.
-            let batch = deep_copy_batch(&batch?)
-                .map_err(|e| PyIOError::new_err(format!("Failed to copy batch: {e}")))?;
             buffer
-                .push(batch)
+                .push_copy(&batch?)
                 .map_err(|e| PyIOError::new_err(e.to_string()))?;
         }
         py.check_signals()?;

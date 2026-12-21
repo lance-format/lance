@@ -1218,7 +1218,7 @@ impl BlobPreprocessor {
 
     pub(crate) fn take_ref_summary(
         &mut self,
-    ) -> Option<lance_file::blob_ref_summary::ManagedBlobRefSummary> {
+    ) -> Option<lance_file::blob_ref_summary::FieldIdBlobRefSummary> {
         self.summary.take().map(RefSummaryBuilder::finish)
     }
 
@@ -2214,7 +2214,7 @@ mod tests {
         let output = preprocessor.preprocess_batch(&batch).await?;
         preprocessor.finish().await?;
         let summary = preprocessor.take_ref_summary().unwrap();
-        let objects = &summary[&schema.fields[0].id];
+        let objects = summary.get(schema.fields[0].id).unwrap();
         assert_eq!(objects.len(), 1);
         let (object, extent) = objects.first_key_value().unwrap();
         let uris = output["blob"]

@@ -996,13 +996,22 @@ impl Operation {
             .any(|entry| left_keys.contains(entry.key.as_str()))
     }
 
-    /// Check whether another operation upserts a key that is referenced by another operation
+    /// Check whether two named operations have conflicting dataset config writes.
     pub fn upsert_key_conflict(&self, other: &Self) -> bool {
         let self_upsert_keys = self.get_upsert_config_keys();
         let other_upsert_keys = other.get_upsert_config_keys();
 
         let self_delete_keys = self.get_delete_config_keys();
         let other_delete_keys = other.get_delete_config_keys();
+
+        // A replacement also removes keys that are absent from its entries.
+        let replaces = |operation: &Self| matches!(operation, Self::UpdateConfig { config_updates: Some(map), .. } if map.replace);
+        match (replaces(self), replaces(other)) {
+            (true, true) => return true,
+            (true, false) => return !other_upsert_keys.is_empty() || !other_delete_keys.is_empty(),
+            (false, true) => return !self_upsert_keys.is_empty() || !self_delete_keys.is_empty(),
+            (false, false) => {}
+        }
 
         self_upsert_keys
             .iter()

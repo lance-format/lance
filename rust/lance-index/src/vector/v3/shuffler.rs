@@ -28,12 +28,16 @@ use lance_io::{
     ReadBatchParams,
     object_store::ObjectStore,
     scheduler::{ScanScheduler, SchedulerConfig},
+    spill::SpillStore,
     stream::{RecordBatchStream, RecordBatchStreamAdapter},
     utils::CachedFileSize,
 };
 use object_store::path::Path;
 
 use crate::vector::{LOSS_METADATA_KEY, PART_ID_COLUMN};
+
+mod files;
+use files::{ShuffleFile, ShuffleFiles};
 
 /// Target decoded size for a contiguous shuffle partition window.
 pub const DEFAULT_PARTITION_WINDOW_BYTES: usize = 128 * 1024 * 1024;
@@ -195,6 +199,26 @@ pub trait Shuffler: Send + Sync {
         &self,
         data: Box<dyn RecordBatchStream + Unpin + 'static>,
     ) -> Result<Box<dyn ShuffleReader>>;
+
+    /// Use the session's scratch storage for shuffle files when available.
+    /// Shufflers that manage their own storage keep using [`Self::shuffle`].
+    ///
+    /// ```
+    /// # use lance_index::vector::v3::shuffler::Shuffler;
+    /// # use lance_io::{spill::LocalSpillStore, stream::RecordBatchStream};
+    /// # async fn example(shuffler: &dyn Shuffler, data: Box<dyn RecordBatchStream + Unpin>) -> lance_core::Result<()> {
+    /// let store = LocalSpillStore::with_cap(1 << 30)?;
+    /// let reader = shuffler.shuffle_with_spill_store(data, Some(&store)).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    async fn shuffle_with_spill_store(
+        &self,
+        data: Box<dyn RecordBatchStream + Unpin + 'static>,
+        _store: Option<&dyn SpillStore>,
+    ) -> Result<Box<dyn ShuffleReader>> {
+        self.shuffle(data).await
+    }
 }
 
 /// Where a shuffler writes its partition files, and who removes them afterwards.
@@ -861,6 +885,14 @@ impl Shuffler for TwoFileShuffler {
         &self,
         data: Box<dyn RecordBatchStream + Unpin + 'static>,
     ) -> Result<Box<dyn ShuffleReader>> {
+        self.shuffle_with_spill_store(data, None).await
+    }
+
+    async fn shuffle_with_spill_store(
+        &self,
+        data: Box<dyn RecordBatchStream + Unpin + 'static>,
+        spill_store: Option<&dyn SpillStore>,
+    ) -> Result<Box<dyn ShuffleReader>> {
         let max_preloaded_offsets_bytes =
             parse_max_preloaded_offsets_bytes(std::env::var(MAX_PRELOADED_OFFSETS_BYTES_ENV))?;
         let num_partitions = self.num_partitions;
@@ -869,10 +901,10 @@ impl Shuffler for TwoFileShuffler {
         let offsets_schema = OFFSETS_SCHEMA.clone();
         let batch_size_bytes = self.batch_size_bytes;
 
-        // Create data file writer
-        let data_path = self.output_dir.clone().join("shuffle_data.lance");
+        // Page metadata still uses the file writer's local sidecars.
+        let mut files = ShuffleFiles::from(self.output_dir.clone());
         let spill_path = self.output_dir.clone().join("shuffle_data.spill");
-        let writer = self.object_store.create(&data_path).await?;
+        let writer = files.data.create(&self.object_store, spill_store).await?;
         let mut file_writer = versions::v2_1::create_writer(
             writer,
             lance_core::datatypes::Schema::try_from(&schema)?,
@@ -880,10 +912,11 @@ impl Shuffler for TwoFileShuffler {
         )?
         .with_page_metadata_spill(self.object_store.clone(), spill_path);
 
-        // Create offsets file writer
-        let offsets_path = self.output_dir.clone().join("shuffle_offsets.lance");
         let spill_path = self.output_dir.clone().join("shuffle_offsets.spill");
-        let writer = self.object_store.create(&offsets_path).await?;
+        let writer = files
+            .offsets
+            .create(&self.object_store, spill_store)
+            .await?;
         let mut offsets_writer = versions::v2_1::create_writer(
             writer,
             lance_core::datatypes::Schema::try_from(offsets_schema.as_ref())?,
@@ -966,7 +999,7 @@ impl Shuffler for TwoFileShuffler {
 
         TwoFileShuffleReader::try_new_with_preload_limit(
             self.object_store.clone(),
-            self.output_dir.clone(),
+            files,
             num_partitions,
             num_batches,
             partition_counts,
@@ -1155,7 +1188,7 @@ impl TwoFileShuffleReader {
     #[allow(clippy::too_many_arguments)]
     async fn try_new_with_preload_limit(
         object_store: Arc<ObjectStore>,
-        output_dir: Path,
+        files: impl Into<ShuffleFiles>,
         num_partitions: usize,
         num_batches: u64,
         partition_counts: Vec<u64>,
@@ -1171,17 +1204,8 @@ impl TwoFileShuffleReader {
         let scheduler_config = SchedulerConfig::max_bandwidth(&object_store);
         let scheduler = ScanScheduler::new(object_store, scheduler_config);
 
-        let data_path = output_dir.clone().join("shuffle_data.lance");
-        let file_reader = FileReader::try_open(
-            scheduler
-                .open_file(&data_path, &CachedFileSize::unknown())
-                .await?,
-            None,
-            Arc::<DecoderPlugins>::default(),
-            &LanceCache::no_cache(),
-            FileReaderOptions::default(),
-        )
-        .await?;
+        let files = files.into();
+        let file_reader = files.data.open(&scheduler).await?;
 
         if partition_counts.len() != num_partitions {
             return Err(Error::invalid_input(format!(
@@ -1203,7 +1227,6 @@ impl TwoFileShuffleReader {
                 num_batches, num_partitions
             ))
         })?;
-        let offsets_path = output_dir.clone().join("shuffle_offsets.lance");
         let offsets = match offset_source {
             OffsetPreloadSource::Writer(written_offsets) => {
                 if written_offsets.len() != expected_offsets {
@@ -1220,7 +1243,7 @@ impl TwoFileShuffleReader {
                     num_partitions,
                     file_reader.num_rows(),
                     &partition_counts,
-                    &offsets_path,
+                    &files.offsets.path,
                 );
                 validator.push(&written_offsets)?;
                 validator.finish()?;
@@ -1239,7 +1262,7 @@ impl TwoFileShuffleReader {
                     drop(written_offsets);
                     load_shuffle_offsets_from_file(
                         &scheduler,
-                        &offsets_path,
+                        &files.offsets,
                         expected_offsets,
                         num_batches,
                         num_partitions,
@@ -1256,7 +1279,7 @@ impl TwoFileShuffleReader {
                 // from logical length and retry a full preload.
                 load_shuffle_offsets_from_file(
                     &scheduler,
-                    &offsets_path,
+                    &files.offsets,
                     expected_offsets,
                     num_batches,
                     num_partitions,
@@ -1272,7 +1295,7 @@ impl TwoFileShuffleReader {
                     should_preload_offsets(expected_offsets, max_preloaded_offsets_bytes)?;
                 load_shuffle_offsets_from_file(
                     &scheduler,
-                    &offsets_path,
+                    &files.offsets,
                     expected_offsets,
                     num_batches,
                     num_partitions,
@@ -1542,21 +1565,13 @@ impl BoundedWrittenOffsets {
 
 async fn open_shuffle_offsets_reader(
     scheduler: &Arc<ScanScheduler>,
-    offsets_path: &Path,
+    file: &ShuffleFile,
     expected_offsets: usize,
     num_batches: usize,
     num_partitions: usize,
 ) -> Result<FileReader> {
-    let offsets_reader = FileReader::try_open(
-        scheduler
-            .open_file(offsets_path, &CachedFileSize::unknown())
-            .await?,
-        None,
-        Arc::<DecoderPlugins>::default(),
-        &LanceCache::no_cache(),
-        FileReaderOptions::default(),
-    )
-    .await?;
+    let offsets_reader = file.open(scheduler).await?;
+    let offsets_path = &file.path;
     let expected_offsets_u64 = u64::try_from(expected_offsets).map_err(|_| {
         Error::invalid_input(format!(
             "expected offset count {} cannot be represented as u64",
@@ -1598,7 +1613,7 @@ async fn open_shuffle_offsets_reader(
 #[allow(clippy::too_many_arguments)]
 async fn load_shuffle_offsets_from_file(
     scheduler: &Arc<ScanScheduler>,
-    offsets_path: &Path,
+    file: &ShuffleFile,
     expected_offsets: usize,
     num_batches: usize,
     num_partitions: usize,
@@ -1607,9 +1622,10 @@ async fn load_shuffle_offsets_from_file(
     preload: bool,
     max_preloaded_offsets_bytes: usize,
 ) -> Result<ShuffleOffsets> {
+    let offsets_path = &file.path;
     let offsets_reader = open_shuffle_offsets_reader(
         scheduler,
-        offsets_path,
+        file,
         expected_offsets,
         num_batches,
         num_partitions,
@@ -2248,6 +2264,7 @@ mod tests {
     use futures::stream;
     use lance_arrow::RecordBatchExt;
     use lance_core::utils::tempfile::TempStrDir;
+    use lance_io::spill::LocalSpillStore;
     use lance_io::stream::RecordBatchStreamAdapter;
     use rstest::rstest;
 
@@ -2851,6 +2868,7 @@ mod tests {
     async fn test_shuffle_offset_preload_environment(
         #[case] limit: usize,
         #[case] window_end: usize,
+        #[values(false, true)] use_spill: bool,
     ) {
         const CHILD_ENV: &str = "LANCE_TEST_SHUFFLE_OFFSET_PRELOAD_CHILD";
         if std::env::var_os(CHILD_ENV).is_none() {
@@ -2875,14 +2893,22 @@ mod tests {
         }
         let dir = TempStrDir::default();
         let output_dir = Path::from(dir.as_ref());
-        let reader = TwoFileShuffler::new(output_dir.clone(), 3)
-            .with_batch_size_bytes(1)
-            .shuffle(batches_to_stream(vec![
-                make_batch(&[0, 1], &[10, 20], None),
-                make_batch(&[1, 2], &[30, 40], None),
-            ]))
-            .await
-            .unwrap();
+        let shuffler = TwoFileShuffler::new(output_dir.clone(), 3).with_batch_size_bytes(1);
+        let data = batches_to_stream(vec![
+            make_batch(&[0, 1], &[10, 20], None),
+            make_batch(&[1, 2], &[30, 40], None),
+        ]);
+        let reader = if use_spill {
+            let store = LocalSpillStore::new().unwrap();
+            let reader = shuffler
+                .shuffle_with_spill_store(data, Some(&store))
+                .await
+                .unwrap();
+            assert_eq!(store.metrics().snapshot().files_created, 2);
+            reader
+        } else {
+            shuffler.shuffle(data).await.unwrap()
+        };
 
         assert_eq!(reader.partition_size(0).unwrap(), 1);
         assert_eq!(reader.partition_size(1).unwrap(), 2);
@@ -2896,6 +2922,10 @@ mod tests {
             .unwrap();
         assert_eq!(window.partition_range, 0..window_end);
 
+        // Only the path-backed shuffle can be reopened by directory.
+        if use_spill {
+            return;
+        }
         let reopened = TwoFileShuffleReader::try_new(
             Arc::new(ObjectStore::local()),
             output_dir,

@@ -75,6 +75,8 @@ impl StructuralSchedulingJob for StructuralPrimitiveFieldSchedulingJob<'_> {
         // Only struct schedulers push child indices, including the synthetic root.
         let page_context = super::PageSchedulingContext {
             struct_depth: cur_path.len().saturating_sub(1),
+            fsl_depth: context.fsl_depth(),
+            row_group_size: context.row_group_size(),
             tile_fill_budget: Some(&self.tile_fill_budget),
         };
 

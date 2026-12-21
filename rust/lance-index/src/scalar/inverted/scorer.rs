@@ -13,18 +13,21 @@ pub trait Scorer: Send + Sync {
     fn doc_weight(&self, freq: u32, doc_tokens: u32) -> f32;
 
     /// Finite upper bound for every non-negative value returned by
-    /// [`Self::doc_weight`]. Returning `None` disables score-independent
-    /// pruning where the posting format has no stored impact bounds.
+    /// [`Self::doc_weight`]. Used for postings without impact data and as
+    /// the default for [`Self::impact_doc_weight_upper_bound`]. Return `None`
+    /// if the scorer cannot provide a finite bound.
     fn doc_weight_upper_bound(&self) -> Option<f32> {
         None
     }
 
-    /// Upper bound for a posting with frequency at most `max_freq` and length
-    /// at least `min_doc_tokens`. The default is for scorers whose evaluated
-    /// weights are non-decreasing in frequency and non-increasing in length.
-    /// Other scorers can supply their own bound or return `f32::INFINITY`.
-    fn impact_doc_weight_upper_bound(&self, max_freq: u32, min_doc_tokens: u32) -> f32 {
-        self.doc_weight(max_freq, min_doc_tokens)
+    /// Bound all evaluated weights for frequencies up to `max_freq` and
+    /// document lengths of at least `min_doc_tokens`. The default uses
+    /// [`Self::doc_weight_upper_bound`] or disables impact pruning.
+    /// Override this method for tighter bounds. Evaluating `doc_weight` at
+    /// the corner is safe only if the actual floating-point weights never
+    /// decrease with frequency or increase with document length.
+    fn impact_doc_weight_upper_bound(&self, _max_freq: u32, _min_doc_tokens: u32) -> f32 {
+        finite_doc_weight_upper_bound(self).unwrap_or(f32::INFINITY)
     }
 
     /// Stable identity for the corpus-level inputs used by [`Self::doc_weight`].
@@ -46,6 +49,13 @@ pub trait Scorer: Send + Sync {
         let _ = doc_tokens;
         None
     }
+}
+
+#[inline]
+pub(super) fn finite_doc_weight_upper_bound<S: Scorer + ?Sized>(scorer: &S) -> Option<f32> {
+    scorer
+        .doc_weight_upper_bound()
+        .filter(|&bound| bound.is_finite() && bound >= 0.0)
 }
 
 impl<T: Scorer + ?Sized> Scorer for Arc<T> {
@@ -79,7 +89,13 @@ impl<T: Scorer + ?Sized> Scorer for Arc<T> {
 /// doc-length addend (from [`Scorer::doc_norm`] or a per-norm-code cache).
 #[inline]
 pub(super) fn bm25_doc_weight_with_norm(freq: u32, doc_norm: f32) -> f32 {
-    let freq = freq as f32;
+    bm25_tf_factor(freq as f32, doc_norm)
+}
+
+/// Flat search uses u64 counts and combined fields can have fractional counts.
+/// Keep both on the same f32 evaluation path as indexed BM25.
+#[inline]
+pub(super) fn bm25_tf_factor(freq: f32, doc_norm: f32) -> f32 {
     (K1 + 1.0) * freq / (freq + doc_norm)
 }
 
@@ -94,15 +110,14 @@ pub const B: f32 = 0.75;
 pub(super) const BM25_DOC_WEIGHT_UPPER_BOUND: f32 = f32::from_bits((K1 + 1.0).to_bits() + 2);
 
 #[inline]
-fn bm25_doc_norm(doc_tokens: u32, avg_doc_length: f32) -> f32 {
-    let doc_tokens = doc_tokens as f32;
+pub(super) fn bm25_length_norm(doc_tokens: f32, avg_doc_length: f32) -> f32 {
     K1 * (1.0 - B + B * doc_tokens / avg_doc_length)
 }
 
 /// Bound the existing f32 evaluation for all lower frequencies and greater
-/// norms. For a positive average length each operation in bm25_doc_norm is
+/// norms. For a positive average length each operation in bm25_length_norm is
 /// monotone in length, so its rounded output at the shortest length suffices.
-fn bm25_impact_doc_weight_upper_bound(max_freq: u32, min_doc_norm: f32) -> f32 {
+pub(super) fn bm25_impact_doc_weight_upper_bound(max_freq: u32, min_doc_norm: f32) -> f32 {
     if !min_doc_norm.is_finite() || min_doc_norm <= 0.0 {
         return f32::INFINITY;
     }
@@ -197,12 +212,12 @@ impl Scorer for MemBM25Scorer {
     }
 
     fn doc_weight(&self, freq: u32, doc_tokens: u32) -> f32 {
-        let doc_norm = bm25_doc_norm(doc_tokens, self.avg_doc_length());
+        let doc_norm = bm25_length_norm(doc_tokens as f32, self.avg_doc_length());
         bm25_doc_weight_with_norm(freq, doc_norm)
     }
 
     fn doc_norm(&self, doc_tokens: u32) -> Option<f32> {
-        Some(bm25_doc_norm(doc_tokens, self.avg_doc_length()))
+        Some(bm25_length_norm(doc_tokens as f32, self.avg_doc_length()))
     }
 
     fn doc_weight_upper_bound(&self) -> Option<f32> {
@@ -212,7 +227,7 @@ impl Scorer for MemBM25Scorer {
     fn impact_doc_weight_upper_bound(&self, max_freq: u32, min_doc_tokens: u32) -> f32 {
         bm25_impact_doc_weight_upper_bound(
             max_freq,
-            bm25_doc_norm(min_doc_tokens, self.avg_doc_length()),
+            bm25_length_norm(min_doc_tokens as f32, self.avg_doc_length()),
         )
     }
 
@@ -274,12 +289,12 @@ impl Scorer for IndexBM25Scorer<'_> {
     }
 
     fn doc_weight(&self, freq: u32, doc_tokens: u32) -> f32 {
-        let doc_norm = bm25_doc_norm(doc_tokens, self.avg_doc_length);
+        let doc_norm = bm25_length_norm(doc_tokens as f32, self.avg_doc_length);
         bm25_doc_weight_with_norm(freq, doc_norm)
     }
 
     fn doc_norm(&self, doc_tokens: u32) -> Option<f32> {
-        Some(bm25_doc_norm(doc_tokens, self.avg_doc_length))
+        Some(bm25_length_norm(doc_tokens as f32, self.avg_doc_length))
     }
 
     fn doc_weight_upper_bound(&self) -> Option<f32> {
@@ -289,7 +304,7 @@ impl Scorer for IndexBM25Scorer<'_> {
     fn impact_doc_weight_upper_bound(&self, max_freq: u32, min_doc_tokens: u32) -> f32 {
         bm25_impact_doc_weight_upper_bound(
             max_freq,
-            bm25_doc_norm(min_doc_tokens, self.avg_doc_length),
+            bm25_length_norm(min_doc_tokens as f32, self.avg_doc_length),
         )
     }
 
@@ -393,11 +408,16 @@ impl CombinedFieldsBM25Scorer {
     /// clamp makes the ceiling hold by construction rather than by trusting the
     /// query-level validation of the boosts.
     pub fn doc_weight(&self, tf_prime: f32, dl_prime: f32) -> f32 {
-        if self.avg_doc_length <= 0.0 {
+        Self::doc_weight_at_average(self.avg_doc_length, tf_prime, dl_prime)
+    }
+
+    #[inline]
+    pub(super) fn doc_weight_at_average(average: f32, tf_prime: f32, dl_prime: f32) -> f32 {
+        if average <= 0.0 {
             return 0.0;
         }
-        let doc_norm = K1 * (1.0 - B + B * dl_prime / self.avg_doc_length);
-        let weight = (K1 + 1.0) * tf_prime / (tf_prime + doc_norm);
+        let doc_norm = bm25_length_norm(dl_prime, average);
+        let weight = bm25_tf_factor(tf_prime, doc_norm);
         if weight.is_nan() {
             // `Inf / Inf`, or a `NaN` that came in through `tf'` / `dl'` /
             // `avgdl'`. There is no meaningful weight to report, and `clamp`

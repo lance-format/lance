@@ -3,6 +3,12 @@
 
 //! First-order differential coding along a tensor axis, with bounded per-page selection.
 
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+))]
+mod aarch64;
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
 
@@ -121,6 +127,22 @@ impl AxisLayout {
     }
 
     fn transform_values<const DECODE: bool>(self, bytes: &mut [u8]) {
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        ))]
+        if self.axis_length * self.inner_stride * self.element_bytes >= 16 {
+            let stride_bytes = self.inner_stride * self.element_bytes;
+            let span_bytes = self.axis_length * stride_bytes;
+            // SAFETY: Little-endian aarch64 provides NEON. Layout validation
+            // and the caller's buffer check guarantee complete, element-aligned
+            // spans.
+            unsafe {
+                aarch64::transform::<DECODE>(bytes, span_bytes, stride_bytes, self.element_bytes);
+            }
+            return;
+        }
         #[cfg(target_arch = "x86_64")]
         if self.axis_length * self.inner_stride * self.element_bytes >= 16
             && std::is_x86_feature_detected!("avx2")
@@ -796,12 +818,29 @@ mod tests {
         assert_eq!(data.data.as_ref(), input);
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        )
+    ))]
     #[rstest::rstest]
     fn simd_matches_scalar_at_boundaries(
         #[values(1, 2, 4, 8)] element_bytes: usize,
-        #[values(1, 2, 3, 5, 7, 8, 15, 16, 17, 31, 32, 33)] inner_stride: usize,
+        #[values(1, 2, 3, 5, 7, 8, 15, 16, 17, 24, 31, 32, 33)] inner_stride: usize,
     ) {
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon"
+        ))]
+        use super::aarch64 as simd;
+        #[cfg(target_arch = "x86_64")]
+        use super::x86_64 as simd;
+
+        #[cfg(target_arch = "x86_64")]
         if !std::is_x86_feature_detected!("avx2") {
             return;
         }
@@ -823,10 +862,11 @@ mod tests {
                 let end = offset + input.len();
                 let mut actual = vec![0xa7; end + 32];
                 actual[offset..end].copy_from_slice(&input);
-                // SAFETY: AVX2 is checked above and the generated buffer/layout
-                // satisfy the complete-span contract, including short spans.
+                // SAFETY: The target SIMD feature is available and the generated
+                // buffer/layout satisfy the complete-span contract, including
+                // short spans.
                 unsafe {
-                    x86_64::transform::<false>(
+                    simd::transform::<false>(
                         &mut actual[offset..end],
                         span_bytes,
                         inner_stride * element_bytes,
@@ -837,7 +877,7 @@ mod tests {
                 // Decode independently generated scalar bytes with SIMD.
                 // SAFETY: the same buffer and layout as the encode call above.
                 unsafe {
-                    x86_64::transform::<true>(
+                    simd::transform::<true>(
                         &mut actual[offset..end],
                         span_bytes,
                         inner_stride * element_bytes,
@@ -847,6 +887,69 @@ mod tests {
                 assert_eq!(&actual[offset..end], input);
                 assert!(actual[..offset].iter().all(|b| *b == 0xa7));
                 assert!(actual[end..].iter().all(|b| *b == 0xa7));
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    #[test]
+    fn neon_handles_empty_and_wrapping_boundaries() {
+        let mut empty = Vec::new();
+        // SAFETY: Empty buffer contains zero complete spans.
+        unsafe {
+            aarch64::transform::<false>(&mut empty, 16, 16, 1);
+            aarch64::transform::<true>(&mut empty, 16, 16, 1);
+        }
+        assert!(empty.is_empty());
+
+        for element_bytes in [1usize, 2, 4, 8] {
+            for stride_elems in [1usize, 3, 16 / element_bytes, 24 / element_bytes + 1] {
+                let stride_bytes = stride_elems * element_bytes;
+                let span_bytes = 5 * stride_bytes;
+                let layout = AxisLayout {
+                    axis_length: 5,
+                    inner_stride: stride_elems,
+                    elements: 5 * stride_elems,
+                    element_bytes,
+                };
+                // Alternate 0x00 and 0xff by axis step so every element differs
+                // from its predecessor, exercising wrapping underflow/overflow
+                // across all element widths and strides.
+                let mut input = vec![0u8; span_bytes];
+                for (i, byte) in input.iter_mut().enumerate() {
+                    *byte = if (i / stride_bytes) % 2 == 0 {
+                        0x00
+                    } else {
+                        0xff
+                    };
+                }
+                let mut expected_enc = input.clone();
+                layout.transform_scalar::<false>(&mut expected_enc);
+                let mut actual = input.clone();
+                // SAFETY: Layout and buffer contain one complete aligned span.
+                unsafe {
+                    aarch64::transform::<false>(
+                        &mut actual,
+                        span_bytes,
+                        stride_bytes,
+                        element_bytes,
+                    );
+                }
+                assert_eq!(actual, expected_enc);
+                // SAFETY: Same buffer and layout as encode.
+                unsafe {
+                    aarch64::transform::<true>(
+                        &mut actual,
+                        span_bytes,
+                        stride_bytes,
+                        element_bytes,
+                    );
+                }
+                assert_eq!(actual, input);
             }
         }
     }

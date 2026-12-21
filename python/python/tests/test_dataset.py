@@ -1605,6 +1605,42 @@ def test_has_stable_row_ids_property(tmp_path: Path, enable_stable_row_ids: bool
     assert ds.has_stable_row_ids is enable_stable_row_ids
 
 
+def test_manifest_info(tmp_path: Path):
+    # Bit 12 is FLAG_FRAGMENT_TREE. An ordinary table leaves it unset.
+    fragment_tree_flag = 1 << 12
+    ds = lance.write_dataset(pa.table({"a": [1, 2, 3]}), tmp_path)
+    info = ds.manifest_info()
+
+    assert isinstance(info, lance.ManifestInfo)
+    writer = info.writer_version
+    assert isinstance(writer, lance.ManifestWriterVersion)
+    assert writer.library == "lance"
+    assert writer.version
+    assert writer.prerelease is None or isinstance(writer.prerelease, str)
+    assert writer.build_metadata is None or isinstance(writer.build_metadata, str)
+    assert isinstance(info.reader_feature_flags, int)
+    assert isinstance(info.writer_feature_flags, int)
+    assert info.reader_feature_flags >= 0
+    assert info.writer_feature_flags >= 0
+    assert info.reader_feature_flags & fragment_tree_flag == 0
+    assert info.max_fragment_id == 0
+    # Stable row ids are off, so the row-id high-water mark stays at zero.
+    assert info.next_row_id == 0
+    assert info.index_section is None
+    assert info.uses_fragment_tree is False
+
+    ds.create_scalar_index("a", "BTREE")
+    indexed = lance.dataset(tmp_path).manifest_info()
+    # The index section is the first protobuf in the manifest file, so its
+    # position can be zero. Presence is the signal that an index exists.
+    assert isinstance(indexed.index_section, int)
+    assert indexed.uses_fragment_tree is False
+    assert indexed.writer_version is not None
+    assert indexed.writer_version.library == "lance"
+    assert indexed.max_fragment_id == 0
+    assert indexed.next_row_id == 0
+
+
 def test_migrate_to_stable_row_ids(tmp_path: Path):
     ds = lance.write_dataset(pa.table({"a": range(6)}), tmp_path, max_rows_per_file=3)
     assert not ds.has_stable_row_ids
@@ -6401,6 +6437,27 @@ def _substrait_aggregate(table, sql):
     return Plan.from_json(json.dumps(plan)).encode()
 
 
+@pytest.mark.parametrize("saved_max", [False, True])
+def test_to_batches_forwards_substrait_aggregate(tmp_path, saved_max):
+    data = pa.table({"x": [4, 5, 6]})
+    ds = lance.write_dataset(data, tmp_path, max_rows_per_file=2)
+    total = _substrait_aggregate(data, "SELECT sum(x) AS value FROM source")
+    if saved_max:
+        maximum = _substrait_aggregate(data, "SELECT max(x) AS value FROM source")
+        ds = lance.dataset(
+            ds.uri, default_scan_options={"substrait_aggregate": maximum}
+        )
+        assert pa.Table.from_batches(ds.to_batches()).to_pylist() == [{"value": 6}]
+    else:
+        assert pa.Table.from_batches(ds.to_batches()).equals(data)
+
+    expected = ds.scanner(substrait_aggregate=total).to_table()
+    assert expected.to_pylist() == [{"value": 15}]
+    assert pa.Table.from_batches(ds.to_batches(substrait_aggregate=total)).equals(
+        expected
+    )
+
+
 @pytest.fixture
 def aggregate_split_data(tmp_path):
     data = pa.table(
@@ -6793,6 +6850,65 @@ def test_merge_data(tmp_path: Path):
     # Verify we can also load from fresh instance
     dataset = lance.dataset(tmp_path / "dataset")
     assert dataset.to_table() == expected
+
+
+@pytest.mark.parametrize("right_on", [None, "source_id"])
+def test_merge_ignore_overlapping_columns(tmp_path: Path, right_on):
+    left = pa.table(
+        {"id": [1, 2, 3, 4], "status": ["a", "b", None, "d"], "source_id": range(4)}
+    )
+    ds = lance.write_dataset(left, tmp_path, max_rows_per_file=2)
+    score = pa.field("score", pa.int64(), metadata={b"unit": b"points"})
+    right = pa.table(
+        {"status": [10, 20], right_on or "id": [3, 1], "tag": ["c", "a"]}
+    ).add_column(1, score, pa.array([30, 10]))
+    with pytest.raises(OSError, match="Column status exists in both sides"):
+        ds.merge(right, "id", right_on=right_on)
+    assert ds.version == 1
+
+    ds.merge(
+        right.to_reader(max_chunksize=1),
+        "id",
+        right_on=right_on,
+        ignore_overlapping_columns=True,
+        commit_message="Add scores",
+    )
+    reopened = lance.dataset(tmp_path)
+    expected = left.append_column(score, pa.array([10, None, 30, None]))
+    expected = expected.append_column("tag", pa.array(["a", None, "c", None]))
+    assert reopened.to_table().equals(expected, check_metadata=True)
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Add scores"
+    }
+
+
+@pytest.mark.parametrize(
+    "columns, message",
+    [
+        ({"status": [0], "id": [1]}, "nothing to merge"),
+        (
+            {"status": [0, 1], "id": [1, 1], "score": [3, 4]},
+            "Duplicate right-side join key",
+        ),
+        ({"status": [0], "other_id": [1], "score": [3]}, "Column id does not exist"),
+    ],
+)
+def test_merge_ignore_overlapping_columns_preserves_validation(columns, message):
+    left = pa.table({"id": [1, 2], "status": ["a", "b"]})
+    ds = lance.write_dataset(left, "memory://")
+    right = pa.table(columns)
+    with pytest.raises(OSError, match=message):
+        ds.merge(right, "id", ignore_overlapping_columns=True)
+    assert ds.version == 1
+    assert ds.to_table() == left
+
+
+def test_merge_ignore_overlapping_columns_requires_bool():
+    ds = lance.write_dataset(pa.table({"id": [1], "value": [2]}), "memory://")
+    right = pa.table({"id": [1], "value": [3], "score": [4]})
+    with pytest.raises(TypeError, match="ignore_overlapping_columns must be a bool"):
+        ds.merge(right, "id", ignore_overlapping_columns="false")
+    assert ds.version == 1
 
 
 def test_merge_from_dataset(tmp_path: Path):
@@ -14786,8 +14902,8 @@ def test_create_table_from_pylist(tmp_path):
 @pytest.mark.parametrize("operation", ["create", "append", "merge"])
 @pytest.mark.parametrize(
     "first",
-    [{"id": 1}, {"id": 1, "score": None, "label": None}],
-    ids=["late_keys", "complete_first_row"],
+    [{"id": 1}, {"id": 1, "score": None}, {"id": 1, "score": None, "label": None}],
+    ids=["late_keys", "equal_width_different_keys", "complete_first_row"],
 )
 def test_pylist_keeps_keys_from_later_rows(tmp_path, operation, first):
     rows = [first.copy(), {"id": 2, "score": 42}, {"id": 3, "label": "new"}]
@@ -14796,7 +14912,7 @@ def test_pylist_keeps_keys_from_later_rows(tmp_path, operation, first):
     )
 
     if operation == "create":
-        ds = lance.write_dataset(rows, tmp_path)
+        ds = lance.write_dataset(rows, tmp_path, max_rows_per_file=2)
     elif operation == "append":
         ds = lance.write_dataset(expected.slice(0, 0), tmp_path)
         ds.insert(rows)

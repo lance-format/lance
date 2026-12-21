@@ -557,6 +557,16 @@ def _coerce_query_vector(
     ):
         dim = len(first)
         if (
+            type(query) is list
+            and not is_int8_target
+            and dim > 0
+            and all(type(row) is list and len(row) == dim for row in query)
+        ):
+            # Build the list array directly instead of converting each row twice.
+            return pa.array(
+                query, type=pa.list_(query_float_type), from_pandas=True
+            ), dim
+        if (
             _check_for_numpy(query)
             and type(query) is np.ndarray
             and query.ndim == 2
@@ -1883,6 +1893,63 @@ class LanceScanner(pa.dataset.Scanner):
 
     def to_reader(self) -> pa.RecordBatchReader:
         return self._scanner.to_pyarrow()
+
+    def to_page(
+        self, page_size: int, *, page_token: str | None = None
+    ) -> tuple[pa.Table, str | None]:
+        """Read one page from a deterministic scan of a Lance dataset.
+
+        Reuse this scanner or reopen the same dataset version and pass the
+        same scan options. A continuation token never changes the snapshot
+        the scanner reads. Rows follow the scanner's ordering, with physical
+        row address breaking ties in explicit ordering.
+
+        Parameters
+        ----------
+        page_size : int
+            Positive maximum row count for this page.
+        page_token : str, optional
+            Opaque continuation token from the preceding page. Omit it to
+            start at the beginning.
+
+        Returns
+        -------
+        table : pyarrow.Table
+            Rows in this page. An empty result keeps the projected schema.
+        next_page_token : str or None
+            Pass this token to the next call. None means there are no more rows.
+
+        Notes
+        -----
+        Cursor pagination cannot be combined with limit, offset, or search.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> ds = lance.write_dataset(pa.table({"id": [2, 0, 1]}), "memory://")
+        >>> scan = ds.scanner(order_by=["id"])
+        >>> first, token = scan.to_page(2)
+        >>> first["id"].to_pylist()
+        [0, 1]
+        >>> last, token = scan.to_page(2, page_token=token)
+        >>> last["id"].to_pylist(), token
+        ([2], None)
+        """
+        if isinstance(page_size, bool):
+            raise TypeError("page_size must be an integer, not bool")
+        page_size = operator.index(page_size)
+        if page_size <= 0:
+            raise ValueError("page_size must be positive")
+        options = self._snapshot or {}
+        if any(
+            options.get(key) is not None for key in ("_nearest", "_full_text_query")
+        ):
+            raise NotImplementedError(
+                "to_page does not support vector or full-text search"
+            )
+        reader, next_token = self._scanner._read_page(page_size, page_token)
+        return reader.read_all(), next_token
 
     def to_batches(self) -> Iterator[RecordBatch]:
         yield from self.to_reader()

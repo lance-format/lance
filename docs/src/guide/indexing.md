@@ -38,6 +38,66 @@ dataset.create_index(
 
 The default index name is `<column>_idx`. Pass `name=...` to choose a different name, which is useful when one column needs indexes for different query patterns.
 
+### Build IVF_PQ from Precomputed Partition Artifacts
+
+If you already computed IVF partition assignments and packed PQ codes outside Lance, stream Arrow batches into `PartitionArtifactBuilder`, finish the artifact at a fresh root URI, and then create a whole-dataset V3 `IVF_PQ` index using that root URI. Never pass a bucket file path or `manifest.json` as `precomputed_partition_artifact_uri`.
+
+Each batch needs three columns by name: `_rowid` (`UInt64`, from a scan of the same dataset snapshot and vector column), `__ivf_part_id` (`UInt32`, in `[0, num_partitions)`), and `__pq_code` (`FixedSizeList<UInt8, pq_code_width>`, no nulls, row-major before Lance transposition). For 4-bit PQ, pack two codeword IDs per byte with the even sub-vector in the low nibble and the odd sub-vector in the high nibble. Skip deleted, null, and non-finite vectors, and repeat `_rowid` for each eligible child of a multivector row.
+
+Pin the same Lance version, dataset snapshot, column, metric, centroids, and codebook across encoding and finalization. `grouped_partitions=True` groups adjacent partition IDs inside temporary bucket files without changing the manifest or index format. Callers own deleting the scratch directory after index creation finishes or after abandoning an attempt.
+
+In Python, pass `batches` (an iterable of `pyarrow.RecordBatch`), NumPy `centroids` (`[P, D]`) and `codebook` (`[M, 2**bits, D/M]`), and optional `opts` storage options for the artifact store:
+
+```python
+from lance.indices import PartitionArtifactBuilder
+
+with PartitionArtifactBuilder(uri, 3, 1, storage_options=opts) as writer:
+    for batch in batches:
+        writer.append_batch(batch)
+    files = writer.finish("metadata.json")
+
+dataset.create_index(
+    "vector",
+    "IVF_PQ",
+    metric="L2",
+    num_partitions=3,
+    num_sub_vectors=2,
+    num_bits=4,
+    ivf_centroids=centroids,
+    pq_codebook=codebook,
+    precomputed_partition_artifact_uri=uri,
+    storage_options=opts,
+    retrain=False,
+)
+```
+
+In Java, pass `VectorSchemaRoot` batches and flattened `float[]` arrays in the same order:
+
+```java
+try (PartitionArtifactBuilder writer =
+    PartitionArtifactBuilder.builder(uri, 3, 1).storageOptions(opts).open()) {
+  for (VectorSchemaRoot batch : batches) {
+    writer.appendBatch(batch);
+  }
+  List<String> files = writer.finish("metadata.json");
+}
+
+IvfBuildParams ivf =
+    new IvfBuildParams.Builder()
+        .setNumPartitions(3)
+        .setCentroids(centroids)
+        .setPrecomputedPartitionArtifactUri(uri)
+        .setStorageOptions(opts)
+        .build();
+PQBuildParams pq =
+    new PQBuildParams.Builder().setNumSubVectors(2).setNumBits(4).setCodebook(codebook).build();
+IndexParams params =
+    IndexParams.builder()
+        .setVectorIndexParams(VectorIndexParams.withIvfPqParams(DistanceType.L2, ivf, pq))
+        .build();
+dataset.createIndex(IndexOptions.builder(List.of("vector"), IndexType.IVF_PQ, params).build());
+```
+
 ### Inspect Indexes and Index Coverage
 
 Use `describe_indices()` for index names, types, indexed columns, segment UUIDs, and indexed row counts. Use `stats.index_stats(name)` for index-specific details and unindexed fragment/row counts:

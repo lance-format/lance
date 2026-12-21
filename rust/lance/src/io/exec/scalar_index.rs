@@ -527,7 +527,7 @@ impl ScalarIndexExec {
         self.segment_uuids.as_ref()
     }
 
-    fn unique_index_keys(index_expr: &ScalarIndexExpr) -> Vec<(&str, &str)> {
+    pub(crate) fn unique_index_searches(index_expr: &ScalarIndexExpr) -> Vec<&ScalarIndexSearch> {
         let mut stack = vec![index_expr];
         let mut seen = HashSet::new();
         let mut indices = Vec::new();
@@ -542,7 +542,7 @@ impl ScalarIndexExec {
                 ScalarIndexExpr::Query(search_key) => {
                     let key = (search_key.column.as_str(), search_key.index_name.as_str());
                     if seen.insert(key) {
-                        indices.push(key);
+                        indices.push(search_key);
                     }
                 }
             }
@@ -627,9 +627,10 @@ impl ScalarIndexExec {
         index_expr: &ScalarIndexExpr,
         dataset: &Dataset,
     ) -> Result<RoaringBitmap> {
-        let indices = Self::unique_index_keys(index_expr);
+        let indices = Self::unique_index_searches(index_expr);
         let mut covered: Option<RoaringBitmap> = None;
-        for (column, index_name) in indices {
+        for search in indices {
+            let (column, index_name) = (search.column.as_str(), search.index_name.as_str());
             let bitmap = scalar_index_fragment_bitmap(dataset, column, index_name)
                 .await?
                 .ok_or_else(|| {
@@ -3657,7 +3658,10 @@ mod tests {
 
         // 256 branches * 3 leaves = 768 leaves, deduplicated to 3 unique keys in first-seen order.
         assert_eq!(
-            ScalarIndexExec::unique_index_keys(&expr),
+            ScalarIndexExec::unique_index_searches(&expr)
+                .into_iter()
+                .map(|search| (search.column.as_str(), search.index_name.as_str()))
+                .collect::<Vec<_>>(),
             vec![("a", "a_idx"), ("b", "b_idx"), ("c", "c_idx")]
         );
         let covered = ScalarIndexExec::fragments_covered_by_index_query(&expr, &dataset)

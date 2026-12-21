@@ -1064,6 +1064,9 @@ enum WriterMode {
 
 /// Main writer for a MemWAL shard.
 ///
+/// Dropping the writer requests cancellation of its background tasks. Call
+/// [`Self::close`] to flush buffered writes and wait for the tasks to finish.
+///
 /// Transient SSTable flush failures are retried before any later generation flushes.
 /// A terminal failure, including when close cancels retries, poisons the writer:
 /// subsequent reads, writes, freezes, drains, and close report a terminal error.
@@ -1077,6 +1080,13 @@ pub struct ShardWriter {
     manifest_store: Arc<ShardManifestStore>,
     stats: SharedWriteStats,
     mode: WriterMode,
+}
+
+impl Drop for ShardWriter {
+    fn drop(&mut self) {
+        // Watchers can outlive the writer and keep the notification channel open.
+        self.wal_flusher.cursors().stop();
+    }
 }
 
 impl ShardWriter {

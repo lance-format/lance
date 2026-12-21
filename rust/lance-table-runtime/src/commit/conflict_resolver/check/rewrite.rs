@@ -232,35 +232,15 @@ impl<'a> TransactionRebase<'a> {
                                 .iter()
                                 .flat_map(|g| &g.old_fragments)
                                 .any(|f| f.row_id_meta.is_some());
-                            if uses_stable_row_ids
-                                && new_indices.iter().any(corrupted_by_frag_reuse)
-                            {
+                            if deferred_rewrite_conflicts_with_indices(
+                                new_indices,
+                                groups,
+                                uses_stable_row_ids,
+                                None,
+                            ) {
                                 return Err(
                                     self.retryable_conflict_err(other_transaction, other_version)
                                 );
-                            }
-                            for index in new_indices {
-                                let Some(frag_bitmap) = &index.fragment_bitmap else {
-                                    return Err(self
-                                        .retryable_conflict_err(other_transaction, other_version));
-                                };
-                                for group in groups {
-                                    let mut indexed = 0usize;
-                                    let mut unindexed = 0usize;
-                                    for frag in &group.old_fragments {
-                                        if frag_bitmap.contains(frag.id as u32) {
-                                            indexed += 1;
-                                        } else {
-                                            unindexed += 1;
-                                        }
-                                    }
-                                    if indexed > 0 && unindexed > 0 {
-                                        return Err(self.retryable_conflict_err(
-                                            other_transaction,
-                                            other_version,
-                                        ));
-                                    }
-                                }
                             }
                             Ok(())
                         }

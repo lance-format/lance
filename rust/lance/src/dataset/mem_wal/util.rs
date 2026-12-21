@@ -7,6 +7,7 @@ use lance_io::object_store::ObjectStoreParams;
 use object_store::path::Path;
 use uuid::Uuid;
 
+pub(crate) use lance_table::system_index::mem_wal::generate_mem_wal_dir_id;
 pub use lance_table::system_index::mem_wal::mem_wal_dir_name;
 
 // ============================================================================
@@ -151,17 +152,6 @@ pub(crate) fn derived_store_params(params: &ObjectStoreParams) -> ObjectStorePar
         object_store: None,
         ..params.clone()
     }
-}
-
-/// Mint a random 8-hex-character `dir_id`; callers re-mint on collision.
-pub(crate) fn generate_mem_wal_dir_id(base_uri: &str) -> String {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-
-    let random: u64 = rand::random();
-    let mut hasher = DefaultHasher::new();
-    random.hash(&mut hasher);
-    base_uri.hash(&mut hasher);
-    format!("{:08x}", hasher.finish() as u32)
 }
 
 /// Path to the MemWAL root directory.

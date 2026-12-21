@@ -2212,6 +2212,21 @@ impl ScalarIndexPlugin for JsonIndexPlugin {
             .ok_or_else(|| Error::not_supported("JSON index target reader is unavailable"))?;
         Ok(json_details.render_details(plugin.details_as_json(target)?))
     }
+
+    async fn load_statistics(
+        &self,
+        index_store: Arc<dyn IndexStore>,
+        index_details: &prost_types::Any,
+    ) -> Result<Option<serde_json::Value>> {
+        let registry = self.registry()?;
+        let json_details = crate::pb::JsonIndexDetails::decode(index_details.value.as_slice())?;
+        let Some((target_details, target_plugin)) = json_details.resolve_target(&registry)? else {
+            return Ok(None);
+        };
+        target_plugin
+            .load_statistics(index_store, target_details)
+            .await
+    }
 }
 
 impl crate::pb::JsonIndexDetails {

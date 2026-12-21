@@ -830,6 +830,13 @@ async fn check_commit_window<'a>(
         .iter()
         .map(|(version, _)| *version)
         .collect::<HashSet<_>>();
+    if is_detached_version(dataset.manifest.version) {
+        return Err(Error::internal(format!(
+            "commit catch-up resolved detached version {} as latest version; \
+             detached versions cannot be part of the main version history",
+            dataset.manifest.version
+        )));
+    }
     let missing = (checked_since.version + 1..=dataset.manifest.version)
         .filter(|version| !seen.contains(version))
         .collect::<Vec<_>>();

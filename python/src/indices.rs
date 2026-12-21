@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+mod partition_artifact;
+
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::{Arc, Mutex};
@@ -1472,6 +1474,7 @@ pub fn register_indices(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     indices.add_class::<PyIndexScanHnswStatistics>()?;
     indices.add_class::<PyIndexScanHnswPartitionStatistics>()?;
     indices.add_class::<PyIndexSegmentDescription>()?;
+    indices.add_class::<partition_artifact::PyPartitionArtifactBuilder>()?;
     indices.add_wrapped(wrap_pyfunction!(get_ivf_model))?;
     m.add_submodule(&indices)?;
     Ok(())

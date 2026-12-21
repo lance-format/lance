@@ -45,10 +45,7 @@ impl FriImpl for LegacyStableRowIdHistory {
 
 /// Which `versions` some index of `indices` still needs: every version from
 /// the first one an index needs onwards.
-pub(in crate::system_index::frag_reuse) fn stable_row_id_retention(
-    versions: &[&FragReuseVersion],
-    indices: &[IndexMetadata],
-) -> Vec<bool> {
+fn stable_row_id_retention(versions: &[&FragReuseVersion], indices: &[IndexMetadata]) -> Vec<bool> {
     let trimmed = trimmable_versions(versions, indices);
     (0..versions.len()).map(|pos| pos >= trimmed).collect()
 }

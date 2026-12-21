@@ -1538,6 +1538,16 @@ async fn cross_column_compound_search_impl(
     scorer_override: Option<CrossColumnScorerOverride<'_>>,
     stable_resolver: Option<FtsStableRowIdResolver>,
 ) -> Result<(Vec<u64>, Vec<f32>)> {
+    let prepared_leaves = match scorer_override {
+        Some(CrossColumnScorerOverride::PreparedLeaves(leaves)) => Some(leaves),
+        _ => None,
+    };
+    if columns.is_empty() {
+        super::reject_admitted_compound_inputs(&[], prepared_leaves)?;
+    }
+    for (_, indices) in columns {
+        super::reject_admitted_compound_inputs(indices, prepared_leaves)?;
+    }
     let mut leaf_queries = Vec::new();
     collect_leaf_queries(query, &mut leaf_queries)?;
     validate_row_leaf_granularities(&leaf_queries)?;

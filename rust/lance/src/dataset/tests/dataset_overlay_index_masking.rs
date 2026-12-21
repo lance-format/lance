@@ -47,7 +47,7 @@ use lance_file::writer::FileWriterOptions;
 
 use crate::Dataset;
 use crate::dataset::optimize::{CompactionOptions, compact_files, remapping};
-use crate::dataset::scanner::{RowAddrMask, RowAddrTreeMap};
+use crate::dataset::scanner::{IndexSplitPolicy, RowAddrMask, RowAddrTreeMap, SplitOptions};
 use crate::dataset::transaction::{DataOverlayGroup, Operation, RewriteGroup, Transaction};
 use crate::dataset::{
     ColumnAlteration, CommitBuilder, MergeInsertBuilder, MergeInsertWriteMode, NewColumnTransform,
@@ -526,6 +526,29 @@ async fn test_overlay_stale_drop_and_new_match(#[values(false, true)] stable_row
     assert_eq!(ids_matching(&dataset, "age = 999").await, vec![1]);
     // An untouched indexed value is unaffected.
     assert_eq!(ids_matching(&dataset, "age = 20").await, vec![2]);
+
+    // Only the overlaid fragment gets the smaller unindexed row cap.
+    let policy = IndexSplitPolicy::default().with_unindexed_max_rows(3);
+    for (predicate, expected) in [("age = 10", vec![]), ("age = 999", vec![1])] {
+        let mut scan = dataset.scan();
+        scan.project(&["id"]).unwrap().filter(predicate).unwrap();
+        let splits = scan
+            .plan_splits_by_index(&SplitOptions::default(), &policy)
+            .await
+            .unwrap();
+        assert_eq!(
+            splits.iter().map(|s| s[0].row_count).collect::<Vec<_>>(),
+            [3, 3, 6]
+        );
+        let mut ids = Vec::new();
+        for split in splits {
+            let mut worker = scan.clone();
+            worker.with_fragment_slices(&split).await.unwrap();
+            let batch = worker.try_into_batch().await.unwrap();
+            ids.extend_from_slice(batch["id"].as_primitive::<Int32Type>().values());
+        }
+        assert_eq!(ids, expected);
+    }
 }
 
 #[rstest]
