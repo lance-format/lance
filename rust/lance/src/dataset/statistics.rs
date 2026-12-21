@@ -23,10 +23,12 @@ use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::utils::tracking_store::IoStats;
 use lance_select::{RowAddrSelection, RowAddrTreeMap};
+use lance_table::format::Fragment;
 use roaring::RoaringBitmap;
 
 use super::overlay::{collect_overlay_stale_frags, overlaid_fragments};
 use super::rowids::load_row_id_sequence;
+use super::transaction::Operation;
 use super::{Dataset, fragment::FileFragment, versions};
 use crate::index::{DatasetIndexExt, loading::DatasetIndexInternalExt};
 
@@ -372,7 +374,11 @@ impl<'a> DatasetStatistics<'a> {
     /// bitmap. Otherwise returns a sorted `uint64` array of the stored null
     /// positions. Values are row addresses when the table does not use stable
     /// row ids, and row ids when it does. The positions come from the index
-    /// bitmap and do not scan data files.
+    /// bitmap and do not scan data files. Later deletions do not remove stored
+    /// positions. After compaction and version cleanup, stable row ids are
+    /// recovered from remaining rewrite metadata when the training snapshot is
+    /// gone. If those exact positions cannot be reconstructed, the call returns
+    /// an error instead of a partial list.
     ///
     /// # Example
     ///
@@ -527,15 +533,124 @@ async fn stable_row_ids_for_segment(
         return row_addrs_to_stable_row_ids(lineage, &addresses).await;
     }
 
-    // If that historical version is gone, remap through the same alias and
-    // fragment-reuse path queries use, then read IDs from the current layout.
+    // Cleanup can delete the training snapshot while leaving rewrite
+    // transactions that still carry the retired fragments' row-id sequences.
+    // Those sequences recover the stored ids, including rows deleted before
+    // compaction.
+    if let Some(row_ids) = stable_row_ids_from_remaining_fragments(dataset, aliased_nulls).await? {
+        return Ok(row_ids);
+    }
+
+    // Fragment reuse can translate surviving addresses after the training
+    // snapshot is gone. It drops rows deleted before compaction, so a shorter
+    // remapped set is not the exact stored positions.
+    let stored_count = count_null_row_addrs(aliased_nulls);
     let Some(remapped) = zonemap.remapped_null_rows().await? else {
         return Err(Error::invalid_input(
             "zone_null_rows: persisted null bitmap disappeared while resolving stable row ids",
         ));
     };
-    let addresses = expand_null_row_addrs(dataset, &remapped)?;
-    row_addrs_to_stable_row_ids(dataset, &addresses).await
+    if stored_count.is_some()
+        && count_null_row_addrs(&remapped) == stored_count
+        && segment_fragments_present(dataset, &remapped)
+    {
+        let addresses = expand_null_row_addrs(dataset, &remapped)?;
+        return row_addrs_to_stable_row_ids(dataset, &addresses).await;
+    }
+
+    Err(Error::invalid_input(
+        "zone_null_rows: exact stored null positions cannot be reconstructed from remaining dataset metadata",
+    ))
+}
+
+fn count_null_row_addrs(null_addrs: &RowAddrTreeMap) -> Option<usize> {
+    // Full-fragment selections cannot be counted without the training-time
+    // physical row count, so they are not treated as a complete remap.
+    null_addrs.row_addrs().map(|addrs| addrs.count())
+}
+
+async fn remaining_fragments_for_row_ids(dataset: &Dataset) -> Result<HashMap<u32, Fragment>> {
+    let mut fragments = HashMap::new();
+    for fragment in dataset.fragments().iter() {
+        fragments.insert(fragment.id as u32, fragment.clone());
+    }
+    for version in dataset.versions().await? {
+        let Some(transaction) = dataset.read_transaction_by_version(version.version).await? else {
+            continue;
+        };
+        let Operation::Rewrite { groups, .. } = transaction.operation else {
+            continue;
+        };
+        for group in groups {
+            for fragment in group.old_fragments {
+                fragments.entry(fragment.id as u32).or_insert(fragment);
+            }
+        }
+    }
+    Ok(fragments)
+}
+
+fn fragment_map_covers_nulls(
+    fragments: &HashMap<u32, Fragment>,
+    null_addrs: &RowAddrTreeMap,
+) -> bool {
+    null_addrs
+        .iter()
+        .all(|(fragment_id, _)| fragments.contains_key(fragment_id))
+}
+
+async fn stable_row_ids_from_remaining_fragments(
+    dataset: &Dataset,
+    aliased_nulls: &RowAddrTreeMap,
+) -> Result<Option<Vec<u64>>> {
+    let fragments = remaining_fragments_for_row_ids(dataset).await?;
+    if !fragment_map_covers_nulls(&fragments, aliased_nulls) {
+        return Ok(None);
+    }
+    let mut sequences = HashMap::new();
+    let mut row_ids = Vec::new();
+    for (fragment_id, selection) in aliased_nulls.iter() {
+        let fragment = fragments.get(fragment_id).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "zone_null_rows: fragment {fragment_id} is missing from remaining dataset metadata"
+            ))
+        })?;
+        if !sequences.contains_key(fragment_id) {
+            match load_row_id_sequence(dataset, fragment).await {
+                Ok(sequence) => {
+                    sequences.insert(*fragment_id, sequence);
+                }
+                Err(_) => return Ok(None),
+            }
+        }
+        let Some(sequence) = sequences.get(fragment_id) else {
+            return Ok(None);
+        };
+        match selection {
+            RowAddrSelection::Full => {
+                let Some(physical_rows) = fragment.physical_rows else {
+                    return Ok(None);
+                };
+                row_ids.reserve(physical_rows);
+                for offset in 0..physical_rows {
+                    let Some(row_id) = sequence.get(offset) else {
+                        return Ok(None);
+                    };
+                    row_ids.push(row_id);
+                }
+            }
+            RowAddrSelection::Partial(offsets) => {
+                row_ids.reserve(offsets.len() as usize);
+                for offset in offsets {
+                    let Some(row_id) = sequence.get(offset as usize) else {
+                        return Ok(None);
+                    };
+                    row_ids.push(row_id);
+                }
+            }
+        }
+    }
+    Ok(Some(row_ids))
 }
 
 fn expand_null_row_addrs(dataset: &Dataset, null_addrs: &RowAddrTreeMap) -> Result<Vec<u64>> {
@@ -1178,6 +1293,177 @@ mod tests {
                 .values()
                 .as_ref(),
             &[9, 11, 13]
+        );
+    }
+
+    async fn write_stable_null_zonemap_dir(dir: &TempStrDir) -> Dataset {
+        let batch = record_batch!(
+            (
+                "x",
+                Int32,
+                [
+                    Some(1),
+                    None,
+                    Some(2),
+                    None,
+                    Some(3),
+                    None,
+                    Some(4),
+                    Some(5)
+                ]
+            ),
+            ("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7])
+        )
+        .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let mut dataset = Dataset::write(
+            reader,
+            dir,
+            Some(WriteParams {
+                max_rows_per_file: 4,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let params = lance_index::scalar::ScalarIndexParams::for_builtin(
+            lance_index::scalar::BuiltinIndexType::ZoneMap,
+        )
+        .with_params(&serde_json::json!({
+            "rows_per_zone": 2,
+            "store_null_bitmap": true
+        }));
+        dataset
+            .create_index(
+                &["x"],
+                lance_index::IndexType::ZoneMap,
+                Some("x_zonemap".to_string()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+        dataset
+    }
+
+    async fn cleanup_retaining_latest(dataset: &Dataset) {
+        let policy = crate::dataset::cleanup::CleanupPolicyBuilder::default()
+            .retain_n_versions(dataset, 1)
+            .await
+            .unwrap()
+            .delete_unverified(true)
+            .error_if_tagged_old_versions(false)
+            .build();
+        let removed = dataset.cleanup_with_policy(policy).await.unwrap();
+        assert!(removed.old_versions > 0);
+    }
+
+    #[rstest::rstest]
+    #[case::eager(false)]
+    #[case::deferred(true)]
+    #[tokio::test]
+    async fn test_zone_null_rows_after_cleanup(#[case] defer_index_remap: bool) {
+        let dir = TempStrDir::default();
+        let mut dataset = write_stable_null_zonemap_dir(&dir).await;
+        let indices = dataset.load_indices().await.unwrap();
+        let segment_version = indices
+            .iter()
+            .find(|idx| idx.name == "x_zonemap")
+            .unwrap()
+            .dataset_version;
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 32,
+                defer_index_remap,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            dataset
+                .statistics()
+                .zone_null_rows("x_zonemap")
+                .await
+                .unwrap()
+                .unwrap()
+                .values()
+                .as_ref(),
+            &[1, 3, 5]
+        );
+        cleanup_retaining_latest(&dataset).await;
+        let reopened = Dataset::open(dir.as_ref()).await.unwrap();
+        assert!(reopened.checkout_version(segment_version).await.is_err());
+        assert_eq!(
+            expected_null_positions(&reopened, true).await,
+            vec![1, 3, 5]
+        );
+        assert_eq!(
+            reopened
+                .statistics()
+                .zone_null_rows("x_zonemap")
+                .await
+                .unwrap()
+                .unwrap()
+                .values()
+                .as_ref(),
+            &[1, 3, 5]
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::eager(false)]
+    #[case::deferred(true)]
+    #[tokio::test]
+    async fn test_zone_null_rows_keep_deleted_ids_after_cleanup(#[case] defer_index_remap: bool) {
+        let dir = TempStrDir::default();
+        let mut dataset = write_stable_null_zonemap_dir(&dir).await;
+        dataset.delete("id = 1").await.unwrap();
+        let indices = dataset.load_indices().await.unwrap();
+        let segment_version = indices
+            .iter()
+            .find(|idx| idx.name == "x_zonemap")
+            .unwrap()
+            .dataset_version;
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 32,
+                defer_index_remap,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            dataset
+                .statistics()
+                .zone_null_rows("x_zonemap")
+                .await
+                .unwrap()
+                .unwrap()
+                .values()
+                .as_ref(),
+            &[1, 3, 5]
+        );
+        cleanup_retaining_latest(&dataset).await;
+        let reopened = Dataset::open(dir.as_ref()).await.unwrap();
+        assert!(reopened.checkout_version(segment_version).await.is_err());
+        assert_eq!(expected_null_positions(&reopened, true).await, vec![3, 5]);
+        assert_eq!(
+            reopened
+                .statistics()
+                .zone_null_rows("x_zonemap")
+                .await
+                .unwrap()
+                .unwrap()
+                .values()
+                .as_ref(),
+            &[1, 3, 5]
         );
     }
 }

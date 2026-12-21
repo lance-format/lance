@@ -13406,6 +13406,43 @@ def test_stable_null_positions_after_compaction(tmp_path: Path, defer: bool):
     assert ds.stats.zone_null_rows("x_zm").to_pylist() == [1, 3, 5]
 
 
+@pytest.mark.parametrize("defer", [False, True])
+@pytest.mark.parametrize("delete_before_compact", [False, True])
+def test_zone_null_rows_after_cleanup(
+    tmp_path: Path, defer: bool, delete_before_compact: bool
+):
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "x": pa.array([1, None, 2, None, 3, None, 4, 5], type=pa.int32()),
+                "id": pa.array([0, 1, 2, 3, 4, 5, 6, 7], type=pa.int32()),
+            }
+        ),
+        tmp_path,
+        max_rows_per_file=4,
+        enable_stable_row_ids=True,
+    )
+    ds.create_scalar_index(
+        "x",
+        index_type=IndexConfig(
+            index_type="zonemap",
+            parameters={"rows_per_zone": 2, "store_null_bitmap": True},
+        ),
+        name="x_zm",
+    )
+    if delete_before_compact:
+        ds.delete("id = 1")
+    ds.optimize.compact_files(target_rows_per_fragment=32, defer_index_remap=defer)
+    assert ds.stats.zone_null_rows("x_zm").to_pylist() == [1, 3, 5]
+    ds.cleanup_old_versions(
+        retain_versions=1,
+        delete_unverified=True,
+        error_if_tagged_old_versions=False,
+    )
+    reopened = lance.dataset(tmp_path)
+    assert reopened.stats.zone_null_rows("x_zm").to_pylist() == [1, 3, 5]
+
+
 def test_zone_null_rows_aliased_segments(tmp_path: Path):
     from dataclasses import replace
 

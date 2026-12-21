@@ -203,7 +203,10 @@ class LanceStats:
         The array is built from the persisted null bitmap and does not scan
         data files. ``zone_statistics()`` reports per-zone ``null_count``;
         this method returns the exact positions. Values are row addresses
-        when stable row ids are off, and row ids when they are on.
+        when stable row ids are off, and row ids when they are on. Later
+        deletions do not remove stored positions. After compaction and
+        version cleanup, stable row ids are recovered from remaining rewrite
+        metadata when the training snapshot is gone.
 
         Parameters
         ----------
