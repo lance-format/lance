@@ -19,6 +19,7 @@ pub(crate) mod test_plugin;
 mod tests;
 
 use std::collections::{BTreeMap, HashMap};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -29,6 +30,7 @@ use lance_core::{Error, Result};
 use lance_index::scalar::InvertedIndexParams;
 use lance_index::scalar::inverted::DocumentGranularity;
 use lance_linalg::distance::DistanceType;
+use rayon::prelude::*;
 use tracing::instrument;
 
 use super::memtable::batch_store::StoredBatch;
@@ -58,8 +60,9 @@ pub use query::{
 /// which becomes its row id in the flushed file.
 pub type RowPosition = u64;
 
-/// At or below this many rows, index on the calling thread: a thread per index
-/// costs more than the work. Tune with `benches/mem_wal/vector/mem_wal_index_micro.rs`.
+/// At or below this many rows, index on the calling thread: parallel dispatch
+/// across indexes costs more than the work. Tune with
+/// `benches/mem_wal/vector/mem_wal_index_micro.rs`.
 const PARALLEL_INDEX_MIN_ROWS: usize = 64;
 
 impl Default for MemIndexRegistry {
@@ -350,8 +353,8 @@ impl IndexStore {
         Ok(())
     }
 
-    /// Insert the batches of one write into every index, each index on its own
-    /// thread above a few dozen rows, then count them indexed.
+    /// Insert the batches of one write into every index, in parallel on the
+    /// rayon pool above a few dozen rows, then count them indexed.
     #[instrument(name = "idx_insert_batches", level = "debug", skip_all, fields(batch_count = batches.len()))]
     pub fn insert_batches(&self, batches: &[StoredBatch]) -> Result<()> {
         let Some(last) = batches.iter().map(|stored| stored.batch_position).max() else {
@@ -393,23 +396,17 @@ impl IndexStore {
         let results: Vec<Result<bool>> = if inline {
             tasks.iter().map(|(_, task)| task()).collect()
         } else {
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = tasks
-                    .iter()
-                    .map(|(name, task)| (*name, scope.spawn(task)))
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|(name, handle)| {
-                        handle.join().unwrap_or_else(|panic| {
-                            Err(Error::internal(format!(
-                                "index '{name}' panicked: {}",
-                                panic_message(panic.as_ref())
-                            )))
-                        })
+            tasks
+                .par_iter()
+                .map(|(name, task)| {
+                    catch_unwind(AssertUnwindSafe(task)).unwrap_or_else(|panic| {
+                        Err(Error::internal(format!(
+                            "index '{name}' panicked: {}",
+                            panic_message(panic.as_ref())
+                        )))
                     })
-                    .collect()
-            })
+                })
+                .collect()
         };
 
         let mut had_existing = false;
