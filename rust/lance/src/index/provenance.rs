@@ -233,7 +233,7 @@ fn carry_coverage<T: TableVersion>(
         .collect::<RoaringBitmap>();
 
     let mut merged_coverage = staged_coverage.clone();
-    frag_reuse_index.remap_fragment_bitmap(&mut merged_coverage)?;
+    frag_reuse_index.remap_fragment_bitmap_for_index(&mut merged_coverage, index_name)?;
 
     // An applicable mapping can still be short of what these segments need.
     // Fragments compacted more than once need every link in the chain, and a trim
@@ -1121,7 +1121,7 @@ pub(crate) async fn validate_srid_fri_staged_coverage(
         let details = frag_reuse::load_frag_reuse_index_details(dataset, entry).await?;
         let reuse = frag_reuse::open_frag_reuse_index(entry.uuid, &details).await?;
         let mut projected = coverage.clone();
-        reuse.remap_fragment_bitmap(&mut projected)?;
+        reuse.remap_fragment_bitmap_for_index(&mut projected, &segment.name)?;
 
         // A segment may describe its source snapshot correctly while a later
         // compaction moves rows whose indexed values have since changed.
@@ -1690,7 +1690,7 @@ async fn find_registered_v0_sources(
         };
         let sources = physical - dataset.fragment_bitmap().as_ref();
         let mut destinations = sources.clone();
-        reuse.remap_fragment_bitmap(&mut destinations)?;
+        reuse.remap_fragment_bitmap_for_index(&mut destinations, &segment.name)?;
         destinations &= dataset.fragment_bitmap().as_ref();
         if destinations.is_empty() || !destinations.is_subset(unverified) {
             continue;
