@@ -528,11 +528,19 @@ pub(super) async fn add_columns_to_fragments(
                 exprs
                     .iter()
                     .map(|(name, expr)| {
+                        // The extension type says how to read the values, so a copied
+                        // column needs it. Other metadata describes the source column.
+                        let mut metadata =
+                            expr.return_field(read_schema.as_ref())?.metadata().clone();
+                        metadata.retain(|key, _| {
+                            key == ARROW_EXT_NAME_KEY || key == ARROW_EXT_META_KEY
+                        });
                         Ok(ArrowField::new(
                             name,
                             expr.data_type(read_schema.as_ref())?,
                             expr.nullable(read_schema.as_ref())?,
-                        ))
+                        )
+                        .with_metadata(metadata))
                     })
                     .collect::<Result<Vec<_>>>()?,
             ));
