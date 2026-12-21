@@ -12,6 +12,8 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+#[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,6 +26,12 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use lance_derive::async_trait;
 use lance_namespace::LanceNamespace;
 use lance_namespace::models::DescribeTableRequest;
+#[cfg(feature = "aws")]
+use object_store::aws::AmazonS3ConfigKey;
+#[cfg(feature = "azure")]
+use object_store::azure::AzureConfigKey;
+#[cfg(feature = "gcp")]
+use object_store::gcp::GoogleConfigKey;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::{Error, Result};
@@ -202,8 +210,10 @@ pub fn has_base_scoped_options(options: &HashMap<String, String>) -> bool {
 ///
 /// All base-scoped keys are removed from the result. When `base_id` is
 /// `Some(id)`, entries scoped to that id are overlaid on the unscoped options,
-/// adding or overriding keys. `None` resolves the default scope (the primary
-/// dataset base), which simply drops every base-scoped entry.
+/// adding or overriding keys. An override also replaces unscoped spellings of
+/// the same S3, Azure or GCS option: `base_1.access_key_id` replaces
+/// `aws_access_key_id`. `None` resolves the default scope (the primary dataset
+/// base), which simply drops every base-scoped entry.
 pub fn resolve_base_scoped_options(
     options: &HashMap<String, String>,
     base_id: Option<u32>,
@@ -222,8 +232,44 @@ pub fn resolve_base_scoped_options(
             }
         }
     }
+    // An unscoped alias left in place could outrank the override when the store
+    // picks between spellings.
+    resolved.retain(|key, _| {
+        !overrides
+            .iter()
+            .any(|(scoped_key, _)| is_same_option(key, scoped_key))
+    });
     resolved.extend(overrides);
     resolved
+}
+
+/// Whether two option keys configure the same setting of a cloud store.
+fn is_same_option(left: &str, right: &str) -> bool {
+    if left.eq_ignore_ascii_case(right) {
+        return true;
+    }
+    #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+    {
+        let (left, right) = (left.to_ascii_lowercase(), right.to_ascii_lowercase());
+        #[cfg(feature = "aws")]
+        if is_same_config_key::<AmazonS3ConfigKey>(&left, &right) {
+            return true;
+        }
+        #[cfg(feature = "azure")]
+        if is_same_config_key::<AzureConfigKey>(&left, &right) {
+            return true;
+        }
+        #[cfg(feature = "gcp")]
+        if is_same_config_key::<GoogleConfigKey>(&left, &right) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+fn is_same_config_key<K: FromStr + PartialEq>(left: &str, right: &str) -> bool {
+    matches!((K::from_str(left), K::from_str(right)), (Ok(left), Ok(right)) if left == right)
 }
 
 /// A [`StorageOptionsProvider`] that resolves another accessor's options for a
@@ -749,7 +795,9 @@ impl StorageOptionsAccessor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::object_store::StorageOptions;
     use mock_instant::thread_local::MockClock;
+    use rstest::rstest;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::sync::{Notify, Semaphore};
     #[derive(Debug)]
@@ -1128,6 +1176,63 @@ mod tests {
             "account_key".to_string(),
             "shared-key".to_string()
         )])));
+    }
+
+    /// The override must win whichever spelling each side uses, and other
+    /// options must be left alone.
+    #[cfg(feature = "aws")]
+    #[rstest]
+    #[case::scoped_alias("aws_access_key_id", "access_key_id")]
+    #[case::scoped_canonical("access_key_id", "aws_access_key_id")]
+    #[case::scoped_upper_case("aws_access_key_id", "AWS_ACCESS_KEY_ID")]
+    #[case::shared_upper_case("AWS_ACCESS_KEY_ID", "access_key_id")]
+    fn test_base_override_replaces_s3_alias(#[case] shared_key: &str, #[case] scoped_key: &str) {
+        let options = HashMap::from([
+            (shared_key.to_string(), "shared-key".to_string()),
+            (format!("base_1.{scoped_key}"), "base1-key".to_string()),
+            ("aws_region".to_string(), "us-east-1".to_string()),
+        ]);
+        let key_id = |base_id| {
+            let options = StorageOptions(resolve_base_scoped_options(&options, base_id));
+            let options = options.as_s3_options();
+            assert_eq!(options[&AmazonS3ConfigKey::Region], "us-east-1");
+            options[&AmazonS3ConfigKey::AccessKeyId].clone()
+        };
+        assert_eq!(key_id(Some(1)), "base1-key");
+        assert_eq!(key_id(Some(2)), "shared-key");
+        assert_eq!(key_id(None), "shared-key");
+    }
+
+    #[cfg(feature = "azure")]
+    #[rstest]
+    #[case::scoped_alias("azure_storage_account_key", "account_key")]
+    #[case::scoped_canonical("account_key", "azure_storage_account_key")]
+    fn test_base_override_replaces_azure_alias(#[case] shared_key: &str, #[case] scoped_key: &str) {
+        let options = HashMap::from([
+            (shared_key.to_string(), "shared-key".to_string()),
+            (format!("base_1.{scoped_key}"), "base1-key".to_string()),
+        ]);
+        let base1 = StorageOptions(resolve_base_scoped_options(&options, Some(1)));
+        assert_eq!(
+            base1.as_azure_options()[&AzureConfigKey::AccessKey],
+            "base1-key"
+        );
+    }
+
+    #[cfg(feature = "gcp")]
+    #[rstest]
+    #[case::scoped_alias("google_service_account", "service_account")]
+    #[case::scoped_canonical("service_account", "google_service_account")]
+    fn test_base_override_replaces_gcs_alias(#[case] shared_key: &str, #[case] scoped_key: &str) {
+        let options = HashMap::from([
+            (shared_key.to_string(), "shared.json".to_string()),
+            (format!("base_1.{scoped_key}"), "base1.json".to_string()),
+        ]);
+        let base1 = StorageOptions(resolve_base_scoped_options(&options, Some(1)));
+        assert_eq!(
+            base1.as_gcs_options()[&GoogleConfigKey::ServiceAccount],
+            "base1.json"
+        );
     }
 
     #[tokio::test]

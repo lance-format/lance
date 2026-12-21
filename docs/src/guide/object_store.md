@@ -243,7 +243,8 @@ A dataset can register additional base paths that store part of its data, and ea
 base may live in a different bucket, account, or storage provider. A storage option
 key of the form `base_<id>.<key>` applies `<key>` only to the base path with that
 manifest id. Every base inherits the unscoped options; base-scoped entries add to or
-override them for that base only.
+override them for that base only, whichever accepted spelling of the S3, Azure or GCS
+option each side uses.
 
 ```python
 import lance
