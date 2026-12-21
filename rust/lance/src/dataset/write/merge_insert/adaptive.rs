@@ -299,6 +299,7 @@ pub(super) async fn move_rows<S>(
     write_params: &WriteParams,
     target_bases_info: &Option<Vec<TargetBaseInfo>>,
     created_blob_payloads: Option<BlobPayloadInventory>,
+    pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
 ) -> Result<MergeInsertWriteResult>
 where
     S: futures::Stream<Item = datafusion::error::Result<(Vec<ScalarValue>, Vec<RecordBatch>)>>
@@ -387,6 +388,7 @@ where
         false,
         created_blob_payloads.clone(),
         None,
+        pending_data_uploads.clone(),
     )
     .await?;
 
@@ -406,6 +408,9 @@ where
             affected_rows: Some(RowAddrTreeMap::from(moved)),
         }),
         Err(error) => {
+            if let Some(pending) = &pending_data_uploads {
+                let _ = pending.wait_all().await;
+            }
             cleanup_data_fragments(
                 &dataset.table_state.object_store,
                 &dataset.table_state.base,

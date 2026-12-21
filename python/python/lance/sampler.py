@@ -151,7 +151,22 @@ def _filtered_efficient_sample(
             f"Partial filtered sampling requires column names, got {columns!r}"
         )
 
+    # Explicit shard offsets and limits replace scanner defaults. Keep the
+    # shards inside the saved window before dropping nulls in each shard.
+    defaults = getattr(dataset, "_default_scan_options", None) or {}
+    offset = operator.index(defaults.get("offset") or 0)
+    if offset < 0:
+        raise ValueError("Offset must be non-negative")
+    limit = defaults.get("limit")
     total_records = len(dataset)
+    # len(dataset) counts live rows, not physical rows in a deletion scan.
+    if defaults.get("include_deleted_rows") and hasattr(dataset, "_ds"):
+        total_records += dataset._ds.count_deleted_rows()
+    total_records = max(0, total_records - offset)
+    if limit is not None:
+        if limit < 0:
+            raise ValueError("Limit must be non-negative")
+        total_records = min(total_records, operator.index(limit))
     shard_size = math.ceil(n / target_takes)
     num_shards = math.ceil(total_records / shard_size)
 
@@ -165,7 +180,7 @@ def _filtered_efficient_sample(
         end = min(start + shard_size, total_records)
         table = dataset.to_table(
             columns=columns,
-            offset=start,
+            offset=offset + start,
             limit=(end - start),
             batch_size=shard_size,
             **({"with_row_id": True} if with_row_id else {}),
@@ -200,6 +215,46 @@ def _filtered_efficient_sample(
             .combine_chunks()
             .to_batches(max_chunksize=batch_size)
         )
+
+
+def _sample_scan(
+    batches: Iterable[pa.RecordBatch], n: int, batch_size: int
+) -> Generator[pa.RecordBatch, None, None]:
+    # Assign each row a random priority and keep the n smallest. Trim in
+    # chunks so a large sample isn't copied again for every input batch.
+    if n == 0:
+        return
+    candidates = []
+    priorities = []
+    count = 0
+    cutoff = 1.0
+    for batch in batches:
+        if not len(batch):
+            continue
+        keys = np.random.random(len(batch))
+        if cutoff < 1.0:
+            positions = np.flatnonzero(keys <= cutoff)
+            if not len(positions):
+                continue
+            batch = batch.take(positions)
+            keys = keys[positions]
+        candidates.append(batch)
+        priorities.append(keys)
+        count += len(batch)
+        if count >= 2 * n:
+            keys = np.concatenate(priorities)
+            keep = np.argpartition(keys, n - 1)[:n]
+            candidates = pa.Table.from_batches(candidates).take(keep).to_batches()
+            priorities = [keys[keep]]
+            cutoff = priorities[0].max()
+            count = n
+
+    if count:
+        result = pa.Table.from_batches(candidates)
+        if count > n:
+            keep = np.argpartition(np.concatenate(priorities), n - 1)[:n]
+            result = result.take(keep)
+        yield from result.to_batches(max_chunksize=batch_size)
 
 
 def maybe_sample(
@@ -249,7 +304,11 @@ def maybe_sample(
     Unfiltered sampling uses NumPy's global random state. The bounded-memory
     selection algorithm and corrected stratum window bounds change exact sampled
     rows and random-state advancement for a given seed compared with earlier
-    implementations.
+    implementations. Without an explicit filter, a saved filter, fragment
+    selection or window makes partial sampling use the scan rather than
+    dataset-wide positions. This scans the matching rows once and buffers
+    a number of rows proportional to ``n``. Partial filtered sampling
+    drops nulls within each shard of the saved window.
     """
     if n < 0:
         raise ValueError(f"n must be non-negative, got {n}")
@@ -266,14 +325,24 @@ def maybe_sample(
     if isinstance(columns, str):
         columns = [columns]
 
-    if n >= len(dataset):
-        # Dont have enough data in the dataset. Just do a full scan
-        yield from dataset.to_batches(
+    full_scan = n >= len(dataset)
+    defaults = getattr(dataset, "_default_scan_options", None) or {}
+    scoped_sample = filt is None and any(
+        defaults.get(key) is not None
+        for key in ("filter", "fragments", "fragment_slices", "limit", "offset")
+    )
+    if full_scan or scoped_sample:
+        batches = dataset.to_batches(
             columns=columns,
             batch_size=batch_size,
             filter=filt,
             **({"with_row_id": True} if with_row_id else {}),
         )
+        if full_scan:
+            yield from batches
+        else:
+            # Dataset.take uses positions in the whole dataset, not the saved scan.
+            yield from _sample_scan(batches, n, batch_size)
         return
     if filt is not None:
         yield from _filtered_efficient_sample(
@@ -475,14 +544,19 @@ class FragmentSampler(Sampler):
         pass
 
 
+def _sampler_fragments(dataset: lance.LanceDataset) -> list[lance.LanceFragment]:
+    # get_fragments() lists the whole manifest, even for a scoped dataset.
+    fragments = (getattr(dataset, "_default_scan_options", None) or {}).get("fragments")
+    return dataset.get_fragments() if fragments is None else list(fragments)
+
+
 class FullScanSampler(FragmentSampler):
     """Default Sampler, which scan the entire dataset sequentially."""
 
     def iter_fragments(
         self, dataset: lance.LanceDataset, **kwargs
     ) -> Generator[lance.LanceFragment, None, None]:
-        for fragment in dataset.get_fragments():
-            yield fragment
+        yield from _sampler_fragments(dataset)
 
 
 class ShardedFragmentSampler(FragmentSampler, _SharedEpoch):
@@ -531,7 +605,7 @@ class ShardedFragmentSampler(FragmentSampler, _SharedEpoch):
     def iter_fragments(
         self, dataset: lance.LanceDataset, **kwargs
     ) -> Generator[lance.LanceFragment, None, None]:
-        fragments = dataset.get_fragments()
+        fragments = _sampler_fragments(dataset)
         if self._randomize:
             random.Random(self._seed + self._epoch).shuffle(fragments)
         for idx in range(self._rank, len(fragments), self._world_size):

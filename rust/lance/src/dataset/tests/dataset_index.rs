@@ -10289,6 +10289,61 @@ async fn test_json_inverted_flat_match_query() {
 }
 
 #[tokio::test]
+async fn test_json_inverted_segment_merge() {
+    let batch = json_batch(vec![
+        r#"{"title":"red fox"}"#,
+        r#"{"title":"fox red"}"#,
+        r#"{"title":"red fox jumps"}"#,
+        r#"{"body":"red fox"}"#,
+    ]);
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let params = InvertedIndexParams::default()
+        .lance_tokenizer("json".into())
+        .with_position(true);
+    let mut segments = Vec::new();
+    for fragment in [0, 1] {
+        let mut builder = dataset
+            .create_index_builder(&["json"], IndexType::Inverted, &params)
+            .name("json_idx".into())
+            .fragments(vec![fragment]);
+        segments.push(builder.execute_uncommitted().await.unwrap());
+    }
+    let merged = dataset
+        .merge_existing_index_segments(segments)
+        .await
+        .unwrap();
+    dataset
+        .commit_existing_index_segments("json_idx", "json", vec![merged])
+        .await
+        .unwrap();
+
+    let query = PhraseQuery::new("title,str,red fox".into()).with_column(Some("json".into()));
+    let hits = dataset
+        .scan()
+        .with_row_id()
+        .full_text_search(FullTextSearchQuery::new_query(FtsQuery::Phrase(query)))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut ids = hits[ROW_ID].as_primitive::<UInt64Type>().values().to_vec();
+    ids.sort_unstable();
+    assert_eq!(ids, [0, 2]);
+}
+
+#[tokio::test]
 async fn test_json_inverted_phrase_query() {
     // Prepare json dataset
     let (mut dataset, json_col) = prepare_json_dataset().await;
@@ -11347,116 +11402,6 @@ async fn test_load_scalar_segment_params(#[case] index_type: &str, #[case] zone_
         .unwrap();
     assert_eq!(result.num_rows(), 3);
     assert_eq!(result["value"].null_count(), 2);
-}
-
-#[tokio::test]
-async fn test_load_scalar_segment_params_json_rebuild_preserves_type() {
-    let test_uri = TempStrDir::default();
-    let batch = json_batch(vec![
-        r#"{"val": 1}"#,
-        r#"{"val": 2}"#,
-        r#"{"val": null}"#,
-        r#"{"other": 3}"#,
-        r#"{"val": null}"#,
-        r#"{}"#,
-    ]);
-    let reader = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
-    let mut dataset = Dataset::write(
-        reader,
-        &test_uri,
-        Some(WriteParams {
-            max_rows_per_file: 2,
-            ..Default::default()
-        }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(dataset.fragments().len(), 3);
-
-    let target_params = BTreeParameters {
-        zone_size: Some(2),
-        ..Default::default()
-    };
-    let params: ScalarIndexParams = JsonIndexParameters::new(
-        "val",
-        ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::BTree)
-            .with_params(&target_params),
-    )
-    .into();
-    dataset
-        .create_index(
-            &["json"],
-            IndexType::Scalar,
-            Some("json_idx".to_string()),
-            &params,
-            false,
-        )
-        .await
-        .unwrap();
-    drop(dataset);
-
-    let mut dataset = Dataset::open(test_uri.as_str()).await.unwrap();
-    let segments = dataset.load_indices_by_name("json_idx").await.unwrap();
-    let recovered = load_scalar_segment_params(&dataset, &segments[0])
-        .await
-        .unwrap();
-    assert_eq!(recovered.index_type, "json");
-    let recovered_json: serde_json::Value =
-        serde_json::from_str(recovered.params.as_deref().unwrap()).unwrap();
-    assert_eq!(recovered_json["path"], "val");
-    assert_eq!(recovered_json["target_index_type"], "btree");
-    assert_eq!(recovered_json["target_data_type"], "Int64");
-    let recovered_target: BTreeParameters =
-        serde_json::from_str(recovered_json["target_index_parameters"].as_str().unwrap()).unwrap();
-    assert_eq!(recovered_target.zone_size, Some(2));
-
-    // These fragments have no non-null path values from which to infer Int64.
-    dataset
-        .create_index_builder(&["json"], IndexType::Scalar, &recovered)
-        .name("json_idx".to_string())
-        .replace(true)
-        .fragments(vec![1, 2])
-        .await
-        .unwrap();
-    drop(dataset);
-
-    let dataset = Dataset::open(test_uri.as_str()).await.unwrap();
-    let segments = dataset.load_indices_by_name("json_idx").await.unwrap();
-    assert_eq!(segments.len(), 1);
-    assert_eq!(
-        segments[0].fragment_bitmap.as_ref().unwrap(),
-        &roaring::RoaringBitmap::from_iter([1, 2])
-    );
-    assert_eq!(
-        load_scalar_segment_params(&dataset, &segments[0])
-            .await
-            .unwrap(),
-        recovered
-    );
-    let opened = dataset
-        .open_scalar_index("json", &segments[0].uuid, &NoOpMetricsCollector)
-        .await
-        .unwrap();
-    assert_eq!(opened.training_data_type(), Some(DataType::Int64));
-
-    let predicate = "json_get_int(json, 'val') IS NULL";
-    let result = dataset
-        .scan()
-        .filter(predicate)
-        .unwrap()
-        .try_into_batch()
-        .await
-        .unwrap();
-    let mut baseline = dataset.scan();
-    baseline.use_scalar_index(false);
-    let baseline = baseline
-        .filter(predicate)
-        .unwrap()
-        .try_into_batch()
-        .await
-        .unwrap();
-    assert_eq!(result.num_rows(), 4);
-    assert_eq!(result, baseline);
 }
 
 #[rstest]

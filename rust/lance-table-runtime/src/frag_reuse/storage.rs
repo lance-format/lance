@@ -13,7 +13,7 @@ use lance_table::format::pb::fragment_reuse_index_details::{
 use lance_table::format::pb::{ExternalFile, FragmentReuseIndexDetails};
 use lance_table::system_index::frag_reuse::{
     FRAG_REUSE_DETAILS_FILE_NAME, FRAG_REUSE_INDEX_NAME, FragReuseGroup, FragReuseIndexDetails,
-    FragReuseVersion, PreloadedFragReuseHistory,
+    FragReuseVersion, PreloadedFragReuseHistory, history::HistoryFormat,
 };
 use object_store::path::Path;
 use prost::Message;
@@ -486,16 +486,18 @@ pub(super) fn decode_records(content: &[u8]) -> lance_core::Result<InlineContent
     })
 }
 
-/// Package assembled tagged FRI content bytes into a fresh manifest entry,
-/// spilling to an external details file above the inline threshold. The
-/// content must already be validated (a decodable ledger); this only encodes.
-pub async fn build_tagged_frag_reuse_entry(
+/// Package assembled FRI content bytes into a fresh manifest entry in
+/// `format`, spilling to an external details file above the inline
+/// threshold. The content must already be validated for that format; this
+/// only encodes.
+pub async fn build_frag_reuse_entry(
     dataset: &Table,
-    content: Vec<u8>,
+    format: HistoryFormat,
+    content: &[u8],
     fragment_bitmap: RoaringBitmap,
 ) -> lance_core::Result<IndexMetadata> {
     let index_id = Uuid::new_v4();
-    let details_value = encode_tagged_frag_reuse_details(
+    let details_value = encode_frag_reuse_details(
         &dataset.state.object_store,
         dataset.indices_dir(),
         index_id,
@@ -514,11 +516,12 @@ pub async fn build_tagged_frag_reuse_entry(
             type_url: "/lance.table.FragmentReuseIndexDetails".into(),
             value: details_value,
         })),
-        index_version: 1,
+        index_version: format.index_version(),
         created_at: Some(chrono::Utc::now()),
         base_id: None,
-        // The row-map files live in their own directories referenced from the
-        // transitions, not under this entry's uuid.
+        // No files live under this entry's uuid: an external details file is
+        // referenced from `index_details`, and tagged row maps from their
+        // transitions.
         files: None,
         clustering_id: None,
         metadata: Default::default(),
@@ -527,21 +530,21 @@ pub async fn build_tagged_frag_reuse_entry(
     })
 }
 
-/// Encode validated tagged FRI content bytes as an `index_details` value,
+/// Encode validated FRI content bytes as an `index_details` value,
 /// spilling to `<indices_dir>/<index_id>/details.binpb` above the inline
 /// threshold.
-pub(super) async fn encode_tagged_frag_reuse_details(
+pub(super) async fn encode_frag_reuse_details(
     object_store: &ObjectStore,
     indices_dir: Path,
     index_id: Uuid,
-    content: Vec<u8>,
+    content: &[u8],
 ) -> lance_core::Result<Vec<u8>> {
     if content.len() > FRAG_REUSE_INLINE_DETAILS_LIMIT {
         let file_path = indices_dir
             .join(index_id.to_string())
             .join(FRAG_REUSE_DETAILS_FILE_NAME);
         let mut writer = object_store.create(&file_path).await?;
-        writer.write_all(&content).await?;
+        writer.write_all(content).await?;
         writer.shutdown().await?;
         let external_file = ExternalFile {
             path: FRAG_REUSE_DETAILS_FILE_NAME.to_owned(),
@@ -553,7 +556,7 @@ pub(super) async fn encode_tagged_frag_reuse_details(
             &external_file.encode_to_vec(),
         ))
     } else {
-        Ok(encode_length_delimited_field(1, &content))
+        Ok(encode_length_delimited_field(1, content))
     }
 }
 
@@ -611,11 +614,11 @@ pub async fn spill_frag_reuse_history(
             ))
         })
         .await?;
-        let value = encode_tagged_frag_reuse_details(
+        let value = encode_frag_reuse_details(
             &dataset.state.object_store,
             dataset.indices_dir(),
             entry.uuid,
-            content,
+            &content,
         )
         .await?;
         entry.index_details = Some(Arc::new(prost_types::Any {

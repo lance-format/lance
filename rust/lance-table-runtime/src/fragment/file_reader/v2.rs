@@ -234,7 +234,10 @@ impl Reader {
             let missing_headers = projection
                 .fields_pre_order()
                 .filter(|field| {
-                    field.logical_type.is_struct()
+                    let logical_type = &field.logical_type;
+                    (logical_type.is_struct()
+                        || logical_type.is_list()
+                        || logical_type.is_large_list())
                         && !field.is_packed_struct()
                         && !field.is_blob()
                         && !field_id_to_column_idx.contains_key(&(field.id as u32))

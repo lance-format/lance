@@ -563,6 +563,22 @@ impl ZoneMapSoa {
         &self.nan_counts
     }
 
+    pub(super) fn is_all_null(&self) -> bool {
+        if matches!(
+            self.data_type,
+            DataType::Boolean | DataType::Int64 | DataType::Float64 | DataType::Utf8
+        ) {
+            // A zone spans deleted offsets too. For JSON scalar types, missing
+            // extrema and no NaNs prove that every value actually read was null.
+            return self.min_col.null_count() == self.num_zones
+                && self.max_col.null_count() == self.num_zones
+                && !self.has_any_nan;
+        }
+        self.zone_bounds()
+            .zip(self.null_counts())
+            .all(|(bound, &count)| bound.length as u64 == u64::from(count))
+    }
+
     #[inline]
     fn has_both(&self, i: usize) -> bool {
         (self.has_both_bounds[i / 64] & (1u64 << (i % 64))) != 0

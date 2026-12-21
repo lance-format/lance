@@ -5,7 +5,9 @@ use super::*;
 use crate::scalar::inverted::builder::inverted_list_schema_for_version_with_block_size;
 use crate::scalar::inverted::document_tokenizer::DocType;
 use crate::scalar::inverted::index::posting_prewarm::ChunkPostingMode;
+use crate::scalar::inverted::scorer::finite_doc_weight_upper_bound;
 use crate::scalar::inverted::search_memory::{FtsSearchMemory, FtsSearchResults, reserve_bytes};
+use crate::scalar::lance_format::index_payload_budget;
 use datafusion_execution::memory_pool::MemoryReservation;
 use smallvec::SmallVec;
 use std::collections::VecDeque;
@@ -582,9 +584,8 @@ pub(super) fn validate_no_impact_scorer_upper_bound(
             "global BM25 query weight for token {token:?} must be finite and non-negative, got {query_weight}"
         )));
     }
-    let has_finite_bound = scorer.doc_weight_upper_bound().is_some_and(|bound| {
-        bound.is_finite() && bound >= 0.0 && (query_weight * bound).is_finite()
-    });
+    let has_finite_bound = finite_doc_weight_upper_bound(scorer)
+        .is_some_and(|bound| (query_weight * bound).is_finite());
     if !has_finite_bound {
         return Err(Error::invalid_input(format!(
             "global BM25 scorer cannot provide a finite no-impact upper bound for token {token:?}"
@@ -962,7 +963,8 @@ impl InvertedPartition {
             ),
             async {
                 let invert_list_file = store.open_index_file(&posting_path).await?;
-                PostingListReader::try_new(invert_list_file, index_cache).await
+                let budget = index_payload_budget(store.as_ref());
+                PostingListReader::try_new_with_budget(invert_list_file, index_cache, budget).await
             },
             store.open_index_file(&docs_path_owned),
         )?;
@@ -1014,7 +1016,8 @@ impl InvertedPartition {
             ),
             async {
                 let invert_list_file = store.open_index_file(&posting_path).await?;
-                PostingListReader::try_new(invert_list_file, index_cache).await
+                let budget = index_payload_budget(store.as_ref());
+                PostingListReader::try_new_with_budget(invert_list_file, index_cache, budget).await
             },
             store.open_index_file(&docs_path),
         )?;
@@ -1121,7 +1124,7 @@ impl InvertedPartition {
         limit: usize,
         candidates: &mut BTreeSet<String>,
     ) -> Result<()> {
-        if let TokenMap::Fst(ref map) = self.tokens.tokens {
+        if let TokenMap::Fst(map) = self.tokens.token_map() {
             let mut expanded = Vec::new();
             take_fst_keys(map.search(automaton), &mut expanded, limit);
             candidates.extend(expanded);
@@ -1605,7 +1608,8 @@ impl InvertedPartition {
                     PostingList::Plain(_) => Default::default(),
                 })
                 .collect::<Vec<_>>();
-            let pins = memory.pin_postings(&allocations)?;
+            let strict = index_payload_budget(self.store.as_ref()).is_some();
+            let pins = memory.pin_postings(&allocations, strict)?;
             for ((_, _, _, posting), pins) in loaded_postings.iter_mut().zip(pins) {
                 if let PostingList::Compressed(posting) = posting {
                     posting.pin_for_query(pins);

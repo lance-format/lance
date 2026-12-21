@@ -721,6 +721,68 @@ not supported. Neither are candidate fragments that share an ID, which
 manifests from Lance 0.16 and earlier can contain. A plan holds at most
 100,000 splits.
 
+### Size splits by scalar index coverage
+
+A recently appended fragment may need a full scan while older fragments
+can use a scalar index. Group more indexed fragments per worker and give
+the remaining workers smaller tasks.
+
+=== "Python"
+
+    Both `plan_splits` and `plan_aggregate_splits` accept the same
+    keyword-only limits. For aggregates, supply a
+    [Substrait aggregate](#aggregate-scan-splits-in-python) as well.
+
+    ```python
+    predicate = "id LIKE 'abc%'"
+    limits = {"indexed_max_fragments": 3_000, "unindexed_max_fragments": 100}
+    splits = ds.scanner(filter=predicate).plan_splits(**limits)
+
+    scanner = ds.scanner(filter=predicate, substrait_aggregate=aggregate_bytes)
+    plan = scanner.plan_aggregate_splits(**limits)
+    ```
+
+=== "Rust"
+
+    ```rust
+    use lance::dataset::scanner::{AggregateExpr, IndexSplitPolicy, SplitOptions};
+
+    let mut scan = ds.scan();
+    scan.filter("id LIKE 'abc%'")?;
+    let options = SplitOptions::default();
+    let policy = IndexSplitPolicy::default()
+        .with_indexed_max_fragments(3_000)
+        .with_unindexed_max_fragments(100);
+    let splits = scan.plan_splits_by_index(&options, &policy).await?;
+
+    scan.aggregate(AggregateExpr::builder().count_star().alias("n").build())?;
+    let plan = scan.plan_aggregate_splits_by_index(&options, &policy).await?;
+    ```
+
+For 9,000 consecutive fragments covered by a BTree on `id`, followed by
+1,000 uncovered fragments, this produces 3 indexed splits and 10
+unindexed splits. A change in coverage starts a new split in manifest
+order. Four alternating fragments produce four splits even if they would
+fit in one.
+
+The planner uses the indices selected for the scan filter. A fragment
+needs known coverage by every selected search to qualify, including for
+`OR`. Fragments with overlays, missing coverage or no applicable search
+use the unindexed limits. A filter on an individual aggregate has no
+effect on coverage. Workers still apply the same scan filter at the same
+dataset version.
+
+The general `max_rows` and `max_bytes` limits apply to both groups.
+Use `unindexed_max_rows` and `unindexed_max_bytes` in Python, or
+`with_unindexed_max_rows` and `with_unindexed_max_bytes` in Rust, to
+limit unindexed splits further. All limits must be positive. Unindexed
+row and byte limits cannot exceed the corresponding general limits.
+A single row can exceed the byte limit, which does not bound aggregate
+state.
+
+A group with no limits gets one split per nonempty fragment. Omitting
+all four index-specific limits preserves the original split boundaries.
+
 ### Aggregate scan splits in Rust
 
 Use `Scanner::plan_aggregate_splits` for `COUNT(*)`, `COUNT(column)`,
@@ -992,6 +1054,46 @@ apply to distributed Java scans. For a decimal with a negative scale,
 both `AVG(x)` and `AVG(DISTINCT x)` fail before the first batch. Catch
 `UnsupportedOperationException` when calling `scanBatches()`,
 `planAggregateSplits()` or `executeAggregateSplit()`.
+
+### Resume a Python scan with a page token
+
+Use `scanner.to_page()` to resume a deterministic scan without increasing
+the offset on each request. Pagination works with or without an explicit
+`order_by`; if sort keys tie, rows are ordered by physical row address.
+
+```python
+import lance
+
+ds = lance.dataset("events.lance")
+scan = ds.scanner(
+    filter="status = 'ready'",
+    columns=["event_id", "event_time"],
+    order_by=["event_time"],
+)
+page, token = scan.to_page(100)
+if token is not None:
+    next_page, token = scan.to_page(100, page_token=token)
+```
+
+Keep the same scanner, or reopen the original dataset version and recreate
+the scan with the same options. A token from a different snapshot or query
+is rejected. A `None` token marks the final page. Do not combine pagination
+with `limit`, `offset`, or search.
+
+### Count matches while reading a page in Python
+
+Use `to_table_with_total_hits()` on a limited scanner when you need both the
+result rows and the number of matches in the same dataset snapshot. The total is
+independent of the offset and limit: even a page past the end can have matches.
+
+```python
+scan = ds.scanner(filter="label = 2", offset=100, limit=20)
+page, hits = scan.to_table_with_total_hits(up_to=10_000)
+```
+
+Omit `up_to` for an exact count. With a cap, `hits.relation == "eq"` means
+`hits.value` is exact, and `"gte"` means at least that many rows matched.
+This also works for simple row-level text searches, but not vector search.
 
 ### Count matches while reading a page in Rust
 
@@ -1344,11 +1446,13 @@ To address this, Lance provides methods for optimizing dataset layout.
 
 ### Compact data files
 
-Data files can be rewritten so there are fewer files. When passing a
-`target_rows_per_fragment` to `dataset.optimize.compact_files(...)`,
-Lance will skip any fragments that are already above that row count, and rewrite
-others. Fragments will be merged according to their fragment ids, so the inherent
-ordering of the data will be preserved. See [Compaction Algorithm](compaction.md)
+`dataset.optimize.compact_files(...)` can merge adjacent small fragments into
+fewer files. The `target_rows_per_fragment` option sets the target row count
+for each output fragment.
+
+Each rewrite task preserves the relative order of surviving rows. Rewritten
+fragments receive new IDs, so compaction can change row order across the
+dataset. See [Compaction Algorithm](compaction.md)
 for details on candidate selection, boundary splitting, source budgets, and
 re-encode vs. binary copy execution.
 
@@ -1813,3 +1917,147 @@ The flags cannot retroactively fence an older writer that already read a prior
 manifest. Historical homogeneous datasets remain readable by clients that
 support their file versions; see [table versioning](../format/table/versioning.md)
 for the feature flag contract.
+
+## Checked indexed BM25 candidates
+
+`LanceDataset.checked_indexed_bm25` imports opaque global statistics into an
+immutable, process-local context. It supports exact, unboosted row-level
+`MatchQuery` over a top-level UTF8 field in current-format qualified indices.
+Phrase, fuzzy, prefix, compound and list-element queries are unsupported.
+Only committed index segments contribute; unindexed rows are not searched.
+
+The caller must retain the original query, pinned URI/version, immutable snapshot
+identity, index name and statistics bytes together. V1 checks structure, supported
+profile and corpus metadata; it does **not** authenticate producer query, analyzer,
+immutable snapshot provenance or numerical statistics. Matching the supplied
+snapshot identity verifies the worker's pinned handle, not the payload's origin.
+Historical snapshots without immutable identity are rejected. Treat statistics as
+opaque bytes, not a stable public protobuf contract.
+
+The following small example uses application-assigned workers sequentially.
+Assignments, trusted transport, accepted attempts and completion remain the
+external engine's responsibility. Statistics export requires coordinator access
+to the complete named committed index corpus; this is not distributed statistics
+aggregation or a built-in scheduler.
+
+```python
+import tempfile
+
+import lance
+import pyarrow as pa
+from lance.query import MatchQuery
+
+with tempfile.TemporaryDirectory() as uri:
+    ds = lance.write_dataset(
+        pa.table({"text": ["apple banana", "banana", "apple"]}),
+        uri,
+        enable_stable_row_ids=True,
+    )
+    ds.create_scalar_index("text", "INVERTED", name="text_idx")
+    pinned = lance.dataset(uri, version=ds.version)
+    query_spec = {"query": "banana", "column": "text"}
+    query = MatchQuery(**query_spec)
+    identity = pinned.snapshot_identity
+    if identity is None:
+        raise ValueError("immutable snapshot identity required")
+    payload = pinned.fts_global_statistics(query, index_name="text_idx")
+    trusted_request = dict(
+        uri=uri, version=pinned.version, identity=identity,
+        index="text_idx", query=query_spec, statistics=payload,
+    )
+    checked = pinned.checked_indexed_bm25(
+        query, index_name="text_idx", statistics=payload,
+        expected_snapshot_identity=identity,
+    )
+    order = checked.segment_order  # Native corpus order, never UUID sorting.
+    assignments = [order[::2], order[1::2]]
+    assigned = [u for group in assignments for u in group]
+    if len(assigned) != len(set(assigned)) or set(assigned) != set(order):
+        raise ValueError("incomplete or duplicate assignment")
+
+    batches = []
+    for group in assignments:
+        # In another process, send trusted_request and group, not the context.
+        worker = lance.dataset(trusted_request["uri"], version=trusted_request["version"])
+        context = worker.checked_indexed_bm25(
+            MatchQuery(**trusted_request["query"]),
+            index_name=trusted_request["index"],
+            statistics=trusted_request["statistics"],
+            expected_snapshot_identity=trusted_request["identity"],
+        )
+        # Uncapped is the reference profile. See finite-prefix conditions below.
+        batch = context.search_indexed_segments(group, segment_limit=None)
+        meta = batch.schema.metadata
+        assert meta[b"lance.fts.snapshot_identity"].decode() == identity
+        assert meta[b"lance.fts.dataset_version"].decode() == str(pinned.version)
+        assert meta[b"lance.fts.index_name"] == b"text_idx"
+        assert meta[b"lance.fts.column"] == b"text"
+        assert meta[b"lance.fts.contract"] == b"checked-indexed-match-v1"
+        assert all(r["segment_uuid"] in group for r in batch.to_pylist())
+        assert all(order[r["segment_ordinal"]] == r["segment_uuid"]
+                   for r in batch.to_pylist())
+        batches.append(batch)
+
+    # Row expansion is only for this small explanatory example.
+    rows = [r for batch in batches for r in batch.to_pylist()]
+    policies = {b.schema.metadata[b"lance.fts.rank_policy"] for b in batches}
+    if policies == {b"score_rowaddr"}:
+        addresses = pinned.get_row_addresses([r["row_id"] for r in rows])
+        if addresses.null_count:
+            raise ValueError("candidate snapshot/identity inconsistency")
+        for row, address in zip(rows, addresses.to_pylist()):
+            row["address"] = address
+        rows.sort(key=lambda r: (-r["score"], r["address"],
+                                 r["segment_ordinal"], r["segment_rank"]))
+    elif policies == {b"segment_ordinal_rank"}:
+        rows.sort(key=lambda r: (-r["score"], r["segment_ordinal"], r["segment_rank"]))
+    else:
+        raise ValueError("incompatible ranking policies")
+    winners = rows[:2]
+    ids = pa.array([r["row_id"] for r in winners], type=pa.uint64())
+    materialized = pinned.take_row_ids(
+        ids, columns=["_rowid", "text"], missing_row_policy="error",
+    )
+    assert materialized["_rowid"].to_pylist() == ids.to_pylist()
+    result = materialized.append_column(
+        "score", pa.array([r["score"] for r in winners], type=pa.float32()),
+    )
+```
+
+The returned `RecordBatch` has five non-null fields: `row_id: uint64`,
+`score: float32`, `segment_uuid: utf8`, `segment_ordinal: uint64` and
+`segment_rank: uint64`. Batches concatenate native per-segment results in corpus
+ordinal/rank order, including for noncontiguous assignments. Empty assignments
+and zero limits return the same typed schema. Duplicate, malformed or foreign
+UUIDs are rejected before any selected segment search, even with a zero limit.
+
+Schema metadata uses the `lance.fts.` prefix: `contract`, `snapshot_identity`,
+`dataset_version`, `index_name`, `column`, `row_id_mode` (`stable` or `physical`),
+`coordinate_domain=row_id`, `score_domain=bm25`, `granularity=row`, `rank_policy`
+and `segment_limit` (`null` or decimal). These describe interchange semantics,
+not authentication. Full corpus UUID order stays on the context. Native scores
+and deletion visibility are preserved. Metadata validation may inspect broader
+corpus metadata; only assigned segment postings are searched.
+
+`segment_limit=None` retrieves all matches per segment; zero validates assignments
+and returns empty. A positive integer applies independently to **each segment**,
+with no worker-wide truncation. For `m` assigned segments the result may contain
+up to `m * segment_limit` candidates. Finite per-segment prefixes require runtime
+qualification for the native index layout. Global top-k parity additionally
+requires identical trusted query/global statistics and pinned snapshot, complete
+unique assignment, `segment_limit >= k`, the compatible native comparator, no
+post-selection filtering and no global DISTINCT. Do not divide k among workers.
+Stable datasets require physical addresses for ties; sorting logical IDs changes
+the native policy. Native cutoff completion may internally retrieve more rows.
+
+The engine must accept every assigned contributor exactly once, including empty
+results, reject duplicate attempts and preserve native occurrences rather than
+silently deduplicating row IDs. There is no unindexed-tail completion or residual
+execution here. Existing `take_row_ids` preserves requested order and duplicates;
+strict missing-row handling protects score/row alignment. `get_row_addresses`
+and `take_row_addrs` remain available for address-based consumers.
+
+Contexts cannot be pickled or retargeted by later Dataset checkout. Workers
+reconstruct them from trusted bytes/context. Arrow results own their buffers and
+outlive the context. The default 64 MiB import budget limits encoded bytes and
+native reconstruction checks, not total heap, candidate batches or tie replay.

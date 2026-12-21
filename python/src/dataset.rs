@@ -42,6 +42,7 @@ use tokio::sync::{Notify, oneshot};
 use uuid::Uuid;
 
 use lance::dataset::cleanup::{CleanupFileKind, CleanupPolicyBuilder, parse_cleanup_policy};
+use lance::dataset::mem_wal::WriterOptions;
 use lance::dataset::refs::{BranchLocation, Ref, TagContents};
 use lance::dataset::rowids::row_ids_to_row_addrs;
 use lance::dataset::scanner::{
@@ -122,6 +123,7 @@ use self::cleanup::{
 use self::commit::PyCommitLock;
 use self::delta::DatasetDeltaBuilder;
 use self::io_stats::IoStats;
+use self::manifest_info::ManifestInfo;
 use self::sql::SqlQueryBuilder;
 use self::write::{PyWriteDest, transforms_from_python};
 
@@ -131,6 +133,7 @@ pub mod cleanup;
 pub mod commit;
 pub(crate) mod delta;
 pub mod io_stats;
+pub(crate) mod manifest_info;
 pub(crate) mod merge_insert;
 pub mod optimize;
 pub mod optimize_indices;
@@ -223,20 +226,8 @@ fn configure_read_blob_ranges_builder(
     builder
 }
 
-fn stats_log_interval_from_millis(ms: u64) -> Option<std::time::Duration> {
-    if ms == 0 {
-        None
-    } else {
-        Some(std::time::Duration::from_millis(ms))
-    }
-}
-
-/// Build a `ShardWriterConfig` from optional MemWAL writer keyword arguments.
-///
-/// Returns `None` when no keyword argument is supplied, so callers can tell
-/// "use the defaults" apart from an explicit configuration.
 #[allow(clippy::too_many_arguments)]
-fn writer_config_from_kwargs(
+fn writer_options_from_kwargs(
     durable_write: Option<bool>,
     max_wal_buffer_size: Option<usize>,
     max_wal_flush_interval_ms: Option<u64>,
@@ -248,51 +239,23 @@ fn writer_config_from_kwargs(
     backpressure_log_interval_ms: Option<u64>,
     stats_log_interval_ms: Option<u64>,
     hnsw_params: Option<HashMap<String, HashMap<String, u32>>>,
-) -> PyResult<Option<lance::dataset::mem_wal::ShardWriterConfig>> {
+) -> PyResult<WriterOptions> {
     use std::time::Duration;
 
-    let mut config = lance::dataset::mem_wal::ShardWriterConfig::default();
-    let mut any = false;
-    if let Some(v) = durable_write {
-        config = config.with_durable_write(v);
-        any = true;
-    }
-    if let Some(v) = max_wal_buffer_size {
-        config = config.with_max_wal_buffer_size(v);
-        any = true;
-    }
-    if let Some(v) = max_wal_flush_interval_ms {
-        config = config.with_max_wal_flush_interval(Duration::from_millis(v));
-        any = true;
-    }
-    if let Some(v) = max_memtable_size {
-        config = config.with_max_memtable_size(v);
-        any = true;
-    }
-    if let Some(v) = max_memtable_rows {
-        config = config.with_max_memtable_rows(v);
-        any = true;
-    }
-    if let Some(v) = max_memtable_batches {
-        config = config.with_max_memtable_batches(v);
-        any = true;
-    }
-    if let Some(v) = max_unflushed_memtable_bytes {
-        config = config.with_max_unflushed_memtable_bytes(v);
-        any = true;
-    }
-    if let Some(v) = manifest_scan_batch_size {
-        config = config.with_manifest_scan_batch_size(v);
-        any = true;
-    }
-    if let Some(v) = backpressure_log_interval_ms {
-        config = config.with_backpressure_log_interval(Duration::from_millis(v));
-        any = true;
-    }
-    if let Some(v) = stats_log_interval_ms {
-        config = config.with_stats_log_interval(stats_log_interval_from_millis(v));
-        any = true;
-    }
+    let mut options = WriterOptions {
+        durable_write,
+        max_wal_buffer_size,
+        max_wal_flush_interval: max_wal_flush_interval_ms.map(|ms| Some(Duration::from_millis(ms))),
+        max_memtable_size,
+        max_memtable_rows,
+        max_memtable_batches,
+        max_unflushed_memtable_bytes,
+        manifest_scan_batch_size,
+        backpressure_log_interval: backpressure_log_interval_ms.map(Duration::from_millis),
+        stats_log_interval: stats_log_interval_ms
+            .map(|ms| (ms != 0).then(|| Duration::from_millis(ms))),
+        ..Default::default()
+    };
     if let Some(overrides) = hnsw_params {
         // {index_name: {param: value}} -> HnswBuildParams, rejecting unknown
         // keys so typos surface instead of being silently ignored.
@@ -312,11 +275,10 @@ fn writer_config_from_kwargs(
                     }
                 }
             }
-            config = config.with_hnsw_params(index_name, build);
-            any = true;
+            options.hnsw_params.insert(index_name, build);
         }
     }
-    Ok(any.then_some(config))
+    Ok(options)
 }
 
 fn convert_reader(reader: &Bound<PyAny>) -> PyResult<Box<dyn RecordBatchReader + Send>> {
@@ -1329,6 +1291,28 @@ impl Dataset {
             })?
             .infer_error()?;
         Ok(PyBytes::new(py, &statistics))
+    }
+
+    #[pyo3(signature = (query, *, index_name, statistics, expected_snapshot_identity, max_import_bytes))]
+    #[allow(clippy::too_many_arguments)]
+    fn checked_indexed_bm25(
+        &self,
+        py: Python<'_>,
+        query: PyFullTextQuery,
+        index_name: String,
+        statistics: &Bound<'_, PyBytes>,
+        expected_snapshot_identity: &str,
+        max_import_bytes: &Bound<'_, PyAny>,
+    ) -> PyResult<crate::fts::PyCheckedIndexedBm25> {
+        crate::fts::PyCheckedIndexedBm25::import(
+            py,
+            self.ds.clone(),
+            query,
+            index_name,
+            statistics,
+            expected_snapshot_identity,
+            max_import_bytes,
+        )
     }
 
     /// Remap row addresses across compactions still recorded in the
@@ -2556,6 +2540,14 @@ impl Dataset {
         self.ds.uuid().map(|id| id.to_string())
     }
 
+    /// Structured fields from the opened manifest.
+    ///
+    /// Reads the snapshot already in memory. Does not parse
+    /// [`Self::serialized_manifest`].
+    fn manifest_info(&self) -> ManifestInfo {
+        ManifestInfo::from(self.ds.manifest())
+    }
+
     /// Fetches the currently checked out version of the dataset.
     fn version(&self) -> PyResult<u64> {
         Ok(self.ds.version_id())
@@ -2640,13 +2632,14 @@ impl Dataset {
     }
 
     /// Deep clone the selected version into a new dataset.
-    #[pyo3(signature = (target_path, reference, storage_options=None))]
+    #[pyo3(signature = (target_path, reference, storage_options=None, *, resume=false))]
     fn deep_clone(
         &mut self,
         py: Python,
         target_path: String,
         reference: Option<Bound<PyAny>>,
         storage_options: Option<HashMap<String, String>>,
+        resume: bool,
     ) -> PyResult<Self> {
         let store_params = storage_options.as_ref().map(|opts| ObjectStoreParams {
             storage_options_accessor: Some(Arc::new(
@@ -2660,7 +2653,7 @@ impl Dataset {
         let ds = rt()
             .block_on(
                 Some(py),
-                new_self.deep_clone(&target_path, reference, store_params),
+                new_self.deep_clone_with_resume(&target_path, reference, store_params, resume),
             )?
             .map_err(|err: Error| PyIOError::new_err(err.to_string()))?;
 
@@ -3604,6 +3597,19 @@ impl Dataset {
             .block_on(None, self.ds.statistics().zone_statistics(&index_name))?
             .infer_error()?;
         batch.to_pyarrow(py)
+    }
+
+    /// Exact ZoneMap null row positions, or ``None`` when no null bitmap is persisted.
+    #[pyo3(signature = (index_name))]
+    fn zone_null_rows<'py>(
+        &self,
+        py: Python<'py>,
+        index_name: String,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let rows = rt()
+            .block_on(None, self.ds.statistics().zone_null_rows(&index_name))?
+            .infer_error()?;
+        rows.map(|array| array.to_data().to_pyarrow(py)).transpose()
     }
 
     #[pyo3(signature = (filter=None))]
@@ -4658,7 +4664,7 @@ impl Dataset {
             ));
         }
 
-        let writer_config = writer_config_from_kwargs(
+        let options = writer_options_from_kwargs(
             durable_write,
             max_wal_buffer_size,
             max_wal_flush_interval_ms,
@@ -4689,8 +4695,8 @@ impl Dataset {
                 if let Some(maintained_indexes) = maintained_indexes {
                     builder = builder.maintained_indexes(maintained_indexes);
                 }
-                if let Some(config) = writer_config {
-                    builder = builder.writer_config_defaults(config);
+                if options != WriterOptions::default() {
+                    builder = builder.writer_defaults(options.with_builtin_defaults());
                 }
                 builder.execute().await?;
                 Ok::<Arc<LanceDataset>, lance_core::Error>(ds)
@@ -4801,12 +4807,10 @@ impl Dataset {
         stats_log_interval_ms: Option<u64>,
         hnsw_params: Option<HashMap<String, HashMap<String, u32>>>,
     ) -> PyResult<crate::mem_wal::PyShardWriter> {
-        use lance::dataset::mem_wal::DatasetMemWalExt;
-
         let uuid = uuid::Uuid::parse_str(&shard_id)
             .map_err(|e| PyValueError::new_err(format!("Invalid shard_id UUID: {}", e)))?;
 
-        let config = writer_config_from_kwargs(
+        let options = writer_options_from_kwargs(
             durable_write,
             max_wal_buffer_size,
             max_wal_flush_interval_ms,
@@ -4818,15 +4822,15 @@ impl Dataset {
             backpressure_log_interval_ms,
             stats_log_interval_ms,
             hnsw_params,
-        )?
-        .unwrap_or_default();
-
+        )?;
         let ds = self.ds.clone();
         let writer = rt()
-            .block_on(
-                Some(py),
-                async move { ds.mem_wal_writer(uuid, config).await },
-            )?
+            .block_on(Some(py), async move {
+                ds.mem_wal_writer_builder(uuid)
+                    .with_options(options)
+                    .open()
+                    .await
+            })?
             .map_err(|e| PyIOError::new_err(e.to_string()))?;
 
         Ok(crate::mem_wal::PyShardWriter::new(
@@ -5562,6 +5566,22 @@ fn prepare_vector_index_params(
             ivf_params.sample_rate = sample_rate;
             pq_params.sample_rate = sample_rate;
             sq_params.sample_rate = sample_rate;
+        }
+        if let Some(rate) = kwargs.get_item("sq_sample_rate")?
+            && !rate.is_none()
+        {
+            if !matches!(index_type, "IVF_SQ" | "IVF_HNSW_SQ") {
+                return Err(PyValueError::new_err(
+                    "sq_sample_rate requires an IVF_SQ or IVF_HNSW_SQ index",
+                ));
+            }
+            if rate.is_instance_of::<PyBool>() {
+                return Err(PyTypeError::new_err("sq_sample_rate must be an integer"));
+            }
+            sq_params.sample_rate = extract_in_range("sq_sample_rate", &rate)?;
+            if sq_params.sample_rate == 0 {
+                return Err(PyValueError::new_err("sq_sample_rate must be positive"));
+            }
         }
 
         if let Some(max_iters) = kwargs.get_item("max_iters")? {

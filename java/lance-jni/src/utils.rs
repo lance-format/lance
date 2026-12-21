@@ -499,6 +499,12 @@ pub fn get_vector_index_params(
                 }
             }
 
+            crate::partition_artifact::apply_artifact_options(
+                env,
+                &ivf_params_obj,
+                &mut ivf_params,
+            )?;
+
             stages.push(StageParams::Ivf(ivf_params));
 
             // Parse HnswBuildParams

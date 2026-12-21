@@ -1705,10 +1705,22 @@ def test_remap_row_addrs(tmp_path: Path):
     new = dict(zip(after["id"].to_pylist(), after["_rowaddr"].to_pylist()))
 
     sample = [0, 137, 999]
-    remapped = ds.remap_row_addrs(
-        pa.array([old[i] for i in sample], pa.uint64())
-    ).to_pylist()
-    assert remapped == [new[i] for i in sample]
+    addresses = [old[i] for i in sample]
+    expected = [new[i] for i in sample]
+    assert ds.remap_row_addrs(pa.array(addresses, pa.uint64())).to_pylist() == expected
+    assert ds.remap_row_addrs(pa.array(addresses)).to_pylist() == expected
+    assert ds.remap_row_addrs(addresses).to_pylist() == expected
+    chunks = pa.chunked_array([addresses, [None, addresses[0]]])
+    assert ds.remap_row_addrs(chunks).to_pylist() == expected + [None, expected[0]]
+
+    with pytest.raises(ValueError):
+        ds.remap_row_addrs(pa.array([-1]))
+    with pytest.raises(ValueError):
+        ds.remap_row_addrs([1 << 64])
+    with pytest.raises(TypeError):
+        ds.remap_row_addrs([1.5])
+    with pytest.raises(TypeError):
+        ds.remap_row_addrs(pa.array([1.0]))
 
 
 @pytest.mark.parametrize("min_bytes", [None, 1024 * 1024, 0, -1, 1024 * 1024 + 1])

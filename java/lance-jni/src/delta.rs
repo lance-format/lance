@@ -3,11 +3,12 @@
 
 use crate::arrow_compat::widen_stream_for_java;
 use crate::blocking_dataset::{BlockingDataset, NATIVE_DATASET};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
 use crate::transaction::{CommitMetadata, convert_to_java_transaction};
 use crate::{RT, block_on};
 use arrow::ffi_stream::FFI_ArrowArrayStream;
+use chrono::{DateTime, Utc};
 use jni::JNIEnv;
 use jni::objects::{JObject, JValue};
 use jni::sys::jlong;
@@ -42,12 +43,32 @@ fn attach_native_delta<'local>(
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_lance_delta_DatasetDeltaBuilder_nativeBuild<'local>(
+    env: JNIEnv<'local>,
+    _obj: JObject<'local>,
+    java_dataset: JObject<'local>,
+    compared_against_obj: JObject<'local>,
+    begin_version_obj: JObject<'local>,
+    end_version_obj: JObject<'local>,
+) -> JObject<'local> {
+    Java_org_lance_Dataset_nativeBuildDelta(
+        env,
+        java_dataset,
+        compared_against_obj,
+        begin_version_obj,
+        end_version_obj,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_delta_DatasetDeltaBuilder_nativeBuildWithDates<'local>(
     mut env: JNIEnv<'local>,
     _obj: JObject<'local>,
     java_dataset: JObject<'local>,
     compared_against_obj: JObject<'local>,
     begin_version_obj: JObject<'local>,
     end_version_obj: JObject<'local>,
+    begin_date_obj: JObject<'local>,
+    end_date_obj: JObject<'local>,
 ) -> JObject<'local> {
     ok_or_throw!(
         env,
@@ -56,7 +77,9 @@ pub extern "system" fn Java_org_lance_delta_DatasetDeltaBuilder_nativeBuild<'loc
             java_dataset,
             compared_against_obj,
             begin_version_obj,
-            end_version_obj
+            end_version_obj,
+            Some(&begin_date_obj),
+            Some(&end_date_obj),
         )
     )
 }
@@ -76,9 +99,43 @@ pub extern "system" fn Java_org_lance_Dataset_nativeBuildDelta<'local>(
             java_dataset,
             compared_against_obj,
             begin_version_obj,
-            end_version_obj
+            end_version_obj,
+            None,
+            None,
         )
     )
+}
+
+fn instant_parts_to_datetime(epoch_secs: i64, nanos: i32, field: &str) -> Result<DateTime<Utc>> {
+    let nanos = u32::try_from(nanos).map_err(|_| {
+        Error::input_error(format!(
+            "{field} has invalid nanoseconds {nanos} (expected 0..1_000_000_000)"
+        ))
+    })?;
+    if nanos >= 1_000_000_000 {
+        return Err(Error::input_error(format!(
+            "{field} has invalid nanoseconds {nanos} (expected 0..1_000_000_000)"
+        )));
+    }
+    DateTime::from_timestamp(epoch_secs, nanos).ok_or_else(|| {
+        Error::input_error(format!(
+            "{field} ({epoch_secs}s, {nanos}ns) is outside the supported timestamp range"
+        ))
+    })
+}
+
+fn optional_instant_from_java(
+    env: &mut JNIEnv,
+    obj: &JObject,
+    field: &str,
+) -> Result<Option<DateTime<Utc>>> {
+    env.get_optional(obj, |env, instant_obj| {
+        let epoch_secs = env
+            .call_method(&instant_obj, "getEpochSecond", "()J", &[])?
+            .j()?;
+        let nanos = env.call_method(&instant_obj, "getNano", "()I", &[])?.i()?;
+        instant_parts_to_datetime(epoch_secs, nanos, field)
+    })
 }
 
 fn inner_native_build<'local>(
@@ -87,10 +144,20 @@ fn inner_native_build<'local>(
     compared_against_obj: JObject<'local>,
     begin_version_obj: JObject<'local>,
     end_version_obj: JObject<'local>,
+    begin_date_obj: Option<&JObject<'local>>,
+    end_date_obj: Option<&JObject<'local>>,
 ) -> Result<JObject<'local>> {
     let compared_against = env.get_u64_bits_opt(&compared_against_obj)?;
     let begin_version = env.get_u64_bits_opt(&begin_version_obj)?;
     let end_version = env.get_u64_bits_opt(&end_version_obj)?;
+    let begin_date = begin_date_obj
+        .map(|obj| optional_instant_from_java(env, obj, "beginDate"))
+        .transpose()?
+        .flatten();
+    let end_date = end_date_obj
+        .map(|obj| optional_instant_from_java(env, obj, "endDate"))
+        .transpose()?
+        .flatten();
 
     let delta = {
         let dataset_guard =
@@ -107,6 +174,12 @@ fn inner_native_build<'local>(
         }
         if let Some(end) = end_version {
             builder = builder.with_end_version(end);
+        }
+        if let Some(begin) = begin_date {
+            builder = builder.with_begin_date(begin);
+        }
+        if let Some(end) = end_date {
+            builder = builder.with_end_date(end);
         }
         builder.build()?
     };
@@ -216,6 +289,33 @@ fn inner_get_updated_rows<'local>(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_delta_DatasetDelta_nativeGetUpsertedRows<'local>(
+    mut env: JNIEnv<'local>,
+    j_delta: JObject<'local>,
+    stream_addr: jlong,
+    options: JObject<'local>,
+) {
+    ok_or_throw_without_return!(
+        env,
+        inner_get_upserted_rows(&mut env, j_delta, stream_addr, options)
+    )
+}
+
+fn inner_get_upserted_rows<'local>(
+    env: &mut JNIEnv,
+    j_delta: JObject<'local>,
+    stream_addr: jlong,
+    java_options: JObject<'local>,
+) -> Result<()> {
+    let options = delta_scan_options_from_java(env, &java_options)?;
+    let delta_guard =
+        unsafe { env.get_rust_field::<_, _, BlockingDatasetDelta>(&j_delta, NATIVE_DELTA) }?;
+
+    let stream = block_on(delta_guard.inner.get_upserted_rows_with_options(&options))?;
+    export_row_stream(stream_addr, stream)
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_lance_delta_DatasetDelta_nativeGetDeletedRowIds<'local>(
     mut env: JNIEnv<'local>,
     j_delta: JObject<'local>,
@@ -258,4 +358,52 @@ pub extern "system" fn Java_org_lance_delta_DatasetDelta_releaseNativeDelta(
 fn inner_release_native_delta(env: &mut JNIEnv, obj: JObject, _handle: jlong) -> Result<()> {
     let _: BlockingDatasetDelta = unsafe { env.take_rust_field(obj, NATIVE_DELTA) }?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::instant_parts_to_datetime;
+    use chrono::{DateTime, Utc};
+    use rstest::rstest;
+
+    #[rstest]
+    #[case(1_700_000_000, 123_456_789)]
+    #[case(0, 0)]
+    #[case(0, 1)]
+    #[case(-1, 500_000_000)]
+    #[case(-1, 999_999_999)]
+    #[case(
+        DateTime::<Utc>::MIN_UTC.timestamp(),
+        DateTime::<Utc>::MIN_UTC.timestamp_subsec_nanos() as i32
+    )]
+    #[case(
+        DateTime::<Utc>::MAX_UTC.timestamp(),
+        DateTime::<Utc>::MAX_UTC.timestamp_subsec_nanos() as i32
+    )]
+    fn test_instant_parts_to_datetime_valid(#[case] secs: i64, #[case] nanos: i32) {
+        let dt = instant_parts_to_datetime(secs, nanos, "beginDate").unwrap();
+        assert_eq!(dt.timestamp(), secs);
+        assert_eq!(dt.timestamp_subsec_nanos(), nanos as u32);
+    }
+
+    #[rstest]
+    #[case(-31_557_014_167_219_200, 0)] // Java Instant.MIN
+    #[case(31_556_889_864_403_199, 999_999_999)] // Java Instant.MAX
+    #[case(i64::MIN, 0)]
+    #[case(i64::MAX, 999_999_999)]
+    #[case(0, -1)]
+    #[case(0, 1_000_000_000)]
+    #[case(0, 1_500_000_000)]
+    fn test_instant_parts_to_datetime_rejects_invalid(#[case] secs: i64, #[case] nanos: i32) {
+        let err = instant_parts_to_datetime(secs, nanos, "beginDate").unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.starts_with("java/lang/IllegalArgumentException: "),
+            "expected IllegalArgumentException, got: {message}"
+        );
+        assert!(
+            message.contains("beginDate"),
+            "expected field name in error message, got: {message}"
+        );
+    }
 }

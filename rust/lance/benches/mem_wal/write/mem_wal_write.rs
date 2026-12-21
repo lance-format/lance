@@ -57,7 +57,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use lance::dataset::mem_wal::{DatasetMemWalExt, ShardWriterConfig};
+use lance::dataset::mem_wal::{DatasetMemWalExt, ShardWriterConfig, WriterOptions};
 use lance::dataset::{Dataset, WriteParams};
 use lance::index::DatasetIndexExt;
 use lance::index::vector::VectorIndexParams;
@@ -599,48 +599,19 @@ fn bench_lance_memwal_write(c: &mut Criterion) {
 
                                 // Create a NEW shard for each iteration
                                 let shard_id = Uuid::new_v4();
-                                let default_config = ShardWriterConfig::default();
-                                let config = ShardWriterConfig {
-                                    shard_id,
-                                    dir_id: String::new(),
-                                    shard_spec_id: 0,
-                                    max_wal_persist_retries: 3,
-                                    wal_persist_retry_base_delay: std::time::Duration::from_millis(
-                                        50,
-                                    ),
-                                    durable_write: durable,
-                                    max_wal_buffer_size: max_wal_buffer_size
-                                        .unwrap_or(default_config.max_wal_buffer_size),
-                                    max_wal_flush_interval: max_flush_interval
-                                        .unwrap_or(default_config.max_wal_flush_interval),
-                                    max_memtable_size: max_memtable_size
-                                        .unwrap_or(default_config.max_memtable_size),
-                                    max_memtable_rows: default_config.max_memtable_rows,
-                                    max_memtable_batches: default_config.max_memtable_batches,
-                                    manifest_scan_batch_size: default_config
-                                        .manifest_scan_batch_size,
-                                    max_unflushed_memtable_bytes: default_config
-                                        .max_unflushed_memtable_bytes,
-                                    backpressure_log_interval: default_config
-                                        .backpressure_log_interval,
-                                    stats_log_interval: default_config.stats_log_interval,
-                                    frozen_memtable_grace: default_config.frozen_memtable_grace,
-                                    enable_memtable,
-                                    hnsw_params: default_config.hnsw_params,
-                                    warmer: None,
-                                    observer: None,
-                                    store_params: default_config.store_params,
-                                    session: default_config.session,
-                                    mem_index_registry: default_config.mem_index_registry,
-                                    index_overrides: default_config.index_overrides,
-                                    // Measure the built-in per-shard valve, not
-                                    // an injected policy.
-                                    backpressure: None,
-                                };
-
-                                // Get writer through Dataset API (index configs loaded automatically)
-                                let writer =
-                                    dataset.mem_wal_writer(shard_id, config).await.unwrap();
+                                let writer = dataset
+                                    .mem_wal_writer_builder(shard_id)
+                                    .with_durable_write(durable)
+                                    .with_enable_memtable(enable_memtable)
+                                    .with_options(WriterOptions {
+                                        max_wal_buffer_size,
+                                        max_wal_flush_interval: max_flush_interval,
+                                        max_memtable_size,
+                                        ..Default::default()
+                                    })
+                                    .open()
+                                    .await
+                                    .unwrap();
 
                                 // Time writes (excluding close to measure pure put throughput)
                                 let start = Instant::now();

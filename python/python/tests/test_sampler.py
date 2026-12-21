@@ -1165,6 +1165,41 @@ def test_torch_sampled_row_ids(
     ]
 
 
+def test_filtered_sample_after_deleted_prefix(tmp_path, preserve_random_state):
+    ds = lance.write_dataset(
+        pa.table({"id": range(20), "value": [None] * 15 + list(range(15, 20))}),
+        tmp_path,
+    )
+    ds.delete("id < 10")
+    ds = lance.dataset(
+        tmp_path, default_scan_options={"include_deleted_rows": True, "offset": 2}
+    )
+    expected = ds.to_table(columns=["value"], with_row_id=True).drop_null()
+    batches = maybe_sample(ds, 5, "value", filt="value is not null", with_row_id=True)
+    actual = pa.Table.from_batches(list(batches), schema=expected.schema)
+    assert actual.sort_by("value").equals(expected)
+
+
+@pytest.mark.parametrize("limit,max_takes", [(3, 1), (3, 100), (0, 1), (None, 100)])
+def test_filtered_sample_respects_saved_window(
+    tmp_path, limit, max_takes, preserve_random_state
+):
+    values = [None if i == 8 else i for i in range(20)]
+    lance.write_dataset(
+        pa.table({"id": range(20), "value": values}), tmp_path, max_rows_per_file=4
+    )
+    ds = lance.dataset(
+        tmp_path,
+        default_scan_options={"filter": "id % 2 = 0", "offset": 3, "limit": limit},
+    )
+    expected = ds.to_table(columns=["value"], with_row_id=True).drop_null()
+    batches = maybe_sample(
+        ds, 12, "value", max_takes=max_takes, filt="value is not null", with_row_id=True
+    )
+    actual = pa.Table.from_batches(list(batches), schema=expected.schema)
+    assert actual.sort_by("value").equals(expected)
+
+
 @pytest.mark.parametrize("with_row_id", [False, True])
 def test_filtered_sample_preserves_implicit_row_ids(
     tmp_path, preserve_random_state, with_row_id
@@ -1518,3 +1553,44 @@ def test_batch_shard_preserves_snapshot(tmp_path, legacy, computed):
         104,
         105,
     ]
+
+
+@pytest.mark.parametrize("max_takes", [1, 100])
+def test_maybe_sample_saved_window(tmp_path, max_takes, preserve_numpy_state):
+    uri = tmp_path / "data.lance"
+    lance.write_dataset(pa.table({"id": range(50)}), uri, max_rows_per_file=5)
+    ds = lance.dataset(
+        uri, default_scan_options={"filter": "id % 2 = 0", "offset": 4, "limit": 20}
+    )
+    eligible = set(ds.to_table()["id"].to_pylist())
+    np.random.seed(29)
+    batches = list(
+        maybe_sample(
+            ds,
+            8,
+            {"feature": "id * 2"},
+            max_takes=max_takes,
+            batch_size=3,
+            with_row_id=True,
+        )
+    )
+    result = pa.Table.from_batches(batches)
+    ids = [value // 2 for value in result["feature"].to_pylist()]
+    assert len(ids) == len(set(ids)) == 8
+    assert set(ids) <= eligible
+    assert all(0 < len(batch) <= 3 for batch in batches)
+    assert ds.take_row_ids(result["_rowid"], columns=["id"])["id"].to_pylist() == ids
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_fragment_sampler_shards_only_saved_fragments(tmp_path, rank):
+    uri = tmp_path / "data.lance"
+    ds = lance.write_dataset(pa.table({"id": range(8)}), uri, max_rows_per_file=2)
+    fragments = ds.get_fragments()[1::2]
+    view = lance.dataset(uri, default_scan_options={"fragments": fragments})
+    sampler = ShardedFragmentSampler(rank, 2)
+    assert [
+        row
+        for batch in sampler(view, columns=["id"])
+        for row in batch["id"].to_pylist()
+    ] == fragments[rank].to_table()["id"].to_pylist()

@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use crate::dataset::DatasetRuntimeConfig;
 use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::transaction::{Operation, Transaction};
 use crate::index::field_dependencies::input_field_ids;
@@ -31,7 +32,10 @@ use lance_index::vector::hnsw::builder::HnswBuildParams;
 use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::pq::PQBuildParams;
 use lance_index::vector::sq::builder::SQBuildParams;
-use lance_io::object_store::{ObjectStore, ObjectStoreParams, StorageOptionsAccessor};
+use lance_io::object_store::{
+    ObjectStore, ObjectStoreParams, StorageOptionsAccessor, WrappingObjectStore,
+};
+use lance_io::utils::tracking_store::IOTracker;
 use lance_linalg::distance::DistanceType;
 use rstest::rstest;
 use tracing::instrument::WithSubscriber;
@@ -2496,6 +2500,95 @@ async fn test_opt_b_named_branch_recreation_checks_branch_existence() {
     );
 }
 
+#[rstest]
+#[case::retained_cache_hit(true)]
+#[case::listing_cache_hit(false)]
+#[tokio::test]
+async fn test_named_branch_recreation_rejects_warm_index_metadata_cache(
+    #[case] keep_retained: bool,
+) {
+    let test_dir = TempStrDir::default();
+    let mut main_ds = gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .into_dataset(
+            test_dir.as_str(),
+            FragmentCount::from(1),
+            FragmentRowCount::from(16),
+        )
+        .await
+        .unwrap();
+    main_ds
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            Some("id_idx".into()),
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let version = main_ds.version().version;
+    let branch_ds = main_ds
+        .create_branch("feature", version, None)
+        .await
+        .unwrap();
+    let branch_uri = branch_ds.uri().to_string();
+
+    let session = Arc::new(Session::default());
+    let mut opened = DatasetBuilder::from_uri(&branch_uri)
+        .with_session(session)
+        .load()
+        .await
+        .unwrap();
+
+    // Warm both the snapshot-retained listing and the shared index metadata cache.
+    let warmed = opened
+        .table_view()
+        .to_table()
+        .load_index_metadata()
+        .await
+        .unwrap();
+    assert!(warmed.iter().any(|idx| idx.name == "id_idx"));
+
+    if !keep_retained {
+        opened.table_state.clear_loaded_index_metadata();
+    }
+
+    // Delete and recreate branch "feature" -> incarnation changes.
+    main_ds.delete_branch("feature").await.unwrap();
+    let _recreated = main_ds
+        .create_branch("feature", version, None)
+        .await
+        .unwrap();
+
+    let err = opened
+        .table_view()
+        .to_table()
+        .load_index_metadata()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::Error::RefNotFound { .. }),
+        "deleted+recreated branch must fail ensure_branch_exists on warm cache, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("branch feature"),
+        "unexpected error message: {err}"
+    );
+
+    let err = opened
+        .index_scan_statistics_many(
+            &["id_idx".to_string()],
+            IndexScanStatisticsOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::Error::RefNotFound { .. }),
+        "index_scan_statistics_many must fail ensure_branch_exists on warm cache, got {err:?}"
+    );
+}
+
 #[tokio::test]
 async fn test_opt_c2_merge_existing_index_segments_persists_both_metadata_size_hints() {
     use arrow_array::FixedSizeListArray;
@@ -2560,5 +2653,102 @@ async fn test_opt_c2_merge_existing_index_segments_persists_both_metadata_size_h
     assert_eq!(
         committed[0].file_metadata_size_map(),
         merged.file_metadata_size_map()
+    );
+}
+
+#[tokio::test]
+async fn test_reconfigure_base_store_params_rebinds_live_vector_index() {
+    let base_dir = TempStrDir::default();
+    let target_dir = TempStrDir::default();
+    let mut source = gen_batch()
+        .col("vector", array::rand_vec::<Float32Type>(32.into()))
+        .into_dataset(
+            base_dir.as_str(),
+            FragmentCount::from(2),
+            FragmentRowCount::from(32),
+        )
+        .await
+        .unwrap();
+    source
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vector_idx".into()),
+            &VectorIndexParams::ivf_flat(2, DistanceType::L2),
+            false,
+        )
+        .await
+        .unwrap();
+    let base_uri = source.uri().to_string();
+    let cloned = source
+        .shallow_clone(target_dir.as_str(), source.version().version, None)
+        .await
+        .unwrap();
+
+    let tracker_a = Arc::new(IOTracker::default());
+    let tracker_b = Arc::new(IOTracker::default());
+    let params_with_wrapper = |tracker: &Arc<IOTracker>| ObjectStoreParams {
+        object_store_wrapper: Some(tracker.clone() as Arc<dyn WrappingObjectStore>),
+        ..Default::default()
+    };
+
+    let original = cloned
+        .reconfigure(DatasetRuntimeConfig {
+            base_store_params: HashMap::from([(base_uri.clone(), params_with_wrapper(&tracker_a))]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let indices = original.load_indices_by_name("vector_idx").await.unwrap();
+    assert_eq!(indices.len(), 1);
+    let meta = &indices[0];
+    assert!(
+        meta.base_id.is_some(),
+        "shallow-cloned vector index must reference the source base"
+    );
+
+    // Open the vector index through tracker_a, populating opened_vector_indices.
+    let h1 = original
+        .open_vector_index_for_query("vector", &meta.uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let _ = tracker_a.incremental_stats();
+    let _ = tracker_b.incremental_stats();
+
+    let reconfigured = original
+        .reconfigure(DatasetRuntimeConfig {
+            base_store_params: HashMap::from([(base_uri, params_with_wrapper(&tracker_b))]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let h2 = reconfigured
+        .open_vector_index_for_query("vector", &meta.uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert!(
+        !Arc::ptr_eq(&h1, &h2),
+        "reconfigure with updated base_store_params must not reuse live vector index bound to old base store"
+    );
+
+    // Verify reads through the reconfigured handle use tracker_b, not tracker_a.
+    let query = arrow_array::Float32Array::from(vec![0.0f32; 32]);
+    let _ = reconfigured
+        .scan()
+        .nearest("vector", &query, 5)
+        .unwrap()
+        .nprobes(2)
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        tracker_a.incremental_stats().read_iops,
+        0,
+        "reconfigured handle must not read vector index through old base store wrapper"
+    );
+    assert!(
+        tracker_b.incremental_stats().read_iops > 0,
+        "reconfigured handle must read vector index through new base store wrapper"
     );
 }

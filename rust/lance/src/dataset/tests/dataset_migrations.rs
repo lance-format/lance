@@ -1511,7 +1511,7 @@ async fn test_memwal_flush_keeps_base_ids_past_the_new_table_limit(
     #[case] supplied_id: i32,
     #[case] add_column: bool,
 ) {
-    use crate::dataset::mem_wal::{DatasetMemWalExt, write::ShardWriterConfig};
+    use crate::dataset::mem_wal::DatasetMemWalExt;
     use std::time::Duration;
 
     let uri = TempStrDir::default();
@@ -1539,10 +1539,9 @@ async fn test_memwal_flush_keeps_base_ids_past_the_new_table_limit(
     dataset.initialize_mem_wal().execute().await.unwrap();
     let shard_id = uuid::Uuid::new_v4();
     let writer = dataset
-        .mem_wal_writer(
-            shard_id,
-            ShardWriterConfig::new(shard_id).with_max_wal_flush_interval(Duration::from_millis(5)),
-        )
+        .mem_wal_writer_builder(shard_id)
+        .with_max_wal_flush_interval(Duration::from_millis(5))
+        .open()
         .await
         .unwrap();
     let schema = Arc::new(ArrowSchema::from(dataset.schema()));

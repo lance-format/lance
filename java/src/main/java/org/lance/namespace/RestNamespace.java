@@ -104,9 +104,12 @@ import org.lance.namespace.model.UpdateTableTagRequest;
 import org.lance.namespace.model.UpdateTableTagResponse;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import org.apache.arrow.memory.BufferAllocator;
+import org.openapitools.jackson.nullable.JsonNullableModule;
 
 import java.io.Closeable;
 import java.lang.reflect.Constructor;
@@ -159,7 +162,9 @@ public class RestNamespace implements LanceNamespace, Closeable {
   }
 
   private static final ObjectMapper OBJECT_MAPPER =
-      new ObjectMapper().registerModule(new JavaTimeModule());
+      new ObjectMapper()
+          .registerModule(new JavaTimeModule())
+          .registerModule(new JsonNullableModule());
 
   private long nativeRestNamespaceHandle;
   // Native calls hold the read lock so close() cannot free the handle underneath them.
@@ -392,7 +397,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   @Override
   public DescribeTableIndexStatsResponse describeTableIndexStats(
       DescribeTableIndexStatsRequest request, String indexName) {
-    String requestJson = toJson(request);
+    String requestJson = toJsonWithIndexName(request, indexName);
     String responseJson =
         withNativeHandle(handle -> describeTableIndexStatsNative(handle, requestJson));
     return fromJson(responseJson, DescribeTableIndexStatsResponse.class);
@@ -454,7 +459,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
 
   @Override
   public DropTableIndexResponse dropTableIndex(DropTableIndexRequest request, String indexName) {
-    String requestJson = toJson(request);
+    String requestJson = toJsonWithIndexName(request, indexName);
     String responseJson = withNativeHandle(handle -> dropTableIndexNative(handle, requestJson));
     return fromJson(responseJson, DropTableIndexResponse.class);
   }
@@ -659,6 +664,22 @@ public class RestNamespace implements LanceNamespace, Closeable {
   private static String toJson(Object obj) {
     try {
       return OBJECT_MAPPER.writeValueAsString(obj);
+    } catch (JsonProcessingException e) {
+      throw new RuntimeException("Failed to serialize request to JSON", e);
+    }
+  }
+
+  private static String toJsonWithIndexName(Object request, String indexName) {
+    if (request == null || indexName == null || indexName.isEmpty()) {
+      return toJson(request);
+    }
+    try {
+      JsonNode node = OBJECT_MAPPER.valueToTree(request);
+      if (node instanceof ObjectNode) {
+        ((ObjectNode) node).put("index_name", indexName);
+        return OBJECT_MAPPER.writeValueAsString(node);
+      }
+      return OBJECT_MAPPER.writeValueAsString(request);
     } catch (JsonProcessingException e) {
       throw new RuntimeException("Failed to serialize request to JSON", e);
     }

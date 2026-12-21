@@ -7,11 +7,8 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow_array::builder::{FixedSizeListBuilder, Float32Builder};
-use arrow_array::cast::AsArray;
-use arrow_array::types::Float32Type;
 use arrow_array::{Array, FixedSizeListArray, RecordBatch};
-use arrow_schema::{DataType, SchemaRef};
+use arrow_schema::{DataType, Field, SchemaRef};
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_plan::limit::GlobalLimitExec;
@@ -29,7 +26,7 @@ use super::collector::{InMemoryMemTableRef, InMemoryMemTables, LsmDataSourceColl
 use super::data_source::{FreshTierWatermark, ShardSnapshot};
 use super::planner::{LsmScanPlanner, sort_top_k};
 use super::point_lookup::LsmPointLookupPlanner;
-use super::projection::validate_projection_names;
+use super::projection::{SystemColumns, validate_projection_names};
 use super::sstable_cache::{DatasetCache, SsTableWarmer};
 use super::vector_search::ProbeBounds;
 use super::{SearchQuery, SearchState, validate_nearest_query};
@@ -115,14 +112,14 @@ enum BaseSource {
     PathOnly(String),
 }
 
-/// The fixed-size-list dimension of `column` in `schema`. Errors if the column
+/// The fixed-size-list element type and dimension of `column` in `schema`. Errors if the column
 /// is missing or is not a fixed-size-list vector column.
-fn vector_dim(schema: &arrow_schema::Schema, column: &str) -> Result<i32> {
+fn vector_shape<'a>(schema: &'a arrow_schema::Schema, column: &str) -> Result<(&'a DataType, i32)> {
     let field = schema
         .field_with_name(column)
         .map_err(|_| Error::invalid_input(format!("vector column '{}' not found", column)))?;
     match field.data_type() {
-        DataType::FixedSizeList(_, dim) => Ok(*dim),
+        DataType::FixedSizeList(item, dim) => Ok((item.data_type(), *dim)),
         other => Err(Error::invalid_input(format!(
             "column '{}' is not a fixed-size-list vector (got {:?})",
             column, other
@@ -130,10 +127,11 @@ fn vector_dim(schema: &arrow_schema::Schema, column: &str) -> Result<i32> {
     }
 }
 
-/// Wrap a flat `Float32` query vector into a single-row `FixedSizeListArray` of
+/// Wrap a flat Float32 or compatible Float16 query vector into a single-row `FixedSizeListArray` of
 /// `dim`, as the vector planner expects. A pre-built single-row FSL passes
 /// through unchanged. The query length must match the column dimension.
-fn key_to_fsl(key: &dyn Array, dim: i32) -> Result<FixedSizeListArray> {
+fn key_to_fsl(key: &dyn Array, dim: i32, element: &DataType) -> Result<FixedSizeListArray> {
+    super::validate_query_non_null(key)?;
     if let Some(fsl) = key.as_any().downcast_ref::<FixedSizeListArray>() {
         // The LSM cross-source merge assumes a single query vector; a multi-row
         // FSL would otherwise flow through and silently produce wrong results.
@@ -152,21 +150,28 @@ fn key_to_fsl(key: &dyn Array, dim: i32) -> Result<FixedSizeListArray> {
         }
         return Ok(fsl.clone());
     }
-    let values = key
-        .as_primitive_opt::<Float32Type>()
-        .ok_or_else(|| Error::invalid_input("query vector must be Float32".to_string()))?;
-    if values.len() != dim as usize {
+    if !(key.data_type() == &DataType::Float32
+        || (element == &DataType::Float16 && key.data_type() == &DataType::Float16))
+    {
+        return Err(Error::invalid_input(if element == &DataType::Float16 {
+            "query vector must be Float16 or Float32"
+        } else {
+            "query vector must be Float32"
+        }));
+    }
+    if key.len() != dim as usize {
         return Err(Error::invalid_input(format!(
             "query vector dimension {} does not match column dimension {}",
-            values.len(),
+            key.len(),
             dim
         )));
     }
-    let mut builder =
-        FixedSizeListBuilder::with_capacity(Float32Builder::with_capacity(dim as usize), dim, 1);
-    builder.values().append_slice(values.values());
-    builder.append(true);
-    Ok(builder.finish())
+    Ok(FixedSizeListArray::try_new(
+        Arc::new(Field::new("item", key.data_type().clone(), true)),
+        dim,
+        key.slice(0, key.len()),
+        None,
+    )?)
 }
 
 /// Scanner for LSM tree data spanning base table, SSTables, and active MemTable.
@@ -228,8 +233,7 @@ pub struct LsmScanner {
     search: SearchState<LsmVectorQuery, FullTextSearchQuery>,
 
     // Internal columns
-    with_row_address: bool,
-    with_memtable_gen: bool,
+    system_columns: SystemColumns,
 
     // Primary key columns (required for deduplication)
     pk_columns: Vec<String>,
@@ -292,8 +296,7 @@ impl LsmScanner {
             offset: None,
             ordering: None,
             search: SearchState::new(),
-            with_row_address: false,
-            with_memtable_gen: false,
+            system_columns: SystemColumns::default(),
             pk_columns,
             session,
             bounded_count_caller: None,
@@ -370,8 +373,7 @@ impl LsmScanner {
             offset: None,
             ordering: None,
             search: SearchState::new(),
-            with_row_address: false,
-            with_memtable_gen: false,
+            system_columns: SystemColumns::default(),
             pk_columns,
             session: None,
             bounded_count_caller: None,
@@ -507,8 +509,8 @@ impl LsmScanner {
 
     /// Bound candidate fetches from sources shadowed by newer generations.
     /// A finite multiple may underfill the requested limit after stale hits are
-    /// removed. By default FTS limits live hits; vector search uses a multiple
-    /// of 1.0. Values below 1.0 are rejected when the plan is created.
+    /// removed. By default searches refill live hits when stale candidates
+    /// exhaust a source's budget. Values below 1.0 are rejected when planning.
     pub fn with_overfetch_factor(mut self, factor: f64) -> Self {
         self.overfetch_factor = Some(factor);
         self
@@ -588,7 +590,8 @@ impl LsmScanner {
     /// Find the `k` nearest neighbors of `key` in `column`. Routes `create_plan`
     /// through the LSM vector planner (base ∪ SSTables ∪ in-memory). Mirrors
     /// [`crate::dataset::scanner::Scanner::nearest`]; the LSM path supports a
-    /// single Float32 query vector. When combined with an offset, the LSM path
+    /// single Float32 query vector, or a Float16 query for a Float16 column.
+    /// When combined with an offset, the LSM path
     /// fetches `k + offset` per source before applying the final page. Tune with
     /// [`Self::nprobes`], [`Self::minimum_nprobes`], [`Self::maximum_nprobes`],
     /// [`Self::refine`], and [`Self::distance_metric`].
@@ -657,9 +660,10 @@ impl LsmScanner {
 
     /// Include `_rowaddr` column in output.
     ///
-    /// The row address is used for ordering within a generation.
+    /// Base rows carry their physical address in the scanned version.
+    /// Rows from SSTables and in-memory generations have no base address.
     pub fn with_row_address(mut self) -> Self {
-        self.with_row_address = true;
+        self.system_columns.row_address = true;
         self
     }
 
@@ -669,7 +673,7 @@ impl LsmScanner {
     /// - 0: Base table
     /// - 1, 2, ...: MemTable generations (higher = newer)
     pub fn with_memtable_gen(mut self) -> Self {
-        self.with_memtable_gen = true;
+        self.system_columns.memtable_gen = true;
         self
     }
 
@@ -728,8 +732,8 @@ impl LsmScanner {
     /// planner. Honors the builder filter as a prefilter.
     async fn plan_vector(&self, nearest: &LsmVectorQuery) -> Result<Arc<dyn ExecutionPlan>> {
         let base_schema = self.schema();
-        let dim = vector_dim(base_schema.as_ref(), &nearest.column)?;
-        let query_fsl = key_to_fsl(nearest.key.as_ref(), dim)?;
+        let (element, dim) = vector_shape(base_schema.as_ref(), &nearest.column)?;
+        let query_fsl = key_to_fsl(nearest.key.as_ref(), dim, element)?;
         let distance_type = nearest.metric_type.unwrap_or(DistanceType::L2);
 
         let collector = self.build_collector();
@@ -742,6 +746,7 @@ impl LsmScanner {
         )
         .with_identity_schema(Arc::clone(&self.identity_schema))
         .with_filter(self.filter.clone())
+        .with_system_columns(self.system_columns)
         .with_refine_factor(nearest.refine_factor);
         if let BaseSource::Table(dataset) = &self.base {
             planner = planner.with_dataset(dataset.clone());
@@ -762,7 +767,6 @@ impl LsmScanner {
         // rows after `apply_limit_offset` skips the first `offset` (mirrors the
         // FTS arm, which folds `offset` into its `k`).
         let per_source_k = nearest.k.saturating_add(self.offset.unwrap_or(0));
-        let overfetch_factor = self.overfetch_factor.unwrap_or(1.0);
         let plan = planner
             .plan_search_with_probe_bounds(
                 &query_fsl,
@@ -770,7 +774,7 @@ impl LsmScanner {
                 nearest.probe_bounds,
                 self.projection.as_deref(),
                 false,
-                overfetch_factor,
+                self.overfetch_factor,
             )
             .await?;
         Ok(self.apply_limit_offset(plan))
@@ -807,7 +811,7 @@ impl LsmScanner {
             super::LsmFtsSearchPlanner::new(collector, self.pk_columns.clone(), base_schema)
                 .with_identity_schema(Arc::clone(&self.identity_schema))
                 .with_filter(self.filter.clone())
-                .with_system_columns(self.with_row_address, self.with_memtable_gen);
+                .with_system_columns(self.system_columns);
         if let Some(session) = &self.session {
             planner = planner.with_session(session.clone());
         }
@@ -854,8 +858,8 @@ impl LsmScanner {
         if !is_prefix_count
             && self.pk_columns.len() == 1
             && self.offset.is_none()
-            && !self.with_memtable_gen
-            && !self.with_row_address
+            && !self.system_columns.memtable_gen
+            && !self.system_columns.row_address
             && !self.projection_has_system_columns()
             && let Some(filter) = &self.filter
             && let Ok(pk_field) = base_schema.field_with_name(&self.pk_columns[0])
@@ -925,8 +929,8 @@ impl LsmScanner {
                 self.limit,
                 self.offset,
                 ordering,
-                self.with_memtable_gen,
-                self.with_row_address,
+                self.system_columns.memtable_gen,
+                self.system_columns.row_address,
             )
             .await
     }

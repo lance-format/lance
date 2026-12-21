@@ -86,6 +86,59 @@ impl MiniBlockBuffers {
     pub fn num_chunks(&self) -> u64 {
         (self.chunk_metadata.1 / self.metadata_word_bytes).max(1)
     }
+
+    /// Conservative scratch bound for [`Self::touched_data_ranges`], covering
+    /// per-chunk log analysis, byte and row prefix sums, chunk selection flags,
+    /// and coalesced output byte ranges before any vector is allocated.
+    #[doc(hidden)]
+    pub fn touched_data_ranges_workspace(&self) -> Option<u64> {
+        let chunks = self.num_chunks();
+        usize::try_from(chunks).ok()?;
+        chunks.checked_add(1)?.checked_mul(64)?.checked_add(512)
+    }
+
+    /// Return coalesced file byte ranges in `chunk_data` touched by `ranges`.
+    #[doc(hidden)]
+    pub fn touched_data_ranges(
+        &self,
+        layout: &metadata::MiniBlockLayout,
+        chunk_metadata: Bytes,
+        ranges: &[Range<u64>],
+    ) -> Result<Vec<Range<u64>>> {
+        let words = Words::from_bytes(chunk_metadata, layout.has_large_chunk)?;
+        let (data_start, data_size) = self.chunk_data;
+        let index = build_chunk_index(&words, layout.num_items, data_start, data_size, None)?;
+        let num_chunks = words.len();
+        let mut selected = vec![false; num_chunks];
+        let mut selected_count = 0usize;
+        for rows in ranges {
+            if rows.start < rows.end {
+                let first = index.find_chunk(rows.start);
+                let last = index.find_chunk(rows.end - 1);
+                for flag in &mut selected[first..=last] {
+                    if !*flag {
+                        *flag = true;
+                        selected_count += 1;
+                    }
+                }
+            }
+        }
+        let mut byte_ranges: Vec<Range<u64>> = Vec::with_capacity(selected_count);
+        for (chunk, &is_selected) in selected.iter().enumerate() {
+            if !is_selected {
+                continue;
+            }
+            let next = index.byte_range(chunk);
+            if let Some(prev) = byte_ranges.last_mut()
+                && prev.end >= next.start
+            {
+                prev.end = prev.end.max(next.end);
+            } else {
+                byte_ranges.push(next);
+            }
+        }
+        Ok(byte_ranges)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -206,18 +259,25 @@ impl MiniBlockScheduler {
             .iter()
             .map(|l| EncodingUtils::try_repdef_layer_to_def_interp(*l))
             .collect::<Result<Vec<_>>>()?;
-        let value_decompressor = decompressors.create_miniblock_decompressor(
-            layout.value_compression.as_ref().unwrap(),
-            decompressors,
-        )?;
+        let value_compression = layout.value_compression.as_ref().ok_or_else(|| {
+            Error::corrupt_file_named("miniblock", "value compression descriptor is missing")
+        })?;
+        let value_decompressor =
+            decompressors.create_miniblock_decompressor(value_compression, decompressors)?;
 
         let dictionary = if let Some(dictionary_encoding) = layout.dictionary.as_ref() {
             let num_dictionary_items = layout.num_dictionary_items;
+            let dictionary_compression =
+                dictionary_encoding.compression.as_ref().ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        "miniblock",
+                        "dictionary compression descriptor is missing",
+                    )
+                })?;
             let dictionary_decompressor = decompressors
                 .create_block_decompressor(dictionary_encoding)?
                 .into();
-            let dictionary_data_alignment = match dictionary_encoding.compression.as_ref().unwrap()
-            {
+            let dictionary_data_alignment = match dictionary_compression {
                 // The header is two offsets wide, so this aligns the offsets too
                 Compression::Variable(variable) => match variable
                     .offsets
@@ -244,7 +304,7 @@ impl MiniBlockScheduler {
                     return Err(Error::invalid_input_source(
                         format!(
                             "Unsupported mini-block dictionary encoding: {:?}",
-                            dictionary_encoding.compression.as_ref().unwrap()
+                            dictionary_compression
                         )
                         .into(),
                     ));
@@ -872,24 +932,35 @@ pub(super) fn build_chunk_index(
     Ok(MiniBlockChunkIndex::new(base, byte_starts, rows))
 }
 
-/// Visit the full first buffer of each mini-block touched by a flat range.
+/// Visit the full first buffer of each mini-block touched by flat row ranges.
 pub(in super::super) fn inspect_miniblock_frames(
     layout: &metadata::MiniBlockLayout,
     buffers: MiniBlockBuffers,
-    rows: Range<u64>,
+    ranges: &[Range<u64>],
     read: &impl Fn(Range<u64>) -> Result<Bytes>,
     mut visit: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
-    let (start, size) = buffers.chunk_metadata;
-    let words = Words::from_bytes(read(start..start + size)?, layout.has_large_chunk)?;
-    let (start, size) = buffers.chunk_data;
-    let data = LanceBuffer::from_bytes(read(start..start + size)?, 1);
-    let index = build_chunk_index(&words, layout.num_items, 0, size, None)?;
+    let (meta_start, meta_size) = buffers.chunk_metadata;
+    let words = Words::from_bytes(
+        read(meta_start..meta_start + meta_size)?,
+        layout.has_large_chunk,
+    )?;
+    let (data_start, data_size) = buffers.chunk_data;
+    let index = build_chunk_index(&words, layout.num_items, data_start, data_size, None)?;
 
-    for chunk in index.find_chunk(rows.start)..=index.find_chunk(rows.end - 1) {
+    let mut chunks = Vec::new();
+    for rows in ranges {
+        if rows.start < rows.end {
+            for chunk in index.find_chunk(rows.start)..=index.find_chunk(rows.end - 1) {
+                chunks.push(chunk);
+            }
+        }
+    }
+    chunks.sort_unstable();
+    chunks.dedup();
+    for chunk in chunks {
         let range = index.byte_range(chunk);
-        let buffer =
-            data.slice_with_length(range.start as usize, (range.end - range.start) as usize);
+        let buffer = LanceBuffer::from_bytes(read(range)?, 1);
         let sections = DecodeMiniBlockTask::split_miniblock_chunk(
             &buffer,
             layout.rep_compression.is_some(),
@@ -956,9 +1027,10 @@ impl StructuralPageScheduler for MiniBlockScheduler {
     fn init_from_buffers<'a>(
         &'a mut self,
         buffers: PageInitializationBuffers,
-        _io: &Arc<dyn EncodingsIo>,
+        io: &Arc<dyn EncodingsIo>,
     ) -> BoxFuture<'a, Result<Arc<dyn CachedPageData>>> {
         let (base, data_buf_size) = self.buffers.chunk_data;
+        let decode_reservation = io.decode_reservation();
 
         async move {
             let [meta_bytes, dictionary_bytes, rep_index_bytes] =
@@ -991,6 +1063,7 @@ impl StructuralPageScheduler for MiniBlockScheduler {
                     let num_items = dictionary.num_dictionary_items;
                     let decoded = if dictionary_data.len() >= ASYNC_DICTIONARY_DECODE_MIN_BYTES {
                         spawn_cpu(move || {
+                            let _decode_reservation = decode_reservation;
                             decompressor.decompress(
                                 Some(LanceBuffer::from_bytes(dictionary_data, alignment)),
                                 num_items,
@@ -998,6 +1071,7 @@ impl StructuralPageScheduler for MiniBlockScheduler {
                         })
                         .await?
                     } else {
+                        let _decode_reservation = decode_reservation;
                         decompressor.decompress(
                             Some(LanceBuffer::from_bytes(dictionary_data, alignment)),
                             num_items,

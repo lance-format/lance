@@ -574,6 +574,9 @@ pub struct MergeInsertJob {
     spill_session_context: SessionContext,
     spill_execution_options: LanceExecutionOptions,
     uses_caller_runtime: bool,
+    // Active only during a committed attempt when `overlap_data_manifest_write`
+    // is enabled and the merge is eligible for deferred single-PUT uploads.
+    pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
 }
 
 /// Build a merge insert operation.

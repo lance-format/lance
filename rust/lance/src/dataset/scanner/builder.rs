@@ -60,9 +60,9 @@ use crate::{Error, Result};
 use super::aggregate::AggregateExpr;
 use super::vector::VectorRefinement;
 use super::{
-    BATCH_SIZE_FALLBACK, ColumnOrdering, DecodedColumnWidths, ExprFilter, LanceFilter,
-    MaterializationStyle, OrderedIndexMode, QueryFilter, ScalarIndexPolicy, ScalarIndexSelection,
-    Scanner, get_default_batch_size,
+    BATCH_SIZE_FALLBACK, ColumnOrdering, DecodedColumnWidths, ExprFilter, FlatKnnPrefilter,
+    LanceFilter, MaterializationStyle, OrderedIndexMode, QueryFilter, ScalarIndexPolicy,
+    ScalarIndexSelection, Scanner, get_default_batch_size,
 };
 
 impl Scanner {
@@ -95,6 +95,7 @@ impl Scanner {
             use_sort_key_views: true,
             sort_input_batch_bytes: None,
             nearest: None,
+            flat_knn_prefilter: None,
             nearest_refine: None,
             probe_params: ProbeParams::default(),
             quantized_refine_factor: None,
@@ -405,6 +406,20 @@ impl Scanner {
         self
     }
 
+    /// Read the filter's columns with the vector and apply it before flat KNN.
+    /// Call after `nearest` so disabling the index applies to the vector query.
+    pub(in crate::dataset) fn with_flat_knn_prefilter(
+        &mut self,
+        columns: Vec<String>,
+        filter: impl Fn(Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> + Send + Sync + 'static,
+    ) {
+        self.flat_knn_prefilter = Some(FlatKnnPrefilter {
+            columns,
+            filter: Arc::new(filter),
+        });
+        self.use_index(false);
+    }
+
     /// Set an external [`RowAddrMask`] allow/block prefilter.
     ///
     /// Build the mask with [`RowAddrMask::from_allowed`] to keep only the listed
@@ -670,6 +685,9 @@ impl Scanner {
     /// These are rows that have been deleted from the dataset but are still present in the
     /// underlying storage.  These rows will have the `_rowid` column set to NULL.  The other columns
     /// (include _rowaddr) will be set to their deleted values.
+    ///
+    /// A cast that rewrites part of a list of structs stores no items for rows that were
+    /// already deleted.  Those rows have an empty list in that column.
     ///
     /// This can be useful for generating aligned fragments or debugging
     ///

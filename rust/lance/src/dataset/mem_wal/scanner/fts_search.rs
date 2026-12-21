@@ -59,15 +59,16 @@ use lance_index::scalar::inverted::query::{
 use lance_index::scalar::inverted::{DOC_INDEX_COL, DOC_INDEX_FIELD, DocumentGranularity};
 use tracing::instrument;
 
-use self::refill::{FtsRefillExec, SourceScanner, SourceSearch};
+use self::refill::{SourceScanner, SourceSearch};
 use super::block_list::{GenMembership, compute_source_block_lists};
 use super::collector::LsmDataSourceCollector;
 use super::data_source::{LsmDataSource, LsmGeneration};
-use super::exec::{FirstByPkExec, MEMTABLE_GEN_COLUMN, MemtableGenTagExec, PkBlockFilterExec};
+use super::exec::{FirstByPkExec, PkBlockFilterExec, SearchRefillExec};
 use super::generation_read::{GenerationRead, memtable_matches_table};
 use super::planner::fold_not_tombstone;
 use super::projection::{
-    project_to_canonical, resolve_data_fields, top_level_of, validate_projection_names,
+    SystemColumns, project_to_canonical, resolve_data_fields, top_level_of,
+    validate_projection_names,
 };
 use super::sstable_cache::{DatasetCache, SsTableWarmer, open_sstable};
 use crate::dataset::mem_wal::TOMBSTONE;
@@ -692,8 +693,7 @@ pub struct LsmFtsSearchPlanner {
     warmer: Option<Arc<dyn SsTableWarmer>>,
     /// Optional candidate budget for a source whose hits may be superseded.
     overfetch_factor: Option<f64>,
-    with_row_address: bool,
-    with_memtable_gen: bool,
+    system_columns: SystemColumns,
     /// Optional prefilter predicate applied to every source arm so FTS hits
     /// failing the predicate are dropped. Base/SSTable arms use the dataset
     /// scanner's native filter; memtable arms filter the materialized hits.
@@ -717,8 +717,7 @@ impl LsmFtsSearchPlanner {
             sstable_cache: None,
             warmer: None,
             overfetch_factor: None,
-            with_row_address: false,
-            with_memtable_gen: false,
+            system_columns: SystemColumns::default(),
             filter: None,
         }
     }
@@ -740,13 +739,8 @@ impl LsmFtsSearchPlanner {
         self
     }
 
-    pub(super) fn with_system_columns(
-        mut self,
-        with_row_address: bool,
-        with_memtable_gen: bool,
-    ) -> Self {
-        self.with_row_address = with_row_address;
-        self.with_memtable_gen = with_memtable_gen;
+    pub(super) fn with_system_columns(mut self, columns: SystemColumns) -> Self {
+        self.system_columns = columns;
         self
     }
 
@@ -998,22 +992,13 @@ impl LsmFtsSearchPlanner {
             .map(super::validate_overfetch_factor)
             .transpose()?;
 
-        // A physical generation field wins when the caller projects it. A
-        // field read only for a deferred filter is dropped before tagging.
-        let include_generation = self.with_memtable_gen
-            && target_schema
-                .column_with_name(MEMTABLE_GEN_COLUMN)
-                .is_none();
-        let tag = |plan: Arc<dyn ExecutionPlan>, generation| -> Arc<dyn ExecutionPlan> {
-            if include_generation {
-                Arc::new(MemtableGenTagExec::new(plan, generation))
-            } else {
-                plan
-            }
-        };
         if sources.is_empty() {
             let empty = self.empty_plan(&target_schema)?;
-            return Ok((tag(empty, LsmGeneration::BASE_TABLE), document_granularity));
+            return Ok((
+                self.system_columns
+                    .tag_generation(empty, LsmGeneration::BASE_TABLE),
+                document_granularity,
+            ));
         }
 
         // Per-source PK block sets for cross-generation dedup (NEWER(G) per
@@ -1051,7 +1036,7 @@ impl LsmFtsSearchPlanner {
 
         let mut per_source_plans = Vec::with_capacity(sources.len());
         for (source, plan) in sources.iter().zip(built) {
-            per_source_plans.push(tag(
+            per_source_plans.push(self.system_columns.tag_generation(
                 project_to_canonical(plan, &target_schema)?,
                 source.generation(),
             ));
@@ -1494,9 +1479,14 @@ impl LsmFtsSearchPlanner {
             return Ok(first);
         };
         if let Some(k) = fetch.filter(|&k| k > 0 && overfetch.is_none()) {
-            return Ok(Arc::new(FtsRefillExec::new(
+            let search = Arc::new(search);
+            return Ok(Arc::new(SearchRefillExec::new(
+                "FtsRefillExec",
                 first,
-                search,
+                move |budget| {
+                    let search = search.clone();
+                    Box::pin(async move { search.plan(Some(budget)).await })
+                },
                 k,
                 self.pk_columns.clone(),
                 blocked.to_vec(),
@@ -1573,9 +1563,6 @@ impl LsmFtsSearchPlanner {
             ordered.push(SCORE_COLUMN.to_string());
         }
 
-        if self.with_row_address && !ordered.iter().any(|name| name == ROW_ADDR) {
-            ordered.push(ROW_ADDR.to_owned());
-        }
         let data_names: Vec<String> = ordered
             .iter()
             .filter(|name| !computed_columns.contains(&name.as_str()) && !is_system_column(name))
@@ -1601,7 +1588,11 @@ impl LsmFtsSearchPlanner {
                 fields.push(field);
             }
         }
-        Ok((Arc::new(Schema::new(fields)), data_names))
+        Ok((
+            self.system_columns
+                .append_row_address(Arc::new(Schema::new(fields)))?,
+            data_names,
+        ))
     }
 
     fn empty_plan(&self, schema: &SchemaRef) -> Result<Arc<dyn ExecutionPlan>> {

@@ -78,7 +78,7 @@ pub struct MemTableFlusher {
     object_store: Arc<ObjectStore>,
     base_path: Path,
     base_uri: String,
-    /// The original base dataset, when opened through `Dataset::mem_wal_writer`.
+    /// The original base dataset, when opened through `Dataset::mem_wal_writer_builder`.
     /// Detached writers resolve their supplied URI instead.
     base_dataset: Option<Dataset>,
     /// The MemWAL's `dir_id`; generations are written under its directory.
@@ -185,7 +185,7 @@ impl MemTableFlusher {
     }
 
     /// Set the store params + session used for derived-URI opens. Injected by
-    /// `mem_wal_writer` from the base `Dataset`.
+    /// the writer builder from the base `Dataset`.
     pub fn with_storage_context(
         mut self,
         store_params: Option<ObjectStoreParams>,

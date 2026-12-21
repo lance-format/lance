@@ -24,6 +24,8 @@ mod fts_append;
 mod fts_combined_fields_concurrency;
 mod fts_compound_stats_batching;
 mod fts_plan_reconstruction;
+mod fts_total_hits_concurrency;
+mod ivf_shuffle;
 mod json_write;
 mod label_list_optimize;
 mod mem_wal;
@@ -39,6 +41,7 @@ mod topk_late_materialization;
 mod transaction_file;
 #[cfg(feature = "slow_tests")]
 mod utils;
+mod zonemap_statistics_concurrency;
 
 #[tokio::test]
 async fn add_columns_udf_rejects_swapped_struct_children() -> Result<()> {

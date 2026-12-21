@@ -236,7 +236,8 @@ class ShardWriter:
         """Write data to the MemWAL.
 
         Input is buffered for one atomic write. Reading stops at the first batch
-        that exceeds ``max_bytes`` or the writer's ``max_memtable_rows`` cap.
+        that exceeds ``max_bytes`` or the writer's ``max_memtable_rows`` or
+        ``max_memtable_batches`` limit.
         Limit errors, reader errors, and interrupts during input buffering write
         nothing. A WAL error or interrupt after submission may leave the write
         applied; this method does not split input into partial writes.
@@ -252,12 +253,12 @@ class ShardWriter:
             Schema hint, needed when *data* is a generator.
         max_bytes : int, default 268435456 (256 MiB)
             Positive byte budget for owned Arrow array memory and batch
-            structures. Each batch is copied, including nested and dictionary
-            buffers, to release foreign owners such as NumPy views. The reader
-            must produce a batch before it can be copied and checked, so peak
-            input memory can exceed this budget by one incoming batch and its
-            owned copy. A single oversized copy is rejected without splitting
-            it. This budget excludes the writer's WAL, memtables, and indices.
+            structures. Batches whose buffers already exceed the remaining
+            budget are rejected before copying. Accepted batches are copied,
+            including nested and dictionary buffers, to release foreign owners
+            such as NumPy views. The final check counts the owned allocation.
+            Peak input memory can exceed the budget by one incoming batch and
+            its copy. The budget excludes the writer's WAL, memtables, and indices.
 
         Raises
         ------
@@ -297,9 +298,8 @@ class ShardWriter:
         max_bytes : int, default 268435456 (256 MiB)
             Positive input byte budget, measured as in :meth:`put`, including
             any non-key columns supplied by the reader. Reading stops on the
-            first batch exceeding this budget or ``max_memtable_rows``; nothing
-            is deleted. A single oversized batch is rejected. Peak input memory
-            can exceed the budget by one incoming batch and its owned copy.
+            first batch exceeding this budget, ``max_memtable_rows``, or
+            ``max_memtable_batches``. Nothing is deleted in that case.
 
         Raises
         ------

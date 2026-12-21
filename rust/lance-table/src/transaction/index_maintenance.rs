@@ -35,7 +35,13 @@ enum Withdrawal<'a> {
     AllRetired,
     /// An in-place rewrite of the listed fields per live fragment; applies to
     /// the segments indexing one of those fields.
-    Columns(&'a [(u64, Vec<u32>)]),
+    Columns {
+        rewrites: &'a [(u64, Vec<u32>)],
+        /// Whether to also remove live rewritten fragments directly. `false`
+        /// when the caller already pruned live fragments in action order and
+        /// only needs retired provenance withdrawn along the lineage.
+        include_live: bool,
+    },
     /// A compaction whose source fragments the listed segments cannot
     /// translate through the deferred history.
     UndeferrableSegments {
@@ -48,7 +54,7 @@ impl Withdrawal<'_> {
     fn reason(&self) -> &'static str {
         match self {
             Self::AllRetired => "transaction cleanup left retired provenance unverified",
-            Self::Columns(_) => "an in-place rewrite of an indexed column",
+            Self::Columns { .. } => "an in-place rewrite of an indexed column",
             Self::UndeferrableSegments { .. } => {
                 "its type cannot translate stored addresses through the deferred history \
                  of this compaction"
@@ -252,6 +258,33 @@ impl Transaction {
         }
     }
 
+    /// Withdraw only retired provenance reaching `rewrites` through `lineage`.
+    ///
+    /// Used by `WorkingManifest`, which already prunes live fragments as each
+    /// action applies so segments added after a rebind keep their live
+    /// coverage while still seeing newly added siblings during retirement.
+    pub(crate) fn withdraw_retired_in_place_rewrites(
+        indices: &mut Vec<IndexMetadata>,
+        rewrites: Vec<(u64, Vec<u32>)>,
+        schema: &Schema,
+        live: &RoaringBitmap,
+        lineage: &TaggedLineage,
+    ) {
+        if rewrites.is_empty() {
+            return;
+        }
+        let rewrites = Self::expand_rewritten_fields(schema, rewrites);
+        Self::withdraw_coverage(
+            indices,
+            Some(lineage),
+            live,
+            Withdrawal::Columns {
+                rewrites: &rewrites,
+                include_live: false,
+            },
+        );
+    }
+
     /// Whether `index` depends on any of `field_ids`: one of its fields, a
     /// field nested under one of them, or a field containing one of them.
     /// Index maintenance must decide dependency on whole subtrees, never by
@@ -349,7 +382,15 @@ impl Transaction {
         live: &RoaringBitmap,
         rewrites: &[(u64, Vec<u32>)],
     ) {
-        Self::withdraw_coverage(indices, lineage, live, Withdrawal::Columns(rewrites));
+        Self::withdraw_coverage(
+            indices,
+            lineage,
+            live,
+            Withdrawal::Columns {
+                rewrites,
+                include_live: true,
+            },
+        );
     }
 
     /// Withdraw, from the listed segments only, their coverage of the
@@ -425,9 +466,12 @@ impl Transaction {
         for index in indices.iter_mut().filter(|index| !is_system_index(index)) {
             // Rewritten fragments this segment must give up, with the fields
             // selection already applied; `None` leaves the segment alone.
-            let rewritten_for_segment: Option<Vec<u32>> = match withdrawal {
-                Withdrawal::AllRetired => None,
-                Withdrawal::Columns(rewrites) => {
+            let (rewritten_for_segment, include_live): (Option<Vec<u32>>, bool) = match withdrawal {
+                Withdrawal::AllRetired => (None, true),
+                Withdrawal::Columns {
+                    rewrites,
+                    include_live,
+                } => {
                     let indexed: HashSet<u32> = index
                         .dependency_fields()
                         .iter()
@@ -443,7 +487,7 @@ impl Transaction {
                         // so no rewrite reached its rows.
                         continue;
                     }
-                    Some(rewritten)
+                    (Some(rewritten), include_live)
                 }
                 Withdrawal::UndeferrableSegments {
                     segments,
@@ -452,7 +496,7 @@ impl Transaction {
                     if !segments.contains(&index.uuid) {
                         continue;
                     }
-                    Some(rewritten.iter().collect())
+                    (Some(rewritten.iter().collect()), true)
                 }
             };
             let Some(bitmap) = index.fragment_bitmap.as_mut() else {
@@ -472,7 +516,11 @@ impl Transaction {
             let mut withdrawn = if let Some(rewritten_for_segment) = rewritten_for_segment {
                 let rewritten_for_segment: RoaringBitmap =
                     rewritten_for_segment.into_iter().collect();
-                let mut withdrawn = &*bitmap & &rewritten_for_segment;
+                let mut withdrawn = if include_live {
+                    &*bitmap & &rewritten_for_segment
+                } else {
+                    RoaringBitmap::new()
+                };
                 // Every retired source whose rows reach any rewritten fragment
                 // goes; the sources of one transition all reach the same
                 // destinations, so the transition is withdrawn whole. Each

@@ -299,8 +299,8 @@ impl<'a> TransactionRebase<'a> {
                 // TODO: this will change with stable row ids.
                 Operation::Rewrite {
                     groups,
+                    rewritten_indices,
                     frag_reuse_index,
-                    ..
                 } => {
                     // A tagged trim carries no state worth defending: the
                     // rewrite's appended records live in the CURRENT manifest
@@ -310,6 +310,16 @@ impl<'a> TransactionRebase<'a> {
                     // concurrently appended transition is retained naturally.
                     if self_is_tagged_trim {
                         return Ok(());
+                    }
+                    // A rewrite that touched a segment this operation removes
+                    // either gave it a new UUID (so deleting the old UUID would
+                    // leave the rewritten segment alive) or updated it in place.
+                    if removed_indices.iter().any(|removed| {
+                        rewritten_indices
+                            .iter()
+                            .any(|rewritten| rewritten.old_id == removed.uuid)
+                    }) {
+                        return Err(self.retryable_conflict_err(other_transaction, other_version));
                     }
                     // if index remapping is deferred, there is no conflict with
                     // concurrent CreateIndex of column indices: the index keeps covering
@@ -336,6 +346,18 @@ impl<'a> TransactionRebase<'a> {
                                 self.retryable_conflict_err(other_transaction, other_version)
                             );
                         }
+                        if new_indices
+                            .iter()
+                            .any(|idx| idx.name == FRAG_REUSE_INDEX_NAME)
+                        {
+                            // A frag_reuse_index replacement mixed with other indices is a
+                            // shape this resolver does not reason about, so refuse it.
+                            if new_indices.len() != 1 || removed_indices.len() != 1 {
+                                return Err(self
+                                    .incompatible_conflict_err(other_transaction, other_version));
+                            }
+                            return Ok(());
+                        }
                         let ngram_coverage = new_indices
                             .iter()
                             .filter(|idx| {
@@ -358,17 +380,23 @@ impl<'a> TransactionRebase<'a> {
                                 self.retryable_conflict_err(other_transaction, other_version)
                             );
                         }
-
-                        if new_indices
-                            .iter()
-                            .any(|idx| idx.name == FRAG_REUSE_INDEX_NAME)
-                        {
-                            // A frag_reuse_index replacement mixed with other indices is a
-                            // shape this resolver does not reason about, so refuse it.
-                            if new_indices.len() != 1 || removed_indices.len() != 1 {
-                                return Err(self
-                                    .incompatible_conflict_err(other_transaction, other_version));
-                            }
+                        let uses_stable_row_ids = self
+                            .untagged_reuse
+                            .as_ref()
+                            .is_some_and(|reuse| reuse.manifest.uses_stable_row_ids())
+                            || groups
+                                .iter()
+                                .flat_map(|g| &g.old_fragments)
+                                .any(|f| f.row_id_meta.is_some());
+                        if deferred_rewrite_conflicts_with_indices(
+                            new_indices,
+                            groups,
+                            uses_stable_row_ids,
+                            self.untagged_reuse.as_deref(),
+                        ) {
+                            return Err(
+                                self.retryable_conflict_err(other_transaction, other_version)
+                            );
                         }
                         Ok(())
                     } else {

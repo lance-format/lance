@@ -22,7 +22,9 @@ use uuid::Uuid;
 use super::encoded_fragments::{EncodedFragmentCache, carry_encoded_fragments};
 use super::{ClusteringDefinition, Fragment, InlineRowIds, RowIdMeta};
 use crate::feature_flags::{COVERING_FLAGS, STICKY_READER_FLAGS, STICKY_WRITER_FLAGS};
-use crate::feature_flags::{FLAG_STABLE_ROW_IDS, has_deprecated_v2_feature_flag};
+use crate::feature_flags::{
+    FLAG_FRAGMENT_TREE, FLAG_STABLE_ROW_IDS, has_deprecated_v2_feature_flag,
+};
 use crate::format::fragment::DataFileFieldInterner;
 use crate::format::pb;
 use lance_core::cache::LanceCache;
@@ -209,6 +211,18 @@ impl Manifest {
         self.reader_feature_flags & crate::feature_flags::FLAG_MANAGED_BLOBS != 0
     }
 
+    /// Whether fragment records for this manifest live in a fragment tree.
+    ///
+    /// Reader feature flag bit 12 ([`FLAG_FRAGMENT_TREE`]) is the bit the format
+    /// assigns to that layout: the fragments list is empty and the records live
+    /// in the protobuf `fragment_tree`. This runtime does not keep the tree.
+    /// Readers reject the flag, and decoding a manifest drops the field, so the
+    /// value here is only that reader bit. The same bit on the writer flags is
+    /// the writer requirement and does not by itself relocate the records.
+    pub fn uses_fragment_tree(&self) -> bool {
+        self.reader_feature_flags & FLAG_FRAGMENT_TREE != 0
+    }
+
     /// Whether this table has activated version 1 zone write seeds.
     pub fn has_zone_write_seeds(&self) -> bool {
         self.reader_feature_flags & crate::feature_flags::FLAG_ZONE_WRITE_SEEDS != 0
@@ -389,6 +403,15 @@ impl Manifest {
     ) {
         self.encoded_fragments =
             EncodedFragmentCache::new(&self.fragments, encoded, retained_bytes);
+    }
+
+    /// Detach cached encodings matching the current fragment list so the caller
+    /// can mutate `fragments` in place without cloning the `Vec`.
+    pub(crate) fn take_encoded_fragments(&mut self) -> Option<(Vec<Option<Bytes>>, usize)> {
+        let retained_bytes = self.encoded_fragments.retained_bytes();
+        let encoded = self.encoded_fragments.get(&self.fragments)?.to_vec();
+        self.encoded_fragments = EncodedFragmentCache::default();
+        Some((encoded, retained_bytes))
     }
 
     /// Reuse `previous`'s encoded bytes for every fragment of this manifest
@@ -1627,8 +1650,8 @@ impl SelfDescribingFileReader for V1FileReader {
 #[cfg(test)]
 mod tests {
     use crate::feature_flags::{
-        CoveringContract, FLAG_COVERED_INDEX_METADATA, FLAG_NON_REUSABLE_FIELD_IDS,
-        FLAG_USE_V2_FORMAT_DEPRECATED,
+        CoveringContract, FLAG_COVERED_INDEX_METADATA, FLAG_FRAGMENT_TREE,
+        FLAG_NON_REUSABLE_FIELD_IDS, FLAG_USE_V2_FORMAT_DEPRECATED,
     };
     use crate::format::overlay::{DataOverlayFile, OverlayCoverage, TOMBSTONE_FIELD_ID};
     use crate::format::{DataFile, DeletionFile, DeletionFileType, IndexMetadata};
@@ -2706,5 +2729,18 @@ mod tests {
             Some(100)
         );
         assert_eq!(manifest.find_present_fragment(8).map(|f| f.id), Some(8));
+    }
+
+    #[test]
+    fn uses_fragment_tree_reads_the_reader_flag_bit() {
+        let mut manifest = manifest_with_fragments(vec![]);
+        assert!(!manifest.uses_fragment_tree());
+
+        // The writer bit is the writer requirement. It does not relocate records.
+        manifest.writer_feature_flags = FLAG_FRAGMENT_TREE;
+        assert!(!manifest.uses_fragment_tree());
+
+        manifest.reader_feature_flags = FLAG_FRAGMENT_TREE;
+        assert!(manifest.uses_fragment_tree());
     }
 }

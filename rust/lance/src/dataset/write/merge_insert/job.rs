@@ -119,6 +119,7 @@ type PreparedSource = OnceLock<Option<Arc<MemTable>>>;
 struct MergeInsertAttemptData {
     uncommitted: UncommittedMergeInsert,
     artifacts: CommitArtifacts,
+    pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
 }
 
 impl MergeInsertJob {
@@ -133,7 +134,22 @@ impl MergeInsertJob {
             spill_session_context: self.spill_session_context.clone(),
             spill_execution_options: self.spill_execution_options.clone(),
             uses_caller_runtime: self.uses_caller_runtime,
+            pending_data_uploads: self.pending_data_uploads.clone(),
         }
+    }
+
+    fn should_overlap_data_manifest_write(&self) -> bool {
+        self.write_params.overlap_data_manifest_write
+            && self.params.target_bases.is_none()
+            && self.params.target_base_names_or_paths.is_none()
+            && self.params.target_all_bases.is_none()
+            && self.params.mem_wal_dir_id.is_none()
+            && self.params.compacted_sstables.is_empty()
+            && !self
+                .dataset
+                .schema()
+                .fields_pre_order()
+                .any(|field| field.is_blob() || field.is_blob_v2())
     }
 
     pub async fn execute_reader(
@@ -1225,6 +1241,7 @@ impl MergeInsertJob {
         let planner =
             DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(MergeInsertPlanner {
                 write_params: self.write_params.clone(),
+                pending_data_uploads: self.pending_data_uploads.clone(),
             })]);
         // This method already does the optimization for us.
         let plan = planner
@@ -1664,6 +1681,7 @@ impl MergeInsertJob {
         let dataset = self.dataset.clone();
         let params = self.params.clone();
         let transaction_properties = self.transaction_properties.clone();
+        let pending_data_uploads = self.pending_data_uploads.clone();
         let output =
             Box::pin(self.execute_uncommitted_output_impl(provider, source_mode, prepared_source))
                 .await?;
@@ -1677,6 +1695,9 @@ impl MergeInsertJob {
         {
             Ok(tx) => tx,
             Err(err) => {
+                if let Some(pending) = &pending_data_uploads {
+                    let _ = pending.wait_all().await;
+                }
                 artifacts
                     .reclaim(&dataset.table_state.object_store, &dataset.table_state.base)
                     .await;
@@ -1691,6 +1712,7 @@ impl MergeInsertJob {
                 inserted_rows_filter,
             },
             artifacts,
+            pending_data_uploads,
         })
     }
 
@@ -1831,6 +1853,7 @@ impl MergeInsertJob {
                 self.write_params.clone(),
                 self.params.write_mode == MergeInsertWriteMode::Auto,
                 blob_inventory.clone(),
+                self.pending_data_uploads.clone(),
             )
             .await?;
             if !blob_inventory.is_empty() {
@@ -1863,6 +1886,7 @@ impl MergeInsertJob {
                 false,
                 Some(blob_inventory.clone()),
                 None,
+                self.pending_data_uploads.clone(),
             ))
             .await?;
             let (mut new_fragments, _) = written;
@@ -1910,6 +1934,9 @@ impl MergeInsertJob {
             let removed_row_addrs = match post_write_result {
                 Ok(removed_row_addrs) => removed_row_addrs,
                 Err(e) => {
+                    if let Some(pending) = &self.pending_data_uploads {
+                        let _ = pending.wait_all().await;
+                    }
                     cleanup_data_fragments(
                         &self.dataset.table_state.object_store,
                         &self.dataset.table_state.base,
@@ -1933,6 +1960,9 @@ impl MergeInsertJob {
             {
                 Ok(v) => v,
                 Err(e) => {
+                    if let Some(pending) = &self.pending_data_uploads {
+                        let _ = pending.wait_all().await;
+                    }
                     cleanup_data_fragments(
                         &self.dataset.table_state.object_store,
                         &self.dataset.table_state.base,
@@ -2611,14 +2641,28 @@ impl RetryExecutor<Dataset> for MergeInsertJobWithProvider {
         self.attempt_count.fetch_add(1, Ordering::SeqCst);
 
         // Re-scan the provider on each retry attempt.
-        self.job
-            .clone_for_retry()
+        let mut attempt_job = self.job.clone_for_retry();
+        let pending = self
+            .job
+            .should_overlap_data_manifest_write()
+            .then(lance_io::object_writer::PendingSinglePutCollector::new);
+        attempt_job.pending_data_uploads = pending.clone();
+        match attempt_job
             .execute_uncommitted_impl(
                 self.provider.clone(),
                 self.source_mode,
                 self.prepared_source.as_deref(),
             )
             .await
+        {
+            Ok(data) => Ok(data),
+            Err(err) => {
+                if let Some(pending) = pending {
+                    let _ = pending.wait_all().await;
+                }
+                Err(err)
+            }
+        }
     }
 
     async fn commit(&self, dataset: Arc<Dataset>, mut data: Self::Data) -> Result<Self::Result> {
@@ -2628,7 +2672,8 @@ impl RetryExecutor<Dataset> for MergeInsertJobWithProvider {
         let mut commit_builder = CommitBuilder::new(dataset)
             .with_skip_auto_cleanup(self.job.params.skip_auto_cleanup)
             .with_inserted_row_count(data.uncommitted.stats.num_inserted_rows)
-            .with_artifacts(data.artifacts);
+            .with_artifacts(data.artifacts)
+            .with_pending_data_uploads(data.pending_data_uploads);
         if let Some(commit_retries) = self.job.params.commit_retries {
             commit_builder = commit_builder.with_max_retries(commit_retries);
         }

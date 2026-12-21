@@ -26,8 +26,11 @@ use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::{
     FtsPrewarmResult, IndexCriteria, IndexDescription, IndexParams, IndexType, PrewarmOptions,
-    frag_reuse::FRAG_REUSE_INDEX_NAME, is_system_index, mem_wal::MEM_WAL_INDEX_NAME,
-    metrics::NoOpMetricsCollector, optimize::OptimizeOptions,
+    frag_reuse::{CompactFragReuseIndex, FRAG_REUSE_INDEX_NAME},
+    is_system_index,
+    mem_wal::MEM_WAL_INDEX_NAME,
+    metrics::NoOpMetricsCollector,
+    optimize::OptimizeOptions,
 };
 use lance_table::format::{
     IndexDetailsType, IndexMetadata, is_detached_version, list_index_files_with_sizes,
@@ -1413,6 +1416,41 @@ async fn decide_partial_composition(
     })
 }
 
+/// A vector merge keeps its sources' row addresses. Only publication knows
+/// which of those sources could be restored through the reuse history.
+fn dropped_vector_sources(
+    segments: &[IndexMetadata],
+    retired_by_segment: &HashMap<Uuid, RoaringBitmap>,
+    reuse: &CompactFragReuseIndex,
+) -> usize {
+    let mut dropped = RoaringBitmap::new();
+    for segment in segments {
+        if segment_has_vector_details(segment)
+            && let Some(retired) = retired_by_segment.get(&segment.uuid)
+            && let Some(kept) = &segment.fragment_bitmap
+        {
+            dropped |= retired - kept;
+        }
+    }
+    if dropped.is_empty() {
+        return 0;
+    }
+
+    // A whole-fragment deletion can retire a source too. Count only sources
+    // with surviving rows in a deferred rewrite.
+    reuse
+        .details
+        .versions
+        .iter()
+        .flat_map(|version| &version.groups)
+        .filter(|group| !group.changed_row_addrs.is_empty() && !group.new_frags.is_empty())
+        .flat_map(|group| &group.old_frags)
+        .filter(|source| {
+            source.physical_rows > source.num_deleted_rows && dropped.contains(source.id as u32)
+        })
+        .count()
+}
+
 /// Decides, on `dataset`'s snapshot, the CreateIndex transaction committing
 /// `segments` as `index_name` on `column`, and whether it has to land on that
 /// snapshot unchanged: true when which segments stay rests on coverage
@@ -1490,16 +1528,22 @@ pub(in crate::index) async fn decide_segment_commit(
     let mut new_indices =
         build_index_metadata_from_segments(dataset, index_name, field.id, segments).await?;
     let mut recovered_v0 = normalize_staged_publication(dataset, &mut new_indices).await?;
+    let mut lost_sources = 0;
     if !retired_by_segment.is_empty() {
         let reuse = match &recovered_v0 {
             Some(reuse) => Some(reuse.clone()),
             None => dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?,
         };
-        if let Some(reuse) = reuse
-            && restore_staged_v0_sources(dataset, &reuse, &retired_by_segment, &mut new_indices)
-                .await?
-        {
-            recovered_v0 = Some(reuse);
+        if let Some(reuse) = reuse {
+            let restored =
+                restore_staged_v0_sources(dataset, &reuse, &retired_by_segment, &mut new_indices)
+                    .await?;
+            if log::log_enabled!(log::Level::Warn) {
+                lost_sources = dropped_vector_sources(&new_indices, &retired_by_segment, &reuse);
+            }
+            if restored {
+                recovered_v0 = Some(reuse);
+            }
         }
     }
     validate_segment_metadata(index_name, &new_indices)?;
@@ -1514,7 +1558,7 @@ pub(in crate::index) async fn decide_segment_commit(
         if let Some(fragment_bitmap) = &segment.fragment_bitmap {
             let mut bitmap = fragment_bitmap.clone();
             if let Some(reuse) = &recovered_v0 {
-                reuse.remap_fragment_bitmap(&mut bitmap)?;
+                reuse.remap_fragment_bitmap_for_index(&mut bitmap, index_name)?;
                 bitmap &= &dataset_fragments;
                 if !incoming_fragments.is_disjoint(&bitmap) {
                     let overlap = &incoming_fragments & &bitmap;
@@ -1777,6 +1821,20 @@ pub(in crate::index) async fn decide_segment_commit(
             &format!("CreateIndex: index '{index_name}'"),
         )
         .map_err(|error| Error::invalid_input(error.to_string()))?;
+    }
+
+    if lost_sources > 0 {
+        let unit = if lost_sources == 1 {
+            "fragment"
+        } else {
+            "fragments"
+        };
+        log::warn!(
+            "Publishing vector index '{index_name}' on dataset version {} would drop coverage \
+             for {lost_sources} source {unit} after deferred compaction. Rebuild the index \
+             on the current snapshot to avoid flat scans over the affected rows.",
+            dataset.manifest.version
+        );
     }
 
     let transaction = Transaction::new(
@@ -2240,6 +2298,7 @@ impl DatasetIndexExt for Dataset {
         // TODO: At some point we should just fail if the index details are missing and ask the user to
         // retrain the index.
         indices.sort_by_key(|idx| idx.fields[0]);
+        let mut empty_minhash_index = None;
         for group in indices
             .as_slice()
             .chunk_by(|a, b| a.fields[0] == b.fields[0])
@@ -2259,11 +2318,8 @@ impl DatasetIndexExt for Dataset {
                     let non_empty = idx.fragment_bitmap.as_ref().is_some_and(|bitmap| {
                         bitmap.intersection_len(self.table_state.fragment_bitmap.as_ref()) > 0
                     });
-                    let is_fts_index = if let Some(details) = &idx.index_details {
-                        IndexDetails(details.clone()).supports_fts()
-                    } else {
-                        false
-                    };
+                    let details = idx.index_details.clone().map(IndexDetails);
+                    let is_fts_index = details.as_ref().is_some_and(IndexDetails::supports_fts);
                     // FTS indices must always be returned even if empty, because FTS queries
                     // require an index to exist. The query execution will handle the empty
                     // bitmap appropriately and fall back to scanning unindexed data.
@@ -2274,10 +2330,15 @@ impl DatasetIndexExt for Dataset {
                             .await?;
                         return Ok(Some(selected));
                     }
+                    // MinHash queries require an index too, but cannot name one, so an empty
+                    // index must not hide a later one that covers live rows.
+                    if details.is_some_and(|details| details.supports_minhash()) {
+                        empty_minhash_index.get_or_insert(idx);
+                    }
                 }
             }
         }
-        return Ok(None);
+        Ok(empty_minhash_index.cloned())
     }
 
     async fn index_statistics(&self, index_name: &str) -> Result<String> {
