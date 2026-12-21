@@ -31,12 +31,14 @@ use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::sq::builder::SQBuildParams;
 use lance_index::vector::{DEFAULT_QUERY_PARALLELISM, DIST_COL, Query};
 use lance_linalg::distance::DistanceType;
-use lance_select::{MaskDomain, RowAddrMask, RowSetOps};
+use lance_select::result::IndexExprResultWireFormat;
+use lance_select::{IndexExprResult, MaskDomain, RowAddrMask, RowSetOps};
 use roaring::RoaringBitmap;
 use rstest::rstest;
 use uuid::Uuid;
 
 use crate::blob::{BlobArrayBuilder, blob_field};
+use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::transaction::Operation;
 use crate::dataset::{WriteDestination, WriteParams};
 use crate::index::DatasetIndexExt;
@@ -45,6 +47,766 @@ use crate::io::exec::knn::QUERY_INDEX_COL;
 use crate::{Dataset, Error};
 
 use super::*;
+
+// Small existing retrieval fixtures keep these tests focused on assignment
+// semantics; the evaluator's search, visibility and mask algebra stay native.
+async fn assigned_scalar_fixture(stable_row_ids: bool) -> Arc<Dataset> {
+    let mut ds = write_vector_dataset(4, 2, 4, stable_row_ids).await;
+    for column in ["grp", "tag"] {
+        ds.create_index(
+            &[column],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    }
+    ds.append(batch_reader(vector_batch(4, 4, 2)), None)
+        .await
+        .unwrap();
+    ds.optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    let ds = Arc::new(ds);
+    assert_eq!(ds.fragments().len(), 2);
+    assert_eq!(ds.load_indices_by_name("grp_idx").await.unwrap().len(), 2);
+    ds
+}
+
+fn assigned_mask_addresses(ds: &Dataset, mask: &RowAddrMask) -> Vec<u64> {
+    ds.fragments()
+        .iter()
+        .flat_map(|fragment| {
+            (0..fragment.physical_rows.unwrap() as u32).map(move |offset| {
+                u64::from(RowAddress::new_from_parts(fragment.id as u32, offset))
+            })
+        })
+        .filter(|address| mask.selected(*address))
+        .collect()
+}
+
+fn assigned_transport_round_trip(result: &IndexExprResult, coverage: &RoaringBitmap) {
+    let batch = result
+        .serialize(coverage, IndexExprResultWireFormat::TwoMask)
+        .unwrap();
+    assert_eq!(batch.num_rows(), 2);
+    let (decoded, decoded_coverage) = IndexExprResult::deserialize(&batch).unwrap();
+    assert_eq!(decoded.lower, result.lower);
+    assert_eq!(decoded.upper, result.upper);
+    assert_eq!(decoded.domain, MaskDomain::RowAddress);
+    assert_eq!(decoded.is_exact(), result.is_exact());
+    assert_eq!(&decoded_coverage, coverage);
+}
+
+fn assert_assigned_unknown(
+    ds: &Dataset,
+    scope: &RoaringBitmap,
+    result: &(IndexExprResult, RoaringBitmap),
+) {
+    let (bounds, coverage) = result;
+    assert!(!scope.is_empty());
+    assert!(!bounds.is_exact());
+    assert_eq!(bounds.domain, MaskDomain::RowAddress);
+    assert!(coverage.is_empty());
+    assert!(assigned_mask_addresses(ds, &bounds.lower).is_empty());
+    for address in assigned_mask_addresses(ds, &RowAddrMask::all_rows()) {
+        assert_eq!(
+            bounds.upper.selected(address),
+            scope.contains(RowAddress::from(address).fragment_id())
+        );
+    }
+    assigned_transport_round_trip(bounds, coverage);
+}
+
+#[rstest]
+#[case::range("grp_idx", col("grp").gt_eq(lit(1i32)), "grp >= 1")]
+#[case::no_matches("grp_idx", col("grp").eq(lit(99i32)), "grp = 99")]
+#[case::nullable_not("tag_idx", col("tag").eq(lit(1i32)).not(), "NOT (tag = 1)")]
+#[case::null("tag_idx", col("tag").is_null(), "tag IS NULL")]
+#[tokio::test]
+async fn assigned_scalar_workers(
+    #[values(false, true)] stable_row_ids: bool,
+    #[case] index_name: &str,
+    #[case] expr: datafusion_expr::Expr,
+    #[case] sql: &str,
+) {
+    let ds = assigned_scalar_fixture(stable_row_ids).await;
+    let segments = ds.load_indices_by_name(index_name).await.unwrap();
+    let assigned = segments
+        .iter()
+        .map(|segment| segment.uuid)
+        .collect::<Vec<_>>();
+    assert!(
+        segments
+            .iter()
+            .any(|segment| segment.dataset_version < ds.version().version)
+    );
+    let scope = ds.fragment_bitmap().as_ref().clone();
+    let (complete, coverage) =
+        evaluate_assigned_scalar_filter(&ds, index_name, &expr, &scope, &assigned, &[])
+            .await
+            .unwrap();
+    assert!(complete.is_exact());
+    assert_eq!(coverage, scope);
+    assert_eq!(complete.domain, MaskDomain::RowAddress);
+    assigned_transport_round_trip(&complete, &coverage);
+
+    let mut oracle = ds.scan();
+    oracle
+        .filter(sql)
+        .unwrap()
+        .project(&["id"])
+        .unwrap()
+        .with_row_address()
+        .use_scalar_index(false);
+    let batch = oracle.try_into_batch().await.unwrap();
+    let mut expected = batch[ROW_ADDR]
+        .as_primitive::<UInt64Type>()
+        .values()
+        .to_vec();
+    expected.sort_unstable();
+    assert_eq!(assigned_mask_addresses(&ds, &complete.lower), expected);
+    assert_eq!(assigned_mask_addresses(&ds, &complete.upper), expected);
+
+    let ExactScalarEval::Exact {
+        mask: legacy,
+        domain,
+    } = evaluate_exact_scalar_filter(&ds, &expr, Some(&scope), &[])
+        .await
+        .unwrap()
+    else {
+        panic!("existing exact helper changed behavior");
+    };
+    assert_eq!(domain, complete.domain);
+    assert_eq!(assigned_mask_addresses(&ds, &legacy), expected);
+
+    let mut merged = RowAddrMask::allow_nothing();
+    for fragment in ds.fragments().iter() {
+        let fragment_id = fragment.id as u32;
+        let worker_scope = RoaringBitmap::from_iter([fragment_id]);
+        let worker_segments = segments
+            .iter()
+            .filter(|segment| {
+                segment
+                    .fragment_bitmap
+                    .as_ref()
+                    .unwrap()
+                    .contains(fragment_id)
+            })
+            .map(|segment| segment.uuid)
+            .collect::<Vec<_>>();
+        assert_eq!(worker_segments.len(), 1);
+        let (bounds, covered) = evaluate_assigned_scalar_filter(
+            &ds,
+            index_name,
+            &expr,
+            &worker_scope,
+            &worker_segments,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(bounds.is_exact());
+        assert_eq!(covered, worker_scope);
+        assert_eq!(bounds.domain, MaskDomain::RowAddress);
+        let expected_worker = expected
+            .iter()
+            .copied()
+            .filter(|address| RowAddress::from(*address).fragment_id() == fragment_id)
+            .collect::<Vec<_>>();
+        assert_eq!(assigned_mask_addresses(&ds, &bounds.lower), expected_worker);
+        assert_eq!(assigned_mask_addresses(&ds, &bounds.upper), expected_worker);
+        merged = merged | bounds.lower;
+    }
+    assert_eq!(assigned_mask_addresses(&ds, &merged), expected);
+}
+
+#[rstest]
+#[case::duplicate("duplicate", "duplicate")]
+#[case::unknown_uuid("unknown_uuid", "UUID")]
+#[case::foreign_uuid("foreign_uuid", "UUID")]
+#[case::unknown_name("unknown_name", "not committed")]
+#[case::empty_name("empty_name", "nonempty")]
+#[case::unknown_fragment("unknown_fragment", "unknown fragment")]
+#[tokio::test]
+async fn assigned_scalar_invalid_assignment(
+    #[case] invalid: &str,
+    #[case] message: &str,
+    #[values(false, true)] empty_scope: bool,
+) {
+    let ds = assigned_scalar_fixture(false).await;
+    let segments = ds.load_indices_by_name("grp_idx").await.unwrap();
+    let mut assigned = vec![segments[0].uuid];
+    let mut scope = if empty_scope {
+        RoaringBitmap::new()
+    } else {
+        RoaringBitmap::from_iter([0])
+    };
+    let mut name = "grp_idx";
+    match invalid {
+        "duplicate" => assigned.push(assigned[0]),
+        "unknown_uuid" => assigned.push(Uuid::nil()),
+        "foreign_uuid" => assigned.push(ds.load_indices_by_name("tag_idx").await.unwrap()[0].uuid),
+        "unknown_name" => name = "absent_idx",
+        "empty_name" => name = "",
+        "unknown_fragment" => {
+            scope.insert(u32::MAX);
+        }
+        _ => unreachable!(),
+    }
+    let error = evaluate_assigned_scalar_filter(
+        &ds,
+        name,
+        &col("grp").eq(lit(1i32)),
+        &scope,
+        &assigned,
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(error.to_string().contains(message), "{error}");
+}
+
+#[rstest]
+#[tokio::test]
+async fn assigned_scalar_empty_states(
+    #[values(false, true)] empty_scope: bool,
+    #[values(false, true)] empty_assignment: bool,
+    #[values(false, true)] ignored_selected: bool,
+) {
+    let ds = assigned_scalar_fixture(false).await;
+    // Keep an out-of-scope fragment to distinguish scoped unknown from all_rows.
+    let scope = if empty_scope {
+        RoaringBitmap::new()
+    } else {
+        RoaringBitmap::from_iter([0])
+    };
+    let assigned = if empty_assignment {
+        vec![]
+    } else {
+        ds.load_indices_by_name("grp_idx")
+            .await
+            .unwrap()
+            .iter()
+            .map(|segment| segment.uuid)
+            .collect::<Vec<_>>()
+    };
+    let ignored = if ignored_selected {
+        vec!["grp_idx".to_owned()]
+    } else {
+        vec!["tag_idx".to_owned()]
+    };
+    let result = evaluate_assigned_scalar_filter(
+        &ds,
+        "grp_idx",
+        &col("grp").eq(lit(1i32)),
+        &scope,
+        &assigned,
+        &ignored,
+    )
+    .await
+    .unwrap();
+    if empty_scope {
+        assert!(result.0.is_exact());
+        assert!(result.1.is_empty());
+        assert!(assigned_mask_addresses(&ds, &result.0.lower).is_empty());
+        assert!(assigned_mask_addresses(&ds, &result.0.upper).is_empty());
+    } else if empty_assignment || ignored_selected {
+        assert_assigned_unknown(&ds, &scope, &result);
+    } else {
+        assert!(result.0.is_exact());
+        assert_eq!(result.1, scope);
+        let expected = vec![u64::from(RowAddress::new_from_parts(0, 1))];
+        assert_eq!(assigned_mask_addresses(&ds, &result.0.lower), expected);
+        assert_eq!(assigned_mask_addresses(&ds, &result.0.upper), expected);
+    }
+    assigned_transport_round_trip(&result.0, &result.1);
+}
+
+#[rstest]
+#[case::bitmap(IndexType::Bitmap, lance_index::scalar::BuiltinIndexType::Bitmap)]
+#[case::zonemap(IndexType::ZoneMap, lance_index::scalar::BuiltinIndexType::ZoneMap)]
+#[tokio::test]
+async fn assigned_scalar_rejects_other_families(
+    #[case] index_type: IndexType,
+    #[case] builtin: lance_index::scalar::BuiltinIndexType,
+    #[values(false, true)] empty_scope: bool,
+) {
+    let mut ds = write_vector_dataset(4, 2, 4, false).await;
+    ds.create_index(
+        &["grp"],
+        index_type,
+        Some("unsupported_idx".into()),
+        &ScalarIndexParams::for_builtin(builtin),
+        true,
+    )
+    .await
+    .unwrap();
+    let ds = Arc::new(ds);
+    let scope = if empty_scope {
+        RoaringBitmap::new()
+    } else {
+        ds.fragment_bitmap().as_ref().clone()
+    };
+    let error = evaluate_assigned_scalar_filter(
+        &ds,
+        "unsupported_idx",
+        &col("grp").eq(lit(1i32)),
+        &scope,
+        &[],
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+    assert!(error.to_string().contains("only B-tree"), "{error}");
+}
+
+#[tokio::test]
+async fn assigned_scalar_isolates_selected_index() {
+    let pinned = assigned_scalar_fixture(false).await;
+    let segments = pinned.load_indices_by_name("grp_idx").await.unwrap();
+    let assigned = segments
+        .iter()
+        .map(|segment| segment.uuid)
+        .collect::<Vec<_>>();
+    let scope = pinned.fragment_bitmap().as_ref().clone();
+    let mut ds = pinned.as_ref().clone();
+    ds.create_index(
+        &["grp"],
+        IndexType::BTree,
+        Some("grp_alias".into()),
+        &ScalarIndexParams::default(),
+        false,
+    )
+    .await
+    .unwrap();
+    let ds = Arc::new(ds);
+    let expr = col("grp").eq(lit(1i32));
+    let (result, covered) =
+        evaluate_assigned_scalar_filter(&ds, "grp_idx", &expr, &scope, &assigned, &[])
+            .await
+            .unwrap();
+    assert!(result.is_exact());
+    assert_eq!(covered, scope);
+    let expected =
+        evaluate_assigned_scalar_filter(&pinned, "grp_idx", &expr, &scope, &assigned, &[])
+            .await
+            .unwrap();
+    assert_eq!(
+        assigned_mask_addresses(&ds, &result.lower),
+        assigned_mask_addresses(&pinned, &expected.0.lower)
+    );
+
+    let incomplete =
+        evaluate_assigned_scalar_filter(&ds, "grp_idx", &expr, &scope, &assigned[..1], &[])
+            .await
+            .unwrap();
+    assert_assigned_unknown(&ds, &scope, &incomplete);
+    let alias = ds.load_indices_by_name("grp_alias").await.unwrap()[0].uuid;
+    let error = evaluate_assigned_scalar_filter(&ds, "grp_idx", &expr, &scope, &[alias], &[])
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("not committed under index 'grp_idx'"),
+        "{error}"
+    );
+    let excluded = evaluate_assigned_scalar_filter(
+        &ds,
+        "grp_idx",
+        &expr,
+        &scope,
+        &assigned,
+        &["grp_idx".into()],
+    )
+    .await
+    .unwrap();
+    assert_assigned_unknown(&ds, &scope, &excluded);
+
+    let mixed = evaluate_assigned_scalar_filter(
+        &ds,
+        "grp_idx",
+        &expr.and(col("tag").eq(lit(1i32))),
+        &scope,
+        &assigned,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_assigned_unknown(&ds, &scope, &mixed);
+    assert_eq!(
+        assigned,
+        segments
+            .iter()
+            .map(|segment| segment.uuid)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(scope, pinned.fragment_bitmap().as_ref().clone());
+}
+
+#[tokio::test]
+async fn assigned_scalar_snapshot_membership() {
+    let pinned = assigned_scalar_fixture(false).await;
+    let old = pinned.load_indices_by_name("grp_idx").await.unwrap();
+    let mut ds = pinned.as_ref().clone();
+    ds.create_index(
+        &["grp"],
+        IndexType::BTree,
+        Some("grp_idx".into()),
+        &ScalarIndexParams::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    let current = Arc::new(ds);
+    let new = current.load_indices_by_name("grp_idx").await.unwrap();
+    let expr = col("grp").eq(lit(1i32));
+    for (dataset, foreign) in [(&current, old[0].uuid), (&pinned, new[0].uuid)] {
+        let error = evaluate_assigned_scalar_filter(
+            dataset,
+            "grp_idx",
+            &expr,
+            &RoaringBitmap::new(),
+            &[foreign],
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains("not committed under"), "{error}");
+    }
+}
+
+#[rstest]
+#[case::tail(false)]
+#[case::overlay(true)]
+#[tokio::test]
+async fn assigned_scalar_coverage_and_overlay(#[case] overlay: bool) {
+    let pinned = assigned_scalar_fixture(false).await;
+    let assigned = pinned
+        .load_indices_by_name("grp_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|segment| segment.uuid)
+        .collect::<Vec<_>>();
+    let ds = if overlay {
+        commit_overlay_row(pinned, 0, 0, "grp", Arc::new(Int32Array::from(vec![1]))).await
+    } else {
+        let mut ds = pinned.as_ref().clone();
+        ds.append(batch_reader(vector_batch(8, 4, 2)), None)
+            .await
+            .unwrap();
+        Arc::new(ds)
+    };
+    let scope = ds.fragment_bitmap().as_ref().clone();
+    let result = evaluate_assigned_scalar_filter(
+        &ds,
+        "grp_idx",
+        &col("grp").eq(lit(1i32)),
+        &scope,
+        &assigned,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_assigned_unknown(&ds, &scope, &result);
+    let legacy = evaluate_exact_scalar_filter(&ds, &col("grp").eq(lit(1i32)), Some(&scope), &[])
+        .await
+        .unwrap();
+    assert!(
+        matches!(legacy, ExactScalarEval::RequiresResidual { .. }),
+        "{legacy:?}"
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn assigned_scalar_live_rows(#[values(false, true)] stable_row_ids: bool) {
+    let pinned = assigned_scalar_fixture(stable_row_ids).await;
+    let assigned = pinned
+        .load_indices_by_name("grp_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|segment| segment.uuid)
+        .collect::<Vec<_>>();
+    let mut ds = pinned.as_ref().clone();
+    ds.delete("id = 1").await.unwrap();
+    let ds = Arc::new(ds);
+    let (bounds, coverage) = evaluate_assigned_scalar_filter(
+        &ds,
+        "grp_idx",
+        &col("grp").eq(lit(1i32)),
+        ds.fragment_bitmap().as_ref(),
+        &assigned,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(bounds.is_exact());
+    assert_eq!(coverage, ds.fragment_bitmap().as_ref().clone());
+    assert_eq!(bounds.domain, MaskDomain::RowAddress);
+    let expected = vec![u64::from(RowAddress::new_from_parts(1, 1))];
+    assert_eq!(assigned_mask_addresses(&ds, &bounds.lower), expected);
+    assert_eq!(assigned_mask_addresses(&ds, &bounds.upper), expected);
+}
+
+#[rstest]
+#[tokio::test]
+async fn assigned_scalar_omitted_overlapping_contributor(
+    #[values(false, true)] stable_row_ids: bool,
+) {
+    let pinned = assigned_scalar_fixture(stable_row_ids).await;
+    let mut ds = pinned.as_ref().clone();
+    // Drop a matching row before compaction so stable IDs and physical offsets
+    // diverge and both the scan and take must exclude the deleted match.
+    ds.delete("id = 1").await.unwrap();
+    // Disjoint committed source segments become contributors to one destination
+    // through the existing deferred-remap compaction path.
+    compact_files(
+        &mut ds,
+        CompactionOptions {
+            target_rows_per_fragment: 8,
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let ds = Arc::new(ds);
+    assert_eq!(ds.fragments().len(), 1);
+    let scope = ds.fragment_bitmap().as_ref().clone();
+    let committed = ds.load_indices_by_name("grp_idx").await.unwrap();
+    assert_eq!(committed.len(), 2);
+    assert!(
+        committed
+            .iter()
+            .all(|index| scope.is_subset(index.fragment_bitmap.as_ref().unwrap()))
+    );
+    let result = evaluate_assigned_scalar_filter(
+        &ds,
+        "grp_idx",
+        &col("grp").eq(lit(1i32)),
+        &scope,
+        &[committed[0].uuid],
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_assigned_unknown(&ds, &scope, &result);
+
+    let assigned = committed.iter().map(|index| index.uuid).collect::<Vec<_>>();
+    let (bounds, coverage) = evaluate_assigned_scalar_filter(
+        &ds,
+        "grp_idx",
+        &col("grp").eq(lit(1i32)),
+        &scope,
+        &assigned,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(
+        bounds.is_exact(),
+        "complete compaction assignment must evaluate"
+    );
+    assert_eq!(coverage, scope);
+    assert_eq!(bounds.domain, MaskDomain::RowAddress);
+
+    let mut oracle = ds.scan();
+    oracle
+        .filter("grp = 1")
+        .unwrap()
+        .project(&["id"])
+        .unwrap()
+        .with_row_address()
+        .with_row_id()
+        .use_scalar_index(false);
+    let expected = oracle.try_into_batch().await.unwrap();
+    let addresses = expected[ROW_ADDR]
+        .as_primitive::<UInt64Type>()
+        .values()
+        .to_vec();
+    let mut sorted = addresses.clone();
+    sorted.sort_unstable();
+    assert_eq!(assigned_mask_addresses(&ds, &bounds.lower), sorted);
+    assert_eq!(assigned_mask_addresses(&ds, &bounds.upper), sorted);
+    assert_eq!(expected.num_rows(), 1);
+    assert_eq!(
+        expected["id"]
+            .as_primitive::<arrow_array::types::Int32Type>()
+            .values(),
+        &[5]
+    );
+    let projection = ds
+        .empty_projection()
+        .with_row_id()
+        .union_column("id", OnMissing::Error)
+        .unwrap();
+    assert!(can_take_physical(&ds, &projection));
+    let materialized = take_physical(
+        &ds,
+        TakeSelection::RowAddresses(&addresses),
+        &projection,
+        false,
+        TakeOptions::default(),
+        None,
+    )
+    .await
+    .unwrap()
+    .expect("matching live rows must materialize");
+    assert_eq!(materialized.num_rows(), expected.num_rows());
+    assert_eq!(&materialized["id"], &expected["id"]);
+    assert_eq!(&materialized[ROW_ID], &expected[ROW_ID]);
+    assigned_transport_round_trip(&bounds, &coverage);
+}
+
+#[tokio::test]
+async fn assigned_scalar_does_not_load_unassigned_payload() {
+    let tmp = tempfile::tempdir().unwrap();
+    let uri = tmp.path().to_str().unwrap();
+    let mut ds = Dataset::write(batch_reader(vector_batch(0, 4, 2)), uri, None)
+        .await
+        .unwrap();
+    ds.create_index(
+        &["grp"],
+        IndexType::BTree,
+        Some("grp_idx".into()),
+        &ScalarIndexParams::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    ds.append(batch_reader(vector_batch(4, 4, 2)), None)
+        .await
+        .unwrap();
+    ds.optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    let segments = ds.load_indices_by_name("grp_idx").await.unwrap();
+    assert_eq!(segments.len(), 2);
+    assert!(segments.iter().all(|index| index.index_details.is_some()));
+    let assigned = segments
+        .iter()
+        .find(|index| index.fragment_bitmap.as_ref().unwrap().contains(0))
+        .unwrap()
+        .uuid;
+    let unassigned = segments
+        .iter()
+        .find(|index| index.uuid != assigned)
+        .unwrap()
+        .uuid;
+    tokio::fs::remove_dir_all(tmp.path().join("_indices").join(unassigned.to_string()))
+        .await
+        .unwrap();
+    // Reopen to avoid satisfying payload reads from the writer's index cache.
+    let ds = Arc::new(Dataset::open(uri).await.unwrap());
+    let scope = RoaringBitmap::from_iter([0]);
+    let (bounds, coverage) = evaluate_assigned_scalar_filter(
+        &ds,
+        "grp_idx",
+        &col("grp").eq(lit(1i32)),
+        &scope,
+        &[assigned],
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(bounds.is_exact());
+    assert_eq!(coverage, scope);
+    let expected = vec![u64::from(RowAddress::new_from_parts(0, 1))];
+    assert_eq!(assigned_mask_addresses(&ds, &bounds.lower), expected);
+    assert_eq!(assigned_mask_addresses(&ds, &bounds.upper), expected);
+    // The same missing payload must fail once it is actually assigned.
+    let error = evaluate_assigned_scalar_filter(
+        &ds,
+        "grp_idx",
+        &col("grp").eq(lit(1i32)),
+        &RoaringBitmap::from_iter([1]),
+        &[unassigned],
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error.find_root(), Error::IO { .. } | Error::NotFound { .. }),
+        "{error}"
+    );
+    let message = error.to_string().to_lowercase();
+    assert!(
+        message.contains("not found")
+            || message.contains("notfound")
+            || message.contains("no such file"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn assigned_scalar_propagates_io_without_fallback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let uri = tmp.path().to_str().unwrap();
+    let mut ds = Dataset::write(batch_reader(vector_batch(0, 4, 2)), uri, None)
+        .await
+        .unwrap();
+    for name in ["selected_idx", "alternative_idx"] {
+        ds.create_index(
+            &["grp"],
+            IndexType::BTree,
+            Some(name.into()),
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    }
+    let uuid = ds.load_indices_by_name("selected_idx").await.unwrap()[0].uuid;
+    tokio::fs::remove_dir_all(tmp.path().join("_indices").join(uuid.to_string()))
+        .await
+        .unwrap();
+    let reopened = Arc::new(Dataset::open(uri).await.unwrap());
+    let error = evaluate_assigned_scalar_filter(
+        &reopened,
+        "selected_idx",
+        &col("grp").eq(lit(1i32)),
+        reopened.fragment_bitmap().as_ref(),
+        &[uuid],
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error.find_root(), Error::IO { .. } | Error::NotFound { .. }),
+        "{error}"
+    );
+    let message = error.to_string().to_lowercase();
+    assert!(
+        message.contains("not found")
+            || message.contains("notfound")
+            || message.contains("no such file"),
+        "{error}"
+    );
+}
+
+#[rstest]
+#[case::exact(IndexExprResult::exact(RowAddrMask::from_allowed([1u64, 2].into_iter().collect())))]
+#[case::at_most(IndexExprResult::at_most(RowAddrMask::from_allowed([1u64, 2].into_iter().collect())))]
+#[case::at_least(IndexExprResult::at_least(RowAddrMask::from_allowed([1u64].into_iter().collect())))]
+#[case::refined(IndexExprResult::new(
+    RowAddrMask::from_allowed([1u64].into_iter().collect()),
+    RowAddrMask::from_allowed([1u64, 2].into_iter().collect()),
+))]
+fn assigned_scalar_bound_transport(#[case] result: IndexExprResult) {
+    // Representation tests only; these do not admit conservative index execution.
+    assigned_transport_round_trip(&result, &RoaringBitmap::from_iter([0]));
+}
 
 fn vector_batch(start: i32, count: i32, dim: i32) -> RecordBatch {
     let ids = Int32Array::from_iter_values(start..start + count);
