@@ -194,6 +194,36 @@ public class Dataset implements Closeable {
   @Deprecated
   public static Dataset create(
       BufferAllocator allocator, String path, Schema schema, WriteParams params) {
+    return create(allocator, path, schema, params, null, null, false);
+  }
+
+  /**
+   * Creates an empty dataset with optional namespace client support for managed versioning and
+   * credential refresh.
+   *
+   * <p>When namespaceClient and tableId are provided, the Rust side creates a storage options
+   * provider for credential refresh. When namespaceClientManagedVersioning is true, the commit
+   * handler uses the namespace client's create_table_version method for version tracking.
+   *
+   * @param allocator the buffer allocator
+   * @param path dataset uri
+   * @param schema dataset schema
+   * @param params write params
+   * @param namespaceClient optional namespace client for managed versioning and credential refresh
+   *     (can be null)
+   * @param tableId optional table identifier within the namespace client (can be null)
+   * @param namespaceClientManagedVersioning whether namespace manages versioning (commits go
+   *     through namespace API)
+   * @return Dataset
+   */
+  static Dataset create(
+      BufferAllocator allocator,
+      String path,
+      Schema schema,
+      WriteParams params,
+      LanceNamespace namespaceClient,
+      List<String> tableId,
+      boolean namespaceClientManagedVersioning) {
     Preconditions.checkNotNull(allocator);
     Preconditions.checkNotNull(path);
     Preconditions.checkNotNull(schema);
@@ -217,7 +247,10 @@ public class Dataset implements Closeable {
               params.getTargetBases(),
               params.getAllowExternalBlobOutsideBases(),
               params.getBlobPackFileSizeThreshold(),
-              params.getFileWriteOptions());
+              params.getFileWriteOptions(),
+              namespaceClient,
+              tableId,
+              namespaceClientManagedVersioning);
       dataset.allocator = allocator;
       return dataset;
     }
@@ -256,7 +289,10 @@ public class Dataset implements Closeable {
       Optional<List<String>> targetBases,
       Optional<Boolean> allowExternalBlobOutsideBases,
       Optional<Long> blobPackFileSizeThreshold,
-      FileWriteOptions fileWriteOptions);
+      FileWriteOptions fileWriteOptions,
+      LanceNamespace namespaceClient,
+      List<String> tableId,
+      boolean namespaceClientManagedVersioning);
 
   /**
    * Creates a dataset from an FFI arrow stream.
@@ -731,6 +767,11 @@ public class Dataset implements Closeable {
   private void ownAllocator(BufferAllocator allocator) {
     this.allocator = allocator;
     ownedAllocator = new OwnedAllocator(allocator);
+  }
+
+  void ownAllocator(BufferAllocator allocator, boolean separateDerivedAllocators) {
+    this.separateDerivedAllocators = separateDerivedAllocators;
+    ownAllocator(allocator);
   }
 
   void shareAllocator(Dataset source) {

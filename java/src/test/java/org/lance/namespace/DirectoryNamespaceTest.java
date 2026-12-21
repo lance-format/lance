@@ -1952,4 +1952,118 @@ public class DirectoryNamespaceTest {
     assertThrows(IllegalStateException.class, client::namespaceId);
     assertDoesNotThrow(client::close);
   }
+
+  @Test
+  void testWriteDatasetBuilderEmptySchemaManagedVersioningCreateAndOverwrite(
+      @TempDir Path managedDir) throws Exception {
+    List<String> tableId = Collections.singletonList("empty_managed");
+    Schema schema =
+        new Schema(Collections.singletonList(Field.nullable("id", new ArrowType.Int(32, true))));
+    Schema newSchema =
+        new Schema(
+            Arrays.asList(
+                Field.nullable("id", new ArrowType.Int(32, true)),
+                Field.nullable("name", new ArrowType.Utf8())));
+
+    try (DirectoryNamespace ns = createManagedVersioningNamespace(managedDir)) {
+      LanceNamespace client = wrapNamespace(ns);
+      try (Dataset created =
+          Dataset.write()
+              .schema(schema)
+              .namespaceClient(client)
+              .tableId(tableId)
+              .mode(WriteParams.WriteMode.CREATE)
+              .execute()) {
+        assertEquals(1, created.version());
+        assertEquals(0, created.countRows());
+        assertEquals(schema, created.getSchema());
+      }
+
+      ListTableVersionsResponse v1List =
+          client.listTableVersions(new ListTableVersionsRequest().id(tableId));
+      assertTrue(
+          v1List.getVersions().stream().anyMatch(v -> Long.valueOf(1L).equals(v.getVersion())),
+          "Expected version 1 in listTableVersions after schema-only CREATE");
+      assertEquals(1, getCreateTableVersionCount(ns));
+
+      try (Dataset reopened = Dataset.open().namespaceClient(client).tableId(tableId).build()) {
+        assertEquals(1, reopened.version());
+        assertEquals(0, reopened.countRows());
+        assertEquals(schema, reopened.getSchema());
+      }
+
+      try (Dataset overwritten =
+          Dataset.write()
+              .schema(newSchema)
+              .namespaceClient(client)
+              .tableId(tableId)
+              .mode(WriteParams.WriteMode.OVERWRITE)
+              .execute()) {
+        assertEquals(2, overwritten.version());
+        assertEquals(0, overwritten.countRows());
+        assertEquals(newSchema, overwritten.getSchema());
+      }
+
+      ListTableVersionsResponse v2List =
+          client.listTableVersions(new ListTableVersionsRequest().id(tableId));
+      assertTrue(
+          v2List.getVersions().stream().anyMatch(v -> Long.valueOf(2L).equals(v.getVersion())),
+          "Expected version 2 in listTableVersions after schema-only OVERWRITE");
+      assertEquals(2, getCreateTableVersionCount(ns));
+
+      try (Dataset reopened = Dataset.open().namespaceClient(client).tableId(tableId).build()) {
+        assertEquals(2, reopened.version());
+        assertEquals(0, reopened.countRows());
+        assertEquals(newSchema, reopened.getSchema());
+      }
+    }
+  }
+
+  @Test
+  void testWriteDatasetBuilderEmptySchemaCredentialRefresh(@TempDir Path vendingDir)
+      throws Exception {
+    Map<String, String> config = new HashMap<>();
+    config.put("root", vendingDir.toString());
+    config.put("vend_input_storage_options", "true");
+    config.put("vend_input_storage_options_refresh_interval_millis", "1");
+    config.put("storage.refresh_offset_millis", "1000");
+    config.put("ops_metrics_enabled", "true");
+
+    List<String> tableId = Collections.singletonList("empty_vending");
+    Schema schema =
+        new Schema(Collections.singletonList(Field.nullable("id", new ArrowType.Int(32, true))));
+
+    try (DirectoryNamespace vendingNs = new DirectoryNamespace()) {
+      vendingNs.initialize(config, allocator);
+      LanceNamespace client = wrapNamespace(vendingNs);
+      try (Dataset dataset =
+          Dataset.write()
+              .schema(schema)
+              .namespaceClient(client)
+              .tableId(tableId)
+              .mode(WriteParams.WriteMode.CREATE)
+              .execute()) {
+        long describeBefore = vendingNs.retrieveOpsMetrics().getOrDefault("describe_table", 0L);
+
+        Map<String, String> firstOptions = dataset.getLatestStorageOptions();
+        assertNotNull(firstOptions);
+        assertTrue(firstOptions.containsKey("expires_at_millis"));
+        long firstExpiry = Long.parseLong(firstOptions.get("expires_at_millis"));
+        long describeAfterFirst = vendingNs.retrieveOpsMetrics().getOrDefault("describe_table", 0L);
+        assertTrue(
+            describeAfterFirst > describeBefore,
+            "Expected describe_table to be called when refreshing storage options");
+
+        Thread.sleep(10);
+        Map<String, String> secondOptions = dataset.getLatestStorageOptions();
+        assertNotNull(secondOptions);
+        assertTrue(secondOptions.containsKey("expires_at_millis"));
+        long secondExpiry = Long.parseLong(secondOptions.get("expires_at_millis"));
+        long describeAfterSecond =
+            vendingNs.retrieveOpsMetrics().getOrDefault("describe_table", 0L);
+        assertTrue(describeAfterSecond > describeAfterFirst);
+        assertTrue(secondExpiry > firstExpiry);
+      }
+    }
+  }
 }

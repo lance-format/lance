@@ -25,9 +25,12 @@ import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.util.Preconditions;
+import org.apache.arrow.vector.FieldVector;
+import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.arrow.vector.types.pojo.Schema;
 
+import java.io.IOException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -95,7 +98,8 @@ public class WriteDatasetBuilder {
   /**
    * Sets the buffer allocator to use for Arrow operations.
    *
-   * <p>If not provided, a default RootAllocator will be created automatically.
+   * <p>If not provided, a default RootAllocator is created automatically and closed when the
+   * returned dataset closes or if execution fails.
    *
    * @param allocator The buffer allocator
    * @return this builder instance
@@ -402,11 +406,6 @@ public class WriteDatasetBuilder {
    *     dataset already exists at the target location
    */
   public Dataset execute() {
-    // Auto-create allocator if not provided
-    if (allocator == null) {
-      allocator = new RootAllocator(Long.MAX_VALUE);
-    }
-
     // Validate that exactly one of uri or namespaceClient is provided
     boolean hasUri = uri != null;
     boolean hasNamespaceClient = namespaceClient != null && tableId != null;
@@ -444,16 +443,32 @@ public class WriteDatasetBuilder {
               + "Use only one of: reader(), stream(), or schema().");
     }
 
-    // Handle namespace client-based writing
-    if (hasNamespaceClient) {
-      return executeWithNamespaceClient();
+    boolean ownsAllocator = (this.allocator == null);
+    BufferAllocator effectiveAllocator =
+        ownsAllocator ? new RootAllocator(Long.MAX_VALUE) : this.allocator;
+    Dataset dataset;
+    try {
+      dataset =
+          hasNamespaceClient
+              ? executeWithNamespaceClient(effectiveAllocator)
+              : executeWithUri(effectiveAllocator);
+    } catch (Throwable t) {
+      if (ownsAllocator) {
+        try {
+          effectiveAllocator.close();
+        } catch (Throwable closeError) {
+          t.addSuppressed(closeError);
+        }
+      }
+      throw t;
     }
-
-    // Handle URI-based writing
-    return executeWithUri();
+    if (ownsAllocator) {
+      dataset.ownAllocator(effectiveAllocator, true);
+    }
+    return dataset;
   }
 
-  private Dataset executeWithNamespaceClient() {
+  private Dataset executeWithNamespaceClient(BufferAllocator effectiveAllocator) {
     String tableUri;
     Map<String, String> namespaceStorageOptions = null;
     boolean namespaceClientManagedVersioning = false;
@@ -527,19 +542,19 @@ public class WriteDatasetBuilder {
     // when namespaceClientManagedVersioning is true
     if (namespaceClientManagedVersioning) {
       return createDatasetWithStreamAndNamespaceClient(
-          tableUri, params, namespaceClient, tableId, true);
+          effectiveAllocator, tableUri, params, namespaceClient, tableId, true);
     } else {
       // Even without managed versioning, pass namespaceClient for credential refresh
       // when namespace client vends credentials (storage options was non-null)
       if (!ignoreNamespaceStorageOptions && namespaceStorageOptions != null) {
         return createDatasetWithStreamAndNamespaceClient(
-            tableUri, params, namespaceClient, tableId, false);
+            effectiveAllocator, tableUri, params, namespaceClient, tableId, false);
       }
-      return createDatasetWithStream(tableUri, params);
+      return createDatasetWithStream(effectiveAllocator, tableUri, params);
     }
   }
 
-  private Dataset executeWithUri() {
+  private Dataset executeWithUri(BufferAllocator effectiveAllocator) {
     WriteParams.Builder paramsBuilder =
         new WriteParams.Builder()
             .withMode(mode)
@@ -560,32 +575,35 @@ public class WriteDatasetBuilder {
 
     WriteParams params = paramsBuilder.build();
 
-    return createDatasetWithStream(uri, params);
+    return createDatasetWithStream(effectiveAllocator, uri, params);
   }
 
-  private Dataset createDatasetWithStream(String path, WriteParams params) {
+  private Dataset createDatasetWithStream(
+      BufferAllocator effectiveAllocator, String path, WriteParams params) {
     // If stream is directly provided, use it
     if (stream != null) {
-      return Dataset.create(allocator, stream, path, params);
+      return Dataset.create(effectiveAllocator, stream, path, params);
     }
 
     // If reader is provided, convert to stream
     if (reader != null) {
-      try (ArrowArrayStream tempStream = ArrowArrayStream.allocateNew(allocator)) {
-        Data.exportArrayStream(allocator, reader, tempStream);
-        return Dataset.create(allocator, tempStream, path, params);
+      BufferAllocator exportAllocator = resolveReaderExportAllocator(reader, effectiveAllocator);
+      try (ArrowArrayStream tempStream = ArrowArrayStream.allocateNew(effectiveAllocator)) {
+        Data.exportArrayStream(exportAllocator, reader, tempStream);
+        return Dataset.create(effectiveAllocator, tempStream, path, params);
       }
     }
 
     // If only schema is provided (empty table), use Dataset.create with schema
     if (schema != null) {
-      return Dataset.create(allocator, path, schema, params);
+      return Dataset.create(effectiveAllocator, path, schema, params);
     }
 
     throw new IllegalStateException("No data source provided");
   }
 
   private Dataset createDatasetWithStreamAndNamespaceClient(
+      BufferAllocator effectiveAllocator,
       String path,
       WriteParams params,
       LanceNamespace namespaceClient,
@@ -594,7 +612,7 @@ public class WriteDatasetBuilder {
     // If stream is directly provided, use it
     if (stream != null) {
       return Dataset.create(
-          allocator,
+          effectiveAllocator,
           stream,
           path,
           params,
@@ -605,10 +623,11 @@ public class WriteDatasetBuilder {
 
     // If reader is provided, convert to stream
     if (reader != null) {
-      try (ArrowArrayStream tempStream = ArrowArrayStream.allocateNew(allocator)) {
-        Data.exportArrayStream(allocator, reader, tempStream);
+      BufferAllocator exportAllocator = resolveReaderExportAllocator(reader, effectiveAllocator);
+      try (ArrowArrayStream tempStream = ArrowArrayStream.allocateNew(effectiveAllocator)) {
+        Data.exportArrayStream(exportAllocator, reader, tempStream);
         return Dataset.create(
-            allocator,
+            effectiveAllocator,
             tempStream,
             path,
             params,
@@ -619,11 +638,34 @@ public class WriteDatasetBuilder {
     }
 
     // If only schema is provided (empty table), use Dataset.create with schema
-    // Note: Schema-only creation doesn't support namespace client-based commit handling
     if (schema != null) {
-      return Dataset.create(allocator, path, schema, params);
+      return Dataset.create(
+          effectiveAllocator,
+          path,
+          schema,
+          params,
+          namespaceClient,
+          tableId,
+          namespaceClientManagedVersioning);
     }
 
     throw new IllegalStateException("No data source provided");
+  }
+
+  private static BufferAllocator resolveReaderExportAllocator(
+      ArrowReader reader, BufferAllocator fallbackAllocator) {
+    try {
+      VectorSchemaRoot root = reader.getVectorSchemaRoot();
+      if (root != null) {
+        for (FieldVector vector : root.getFieldVectors()) {
+          if (vector.getAllocator() != null) {
+            return vector.getAllocator();
+          }
+        }
+      }
+    } catch (IOException e) {
+      throw new RuntimeException("Failed to initialize ArrowReader schema root", e);
+    }
+    return fallbackAllocator;
   }
 }
