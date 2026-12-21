@@ -1048,7 +1048,11 @@ async fn test_sparse_negated_overlay_replay_with_spilled_row_ids() {
 #[tokio::test]
 async fn test_cancelled_multipart_replay_releases_spilled_lineage() {
     let session = Arc::new(Session::default().with_read_memory_limit(64 << 20));
-    let dataset = Arc::new(create_spilled_replay_dataset(140_000, session.clone()).await);
+    let mut dataset = create_spilled_replay_dataset(140_000, session.clone()).await;
+    // A deletion vector keeps the selector windowed so both partitions can
+    // hold a read unit when the caller cancels the scan.
+    dataset.delete("id % 2 = 1").await.unwrap();
+    let dataset = Arc::new(dataset);
     let fragment_id = dataset.fragments()[0].id as u32;
     let selection = RowAddrTreeMap::from_iter(
         (0..140_000)
@@ -1065,8 +1069,8 @@ async fn test_cancelled_multipart_replay_releases_spilled_lineage() {
     let mut first = plan.execute(0, task.clone()).unwrap();
     let mut second = plan.execute(1, task).unwrap();
     let (a, b) = futures::try_join!(first.try_next(), second.try_next()).unwrap();
-    assert!(a.unwrap().num_rows() > 0);
-    assert!(b.unwrap().num_rows() > 0);
+    assert!(a.is_some_and(|batch| batch.num_rows() > 0));
+    assert!(b.is_some_and(|batch| batch.num_rows() > 0));
     let budget = session.read_budget().unwrap();
     assert!(budget.reserved_bytes() >= 140_000 * size_of::<u64>() as u64);
     drop((first, second));
