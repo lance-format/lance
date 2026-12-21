@@ -29,7 +29,7 @@ use lance_select::RowAddrTreeMap;
 use lance_table::format::{Fragment, RowDatasetVersionSequence, RowIdMeta};
 use lance_table::rowids::version::rechunk_version_sequences;
 use lance_table::rowids::{RowIdSequence, rechunk_sequences, write_row_ids};
-use lance_table_runtime::write::{DeletionWriteOptions, write_deletions};
+use lance_table_runtime::write::{DeletionArtifacts, DeletionWriteOptions, write_deletions};
 
 use super::WriteInputLayout;
 use super::add_source_skipped_duplicates;
@@ -1008,7 +1008,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             } else {
                 (Vec::new(), groups.into_iter().next().unwrap_or_default())
             };
-            let ledger_result: lance_core::Result<LedgerOutcome> = async {
+            let finish_result: lance_core::Result<(LedgerOutcome, DeletionArtifacts)> = async {
                 let ledger = Arc::into_inner(ledger)
                     .ok_or_else(|| {
                         Error::internal("Merge ledger is still shared after the write completed")
@@ -1032,12 +1032,22 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                     )
                     .await?;
                 }
-                Ok(outcome)
+
+                // Step 3: Apply deletions to existing fragments
+                let deletions = write_deletions(
+                    dataset.table_view(),
+                    &outcome.removed_row_addrs,
+                    &DeletionWriteOptions::default(),
+                )
+                .await?;
+                Ok((outcome, deletions))
             }
             .await;
-            let outcome = match ledger_result {
-                Ok(outcome) => outcome,
+            let (outcome, deletions) = match finish_result {
+                Ok(finished) => finished,
                 Err(error) => {
+                    // The new data files are not committed; remove them (including
+                    // ones routed to target bases) before surfacing the error.
                     let all_fragments: Vec<Fragment> = updated_fragments
                         .into_iter()
                         .chain(inserted_fragments)
@@ -1054,46 +1064,17 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                 }
             };
 
-            // Step 2.5: Calculate write metrics from new fragments
+            // Calculate write metrics from new fragments
             let (updated_bytes, updated_files) = Self::calculate_write_metrics(&updated_fragments);
             let (inserted_bytes, inserted_files) =
                 Self::calculate_write_metrics(&inserted_fragments);
             let total_bytes_written = updated_bytes + inserted_bytes;
             let total_files_written = updated_files + inserted_files;
 
-            // Step 3: Apply deletions to existing fragments
-            let delete_row_addrs_clone = outcome.removed_row_addrs;
             let inserted_rows_filter = outcome
                 .inserted_rows_filter
                 .as_ref()
                 .map(KeyExistenceFilter::from_bloom_filter);
-
-            let deletions = match write_deletions(
-                dataset.table_view(),
-                &delete_row_addrs_clone,
-                &DeletionWriteOptions::default(),
-            )
-            .await
-            {
-                Ok(result) => result,
-                Err(e) => {
-                    // The new data files are not committed; remove them (including
-                    // ones routed to target bases) before surfacing the error.
-                    let all_fragments: Vec<Fragment> = updated_fragments
-                        .into_iter()
-                        .chain(inserted_fragments)
-                        .collect();
-                    Self::cleanup_failed_write(
-                        &dataset,
-                        cleanup_bases.as_deref(),
-                        &all_fragments,
-                        &created_blob_payloads,
-                        pending_data_uploads.as_ref(),
-                    )
-                    .await;
-                    return Err(e.into());
-                }
-            };
 
             // Step 4: Store physical output for later retrieval
             {
@@ -1116,7 +1097,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                         fields_for_preserving_frag_bitmap: all_preserving_field_ids(
                             dataset.schema(),
                         ),
-                        affected_rows: Some(RowAddrTreeMap::from(delete_row_addrs_clone)),
+                        affected_rows: Some(RowAddrTreeMap::from(outcome.removed_row_addrs)),
                     },
                     inserted_rows_filter,
                     target_bases_info: cleanup_bases,
