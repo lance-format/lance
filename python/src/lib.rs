@@ -44,6 +44,7 @@ use dataset::cleanup::{
     ExpireVersionsPlan, ExpireVersionsStats,
 };
 use dataset::io_stats::IoStats;
+use dataset::manifest_info::{ManifestInfo, ManifestWriterVersion};
 use dataset::merge_insert::MergeInsertBuilder;
 use dataset::optimize::{
     PyCompaction, PyCompactionMetrics, PyCompactionPlan, PyCompactionTask, PyPackEvacuationMetrics,
@@ -295,6 +296,8 @@ fn lance(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Dataset>()?;
     m.add_class::<dataset::PyTagSnapshot>()?;
     m.add_class::<DatasetBasePath>()?;
+    m.add_class::<ManifestWriterVersion>()?;
+    m.add_class::<ManifestInfo>()?;
     m.add_class::<FileFragment>()?;
     m.add_class::<OverlayWriter>()?;
     m.add_class::<FragmentAddColumnsCleanup>()?;
