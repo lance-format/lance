@@ -67,12 +67,14 @@ class DatasetOptimizer:
          * Repacks a fragment's columns into fewer data files, when
            ``max_data_files_per_fragment`` asks for it
 
-        This method preserves the insertion order of the dataset. This may mean
-        it leaves small fragments in the dataset if they are not adjacent to
-        other fragments that need compaction. For example, if you have fragments
-        with row counts 5 million, 100, and 5 million, the middle fragment will
-        not be compacted because the fragments it is adjacent to do not need
-        compaction.
+        Compaction does not guarantee insertion order across the dataset.
+        Each rewrite task preserves the relative order of surviving rows,
+        but rewritten fragments receive new IDs. For example, if fragments
+        0 and 1 merge into fragment 3 and fragment 2 stays unchanged, the
+        manifest lists fragment 2 before fragment 3.
+
+        This method only merges adjacent fragments, so a small fragment may
+        remain unmerged if neither neighbor needs compaction.
 
         The dataset moves to the new version once the compaction commits. If
         another thread is using the dataset at that moment, it stays at its
