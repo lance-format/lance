@@ -28,6 +28,7 @@ use lance_arrow::RecordBatchExt;
 use lance_core::utils::bloomfilter::sbbf::Sbbf;
 use lance_core::{Result, is_system_column};
 use lance_datafusion::exec::OneShotExec;
+use lance_datafusion::expr::safe_coerce_scalar;
 use tracing::instrument;
 
 use crate::dataset::blob::prepared_blob_batch_to_descriptors;
@@ -39,6 +40,7 @@ use super::collector::{InMemoryMemTableRef, LsmDataSourceCollector};
 use super::data_source::LsmDataSource;
 use super::exec::{
     BloomFilterGuardExec, CoalesceFirstExec, SsTablePointLookupExec, compute_pk_hash_from_scalars,
+    is_supported_pk_type,
 };
 use super::generation_read::{GenerationRead, memtable_matches_table};
 use super::projection::{
@@ -280,6 +282,46 @@ impl LsmPointLookupPlanner {
         }
     }
 
+    /// Compute the primary-key bloom filter hash after coercing `pk_values` to
+    /// the PK column types declared in `self.base_schema`.
+    ///
+    /// Returns `None` if any PK column cannot be resolved, has a type outside
+    /// [`is_supported_pk_type`], or any literal cannot be losslessly coerced to
+    /// its column type (for example `Float64(2.0)`, `Float64(1.9)`, or
+    /// `Int64(i64::MAX)` against an `Int32` PK, or `LargeBinary` against a
+    /// `Binary` PK). Callers treat `None` as fail-open (skip the bloom filter
+    /// guard) so DataFusion evaluates exact equality coercion semantics.
+    fn bloom_hash_for_pk(&self, pk_values: &[ScalarValue]) -> Option<u64> {
+        if pk_values.len() != self.pk_columns.len() {
+            return None;
+        }
+        let mut exact_match = true;
+        for (col_name, value) in self.pk_columns.iter().zip(pk_values.iter()) {
+            let field = self.base_schema.field_with_name(col_name).ok()?;
+            if !is_supported_pk_type(field.data_type()) {
+                return None;
+            }
+            if &value.data_type() != field.data_type() {
+                exact_match = false;
+            }
+        }
+        if exact_match {
+            return Some(compute_pk_hash_from_scalars(pk_values));
+        }
+
+        let mut coerced = Vec::with_capacity(pk_values.len());
+        for (col_name, value) in self.pk_columns.iter().zip(pk_values.iter()) {
+            let field = self.base_schema.field_with_name(col_name).ok()?;
+            let scalar = if &value.data_type() == field.data_type() {
+                value.clone()
+            } else {
+                safe_coerce_scalar(value, field.data_type())?
+            };
+            coerced.push(scalar);
+        }
+        Some(compute_pk_hash_from_scalars(&coerced))
+    }
+
     /// Build the coalesced point-lookup plan: each source scanned newest-first,
     /// unioned under `CoalesceFirstExec`, output in the *carry* schema (canonical
     /// output + the `_tombstone` marker). `None` when there are no sources at
@@ -300,7 +342,7 @@ impl LsmPointLookupPlanner {
             )));
         }
 
-        let pk_hash = compute_pk_hash_from_scalars(pk_values);
+        let pk_hash = self.bloom_hash_for_pk(pk_values);
         let filter_expr = self.build_pk_filter_expr(pk_values)?;
         let sources = self.collector.collect_uncompacted().await?;
 
@@ -334,7 +376,7 @@ impl LsmPointLookupPlanner {
             let limited: Arc<dyn ExecutionPlan> = Arc::new(GlobalLimitExec::new(scan, 0, Some(1)));
 
             let guarded_plan: Arc<dyn ExecutionPlan> =
-                if let Some(bf) = self.bloom_filters.get(&generation) {
+                if let (Some(pk_hash), Some(bf)) = (pk_hash, self.bloom_filters.get(&generation)) {
                     Arc::new(BloomFilterGuardExec::new(
                         limited,
                         bf.clone(),
@@ -719,7 +761,8 @@ impl LsmPointLookupPlanner {
                     .iter()
                     .filter(|k| {
                         bloom.is_none_or(|bf| {
-                            bf.check_hash(compute_pk_hash_from_scalars(std::slice::from_ref(*k)))
+                            self.bloom_hash_for_pk(std::slice::from_ref(*k))
+                                .is_none_or(|h| bf.check_hash(h))
                         })
                     })
                     .cloned()

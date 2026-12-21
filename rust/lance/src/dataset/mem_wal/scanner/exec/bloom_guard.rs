@@ -248,8 +248,11 @@ pub fn compute_pk_hash_from_scalars(values: &[datafusion::common::ScalarValue]) 
             // Unsupported types: validated out at the scanner boundary, but
             // distinguish by value rather than collapse if reached.
             _ => {
-                false.hash(&mut hasher);
-                format!("{:?}", value).hash(&mut hasher);
+                let is_null = value.is_null();
+                is_null.hash(&mut hasher);
+                if !is_null {
+                    format!("{:?}", value).hash(&mut hasher);
+                }
             }
         }
     }

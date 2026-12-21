@@ -53,6 +53,8 @@ pub(crate) mod sstable_cache;
 mod vector_search;
 
 #[cfg(test)]
+mod bloom_lookup_tests;
+#[cfg(test)]
 mod overlay_tests;
 
 pub use block_list::write_pk_sidecar;
