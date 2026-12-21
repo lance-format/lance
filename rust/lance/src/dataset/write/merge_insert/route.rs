@@ -559,9 +559,14 @@ pub(super) enum SchemaComparison {
 
 /// Classify the source as the legacy engine and [`validate_source`] do.
 ///
-/// Unlike [`SourceShape`], this compares with the write version's options
-/// (which compare dictionaries on V1), accepts nested subschemas such as a
-/// partially supplied struct, and errors for a source that is neither.
+/// Unlike [`SourceShape`], this compares with the write version's options,
+/// accepts nested subschemas such as a partially supplied struct, and errors
+/// for a source that is neither.
+///
+/// On V1 those options compare dictionaries, which rejects every source with a
+/// dictionary column, since an Arrow schema carries no dictionary values. That
+/// must stay an error: V1 files store only indices into the dataset's one
+/// dictionary, so rows from another dictionary would read back as wrong values.
 pub(super) fn classify_legacy_source(
     source: &Schema,
     target_schema: &lance_core::datatypes::Schema,
