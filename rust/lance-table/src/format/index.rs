@@ -295,7 +295,8 @@ fn details_capabilities(details: &prost_types::Any) -> Option<IndexDetailsCapabi
     if let Some(kind) = IndexDetailsType::from_url(&details.type_url) {
         return Some(IndexDetailsCapabilities {
             row_address_version: kind.row_address_version(),
-            supports_eager_remap: kind.supports_eager_remap(),
+            supports_eager_remap: IndexDetailsType::backing_type(details)
+                .is_some_and(IndexDetailsType::supports_eager_remap),
         });
     }
     plugin_details_capabilities(&details.type_url)
@@ -515,8 +516,8 @@ impl IndexMetadata {
     /// fragments, rather than just losing coverage of them until rebuilt.
     ///
     /// BTree, Bitmap, FMIndex, LabelList, ListElement, NGram, RTree, MinHash LSH,
-    /// Inverted and the vector indexes support eager remapping in their
-    /// address-domain formats (`ScalarIndexPlugin::can_remap`,
+    /// Inverted, vector indexes, and JSON indexes with remappable targets support
+    /// eager remapping in their address-domain formats (`ScalarIndexPlugin::can_remap`,
     /// `VectorIndex::remap`). This gate recognizes those formats without
     /// opening index files.
     pub fn supports_eager_remap(&self) -> bool {
@@ -1848,8 +1849,8 @@ mod tests {
     #[rstest]
     #[case::btree("type.googleapis.com/lance.table.BTreeIndexDetails", 1, true)]
     #[case::btree_mixed_case("/LANCE.INDEX.PB.btreeindexdetails", 1, true)]
-    #[case::json("/lance.index.pb.JsonIndexDetails", 1, false)]
-    #[case::json_mixed_case("/LANCE.INDEX.PB.jsonindexdetails", 1, false)]
+    #[case::json("/lance.index.pb.JsonIndexDetails", 1, true)]
+    #[case::json_mixed_case("/LANCE.INDEX.PB.jsonindexdetails", 1, true)]
     #[case::minhash_mixed_case("/LANCE.INDEX.PB.minhashlshindexdetails", 1, true)]
     #[case::ngram("type.googleapis.com/lance.table.NGramIndexDetails", 1, true)]
     #[case::rtree("type.googleapis.com/lance.index.pb.RTreeIndexDetails", 1, true)]
@@ -1894,6 +1895,36 @@ mod tests {
         );
         assert!(!metadata.can_follow_stable_row_ids());
         assert_eq!(metadata.supports_eager_remap(), supports_eager_remap);
+    }
+
+    #[rstest]
+    #[case::btree(Some("/lance.table.BTreeIndexDetails"), true)]
+    #[case::bitmap(Some("/lance.index.pb.BitmapIndexDetails"), true)]
+    #[case::zonemap(Some("/lance.table.ZoneMapIndexDetails"), false)]
+    #[case::bloom_filter(Some("/lance.index.pb.BloomFilterIndexDetails"), false)]
+    #[case::unknown(Some("/foreign.BTreeIndexDetails"), false)]
+    #[case::missing(None, false)]
+    fn test_json_eager_remap_follows_target(
+        #[case] target_url: Option<&str>,
+        #[case] expected: bool,
+    ) {
+        let mut metadata = index_metadata_with(vec![0], vec![]);
+        metadata.index_version = 1;
+        metadata.index_details = Some(Arc::new(prost_types::Any {
+            type_url: "/lance.index.pb.JsonIndexDetails".into(),
+            value: JsonTargetFormat {
+                target_details: target_url.map(|type_url| prost_types::Any {
+                    type_url: type_url.into(),
+                    value: Vec::new(),
+                }),
+                target_index_version: Some(1),
+            }
+            .encode_to_vec(),
+        }));
+        assert_eq!(metadata.supports_eager_remap(), expected);
+
+        Arc::make_mut(metadata.index_details.as_mut().unwrap()).value = vec![0xff];
+        assert!(!metadata.supports_eager_remap());
     }
 
     /// A list-element index stores row addresses at every version, and remaps

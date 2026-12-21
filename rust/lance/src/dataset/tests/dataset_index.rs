@@ -18,6 +18,7 @@ use std::vec;
 use crate::dataset::ROW_ID;
 use crate::dataset::WriteDestination;
 use crate::dataset::builder::DatasetBuilder;
+use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::tests::dataset_migrations::scan_dataset;
 use crate::dataset::tests::dataset_transactions::{assert_results, execute_sql};
 use crate::dataset::transaction::{DataReplacementGroup, Operation, Transaction};
@@ -9037,20 +9038,49 @@ async fn json_btree_dataset(initial_values: Vec<&str>, path: &str) -> Dataset {
     dataset
 }
 
+#[rstest]
+#[case::btree("btree")]
+#[case::bitmap("bitmap")]
 #[tokio::test]
-async fn test_compaction_preserves_recorded_json_type() {
-    let mut dataset = json_btree_dataset(vec![r#"{"val": 1}"#, r#"{"val": 2}"#], "val").await;
-    let appended = json_batch(vec![r#"{"val": 3}"#, r#"{"val": 4}"#]);
+async fn test_compaction_preserves_recorded_json_type(
+    #[case] target_index_type: &str,
+    #[values(false, true)] enable_stable_row_ids: bool,
+) {
+    let batch = json_batch(vec![
+        r#"{"val": 1}"#,
+        r#"{"val": 2}"#,
+        r#"{"val": null}"#,
+        "{}",
+        r#"{"val": 3}"#,
+        r#"{"val": 4}"#,
+        "null",
+        "{}",
+    ]);
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 4,
+            enable_stable_row_ids,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
     dataset
-        .append(
-            RecordBatchIterator::new([Ok(appended.clone())], appended.schema()),
-            None,
+        .create_index(
+            &["json"],
+            IndexType::Scalar,
+            Some("json_idx".to_string()),
+            &json_index_params(target_index_type),
+            false,
         )
         .await
         .unwrap();
     assert_eq!(dataset.get_fragments().len(), 2);
     dataset
-        .optimize_indices(&OptimizeOptions::default())
+        .delete("json_get_int(json, 'val') = 1")
         .await
         .unwrap();
     let mut indices = dataset.load_indices_by_name("json_idx").await.unwrap();
@@ -9073,23 +9103,35 @@ async fn test_compaction_preserves_recorded_json_type() {
         .apply_commit(transaction, &Default::default(), &Default::default())
         .await
         .unwrap();
-    crate::dataset::optimize::compact_files(
-        &mut dataset,
-        crate::dataset::optimize::CompactionOptions::default(),
-        None,
-    )
-    .await
-    .unwrap();
+    compact_files(&mut dataset, CompactionOptions::default(), None)
+        .await
+        .unwrap();
     assert_eq!(dataset.get_fragments().len(), 1);
     let indices = dataset.load_indices_by_name("json_idx").await.unwrap();
     assert_eq!(indices[0].index_details.as_deref(), Some(&details));
     assert_ne!(indices[0].uuid, old_id);
-    for indexed in [false, true] {
+    let live_fragments = dataset.fragments().iter().map(|f| f.id as u32).collect();
+    assert_eq!(indices[0].fragment_bitmap.as_ref(), Some(&live_fragments));
+    for (predicate, expected_rows) in [
+        ("json_get_int(json, 'val') >= 2", 3),
+        ("json_get_int(json, 'val') = 1", 0),
+        ("json_get_int(json, 'val') IS NULL", 4),
+    ] {
         let mut scan = dataset.scan();
-        scan.use_scalar_index(indexed)
-            .filter("json_get_int(json, 'val') >= 2")
+        scan.filter(predicate).unwrap();
+        let plan = scan.explain_plan(false).await.unwrap();
+        assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+        let indexed = scan.try_into_batch().await.unwrap();
+        let baseline = dataset
+            .scan()
+            .use_scalar_index(false)
+            .filter(predicate)
+            .unwrap()
+            .try_into_batch()
+            .await
             .unwrap();
-        assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), 3);
+        assert_eq!(indexed.num_rows(), expected_rows, "{predicate}");
+        assert_eq!(indexed, baseline, "{predicate}");
     }
 }
 
