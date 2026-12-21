@@ -6,7 +6,7 @@ use crate::dataset::scanner::ExprFilter;
 use crate::{
     Dataset,
     dataset::transaction::{Operation, Transaction, TransactionBuilder},
-    dataset::utils::make_rowid_capture_stream,
+    dataset::utils::capture_unordered_rowids,
 };
 use datafusion::logical_expr::Expr;
 use datafusion::scalar::ScalarValue;
@@ -336,13 +336,13 @@ impl RetryExecutor<Dataset> for DeleteJob {
                 // Regular predicate - scan and collect row addresses to delete
                 let stream = Box::pin(scanner.try_into_stream().await?);
                 let (stream, row_id_rx) =
-                    make_rowid_capture_stream(stream, self.dataset.manifest.uses_stable_row_ids())?;
+                    capture_unordered_rowids(stream, self.dataset.manifest.uses_stable_row_ids())?;
 
                 // Process the stream to capture row addresses
                 // We need to consume the stream to trigger the capture
                 futures::pin_mut!(stream);
                 while let Some(_batch) = stream.try_next().await? {
-                    // The row addresses are captured automatically by make_rowid_capture_stream
+                    // The row addresses are captured automatically by capture_unordered_rowids
                 }
 
                 // Extract the row addresses from the receiver
@@ -574,6 +574,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(staged.num_deleted_rows, 1_u64 << 32);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_delete_with_partial_scalar_index(
+        #[values(LanceFileVersion::Legacy, LanceFileVersion::Stable)] version: LanceFileVersion,
+        #[values(false, true)] enable_stable_row_ids: bool,
+    ) {
+        let batch = record_batch!(("i", UInt32, (0..30).collect::<Vec<_>>())).unwrap();
+        let mut dataset = InsertBuilder::new("memory://")
+            .with_params(&WriteParams {
+                max_rows_per_file: 10,
+                data_storage_version: Some(version),
+                enable_stable_row_ids,
+                ..Default::default()
+            })
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        // The index leaves out the middle fragment, so the scan reads that one apart
+        // from its neighbours and the matched rows arrive out of address order.
+        let segment = dataset
+            .create_index_builder(&["i"], IndexType::BTree, &ScalarIndexParams::default())
+            .fragments(vec![0, 2])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        dataset
+            .commit_existing_index_segments("i_idx", "i", vec![segment])
+            .await
+            .unwrap();
+
+        let result = dataset.delete("i >= 5").await.unwrap();
+        assert_eq!(result.num_deleted_rows, 25);
+        dataset.validate().await.unwrap();
+        let remaining = dataset.scan().try_into_batch().await.unwrap();
+        assert_eq!(
+            remaining["i"].as_primitive::<UInt32Type>().values(),
+            &[0, 1, 2, 3, 4]
+        );
     }
 
     #[rstest]
