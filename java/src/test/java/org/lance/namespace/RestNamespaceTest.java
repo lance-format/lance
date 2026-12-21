@@ -15,6 +15,7 @@ package org.lance.namespace;
 
 import org.lance.Dataset;
 import org.lance.Fragment;
+import org.lance.WriteParams;
 import org.lance.namespace.model.AddColumnsEntry;
 import org.lance.namespace.model.AlterColumnsEntry;
 import org.lance.namespace.model.AlterTableAddColumnsRequest;
@@ -42,6 +43,8 @@ import org.lance.namespace.model.ListNamespacesRequest;
 import org.lance.namespace.model.ListNamespacesResponse;
 import org.lance.namespace.model.ListTableIndicesRequest;
 import org.lance.namespace.model.ListTableIndicesResponse;
+import org.lance.namespace.model.ListTableVersionsRequest;
+import org.lance.namespace.model.ListTableVersionsResponse;
 import org.lance.namespace.model.ListTablesRequest;
 import org.lance.namespace.model.ListTablesResponse;
 import org.lance.namespace.model.MaterializedViewUdtfEntry;
@@ -803,5 +806,51 @@ public class RestNamespaceTest {
     ListTableIndicesResponse afterDropA =
         namespace.listTableIndices(new ListTableIndicesRequest().id(tableId));
     assertEquals(0, afterDropA.getIndexes().size());
+  }
+
+  @Test
+  void testWriteDatasetBuilderEmptySchemaManagedVersioning(@TempDir Path managedDir)
+      throws Exception {
+    Map<String, String> backendConfig = new HashMap<>();
+    backendConfig.put("root", managedDir.toString());
+    backendConfig.put("table_version_tracking_enabled", "true");
+    backendConfig.put("manifest_enabled", "true");
+    backendConfig.put("ops_metrics_enabled", "true");
+
+    List<String> tableId = Arrays.asList("empty_rest_managed");
+    Schema schema = new Schema(Arrays.asList(Field.nullable("id", new ArrowType.Int(32, true))));
+
+    try (RestAdapter managedAdapter = new RestAdapter("dir", backendConfig, "127.0.0.1", 0)) {
+      managedAdapter.start();
+      Map<String, String> clientConfig = new HashMap<>();
+      clientConfig.put("uri", "http://127.0.0.1:" + managedAdapter.getPort());
+      try (RestNamespace restNs = new RestNamespace()) {
+        restNs.initialize(clientConfig, allocator);
+
+        try (Dataset created =
+            Dataset.write()
+                .schema(schema)
+                .namespaceClient(restNs)
+                .tableId(tableId)
+                .mode(WriteParams.WriteMode.CREATE)
+                .execute()) {
+          assertEquals(1, created.version());
+          assertEquals(0, created.countRows());
+          assertEquals(schema, created.getSchema());
+        }
+
+        ListTableVersionsResponse versions =
+            restNs.listTableVersions(new ListTableVersionsRequest().id(tableId));
+        assertTrue(
+            versions.getVersions().stream().anyMatch(v -> Long.valueOf(1L).equals(v.getVersion())),
+            "Expected version 1 in listTableVersions after REST schema-only CREATE");
+
+        try (Dataset reopened = Dataset.open().namespaceClient(restNs).tableId(tableId).build()) {
+          assertEquals(1, reopened.version());
+          assertEquals(0, reopened.countRows());
+          assertEquals(schema, reopened.getSchema());
+        }
+      }
+    }
   }
 }
