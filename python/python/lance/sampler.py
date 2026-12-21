@@ -304,8 +304,8 @@ def maybe_sample(
     Unfiltered sampling uses NumPy's global random state. The bounded-memory
     selection algorithm and corrected stratum window bounds change exact sampled
     rows and random-state advancement for a given seed compared with earlier
-    implementations. Without an explicit filter, a saved filter, fragment
-    selection or window makes partial sampling use the scan rather than
+    implementations. Without an explicit filter, a saved search, filter,
+    fragment selection or window makes partial sampling use the scan rather than
     dataset-wide positions. This scans the matching rows once and buffers
     a number of rows proportional to ``n``. Partial filtered sampling
     drops nulls within each shard of the saved window.
@@ -329,7 +329,17 @@ def maybe_sample(
     defaults = getattr(dataset, "_default_scan_options", None) or {}
     scoped_sample = filt is None and any(
         defaults.get(key) is not None
-        for key in ("filter", "fragments", "fragment_slices", "limit", "offset")
+        for key in (
+            "filter",
+            "fragments",
+            "fragment_slices",
+            "limit",
+            "offset",
+            "nearest",
+            "minhash_search",
+            "full_text_query",
+            "full_text_search",
+        )
     )
     if full_scan or scoped_sample:
         batches = dataset.to_batches(

@@ -1594,3 +1594,25 @@ def test_fragment_sampler_shards_only_saved_fragments(tmp_path, rank):
         for batch in sampler(view, columns=["id"])
         for row in batch["id"].to_pylist()
     ] == fragments[rank].to_table()["id"].to_pylist()
+
+
+@pytest.mark.parametrize("search", ["nearest", "full_text_query", "full_text_search"])
+def test_maybe_sample_saved_search(tmp_path, search, preserve_numpy_state):
+    data = pa.table(
+        {
+            "id": range(20),
+            "text": ["cat"] * 4 + ["dog"] * 16,
+            "vec": pa.FixedSizeListArray.from_arrays(np.arange(40, dtype="float32"), 2),
+        }
+    )
+    dataset = lance.write_dataset(data, tmp_path)
+    if search == "nearest":
+        query = {"column": "vec", "q": np.array([0, 1], dtype="float32"), "k": 4}
+    else:
+        dataset.create_scalar_index("text", "INVERTED")
+        query = {"query": "cat", "columns": ["text"]}
+    view = lance.dataset(tmp_path, default_scan_options={search: query})
+
+    # Fewer matches than requested, but fewer requested than the table contains.
+    batches = list(maybe_sample(view, 10, "id", batch_size=2))
+    assert sorted(pa.Table.from_batches(batches)["id"].to_pylist()) == [0, 1, 2, 3]
