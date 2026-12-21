@@ -149,35 +149,52 @@ impl OpenedFragmentRead {
         read_budget::plan_units(&self.reader, &self.ranges, self.batch_size, scan).await
     }
 
-    pub(super) fn window_units(
+    pub(super) async fn window_units(
         self: &Arc<Self>,
         scan: ScanBudget,
-    ) -> Option<budgeted::FragmentUnitStream> {
-        let windows = self.physical_windows.clone()?;
+    ) -> Result<Option<budgeted::FragmentUnitStream>> {
+        let Some(mut windows) = self.physical_windows.clone() else {
+            return Ok(None);
+        };
+        let Some(first) = windows.next() else {
+            return Ok(Some(futures::stream::empty().boxed()));
+        };
+        // Plan the first bounded window during fragment readahead, just as
+        // for an ordinary fragment. Later windows are planned on demand.
+        let first = read_budget::plan_units(&self.reader, &first, self.batch_size, &scan).await?;
+        let first_fragment = self.clone();
+        let first = futures::stream::iter(
+            first
+                .into_iter()
+                .map(move |unit| Ok((first_fragment.clone(), unit))),
+        );
         let fragment = self.clone();
-        Some(
-            futures::stream::iter(windows)
-                .then(move |ranges| {
-                    let fragment = fragment.clone();
-                    let scan = scan.clone();
-                    async move {
-                        let units = read_budget::plan_units(
-                            &fragment.reader,
-                            &ranges,
-                            fragment.batch_size,
-                            &scan,
-                        )
-                        .await?;
-                        Ok::<_, Error>(futures::stream::iter(
-                            units
-                                .into_iter()
-                                .map(move |unit| Ok((fragment.clone(), unit))),
-                        ))
-                    }
-                })
-                .try_flatten()
+        Ok(Some(
+            first
+                .chain(
+                    futures::stream::iter(windows)
+                        .then(move |ranges| {
+                            let fragment = fragment.clone();
+                            let scan = scan.clone();
+                            async move {
+                                let units = read_budget::plan_units(
+                                    &fragment.reader,
+                                    &ranges,
+                                    fragment.batch_size,
+                                    &scan,
+                                )
+                                .await?;
+                                Ok::<_, Error>(futures::stream::iter(
+                                    units
+                                        .into_iter()
+                                        .map(move |unit| Ok((fragment.clone(), unit))),
+                                ))
+                            }
+                        })
+                        .try_flatten(),
+                )
                 .boxed(),
-        )
+        ))
     }
 
     pub(super) fn unit_splitter(&self, unit: ReadUnit) -> UnitSplitter {
@@ -204,19 +221,26 @@ impl OpenedFragmentRead {
         self: &Arc<Self>,
         unit_reservation: Option<Arc<UnitReservation>>,
     ) -> Result<BoxStream<'static, Result<MaterializedReadBatchesFut>>> {
-        if let Some(windows) = self.physical_windows.clone() {
+        if let Some(mut windows) = self.physical_windows.clone() {
+            let Some(first) = windows.next() else {
+                return Ok(futures::stream::empty().boxed());
+            };
+            let first = self.read_ranges(first, unit_reservation.clone()).await?;
             let fragment = self.clone();
-            return Ok(futures::stream::iter(windows)
-                .take_while(move |_| futures::future::ready(!fragment.reached_soft_limit()))
-                .then({
-                    let fragment = self.clone();
-                    move |ranges| {
-                        let fragment = fragment.clone();
-                        let reservation = unit_reservation.clone();
-                        async move { fragment.read_ranges(ranges, reservation).await }
-                    }
-                })
-                .try_flatten()
+            return Ok(first
+                .chain(
+                    futures::stream::iter(windows)
+                        .take_while(move |_| futures::future::ready(!fragment.reached_soft_limit()))
+                        .then({
+                            let fragment = self.clone();
+                            move |ranges| {
+                                let fragment = fragment.clone();
+                                let reservation = unit_reservation.clone();
+                                async move { fragment.read_ranges(ranges, reservation).await }
+                            }
+                        })
+                        .try_flatten(),
+                )
                 .boxed());
         }
         self.read_ranges(self.ranges.clone(), unit_reservation)

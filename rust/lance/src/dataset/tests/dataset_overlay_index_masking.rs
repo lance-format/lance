@@ -60,19 +60,23 @@ use crate::index::frag_reuse_reader::tests::{persist_fixture, prepare_partition}
 use crate::index::optimize::{OptimizeIndexTask, commit_optimize_indices, plan_optimize_indices};
 use crate::index::vector::VectorIndexParams;
 use crate::index::{CreateIndexBuilder, DatasetIndexExt, loading::DatasetIndexInternalExt};
-use crate::io::exec::filtered_read::FilteredReadExec;
+use crate::io::exec::filtered_read::{
+    FilteredReadExec, FilteredReadOptions, FilteredReadThreadingMode,
+};
 #[cfg(feature = "substrait")]
 use crate::io::exec::filtered_read_proto::{
-    filtered_read_exec_from_proto_v2, filtered_read_exec_to_proto_v2,
+    filtered_read_exec_from_proto, filtered_read_exec_from_proto_v2, filtered_read_exec_to_proto,
+    filtered_read_exec_to_proto_v2,
 };
 use crate::io::exec::fts::FlatMatchQueryExec;
 use crate::session::Session;
 #[cfg(feature = "substrait")]
-use datafusion::execution::{SessionState, TaskContext};
+use datafusion::execution::SessionState;
+use datafusion::execution::TaskContext;
+use datafusion::physical_plan::ExecutionPlan;
 #[cfg(feature = "substrait")]
 use datafusion::physical_plan::{
-    ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions, collect,
-    stream::RecordBatchStreamAdapter,
+    ChildrenPropertiesMode, ReplaceChildrenOptions, collect, stream::RecordBatchStreamAdapter,
 };
 #[cfg(feature = "substrait")]
 use lance_datafusion::exec::OneShotExec;
@@ -850,9 +854,7 @@ async fn test_overlay_matches_respect_physical_row_selection(
     );
 }
 
-#[tokio::test]
-async fn test_sparse_negated_overlay_replay_with_spilled_row_ids() {
-    const ROWS: i32 = 140_000;
+async fn create_spilled_replay_dataset(rows: i32, session: Arc<Session>) -> Dataset {
     let schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("id", DataType::Int32, false),
         ArrowField::new("age", DataType::Int32, false),
@@ -860,9 +862,9 @@ async fn test_sparse_negated_overlay_replay_with_spilled_row_ids() {
     let batch = RecordBatch::try_new(
         schema.clone(),
         vec![
-            Arc::new(Int32Array::from_iter_values(0..ROWS)),
+            Arc::new(Int32Array::from_iter_values(0..rows)),
             Arc::new(Int32Array::from_iter_values(
-                (0..ROWS).map(|id| if (4..=8).contains(&id) { 42 } else { 0 }),
+                (0..rows).map(|id| if (4..=8).contains(&id) { 42 } else { 0 }),
             )),
         ],
     )
@@ -871,9 +873,9 @@ async fn test_sparse_negated_overlay_replay_with_spilled_row_ids() {
         RecordBatchIterator::new(vec![Ok(batch)], schema),
         "memory://",
         Some(WriteParams {
-            max_rows_per_file: (ROWS / 2) as usize,
+            max_rows_per_file: (rows / 2) as usize,
             enable_stable_row_ids: true,
-            session: Some(Arc::new(Session::default().with_read_memory_limit(1 << 20))),
+            session: Some(session),
             ..Default::default()
         }),
     )
@@ -889,7 +891,7 @@ async fn test_sparse_negated_overlay_replay_with_spilled_row_ids() {
     compact_files(
         &mut dataset,
         CompactionOptions {
-            target_rows_per_fragment: ROWS as usize,
+            target_rows_per_fragment: rows as usize,
             compaction_mode: Some(CompactionMode::ForceBinaryCopy),
             num_threads: Some(1),
             ..Default::default()
@@ -904,7 +906,15 @@ async fn test_sparse_negated_overlay_replay_with_spilled_row_ids() {
         fragments[0].metadata().row_id_meta,
         Some(RowIdMeta::Column)
     ));
-    let fragment_id = fragments[0].id() as u32;
+    dataset
+}
+
+#[tokio::test]
+async fn test_sparse_negated_overlay_replay_with_spilled_row_ids() {
+    const ROWS: i32 = 140_000;
+    let session = Arc::new(Session::default().with_read_memory_limit(1 << 20));
+    let mut dataset = create_spilled_replay_dataset(ROWS, session).await;
+    let fragment_id = dataset.fragments()[0].id as u32;
     build_age_index(&mut dataset).await;
     dataset.delete("id % 2 = 1").await.unwrap();
     let mut dataset = commit_overlay(
@@ -956,10 +966,38 @@ async fn test_sparse_negated_overlay_replay_with_spilled_row_ids() {
         scanner
             .empty_project()
             .unwrap()
-            .with_physical_row_addr_prefilter(selection)
+            .with_physical_row_addr_prefilter(selection.clone())
             .with_row_id()
             .use_scalar_index(false);
         assert_eq!(scanner.try_into_batch().await.unwrap().num_rows(), 0);
+
+        #[cfg(feature = "substrait")]
+        {
+            let dataset = Arc::new(dataset.clone());
+            let ctx = datafusion::prelude::SessionContext::new();
+            let options = FilteredReadOptions::new(dataset.empty_projection().with_row_id())
+                .with_physical_row_addr_prefilter(Arc::new(selection));
+            let read = FilteredReadExec::try_new(dataset.clone(), options, None).unwrap();
+            read.get_or_create_plan(ctx.task_ctx()).await.unwrap();
+            let proto = filtered_read_exec_to_proto(&read, &ctx.state())
+                .await
+                .unwrap();
+            assert!(proto.plan.is_some());
+            let imported = filtered_read_exec_from_proto(proto, Some(dataset), None, &ctx.state())
+                .await
+                .unwrap();
+            let mut result = imported.execute(0, ctx.task_ctx()).unwrap();
+            assert!(result.try_next().await.unwrap().is_none());
+            assert_eq!(
+                imported
+                    .metrics()
+                    .unwrap()
+                    .sum_by_name("rows_scanned")
+                    .unwrap()
+                    .as_usize(),
+                0
+            );
+        }
     }
 
     let selection =
@@ -981,6 +1019,44 @@ async fn test_sparse_negated_overlay_replay_with_spilled_row_ids() {
             .values()
             .as_ref(),
         &[65_534, 65_536, 65_538]
+    );
+}
+
+#[tokio::test]
+async fn test_cancelled_multipart_replay_releases_spilled_lineage() {
+    let session = Arc::new(Session::default().with_read_memory_limit(64 << 20));
+    let dataset = Arc::new(create_spilled_replay_dataset(140_000, session.clone()).await);
+    let fragment_id = dataset.fragments()[0].id as u32;
+    let selection = RowAddrTreeMap::from_iter(
+        (0..140_000)
+            .step_by(5)
+            .map(|offset| u64::from(RowAddress::new_from_parts(fragment_id, offset))),
+    );
+    let options = FilteredReadOptions::new(dataset.empty_projection().with_row_id())
+        .with_physical_row_addr_prefilter(Arc::new(selection))
+        .with_threading_mode(FilteredReadThreadingMode::MultiplePartitions(2))
+        .with_batch_size(32);
+    let plan = FilteredReadExec::try_new(dataset, options, None).unwrap();
+    let task = Arc::new(TaskContext::default());
+    let mut first = plan.execute(0, task.clone()).unwrap();
+    let mut second = plan.execute(1, task).unwrap();
+    let (a, b) = futures::try_join!(first.try_next(), second.try_next()).unwrap();
+    assert!(a.unwrap().num_rows() > 0);
+    assert!(b.unwrap().num_rows() > 0);
+    let budget = session.read_budget().unwrap();
+    assert!(budget.reserved_bytes() >= 140_000 * size_of::<u64>() as u64);
+    drop((first, second));
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while budget.reserved_bytes() != 0 || budget.waiting_readers() != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("cancelled partitions still own read reservations");
+    assert!(
+        plan.plan().is_some(),
+        "the plan must outlive both consumers"
     );
 }
 

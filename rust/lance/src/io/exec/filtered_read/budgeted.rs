@@ -7,10 +7,56 @@
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 
+use tokio_util::sync::CancellationToken;
+
 use super::*;
 
 pub(super) type FragmentUnit = (Arc<OpenedFragmentRead>, ReadUnit);
 pub(super) type FragmentUnitStream = BoxStream<'static, Result<FragmentUnit>>;
+
+/// The plan may keep its shared stream after all returned partitions are gone.
+/// The last consumer closes and drains the queue even if the producer has
+/// already finished, since queued units own fragment readers and reservations.
+#[derive(Default)]
+pub(super) struct MultipartConsumers {
+    state: Mutex<ConsumerState>,
+}
+
+#[derive(Default)]
+struct ConsumerState {
+    active: usize,
+    queue: Option<(
+        async_channel::Receiver<Result<FragmentUnit>>,
+        CancellationToken,
+    )>,
+}
+
+impl MultipartConsumers {
+    pub(super) fn subscribe(self: &Arc<Self>) -> MultipartConsumer {
+        self.state.lock().unwrap().active += 1;
+        MultipartConsumer(self.clone())
+    }
+
+    pub(super) fn attach(&self, shared: &SharedUnits) {
+        self.state.lock().unwrap().queue = Some((shared.units.clone(), shared.cancel.clone()));
+    }
+}
+
+pub(super) struct MultipartConsumer(Arc<MultipartConsumers>);
+
+impl Drop for MultipartConsumer {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap();
+        state.active -= 1;
+        if state.active == 0
+            && let Some((units, cancel)) = state.queue.take()
+        {
+            units.close();
+            cancel.cancel();
+            while units.try_recv().is_ok() {}
+        }
+    }
+}
 
 /// The units of a budgeted read, which its partitions take from a bounded
 /// channel, so a partition whose consumer stops polling holds no lock the
@@ -19,6 +65,7 @@ pub(super) struct SharedUnits {
     units: async_channel::Receiver<Result<FragmentUnit>>,
     /// Shared with every partition's stream, which may outlive the plan.
     producer: Arc<SpawnedTask<()>>,
+    cancel: CancellationToken,
     scan_budget: ScanBudget,
     /// Units each partition reads ahead: the scan's read-ahead split among
     /// its partitions.
@@ -33,7 +80,8 @@ impl SharedUnits {
         scan_budget: ScanBudget,
     ) -> Self {
         let (sender, receiver) = async_channel::bounded(readahead.max(1));
-        let producer = SpawnedTask::spawn(capture_compute_concurrency(async move {
+        let cancel = CancellationToken::new();
+        let produce = capture_compute_concurrency(async move {
             loop {
                 // A panic would otherwise close the channel, which partitions
                 // take as the end of the read.
@@ -49,10 +97,19 @@ impl SharedUnits {
                     return;
                 }
             }
-        }));
+        });
+        let producer_cancel = cancel.clone();
+        let producer = SpawnedTask::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = producer_cancel.cancelled() => {},
+                () = produce => {},
+            }
+        });
         Self {
             units: receiver,
             producer: Arc::new(producer),
+            cancel,
             scan_budget,
             readahead: readahead.div_ceil(partitions.max(1)),
         }
@@ -111,7 +168,7 @@ impl FilteredReadStream {
                 SpawnedTask::spawn(capture_compute_concurrency(
                     async move {
                         let fragment = opener.open(scoped_fragment).await?;
-                        if let Some(units) = fragment.window_units(scan.clone()) {
+                        if let Some(units) = fragment.window_units(scan.clone()).await? {
                             return Ok::<_, Error>(units);
                         }
                         let units = fragment.plan_units(&scan).await?;
