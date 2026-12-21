@@ -1620,6 +1620,23 @@ pub extern "system" fn Java_org_lance_namespace_DirectoryNamespace_releaseNative
     }
 }
 
+/// Returns an owned `Box<Arc<dyn LanceNamespace>>` for the namespace client.
+///
+/// Java calls this while holding the namespace's read lock, so the handle cannot be released
+/// during the clone. The caller takes ownership of the returned pointer.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_namespace_DirectoryNamespace_cloneClientNative(
+    _env: JNIEnv,
+    _obj: JObject,
+    handle: jlong,
+) -> jlong {
+    // Safety: Java only passes a non-zero handle created by createNative, and holds the read lock
+    // that keeps releaseNative from running until this call returns.
+    let namespace = unsafe { &*(handle as *const BlockingDirectoryNamespace) };
+    let client: Arc<dyn LanceNamespaceTrait> = namespace.inner.clone();
+    Box::into_raw(Box::new(client)) as jlong
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_lance_namespace_DirectoryNamespace_namespaceIdNative(
     mut env: JNIEnv,

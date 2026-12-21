@@ -1130,7 +1130,8 @@ fn empty_inverted_update_stream(
         fts_document_schema(resolved.coordinate_rank(), ROW_ADDR)
     } else {
         Arc::new(ArrowSchema::new(vec![
-            ArrowField::new(VALUE_COLUMN_NAME, field.data_type(), true),
+            // document_input needs the extension metadata to distinguish JSON from raw bytes.
+            ArrowField::from(field).with_name(VALUE_COLUMN_NAME),
             ArrowField::new(ROW_ADDR, arrow_schema::DataType::UInt64, false),
         ]))
     };

@@ -18,6 +18,8 @@ from ._arrow.bf16 import (  # noqa: F401
 )
 from .dependencies import _PANDAS_AVAILABLE
 from .dependencies import numpy as np
+from .lance import Statistics as Statistics
+from .lance import StatisticsAccumulator as StatisticsAccumulator
 from .lance import bfloat16_array
 
 __all__ = [
@@ -32,6 +34,8 @@ __all__ = [
     "ImageScalar",
     "ImageURIArray",
     "ImageURIType",
+    "Statistics",
+    "StatisticsAccumulator",
 ]
 
 # pandas is optional, so its bf16 extension array joins the namespace and __all__

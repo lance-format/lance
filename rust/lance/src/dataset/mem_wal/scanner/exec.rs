@@ -23,6 +23,7 @@ mod pk;
 mod pk_block_filter;
 mod reconcile;
 mod schema_relabel;
+mod search_refill;
 mod sstable_lookup;
 
 pub use bloom_guard::{BloomFilterGuardExec, compute_pk_hash_from_scalars};
@@ -38,4 +39,5 @@ pub use pk_block_filter::PkBlockFilterExec;
 pub(super) use pk_block_filter::filter_batch as filter_blocked_keys;
 pub(crate) use reconcile::ReconcileExec;
 pub use schema_relabel::SchemaRelabelExec;
+pub(super) use search_refill::SearchRefillExec;
 pub(super) use sstable_lookup::SsTablePointLookupExec;

@@ -43,7 +43,7 @@ use lance_index::scalar::registry::VALUE_COLUMN_NAME;
 use lance_index::scalar::{
     BuiltinIndexType, CreatedIndex, ScalarIndexParams, index_files_to_table,
 };
-use lance_io::object_store::{ObjectStore, ObjectStoreParams};
+use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
 use lance_io::stream::RecordBatchStream as LanceRecordBatchStream;
 use lance_namespace::LanceNamespace;
 use lance_namespace::error::NamespaceError;
@@ -1254,6 +1254,37 @@ impl ManifestNamespace {
 
         // Format as lowercase hex (8 characters - sufficient entropy for uniqueness)
         format!("{:08x}_{}", (hash & 0xFFFFFFFF) as u32, object_id)
+    }
+
+    /// Resolves `relative_location` under `root` through the store's provider, as
+    /// the writer does, and anchors the result at `base_path`.
+    ///
+    /// `uri_to_url` resolves a relative root against the current directory on every
+    /// call, so the root it gives can differ from the one `base_path` was built
+    /// from. The root is resolved once, and both paths are derived from that one
+    /// URI, so a change of directory between them cannot mix two roots. Only the
+    /// provider's encoding of the relative segments is taken from the resolved
+    /// URI; they are joined to `base_path`, captured when the namespace was built.
+    pub(crate) fn provider_path_under_base(
+        registry: Arc<ObjectStoreRegistry>,
+        root: &str,
+        base_path: &Path,
+        relative_location: &str,
+    ) -> Result<Path> {
+        let root_uri = Self::construct_full_uri(root, "")?;
+        let resolved_root = ObjectStore::extract_path_from_uri(registry.clone(), &root_uri)?;
+        let resolved = ObjectStore::extract_path_from_uri(
+            registry,
+            &Self::construct_full_uri(&root_uri, relative_location)?,
+        )?;
+        let suffix = resolved.prefix_match(&resolved_root).ok_or_else(|| {
+            lance_core::Error::from(NamespaceError::Internal {
+                message: format!(
+                    "Resolved location '{resolved}' is not under the namespace root '{resolved_root}'"
+                ),
+            })
+        })?;
+        Ok(base_path.parts().chain(suffix).collect())
     }
 
     /// Construct a full URI from root and relative location

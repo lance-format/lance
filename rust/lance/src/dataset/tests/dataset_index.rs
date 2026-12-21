@@ -10289,6 +10289,61 @@ async fn test_json_inverted_flat_match_query() {
 }
 
 #[tokio::test]
+async fn test_json_inverted_segment_merge() {
+    let batch = json_batch(vec![
+        r#"{"title":"red fox"}"#,
+        r#"{"title":"fox red"}"#,
+        r#"{"title":"red fox jumps"}"#,
+        r#"{"body":"red fox"}"#,
+    ]);
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let params = InvertedIndexParams::default()
+        .lance_tokenizer("json".into())
+        .with_position(true);
+    let mut segments = Vec::new();
+    for fragment in [0, 1] {
+        let mut builder = dataset
+            .create_index_builder(&["json"], IndexType::Inverted, &params)
+            .name("json_idx".into())
+            .fragments(vec![fragment]);
+        segments.push(builder.execute_uncommitted().await.unwrap());
+    }
+    let merged = dataset
+        .merge_existing_index_segments(segments)
+        .await
+        .unwrap();
+    dataset
+        .commit_existing_index_segments("json_idx", "json", vec![merged])
+        .await
+        .unwrap();
+
+    let query = PhraseQuery::new("title,str,red fox".into()).with_column(Some("json".into()));
+    let hits = dataset
+        .scan()
+        .with_row_id()
+        .full_text_search(FullTextSearchQuery::new_query(FtsQuery::Phrase(query)))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut ids = hits[ROW_ID].as_primitive::<UInt64Type>().values().to_vec();
+    ids.sort_unstable();
+    assert_eq!(ids, [0, 2]);
+}
+
+#[tokio::test]
 async fn test_json_inverted_phrase_query() {
     // Prepare json dataset
     let (mut dataset, json_col) = prepare_json_dataset().await;
