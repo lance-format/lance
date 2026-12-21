@@ -13,6 +13,7 @@ import lance
 import numpy as np
 import pyarrow as pa
 import pytest
+from lance._dataset.scanner import serialize_row_addrs
 from lance.sampler import (
     ShardedBatchSampler,
     ShardedFixedBatchSampler,
@@ -1581,6 +1582,25 @@ def test_batch_sampler_reads_only_saved_scan(tmp_path, scope, randomize, columns
         assert sorted(batches) == expected
         seen.extend(row for batch in batches for row in batch)
     assert sorted(seen) == selected
+
+
+@pytest.mark.parametrize("option", ["row_addr_allowlist", "row_addr_blocklist"])
+def test_samplers_read_only_saved_row_addrs(tmp_path, option):
+    uri = tmp_path / "data.lance"
+    ds = lance.write_dataset(pa.table({"id": range(12)}), uri, max_rows_per_file=5)
+    addrs = ds.to_table(columns=["_rowaddr"])["_rowaddr"].to_pylist()
+    mask = serialize_row_addrs([addrs[1], addrs[4], addrs[7]])
+    view = lance.dataset(uri, default_scan_options={option: mask})
+    selected = view.to_table(columns=["id"])["id"].to_pylist()
+    assert (selected == [1, 4, 7]) == (option == "row_addr_allowlist")
+
+    batches = ShardedBatchSampler(0, 1)(view, batch_size=2, columns=["id"])
+    assert [row for batch in batches for row in batch["id"].to_pylist()] == selected
+    for n in (2, 12):
+        sample = pa.Table.from_batches(maybe_sample(view, n, ["id"]))
+        rows = sample["id"].to_pylist()
+        assert len(rows) == min(n, len(selected))
+        assert set(rows) <= set(selected)
 
 
 def test_batch_sampler_saved_scan_even_batches_and_row_ids(tmp_path):

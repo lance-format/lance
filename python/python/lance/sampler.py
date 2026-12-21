@@ -247,7 +247,15 @@ def _has_saved_row_selection(dataset: lance.LanceDataset) -> bool:
     defaults = getattr(dataset, "_default_scan_options", None) or {}
     return any(
         defaults.get(key) is not None
-        for key in ("filter", "fragments", "fragment_slices", "limit", "offset")
+        for key in (
+            "filter",
+            "fragments",
+            "fragment_slices",
+            "limit",
+            "offset",
+            "row_addr_allowlist",
+            "row_addr_blocklist",
+        )
     )
 
 
