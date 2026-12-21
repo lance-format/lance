@@ -11,7 +11,7 @@ use std::{
     sync::Arc,
 };
 
-use arrow_array::{ArrayRef, RecordBatch, UInt64Array};
+use arrow_array::{ArrayRef, RecordBatch, UInt64Array, new_empty_array};
 use arrow_schema::{DataType, Field, Schema};
 use arrow_select::concat::concat_batches;
 use datafusion::scalar::ScalarValue;
@@ -373,11 +373,13 @@ impl<'a> DatasetStatistics<'a> {
     /// nullable: a null means the indexed column's null value. Counts are
     /// membership at index-build time and do not subtract later deletions.
     ///
-    /// `fragment_ids` limits the result to those fragments. Segments of the
-    /// named index are opened and their `RowAddrTreeMap` postings decoded
-    /// from the canonical `bitmap_page_lookup.lance` file, the same lookup
-    /// queries read. Row-address and row-id domains are both attributed back
-    /// to fragment ids. Each segment contributes only fragments in its current
+    /// `fragment_ids` limits the result to those fragments. An empty list, or
+    /// a selection outside the current BITMAP coverage, returns a zero-row
+    /// table with the same three columns. Segments of the named index are
+    /// opened and their `RowAddrTreeMap` postings decoded from the canonical
+    /// `bitmap_page_lookup.lance` file, the same lookup queries read.
+    /// Row-address and row-id domains are both attributed back to fragment
+    /// ids. Each segment contributes only fragments in its current
     /// `fragment_bitmap`, so postings left behind after an in-place rewrite
     /// are not counted with a later replacement.
     ///
@@ -624,16 +626,22 @@ fn counts_to_batch(
         rows.iter()
             .map(|((fragment_id, _), _)| u64::from(*fragment_id)),
     );
-    let values = ScalarValue::iter_to_array(
-        rows.iter()
-            .map(|((_, key), _)| key.to_scalar(value_type))
-            .collect::<Result<Vec<_>>>()?,
-    )
-    .map_err(|err| {
-        Error::invalid_input(format!(
-            "bitmap_value_counts: failed to build the value column: {err}"
-        ))
-    })?;
+    // DataFusion rejects an empty iterator, so an empty selection builds a
+    // typed zero-row column instead of calling `iter_to_array`.
+    let values = if rows.is_empty() {
+        new_empty_array(value_type)
+    } else {
+        ScalarValue::iter_to_array(
+            rows.iter()
+                .map(|((_, key), _)| key.to_scalar(value_type))
+                .collect::<Result<Vec<_>>>()?,
+        )
+        .map_err(|err| {
+            Error::invalid_input(format!(
+                "bitmap_value_counts: failed to build the value column: {err}"
+            ))
+        })?
+    };
     let count_values = UInt64Array::from_iter_values(rows.iter().map(|(_, count)| *count));
 
     let schema = Arc::new(Schema::new(vec![
@@ -1044,6 +1052,37 @@ mod tests {
                 ((1, Some("PAID".to_string())), 2),
                 ((1, Some("UNKNOWN".to_string())), 2),
             ])
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::empty_selection(&[])]
+    #[case::uncovered_fragment(&[99])]
+    #[tokio::test]
+    async fn test_bitmap_value_counts_empty_selection(#[case] fragment_ids: &[u32]) {
+        let dataset = write_status_dataset("memory://", false).await;
+        let batch = dataset
+            .statistics()
+            .bitmap_value_counts("status_bitmap", Some(fragment_ids))
+            .await
+            .unwrap();
+        assert_eq!(batch.num_rows(), 0);
+        assert_eq!(
+            batch
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| (
+                    field.name().as_str(),
+                    field.data_type().clone(),
+                    field.is_nullable()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("fragment_id", DataType::UInt64, false),
+                ("value", DataType::Utf8, true),
+                ("count", DataType::UInt64, false),
+            ]
         );
     }
 

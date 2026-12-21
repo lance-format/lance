@@ -215,7 +215,8 @@ class LanceStats:
             Name of the BITMAP index.
         fragment_ids : list of int, optional
             Fragments to count. ``None`` counts every fragment covered by the
-            index.
+            index. An empty list, or fragments outside the current BITMAP
+            coverage, returns a zero-row table with the same columns.
 
         Returns
         -------

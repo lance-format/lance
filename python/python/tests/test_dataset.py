@@ -13396,6 +13396,17 @@ def test_bitmap_value_counts(tmp_path: Path, enable_stable_row_ids: bool):
     }
     assert filtered_rows == {(1, "PAID"): 2, (1, "UNKNOWN"): 2}
 
+    for fragment_ids in ([], [99]):
+        empty = dataset.stats.bitmap_value_counts(
+            "status_bitmap", fragment_ids=fragment_ids
+        )
+        assert empty.num_rows == 0
+        assert empty.column_names == ["fragment_id", "value", "count"]
+        assert empty.schema.field("fragment_id").type == pa.uint64()
+        assert empty.schema.field("value").type == pa.string()
+        assert empty.schema.field("value").nullable
+        assert empty.schema.field("count").type == pa.uint64()
+
     dataset.delete("status = 'UNKNOWN'")
     after_delete = dataset.stats.bitmap_value_counts("status_bitmap", fragment_ids=[1])
     after_rows = {
