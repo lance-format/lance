@@ -29,6 +29,7 @@ mod ivf_shuffle;
 mod json_write;
 mod label_list_optimize;
 mod mem_wal;
+mod mem_wal_pk_block_filter;
 mod optimize_concurrency;
 mod prefilter_union;
 #[cfg(feature = "slow_tests")]

@@ -28,6 +28,7 @@
 //! generations, preserving the per-row short-circuit.
 
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -46,7 +47,8 @@ use datafusion::physical_plan::{
     SendableRecordBatchStream,
 };
 use futures::future::BoxFuture;
-use futures::{FutureExt, Stream, StreamExt};
+use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
+use lance_core::utils::tokio::with_compute_concurrency;
 use tracing::warn;
 
 use super::super::block_list::{GenMembership, on_disk_pk_key};
@@ -189,6 +191,85 @@ struct PkBlockFilterStream {
     warned: bool,
 }
 
+/// Probe `keys` against all `memberships`, returning a row-aligned mask where
+/// `true` means at least one membership contains that key.
+///
+/// In-memory memberships run synchronously in place first so batches fully
+/// shadowed in memory skip async overhead, key clones, and on-disk I/O.
+/// Surviving rows probe on-disk SSTable BTrees concurrently through one
+/// bounded `.buffered(outer_cap)` stream, capping each task's inner page
+/// fan-out via [`with_compute_concurrency`] so `outer_cap * inner_page_cap`
+/// stays within the tightest backing store's `io_parallelism`.
+pub(in crate::dataset::mem_wal::scanner) async fn probe_blocked_keys(
+    keys: &[ScalarValue],
+    memberships: &[GenMembership],
+) -> lance_core::Result<Vec<bool>> {
+    let mut blocked_row = vec![false; keys.len()];
+    if keys.is_empty() || memberships.is_empty() {
+        return Ok(blocked_row);
+    }
+
+    let mut live: Vec<usize> = (0..keys.len()).collect();
+    let mut on_disk: Vec<&GenMembership> = Vec::new();
+    for membership in memberships {
+        match membership.io_parallelism() {
+            None => {
+                if !live.is_empty() {
+                    live.retain(|&row| {
+                        if membership.contains_in_memory(&keys[row]) == Some(true) {
+                            blocked_row[row] = true;
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+            }
+            Some(_) => on_disk.push(membership),
+        }
+    }
+    if live.is_empty() || on_disk.is_empty() {
+        return Ok(blocked_row);
+    }
+
+    let filtered_keys: Vec<ScalarValue>;
+    let keys_to_probe: &[ScalarValue] = if live.len() == keys.len() {
+        keys
+    } else {
+        filtered_keys = live.iter().map(|&i| keys[i].clone()).collect();
+        &filtered_keys
+    };
+
+    let tightest_cap = on_disk
+        .iter()
+        .filter_map(|m| m.io_parallelism())
+        .min()
+        .unwrap_or(1)
+        .max(1);
+    let outer_cap = tightest_cap.min(on_disk.len()).max(1);
+    let inner_page_cap =
+        NonZeroUsize::new((tightest_cap / outer_cap).max(1)).expect("inner_page_cap is at least 1");
+
+    let on_disk = on_disk.as_slice();
+    let mut remaining_live = live.len();
+    let mut probes = futures::stream::iter(0..on_disk.len())
+        .map(|i| with_compute_concurrency(inner_page_cap, on_disk[i].contains_keys(keys_to_probe)))
+        .buffered(outer_cap);
+
+    while let Some(mask) = probes.try_next().await? {
+        for (pos, &row) in live.iter().enumerate() {
+            if mask[pos] && !blocked_row[row] {
+                blocked_row[row] = true;
+                remaining_live -= 1;
+            }
+        }
+        if remaining_live == 0 {
+            break;
+        }
+    }
+    Ok(blocked_row)
+}
+
 /// Keep only the rows no newer-gen membership contains. Async because SSTables
 /// are probed against their on-disk PK BTree.
 pub(in crate::dataset::mem_wal::scanner) async fn filter_batch(
@@ -213,28 +294,7 @@ pub(in crate::dataset::mem_wal::scanner) async fn filter_batch(
         })
         .collect::<DFResult<_>>()?;
 
-    // A row is dropped if any newer generation contains its key. Probe each
-    // generation once (batched) rather than once per row, narrowing to the
-    // still-live rows so an already-blocked row isn't re-probed against older
-    // generations.
-    let mut blocked_row = vec![false; keys.len()];
-    let mut live: Vec<usize> = (0..keys.len()).collect();
-    for membership in blocked {
-        if live.is_empty() {
-            break;
-        }
-        let live_keys: Vec<ScalarValue> = live.iter().map(|&i| keys[i].clone()).collect();
-        let mask = membership.contains_keys(&live_keys).await.map_err(to_df)?;
-        let mut next_live = Vec::with_capacity(live.len());
-        for (pos, &row) in live.iter().enumerate() {
-            if mask[pos] {
-                blocked_row[row] = true;
-            } else {
-                next_live.push(row);
-            }
-        }
-        live = next_live;
-    }
+    let blocked_row = probe_blocked_keys(&keys, blocked).await.map_err(to_df)?;
 
     let keep = BooleanArray::from_iter(blocked_row.into_iter().map(|b| Some(!b)));
     filter_record_batch(&batch, &keep).map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
