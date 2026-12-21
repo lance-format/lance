@@ -1393,6 +1393,10 @@ impl ScalarIndex for ZoneMapIndex {
         Ok(ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap).with_params(&params))
     }
 
+    async fn is_all_null(&self) -> Result<bool> {
+        Ok(self.soa.is_all_null())
+    }
+
     /// Single-segment `[min, max]` folded from this index's zones; see
     /// [`value_range_over`](Self::value_range_over) for the full contract.
     fn value_range(&self) -> Option<(ScalarValue, ScalarValue)> {

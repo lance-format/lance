@@ -1123,6 +1123,23 @@ pub trait ScalarIndex: Send + Sync + std::fmt::Debug + Index + DeepSizeOf {
         None
     }
 
+    /// Whether the stored keys are all null, including an index with no keys.
+    ///
+    /// Return `false` when this cannot be established. Wrapper indices can use
+    /// a positive answer to retrain an empty target with a newly inferred type.
+    /// This describes stored keys, without applying dataset deletions.
+    ///
+    /// ```
+    /// # use lance_index_core::scalar::ScalarIndex;
+    /// # async fn example(index: &dyn ScalarIndex) -> lance_core::Result<()> {
+    /// let is_all_null = index.is_all_null().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    async fn is_all_null(&self) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Global `[min, max]` of the indexed column from index metadata, without a
     /// scan, or `None` if this index type cannot supply a sound bound. When
     /// `Some`, the range is a superset of live values (conservative under

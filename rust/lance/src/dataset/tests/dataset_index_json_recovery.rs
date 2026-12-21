@@ -2822,3 +2822,124 @@ async fn test_index_scan_statistics_json_resolved_target(
         assert!(message.contains(expected), "{message}");
     }
 }
+
+#[rstest]
+#[case::int64([r#"{"val": 1}"#, r#"{"val": 2}"#], DataType::Int64, "json_get_int")]
+#[case::float64([r#"{"val": 1.5}"#, r#"{"val": 2.5}"#], DataType::Float64, "json_get_float")]
+#[case::boolean([r#"{"val": true}"#, r#"{"val": false}"#], DataType::Boolean, "json_get_bool")]
+#[tokio::test]
+async fn test_load_scalar_segment_params_json_rebuild_preserves_type(
+    #[case] docs: [&str; 2],
+    #[case] target_type: DataType,
+    #[case] accessor: &str,
+) {
+    let test_uri = TempStrDir::default();
+    let batch = json_batch(vec![
+        docs[0],
+        docs[1],
+        r#"{"val": null}"#,
+        r#"{"other": 3}"#,
+        r#"{"val": null}"#,
+        r#"{}"#,
+    ]);
+    let reader = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+    let mut dataset = Dataset::write(
+        reader,
+        &test_uri,
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.fragments().len(), 3);
+
+    let target_params = BTreeParameters {
+        zone_size: Some(2),
+        ..Default::default()
+    };
+    let params: ScalarIndexParams = JsonIndexParameters::new(
+        "val",
+        ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::BTree)
+            .with_params(&target_params),
+    )
+    .into();
+    dataset
+        .create_index(
+            &["json"],
+            IndexType::Scalar,
+            Some("json_idx".to_string()),
+            &params,
+            false,
+        )
+        .await
+        .unwrap();
+    drop(dataset);
+
+    let mut dataset = Dataset::open(test_uri.as_str()).await.unwrap();
+    let segments = dataset.load_indices_by_name("json_idx").await.unwrap();
+    let recovered = load_scalar_segment_params(&dataset, &segments[0])
+        .await
+        .unwrap();
+    assert_eq!(recovered.index_type, "json");
+    let recovered_json: serde_json::Value =
+        serde_json::from_str(recovered.params.as_deref().unwrap()).unwrap();
+    assert_eq!(recovered_json["path"], "val");
+    assert_eq!(recovered_json["target_index_type"], "btree");
+    assert_eq!(
+        recovered_json["target_data_type"],
+        format!("{target_type:?}")
+    );
+    let recovered_target: BTreeParameters =
+        serde_json::from_str(recovered_json["target_index_parameters"].as_str().unwrap()).unwrap();
+    assert_eq!(recovered_target.zone_size, Some(2));
+
+    // These fragments have no non-null path values from which to recover the learned type.
+    dataset
+        .create_index_builder(&["json"], IndexType::Scalar, &recovered)
+        .name("json_idx".to_string())
+        .replace(true)
+        .fragments(vec![1, 2])
+        .await
+        .unwrap();
+    drop(dataset);
+
+    let dataset = Dataset::open(test_uri.as_str()).await.unwrap();
+    let segments = dataset.load_indices_by_name("json_idx").await.unwrap();
+    assert_eq!(segments.len(), 1);
+    assert_eq!(
+        segments[0].fragment_bitmap.as_ref().unwrap(),
+        &roaring::RoaringBitmap::from_iter([1, 2])
+    );
+    assert_eq!(
+        load_scalar_segment_params(&dataset, &segments[0])
+            .await
+            .unwrap(),
+        recovered
+    );
+    let opened = dataset
+        .open_scalar_index("json", &segments[0].uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert_eq!(opened.training_data_type(), Some(target_type));
+
+    let predicate = format!("{accessor}(json, 'val') IS NULL");
+    let result = dataset
+        .scan()
+        .filter(&predicate)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut baseline = dataset.scan();
+    baseline.use_scalar_index(false);
+    let baseline = baseline
+        .filter(&predicate)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(result.num_rows(), 4);
+    assert_eq!(result, baseline);
+}
