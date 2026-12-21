@@ -236,6 +236,9 @@ pub(super) struct LedgerOutcome {
     /// Keys of inserted rows; `Some` only if requested with
     /// [`MergeLedger::with_inserted_rows_filter`].
     pub inserted_rows_filter: Option<KeyExistenceFilterBuilder>,
+    /// Row ids of the updated rows in write order, with their created-at
+    /// versions when tracked. Only populated with stable row ids.
+    pub captured_row_ids: CapturedRowIds,
 }
 
 /// Which actions a write node accepts, and how it identifies a target row.
@@ -352,12 +355,6 @@ impl MergeLedger {
         }
     }
 
-    /// Row ids of the updated rows applied so far, in write order, with their
-    /// created-at versions when tracked. Only populated with stable row ids.
-    pub fn captured_row_ids(&self) -> &CapturedRowIds {
-        &self.captured_row_ids
-    }
-
     /// Applies the actions of one batch and returns the rows to write.
     ///
     /// Errors on a `Fail` action, on a duplicate match under
@@ -391,6 +388,7 @@ impl MergeLedger {
         LedgerOutcome {
             removed_row_addrs,
             inserted_rows_filter: self.inserted_rows_filter,
+            captured_row_ids: self.captured_row_ids,
         }
     }
 
@@ -817,14 +815,14 @@ mod tests {
         .unwrap();
 
         let selection = apply(&mut ledger, &batch).unwrap();
-        let captured = ledger
-            .captured_row_ids()
+        let counts = counts(&ledger);
+        let outcome = ledger.finish();
+        let captured = outcome
+            .captured_row_ids
             .row_id_sequence()
             .unwrap()
             .iter()
             .collect::<Vec<_>>();
-        let counts = counts(&ledger);
-        let outcome = ledger.finish();
         assert_eq!(counts, expected);
         assert_eq!(
             outcome.removed_row_addrs.iter().collect::<Vec<_>>(),
@@ -887,12 +885,9 @@ mod tests {
 
         let selection = apply(&mut ledger, &batch).unwrap();
         assert_eq!(selection.updates, vec![0, 1]);
-        assert_eq!(
-            ledger.captured_row_ids().row_id_sequence().unwrap().len(),
-            0
-        );
         let counts = counts(&ledger);
         let outcome = ledger.finish();
+        assert_eq!(outcome.captured_row_ids.row_id_sequence().unwrap().len(), 0);
         assert_eq!(
             counts,
             MergeCounts {
@@ -922,7 +917,7 @@ mod tests {
         .unwrap();
 
         apply(&mut ledger, &batch).unwrap();
-        let captured = ledger.captured_row_ids();
+        let captured = ledger.finish().captured_row_ids;
         assert_eq!(
             captured
                 .row_id_sequence()

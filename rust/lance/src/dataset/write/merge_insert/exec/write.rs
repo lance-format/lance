@@ -1015,7 +1015,8 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                     })?
                     .into_inner()
                     .map_err(|e| Error::internal(format!("Failed to take merge ledger: {e}")))?;
-                let captured = ledger.captured_row_ids();
+                let outcome = ledger.finish();
+                let captured = &outcome.captured_row_ids;
                 if let Some(row_ids) = captured.row_id_sequence() {
                     let target = if separate_streams {
                         &mut updated_fragments[..]
@@ -1031,7 +1032,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                     )
                     .await?;
                 }
-                Ok(ledger.finish())
+                Ok(outcome)
             }
             .await;
             let outcome = match ledger_result {
