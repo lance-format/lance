@@ -411,18 +411,20 @@ impl DistributedCleanupPlan {
             // Check the first manifest before fanning out: newly forked
             // branches usually still reference the parent version there.
             if let Some((&first, rest)) = to_inspect.split_first() {
-                if !is_branch_referenced(version)? {
-                    task.process_branch_referenced_manifests(
-                        &root,
-                        first.clone(),
-                        version,
-                        true,
-                        &lineage,
-                    )
-                    .await?;
+                let mut branch_referenced = is_branch_referenced(version)?;
+                if !branch_referenced {
+                    branch_referenced = task
+                        .process_branch_referenced_manifests(
+                            &root,
+                            first.clone(),
+                            version,
+                            true,
+                            &lineage,
+                        )
+                        .await?;
                 }
                 for wave in rest.chunks(branch_io) {
-                    if is_branch_referenced(version)? {
+                    if branch_referenced {
                         break;
                     }
                     let mut pending = stream::iter(wave.iter().copied().map(|location| {
@@ -440,8 +442,9 @@ impl DistributedCleanupPlan {
                         }
                     }))
                     .buffered(branch_io);
-                    while let Some(()) = pending.try_next().await? {
-                        if is_branch_referenced(version)? {
+                    while let Some(referenced) = pending.try_next().await? {
+                        if referenced {
+                            branch_referenced = true;
                             break;
                         }
                     }

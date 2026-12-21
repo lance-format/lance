@@ -27,7 +27,7 @@ use std::collections::{HashMap, HashSet};
 use std::future;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, instrument, warn};
 
 /// Whether `error` reading the manifest at `location` under `base` means a
@@ -62,13 +62,27 @@ async fn on_cpu_if<R: Send + 'static>(
     if heavy { spawn_cpu(work).await } else { work() }
 }
 
+async fn decode_on_cpu_with_permit<R: Send + 'static>(
+    heavy: bool,
+    permit: OwnedSemaphorePermit,
+    work: impl FnOnce() -> Result<R> + Send + 'static,
+) -> Result<(R, OwnedSemaphorePermit)> {
+    on_cpu_if(heavy, move || {
+        // Move the permit into the blocking closure so cancelling the async
+        // future cannot return decode budget while `work` is still running.
+        let value = work()?;
+        Ok((value, permit))
+    })
+    .await
+}
+
 /// Bounds the encoded bytes of the manifests a cleanup run holds decoded at once.
 /// A manifest takes a share proportional to its size, so small manifests are read
 /// as concurrently as the object store allows while only a few large ones are
 /// decoded at a time.
 #[derive(Debug)]
 pub(super) struct ManifestBudget {
-    permits: Semaphore,
+    permits: Arc<Semaphore>,
     capacity_kib: u32,
 }
 
@@ -81,17 +95,17 @@ impl ManifestBudget {
         )
         .unwrap_or(u32::MAX);
         Self {
-            permits: Semaphore::new(capacity_kib as usize),
+            permits: Arc::new(Semaphore::new(capacity_kib as usize)),
             capacity_kib,
         }
     }
 
-    async fn acquire(&self, message_len: usize) -> Result<SemaphorePermit<'_>> {
+    async fn acquire(&self, message_len: usize) -> Result<OwnedSemaphorePermit> {
         let kib = u32::try_from(message_len.div_ceil(1024))
             .unwrap_or(u32::MAX)
             .clamp(1, self.capacity_kib);
-        self.permits
-            .acquire_many(kib)
+        Arc::clone(&self.permits)
+            .acquire_many_owned(kib)
             .await
             .map_err(|e| Error::internal(format!("cleanup manifest budget closed: {e}")))
     }
@@ -323,28 +337,29 @@ pub(super) fn needs_full_index_metadata(summary: &IndexSummary) -> bool {
 
 /// A manifest read for cleanup, with its share of the manifest budget if one
 /// was requested.
-pub(super) type CleanupManifest<'p> = (Manifest, Vec<ManifestIndex>, Option<SemaphorePermit<'p>>);
+pub(super) type CleanupManifest = (Manifest, Vec<ManifestIndex>, Option<OwnedSemaphorePermit>);
 
-async fn read_cleanup_manifest<'p>(
+async fn read_cleanup_manifest(
     object_store: &ObjectStore,
     location: &ManifestLocation,
     include_indexes: bool,
-    budget: Option<&'p ManifestBudget>,
-) -> Result<CleanupManifest<'p>> {
+    budget: Option<&ManifestBudget>,
+) -> Result<CleanupManifest> {
     telemetry::record_manifest_open();
     let encoded = read_encoded_manifest(object_store, &location.path, location.size).await?;
-    let (manifest, permit) = match budget {
+    let (decoded_manifest, permit_opt) = match budget {
         Some(budget) => {
             let message_len = encoded.message_len();
             let permit = budget.acquire(message_len).await?;
             let heavy = message_len >= MIN_MANIFEST_BYTES_ON_CPU;
-            (
-                on_cpu_if(heavy, move || encoded.decode()).await?,
-                Some(permit),
-            )
+            let (manifest, permit) =
+                decode_on_cpu_with_permit(heavy, permit, move || encoded.decode()).await?;
+            (manifest, Some(permit))
         }
         None => (encoded.decode()?, None),
     };
+    let _permit = permit_opt;
+    let manifest = decoded_manifest;
     ensure_can_read_manifest(&manifest)?;
     let indexes = if include_indexes {
         ensure_can_write_manifest(&manifest)?;
@@ -358,7 +373,7 @@ async fn read_cleanup_manifest<'p>(
     } else {
         Vec::new()
     };
-    Ok((manifest, indexes, permit))
+    Ok((manifest, indexes, _permit))
 }
 
 /// Reads the manifest listed at `location` under `base` and its index section,
@@ -368,13 +383,13 @@ async fn read_cleanup_manifest<'p>(
 ///
 /// With a `budget`, a large manifest is decoded on the CPU pool once fetched,
 /// holding its share of the budget until the caller drops the permit.
-pub(super) async fn read_listed_manifest<'p>(
+pub(super) async fn read_listed_manifest(
     object_store: &ObjectStore,
     location: ManifestLocation,
     base: &Path,
     include_indexes: bool,
-    budget: Option<&'p ManifestBudget>,
-) -> (ManifestLocation, Result<CleanupManifest<'p>>) {
+    budget: Option<&ManifestBudget>,
+) -> (ManifestLocation, Result<CleanupManifest>) {
     let canonical = ManifestNamingScheme::V2.manifest_path(base, location.version);
     match read_cleanup_manifest(object_store, &location, include_indexes, budget).await {
         Err(error)
@@ -1179,6 +1194,38 @@ mod tests {
                     .unwrap(),
             );
         }
+    }
+
+    #[tokio::test]
+    async fn manifest_budget_permit_stays_held_until_cancelled_cpu_decode_finishes() {
+        let budget = ManifestBudget::new(1);
+        let permit = budget.acquire(MANIFEST_BYTES_PER_CPU).await.unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let handle = tokio::spawn(async move {
+            decode_on_cpu_with_permit(true, permit, move || {
+                let _ = started_tx.send(());
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+            .await
+        });
+        started_rx.await.unwrap();
+        handle.abort();
+        let _ = handle.await;
+        assert!(
+            timeout(Duration::from_millis(30), budget.acquire(1))
+                .await
+                .is_err(),
+            "permit must stay held while the cancelled blocking decode is still running"
+        );
+        release_tx.send(()).unwrap();
+        assert!(
+            timeout(Duration::from_secs(5), budget.acquire(1))
+                .await
+                .is_ok(),
+            "permit must be released once the blocking decode completes"
+        );
     }
 
     #[tokio::test]

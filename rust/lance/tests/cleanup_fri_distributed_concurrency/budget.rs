@@ -68,3 +68,61 @@ async fn test_plan_distributed_branch_lineage_respects_manifest_budget() {
         "decoded branch manifests must obey the 64 MiB single-thread manifest budget, got peak={peak}"
     );
 }
+
+#[tokio::test]
+async fn test_plan_distributed_branch_lineage_error_not_masked_by_later_reference() {
+    let dir = TempStrDir::default();
+    let mut parent = write_base_dataset(dir.as_str(), None).await;
+    let child = parent
+        .create_branch("child", (None, None), None)
+        .await
+        .unwrap();
+    let child = overwrite_dataset(child, 100).await;
+    let child = overwrite_dataset(child, 200).await;
+    let child = overwrite_dataset(child, 300).await;
+    let child_root = child.uri().to_owned();
+    let (_, child_base) = store_and_base(&child_root).await;
+    let child_root_segment = child_base.filename().unwrap().to_owned();
+    let _ = overwrite_dataset(parent, 1000).await;
+
+    // Sort order is newest-first: v4 is probed alone, then wave 1 runs [v3, v2, v1].
+    // v1 (C) finishes first and marks parent v1 referenced while v3 (A) sleeps;
+    // v2 (B)'s fatal read error must still propagate.
+    let v3 = format!(
+        "{child_root_segment}/_versions/{:020}.manifest",
+        u64::MAX - 3
+    );
+    let v2 = format!(
+        "{child_root_segment}/_versions/{:020}.manifest",
+        u64::MAX - 2
+    );
+    let probe = ConcurrencyProbe::with_rules(
+        ".manifest",
+        vec![
+            InjectRule {
+                substr: v3,
+                delay: Duration::from_millis(120),
+                fail: None,
+            },
+            InjectRule {
+                substr: v2,
+                delay: Duration::ZERO,
+                fail: Some(FailureKind::Generic),
+            },
+        ],
+    );
+    let parent = open_with_probe(dir.as_str(), 4, Arc::clone(&probe)).await;
+    let policy = CleanupPolicy {
+        before_version: Some(parent.version().version),
+        clean_referenced_branches: false,
+        ..Default::default()
+    };
+    let result = parent
+        .cleanup(policy)
+        .plan_distributed(NonZeroU32::new(1).unwrap(), None)
+        .await;
+    assert!(
+        result.is_err(),
+        "fatal error on child v2 must not be masked when child v1 completes early"
+    );
+}
