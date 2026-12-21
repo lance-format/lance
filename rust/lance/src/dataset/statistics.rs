@@ -380,7 +380,9 @@ impl<'a> DatasetStatistics<'a> {
     /// `fragment_ids` limits the result to those fragments. Segments of the
     /// named index are opened and their `RowAddrTreeMap` postings decoded,
     /// including legacy `part_*` shards. Row-address and row-id domains are
-    /// both attributed back to fragment ids.
+    /// both attributed back to fragment ids. Each segment contributes only
+    /// fragments in its current `fragment_bitmap`, so postings left behind
+    /// after an in-place rewrite are not counted with a later replacement.
     ///
     /// # Example
     ///
@@ -453,13 +455,17 @@ impl<'a> DatasetStatistics<'a> {
                 Some(_) => {}
             }
 
+            // Apply coverage after remapping so leftover postings from a
+            // withdrawn fragment are dropped in the current fragment domain.
+            let segment_filter =
+                segment_fragment_filter(fragment_filter.as_ref(), idx.fragment_bitmap.as_ref());
             for (value, bitmap) in value_bitmaps {
                 let key = CountKey::from_scalar(&value);
                 add_bitmap_counts(
                     &bitmap,
                     &key,
                     address_domain,
-                    fragment_filter.as_ref(),
+                    segment_filter.as_ref(),
                     &physical_rows,
                     row_id_index.as_deref(),
                     &mut counts,
@@ -637,6 +643,23 @@ fn fragment_allowed(fragment_id: u32, fragment_filter: Option<&HashSet<u32>>) ->
     fragment_filter.is_none_or(|ids| ids.contains(&fragment_id))
 }
 
+fn segment_fragment_filter(
+    fragment_filter: Option<&HashSet<u32>>,
+    segment_coverage: Option<&RoaringBitmap>,
+) -> Option<HashSet<u32>> {
+    match (fragment_filter, segment_coverage) {
+        (None, None) => None,
+        (Some(ids), None) => Some(ids.clone()),
+        (None, Some(coverage)) => Some(coverage.iter().collect()),
+        (Some(ids), Some(coverage)) => Some(
+            ids.iter()
+                .copied()
+                .filter(|fragment_id| coverage.contains(*fragment_id))
+                .collect(),
+        ),
+    }
+}
+
 fn add_bitmap_counts(
     bitmap: &RowAddrTreeMap,
     key: &CountKey,
@@ -764,7 +787,10 @@ mod tests {
     use lance_table::format::DataFile;
 
     use crate::dataset::transaction::Operation;
-    use crate::dataset::{WriteDestination, WriteParams};
+    use crate::dataset::{
+        MergeInsertBuilder, MergeInsertWriteMode, NewColumnTransform, WhenMatched, WhenNotMatched,
+        WriteDestination, WriteParams,
+    };
     use crate::index::DatasetIndexExt;
 
     use super::*;
@@ -1139,6 +1165,75 @@ mod tests {
         assert_eq!(
             counts_map(&batch).get(&(1, Some("UNKNOWN".to_string()))),
             Some(&2)
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::row_address(false)]
+    #[case::stable_row_id(true)]
+    #[tokio::test]
+    async fn test_bitmap_value_counts_withdrawn_segment_coverage(#[case] stable_row_ids: bool) {
+        // An in-place column rewrite withdraws fragment 0 from the old segment
+        // while leaving its postings in the file. After an append, those
+        // leftover postings must not be counted with the replacement segment.
+        let dir = TempStrDir::default();
+        let mut dataset = write_status_dataset(dir.as_str(), stable_row_ids).await;
+        dataset
+            .add_columns(
+                NewColumnTransform::SqlExpressions(vec![("untouched".into(), "id".into())]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let source = record_batch!(("id", Int32, [0]), ("status", Utf8, ["CHANGED"])).unwrap();
+        MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".into()])
+            .unwrap()
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::DoNothing)
+            .write_mode(MergeInsertWriteMode::RewriteColumns)
+            .try_build()
+            .unwrap()
+            .execute_batches(vec![source])
+            .await
+            .unwrap();
+        let mut dataset = Dataset::open(dir.as_str()).await.unwrap();
+        let indices = dataset.load_indices().await.unwrap();
+        let bitmap = indices
+            .iter()
+            .find(|idx| idx.name == "status_bitmap")
+            .unwrap();
+        assert_eq!(
+            bitmap.fragment_bitmap.as_ref().unwrap(),
+            &RoaringBitmap::from_iter([1])
+        );
+        dataset
+            .optimize_indices(&lance_index::optimize::OptimizeOptions::append())
+            .await
+            .unwrap();
+        assert_eq!(
+            dataset
+                .load_indices_by_name("status_bitmap")
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        let counts = dataset
+            .statistics()
+            .bitmap_value_counts("status_bitmap", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            counts_map(&counts),
+            BTreeMap::from([
+                ((0, Some("CHANGED".to_owned())), 1),
+                ((0, Some("CREATED".to_owned())), 1),
+                ((0, Some("PAID".to_owned())), 1),
+                ((0, None), 1),
+                ((1, Some("PAID".to_owned())), 2),
+                ((1, Some("UNKNOWN".to_owned())), 2),
+            ])
         );
     }
 

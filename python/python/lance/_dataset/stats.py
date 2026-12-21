@@ -204,7 +204,10 @@ class LanceStats:
 
         The table is built from the index bitmaps and does not scan data files.
         Counts are membership at index-build time: later deletions are not
-        subtracted. ``fragment_ids`` limits the result to those fragments.
+        subtracted. Each segment contributes only fragments it currently
+        covers, so leftover postings after an in-place rewrite are not
+        counted with a later replacement. ``fragment_ids`` limits the result
+        to those fragments.
 
         Parameters
         ----------
