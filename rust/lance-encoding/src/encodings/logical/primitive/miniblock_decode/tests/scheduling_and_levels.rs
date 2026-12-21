@@ -1037,6 +1037,69 @@ fn test_miniblock_dictionary_rle_decode() {
     assert_eq!(dictionary.dictionary_data_alignment, 1);
 }
 
+#[test]
+fn missing_miniblock_value_compression_is_a_corrupt_file_error() {
+    let layout = metadata::MiniBlockLayout {
+        value_compression: None,
+        layers: vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
+        num_buffers: 1,
+        num_items: 1,
+        ..Default::default()
+    };
+
+    let error = MiniBlockScheduler::try_new(
+        &[(0, 0), (0, 0)],
+        /*priority=*/ 0,
+        /*planar_page_rows=*/ Some(1),
+        &layout,
+        &DefaultDecompressionStrategy::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, lance_core::Error::CorruptFile { .. }),
+        "expected a corrupt-file error, got: {error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("value compression descriptor is missing"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn missing_miniblock_dictionary_compression_is_a_corrupt_file_error() {
+    let layout = metadata::MiniBlockLayout {
+        value_compression: Some(EncodingUtils::flat(64)),
+        dictionary: Some(metadata::CompressiveEncoding { compression: None }),
+        num_dictionary_items: 1,
+        layers: vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
+        num_buffers: 1,
+        num_items: 1,
+        ..Default::default()
+    };
+
+    // chunk metadata, chunk data, dictionary
+    let error = MiniBlockScheduler::try_new(
+        &[(0, 0), (0, 0), (0, 0)],
+        /*priority=*/ 0,
+        /*planar_page_rows=*/ Some(1),
+        &layout,
+        &DefaultDecompressionStrategy::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, lance_core::Error::CorruptFile { .. }),
+        "expected a corrupt-file error, got: {error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("dictionary compression descriptor is missing"),
+        "unexpected error: {error}"
+    );
+}
+
 #[rstest]
 #[case::utf8(Arc::new(StringArray::from(vec!["a", "bb", "ccc"])) as ArrayRef, 4, false)]
 #[case::large_utf8(Arc::new(LargeStringArray::from(vec!["a", "bb", "ccc"])) as ArrayRef, 8, true)]
