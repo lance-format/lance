@@ -928,7 +928,7 @@ impl Scanner {
         Ok(())
     }
 
-    fn split_row_offset_predicate(&self, expr: Expr) -> (Expr, Option<Expr>) {
+    pub(super) fn split_row_offset_predicate(&self, expr: Expr) -> (Expr, Option<Expr>) {
         let references_row_offset = |expr: &Expr| {
             Planner::column_names_in_expr(expr)
                 .iter()
@@ -963,6 +963,14 @@ impl Scanner {
         }
 
         (early_expr, conjunction(late))
+    }
+
+    pub(super) fn has_missing_row_counts(&self) -> bool {
+        self.fragments
+            .as_ref()
+            .unwrap_or_else(|| self.dataset.fragments())
+            .iter()
+            .any(|fragment| fragment.physical_rows.is_none())
     }
 
     pub(super) async fn create_filter_plan(
@@ -1001,28 +1009,10 @@ impl Scanner {
             let filter_plan =
                 create_filter_plan(early_expr.clone(), &index_info, use_scalar_index)?;
 
-            // This tests if any of the fragments are missing the physical_rows property (old style)
-            // If they are then we cannot use scalar indices
-            let filter_plan = if filter_plan.index_query.is_some() {
-                let fragments = if let Some(fragments) = self.fragments.as_ref() {
-                    fragments
-                } else {
-                    self.dataset.fragments()
-                };
-                let mut has_missing_row_count = false;
-                for frag in fragments {
-                    if frag.physical_rows.is_none() {
-                        has_missing_row_count = true;
-                        break;
-                    }
-                }
-                if has_missing_row_count {
-                    // We need row counts to use scalar indices.  If we don't have them then
-                    // fallback to a non-indexed filter
-                    create_filter_plan(early_expr.clone(), &index_info, false)?
-                } else {
-                    filter_plan
-                }
+            // Scalar index execution requires physical row counts for the scan scope.
+            let filter_plan = if filter_plan.index_query.is_some() && self.has_missing_row_counts()
+            {
+                create_filter_plan(early_expr, &index_info, false)?
             } else {
                 filter_plan
             };

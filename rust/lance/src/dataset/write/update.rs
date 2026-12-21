@@ -1079,6 +1079,7 @@ impl UpdateJob {
             false,
             created_blob_payloads.clone(),
             None,
+            None,
         )
         .await?;
 

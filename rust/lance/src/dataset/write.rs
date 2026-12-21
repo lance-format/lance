@@ -423,6 +423,7 @@ pub(crate) async fn write_fragments_internal_with_file_row_counts(
         false,
         None,
         None,
+        None,
     )
     .await
 }
@@ -443,6 +444,7 @@ pub(in crate::dataset) async fn write_fragments_internal_impl(
     disable_dictionary_split: bool,
     created_blob_payloads: Option<BlobPayloadInventory>,
     sidecar_rewrite: Option<Arc<SidecarRewrite>>,
+    pending_single_puts: Option<lance_io::object_writer::PendingSinglePutCollector>,
 ) -> Result<(Vec<Fragment>, Schema)> {
     let hook = dataset.map(|dataset| seeds::LanceWriteSeedHook::new(dataset.session.clone()));
     let table = dataset.map(|dataset| dataset.table_view().to_table());
@@ -463,7 +465,7 @@ pub(in crate::dataset) async fn write_fragments_internal_impl(
             created_blob_payloads,
             sidecar_rewrite,
             seed_hook: hook.as_ref().map(|hook| hook as &dyn WriteSeedHook),
-            pending_single_puts: None,
+            pending_single_puts,
         },
     ))
     .await

@@ -47,6 +47,12 @@
 
 mod restore;
 
+#[cfg(all(
+    feature = "bitpacking",
+    target_arch = "aarch64",
+    target_endian = "little"
+))]
+use std::arch::aarch64::*;
 use std::fmt::Debug;
 #[cfg(feature = "bitpacking")]
 use std::mem::MaybeUninit;
@@ -811,7 +817,10 @@ fn record_slot_64(
     }
 }
 
-#[cfg(feature = "bitpacking")]
+#[cfg(all(
+    feature = "bitpacking",
+    any(test, not(all(target_arch = "aarch64", target_endian = "little")))
+))]
 fn transform_chunk_f32_scalar(
     words: &[u32],
     params: AlpParams,
@@ -1043,7 +1052,189 @@ unsafe fn transform_chunk_f32_avx2(
     first_encodable
 }
 
-#[cfg(feature = "bitpacking")]
+/// 4-lane NEON fast path for `f32` ALP transformation.
+///
+/// Processes 4 lanes via `vcvtnq_s32_f32` (static round-ties-to-even
+/// conversion, independent of FPCR) when all 4 scaled magnitudes are strictly
+/// below `2^31` (guaranteeing exact `i32` conversion since the largest
+/// `f32 < 2^31` is `2^31 - 128 <= i32::MAX`) and all 4 lanes bitwise
+/// round-trip. Any 4-lane group with an out-of-range value, `NaN`/`±inf`,
+/// `-0.0`, or exception falls back to the scalar loop for bit-for-bit identical
+/// exception bookkeeping.
+#[cfg(all(
+    feature = "bitpacking",
+    target_arch = "aarch64",
+    target_endian = "little"
+))]
+fn transform_chunk_f32_neon(
+    words: &[u32],
+    params: AlpParams,
+    encoded: &mut [i32],
+    exception_positions: &mut Vec<u16>,
+    exception_bits: &mut Vec<u8>,
+) -> Option<i32> {
+    let n = words.len();
+    assert!(
+        encoded.len() >= n,
+        "encoded buffer too short: {} < {}",
+        encoded.len(),
+        n
+    );
+    let mut i = 0usize;
+    let mut first_encodable = None;
+    let mut prev = 0i32;
+    let e = params.e as usize;
+
+    // SAFETY: `aarch64` guarantees baseline NEON support.
+    unsafe {
+        let limit_2p31 = vdupq_n_f32(2_147_483_648.0); // 2^31
+
+        if params.use_div {
+            let scale = F10_F32[e];
+            let scale_v = vdupq_n_f32(scale);
+            while i + 4 <= n {
+                // SAFETY: `i + 4 <= n == words.len() <= encoded.len()`.
+                let raw_w = vld1q_u32(words.as_ptr().add(i));
+                let v = vreinterpretq_f32_u32(raw_w);
+                let scaled = vmulq_f32(v, scale_v);
+                let in_range = vcltq_f32(vabsq_f32(scaled), limit_2p31);
+                if vminvq_u32(in_range) != 0 {
+                    let enc_v = vcvtnq_s32_f32(scaled);
+                    let enc_f32 = vcvtq_f32_s32(enc_v);
+                    let recon = vdivq_f32(enc_f32, scale_v);
+                    let eq = vceqq_u32(vreinterpretq_u32_f32(recon), raw_w);
+                    if vminvq_u32(eq) != 0 {
+                        // SAFETY: `encoded` has at least `n` initialized elements.
+                        vst1q_s32(encoded.as_mut_ptr().add(i), enc_v);
+                        if first_encodable.is_none() {
+                            first_encodable = Some(vgetq_lane_s32::<0>(enc_v));
+                        }
+                        prev = vgetq_lane_s32::<3>(enc_v);
+                        i += 4;
+                        continue;
+                    }
+                }
+                for (off, &w) in words[i..i + 4].iter().enumerate() {
+                    let j = i + off;
+                    let vf = f32::from_bits(w);
+                    let sc = vf * scale;
+                    let enc = sc.round_ties_even() as i32;
+                    let ok = sc.is_finite() && ((enc as f32) / scale).to_bits() == w;
+                    record_slot_32(
+                        j,
+                        w,
+                        enc,
+                        ok,
+                        encoded,
+                        &mut first_encodable,
+                        &mut prev,
+                        exception_positions,
+                        exception_bits,
+                    );
+                }
+                i += 4;
+            }
+            for (j, &w) in words[i..n].iter().enumerate() {
+                let idx = i + j;
+                let vf = f32::from_bits(w);
+                let sc = vf * scale;
+                let enc = sc.round_ties_even() as i32;
+                let ok = sc.is_finite() && ((enc as f32) / scale).to_bits() == w;
+                record_slot_32(
+                    idx,
+                    w,
+                    enc,
+                    ok,
+                    encoded,
+                    &mut first_encodable,
+                    &mut prev,
+                    exception_positions,
+                    exception_bits,
+                );
+            }
+        } else {
+            let f = params.f as usize;
+            let scale_e = F10_F32[e];
+            let inv_f = IF10_F32[f];
+            let reconstruct_scale = F10_F32[f];
+            let reconstruct_inv = IF10_F32[e];
+            let scale_e_v = vdupq_n_f32(scale_e);
+            let inv_f_v = vdupq_n_f32(inv_f);
+            let recon_scale_v = vdupq_n_f32(reconstruct_scale);
+            let recon_inv_v = vdupq_n_f32(reconstruct_inv);
+
+            while i + 4 <= n {
+                // SAFETY: `i + 4 <= n == words.len() <= encoded.len()`.
+                let raw_w = vld1q_u32(words.as_ptr().add(i));
+                let v = vreinterpretq_f32_u32(raw_w);
+                let scaled = vmulq_f32(vmulq_f32(v, scale_e_v), inv_f_v);
+                let in_range = vcltq_f32(vabsq_f32(scaled), limit_2p31);
+                if vminvq_u32(in_range) != 0 {
+                    let enc_v = vcvtnq_s32_f32(scaled);
+                    let enc_f32 = vcvtq_f32_s32(enc_v);
+                    let recon = vmulq_f32(vmulq_f32(enc_f32, recon_scale_v), recon_inv_v);
+                    let eq = vceqq_u32(vreinterpretq_u32_f32(recon), raw_w);
+                    if vminvq_u32(eq) != 0 {
+                        // SAFETY: `encoded` has at least `n` initialized elements.
+                        vst1q_s32(encoded.as_mut_ptr().add(i), enc_v);
+                        if first_encodable.is_none() {
+                            first_encodable = Some(vgetq_lane_s32::<0>(enc_v));
+                        }
+                        prev = vgetq_lane_s32::<3>(enc_v);
+                        i += 4;
+                        continue;
+                    }
+                }
+                for (off, &w) in words[i..i + 4].iter().enumerate() {
+                    let j = i + off;
+                    let vf = f32::from_bits(w);
+                    let sc = (vf * scale_e) * inv_f;
+                    let enc = sc.round_ties_even() as i32;
+                    let ok = sc.is_finite()
+                        && (((enc as f32) * reconstruct_scale) * reconstruct_inv).to_bits() == w;
+                    record_slot_32(
+                        j,
+                        w,
+                        enc,
+                        ok,
+                        encoded,
+                        &mut first_encodable,
+                        &mut prev,
+                        exception_positions,
+                        exception_bits,
+                    );
+                }
+                i += 4;
+            }
+            for (j, &w) in words[i..n].iter().enumerate() {
+                let idx = i + j;
+                let vf = f32::from_bits(w);
+                let sc = (vf * scale_e) * inv_f;
+                let enc = sc.round_ties_even() as i32;
+                let ok = sc.is_finite()
+                    && (((enc as f32) * reconstruct_scale) * reconstruct_inv).to_bits() == w;
+                record_slot_32(
+                    idx,
+                    w,
+                    enc,
+                    ok,
+                    encoded,
+                    &mut first_encodable,
+                    &mut prev,
+                    exception_positions,
+                    exception_bits,
+                );
+            }
+        }
+    }
+
+    first_encodable
+}
+
+#[cfg(all(
+    feature = "bitpacking",
+    any(test, not(all(target_arch = "aarch64", target_endian = "little")))
+))]
 fn transform_chunk_f64_scalar(
     words: &[u64],
     params: AlpParams,
@@ -1283,6 +1474,188 @@ unsafe fn transform_chunk_f64_avx2(
     first_encodable
 }
 
+/// 2-lane NEON fast path for `f64` ALP transformation.
+///
+/// AArch64 NEON provides native 64-bit float<->int conversions via
+/// `vcvtnq_s64_f64` (static round-ties-to-even, independent of FPCR). When both
+/// scaled magnitudes are strictly below `2^63` (guaranteeing exact `i64`
+/// conversion since the largest `f64 < 2^63` is `2^63 - 1024 <= i64::MAX`) and
+/// both lanes bitwise round-trip, stores both encoded integers directly. Any
+/// 2-lane group with an out-of-range value, `NaN`/`±inf`, `-0.0`, or exception
+/// falls back to the scalar loop for bit-for-bit identical exception
+/// bookkeeping.
+#[cfg(all(
+    feature = "bitpacking",
+    target_arch = "aarch64",
+    target_endian = "little"
+))]
+fn transform_chunk_f64_neon(
+    words: &[u64],
+    params: AlpParams,
+    encoded: &mut [i64],
+    exception_positions: &mut Vec<u16>,
+    exception_bits: &mut Vec<u8>,
+) -> Option<i64> {
+    const LIMIT_2P63: f64 = 9_223_372_036_854_775_808.0; // 2^63
+
+    let n = words.len();
+    assert!(
+        encoded.len() >= n,
+        "encoded buffer too short: {} < {}",
+        encoded.len(),
+        n
+    );
+    let mut i = 0usize;
+    let mut first_encodable = None;
+    let mut prev = 0i64;
+    let e = params.e as usize;
+
+    // SAFETY: `aarch64` guarantees baseline NEON support.
+    unsafe {
+        let limit_v = vdupq_n_f64(LIMIT_2P63);
+
+        if params.use_div {
+            let scale = F10_F64[e];
+            let scale_v = vdupq_n_f64(scale);
+            while i + 2 <= n {
+                // SAFETY: `i + 2 <= n == words.len() <= encoded.len()`.
+                let raw_w = vld1q_u64(words.as_ptr().add(i));
+                let v = vreinterpretq_f64_u64(raw_w);
+                let scaled = vmulq_f64(v, scale_v);
+                let in_range = vcltq_f64(vabsq_f64(scaled), limit_v);
+                if vminvq_u32(vreinterpretq_u32_u64(in_range)) != 0 {
+                    let enc_v = vcvtnq_s64_f64(scaled);
+                    let enc_f64 = vcvtq_f64_s64(enc_v);
+                    let recon = vdivq_f64(enc_f64, scale_v);
+                    let eq = vceqq_u64(vreinterpretq_u64_f64(recon), raw_w);
+                    if vminvq_u32(vreinterpretq_u32_u64(eq)) != 0 {
+                        // SAFETY: `encoded` has at least `n` initialized elements.
+                        vst1q_s64(encoded.as_mut_ptr().add(i), enc_v);
+                        if first_encodable.is_none() {
+                            first_encodable = Some(vgetq_lane_s64::<0>(enc_v));
+                        }
+                        prev = vgetq_lane_s64::<1>(enc_v);
+                        i += 2;
+                        continue;
+                    }
+                }
+                for (off, &w) in words[i..i + 2].iter().enumerate() {
+                    let j = i + off;
+                    let vf = f64::from_bits(w);
+                    let sc = vf * scale;
+                    let enc = sc.round_ties_even() as i64;
+                    let ok = sc.is_finite() && ((enc as f64) / scale).to_bits() == w;
+                    record_slot_64(
+                        j,
+                        w,
+                        enc,
+                        ok,
+                        encoded,
+                        &mut first_encodable,
+                        &mut prev,
+                        exception_positions,
+                        exception_bits,
+                    );
+                }
+                i += 2;
+            }
+            for (j, &w) in words[i..n].iter().enumerate() {
+                let idx = i + j;
+                let vf = f64::from_bits(w);
+                let sc = vf * scale;
+                let enc = sc.round_ties_even() as i64;
+                let ok = sc.is_finite() && ((enc as f64) / scale).to_bits() == w;
+                record_slot_64(
+                    idx,
+                    w,
+                    enc,
+                    ok,
+                    encoded,
+                    &mut first_encodable,
+                    &mut prev,
+                    exception_positions,
+                    exception_bits,
+                );
+            }
+        } else {
+            let f = params.f as usize;
+            let scale_e = F10_F64[e];
+            let inv_f = IF10_F64[f];
+            let reconstruct_scale = F10_F64[f];
+            let reconstruct_inv = IF10_F64[e];
+            let scale_e_v = vdupq_n_f64(scale_e);
+            let inv_f_v = vdupq_n_f64(inv_f);
+            let recon_scale_v = vdupq_n_f64(reconstruct_scale);
+            let recon_inv_v = vdupq_n_f64(reconstruct_inv);
+
+            while i + 2 <= n {
+                // SAFETY: `i + 2 <= n == words.len() <= encoded.len()`.
+                let raw_w = vld1q_u64(words.as_ptr().add(i));
+                let v = vreinterpretq_f64_u64(raw_w);
+                let scaled = vmulq_f64(vmulq_f64(v, scale_e_v), inv_f_v);
+                let in_range = vcltq_f64(vabsq_f64(scaled), limit_v);
+                if vminvq_u32(vreinterpretq_u32_u64(in_range)) != 0 {
+                    let enc_v = vcvtnq_s64_f64(scaled);
+                    let enc_f64 = vcvtq_f64_s64(enc_v);
+                    let recon = vmulq_f64(vmulq_f64(enc_f64, recon_scale_v), recon_inv_v);
+                    let eq = vceqq_u64(vreinterpretq_u64_f64(recon), raw_w);
+                    if vminvq_u32(vreinterpretq_u32_u64(eq)) != 0 {
+                        // SAFETY: `encoded` has at least `n` initialized elements.
+                        vst1q_s64(encoded.as_mut_ptr().add(i), enc_v);
+                        if first_encodable.is_none() {
+                            first_encodable = Some(vgetq_lane_s64::<0>(enc_v));
+                        }
+                        prev = vgetq_lane_s64::<1>(enc_v);
+                        i += 2;
+                        continue;
+                    }
+                }
+                for (off, &w) in words[i..i + 2].iter().enumerate() {
+                    let j = i + off;
+                    let vf = f64::from_bits(w);
+                    let sc = (vf * scale_e) * inv_f;
+                    let enc = sc.round_ties_even() as i64;
+                    let ok = sc.is_finite()
+                        && (((enc as f64) * reconstruct_scale) * reconstruct_inv).to_bits() == w;
+                    record_slot_64(
+                        j,
+                        w,
+                        enc,
+                        ok,
+                        encoded,
+                        &mut first_encodable,
+                        &mut prev,
+                        exception_positions,
+                        exception_bits,
+                    );
+                }
+                i += 2;
+            }
+            for (j, &w) in words[i..n].iter().enumerate() {
+                let idx = i + j;
+                let vf = f64::from_bits(w);
+                let sc = (vf * scale_e) * inv_f;
+                let enc = sc.round_ties_even() as i64;
+                let ok = sc.is_finite()
+                    && (((enc as f64) * reconstruct_scale) * reconstruct_inv).to_bits() == w;
+                record_slot_64(
+                    idx,
+                    w,
+                    enc,
+                    ok,
+                    encoded,
+                    &mut first_encodable,
+                    &mut prev,
+                    exception_positions,
+                    exception_bits,
+                );
+            }
+        }
+    }
+
+    first_encodable
+}
+
 #[cfg(feature = "bitpacking")]
 fn encode_chunk_f32_into(
     words: &[u32],
@@ -1317,7 +1690,18 @@ fn encode_chunk_f32_into(
             &mut scratch.exception_bits,
         )
     };
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    let first_opt = transform_chunk_f32_neon(
+        words,
+        params,
+        &mut scratch.encoded[..n],
+        &mut scratch.exception_positions,
+        &mut scratch.exception_bits,
+    );
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    )))]
     let first_opt = transform_chunk_f32_scalar(
         words,
         params,
@@ -1372,7 +1756,18 @@ fn encode_chunk_f64_into(
             &mut scratch.exception_bits,
         )
     };
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    let first_opt = transform_chunk_f64_neon(
+        words,
+        params,
+        &mut scratch.encoded[..n],
+        &mut scratch.exception_positions,
+        &mut scratch.exception_bits,
+    );
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    )))]
     let first_opt = transform_chunk_f64_scalar(
         words,
         params,
@@ -4562,6 +4957,286 @@ mod tests {
             assert_eq!(bits_avx2, bits_scalar);
             assert_eq!(enc_avx2, enc_scalar);
         }
+    }
+
+    #[cfg(all(
+        feature = "bitpacking",
+        target_arch = "aarch64",
+        target_endian = "little"
+    ))]
+    #[test]
+    fn test_neon_transform_matches_scalar_edge_cases() {
+        let mut f64_vals = vec![
+            -0.0_f64,
+            f64::NAN,
+            -f64::NAN,
+            f64::from_bits(0x7FF8_1234_5678_9ABC),
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            -f64::from_bits(1),
+            0.0,
+            -2.5,
+            -1.5,
+            -0.5,
+            0.5,
+            1.5,
+            2.5,
+            -0.01,
+            -0.02,
+            0.05,
+            12345.67,
+            -9876543.21,
+            (1i64 << 52) as f64,
+            (1i64 << 53) as f64,
+            (1i64 << 62) as f64,
+            -(1i64 << 62) as f64,
+            9_223_372_036_854_774_784.0,  // largest f64 < 2^63
+            -9_223_372_036_854_774_784.0, // smallest f64 > -2^63
+            9_223_372_036_854_775_808.0,  // exactly 2^63 (out of range)
+            -9_223_372_036_854_775_808.0, // exactly -2^63 (i64::MIN, out of range for strict < 2^63)
+            1.0e18,
+            1.0e-10,
+            f64::MAX,
+            f64::MIN,
+            std::f64::consts::PI,
+        ];
+        for i in 0..77 {
+            f64_vals.push(((i as i64 - 38) as f64) * 0.01);
+        }
+        let all_words64: Vec<u64> = f64_vals.iter().map(|v| v.to_bits()).collect();
+        let all_exc64: Vec<u64> = vec![
+            f64::NAN.to_bits(),
+            f64::INFINITY.to_bits(),
+            (-0.0_f64).to_bits(),
+            std::f64::consts::PI.to_bits(),
+            f64::NEG_INFINITY.to_bits(),
+        ];
+        let clean64: Vec<u64> = (0..19).map(|i| ((i - 9) as f64 * 0.01).to_bits()).collect();
+        let empty64: Vec<u64> = Vec::new();
+        let tail1_64 = &clean64[..1];
+        let tail3_64 = &clean64[..3];
+
+        for words64 in [
+            empty64.as_slice(),
+            tail1_64,
+            tail3_64,
+            clean64.as_slice(),
+            all_exc64.as_slice(),
+            all_words64.as_slice(),
+        ] {
+            for params in [
+                AlpParams {
+                    e: 0,
+                    f: 0,
+                    use_div: false,
+                },
+                AlpParams {
+                    e: 2,
+                    f: 0,
+                    use_div: false,
+                },
+                AlpParams {
+                    e: 2,
+                    f: 0,
+                    use_div: true,
+                },
+                AlpParams {
+                    e: 4,
+                    f: 2,
+                    use_div: false,
+                },
+            ] {
+                let mut enc_scalar = vec![0i64; words64.len()];
+                let mut pos_scalar = Vec::new();
+                let mut bits_scalar = Vec::new();
+                let first_scalar = transform_chunk_f64_scalar(
+                    words64,
+                    params,
+                    &mut enc_scalar,
+                    &mut pos_scalar,
+                    &mut bits_scalar,
+                );
+
+                let mut enc_neon = vec![0i64; words64.len()];
+                let mut pos_neon = Vec::new();
+                let mut bits_neon = Vec::new();
+                let first_neon = transform_chunk_f64_neon(
+                    words64,
+                    params,
+                    &mut enc_neon,
+                    &mut pos_neon,
+                    &mut bits_neon,
+                );
+
+                assert_eq!(first_neon, first_scalar);
+                assert_eq!(pos_neon, pos_scalar);
+                assert_eq!(bits_neon, bits_scalar);
+                assert_eq!(enc_neon, enc_scalar);
+            }
+        }
+
+        let mut f32_vals = vec![
+            -0.0_f32,
+            f32::NAN,
+            -f32::NAN,
+            f32::from_bits(0x7FC0_1234),
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            -f32::from_bits(1),
+            0.0,
+            -2.5,
+            -1.5,
+            -0.5,
+            0.5,
+            1.5,
+            2.5,
+            -0.25,
+            12.34,
+            -56.78,
+            10_737_418.0, // near 2^30 / 100
+            20_000_000.0, // crosses 2^30 when scaled by 100
+            (1i32 << 24) as f32,
+            (1i32 << 30) as f32,
+            -(1i32 << 30) as f32,
+            i32::MAX as f32,
+            i32::MIN as f32,
+            f32::MAX,
+            f32::MIN,
+            1.0e-10,
+            std::f32::consts::E,
+        ];
+        for i in 0..69 {
+            f32_vals.push(((i - 34) as f32) * 0.01);
+        }
+        let all_words32: Vec<u32> = f32_vals.iter().map(|v| v.to_bits()).collect();
+        let all_exc32: Vec<u32> = vec![
+            f32::NAN.to_bits(),
+            f32::INFINITY.to_bits(),
+            (-0.0_f32).to_bits(),
+            std::f32::consts::E.to_bits(),
+            f32::NEG_INFINITY.to_bits(),
+        ];
+        let clean32: Vec<u32> = (0..19).map(|i| ((i - 9) as f32 * 0.01).to_bits()).collect();
+        let empty32: Vec<u32> = Vec::new();
+
+        for words32 in [
+            empty32.as_slice(),
+            &clean32[..1],
+            &clean32[..2],
+            &clean32[..3],
+            clean32.as_slice(),
+            all_exc32.as_slice(),
+            all_words32.as_slice(),
+        ] {
+            for params in [
+                AlpParams {
+                    e: 0,
+                    f: 0,
+                    use_div: false,
+                },
+                AlpParams {
+                    e: 2,
+                    f: 0,
+                    use_div: false,
+                },
+                AlpParams {
+                    e: 2,
+                    f: 0,
+                    use_div: true,
+                },
+                AlpParams {
+                    e: 4,
+                    f: 2,
+                    use_div: false,
+                },
+            ] {
+                let mut enc_scalar = vec![0i32; words32.len()];
+                let mut pos_scalar = Vec::new();
+                let mut bits_scalar = Vec::new();
+                let first_scalar = transform_chunk_f32_scalar(
+                    words32,
+                    params,
+                    &mut enc_scalar,
+                    &mut pos_scalar,
+                    &mut bits_scalar,
+                );
+
+                let mut enc_neon = vec![0i32; words32.len()];
+                let mut pos_neon = Vec::new();
+                let mut bits_neon = Vec::new();
+                let first_neon = transform_chunk_f32_neon(
+                    words32,
+                    params,
+                    &mut enc_neon,
+                    &mut pos_neon,
+                    &mut bits_neon,
+                );
+
+                assert_eq!(first_neon, first_scalar);
+                assert_eq!(pos_neon, pos_scalar);
+                assert_eq!(bits_neon, bits_scalar);
+                assert_eq!(enc_neon, enc_scalar);
+            }
+        }
+
+        // Verify the NEON fast path specifically rounds exact half-integers with
+        // ties-to-even (not ties-away-from-zero) when all 4 lanes round-trip:
+        // for `(e, f) = (4, 1)`, `f32::from_bits(0x4601_d115)` scales to
+        // `8_308_270.5`, and both adjacent integers reconstruct identically.
+        let half_tie_words = [0x4601_d115_u32; 4];
+        let half_tie_params = AlpParams {
+            e: 4,
+            f: 1,
+            use_div: false,
+        };
+        let mut enc_tie_neon = [0i32; 4];
+        let mut pos_tie_neon = Vec::new();
+        let mut bits_tie_neon = Vec::new();
+        let first_tie_neon = transform_chunk_f32_neon(
+            &half_tie_words,
+            half_tie_params,
+            &mut enc_tie_neon,
+            &mut pos_tie_neon,
+            &mut bits_tie_neon,
+        );
+        assert_eq!(first_tie_neon, Some(8_308_270));
+        assert!(pos_tie_neon.is_empty());
+        assert!(bits_tie_neon.is_empty());
+        assert_eq!(enc_tie_neon, [8_308_270; 4]);
+
+        // Verify scaled f32 values in [2^30, 2^31) stay valid and lossless.
+        let high_range_words: [u32; 4] = [
+            134_217_728.0_f32.to_bits(),
+            (134_217_728.0_f32 + 64.0).to_bits(),
+            (134_217_728.0_f32 + 128.0).to_bits(),
+            (134_217_728.0_f32 + 192.0).to_bits(),
+        ];
+        let high_range_params = AlpParams {
+            e: 1,
+            f: 0,
+            use_div: false,
+        };
+        let mut enc_high_neon = [0i32; 4];
+        let mut pos_high_neon = Vec::new();
+        let mut bits_high_neon = Vec::new();
+        let first_high_neon = transform_chunk_f32_neon(
+            &high_range_words,
+            high_range_params,
+            &mut enc_high_neon,
+            &mut pos_high_neon,
+            &mut bits_high_neon,
+        );
+        assert_eq!(first_high_neon, Some(1_342_177_280));
+        assert!(pos_high_neon.is_empty());
+        assert!(bits_high_neon.is_empty());
+        assert_eq!(
+            enc_high_neon,
+            [1_342_177_280, 1_342_177_920, 1_342_178_560, 1_342_179_200]
+        );
     }
 
     fn encode_single_alp_chunk(

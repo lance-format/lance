@@ -15,6 +15,7 @@ from .lance import OptimizeIndexMerge as OptimizeIndexMerge
 from .lance import OptimizeIndexTask as OptimizeIndexTask
 from .lance import OptimizeIndices as OptimizeIndices
 from .lance import OptimizeIndicesPlan as OptimizeIndicesPlan
+from .lance import PackEvacuationMetrics as PackEvacuationMetrics
 from .lance import RewriteResult as RewriteResult
 
 

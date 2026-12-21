@@ -1605,6 +1605,42 @@ def test_has_stable_row_ids_property(tmp_path: Path, enable_stable_row_ids: bool
     assert ds.has_stable_row_ids is enable_stable_row_ids
 
 
+def test_manifest_info(tmp_path: Path):
+    # Bit 12 is FLAG_FRAGMENT_TREE. An ordinary table leaves it unset.
+    fragment_tree_flag = 1 << 12
+    ds = lance.write_dataset(pa.table({"a": [1, 2, 3]}), tmp_path)
+    info = ds.manifest_info()
+
+    assert isinstance(info, lance.ManifestInfo)
+    writer = info.writer_version
+    assert isinstance(writer, lance.ManifestWriterVersion)
+    assert writer.library == "lance"
+    assert writer.version
+    assert writer.prerelease is None or isinstance(writer.prerelease, str)
+    assert writer.build_metadata is None or isinstance(writer.build_metadata, str)
+    assert isinstance(info.reader_feature_flags, int)
+    assert isinstance(info.writer_feature_flags, int)
+    assert info.reader_feature_flags >= 0
+    assert info.writer_feature_flags >= 0
+    assert info.reader_feature_flags & fragment_tree_flag == 0
+    assert info.max_fragment_id == 0
+    # Stable row ids are off, so the row-id high-water mark stays at zero.
+    assert info.next_row_id == 0
+    assert info.index_section is None
+    assert info.uses_fragment_tree is False
+
+    ds.create_scalar_index("a", "BTREE")
+    indexed = lance.dataset(tmp_path).manifest_info()
+    # The index section is the first protobuf in the manifest file, so its
+    # position can be zero. Presence is the signal that an index exists.
+    assert isinstance(indexed.index_section, int)
+    assert indexed.uses_fragment_tree is False
+    assert indexed.writer_version is not None
+    assert indexed.writer_version.library == "lance"
+    assert indexed.max_fragment_id == 0
+    assert indexed.next_row_id == 0
+
+
 def test_migrate_to_stable_row_ids(tmp_path: Path):
     ds = lance.write_dataset(pa.table({"a": range(6)}), tmp_path, max_rows_per_file=3)
     assert not ds.has_stable_row_ids
@@ -6401,6 +6437,89 @@ def _substrait_aggregate(table, sql):
     return Plan.from_json(json.dumps(plan)).encode()
 
 
+@pytest.mark.parametrize(
+    "tail_limits,tail_rows",
+    [
+        pytest.param({"unindexed_max_fragments": 1}, 4, id="fragments"),
+        pytest.param({"unindexed_max_rows": 2}, 2, id="rows"),
+        pytest.param({"unindexed_max_bytes": 1}, 1, id="bytes"),
+    ],
+)
+def test_plan_splits_by_index(tmp_path, tail_limits, tail_rows):
+    # Match the six-fragment prefix scan in the Rust split planner tests.
+    ids = pa.chunked_array(
+        [
+            ["abc0", "x", None, "abc1"],
+            ["x", "abc2", "abc3", None],
+            ["abc4", "abc4", "x", "y"],
+            [None, "z", "abc5", "abc6"],
+            ["x", "abc7", None, "abc8"],
+            ["abc9", "y", "abc10", None],
+        ]
+    )
+    data = pa.table({"id": ids, "seq": range(24)})
+    ds = lance.write_dataset(data.slice(0, 16), tmp_path, max_rows_per_file=4)
+    ds.create_scalar_index("id", "BTREE")
+    ds = lance.write_dataset(
+        data.slice(16), tmp_path, mode="append", max_rows_per_file=4
+    )
+    ds.delete("seq IN (5, 20)")
+    version = ds.version
+    predicate = "id LIKE 'abc%'"
+    aggregate = _substrait_aggregate(
+        data,
+        """SELECT count(*) AS n, count(DISTINCT id) AS ids,
+                  sum(seq) AS total, avg(seq) AS mean FROM source""",
+    )
+    options = {"filter": predicate, "substrait_aggregate": aggregate}
+    limits = {"indexed_max_fragments": 3, **tail_limits}
+    read = ds.scanner(filter=predicate)
+    agg_scan = ds.scanner(**options)
+    splits = read.plan_splits(24, None, **limits)
+    plan = agg_scan.plan_aggregate_splits(24, None, **limits)
+    fragments = [f.fragment_id for f in ds.get_fragments()]
+    assert len(fragments) == 6
+    whole = [lance.FragmentSlice(i, 0, 4) for i in fragments]
+    # Without index limits the same scanners still pack all six fragments.
+    assert read.plan_splits(24) == agg_scan.plan_aggregate_splits(24).splits == [whole]
+    expected = [whole[:3], [whole[3]]] + [
+        [lance.FragmentSlice(i, offset, tail_rows)]
+        for i in fragments[4:]
+        for offset in range(0, 4, tail_rows)
+    ]
+    assert splits == plan.splits == expected
+
+    # Workers must reopen the planned version even after another commit.
+    ds.delete("seq = 0")
+    rows = []
+    for split in splits:
+        worker = lance.dataset(tmp_path, version=version)
+        batch = worker.to_table(filter=predicate, fragment_slices=split)
+        rows.extend(batch["seq"].to_pylist())
+    assert sorted(rows) == [0, 3, 6, 8, 9, 14, 15, 17, 19, 22]
+
+    def partials():
+        for split in reversed(plan.splits):
+            worker = lance.dataset(tmp_path, version=version).scanner(**options)
+            with worker.execute_aggregate_split(split) as reader:
+                yield from reader
+
+    assert plan.merge(partials()).read_all().to_pylist() == [
+        {"n": 10, "ids": 9, "total": 113, "mean": 11.3}
+    ]
+
+
+def test_plan_splits_index_limits_empty_dataset(tmp_path):
+    data = pa.table({"id": [1]})
+    ds = lance.write_dataset(data.slice(0, 0), tmp_path)
+    aggregate = _substrait_aggregate(data, "SELECT count(*) AS n FROM source")
+    limits = {"indexed_max_fragments": 2, "unindexed_max_rows": 1}
+    assert ds.scanner().plan_splits(**limits) == []
+    plan = ds.scanner(substrait_aggregate=aggregate).plan_aggregate_splits(**limits)
+    assert plan.splits == []
+    assert plan.merge([]).read_all().to_pylist() == [{"n": 0}]
+
+
 @pytest.mark.parametrize("saved_max", [False, True])
 def test_to_batches_forwards_substrait_aggregate(tmp_path, saved_max):
     data = pa.table({"x": [4, 5, 6]})
@@ -6450,6 +6569,42 @@ def aggregate_split_data(tmp_path):
     ds = lance.write_dataset(data, tmp_path, max_rows_per_file=4)
     ds.delete("id = 9")
     return ds, data
+
+
+@pytest.mark.parametrize("aggregate", [False, True], ids=["read", "aggregate"])
+def test_plan_splits_index_options(aggregate_split_data, aggregate):
+    ds, data = aggregate_split_data
+    if aggregate:
+        expr = _substrait_aggregate(data, "SELECT count(*) AS n FROM source")
+        plan = ds.scanner(substrait_aggregate=expr).plan_aggregate_splits
+    else:
+        plan = ds.scanner().plan_splits
+
+    caps = (
+        "indexed_max_fragments",
+        "unindexed_max_fragments",
+        "unindexed_max_rows",
+        "unindexed_max_bytes",
+    )
+    with pytest.raises(TypeError):
+        plan(8, None, 1)
+    for cap in caps:
+        with pytest.raises(ValueError, match=f"{cap}=0"):
+            plan(**{cap: 0})
+        for invalid in (-1, 2**64):
+            with pytest.raises(OverflowError):
+                plan(**{cap: invalid})
+    for cap in ("max_rows", "max_bytes"):
+        with pytest.raises(ValueError, match=f"unindexed_{cap}=9.*{cap}=8"):
+            plan(**{cap: 8, f"unindexed_{cap}": 9})
+
+    def slices(result):
+        return result.splits if aggregate else result
+
+    expected = slices(plan(max_rows=8, max_bytes=2**64 - 1))
+    assert slices(plan(8, 2**64 - 1, **dict.fromkeys(caps))) == expected
+    assert slices(plan(8, 2**64 - 1, unindexed_max_rows=8)) == expected
+    assert len(slices(plan(**dict.fromkeys(caps, 2**64 - 1)))) == 1
 
 
 @pytest.mark.parametrize("max_rows", [3, 4, 8], ids=["cut", "whole", "packed"])

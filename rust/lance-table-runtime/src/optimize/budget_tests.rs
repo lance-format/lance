@@ -1807,6 +1807,7 @@ async fn test_binary_copy_column_buffers_uncapped_vs_constrained() {
         .open_file_with_priority(&orig_path, 0, &orig_df.file_size_bytes)
         .await
         .unwrap();
+    super::binary_copy::pipeline::check_column_batch_planning(orig_fs.clone());
     let orig_meta = LanceFileReader::read_all_metadata(&orig_fs).await.unwrap();
 
     let synth_name = "with_two_col_buffers.lance";

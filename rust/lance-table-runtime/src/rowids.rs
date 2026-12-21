@@ -10,10 +10,11 @@ mod validate;
 
 use std::sync::Arc;
 
-use futures::{StreamExt, TryFutureExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt};
 use lance_core::cache::LanceCache;
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::{Error, Result};
+use lance_io::scheduler::ScanScheduler;
 use lance_table::format::{
     Fragment, InlineRowIds, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
     ROW_LAST_UPDATED_AT_VERSION_FIELD_ID, RowDatasetVersionMeta, RowDatasetVersionSequence,
@@ -86,13 +87,34 @@ pub async fn load_row_id_sequence_from_context(
     ctx: &FragmentReadContext,
     fragment: &Fragment,
 ) -> Result<Arc<RowIdSequence>> {
+    load_row_id_sequence_from_context_with_scheduler(ctx, fragment, None).await
+}
+
+async fn load_row_id_sequence_from_context_with_scheduler(
+    ctx: &FragmentReadContext,
+    fragment: &Fragment,
+    scheduler: Option<Arc<ScanScheduler>>,
+) -> Result<Arc<RowIdSequence>> {
     let key = row_id_sequence_key(ctx, fragment)?;
     if let RowIdMeta::Inline(ids) = key.sequence.row_id_meta {
         return load_inline_row_ids(&ctx.storage().metadata_cache, fragment.id, ids).await;
     }
     ctx.storage()
         .metadata_cache
-        .get_or_insert_with_key(key, || read_row_id_sequence_from_context(ctx, fragment))
+        .get_or_insert_with_key(key, || {
+            read_row_id_sequence_from_context_with_scheduler(ctx, fragment, scheduler)
+        })
+        .await
+}
+
+/// Load a row id sequence from the fragment's metadata and table files,
+/// reusing `scheduler` on cache miss when the sequence is spilled.
+pub(crate) async fn load_row_id_sequence_with_scheduler(
+    table: &Table,
+    fragment: &Fragment,
+    scheduler: Option<Arc<ScanScheduler>>,
+) -> Result<Arc<RowIdSequence>> {
+    load_row_id_sequence_from_context_with_scheduler(&table.read_context(), fragment, scheduler)
         .await
 }
 
@@ -124,10 +146,23 @@ async fn read_row_id_sequence_from_context(
     ctx: &FragmentReadContext,
     fragment: &Fragment,
 ) -> Result<RowIdSequence> {
+    read_row_id_sequence_from_context_with_scheduler(ctx, fragment, None).await
+}
+
+async fn read_row_id_sequence_from_context_with_scheduler(
+    ctx: &FragmentReadContext,
+    fragment: &Fragment,
+    scheduler: Option<Arc<ScanScheduler>>,
+) -> Result<RowIdSequence> {
     match &fragment.row_id_meta {
         None => Err(Error::internal("Missing row id meta")),
         Some(RowIdMeta::Inline(data)) => read_row_ids(data),
-        Some(RowIdMeta::Column) => read_spilled_row_ids_from_context(ctx, fragment).await,
+        Some(RowIdMeta::Column) => {
+            spill::read_spilled_column(ctx, fragment, ROW_ID_FIELD_ID, scheduler)
+                .boxed()
+                .await
+                .map(spill::DecodedLineage::into_row_ids)
+        }
     }
 }
 
@@ -265,6 +300,15 @@ pub async fn load_row_version_sequence_from_context(
     fragment: &Fragment,
     kind: RowVersionKind,
 ) -> Result<Option<Arc<RowDatasetVersionSequence>>> {
+    load_row_version_sequence_from_context_with_scheduler(ctx, fragment, kind, None).await
+}
+
+async fn load_row_version_sequence_from_context_with_scheduler(
+    ctx: &FragmentReadContext,
+    fragment: &Fragment,
+    kind: RowVersionKind,
+    scheduler: Option<Arc<ScanScheduler>>,
+) -> Result<Option<Arc<RowDatasetVersionSequence>>> {
     if !ctx.uses_stable_row_ids() {
         return Err(Error::invalid_input(format!(
             "row version tracking requires stable row ids, version {} does not use them",
@@ -279,8 +323,14 @@ pub async fn load_row_version_sequence_from_context(
             let key = spilled_version_sequence_key(ctx, fragment, kind)?;
             ctx.storage()
                 .metadata_cache
-                .get_or_insert_with_key(key, || {
-                    read_spilled_versions_from_context(ctx, fragment, kind.field_id())
+                .get_or_insert_with_key(key, || async {
+                    let versions =
+                        spill::read_spilled_column(ctx, fragment, kind.field_id(), scheduler)
+                            .boxed()
+                            .await?;
+                    Ok(RowDatasetVersionSequence::from_versions(
+                        &versions.into_raw(),
+                    ))
                 })
                 .await
                 .map(Some)
@@ -289,6 +339,23 @@ pub async fn load_row_version_sequence_from_context(
             .load_sequence()
             .map(|sequence| Some(Arc::new(sequence))),
     }
+}
+
+/// Load one of `fragment`'s per-row version sequences, reusing `scheduler` on
+/// cache miss when the sequence is spilled.
+pub(crate) async fn load_row_version_sequence_with_scheduler(
+    table: &Table,
+    fragment: &Fragment,
+    kind: RowVersionKind,
+    scheduler: Option<Arc<ScanScheduler>>,
+) -> Result<Option<Arc<RowDatasetVersionSequence>>> {
+    load_row_version_sequence_from_context_with_scheduler(
+        &table.read_context(),
+        fragment,
+        kind,
+        scheduler,
+    )
+    .await
 }
 
 /// Load one of `fragment`'s per-row version sequences, wherever it is stored.

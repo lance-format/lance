@@ -144,6 +144,7 @@ impl MergeInsertJob {
         write_params: Arc<WriteParams>,
         may_move_rows: bool,
         created_blob_payloads: BlobPayloadInventory,
+        pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
     ) -> Result<MergeInsertWriteResult> {
         // Fully stage the joined updates before starting the fragment sort. An
         // indexed join can keep the merge stream of its target sort live while
@@ -239,6 +240,7 @@ impl MergeInsertJob {
                 &write_params,
                 &target_bases_info,
                 Some(created_blob_payloads),
+                pending_data_uploads,
             )
             .await;
         }
@@ -263,8 +265,12 @@ impl MergeInsertJob {
             new_fragments: &Mutex<Vec<Fragment>>,
             created_blob_payloads: &BlobPayloadInventory,
             tasks: &mut JoinSet<Result<usize>>,
+            pending_data_uploads: Option<&lance_io::object_writer::PendingSinglePutCollector>,
         ) {
             tasks.shutdown().await;
+            if let Some(pending) = pending_data_uploads {
+                let _ = pending.wait_all().await;
+            }
             let written = std::mem::take(&mut *new_fragments.lock().unwrap());
             cleanup_data_fragments(
                 &dataset.table_state.object_store,
@@ -287,6 +293,7 @@ impl MergeInsertJob {
                         &new_fragments,
                         &created_blob_payloads,
                         &mut tasks,
+                        pending_data_uploads.as_ref(),
                     )
                     .await;
                     return Err(e.into());
@@ -540,6 +547,7 @@ impl MergeInsertJob {
                 write_version: ConcreteFileVersion,
                 write_params: Arc<WriteParams>,
                 created_blob_payloads: BlobPayloadInventory,
+                pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
             ) -> Result<usize> {
                 // Batches still have _rowaddr (used elsewhere to merge with existing data)
                 // We need to remove it before writing to Lance files.
@@ -598,6 +606,7 @@ impl MergeInsertJob {
                     false,
                     Some(created_blob_payloads),
                     None,
+                    pending_data_uploads,
                 )
                 .await?;
 
@@ -634,6 +643,7 @@ impl MergeInsertJob {
                                 &new_fragments,
                                 &created_blob_payloads,
                                 &mut tasks,
+                                pending_data_uploads.as_ref(),
                             )
                             .await;
                             return Err(e);
@@ -660,6 +670,7 @@ impl MergeInsertJob {
                             &new_fragments,
                             &created_blob_payloads,
                             &mut tasks,
+                            pending_data_uploads.as_ref(),
                         )
                         .await;
                         return Err(Error::internal(format!(
@@ -699,6 +710,7 @@ impl MergeInsertJob {
                         write_version,
                         write_params.clone(),
                         created_blob_payloads.clone(),
+                        pending_data_uploads.clone(),
                     );
                     tasks.spawn(fut);
                 }
@@ -709,6 +721,7 @@ impl MergeInsertJob {
                         &new_fragments,
                         &created_blob_payloads,
                         &mut tasks,
+                        pending_data_uploads.as_ref(),
                     )
                     .await;
                     return Err(Error::internal(format!(
@@ -729,6 +742,7 @@ impl MergeInsertJob {
                         &new_fragments,
                         &created_blob_payloads,
                         &mut tasks,
+                        pending_data_uploads.as_ref(),
                     )
                     .await;
                     return Err(e);
@@ -866,6 +880,7 @@ mod tests {
             Arc::new(WriteParams::default()),
             false,
             BlobPayloadInventory::default(),
+            None,
         )
         .await
         .unwrap_err();

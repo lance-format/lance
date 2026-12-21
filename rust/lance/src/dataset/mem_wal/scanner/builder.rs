@@ -512,8 +512,8 @@ impl LsmScanner {
 
     /// Bound candidate fetches from sources shadowed by newer generations.
     /// A finite multiple may underfill the requested limit after stale hits are
-    /// removed. By default FTS limits live hits; vector search uses a multiple
-    /// of 1.0. Values below 1.0 are rejected when the plan is created.
+    /// removed. By default searches refill live hits when stale candidates
+    /// exhaust a source's budget. Values below 1.0 are rejected when planning.
     pub fn with_overfetch_factor(mut self, factor: f64) -> Self {
         self.overfetch_factor = Some(factor);
         self
@@ -768,7 +768,6 @@ impl LsmScanner {
         // rows after `apply_limit_offset` skips the first `offset` (mirrors the
         // FTS arm, which folds `offset` into its `k`).
         let per_source_k = nearest.k.saturating_add(self.offset.unwrap_or(0));
-        let overfetch_factor = self.overfetch_factor.unwrap_or(1.0);
         let plan = planner
             .plan_search_with_probe_bounds(
                 &query_fsl,
@@ -776,7 +775,7 @@ impl LsmScanner {
                 nearest.probe_bounds,
                 self.projection.as_deref(),
                 false,
-                overfetch_factor,
+                self.overfetch_factor,
             )
             .await?;
         Ok(self.apply_limit_offset(plan))

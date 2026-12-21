@@ -212,7 +212,8 @@ impl<'a> CommitBuilder<'a> {
         }
     }
 
-    pub(crate) fn with_pending_data_uploads(
+    #[doc(hidden)]
+    pub fn with_pending_data_uploads(
         mut self,
         pending: Option<lance_io::object_writer::PendingSinglePutCollector>,
     ) -> Self {
@@ -825,6 +826,9 @@ impl<'a> CommitBuilder<'a> {
         if let Some(t) = timeout
             && t.is_zero()
         {
+            if let Some(pending) = &self.pending_data_uploads {
+                let _ = pending.wait_all().await;
+            }
             if self.append_idempotency_property.is_none()
                 && let Some(artifacts) = self.artifacts.take()
                 && let Some((store, base)) = self.resolve_early_cleanup_target().await
@@ -902,6 +906,7 @@ impl<'a> CommitBuilder<'a> {
         } else {
             None
         };
+        let pending_for_cleanup = self.pending_data_uploads.clone();
         let mut resolved_target: Option<(Arc<ObjectStore>, Path)> = None;
         let result = self
             .execute_attempt(
@@ -917,6 +922,9 @@ impl<'a> CommitBuilder<'a> {
             && let Some(artifacts) = artifacts
             && let Some((store, base)) = resolved_target.or(early_target)
         {
+            if let Some(pending) = &pending_for_cleanup {
+                let _ = pending.wait_all().await;
+            }
             artifacts.reclaim(store.as_ref(), &base).await;
         }
         result
@@ -1211,6 +1219,9 @@ impl<'a> CommitBuilder<'a> {
                         "detached commits cannot be used with v1 manifest paths".into(),
                     ));
                 }
+                if let Some(pending) = &self.pending_data_uploads {
+                    pending.wait_all().await?;
+                }
                 let mut options = CommitTransactionOptions::new(
                     &manifest_config,
                     &self.commit_config,
@@ -1260,6 +1271,9 @@ impl<'a> CommitBuilder<'a> {
                 "detached commits cannot currently be used to create new datasets".into(),
             ));
         } else {
+            if let Some(pending) = &self.pending_data_uploads {
+                pending.wait_all().await?;
+            }
             commit_new_dataset_with_publication(
                 object_store.as_ref(),
                 source_store.as_deref(),

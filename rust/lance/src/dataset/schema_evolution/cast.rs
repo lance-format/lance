@@ -4,7 +4,10 @@
 use arrow::compute::{CastOptions, can_cast_types};
 use arrow_array::cast::AsArray;
 use arrow_array::types::Float64Type;
-use arrow_array::{Array, ArrayRef, BooleanArray, GenericListArray, OffsetSizeTrait, StructArray};
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, FixedSizeListArray, GenericListArray, OffsetSizeTrait,
+    StructArray,
+};
 use arrow_buffer::BooleanBufferBuilder;
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_cast::{cast, cast_with_options};
@@ -51,6 +54,20 @@ fn cast_projected_column(column: &ArrayRef, to_type: &DataType) -> Result<ArrayR
         }
         (DataType::LargeList(_), DataType::LargeList(item)) => {
             return cast_projected_list::<i64>(column, item);
+        }
+        (DataType::FixedSizeList(_, from_size), DataType::FixedSizeList(item, size))
+            if from_size == size =>
+        {
+            let source = column.as_fixed_size_list();
+            return Ok(std::sync::Arc::new(
+                FixedSizeListArray::try_new_with_length(
+                    item.clone(),
+                    *size,
+                    cast_projected_column(source.values(), item.data_type())?,
+                    source.nulls().cloned(),
+                    source.len(),
+                )?,
+            ));
         }
         _ => return Ok(cast_with_options(column, to_type, &STRICT)?),
     };

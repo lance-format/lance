@@ -1021,3 +1021,349 @@ async fn overlap_input_stream_unrelated_write_is_not_captured() {
         .unwrap();
     assert_eq!(committed_a.version_id(), 2);
 }
+
+#[derive(Debug)]
+struct FailDataPutStore {
+    inner: Arc<dyn object_store::ObjectStore>,
+}
+
+impl Display for FailDataPutStore {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FailDataPutStore({})", self.inner)
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for FailDataPutStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        if location.as_ref().contains("/data/") && location.as_ref().ends_with(".lance") {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            return Err(object_store::Error::Generic {
+                store: "FailDataPutStore",
+                source: "injected detached/create data upload failure".into(),
+            });
+        }
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[Range<u64>],
+    ) -> object_store::Result<Vec<Bytes>> {
+        self.inner.get_ranges(location, ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+#[derive(Debug)]
+struct FailDataPutWrapper;
+
+impl WrappingObjectStore for FailDataPutWrapper {
+    fn wrap(
+        &self,
+        _store_prefix: &str,
+        original: Arc<dyn object_store::ObjectStore>,
+    ) -> Arc<dyn object_store::ObjectStore> {
+        Arc::new(FailDataPutStore { inner: original })
+    }
+
+    fn wrap_paginated(
+        &self,
+        _store_prefix: &str,
+        _original: Arc<dyn object_store::list::PaginatedListStore>,
+    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+        None
+    }
+}
+
+#[tokio::test]
+async fn overlap_commit_builder_detached_and_create_enforce_pending_uploads() {
+    use futures::TryStreamExt;
+    use lance_io::object_writer::{ObjectWriter, PendingSinglePutCollector};
+    use tokio::io::AsyncWriteExt;
+
+    let session = Arc::new(TableSession::default());
+    let fail_store_params = ObjectStoreParams {
+        object_store_wrapper: Some(Arc::new(FailDataPutWrapper)),
+        ..Default::default()
+    };
+
+    // 1. New-dataset commit path (`CommitDestination::Uri`) must await pending uploads before publishing.
+    let create_uri = format!(
+        "memory://overlap_create_barrier_{}",
+        uuid::Uuid::new_v4().simple()
+    );
+    let (fail_store, create_base) =
+        ObjectStore::from_uri_and_params(session.store_registry(), &create_uri, &fail_store_params)
+            .await
+            .unwrap();
+    let collector = PendingSinglePutCollector::new();
+    let mut writer = ObjectWriter::new(
+        &fail_store,
+        &create_base.clone().join("data").join("test.lance"),
+    )
+    .await
+    .unwrap()
+    .with_pending_single_put_collector(collector.clone());
+    writer.write_all(b"payload").await.unwrap();
+    writer.shutdown().await.unwrap();
+
+    let batch = row_batch(1);
+    let schema = lance_core::datatypes::Schema::try_from(batch.schema().as_ref()).unwrap();
+    let create_txn = Transaction::new(
+        0,
+        Operation::Overwrite {
+            fragments: Vec::new(),
+            schema,
+            config_upsert_values: None,
+            initial_bases: None,
+        },
+        None,
+    );
+    let err = CommitBuilder::new(create_uri.as_str())
+        .with_store_params(fail_store_params.clone())
+        .with_session(session.clone())
+        .with_pending_data_uploads(Some(collector))
+        .execute(create_txn)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("injected detached/create data upload failure"),
+        "unexpected error: {err}"
+    );
+    let versions_prefix = create_base.clone().join("_versions");
+    let entries: Vec<ObjectMeta> = fail_store
+        .inner
+        .list(Some(&versions_prefix))
+        .try_collect()
+        .await
+        .unwrap();
+    assert!(
+        entries.is_empty(),
+        "new-dataset commit leaked manifests despite failed pending upload: {entries:?}"
+    );
+
+    // 2. Detached V2 commit path must also await pending uploads before publishing.
+    let detached_uri = format!(
+        "memory://overlap_detached_barrier_{}",
+        uuid::Uuid::new_v4().simple()
+    );
+    let table = InsertBuilder::new(detached_uri.as_str())
+        .with_params(&WriteParams {
+            mode: WriteMode::Create,
+            enable_v2_manifest_paths: true,
+            session: Some(session.clone()),
+            ..Default::default()
+        })
+        .execute(vec![row_batch(0)])
+        .await
+        .unwrap();
+    let table_store = table.object_store(None).await.unwrap();
+    let detached_versions = table.refs.base().clone().join("_versions");
+    let mut pre_entries: Vec<Path> = table_store
+        .inner
+        .list(Some(&detached_versions))
+        .try_collect::<Vec<ObjectMeta>>()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.location)
+        .collect();
+    pre_entries.sort();
+
+    let (detached_fail_store, detached_base) = ObjectStore::from_uri_and_params(
+        session.store_registry(),
+        &detached_uri,
+        &fail_store_params,
+    )
+    .await
+    .unwrap();
+    let collector = PendingSinglePutCollector::new();
+    let mut writer = ObjectWriter::new(
+        &detached_fail_store,
+        &detached_base.clone().join("data").join("detached.lance"),
+    )
+    .await
+    .unwrap()
+    .with_pending_single_put_collector(collector.clone());
+    writer.write_all(b"payload").await.unwrap();
+    writer.shutdown().await.unwrap();
+
+    let detached_txn = Transaction::new(
+        table.version_id(),
+        Operation::Append {
+            fragments: Vec::new(),
+        },
+        None,
+    );
+    let err = CommitBuilder::new(Arc::new(table))
+        .with_detached(true)
+        .with_pending_data_uploads(Some(collector))
+        .execute(detached_txn)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("injected detached/create data upload failure"),
+        "unexpected error: {err}"
+    );
+    let mut post_entries: Vec<Path> = table_store
+        .inner
+        .list(Some(&detached_versions))
+        .try_collect::<Vec<ObjectMeta>>()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.location)
+        .collect();
+    post_entries.sort();
+    assert_eq!(
+        post_entries, pre_entries,
+        "detached commit published or leaked manifests despite failed pending upload"
+    );
+}
+
+#[derive(Debug)]
+struct FailingCompleteProgress;
+
+#[async_trait::async_trait]
+impl lance_table_runtime::write::progress::WriteFragmentProgress for FailingCompleteProgress {
+    async fn begin(&self, _fragment: &lance_table::format::Fragment) -> lance_core::Result<()> {
+        Ok(())
+    }
+
+    async fn complete(&self, _fragment: &lance_table::format::Fragment) -> lance_core::Result<()> {
+        Err(Error::internal("injected progress complete failure"))
+    }
+}
+
+#[tokio::test]
+async fn overlap_write_fragments_drains_pending_put_before_cleanup_on_progress_error() {
+    use futures::TryStreamExt;
+
+    let session = Arc::new(TableSession::default());
+    let wrapper = Arc::new(DelayWrapper {
+        put_delay: Duration::from_millis(50),
+        list_delay: Duration::ZERO,
+        copy_delay: Duration::ZERO,
+    });
+    let store_params = ObjectStoreParams {
+        object_store_wrapper: Some(wrapper),
+        ..Default::default()
+    };
+    let uri = format!(
+        "memory://overlap_progress_cleanup_{}",
+        uuid::Uuid::new_v4().simple()
+    );
+    let table = InsertBuilder::new(uri.as_str())
+        .with_params(&WriteParams {
+            mode: WriteMode::Create,
+            store_params: Some(store_params),
+            session: Some(session),
+            ..Default::default()
+        })
+        .execute(vec![row_batch(1)])
+        .await
+        .unwrap();
+
+    let store = table.object_store(None).await.unwrap();
+    let data_prefix = table.refs.base().clone().join("data");
+    let mut pre_data_files: Vec<Path> = store
+        .inner
+        .list(Some(&data_prefix))
+        .try_collect::<Vec<ObjectMeta>>()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.location)
+        .collect();
+    pre_data_files.sort();
+    assert_eq!(pre_data_files.len(), 1);
+
+    let err = InsertBuilder::new(Arc::new(table))
+        .with_params(&WriteParams {
+            mode: WriteMode::Append,
+            overlap_data_manifest_write: true,
+            progress: Arc::new(FailingCompleteProgress),
+            ..Default::default()
+        })
+        .execute(vec![row_batch(2)])
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("injected progress complete failure"),
+        "unexpected error: {err}"
+    );
+
+    // Wait longer than `put_delay` to ensure no deferred upload lands after cleanup.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let mut post_data_files: Vec<Path> = store
+        .inner
+        .list(Some(&data_prefix))
+        .try_collect::<Vec<ObjectMeta>>()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.location)
+        .collect();
+    post_data_files.sort();
+    assert_eq!(
+        post_data_files, pre_data_files,
+        "deferred single-PUT upload left an orphaned data file after progress.complete failure"
+    );
+}

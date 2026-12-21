@@ -335,6 +335,9 @@ pub struct MergeInsertPlanner {
     /// The job's write parameters for the data files the planned node writes.
     /// They live on the planner because the logical node must stay comparable.
     pub(crate) write_params: Arc<WriteParams>,
+    /// Optional collector for deferred single-PUT uploads on eligible
+    /// committed merge-insert attempts.
+    pub(crate) pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
 }
 
 impl MergeInsertPlanner {
@@ -400,7 +403,8 @@ impl ExtensionPlanner for MergeInsertPlanner {
                         write_node.spill_session_context.clone(),
                         write_node.spill_execution_options.clone(),
                         self.write_params.clone(),
-                    )?;
+                    )?
+                    .with_pending_data_uploads(self.pending_data_uploads.clone());
                     match update_if_deferred {
                         true => Arc::new(exec.with_update_if_deferred()),
                         false => Arc::new(exec),
@@ -413,7 +417,8 @@ impl ExtensionPlanner for MergeInsertPlanner {
                         write_node.source_skipped_duplicates.clone(),
                         write_node.source_blob_columns.clone(),
                         self.write_params.clone(),
-                    )?;
+                    )?
+                    .with_pending_data_uploads(self.pending_data_uploads.clone());
                     match update_if_deferred {
                         true => Arc::new(exec.with_update_if_deferred()),
                         false => Arc::new(exec),

@@ -24,6 +24,25 @@ class IndexConfig:
     index_type: str
     config: str
 
+class PartitionArtifactBuilder:
+    def __init__(
+        self,
+        uri: str,
+        num_partitions: int,
+        pq_code_width: int,
+        *,
+        storage_options: Optional[dict[str, str]] = None,
+        flush_workers: Optional[int] = None,
+        grouped_partitions: bool = False,
+    ) -> None: ...
+    def append_batch(self, batch: pa.RecordBatch) -> None: ...
+    def finish(
+        self, metadata_file: str, total_loss: Optional[float] = None
+    ) -> list[str]: ...
+    def close(self) -> None: ...
+    def __enter__(self) -> "PartitionArtifactBuilder": ...
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None: ...
+
 class IndexSegment:
     uuid: str
     fragment_ids: Bitmap

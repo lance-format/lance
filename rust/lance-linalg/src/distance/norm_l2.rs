@@ -527,7 +527,7 @@ mod x86 {
 /// Pure-Rust aarch64 little-endian NEON L2 norm kernel for `f16` (no
 /// `fp16kernels` C FFI or unstable `stdarch_neon_f16` required).
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-mod arm {
+pub(super) mod arm {
     use std::arch::aarch64::*;
 
     use half::f16;
@@ -540,7 +540,7 @@ mod arm {
     /// Host must support NEON and `ptr` must be valid for 4 readable `f16` values.
     #[target_feature(enable = "neon")]
     #[inline]
-    unsafe fn load_f16x4(ptr: *const f16) -> float32x4_t {
+    pub(in crate::distance) unsafe fn load_f16x4(ptr: *const f16) -> float32x4_t {
         // SAFETY: Caller guarantees `ptr` is valid for 4 `f16` values (8 bytes).
         let raw = unsafe { vld1_u16(ptr.cast()) };
         let out: float32x4_t;
@@ -565,7 +565,7 @@ mod arm {
     /// Host must support NEON and `ptr` must be valid for 8 readable `f16` values.
     #[target_feature(enable = "neon")]
     #[inline]
-    pub(super) unsafe fn load_f16x8(ptr: *const f16) -> (float32x4_t, float32x4_t) {
+    pub(in crate::distance) unsafe fn load_f16x8(ptr: *const f16) -> (float32x4_t, float32x4_t) {
         // SAFETY: Caller guarantees `ptr` is valid for 8 `f16` values (16 bytes).
         let raw = unsafe { vld1q_u16(ptr.cast()) };
         let (lo, hi): (float32x4_t, float32x4_t);

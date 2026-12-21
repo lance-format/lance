@@ -2077,7 +2077,7 @@ impl FilteredReadOptions {
         Ok(self)
     }
 
-    fn selected_fragments(&self, dataset: &Dataset) -> Arc<Vec<Fragment>> {
+    pub(crate) fn selected_fragments(&self, dataset: &Dataset) -> Arc<Vec<Fragment>> {
         let fragments = self
             .fragments
             .clone()

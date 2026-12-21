@@ -1,21 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow::datatypes::UInt64Type;
 use arrow_array::cast::AsArray;
 use arrow_schema::DataType;
 use datafusion::execution::TaskContext;
-use futures::{FutureExt, TryStreamExt, future::BoxFuture};
+use futures::{FutureExt, StreamExt, TryStreamExt, future::BoxFuture, stream};
 use lance_arrow::iter_str_array;
 use lance_core::ROW_ID;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tokio::spawn_cpu;
 use lance_datafusion::exec::execute_plan_with_context;
-use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::scalar::inverted::DocumentGranularity;
+use lance_index::scalar::inverted::InvertedIndex;
 use lance_index::scalar::inverted::document_tokenizer::{DocType, LanceTokenizer};
 use lance_index::scalar::inverted::query::{
     FtsQuery, MatchQuery, Operator, try_collect_query_tokens,
@@ -25,10 +25,13 @@ use lance_table::format::IndexMetadata;
 use roaring::RoaringBitmap;
 
 use super::{MetadataExecutionError, Scanner, TotalHits, TrackTotalHits};
+use crate::dataset::Dataset;
+use crate::dataset::index::IndexReadSchedulers;
 use crate::index::frag_reuse::resolve_query_segment_coverages;
-use crate::index::prefilter::DatasetPreFilter;
+use crate::index::loading::load_all_indices;
 use crate::index::scalar::inverted::{load_fts_tokenizer_params, load_segment_details};
-use crate::io::exec::fts::{default_text_tokenizer, segments::open_fts_segments_without_coverage};
+use crate::index::scalar::open_scalar_index_for_pruning;
+use crate::io::exec::fts::default_text_tokenizer;
 use crate::{Error, Result};
 use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
 
@@ -188,93 +191,160 @@ impl Scanner {
                 eligible -= &(&seen & covered);
                 seen |= covered;
             }
+            let work: Vec<(&IndexMetadata, RoaringBitmap)> = segments
+                .iter()
+                .zip(coverages)
+                .filter_map(|(segment, covered)| {
+                    let owned = &covered & &eligible;
+                    (!owned.is_empty()).then_some((segment, owned))
+                })
+                .collect();
             let mut count = 0u64;
-            for (segment, covered) in segments.iter().zip(coverages) {
-                let owned = &covered & &eligible;
-                if owned.is_empty() {
-                    continue;
-                }
-                let indices = open_fts_segments_without_coverage(
-                    &self.dataset,
-                    column,
-                    std::slice::from_ref(segment),
-                    &NoOpMetricsCollector,
-                )
-                .await?;
-                let index = &indices[0];
-                if index.is_legacy() || !index.deleted_fragments().is_disjoint(&owned) {
-                    continue;
-                }
+            if !work.is_empty() {
+                let work_segments: Vec<&IndexMetadata> =
+                    work.iter().map(|(segment, _)| *segment).collect();
+                let cap_concurrency = self.fts_count_concurrency(&work_segments).await;
+                let primary_io = self
+                    .dataset
+                    .table_state
+                    .object_store
+                    .io_parallelism()
+                    .max(1);
+                let stored = load_all_indices(&self.dataset).await?;
+                let stored_ref = stored.as_slice();
+                let schedulers = IndexReadSchedulers::default();
+                let schedulers_ref = &schedulers;
+                let wave_size = match mode {
+                    TrackTotalHits::UpTo(_) => cap_concurrency,
+                    _ => cap_concurrency.saturating_mul(4).max(cap_concurrency),
+                };
 
-                if matches!(mode, TrackTotalHits::UpTo(_))
-                    && self.filter.is_none()
-                    && index.certifies_term_rows(terms, cap - count, |lo, hi| {
-                        let lo = RowAddress::new_from_u64(lo);
-                        let hi = RowAddress::new_from_u64(hi);
-                        let id = lo.fragment_id();
-                        if id != hi.fragment_id() || !owned.contains(id) {
-                            return None;
+                for wave in work.chunks(wave_size) {
+                    // Stage 1: bounded concurrent segment opens sharing one ScanScheduler per store.
+                    let mut opened = Vec::with_capacity(wave.len());
+                    let mut deferred_open_err = None;
+                    let mut open_stream = stream::iter(0..wave.len())
+                        .map(|idx| async move {
+                            let (segment, _) = &wave[idx];
+                            let index = self
+                                .open_fts_segment_shared(
+                                    column,
+                                    segment,
+                                    stored_ref,
+                                    schedulers_ref,
+                                )
+                                .await?;
+                            Ok::<_, Error>((index, idx))
+                        })
+                        .buffered(cap_concurrency);
+                    while let Some(item) = open_stream.next().await {
+                        match item {
+                            Ok(entry) => opened.push(entry),
+                            Err(err) => {
+                                deferred_open_err = Some(err);
+                                break;
+                            }
                         }
-                        let fragment = self.dataset.find_fragment(u64::from(id))?;
-                        if hi.row_offset() as usize >= fragment.physical_rows? {
-                            return None;
-                        }
-                        match &fragment.deletion_file {
-                            None => Some(0),
-                            Some(file) => file.num_deleted_rows.map(|n| n as u64),
-                        }
-                    })
-                {
-                    return Ok(cap);
-                }
-                let mask = if self.filter.is_none() {
-                    match DatasetPreFilter::create_restricted_deletion_mask(
-                        self.dataset.clone(),
-                        owned.clone(),
-                        // This arm only runs without stable row ids, where a
-                        // row id and a row address are the same number.
-                        /*address_domain=*/
-                        false,
-                    ) {
-                        Some(mask) => mask.await?,
-                        None => Arc::new(RowAddrMask::default()),
                     }
-                } else {
-                    let mut predicate = self.clone();
-                    predicate.with_fragments(
-                        targets
-                            .iter()
-                            .filter(|f| owned.contains(f.id as u32))
-                            .cloned()
-                            .collect(),
-                    );
-                    predicate.empty_project()?.with_row_id();
-                    let plan = predicate.create_plan().await?;
-                    let mut stream = execute_plan_with_context(
-                        plan,
-                        predicate.execution_options(),
-                        context.clone(),
-                    )?;
-                    let mut allowed = RowAddrTreeMap::new();
-                    while let Some(batch) = stream.try_next().await? {
-                        let rows = batch
-                            .column_by_name(ROW_ID)
-                            .ok_or_else(|| Error::internal("missing lexical prefilter row IDs"))?;
-                        allowed.extend(rows.as_primitive::<UInt64Type>().values().iter().copied());
+                    drop(open_stream);
+
+                    // Stage 2: in-memory filter and early certification in segment order.
+                    let mut surviving = Vec::with_capacity(opened.len());
+                    for (index, idx) in opened {
+                        let owned = &wave[idx].1;
+                        if index.is_legacy() || !index.deleted_fragments().is_disjoint(owned) {
+                            continue;
+                        }
+                        if matches!(mode, TrackTotalHits::UpTo(_))
+                            && self.filter.is_none()
+                            && index.certifies_term_rows(terms, cap - count, |lo, hi| {
+                                let lo = RowAddress::new_from_u64(lo);
+                                let hi = RowAddress::new_from_u64(hi);
+                                let id = lo.fragment_id();
+                                if id != hi.fragment_id() || !owned.contains(id) {
+                                    return None;
+                                }
+                                let fragment = self.dataset.find_fragment(u64::from(id))?;
+                                if hi.row_offset() as usize >= fragment.physical_rows? {
+                                    return None;
+                                }
+                                match &fragment.deletion_file {
+                                    None => Some(0),
+                                    Some(file) => file.num_deleted_rows.map(|n| n as u64),
+                                }
+                            })
+                        {
+                            return Ok(cap);
+                        }
+                        surviving.push((index, idx));
                     }
-                    Arc::new(RowAddrMask::from_allowed(allowed))
-                };
-                let Some(segment_count) = index
-                    .try_count_term_rows(terms, mask.as_ref(), cap - count)
-                    .await?
-                else {
-                    continue;
-                };
-                count += segment_count;
-                if count == cap {
-                    return Ok(count);
+
+                    if !surviving.is_empty() {
+                        // Stage 3: build masks in a phase disjoint from ScanScheduler reads.
+                        let masks = if self.filter.is_none() {
+                            let owned_refs: Vec<&RoaringBitmap> =
+                                surviving.iter().map(|(_, idx)| &wave[*idx].1).collect();
+                            build_wave_unfiltered_masks(&self.dataset, &owned_refs, primary_io)
+                                .await?
+                        } else {
+                            let mut masks = Vec::with_capacity(surviving.len());
+                            for (_, idx) in &surviving {
+                                let owned = &wave[*idx].1;
+                                let mut predicate = self.clone();
+                                predicate.with_fragments(
+                                    targets
+                                        .iter()
+                                        .filter(|f| owned.contains(f.id as u32))
+                                        .cloned()
+                                        .collect(),
+                                );
+                                predicate.empty_project()?.with_row_id();
+                                let plan = predicate.create_plan().await?;
+                                let mut stream = execute_plan_with_context(
+                                    plan,
+                                    predicate.execution_options(),
+                                    context.clone(),
+                                )?;
+                                let mut allowed = RowAddrTreeMap::new();
+                                while let Some(batch) = stream.try_next().await? {
+                                    let rows = batch.column_by_name(ROW_ID).ok_or_else(|| {
+                                        Error::internal("missing lexical prefilter row IDs")
+                                    })?;
+                                    allowed.extend(
+                                        rows.as_primitive::<UInt64Type>().values().iter().copied(),
+                                    );
+                                }
+                                masks.push(Arc::new(RowAddrMask::from_allowed(allowed)));
+                            }
+                            masks
+                        };
+
+                        // Stage 4: bounded concurrent term counting using the shared schedulers.
+                        let remaining = cap - count;
+                        let mut count_stream = stream::iter(surviving.into_iter().zip(masks))
+                            .map(|((index, idx), mask)| async move {
+                                let segment_count = index
+                                    .try_count_term_rows(terms, mask.as_ref(), remaining)
+                                    .await?;
+                                Ok::<_, Error>((idx, segment_count))
+                            })
+                            .buffered(cap_concurrency);
+                        while let Some(item) = count_stream.next().await {
+                            let (idx, Some(segment_count)) = item? else {
+                                continue;
+                            };
+                            count = count.saturating_add(segment_count).min(cap);
+                            if count == cap {
+                                return Ok(cap);
+                            }
+                            residual -= &wave[idx].1;
+                        }
+                    }
+
+                    if let Some(err) = deferred_open_err {
+                        return Err(err);
+                    }
                 }
-                residual -= &owned;
             }
             if residual.is_empty() {
                 return Ok(count);
@@ -294,6 +364,53 @@ impl Scanner {
 
         self.count_flat_terms(column, terms, &mut tokenizer, &residual, cap, context)
             .await
+    }
+
+    async fn fts_count_concurrency(&self, segments: &[&IndexMetadata]) -> usize {
+        if segments.len() <= 1 {
+            return 1;
+        }
+        let mut cap = self
+            .dataset
+            .table_state
+            .object_store
+            .io_parallelism()
+            .max(1);
+        let mut seen_base_ids = HashSet::new();
+        for segment in segments {
+            if !seen_base_ids.insert(segment.base_id) {
+                continue;
+            }
+            let Ok(store) = self.dataset.object_store_for_index(segment).await else {
+                // Defer the base-store resolution error until Stage 1 reaches this segment.
+                return 1;
+            };
+            cap = cap.min(store.io_parallelism().max(1));
+        }
+        cap.min(segments.len()).max(1)
+    }
+
+    async fn open_fts_segment_shared(
+        &self,
+        column: &str,
+        segment: &IndexMetadata,
+        stored: &[IndexMetadata],
+        schedulers: &IndexReadSchedulers,
+    ) -> Result<Arc<InvertedIndex>> {
+        let index =
+            open_scalar_index_for_pruning(&self.dataset, column, segment, stored, Some(schedulers))
+                .await?;
+        let inverted = index
+            .as_any()
+            .downcast_ref::<InvertedIndex>()
+            .cloned()
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "Index for column {} and segment {} is not an inverted index",
+                    column, segment.uuid
+                ))
+            })?;
+        Ok(Arc::new(inverted))
     }
 
     async fn count_flat_terms(
@@ -356,6 +473,72 @@ impl Scanner {
 }
 
 const TEXT_WORK_BYTES: usize = 64 * 1024;
+
+async fn build_wave_unfiltered_masks(
+    dataset: &Dataset,
+    wave_owned: &[&RoaringBitmap],
+    primary_io_parallelism: usize,
+) -> Result<Vec<Arc<RowAddrMask>>> {
+    let trust_physical_rows = dataset.manifest.writer_version.is_some();
+    let mut needs_io = BTreeSet::new();
+    for owned in wave_owned {
+        for frag_id in owned.iter() {
+            let Some(fragment) = dataset.find_fragment(u64::from(frag_id)) else {
+                continue;
+            };
+            if fragment.deletion_file.is_some()
+                || !trust_physical_rows
+                || fragment.physical_rows.is_none()
+            {
+                needs_io.insert(frag_id);
+            }
+        }
+    }
+    let fragments_needing_io: Vec<_> = needs_io
+        .into_iter()
+        .filter_map(|frag_id| dataset.get_fragment(frag_id as usize))
+        .collect();
+    let fetched: HashMap<u32, RoaringBitmap> = if fragments_needing_io.is_empty() {
+        HashMap::new()
+    } else {
+        stream::iter(fragments_needing_io)
+            .map(|fragment| async move {
+                let frag_id = fragment.id() as u32;
+                let num_rows = fragment.physical_rows().await?;
+                let mut live_rows = RoaringBitmap::new();
+                live_rows.insert_range(0..num_rows as u32);
+                if let Some(deletions) = fragment.get_deletion_vector().await? {
+                    live_rows -= &RoaringBitmap::from(deletions.as_ref());
+                }
+                Ok::<_, Error>((frag_id, live_rows))
+            })
+            .buffered(primary_io_parallelism)
+            .try_collect()
+            .await?
+    };
+
+    let mut masks = Vec::with_capacity(wave_owned.len());
+    for owned in wave_owned {
+        let mut allowed = RowAddrTreeMap::new();
+        for frag_id in owned.iter() {
+            let Some(fragment) = dataset.find_fragment(u64::from(frag_id)) else {
+                continue;
+            };
+            if let Some(live_rows) = fetched.get(&frag_id) {
+                allowed.insert_bitmap(frag_id, live_rows.clone());
+            } else if let Some(num_rows) = trust_physical_rows
+                .then_some(fragment.physical_rows)
+                .flatten()
+            {
+                let mut live_rows = RoaringBitmap::new();
+                live_rows.insert_range(0..num_rows as u32);
+                allowed.insert_bitmap(frag_id, live_rows);
+            }
+        }
+        masks.push(Arc::new(RowAddrMask::from_allowed(allowed)));
+    }
+    Ok(masks)
+}
 
 fn matches_terms(
     tokenizer: &mut dyn LanceTokenizer,
