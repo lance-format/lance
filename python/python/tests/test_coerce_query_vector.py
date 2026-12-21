@@ -526,7 +526,20 @@ def int8_dataset(tmp_path):
             }
         ),
         tmp_path / "int8_vectors",
+        max_rows_per_file=2,
     )
+
+
+@pytest.mark.parametrize("contiguous", [False, True], ids=["strided", "contiguous"])
+def test_int8_batch_owns_values(contiguous):
+    matrix = np.array([[-128, 0, 127], [3, 0, -2]], dtype=np.int8)[::-1, ::2]
+    if contiguous:
+        matrix = np.ascontiguousarray(matrix)
+    query, dim = _coerce_query_vector(matrix, target_element_type=pa.int8())
+    matrix[:] = 0
+
+    assert dim == 2
+    assert query.equals(pa.array([[3, -2], [-128, 127]], type=pa.list_(pa.int8())))
 
 
 @pytest.mark.parametrize(
@@ -535,8 +548,14 @@ def int8_dataset(tmp_path):
         pa.array([[3, -2], [-5, 4]], type=pa.list_(pa.int64())),
         pa.array([[3, -2], [-5, 4]], type=pa.list_(pa.int64(), 2)),
         np.array([[3, -2], [-5, 4]], dtype=np.float32),
+        np.array([[3, -2], [-5, 4]], dtype=np.int8),
     ],
-    ids=["arrow_list_int64", "arrow_fixed_size_list_int64", "numpy_float32_matrix"],
+    ids=[
+        "arrow_list_int64",
+        "arrow_fixed_size_list_int64",
+        "numpy_float32_matrix",
+        "numpy_int8_matrix",
+    ],
 )
 def test_batch_nearest_on_int8_vectors(int8_dataset, queries):
     batch = int8_dataset.to_table(

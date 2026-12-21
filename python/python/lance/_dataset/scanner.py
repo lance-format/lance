@@ -571,15 +571,19 @@ def _coerce_query_vector(
             and type(query) is np.ndarray
             and query.ndim == 2
             and (
-                query.dtype in (np.float16, np.float32)
+                query.dtype == np.int8
+                if is_int8_target
+                else query.dtype in (np.float16, np.float32)
                 or (query.dtype == np.float64 and query.flags.c_contiguous)
             )
-            and not is_int8_target
             and dim > 0
             # The Arrow cast advances its int32 offset once past the last row.
             and query.size + dim <= np.iinfo(np.int32).max
         ):
-            if query.dtype == np.float64 and not is_float64_target:
+            if is_int8_target:
+                # Already exact. Flatten in row order and own the query data.
+                values = pa.array(query.flatten())
+            elif query.dtype == np.float64 and not is_float64_target:
                 # Narrow in Arrow like a single query. A NumPy cast can raise
                 # under strict error settings. Only flatten doubles without a copy.
                 values = pa.array(
@@ -593,7 +597,7 @@ def _coerce_query_vector(
                     query.astype(dtype, order="C").reshape(-1), from_pandas=True
                 )
             vectors = pa.FixedSizeListArray.from_arrays(values, dim)
-            return vectors.cast(pa.list_(query_float_type)), dim
+            return vectors.cast(pa.list_(values.type)), dim
         multivector_query = []
         for q in query:
             if len(q) != dim:
