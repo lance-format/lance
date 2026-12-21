@@ -2075,6 +2075,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_ifnull_on_large_unsigned_integers() {
+        let ids = UInt64Array::from(vec![
+            Some(1 << 24),
+            Some((1 << 24) + 1),
+            Some(u64::MAX >> 1),
+            None,
+        ]);
+        let batch = RecordBatch::try_from_iter([("id", Arc::new(ids) as ArrayRef)]).unwrap();
+        let dataset = InsertBuilder::new("memory://")
+            .execute(vec![batch])
+            .await
+            .unwrap();
+
+        let mut dataset = UpdateBuilder::new(Arc::new(dataset))
+            .set("id", "ifnull(id, 0)")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset
+            .as_ref()
+            .clone();
+        let batch = dataset.scan().try_into_batch().await.unwrap();
+        let expected = UInt64Array::from(vec![1 << 24, (1 << 24) + 1, u64::MAX >> 1, 0]);
+        assert_eq!(batch["id"].as_ref(), &expected);
+
+        dataset.delete("ifnull(id, 0) = 16777217").await.unwrap();
+        let batch = dataset.scan().try_into_batch().await.unwrap();
+        let expected = UInt64Array::from(vec![1 << 24, u64::MAX >> 1, 0]);
+        assert_eq!(batch["id"].as_ref(), &expected);
+    }
+
+    #[tokio::test]
     async fn test_update_validation() {
         let (dataset, _test_dir) = make_test_dataset(LanceFileVersion::Legacy, false).await;
 
