@@ -19,16 +19,16 @@ use lance_file::LanceEncodingsIo;
 use lance_file::reader::{FileReader, FileReaderOptions, ProjectedFileReader, ReaderProjection};
 use lance_file::{version::ConcreteFileVersion, versions};
 use lance_io::ReadBatchParams;
-use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::scheduler::{FileScheduler, ScanScheduler, SchedulerConfig};
 use lance_table::format::{
-    Fragment, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
+    DataFile, Fragment, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
     ROW_LAST_UPDATED_AT_VERSION_FIELD_ID, RowDatasetVersionSequence,
 };
 use lance_table::rowids::RowIdSequence;
 
 use crate::{
     Table,
-    fragment::{FileFragment, FragmentReadContext},
+    fragment::{FileFragment, FragReadConfig, FragmentReadContext},
 };
 
 use ordered::{MIN_ORDERED_ROWS, RowIdBuffer};
@@ -82,7 +82,7 @@ pub async fn read_spilled_row_ids_from_context(
     ctx: &FragmentReadContext,
     fragment: &Fragment,
 ) -> Result<RowIdSequence> {
-    read_spilled_column(ctx, fragment, ROW_ID_FIELD_ID)
+    read_spilled_column(ctx, fragment, ROW_ID_FIELD_ID, None)
         .boxed()
         .await
         .map(DecodedLineage::into_row_ids)
@@ -96,7 +96,9 @@ pub async fn read_spilled_versions_from_context(
     fragment: &Fragment,
     field_id: i32,
 ) -> Result<RowDatasetVersionSequence> {
-    let versions = read_spilled_column(ctx, fragment, field_id).boxed().await?;
+    let versions = read_spilled_column(ctx, fragment, field_id, None)
+        .boxed()
+        .await?;
     Ok(RowDatasetVersionSequence::from_versions(
         &versions.into_raw(),
     ))
@@ -117,20 +119,20 @@ pub async fn read_spilled_versions(
     read_spilled_versions_from_context(&table.read_context(), fragment, field_id).await
 }
 
-enum DecodedLineage {
+pub(super) enum DecodedLineage {
     Raw(Vec<u64>),
     RowIds(RowIdSequence),
 }
 
 impl DecodedLineage {
-    fn into_row_ids(self) -> RowIdSequence {
+    pub(super) fn into_row_ids(self) -> RowIdSequence {
         match self {
             Self::Raw(values) => RowIdSequence::from(values.as_slice()),
             Self::RowIds(sequence) => sequence,
         }
     }
 
-    fn into_raw(self) -> Vec<u64> {
+    pub(super) fn into_raw(self) -> Vec<u64> {
         match self {
             Self::Raw(values) => values,
             Self::RowIds(sequence) => sequence.iter().collect(),
@@ -138,18 +140,11 @@ impl DecodedLineage {
     }
 }
 
-/// Read the hidden `UInt64` column `field_id` of `fragment` in full: one
-/// value per physical row, from the one data file that carries the id.
-///
-/// Callers box this future: it drives the data file reader, and inlined
-/// into the row id index build (reached from `take`, and from there from index
-/// builds and `optimize_indices`) it makes those futures too deep for the trait
-/// solver to prove `Send`/`Sync` (E0275).
-async fn read_spilled_column(
+fn spilled_projection<'a>(
     ctx: &FragmentReadContext,
-    fragment: &Fragment,
+    fragment: &'a Fragment,
     field_id: i32,
-) -> Result<DecodedLineage> {
+) -> Result<(&'a DataFile, ReaderProjection)> {
     let data_file = fragment.row_lineage_file(field_id)?.ok_or_else(|| {
         Error::corrupt_file(
             ctx.storage().base.clone(),
@@ -192,15 +187,55 @@ async fn read_spilled_column(
         }),
         column_indices: vec![column_index],
     };
+    Ok((data_file, projection))
+}
 
+// An out-of-bounds physical index is file corruption. Validate it once the
+// physical column count is known so the error includes the file and field.
+fn validate_spilled_projection(
+    data_file: &DataFile,
+    projection: &ReaderProjection,
+    num_columns: usize,
+) -> Result<()> {
+    let column_index = projection.column_indices[0] as usize;
+    if column_index < num_columns {
+        return Ok(());
+    }
+    let field_id = projection.schema.fields[0].id;
+    Err(Error::corrupt_file_named(
+        &data_file.path,
+        format!(
+            "spilled row lineage column {field_id} is at column index {column_index}, \
+             but the file has only {num_columns} columns"
+        ),
+    ))
+}
+
+/// Read the hidden `UInt64` column `field_id` of `fragment` in full: one
+/// value per physical row, from the one data file that carries the id.
+///
+/// Callers box this future: it drives the data file reader, and inlined
+/// into the row id index build (reached from `take`, and from there from index
+/// builds and `optimize_indices`) it makes those futures too deep for the trait
+/// solver to prove `Send`/`Sync` (E0275).
+pub(super) async fn read_spilled_column(
+    ctx: &FragmentReadContext,
+    fragment: &Fragment,
+    field_id: i32,
+    scheduler: Option<Arc<ScanScheduler>>,
+) -> Result<DecodedLineage> {
+    let (data_file, projection) = spilled_projection(ctx, fragment, field_id)?;
+    let column_index = projection.column_indices[0];
     let (object_store, path) = ctx
         .storage()
         .resolve_data_file_location(data_file, ctx.base_paths())
         .await?;
-    let scheduler = ScanScheduler::new(
-        object_store.clone(),
-        SchedulerConfig::max_bandwidth(&object_store),
-    );
+    let scheduler = scheduler.unwrap_or_else(|| {
+        ScanScheduler::new(
+            object_store.clone(),
+            SchedulerConfig::max_bandwidth(&object_store),
+        )
+    });
     let file = scheduler
         .open_file(&path, &data_file.file_size_bytes)
         .await?;
@@ -212,22 +247,6 @@ async fn read_spilled_column(
     let io =
         Arc::new(LanceEncodingsIo::new(file.clone()).with_read_chunk_size(options.read_chunk_size));
     let file_version = data_file.file_version()?;
-    // An index past the file's columns means the data file entry and the file
-    // disagree. The reader would reject the projection as invalid input without
-    // naming the file, so it is checked here, once the column count is known.
-    let check_column_index = |num_columns: usize| {
-        if (column_index as usize) < num_columns {
-            Ok(())
-        } else {
-            Err(Error::corrupt_file_named(
-                &data_file.path,
-                format!(
-                    "spilled row lineage column {field_id} is at column index {column_index}, \
-                     but the file has only {num_columns} columns"
-                ),
-            ))
-        }
-    };
     if field_id == ROW_ID_FIELD_ID
         && file_version == ConcreteFileVersion::V2_2
         && object_store.scheme() == "s3"
@@ -239,7 +258,7 @@ async fn read_spilled_column(
         let metadata = Arc::new(
             FileReader::read_all_metadata(&file.with_metadata_read_size(metadata_size)?).await?,
         );
-        check_column_index(metadata.column_infos.len())?;
+        validate_spilled_projection(data_file, &projection, metadata.column_infos.len())?;
         let page_ranges = aligned_page_ranges(
             &metadata.column_infos[column_index as usize],
             metadata.num_rows,
@@ -293,50 +312,7 @@ async fn read_spilled_column(
         )
         .await;
     }
-    // A compaction output holds the lineage next to every user column, and
-    // decoding all their metadata to read one column would cost as much as
-    // opening the file for a scan. Past a few columns, only the one read here
-    // has its metadata fetched, by the same threshold the fragment reader uses.
-    let live_columns = data_file
-        .column_indices
-        .iter()
-        .filter(|column_index| **column_index >= 0)
-        .count();
-    let reader = versions::open_projected_reader(
-        file_version,
-        &projection,
-        projection.column_indices.len().saturating_mul(4) < live_columns,
-        || async {
-            let metadata_index = FileReader::read_metadata_index(&file).await?;
-            check_column_index(metadata_index.num_columns() as usize)?;
-            let reader = ProjectedFileReader::try_open_with_metadata_index(
-                io.clone(),
-                path.clone(),
-                Some(projection.clone()),
-                Arc::<DecoderPlugins>::default(),
-                Arc::new(metadata_index),
-                &cache,
-                options.clone(),
-            )
-            .await?;
-            Ok(Some(reader))
-        },
-        || async {
-            let metadata = FileReader::read_all_metadata(&file).await?;
-            check_column_index(metadata.column_infos.len())?;
-            ProjectedFileReader::try_open_with_file_metadata(
-                io.clone(),
-                path.clone(),
-                Some(projection.clone()),
-                Arc::<DecoderPlugins>::default(),
-                Arc::new(metadata),
-                &cache,
-                options.clone(),
-            )
-            .await
-        },
-    )
-    .await?;
+    let reader = open_spilled_projection(ctx, data_file, projection, file, options).await?;
 
     let batches = reader
         .read_tasks(
@@ -355,6 +331,101 @@ async fn read_spilled_column(
         &data_file.path,
         field_id,
         false,
+    )
+    .await
+}
+
+/// Open an independently projected lineage column for sparse reads.
+pub async fn open_spilled_column(
+    ctx: &FragmentReadContext,
+    fragment: &Fragment,
+    field_id: i32,
+    read_config: &FragReadConfig,
+) -> Result<ProjectedFileReader> {
+    let (data_file, projection) = spilled_projection(ctx, fragment, field_id)?;
+    let (object_store, path) = ctx
+        .storage()
+        .resolve_data_file_location(data_file, ctx.base_paths())
+        .await?;
+    let (scheduler, priority) = read_config.scheduler_for_file(data_file.base_id, &object_store);
+    let file_size = data_file.file_size_bytes.get().map(|value| value.get());
+    // The small-file reader caches the entire object, including other
+    // columns. A sparse replay should only fetch its projected ranges.
+    let range_reader = object_store.open_range_reader(&path, file_size).await?;
+    let file = scheduler
+        .open_reader(range_reader.into())
+        .with_priority(u64::from(priority))
+        .with_metadata_read_size(lance_file::reader::FOOTER_LEN)?
+        .without_prefetch();
+    let options = read_config
+        .file_reader_options
+        .clone()
+        .or_else(|| {
+            ctx.file_reader_options()
+                .map(|options| options.as_ref().clone())
+        })
+        .unwrap_or_default();
+    open_spilled_projection(ctx, data_file, projection, file, options).await
+}
+
+async fn open_spilled_projection(
+    ctx: &FragmentReadContext,
+    data_file: &DataFile,
+    projection: ReaderProjection,
+    file: FileScheduler,
+    options: FileReaderOptions,
+) -> Result<ProjectedFileReader> {
+    let path = file.reader().path().clone();
+    let cache = ctx.storage().metadata_cache.file_metadata_cache(&path);
+    let io =
+        Arc::new(LanceEncodingsIo::new(file.clone()).with_read_chunk_size(options.read_chunk_size));
+    let file_version = data_file.file_version()?;
+    // A compaction output holds the lineage next to every user column, and
+    // decoding all their metadata to read one column would cost as much as
+    // opening the file for a scan. Past a few columns, only the one read here
+    // has its metadata fetched, by the same threshold the fragment reader uses.
+    let live_columns = data_file
+        .column_indices
+        .iter()
+        .filter(|column_index| **column_index >= 0)
+        .count();
+    versions::open_projected_reader(
+        file_version,
+        &projection,
+        projection.column_indices.len().saturating_mul(4) < live_columns,
+        || async {
+            let metadata_index = FileReader::read_metadata_index(&file).await?;
+            validate_spilled_projection(
+                data_file,
+                &projection,
+                metadata_index.num_columns() as usize,
+            )?;
+            let reader = ProjectedFileReader::try_open_with_metadata_index(
+                io.clone(),
+                path.clone(),
+                Some(projection.clone()),
+                Arc::<DecoderPlugins>::default(),
+                Arc::new(metadata_index),
+                &cache,
+                options.clone(),
+            )
+            .await?;
+            Ok(Some(reader))
+        },
+        || async {
+            let metadata = FileReader::read_all_metadata(&file).await?;
+            validate_spilled_projection(data_file, &projection, metadata.column_infos.len())?;
+            ProjectedFileReader::try_open_with_file_metadata(
+                io.clone(),
+                path.clone(),
+                Some(projection.clone()),
+                Arc::<DecoderPlugins>::default(),
+                Arc::new(metadata),
+                &cache,
+                options.clone(),
+            )
+            .await
+        },
     )
     .await
 }

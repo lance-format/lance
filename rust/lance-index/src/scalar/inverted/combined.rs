@@ -40,7 +40,10 @@ use lance_select::RowAddrTreeMap;
 
 #[doc(hidden)]
 pub use admitted::{
-    AdmittedCombinedFields, combined_fields_score_window_admitted, prepare_combined_fields_admitted,
+    AdmittedCombinedFields, combined_fields_score_window_admitted,
+    combined_fields_score_window_admitted_with_residual,
+    combined_fields_score_windows_admitted_with_residual, prepare_combined_fields_admitted,
+    prepare_combined_fields_admitted_with_residual,
 };
 pub use flat::{
     collect_flat_combined_field_stats, flat_combined_fields_search_stream,
@@ -77,7 +80,8 @@ pub struct CombinedFieldColumn {
 /// Deduplicate the query tokens into the unique terms of the virtual field,
 /// preserving first-seen order. Duplicate terms collapse to one (mirrors the
 /// per-column `load_posting_lists` dedup), so each term is scored once.
-fn unique_terms(tokens: &Tokens) -> Vec<String> {
+#[doc(hidden)]
+pub fn unique_terms(tokens: &Tokens) -> Vec<String> {
     let mut terms = Vec::with_capacity(tokens.len());
     let mut seen = std::collections::HashSet::new();
     for token in tokens {

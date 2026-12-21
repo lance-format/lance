@@ -520,19 +520,19 @@ impl Drop for ErasedTask {
     }
 }
 
-/// Spawn a CPU intensive task
+/// Immediately dispatch a CPU-intensive task.
 ///
-/// This task will be put onto a thread pool dedicated for CPU-intensive work
-/// This keeps the tokio thread pool free so that we can always be ready to service
-/// cheap I/O & control requests.
+/// A dedicated thread pool keeps Tokio's worker threads available for I/O
+/// and control requests. Dropping the returned future cancels work that is
+/// still queued. A closure that has started runs to completion.
 ///
 /// This can also be used to convert a big chunk of synchronous work into a future
 /// so that it can be run in parallel with something like StreamExt::buffered()
 ///
 /// # Only hand over substantial CPU work
 ///
-/// Dispatching to the pool has real overhead (a `spawn_blocking` hop plus a oneshot
-/// channel round trip). As a rule of thumb the closure should be expected to do at
+/// Dispatching to the pool has real overhead (a `spawn_blocking` hop and a task
+/// completion handoff). As a rule of thumb the closure should be expected to do at
 /// least ~100µs of CPU work; below that the thread-pool overhead is likely to
 /// outweigh any parallelism benefit, and the work is better left inline.
 ///
@@ -630,16 +630,32 @@ impl<F: FnOnce() -> T + Send, T: Send> RunOnce for CpuTask<F, T> {
     }
 }
 
-fn spawn_erased(task: Arc<dyn RunOnce>) -> tokio::task::JoinHandle<()> {
+struct CpuJoinHandle(tokio::task::JoinHandle<()>);
+
+impl Drop for CpuJoinHandle {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl Future for CpuJoinHandle {
+    type Output = std::result::Result<(), tokio::task::JoinError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx)
+    }
+}
+
+fn spawn_erased(task: Arc<dyn RunOnce>) -> CpuJoinHandle {
     // Propagate the current span into the task
     let span = Span::current();
     let compute_concurrency = COMPUTE_CONCURRENCY.try_with(|limit| *limit).ok().flatten();
-    global_cpu_runtime().spawn_blocking(move || {
+    CpuJoinHandle(global_cpu_runtime().spawn_blocking(move || {
         let _span_guard = span.enter();
-        // SAFETY: tokio runs a blocking task exactly once, and the caller in
+        // SAFETY: Tokio runs a blocking task at most once, and the caller in
         // `spawn_cpu` reads `output` only after this task's join handle resolves.
         COMPUTE_CONCURRENCY.sync_scope(compute_concurrency, || unsafe { task.run() });
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -653,6 +669,8 @@ mod tests {
     #[case::late_compute("late_compute")]
     #[case::late_reservation("late_reservation")]
     #[case::late_runtime("late_runtime")]
+    #[case::drop_queued_cpu("drop_queued_cpu")]
+    #[case::drop_started_cpu("drop_started_cpu")]
     #[case::race("race")]
     #[case::invalid_cpu("invalid_cpu")]
     #[case::invalid_reservation("invalid_reservation")]
@@ -684,6 +702,9 @@ mod tests {
                     command
                         .env("LANCE_CPU_THREADS", " 3 ")
                         .env("LANCE_IO_CORE_RESERVATION", "0");
+                }
+                "drop_queued_cpu" | "drop_started_cpu" => {
+                    command.env("LANCE_CPU_THREADS", "1");
                 }
                 "invalid_cpu_environment" => {
                     command.env("LANCE_CPU_THREADS", "0");
@@ -748,6 +769,8 @@ mod tests {
             "late_runtime" => {
                 spawn_cpu(|| Ok::<_, Error>(())).await.unwrap();
             }
+            "drop_queued_cpu" => assert_dropped_queued_cpu_work_is_skipped().await,
+            "drop_started_cpu" => assert_dropped_started_cpu_work_completes().await,
             "race" => {
                 let barrier = Arc::new(std::sync::Barrier::new(2));
                 let reader_barrier = barrier.clone();
@@ -802,6 +825,78 @@ mod tests {
         let error = configure(explicit).unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(error.to_string().contains("already fixed"), "{error}");
+    }
+
+    async fn assert_dropped_queued_cpu_work_is_skipped() {
+        assert_eq!(get_global_num_compute_intensive_cpus(), 1);
+        let timeout = Duration::from_secs(5);
+        let (occupying, occupied) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        // Occupy the only worker with a test blocker outside spawn_cpu.
+        let blocker = global_cpu_runtime().spawn_blocking(move || {
+            occupying.send(()).unwrap();
+            released.recv_timeout(timeout).unwrap();
+        });
+        tokio::time::timeout(timeout, occupied)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let started = Arc::new(atomic::AtomicBool::new(false));
+        let queued_started = started.clone();
+        let queued = spawn_cpu(move || {
+            queued_started.store(true, Ordering::Relaxed);
+            Ok::<_, Error>(())
+        });
+        drop(queued);
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+
+        tokio::time::timeout(timeout, spawn_cpu(|| Ok::<_, Error>(())))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!started.load(Ordering::Relaxed), "the queued closure ran");
+    }
+
+    async fn assert_dropped_started_cpu_work_completes() {
+        assert_eq!(get_global_num_compute_intensive_cpus(), 1);
+        let timeout = Duration::from_secs(5);
+        let owner = Arc::new(vec![1_u8; 1024]);
+        let weak_owner = Arc::downgrade(&owner);
+        let (starting, started) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let (completing, completed) = tokio::sync::oneshot::channel();
+        let running = spawn_cpu(move || {
+            starting.send(()).unwrap();
+            // Hold the worker at a test-only checkpoint until the caller drops the future.
+            released.recv_timeout(timeout).unwrap();
+            let checksum = owner.iter().map(|&byte| u64::from(byte)).sum::<u64>();
+            completing.send(checksum).unwrap();
+            Ok::<_, Error>(())
+        });
+        tokio::time::timeout(timeout, started)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(running);
+        assert!(
+            weak_owner.upgrade().is_some(),
+            "the running job lost its owner"
+        );
+        release.send(()).unwrap();
+        assert_eq!(
+            tokio::time::timeout(timeout, completed)
+                .await
+                .unwrap()
+                .unwrap(),
+            1024
+        );
+        tokio::time::timeout(timeout, spawn_cpu(|| Ok::<_, Error>(())))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(weak_owner.upgrade().is_none());
     }
 
     #[tokio::test]

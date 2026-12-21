@@ -800,7 +800,7 @@ impl FileReader {
     }
 }
 
-fn is_inspection_budget_error(err: &Error, trial: u64) -> bool {
+pub(super) fn is_inspection_budget_error(err: &Error, trial: u64) -> bool {
     let Error::Backpressure { message, .. } = err else {
         return false;
     };

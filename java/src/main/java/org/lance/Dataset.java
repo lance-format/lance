@@ -2797,7 +2797,7 @@ public class Dataset implements Closeable {
     if (ContextIndexBuildProgress.isActive(this)) {
       throw new IllegalStateException("Dataset is busy in an index progress callback");
     }
-    commitConfigUpdate(UpdateMap.builder().updates(tableConfig).replace(true).build());
+    commitConfigUpdate(UpdateMap.builder().updates(tableConfig).replace(false).build());
   }
 
   /**

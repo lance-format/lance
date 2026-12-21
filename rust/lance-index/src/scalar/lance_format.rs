@@ -166,6 +166,13 @@ pub(crate) struct AdmittedBudgetIdentity {
 }
 
 impl AdmittedBudgetIdentity {
+    pub(crate) fn from_arc(budget: &Arc<dyn PayloadReadBudget>) -> Self {
+        Self {
+            addr: Arc::as_ptr(budget) as *const () as usize,
+            _guard: Arc::downgrade(budget),
+        }
+    }
+
     pub(crate) fn from_store(store: &dyn IndexStore) -> Option<Self> {
         let budget = store
             .as_any()

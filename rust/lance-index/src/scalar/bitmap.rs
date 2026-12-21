@@ -1969,6 +1969,10 @@ impl ScalarIndex for BitmapIndex {
     fn training_data_type(&self) -> Option<DataType> {
         Some(self.value_type.clone())
     }
+
+    async fn is_all_null(&self) -> Result<bool> {
+        Ok(self.index_map.is_empty())
+    }
 }
 
 /// Contiguous key accumulator for [`BitmapBatchWriter`].

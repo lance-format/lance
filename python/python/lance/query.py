@@ -6,12 +6,20 @@ import abc
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import NoReturn, Optional
+from typing import Literal, NoReturn, Optional
 from uuid import UUID
 
 import pyarrow as pa
 
 from .lance import PyFullTextQuery, _CheckedIndexedBm25
+
+
+@dataclass(frozen=True)
+class TotalHits:
+    """Visible matches before offset and limit; ``gte`` denotes a lower bound."""
+
+    value: int
+    relation: Literal["eq", "gte"]
 
 
 class CheckedIndexedBm25:

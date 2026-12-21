@@ -3064,11 +3064,13 @@ impl Scanner {
                 }
             })
             .collect::<Vec<_>>();
-        // Corpus statistics include documents outside the emission mask. In
-        // particular, stale-row takes must replace every invalidated indexed
-        // document, even when the query cannot return that document.
+        // Corpus statistics include documents outside the emission mask and
+        // `with_fragments` selection. In particular, stale-row takes must
+        // replace every invalidated indexed document, even when the query
+        // cannot return that document.
         let mut corpus_scanner = self.clone();
         corpus_scanner.external_row_mask = None;
+        corpus_scanner.fragments = None;
         let mut plan = corpus_scanner
             .plan_uncovered_rows_scan(
                 fragments,

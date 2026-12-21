@@ -1359,6 +1359,14 @@ impl PostingIterator {
         matches!(&self.list, PostingList::Compressed(list) if list.impacts.is_some())
     }
 
+    #[cfg(test)]
+    pub(in crate::scalar::inverted) fn impact_block_size_for_test(&self) -> Option<usize> {
+        match &self.list {
+            PostingList::Compressed(list) if list.impacts.is_some() => Some(list.block_size),
+            _ => None,
+        }
+    }
+
     #[inline]
     pub(super) fn cost(&self) -> usize {
         if let Some(members) = &self.members {

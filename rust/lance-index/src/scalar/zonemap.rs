@@ -483,6 +483,37 @@ impl ZoneMapIndex {
         self.null_rows.load(metrics).await
     }
 
+    /// Persisted exact null positions for this segment.
+    ///
+    /// `None` means the segment has no null bitmap: a legacy file, or an index
+    /// built with `store_null_bitmap = false`. The returned map is the stored
+    /// address-domain bitmap and is not remapped through fragment reuse.
+    pub async fn persisted_null_rows(&self) -> Result<Option<Arc<RowAddrTreeMap>>> {
+        if !self.has_null_bitmap() {
+            return Ok(None);
+        }
+        self.load_null_rows(None).await
+    }
+
+    /// Persisted null positions translated into the current dataset address domain.
+    ///
+    /// Applies the same fragment-alias and fragment-reuse remapping as query
+    /// search. `None` has the same meaning as [`Self::persisted_null_rows`].
+    pub async fn remapped_null_rows(&self) -> Result<Option<RowAddrTreeMap>> {
+        let Some(stored) = self.persisted_null_rows().await? else {
+            return Ok(None);
+        };
+        if let Some(remapper) = &self.fri {
+            Ok(Some(remapper.remap_row_addrs_tree_map(stored.as_ref())))
+        } else if let Some(remapper) = &self.batch_remapper {
+            Ok(Some(
+                remap_row_addrs_tree_map_async(remapper.as_ref(), stored.as_ref()).await?,
+            ))
+        } else {
+            Ok(Some(stored.as_ref().clone()))
+        }
+    }
+
     /// Number of zones in this index.
     pub fn num_zones(&self) -> usize {
         self.soa.len()
@@ -1391,6 +1422,10 @@ impl ScalarIndex for ZoneMapIndex {
     fn derive_index_params(&self) -> Result<ScalarIndexParams> {
         let params = serde_json::to_value(self.builder_params())?;
         Ok(ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap).with_params(&params))
+    }
+
+    async fn is_all_null(&self) -> Result<bool> {
+        Ok(self.soa.is_all_null())
     }
 
     /// Single-segment `[min, max]` folded from this index's zones; see

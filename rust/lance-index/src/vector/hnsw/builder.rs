@@ -1617,7 +1617,8 @@ fn neighbors_within_domain(neighbors: &ListArray, node_count: usize) -> (ListArr
     let offsets = neighbors.offsets();
     let start = offsets[0] as usize;
     let end = offsets[offsets.len() - 1] as usize;
-    let dropped = values.values()[start..end]
+    let raw_values = values.values();
+    let dropped = raw_values[start..end]
         .iter()
         .filter(|&&id| id >= node_count)
         .count();
@@ -1625,22 +1626,27 @@ fn neighbors_within_domain(neighbors: &ListArray, node_count: usize) -> (ListArr
         return (neighbors.clone(), 0);
     }
 
-    let mut builder = ListBuilder::with_capacity(UInt32Builder::new(), neighbors.len());
+    let has_nulls = neighbors.null_count() > 0;
+    let mut builder = if has_nulls {
+        ListBuilder::with_capacity(UInt32Builder::new(), neighbors.len())
+    } else {
+        let kept_cap = (end - start).saturating_sub(dropped);
+        ListBuilder::with_capacity(UInt32Builder::with_capacity(kept_cap), neighbors.len())
+    };
     for row in 0..neighbors.len() {
-        if neighbors.is_null(row) {
+        if has_nulls && neighbors.is_null(row) {
             builder.append_null();
             continue;
         }
-        let row_ids = neighbors.value(row);
-        let row_ids = row_ids.as_primitive::<UInt32Type>();
-        builder.append_value(
-            row_ids
-                .values()
-                .iter()
-                .copied()
-                .filter(|&id| id < node_count)
-                .map(Some),
-        );
+        let row_start = offsets[row] as usize;
+        let row_end = offsets[row + 1] as usize;
+        let values_builder = builder.values();
+        for &id in &raw_values[row_start..row_end] {
+            if id < node_count {
+                values_builder.append_value(id);
+            }
+        }
+        builder.append(true);
     }
     (builder.finish(), dropped)
 }
@@ -2316,13 +2322,15 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use arrow::array::{ListBuilder, UInt32Builder};
+    use arrow::buffer::{NullBuffer, OffsetBuffer};
     use arrow_array::cast::AsArray;
-    use arrow_array::types::{Float32Type, UInt64Type};
+    use arrow_array::types::{Float32Type, UInt32Type, UInt64Type};
     use arrow_array::{
-        ArrayRef, FixedSizeListArray, Float32Array, RecordBatch, UInt8Array, UInt32Array,
-        UInt64Array,
+        Array, ArrayRef, FixedSizeListArray, Float32Array, ListArray, RecordBatch, UInt8Array,
+        UInt32Array, UInt64Array,
     };
-    use arrow_schema::{Schema, SchemaRef};
+    use arrow_schema::{DataType, Field, Schema, SchemaRef};
     use lance_arrow::FixedSizeListArrayExt;
     use lance_core::utils::address::RowAddress;
     use lance_core::{Error, Result, deepsize::DeepSizeOf};
@@ -2343,7 +2351,8 @@ mod tests {
 
     use super::{
         HNSW_LEVEL_RNG_SEED, HNSW_METADATA_KEY, HnswBuilder, HnswGraph, ImmutableHnswBottomView,
-        ImmutableHnswLevelView, MIN_HNSW_M, build_prefilter_bitset, random_level_with,
+        ImmutableHnswLevelView, MIN_HNSW_M, build_prefilter_bitset, neighbors_within_domain,
+        random_level_with,
     };
     use crate::metrics::{LocalMetricsCollector, NoOpMetricsCollector};
     use crate::prefilter::{NoFilter, PreFilter, sample_blocked_share};
@@ -4792,6 +4801,151 @@ mod tests {
         assert_eq!(dropped, 2, "both out-of-domain ids are counted");
         assert_eq!(out.value(0).len(), 0, "the bad id is gone");
         assert_eq!(out.value(1).len(), 0);
+    }
+
+    #[test]
+    fn neighbors_within_domain_handles_nulls_slices_and_capacity() {
+        fn assert_neighbors(
+            name: &str,
+            out: &ListArray,
+            expected_offsets: &[i32],
+            expected_values: &[u32],
+            expected_nulls: Option<&[bool]>,
+        ) {
+            assert_eq!(out.offsets().as_ref(), expected_offsets, "{name}: offsets");
+            let values = out.values().as_primitive::<UInt32Type>();
+            assert_eq!(values.null_count(), 0, "{name}: child nulls");
+            assert_eq!(values.values(), expected_values, "{name}: values");
+            match expected_nulls {
+                None => assert!(out.nulls().is_none(), "{name}: expected no null buffer"),
+                Some(valid) => {
+                    let nulls = out.nulls().expect("expected null buffer");
+                    let actual: Vec<bool> = (0..out.len()).map(|i| nulls.is_valid(i)).collect();
+                    assert_eq!(actual.as_slice(), valid, "{name}: nulls");
+                }
+            }
+        }
+
+        // Empty ListArray.
+        let empty = ListBuilder::new(UInt32Builder::new()).finish();
+        let (out, dropped) = neighbors_within_domain(&empty, 4);
+        assert_eq!(dropped, 0);
+        assert_neighbors("empty", &out, &[0], &[], None);
+
+        // Partial dropped without row nulls.
+        let mut b = ListBuilder::new(UInt32Builder::new());
+        b.append_value([Some(0u32), Some(9), Some(1)]);
+        b.append_value([Some(2u32), Some(3)]);
+        b.append_value([Some(10u32)]);
+        let (out, dropped) = neighbors_within_domain(&b.finish(), 4);
+        assert_eq!(dropped, 2);
+        assert_neighbors("partial_dropped", &out, &[0, 2, 4, 4], &[0, 1, 2, 3], None);
+
+        // Partial row nulls.
+        let mut b = ListBuilder::new(UInt32Builder::new());
+        b.append_null();
+        b.append_value([Some(1u32), Some(99), Some(2)]);
+        b.append_null();
+        b.append_value([Some(3u32)]);
+        let (out, dropped) = neighbors_within_domain(&b.finish(), 4);
+        assert_eq!(dropped, 1);
+        assert_neighbors(
+            "partial_row_nulls",
+            &out,
+            &[0, 0, 2, 2, 3],
+            &[1, 2, 3],
+            Some(&[false, true, false, true]),
+        );
+
+        // All row nulls.
+        let mut b = ListBuilder::new(UInt32Builder::new());
+        b.append_null();
+        b.append_null();
+        let (out, dropped) = neighbors_within_domain(&b.finish(), 4);
+        assert_eq!(dropped, 0);
+        assert_neighbors(
+            "all_row_nulls",
+            &out,
+            &[0, 0, 0],
+            &[],
+            Some(&[false, false]),
+        );
+
+        // Null row spanning a large non-empty child range must not inflate output capacity.
+        const NULL_SPAN: usize = 65_536;
+        let mut raw = vec![0u32; NULL_SPAN + 1];
+        raw[NULL_SPAN] = 2; // single out-of-domain id on the valid row
+        let list_with_large_null_span = ListArray::new(
+            Arc::new(Field::new("item", DataType::UInt32, true)),
+            OffsetBuffer::new(vec![0i32, NULL_SPAN as i32, (NULL_SPAN + 1) as i32].into()),
+            Arc::new(UInt32Array::from(raw)),
+            Some(NullBuffer::from(vec![false, true])),
+        );
+        let (out, dropped) = neighbors_within_domain(&list_with_large_null_span, 2);
+        assert_eq!(dropped, 1);
+        assert_neighbors(
+            "large_null_span",
+            &out,
+            &[0, 0, 0],
+            &[],
+            Some(&[false, true]),
+        );
+        assert!(
+            out.values().to_data().buffers()[0].capacity() < NULL_SPAN * std::mem::size_of::<u32>(),
+            "output buffer must not reserve capacity for null-row values"
+        );
+
+        // Sliced ListArray with non-zero offsets[0] and an all-true validity bitmap.
+        let mut b = ListBuilder::new(UInt32Builder::new());
+        b.append_value([Some(0u32)]); // ensure offsets[0] > 0 after slicing
+        b.append_null(); // ensure the backing array has a validity buffer
+        b.append_value([Some(0u32), Some(10)]);
+        b.append_value([Some(2u32), Some(20), Some(3)]);
+        let sliced_all_valid = b.finish().slice(2, 2);
+        assert!(sliced_all_valid.offsets()[0] > 0);
+        assert_eq!(sliced_all_valid.null_count(), 0);
+        assert!(sliced_all_valid.nulls().is_some());
+        let (out, dropped) = neighbors_within_domain(&sliced_all_valid, 4);
+        assert_eq!(dropped, 2);
+        assert_neighbors(
+            "sliced_all_valid_bitmap",
+            &out,
+            &[0, 1, 3],
+            &[0, 2, 3],
+            None,
+        );
+
+        // Sliced ListArray with non-zero offsets[0] and actual row nulls.
+        let mut b = ListBuilder::new(UInt32Builder::new());
+        b.append_value([Some(0u32)]); // ensure offsets[0] > 0 after slicing
+        b.append_null();
+        b.append_value([Some(1u32), Some(99), Some(2)]);
+        b.append_null();
+        b.append_value([Some(3u32)]);
+        let sliced_with_nulls = b.finish().slice(1, 4);
+        assert!(sliced_with_nulls.offsets()[0] > 0);
+        assert!(sliced_with_nulls.null_count() > 0);
+        let (out, dropped) = neighbors_within_domain(&sliced_with_nulls, 4);
+        assert_eq!(dropped, 1);
+        assert_neighbors(
+            "sliced_with_nulls",
+            &out,
+            &[0, 0, 2, 2, 3],
+            &[1, 2, 3],
+            Some(&[false, true, false, true]),
+        );
+
+        // Child UInt32Array containing null elements (previous behavior ignores child null bitmap).
+        let child = UInt32Array::from(vec![Some(0), None, Some(10), Some(2), Some(99)]);
+        let list_with_child_nulls = ListArray::new(
+            Arc::new(Field::new("item", DataType::UInt32, true)),
+            OffsetBuffer::new(vec![0i32, 3, 5].into()),
+            Arc::new(child),
+            None::<NullBuffer>,
+        );
+        let (out, dropped) = neighbors_within_domain(&list_with_child_nulls, 4);
+        assert_eq!(dropped, 2);
+        assert_neighbors("child_nulls", &out, &[0, 2, 3], &[0, 0, 2], None);
     }
 
     /// A dangling neighbor id must be gone before search, not caught at lookup.

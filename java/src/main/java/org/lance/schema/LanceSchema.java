@@ -164,6 +164,11 @@ public class LanceSchema {
             + itemLogicalType(item, path + "." + item.getName())
             + ":"
             + ((ArrowType.FixedSizeList) field.getType()).getListSize();
+    // A struct item is stored as a child field with its own ID. Other items are not.
+    List<LanceField> children =
+        item.getType() instanceof ArrowType.Struct
+            ? Collections.singletonList(fromArrowField(item, path + "." + item.getName()))
+            : Collections.emptyList();
     return new LanceField(
         fieldId,
         -1,
@@ -173,7 +178,7 @@ public class LanceSchema {
         field.getType(),
         field.getDictionary(),
         metadata,
-        Collections.emptyList(),
+        children,
         false,
         0,
         false,
@@ -240,6 +245,14 @@ public class LanceSchema {
     if (type instanceof ArrowType.Time) {
       ArrowType.Time time = (ArrowType.Time) type;
       return "time" + time.getBitWidth() + ":" + timeUnitSuffix(time.getUnit());
+    }
+    if (type instanceof ArrowType.Timestamp) {
+      ArrowType.Timestamp timestamp = (ArrowType.Timestamp) type;
+      String timezone = timestamp.getTimezone();
+      return "timestamp:"
+          + timeUnitSuffix(timestamp.getUnit())
+          + ":"
+          + (timezone == null || timezone.isEmpty() ? "-" : timezone);
     }
     if (type instanceof ArrowType.Duration) {
       return "duration:" + timeUnitSuffix(((ArrowType.Duration) type).getUnit());

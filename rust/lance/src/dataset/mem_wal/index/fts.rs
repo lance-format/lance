@@ -2162,10 +2162,13 @@ impl FtsMemIndex {
         let preserve_zero_token_documents =
             self.params.get_document_granularity().is_list_element();
 
-        // Blocking on results is only safe off the rayon pool, and only worth
-        // it with more than one run and more than one worker.
-        let parallel = runs.len() > 1 && threads > 1 && rayon::current_thread_index().is_none();
-        let published = if parallel {
+        // Only worth parallelizing with more than one run and more than one
+        // worker. Off the rayon pool we pipeline via `in_place_scope` + channel
+        // so publication overlaps later tokenization; on a rayon worker (e.g.,
+        // called from `IndexStore::index_rows`) blocking on a channel can
+        // starve the pool, so fork-join with `into_par_iter` instead.
+        let parallel = runs.len() > 1 && threads > 1;
+        let published = if parallel && rayon::current_thread_index().is_none() {
             // Tokenize every run as its own pool task (injected FIFO, so runs
             // finish roughly in order) while this thread publishes finished
             // batches in order — publication overlaps later tokenization.
@@ -2197,6 +2200,24 @@ impl FtsMemIndex {
                     }
                     pending[run_idx].take().expect("received above")
                 })
+            })
+        } else if parallel {
+            let pool = self.tokenizer_pool.as_ref();
+            let mut tokenized = runs
+                .into_par_iter()
+                .map(|(_, row_offset, docs)| {
+                    let mut tokenizer = PooledTokenizer::new(pool);
+                    tokenize_run(
+                        docs,
+                        row_offset,
+                        tokenizer.get_mut().as_mut(),
+                        preserve_zero_token_documents,
+                    )
+                })
+                .collect::<Vec<_>>()
+                .into_iter();
+            self.publish_in_order(&run_batches, |_| {
+                tokenized.next().expect("one tokenized run per index")
             })
         } else {
             let mut tok_guard = self
@@ -9429,10 +9450,15 @@ mod parallel_insert_tests {
     /// several freezes. `min_run_bytes` 1 forces many runs per batch; the
     /// large value keeps one run per batch so parallelism is across batches.
     #[rstest]
-    #[case::positions_many_runs(true, 1)]
-    #[case::positions_batch_runs(true, usize::MAX / 2)]
-    #[case::no_positions_many_runs(false, 1)]
-    fn parallel_insert_matches_serial(#[case] with_position: bool, #[case] min_run_bytes: usize) {
+    #[case::positions_many_runs(true, 1, false)]
+    #[case::positions_batch_runs(true, usize::MAX / 2, false)]
+    #[case::no_positions_many_runs(false, 1, false)]
+    #[case::positions_on_rayon_worker(true, 1, true)]
+    fn parallel_insert_matches_serial(
+        #[case] with_position: bool,
+        #[case] min_run_bytes: usize,
+        #[case] on_rayon: bool,
+    ) {
         let mut corpus = Corpus::new(7, 3_000);
         let batches = row_batches(&mut corpus, 60);
         let total_docs: usize = batches.iter().map(|(b, _)| b.num_rows()).sum();
@@ -9456,25 +9482,39 @@ mod parallel_insert_tests {
         // Feed the parallel index in uneven multi-batch writes.
         let parallel = new_index();
         let refs: Vec<(&RecordBatch, u64)> = batches.iter().map(|(b, o)| (b, *o)).collect();
-        let mut start = 0;
-        for (i, len) in [1usize, 7, 3, 20, 2, 27].into_iter().enumerate() {
-            let end = (start + len).min(refs.len());
-            if i % 2 == 0 {
-                parallel
-                    .insert_rows(&refs[start..end], min_run_bytes)
-                    .unwrap();
-            } else {
-                let stored: Vec<StoredBatch> = refs[start..end]
-                    .iter()
-                    .enumerate()
-                    .map(|(j, (b, o))| StoredBatch::new((*b).clone(), *o, start + j))
-                    .collect();
-                // Through the `MemIndex` trait, as the WAL applier calls it.
-                MemIndex::insert_batches(&parallel, &stored).unwrap();
+        let feed = || {
+            let mut start = 0;
+            for (i, len) in [1usize, 7, 3, 20, 2, 27].into_iter().enumerate() {
+                let end = (start + len).min(refs.len());
+                if i % 2 == 0 {
+                    parallel
+                        .insert_rows(&refs[start..end], min_run_bytes)
+                        .unwrap();
+                } else {
+                    let stored: Vec<StoredBatch> = refs[start..end]
+                        .iter()
+                        .enumerate()
+                        .map(|(j, (b, o))| StoredBatch::new((*b).clone(), *o, start + j))
+                        .collect();
+                    // Through the `MemIndex` trait, as the WAL applier calls it.
+                    MemIndex::insert_batches(&parallel, &stored).unwrap();
+                }
+                start = end;
             }
-            start = end;
+            assert_eq!(start, refs.len());
+        };
+        if on_rayon {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .unwrap()
+                .install(|| {
+                    assert!(rayon::current_thread_index().is_some());
+                    feed();
+                });
+        } else {
+            feed();
         }
-        assert_eq!(start, refs.len());
 
         let serial_dump = dump(&serial);
         assert!(serial_dump.partitions.len() >= 3);
@@ -9526,8 +9566,10 @@ mod parallel_insert_tests {
 
     /// A failing batch stops the write after publishing every earlier batch,
     /// exactly as the serial one-at-a-time loop does.
-    #[test]
-    fn parallel_insert_publishes_batches_before_a_failure() {
+    #[rstest]
+    #[case::off_rayon(false)]
+    #[case::on_rayon_worker(true)]
+    fn parallel_insert_publishes_batches_before_a_failure(#[case] on_rayon: bool) {
         let mut corpus = Corpus::new(3, 200);
         let good = corpus.text_batch(100, 20);
         let other_schema = RecordBatch::try_new(
@@ -9544,9 +9586,24 @@ mod parallel_insert_tests {
         serial.insert_batch(&other_schema, 100).unwrap_err();
 
         let parallel = FtsMemIndex::new(1, "text".to_string());
-        parallel
-            .insert_rows(&[(&good, 0), (&other_schema, 100), (&good, 180)], 1)
-            .unwrap_err();
+        let pool = on_rayon.then(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .unwrap()
+        });
+        let run = |f: &(dyn Fn() + Sync)| match &pool {
+            Some(pool) => pool.install(|| {
+                assert!(rayon::current_thread_index().is_some());
+                f();
+            }),
+            None => f(),
+        };
+        run(&|| {
+            parallel
+                .insert_rows(&[(&good, 0), (&other_schema, 100), (&good, 180)], 1)
+                .unwrap_err();
+        });
         assert_eq!(dump(&serial), dump(&parallel));
         assert_eq!(parallel.doc_count(), serial.doc_count());
 
@@ -9554,9 +9611,11 @@ mod parallel_insert_tests {
         let near_max = u64::MAX - 10;
         serial.insert_batch(&good, 200).unwrap();
         serial.insert_batch(&good, near_max).unwrap_err();
-        parallel
-            .insert_rows(&[(&good, 200), (&good, near_max), (&good, 300)], 1)
-            .unwrap_err();
+        run(&|| {
+            parallel
+                .insert_rows(&[(&good, 200), (&good, near_max), (&good, 300)], 1)
+                .unwrap_err();
+        });
         assert_eq!(dump(&serial), dump(&parallel));
     }
 

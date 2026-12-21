@@ -151,7 +151,22 @@ def _filtered_efficient_sample(
             f"Partial filtered sampling requires column names, got {columns!r}"
         )
 
+    # Explicit shard offsets and limits replace scanner defaults. Keep the
+    # shards inside the saved window before dropping nulls in each shard.
+    defaults = getattr(dataset, "_default_scan_options", None) or {}
+    offset = operator.index(defaults.get("offset") or 0)
+    if offset < 0:
+        raise ValueError("Offset must be non-negative")
+    limit = defaults.get("limit")
     total_records = len(dataset)
+    # len(dataset) counts live rows, not physical rows in a deletion scan.
+    if defaults.get("include_deleted_rows") and hasattr(dataset, "_ds"):
+        total_records += dataset._ds.count_deleted_rows()
+    total_records = max(0, total_records - offset)
+    if limit is not None:
+        if limit < 0:
+            raise ValueError("Limit must be non-negative")
+        total_records = min(total_records, operator.index(limit))
     shard_size = math.ceil(n / target_takes)
     num_shards = math.ceil(total_records / shard_size)
 
@@ -165,7 +180,7 @@ def _filtered_efficient_sample(
         end = min(start + shard_size, total_records)
         table = dataset.to_table(
             columns=columns,
-            offset=start,
+            offset=offset + start,
             limit=(end - start),
             batch_size=shard_size,
             **({"with_row_id": True} if with_row_id else {}),
@@ -292,7 +307,8 @@ def maybe_sample(
     implementations. Without an explicit filter, a saved filter, fragment
     selection or window makes partial sampling use the scan rather than
     dataset-wide positions. This scans the matching rows once and buffers
-    a number of rows proportional to ``n``.
+    a number of rows proportional to ``n``. Partial filtered sampling
+    drops nulls within each shard of the saved window.
     """
     if n < 0:
         raise ValueError(f"n must be non-negative, got {n}")

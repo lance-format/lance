@@ -1532,6 +1532,36 @@ class LanceFragment(pa.dataset.Fragment):
         """Return the deletion file, if any"""
         return self._fragment.deletion_file()
 
+    def deletion_vector(self) -> Optional[Bitmap]:
+        """Return the deleted physical row offsets in this fragment.
+
+        Offsets are fragment-local, matching the Rust deletion vector. Returns
+        ``None`` when this fragment has no deletion file. Inline deletion
+        vectors stored in fragment metadata are included. Existing APIs
+        :meth:`deletion_file`, :attr:`num_deletions`, and
+        :attr:`~lance.fragment.DeletionFile.num_deleted_rows` are unchanged.
+
+        Returns
+        -------
+        Bitmap or None
+            Deleted physical offsets, or ``None`` if this fragment has no
+            deletions.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> tab = pa.table({"a": [1, 2, 3]})
+        >>> dataset = lance.write_dataset(tab, "dataset")
+        >>> frag = dataset.get_fragment(0)
+        >>> frag.deletion_vector() is None
+        True
+        >>> _ = dataset.delete("a = 2")
+        >>> dataset.get_fragment(0).deletion_vector() == [1]
+        True
+        """
+        return self._fragment.deletion_vector()
+
     @property
     def metadata(self) -> FragmentMetadata:
         """Return the metadata of this fragment.

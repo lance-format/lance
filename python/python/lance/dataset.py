@@ -4575,7 +4575,7 @@ class LanceDataset(pa.dataset.Dataset):
         index_uuid: Optional[str] = None,
         progress_callback: Optional[Callable[[IndexProgress], None]] = None,
         format_version: Optional[Union[int, str]] = None,
-        document_granularity: DocumentGranularity = DocumentGranularity.ROW,
+        document_granularity: Optional[DocumentGranularity] = None,
         covering_columns: Optional[list[str]] = None,
         commit_message: Optional[str] = None,
         **kwargs: Any,
@@ -4714,10 +4714,12 @@ class LanceDataset(pa.dataset.Dataset):
             that projects these columns can read them from the index. For example,
             use ``covering_columns=["id", "tenant"]`` to carry both fields.
             The default and an empty list create an ordinary FTS index.
-        document_granularity: DocumentGranularity, default ROW
+        document_granularity: DocumentGranularity, optional
             This is for the ``INVERTED`` / ``FTS`` index. ``ROW`` treats all
             selected text in one dataset row as one document. ``LIST_ELEMENT``
             treats each element of the deepest list on ``column`` as one document.
+            If unset, uses the ``document_granularity`` parameter of an
+            ``IndexConfig``, or ``ROW`` when there is none.
 
         with_position: bool, default False
             This is for the ``INVERTED`` index. If True, the index will store the
@@ -4855,13 +4857,14 @@ class LanceDataset(pa.dataset.Dataset):
         ``MaterializeIndex`` operator.
 
         """
-        if not isinstance(document_granularity, DocumentGranularity):
-            raise TypeError(
-                "document_granularity must be a lance.query.DocumentGranularity"
-            )
+        if document_granularity is not None:
+            if not isinstance(document_granularity, DocumentGranularity):
+                raise TypeError(
+                    "document_granularity must be a lance.query.DocumentGranularity"
+                )
+            kwargs["document_granularity"] = document_granularity.value
         if covering_columns is not None:
             kwargs["covering_columns"] = covering_columns
-        kwargs["document_granularity"] = document_granularity.value
         column, index_type, logical_index_type = self._prepare_scalar_index_request(
             column, index_type, kwargs
         )
@@ -6671,6 +6674,8 @@ class LanceDataset(pa.dataset.Dataset):
         target_path: str | Path,
         reference: int | str | Tuple[Optional[str], Optional[int]],
         storage_options: Optional[Dict[str, str]] = None,
+        *,
+        resume: bool = False,
         **kwargs,
     ) -> "LanceDataset":
         """
@@ -6692,11 +6697,26 @@ class LanceDataset(pa.dataset.Dataset):
         storage_options : dict, optional
             Object store configuration for the destination dataset. If omitted,
             the source dataset's storage options are used.
+        resume : bool, default False
+            Reuse completed file copies when retrying the same source snapshot
+            and destination. Pass True on both the first attempt and the retry.
+            Requires a native local destination and a source with a persisted
+            transaction identity and no managed blobs or external bases.
+            Retrying without this option discards saved progress.
 
         Returns
         -------
         LanceDataset
             The deep-cloned dataset.
+
+        Examples
+        --------
+        To retry an interrupted copy, repeat the call with the same version:
+
+        .. code-block:: python
+
+            snapshot = source.version
+            cloned = source.deep_clone("/local/copy.lance", snapshot, resume=True)
         """
         if isinstance(target_path, Path):
             target_uri = os.fspath(target_path)
@@ -6705,7 +6725,7 @@ class LanceDataset(pa.dataset.Dataset):
 
         if storage_options is None:
             storage_options = self._storage_options
-        self._ds.deep_clone(target_uri, reference, storage_options)
+        self._ds.deep_clone(target_uri, reference, storage_options, resume=resume)
 
         return LanceDataset(target_uri, storage_options=storage_options, **kwargs)
 
@@ -7741,7 +7761,7 @@ def write_dataset(
         if data_obj.num_rows > 1:
             partition_size = -(-data_obj.num_rows // n_jobs)
             partition_readers = [
-                data_obj.slice(offset, partition_size).to_reader()
+                _coerce_reader(data_obj.slice(offset, partition_size))
                 for offset in range(0, data_obj.num_rows, partition_size)
             ]
 

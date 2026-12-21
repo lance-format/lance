@@ -3190,6 +3190,108 @@ async fn test_fts_combined_fields_legacy_overlay_stats_subtract_once() {
     );
 }
 
+/// Selecting a fragment subset with `with_fragments` under `!fast_search` still
+/// scores against the whole corpus, so overlay-stale rows outside the selection
+/// must be taken by `corpus_scanner` to replace their subtracted index stats.
+/// Otherwise those rows vanish from `docCount'`/`avgdl'`/`docFreq'` and can flip
+/// the ranking of hits inside the selected fragment.
+#[rstest]
+#[case::outside_title_only(false, &[1])]
+#[case::outside_both_columns(false, &[1, 2])]
+#[case::target_and_outside(true, &[1, 2])]
+#[tokio::test]
+async fn test_fts_combined_fields_with_fragments_keeps_outside_overlay_stale_stats(
+    #[case] overlay_target: bool,
+    #[case] outside_fields: &[i32],
+) {
+    use super::dataset_overlay_index_masking::commit_overlay;
+    use lance_table::format::overlay::OverlayCoverage;
+
+    let dir = TempStrDir::default();
+    let mut ds = write_fts_dataset(
+        &dir,
+        combined_fields_batch(
+            vec![0, 1, 2],
+            vec!["rust rust", "java", "rust"],
+            vec!["x", "x", "x"],
+        ),
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(ds.get_fragments().len(), 2);
+    create_inverted_indices(&mut ds, &["title", "body"], &combined_fields_test_params()).await;
+
+    let target_fragment = ds.get_fragments()[0].metadata().clone();
+    let query = combined_query("rust java", Operator::Or);
+    let scan_target = |dataset: Dataset, target: lance_table::format::Fragment| {
+        let query = query.clone();
+        async move {
+            let mut scanner = dataset.scan();
+            scanner
+                .project(&["id"])
+                .unwrap()
+                .with_fragments(vec![target])
+                .full_text_search(FullTextSearchQuery::new_query(query))
+                .unwrap();
+            let batch = scanner.try_into_batch().await.unwrap();
+            let ids = batch["id"].as_primitive::<Int32Type>();
+            let scores = batch["_score"].as_primitive::<Float32Type>();
+            (0..batch.num_rows())
+                .map(|i| (ids.value(i), scores.value(i)))
+                .collect::<Vec<_>>()
+        }
+    };
+
+    let before = scan_target(ds.clone(), target_fragment.clone()).await;
+    assert_eq!(
+        before.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![1, 0],
+        "expected rare term 'java' (id=1) to outrank repeated 'rust' (id=0): {before:?}"
+    );
+
+    let outside_columns: Vec<ArrayRef> = outside_fields
+        .iter()
+        .map(|field_id| match field_id {
+            1 => Arc::new(StringArray::from(vec!["rust"])) as ArrayRef,
+            2 => Arc::new(StringArray::from(vec!["x"])) as ArrayRef,
+            other => panic!("unexpected field id {other}"),
+        })
+        .collect();
+    let mut ds = commit_overlay(
+        ds,
+        "outside_same_value_overlay",
+        1,
+        outside_fields,
+        OverlayCoverage::dense(roaring::RoaringBitmap::from_iter([0])),
+        outside_columns,
+    )
+    .await;
+    if overlay_target {
+        ds = commit_overlay(
+            ds,
+            "target_same_value_overlay",
+            0,
+            &[1, 2],
+            OverlayCoverage::dense(roaring::RoaringBitmap::from_iter([0])),
+            vec![
+                Arc::new(StringArray::from(vec!["rust rust"])),
+                Arc::new(StringArray::from(vec!["x"])),
+            ],
+        )
+        .await;
+    }
+
+    let target_fragment = ds.get_fragments()[0].metadata().clone();
+    let after = scan_target(ds, target_fragment).await;
+    assert_eq!(
+        after, before,
+        "an overlay outside with_fragments moved BM25F scores/ranking"
+    );
+}
+
 /// `optimize_indices` refuses to merge segments whose domains disagree. This
 /// pins the other half: publishing one named index that holds both is refused
 /// at commit time too, so a mixed *within-index* set is not a state Lance's
