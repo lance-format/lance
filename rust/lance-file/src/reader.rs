@@ -533,6 +533,12 @@ pub(crate) trait ReadProjection: Debug + Send + Sync {
         None
     }
 
+    /// How this version maps a field to physical columns: whether the field has
+    /// its own column, and whether its children have columns.
+    fn field_column_shape(&self) -> fn(&Field) -> (bool, bool) {
+        structural::field_column_shape
+    }
+
     fn read_length(&self, prepared: &PreparedProjection) -> Result<u64>;
 
     async fn prepare(
@@ -2651,10 +2657,17 @@ impl DecodeEngine {
         }
         let original = projection.unwrap_or_else(|| self.base_projection.clone());
         let mut expanded = original.clone();
-        let output_schema = if expand_blobs {
-            expanded.expand_blob_descriptors(self.schema())?
-        } else {
-            None
+        // Without the stored file schema the reader cannot tell which children a
+        // packed column holds. Preparing such a projection reports that error.
+        let output_schema = match &self.metadata_provider {
+            FileMetadataProvider::Indexed(index) if !index.has_stored_schema && !expand_blobs => {
+                None
+            }
+            _ => expanded.expand_packed_fields(
+                self.schema(),
+                self.read_projection.field_column_shape(),
+                expand_blobs,
+            )?,
         };
         let (prepared, read_len) = self
             .read_projection
@@ -2684,7 +2697,11 @@ impl DecodeEngine {
         }
         let original = projection.unwrap_or_else(|| self.base_projection.clone());
         let mut expanded = original.clone();
-        let output_schema = expanded.expand_blob_descriptors(self.schema())?;
+        let output_schema = expanded.expand_packed_fields(
+            self.schema(),
+            self.read_projection.field_column_shape(),
+            true,
+        )?;
         FileReader::validate_projection(&expanded, metadata)?;
         let prepared = PreparedProjection {
             column_infos: metadata.column_infos.clone(),

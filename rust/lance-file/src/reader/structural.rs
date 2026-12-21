@@ -274,7 +274,7 @@ pub fn validate_global_buffers(buffers: &[BufferDescriptor]) -> Result<()> {
     Ok(())
 }
 
-fn field_column_shape(field: &Field) -> (bool, bool) {
+pub fn field_column_shape(field: &Field) -> (bool, bool) {
     if field.is_blob() || field.is_packed_struct() {
         return (true, false);
     }
@@ -291,12 +291,23 @@ pub fn physical_column_count(field: &Field) -> usize {
 }
 
 fn visit_physical_fields<'a>(fields: &'a [Field], visit: &mut impl FnMut(&'a Field)) {
+    visit_column_fields(fields, field_column_shape, visit);
+}
+
+/// Visit the fields that own a physical column, in column order. `shape` returns
+/// whether a field has its own column and whether its children have columns.
+fn visit_column_fields<'a>(
+    fields: &'a [Field],
+    shape: fn(&Field) -> (bool, bool),
+    visit: &mut impl FnMut(&'a Field),
+) {
     for field in fields {
-        let (_, recurse) = field_column_shape(field);
-        if recurse {
-            visit_physical_fields(&field.children, visit);
-        } else {
+        let (contributes, recurse) = shape(field);
+        if contributes {
             visit(field);
+        }
+        if recurse {
+            visit_column_fields(&field.children, shape, visit);
         }
     }
 }
@@ -320,6 +331,29 @@ fn blob_descriptor_child_matches(child: &Field, stored: &Field) -> bool {
     stored
         .child(&child.name)
         .is_some_and(|source| source.data_type() == child.data_type())
+}
+
+/// Whether `projected` leaves out children that `stored` has, at any depth.
+/// Equal child counts are not compared by name: a table can rename children
+/// after the file was written, and they still decode by position.
+fn omits_stored_children(projected: &Field, stored: &Field) -> bool {
+    if projected.children.len() != stored.children.len() {
+        return true;
+    }
+    projected
+        .children
+        .iter()
+        .zip(&stored.children)
+        .any(|(projected, stored)| omits_stored_children(projected, stored))
+}
+
+/// Whether every projected child exists under the same path in `stored`.
+fn selects_stored_children(projected: &Field, stored: &Field) -> bool {
+    projected.children.iter().all(|child| {
+        stored.child(&child.name).is_some_and(|source| {
+            source.logical_type == child.logical_type && selects_stored_children(child, source)
+        })
+    })
 }
 
 pub fn has_blob_v2_descriptor_layout(field: &Field) -> bool {
@@ -431,18 +465,22 @@ fn validate_indexed_opaque_fields(
 }
 
 impl ReaderProjection {
-    /// A packed Blob descriptor occupies one physical column. Its decoder consumes
-    /// children in physical order, even when only a subset is requested by name.
+    /// A packed struct or packed Blob descriptor occupies one physical column. Its
+    /// decoder consumes children in physical order, even when only a subset is
+    /// requested by name. Blob descriptors are expanded only if `expand_blobs`.
+    /// `shape` describes how the file version maps fields to physical columns.
     /// Return the requested schema for projection after decoding if expansion was needed.
-    pub(super) fn expand_blob_descriptors(
+    pub(super) fn expand_packed_fields(
         &mut self,
         file_schema: &Schema,
+        shape: fn(&Field) -> (bool, bool),
+        expand_blobs: bool,
     ) -> Result<Option<Arc<arrow_schema::Schema>>> {
-        if !self
-            .schema
-            .fields_pre_order()
-            .any(is_partial_blob_descriptor)
-        {
+        let is_candidate = |field: &Field| {
+            (expand_blobs && is_partial_blob_descriptor(field))
+                || (field.is_packed_struct() && !field.is_blob())
+        };
+        if !self.schema.fields_pre_order().any(is_candidate) {
             return Ok(None);
         }
 
@@ -452,11 +490,22 @@ impl ReaderProjection {
             fields: &mut [Field],
             indices: &mut std::slice::Iter<'_, u32>,
             stored_fields: &[&Field],
-        ) -> Result<()> {
+            shape: fn(&Field) -> (bool, bool),
+            expand_blobs: bool,
+        ) -> Result<bool> {
+            let mut expanded = false;
             for field in fields {
-                let (_, recurse) = field_column_shape(field);
-                if recurse {
-                    expand(&mut field.children, indices, stored_fields)?;
+                let (contributes, recurse) = shape(field);
+                if !contributes {
+                    if recurse {
+                        expanded |= expand(
+                            &mut field.children,
+                            indices,
+                            stored_fields,
+                            shape,
+                            expand_blobs,
+                        )?;
+                    }
                     continue;
                 }
                 let index = indices.next().ok_or_else(|| {
@@ -465,7 +514,7 @@ impl ReaderProjection {
                         field.name
                     ))
                 })?;
-                if is_partial_blob_descriptor(field) {
+                if expand_blobs && is_partial_blob_descriptor(field) {
                     let stored = stored_fields
                         .get(*index as usize)
                         .filter(|f| f.is_blob_v2() && f.is_packed_struct())
@@ -484,20 +533,49 @@ impl ReaderProjection {
                         }
                     }
                     field.children.clone_from(&stored.children);
+                    expanded = true;
+                } else if field.is_packed_struct()
+                    && !field.is_blob()
+                    && let Some(stored) = stored_fields
+                        .get(*index as usize)
+                        .filter(|f| f.is_packed_struct() && !f.is_blob())
+                    && omits_stored_children(field, stored)
+                {
+                    if !selects_stored_children(field, stored) {
+                        return Err(Error::invalid_input(format!(
+                            "Projected children of packed struct '{}' do not match the children stored in physical column {index}",
+                            field.name
+                        )));
+                    }
+                    field.children.clone_from(&stored.children);
+                    expanded = true;
+                }
+                if recurse {
+                    expanded |= expand(
+                        &mut field.children,
+                        indices,
+                        stored_fields,
+                        shape,
+                        expand_blobs,
+                    )?;
                 }
             }
-            Ok(())
+            Ok(expanded)
         }
 
         let requested = Arc::new(arrow_schema::Schema::from(self.schema.as_ref()));
         let mut stored_fields = Vec::new();
-        visit_physical_fields(&file_schema.fields, &mut |field| stored_fields.push(field));
-        expand(
+        visit_column_fields(&file_schema.fields, shape, &mut |field| {
+            stored_fields.push(field);
+        });
+        let expanded = expand(
             &mut Arc::make_mut(&mut self.schema).fields,
             &mut self.column_indices.iter(),
             &stored_fields,
+            shape,
+            expand_blobs,
         )?;
-        Ok(Some(requested))
+        Ok(expanded.then_some(requested))
     }
 }
 

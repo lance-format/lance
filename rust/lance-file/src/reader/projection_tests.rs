@@ -2234,3 +2234,138 @@ async fn test_projection_cache_distinguishes_schema_metadata() {
     assert_eq!(blocking_tag_1.as_deref(), Some("v1"));
     assert_eq!(blocking_tag_2.as_deref(), Some("v2"));
 }
+
+/// A packed struct is one physical column that decodes its children by position,
+/// so projecting some of them must not return a sibling's values.
+#[rstest]
+#[case::fixed_v2_0(ConcreteFileVersion::V2_0, false)]
+#[case::fixed_v2_1(ConcreteFileVersion::V2_1, false)]
+#[case::fixed_v2_2(ConcreteFileVersion::V2_2, false)]
+#[case::fixed_v2_3(ConcreteFileVersion::V2_3, false)]
+#[case::variable_v2_2(ConcreteFileVersion::V2_2, true)]
+#[case::variable_v2_3(ConcreteFileVersion::V2_3, true)]
+#[tokio::test]
+async fn test_project_packed_struct_children(
+    #[case] version: ConcreteFileVersion,
+    #[case] has_strings: bool,
+    #[values(&["s.b"], &["s.a"], &["s.c", "id"], &["s.a", "s.c"], &["s"])] columns: &[&str],
+) {
+    const NUM_ROWS: i32 = 100;
+    let child = |base: i32| -> ArrayRef {
+        let values = (0..NUM_ROWS).map(move |row| base + row);
+        if has_strings {
+            Arc::new(StringArray::from_iter_values(
+                values.map(|value| format!("value-{value}")),
+            ))
+        } else {
+            Arc::new(Int32Array::from_iter_values(values))
+        }
+    };
+    let children = [("a", child(1000)), ("b", child(2000)), ("c", child(3000))];
+    let struct_of = |names: &[&str]| -> ArrayRef {
+        let (fields, arrays): (Vec<_>, Vec<_>) = children
+            .iter()
+            .filter(|(name, _)| names.contains(name))
+            .map(|(name, array)| {
+                (
+                    Field::new(*name, array.data_type().clone(), false),
+                    array.clone(),
+                )
+            })
+            .unzip();
+        Arc::new(StructArray::new(fields.into(), arrays, None))
+    };
+    let id = Arc::new(Int32Array::from_iter_values(0..NUM_ROWS)) as ArrayRef;
+    let batch_of = |names: &[&str], id_position: Option<usize>| {
+        let packed = struct_of(names);
+        let packed_field = Field::new("s", packed.data_type().clone(), false).with_metadata(
+            HashMap::from([("lance-encoding:packed".to_string(), "true".to_string())]),
+        );
+        let mut fields = vec![packed_field];
+        let mut arrays = vec![packed];
+        if let Some(position) = id_position {
+            fields.insert(position, Field::new("id", DataType::Int32, false));
+            arrays.insert(position, id.clone());
+        }
+        RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), arrays).unwrap()
+    };
+    let written = batch_of(&["a", "b", "c"], Some(0));
+
+    let fs = FsFixture::default();
+    write_lance_file(
+        RecordBatchIterator::new([Ok(written.clone())], written.schema()),
+        &fs,
+        version,
+        FileWriterOptions::default(),
+    )
+    .await;
+
+    let names = columns
+        .iter()
+        .filter_map(|column| column.strip_prefix("s."))
+        .collect::<Vec<_>>();
+    let names = if names.is_empty() {
+        vec!["a", "b", "c"]
+    } else {
+        names
+    };
+    // Columns come back in the order they are requested, not in file order.
+    let id_position = columns.iter().position(|column| *column == "id");
+    let expected = batch_of(&names, id_position).slice(10, 50);
+    let column_names = |batch: &RecordBatch| {
+        let schema = batch.schema();
+        let names = schema.fields().iter().map(|field| field.name().clone());
+        names.collect::<Vec<_>>()
+    };
+
+    let file_scheduler = fs
+        .scheduler
+        .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+        .await
+        .unwrap();
+    let reader = FileReader::try_open(
+        file_scheduler,
+        None,
+        Arc::<DecoderPlugins>::default(),
+        &test_cache(),
+        FileReaderOptions::default(),
+    )
+    .await
+    .unwrap();
+    let projection =
+        versions::reader_projection_from_column_names(version, reader.schema(), columns).unwrap();
+    let batches = reader
+        .read_stream_projected(
+            ReadBatchParams::Range(10..60),
+            16,
+            4,
+            projection.clone(),
+            FilterExpression::no_filter(),
+        )
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
+    assert_eq!(column_names(&actual), column_names(&expected));
+    assert_eq!(actual.columns(), expected.columns());
+
+    let batches = tokio::task::spawn_blocking(move || {
+        reader
+            .read_stream_projected_blocking(
+                ReadBatchParams::Range(10..60),
+                16,
+                Some(projection),
+                FilterExpression::no_filter(),
+            )
+            .unwrap()
+            .collect::<ArrowResult<Vec<_>>>()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let actual = concat_batches(&batches[0].schema(), &batches).unwrap();
+    assert_eq!(column_names(&actual), column_names(&expected));
+    assert_eq!(actual.columns(), expected.columns());
+}

@@ -174,7 +174,7 @@ pub async fn prepare_projection(
     }
 }
 
-fn field_column_shape(field: &Field) -> (bool, bool) {
+pub fn field_column_shape(field: &Field) -> (bool, bool) {
     if field.is_blob() || field.is_packed_struct() {
         return (true, false);
     }
@@ -328,6 +328,10 @@ impl ReadProjection for V20ReadProjection {
             projection,
             metadata_index,
         ))
+    }
+
+    fn field_column_shape(&self) -> fn(&Field) -> (bool, bool) {
+        field_column_shape
     }
 
     fn read_length(&self, prepared: &PreparedProjection) -> Result<u64> {
