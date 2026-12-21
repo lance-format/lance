@@ -1778,12 +1778,32 @@ fn convert_schema_from_operation(
 
 type DataFileIdentity = (Option<u32>, String);
 
+/// Map positional field IDs in newly written files to the dataset's field IDs.
+///
+/// Files staged through the fragment API already carry the dataset's field IDs.
+/// `field_id_remap` maps positional IDs, so an ID that appears only among its
+/// targets cannot be positional: the files already use the dataset's IDs and
+/// must stay as they are.
 fn remap_fragment_field_ids(
     fragments: &mut [Fragment],
     field_id_remap: &HashMap<i32, i32>,
     retained_files: &HashSet<DataFileIdentity>,
 ) {
     if field_id_remap.is_empty() {
+        return;
+    }
+    let assigned_ids: HashSet<i32> = field_id_remap
+        .values()
+        .copied()
+        .filter(|id| !field_id_remap.contains_key(id))
+        .collect();
+    let has_assigned_ids = fragments
+        .iter()
+        .flat_map(|fragment| fragment.referenced_lance_files())
+        .filter(|file| !retained_files.contains(&(file.base_id, file.path.clone())))
+        .flat_map(|file| file.fields.iter())
+        .any(|field_id| assigned_ids.contains(field_id));
+    if has_assigned_ids {
         return;
     }
     for fragment in fragments {
@@ -2667,10 +2687,15 @@ fn inner_commit_to_uri<'local>(
 
 #[cfg(test)]
 mod tests {
+    use arrow_array::{
+        ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, cast::AsArray, types::Int32Type,
+    };
     use arrow_schema::{
         DataType as ArrowDataType, Field as ArrowField, Fields as ArrowFields,
         Schema as ArrowSchema,
     };
+    use lance::{Dataset, dataset::NewColumnTransform};
+    use rstest::rstest;
     use std::{collections::HashMap, sync::Arc};
 
     use super::*;
@@ -2785,6 +2810,112 @@ mod tests {
         assert_eq!(schema.field("a").unwrap().data_type(), ArrowDataType::Utf8);
         assert!(schema.metadata.is_empty());
         assert!(field_id_remap.is_empty());
+    }
+
+    /// New files carry either the IDs assigned from the dataset, as the fragment
+    /// API writes them, or the positional IDs of a schema without IDs. Both must
+    /// commit the values under the column they were written for.
+    #[rstest]
+    #[case::fragment_api_one_column(1, false)]
+    #[case::fragment_api_two_columns(2, false)]
+    #[case::fragment_api_three_columns(3, false)]
+    #[case::positional_one_column(1, true)]
+    #[case::positional_two_columns(2, true)]
+    #[tokio::test]
+    async fn legacy_java_merge_after_drop_keeps_new_column_values(
+        #[case] num_new_columns: usize,
+        #[case] positional_ids: bool,
+    ) {
+        let int_batch = |columns: &[(&str, Vec<i32>)]| {
+            RecordBatch::try_from_iter_with_nullable(columns.iter().map(|(name, values)| {
+                (
+                    *name,
+                    Arc::new(Int32Array::from(values.clone())) as ArrayRef,
+                    true,
+                )
+            }))
+            .unwrap()
+        };
+        let base = int_batch(&[
+            ("a", vec![1, 2, 3]),
+            ("b", vec![4, 5, 6]),
+            ("c", vec![7, 8, 9]),
+        ]);
+        let new_columns = [
+            ("d", vec![10, 20, 30]),
+            ("e", vec![100, 200, 300]),
+            ("f", vec![1000, 2000, 3000]),
+        ];
+        let new_columns = &new_columns[..num_new_columns];
+
+        let schema = base.schema();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(base)], schema),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        dataset.drop_columns(&["a"]).await.unwrap();
+
+        let added = int_batch(new_columns);
+        let added_schema = added.schema();
+        let (mut fragment, merged_schema) = dataset.get_fragments()[0]
+            .add_columns(
+                NewColumnTransform::Reader(Box::new(RecordBatchIterator::new(
+                    [Ok(added)],
+                    added_schema,
+                ))),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        if positional_ids {
+            // The new columns follow `b` and `c`.
+            let new_file = fragment.files.last_mut().unwrap();
+            new_file.fields = (2..2 + num_new_columns as i32).collect::<Vec<_>>().into();
+        }
+
+        let manifest = dataset.manifest();
+        let ConvertedSchema {
+            schema,
+            field_id_remap,
+        } = convert_arrow_schema(&ArrowSchema::from(&merged_schema), Some(manifest), "Merge")
+            .unwrap();
+        let retained_files = manifest
+            .fragments
+            .iter()
+            .flat_map(|fragment| fragment.referenced_lance_files())
+            .map(|file| (file.base_id, file.path.clone()))
+            .collect();
+        let mut fragments = vec![fragment];
+        remap_fragment_field_ids(&mut fragments, &field_id_remap, &retained_files);
+        let transaction = TransactionBuilder::new(
+            manifest.version,
+            Operation::Merge {
+                fragments,
+                schema,
+                preserves_nullability: false,
+            },
+        )
+        .build();
+        let merged = CommitBuilder::new(Arc::new(dataset))
+            .execute(transaction)
+            .await
+            .unwrap();
+
+        let batch = merged.scan().try_into_batch().await.unwrap();
+        let mut expected = vec![("b", vec![4, 5, 6]), ("c", vec![7, 8, 9])];
+        expected.extend_from_slice(new_columns);
+        assert_eq!(batch.num_columns(), expected.len());
+        for (name, values) in expected {
+            assert_eq!(
+                batch[name].as_primitive::<Int32Type>(),
+                &Int32Array::from(values),
+                "column {name}"
+            );
+        }
     }
 
     #[test]
