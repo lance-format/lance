@@ -91,6 +91,7 @@ pub(crate) mod rowids;
 pub(crate) mod scanner;
 pub(crate) mod schema;
 pub(crate) mod session;
+pub(crate) mod stats;
 pub(crate) mod storage_options;
 pub(crate) mod tracing;
 pub(crate) mod transaction;
@@ -320,6 +321,8 @@ fn lance(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<LancePageMetadata>()?;
     m.add_class::<LanceBufferDescriptor>()?;
     m.add_class::<BFloat16>()?;
+    m.add_class::<stats::Statistics>()?;
+    m.add_class::<stats::StatisticsAccumulator>()?;
     m.add_class::<CleanupStats>()?;
     m.add_class::<ExpireVersionsStats>()?;
     m.add_class::<ExpireVersionsPlan>()?;

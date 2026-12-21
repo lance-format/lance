@@ -1418,6 +1418,34 @@ class BFloat16:
 
 def bfloat16_array(values: Sequence[float | None]) -> BFloat16Array: ...
 
+class Statistics:
+    """Snapshot from :class:`StatisticsAccumulator`.
+
+    ``min`` and ``max`` are PyArrow scalars, or ``None`` when no value
+    contributes to the extrema. ``nan_count`` and ``negative_nan_count`` are
+    ``None`` when a NaN sign split is not tracked. ``item_nulls`` is ``None``
+    for non-list types.
+    """
+
+    min: Optional[pa.Scalar]
+    max: Optional[pa.Scalar]
+    null_count: int
+    nan_count: Optional[int]
+    negative_nan_count: Optional[int]
+    item_nulls: Optional[int]
+    buffer_memory: int
+
+class StatisticsAccumulator:
+    """Accumulate min, max, null, and NaN statistics for one Arrow type.
+
+    ``statistics`` does not consume the accumulator. ``finish`` does.
+    """
+
+    def __init__(self, data_type: pa.DataType) -> None: ...
+    def update(self, array: pa.Array) -> None: ...
+    def statistics(self) -> Statistics: ...
+    def finish(self) -> Statistics: ...
+
 class PyFullTextQuery:
     @staticmethod
     def match_query(

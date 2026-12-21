@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
+import math
 import os
 import pickle
 import re
@@ -21,6 +22,8 @@ from lance.arrow import (
     ImageArray,
     ImageURIArray,
     PandasBFloat16Array,
+    Statistics,
+    StatisticsAccumulator,
     bfloat16_array,
 )
 from lance.file import LanceFileReader
@@ -686,3 +689,96 @@ def test_image_array_pickle(tmp_path: Path, png_uris):
         data = pickle.dumps(arr)
         arr2 = pickle.loads(data)
         assert arr == arr2
+
+
+def _scalar_value(scalar: pa.Scalar | None):
+    assert isinstance(scalar, pa.Scalar)
+    return scalar.as_py()
+
+
+def test_statistics_accumulator_int32_with_null():
+    # Matches the Rust StatisticsAccumulator doctest.
+    acc = StatisticsAccumulator(pa.int32())
+    acc.update(pa.array([1, None, 3], type=pa.int32()))
+    stats = acc.statistics()
+
+    assert isinstance(stats, Statistics)
+    assert stats.null_count == 1
+    assert stats.nan_count is None
+    assert stats.negative_nan_count is None
+    assert stats.item_nulls is None
+    assert _scalar_value(stats.min) == 1
+    assert _scalar_value(stats.max) == 3
+    assert isinstance(stats.buffer_memory, int)
+    assert stats.buffer_memory > 0
+    # statistics() does not consume the accumulator.
+    assert _scalar_value(acc.statistics().max) == 3
+
+
+def test_statistics_accumulator_float_nan_sign():
+    negative_nan = math.copysign(float("nan"), -1.0)
+    acc = StatisticsAccumulator(pa.float64())
+    acc.update(
+        pa.array([2.0, float("nan"), negative_nan, None, -7.0], type=pa.float64())
+    )
+    stats = acc.statistics()
+
+    assert stats.null_count == 1
+    assert stats.nan_count == 2
+    assert stats.negative_nan_count == 1
+    assert stats.item_nulls is None
+    assert _scalar_value(stats.min) == -7.0
+    assert _scalar_value(stats.max) == 2.0
+
+
+def test_statistics_accumulator_list_item_nulls():
+    values = pa.array([[1, None, 5], [None, 3]], type=pa.list_(pa.int32()))
+    acc = StatisticsAccumulator(values.type)
+    acc.update(values)
+    stats = acc.statistics()
+
+    assert stats.null_count == 0
+    assert stats.item_nulls == 2
+    assert stats.nan_count is None
+    assert stats.negative_nan_count is None
+    assert _scalar_value(stats.min) == 1
+    assert _scalar_value(stats.max) == 5
+
+
+def test_statistics_accumulator_batches_accumulate():
+    acc = StatisticsAccumulator(pa.int32())
+    acc.update(pa.array([5, 3], type=pa.int32()))
+    first = acc.statistics()
+    assert _scalar_value(first.min) == 3
+    assert _scalar_value(first.max) == 5
+    assert first.null_count == 0
+    first_bytes = first.buffer_memory
+
+    acc.update(pa.array([1, None, 7], type=pa.int32()))
+    stats = acc.statistics()
+    assert _scalar_value(stats.min) == 1
+    assert _scalar_value(stats.max) == 7
+    assert stats.null_count == 1
+    assert stats.buffer_memory > first_bytes
+
+
+def test_statistics_accumulator_dtype_mismatch():
+    acc = StatisticsAccumulator(pa.int32())
+    with pytest.raises(ValueError, match="Type mismatch"):
+        acc.update(pa.array([1.0], type=pa.float64()))
+    stats = acc.statistics()
+    assert stats.null_count == 0
+    assert stats.min is None
+    assert stats.max is None
+
+
+def test_statistics_accumulator_finish_consumes():
+    acc = StatisticsAccumulator(pa.int32())
+    acc.update(pa.array([4], type=pa.int32()))
+    stats = acc.finish()
+    assert _scalar_value(stats.min) == 4
+    assert _scalar_value(stats.max) == 4
+    with pytest.raises(ValueError, match="consumed"):
+        acc.update(pa.array([5], type=pa.int32()))
+    with pytest.raises(ValueError, match="consumed"):
+        acc.statistics()
