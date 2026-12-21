@@ -1287,7 +1287,7 @@ mod tests {
                     // The first batch establishes a floor that needs beta.
                     tied.as_str()
                 } else if doc == must_miss {
-                    // Both SHOULDs match in the gap before the next MUST block.
+                    // Both optional terms match in the gap before the next MUST block.
                     optional_only.as_str()
                 } else if doc == next_block_winner {
                     winner.as_str()
