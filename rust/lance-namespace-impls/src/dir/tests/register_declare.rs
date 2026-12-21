@@ -1045,6 +1045,93 @@ async fn test_create_table_v1_mode_honors_mode() {
     );
 }
 
+/// Write a table without a manifest, then open its root with the manifest and
+/// directory listing enabled. Reads find the table; the manifest does not have it.
+async fn create_table_missing_from_manifest(
+    root: &str,
+    migration_enabled: bool,
+) -> DirectoryNamespace {
+    use lance_namespace::models::CreateTableRequest;
+
+    let directory_only = DirectoryNamespaceBuilder::new(root)
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap();
+    let mut request = CreateTableRequest::new();
+    request.id = Some(vec!["test_table".to_string()]);
+    directory_only
+        .create_table(
+            request,
+            bytes::Bytes::from(create_non_empty_test_ipc_data()),
+        )
+        .await
+        .unwrap();
+    DirectoryNamespaceBuilder::new(root)
+        .dir_listing_to_manifest_migration_enabled(migration_enabled)
+        .build()
+        .await
+        .unwrap()
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_create_table_modes_for_table_missing_from_manifest(
+    #[values(false, true)] migration_enabled: bool,
+) {
+    use lance_namespace::models::CreateTableRequest;
+
+    let temp_dir = TempStdDir::default();
+    let namespace =
+        create_table_missing_from_manifest(temp_dir.to_str().unwrap(), migration_enabled).await;
+    let create = |mode: Option<&str>| {
+        let mut request = CreateTableRequest::new();
+        request.id = Some(vec!["test_table".to_string()]);
+        request.mode = mode.map(str::to_string);
+        namespace.create_table(
+            request,
+            bytes::Bytes::from(create_single_row_test_ipc_data()),
+        )
+    };
+    let count_rows = async || {
+        open_dataset(&namespace, "test_table")
+            .await
+            .count_rows(None)
+            .await
+            .unwrap()
+    };
+
+    let response = create(Some("exist_ok")).await.unwrap();
+    assert!(response.location.unwrap().ends_with("test_table.lance"));
+    assert_eq!(count_rows().await, 2);
+
+    let error = create(None).await.unwrap_err();
+    assert_eq!(mutation_error_code(error), ErrorCode::TableAlreadyExists);
+    assert_eq!(count_rows().await, 2);
+
+    let response = create(Some("overwrite")).await.unwrap();
+    assert_eq!(response.version, Some(2));
+    assert_eq!(count_rows().await, 1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_declare_table_missing_from_manifest_already_exists(
+    #[values(false, true)] migration_enabled: bool,
+) {
+    use lance_namespace::models::DeclareTableRequest;
+
+    let temp_dir = TempStdDir::default();
+    let namespace =
+        create_table_missing_from_manifest(temp_dir.to_str().unwrap(), migration_enabled).await;
+    let mut request = DeclareTableRequest::new();
+    request.id = Some(vec!["test_table".to_string()]);
+    let error = namespace.declare_table(request).await.unwrap_err();
+    assert_eq!(mutation_error_code(error), ErrorCode::TableAlreadyExists);
+    let dataset = open_dataset(&namespace, "test_table").await;
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 2);
+}
+
 #[tokio::test]
 async fn test_create_table_v1_rejects_deregistered_table_in_every_mode() {
     use lance_namespace::models::{CreateTableRequest, DeregisterTableRequest, TableExistsRequest};

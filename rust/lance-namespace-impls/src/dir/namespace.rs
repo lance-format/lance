@@ -455,6 +455,33 @@ impl LanceNamespace for DirectoryNamespace {
         self.record_op("create_table");
         if let Some(manifest_ns) = self.manifest_ns_for_write().await? {
             let identity = request.identity.clone();
+            if let Some(table_name) = self
+                .listed_table_missing_from_manifest(&manifest_ns, &request.id)
+                .await?
+            {
+                match CreateTableMode::parse(request.mode.as_deref())? {
+                    CreateTableMode::Create => {
+                        return Err(NamespaceError::TableAlreadyExists {
+                            message: table_name,
+                        }
+                        .into());
+                    }
+                    CreateTableMode::ExistOk => {
+                        let table_uri = self.table_full_uri(&table_name);
+                        let storage_options = self
+                            .get_storage_options_for_table(&table_uri, true, identity.as_deref())
+                            .await?;
+                        return Ok(CreateTableResponse {
+                            location: Some(table_uri),
+                            storage_options,
+                            ..Default::default()
+                        });
+                    }
+                    // The write below replaces the data and adds the table to
+                    // the manifest.
+                    CreateTableMode::Overwrite => {}
+                }
+            }
             let mut response = manifest_ns.create_table(request, request_data).await?;
             // The manifest namespace returns its own storage options, which can hold
             // the namespace's static credentials. Hand out what describe_table would.
@@ -557,6 +584,15 @@ impl LanceNamespace for DirectoryNamespace {
     async fn declare_table(&self, request: DeclareTableRequest) -> Result<DeclareTableResponse> {
         self.record_op("declare_table");
         if let Some(manifest_ns) = self.manifest_ns_for_write().await? {
+            if let Some(table_name) = self
+                .listed_table_missing_from_manifest(&manifest_ns, &request.id)
+                .await?
+            {
+                return Err(NamespaceError::TableAlreadyExists {
+                    message: table_name,
+                }
+                .into());
+            }
             let mut response = manifest_ns.declare_table(request.clone()).await?;
             if let Some(ref location) = response.location {
                 // For backwards compatibility, only skip vending credentials when explicitly set to false
