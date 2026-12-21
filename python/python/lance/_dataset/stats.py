@@ -81,6 +81,71 @@ class LanceStats:
         ----------
         index_name: str
             The name of the index to get statistics for.
+
+        Returns
+        -------
+        dict
+            The statistics of the index. Keys that apply to every index type:
+
+            ``index_type``, ``name``
+                The type and the name of the index.
+            ``num_segments`` (also ``num_indices``)
+                The number of segments of the index.
+            ``segments`` (also ``indices``)
+                One dictionary per segment with the statistics of its index
+                type. The keys differ between index types.
+            ``segment_formats``
+                One dictionary per segment, in the same order, describing how
+                the segment is stored. See below.
+            ``num_segments_behind``
+                The number of segments with ``behind`` set in
+                ``segment_formats``.
+            ``num_indexed_fragments``, ``num_unindexed_fragments``
+                The number of fragments the index covers and does not cover.
+            ``num_indexed_rows``, ``num_unindexed_rows``
+                The number of rows the index covers and does not cover.
+            ``num_indexed_rows_per_delta``
+                The number of rows covered by each segment.
+            ``updated_at_timestamp_ms``
+                When the newest segment was created, in milliseconds since the
+                Unix epoch, or None if it is not recorded.
+
+            Each entry of ``segment_formats`` has these keys:
+
+            ``uuid``
+                The UUID of the segment.
+            ``results_are_row_addrs``
+                True if the segment stores row addresses,
+                ``(fragment_id << 32) | offset``, rather than stable row IDs.
+                It is only meaningful on a dataset with stable row IDs. Without
+                stable row IDs a row ID is a row address, yet the value is
+                False for the segments of scalar and vector indices alike, so
+                do not read False there as "stores stable row IDs". On a
+                dataset with stable row IDs, check it on every segment before
+                compacting with ``defer_index_remap=True``.
+            ``minor_version``, ``current_minor_version``, ``behind``
+                The minor version of the layout the segment was written in,
+                the minor version the index type writes now, and whether the
+                segment is behind. Only a dataset that tracks minor versions
+                (see :py:meth:`lance.LanceDataset.start_tracking_index_minor_versions`)
+                has segments behind. ``optimize.optimize_indices`` rebuilds
+                them within the budget ``max_rows_to_upgrade``.
+
+        Examples
+        --------
+        Check whether every segment of an index stores row addresses:
+
+        >>> import tempfile
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> with tempfile.TemporaryDirectory() as tmp:
+        ...     ds = lance.write_dataset(
+        ...         pa.table({"id": [1, 2, 3]}), tmp, enable_stable_row_ids=True
+        ...     )
+        ...     ds.create_scalar_index("id", "BTREE", name="id_idx")
+        ...     stats = ds.stats.index_stats("id_idx")
+        ...     all(s["results_are_row_addrs"] for s in stats["segment_formats"])
+        True
         """
         index_stats = json.loads(self._ds.index_statistics(index_name))
         return index_stats
