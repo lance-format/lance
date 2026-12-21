@@ -13610,6 +13610,150 @@ def test_zone_statistics_multi_segment(tmp_path: Path):
     )
 
 
+@pytest.mark.parametrize("enable_stable_row_ids", [False, True])
+def test_zone_null_rows(tmp_path: Path, enable_stable_row_ids: bool):
+    table = pa.table(
+        {"x": pa.array([1, None, 2, None, 3, None, 4, 5], type=pa.int32())}
+    )
+    dataset = lance.write_dataset(
+        table,
+        tmp_path,
+        max_rows_per_file=4,
+        enable_stable_row_ids=enable_stable_row_ids,
+    )
+    dataset.create_scalar_index(
+        "x",
+        index_type=IndexConfig(
+            index_type="zonemap",
+            parameters={"rows_per_zone": 2, "store_null_bitmap": True},
+        ),
+        name="x_zonemap",
+    )
+    dataset.create_scalar_index("x", index_type="BTREE", name="x_btree")
+
+    null_rows = dataset.stats.zone_null_rows("x_zonemap")
+    assert null_rows is not None
+    id_column = "_rowid" if enable_stable_row_ids else "_rowaddr"
+    expected = dataset.to_table(
+        columns=["x"],
+        filter="x IS NULL",
+        with_row_id=enable_stable_row_ids,
+        with_row_address=not enable_stable_row_ids,
+    )[id_column].to_pylist()
+    assert sorted(null_rows.to_pylist()) == sorted(expected)
+    assert len(null_rows) == 3
+
+    with pytest.raises(ValueError, match="not found"):
+        dataset.stats.zone_null_rows("missing")
+    with pytest.raises(ValueError, match="not a ZoneMap"):
+        dataset.stats.zone_null_rows("x_btree")
+
+
+@pytest.mark.parametrize("defer", [False, True])
+def test_stable_null_positions_after_compaction(tmp_path: Path, defer: bool):
+    ds = lance.write_dataset(
+        pa.table({"x": pa.array([1, None, 2, None, 3, None, 4, 5], type=pa.int32())}),
+        tmp_path,
+        max_rows_per_file=4,
+        enable_stable_row_ids=True,
+    )
+    ds.create_scalar_index("x", index_type="ZONEMAP", name="x_zm")
+    assert ds.stats.zone_null_rows("x_zm").to_pylist() == [1, 3, 5]
+    ds.optimize.compact_files(target_rows_per_fragment=32, defer_index_remap=defer)
+    assert len(ds.get_fragments()) == 1
+    assert ds.stats.zone_null_rows("x_zm").to_pylist() == [1, 3, 5]
+
+
+@pytest.mark.parametrize("defer", [False, True])
+@pytest.mark.parametrize("delete_before_compact", [False, True])
+def test_zone_null_rows_after_cleanup(
+    tmp_path: Path, defer: bool, delete_before_compact: bool
+):
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "x": pa.array([1, None, 2, None, 3, None, 4, 5], type=pa.int32()),
+                "id": pa.array([0, 1, 2, 3, 4, 5, 6, 7], type=pa.int32()),
+            }
+        ),
+        tmp_path,
+        max_rows_per_file=4,
+        enable_stable_row_ids=True,
+    )
+    ds.create_scalar_index(
+        "x",
+        index_type=IndexConfig(
+            index_type="zonemap",
+            parameters={"rows_per_zone": 2, "store_null_bitmap": True},
+        ),
+        name="x_zm",
+    )
+    if delete_before_compact:
+        ds.delete("id = 1")
+    ds.optimize.compact_files(target_rows_per_fragment=32, defer_index_remap=defer)
+    assert ds.stats.zone_null_rows("x_zm").to_pylist() == [1, 3, 5]
+    ds.cleanup_old_versions(
+        retain_versions=1,
+        delete_unverified=True,
+        error_if_tagged_old_versions=False,
+    )
+    reopened = lance.dataset(tmp_path)
+    assert reopened.stats.zone_null_rows("x_zm").to_pylist() == [1, 3, 5]
+
+
+def test_zone_null_rows_aliased_segments(tmp_path: Path):
+    from dataclasses import replace
+
+    table = pa.table(
+        {"x": pa.array([1, None, 2, None, 3, None, 4, 5], type=pa.int32())}
+    )
+    dataset = lance.write_dataset(
+        table,
+        tmp_path,
+        max_rows_per_file=4,
+        enable_stable_row_ids=True,
+    )
+    dataset.create_scalar_index("x", index_type="ZONEMAP", name="x_zm")
+    original = dataset.read_transaction(dataset.version).operation.new_indices[0]
+    dataset = lance.write_dataset(
+        table,
+        tmp_path,
+        mode="append",
+        max_rows_per_file=4,
+        enable_stable_row_ids=True,
+    )
+    aliased = replace(
+        original,
+        dataset_version=dataset.version,
+        fragment_ids={2, 3},
+        local_fragment_aliases={0: 2, 1: 3},
+    )
+    dataset = lance.LanceDataset.commit(
+        dataset.uri,
+        lance.LanceOperation.CreateIndex(
+            new_indices=[aliased], removed_indices=[original]
+        ),
+        read_version=dataset.version,
+    )
+    assert dataset.stats.zone_null_rows("x_zm").to_pylist() == [9, 11, 13]
+
+
+def test_zone_null_rows_without_bitmap(tmp_path: Path):
+    dataset = lance.write_dataset(
+        pa.table({"x": pa.array([1, None, 2, None], type=pa.int32())}),
+        tmp_path,
+    )
+    dataset.create_scalar_index(
+        "x",
+        index_type=IndexConfig(
+            index_type="zonemap",
+            parameters={"rows_per_zone": 2, "store_null_bitmap": False},
+        ),
+        name="x_zonemap",
+    )
+    assert dataset.stats.zone_null_rows("x_zonemap") is None
+
+
 def test_stats(tmp_path: Path):
     table = pa.table({"x": [1, 2, 3, 4], "y": ["foo", "bar", "baz", "qux"]})
     dataset = lance.write_dataset(table, tmp_path)
