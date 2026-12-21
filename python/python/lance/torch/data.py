@@ -317,7 +317,7 @@ class LanceDataset(torch.utils.data.IterableDataset):
             Batch size to yield for each iteration.
         columns : list of str, optional
             The names of the column to read, by default None, which means reading all
-            columns.
+            columns. A nested field is named by its path, such as ``"meta.score"``.
         samples : int, optional
             Target number of sampled rows. Zero or None leaves selection to the
             sampler. A positive value cannot be combined with an explicit sampler.
@@ -489,6 +489,10 @@ class LanceDataset(torch.utils.data.IterableDataset):
             return self.dataset.schema
         if isinstance(self.columns, dict):
             return self.dataset.scanner(columns=self.columns).projected_schema
+        names = self.dataset.schema.names
+        if any(col not in names for col in self.columns):
+            # Nested paths and metadata columns are not top-level fields.
+            return self.dataset.scanner(columns=self.columns).projected_schema
         fields = [self.dataset.schema.field(col) for col in self.columns]
         return pa.schema(fields, metadata=self.dataset.schema.metadata)
 
@@ -559,7 +563,7 @@ class LanceDataset(torch.utils.data.IterableDataset):
 
         dataset = self.dataset
         use_blob_api = bool(self._blob_columns)
-        projected_columns = self.columns or dataset.schema.names
+        projected_columns = self._projection() or dataset.schema.names
         if use_blob_api:
             if isinstance(projected_columns, dict):
                 projected_columns = {
@@ -653,6 +657,26 @@ class LanceDataset(torch.utils.data.IterableDataset):
             yield batch
             del batch
 
+    def _projection(self) -> Optional[Union[List[str], Dict[str, str]]]:
+        """The columns to read, with nested paths as expressions.
+
+        A scan returns the nested column ``"a.b"`` as a column of that name, but
+        ``take``, which the batch samplers use, returns the struct ``a`` holding
+        only ``b``. Reading the path as an expression gives the same column on
+        both paths.
+        """
+        if not self.columns or isinstance(self.columns, dict):
+            return self.columns
+        names = self.dataset.schema.names
+        if not any("." in col and col not in names for col in self.columns):
+            return self.columns
+        # Quote top-level names, which may hold SQL syntax. Leave a blob column
+        # bare: it is matched by name and read through the blob API instead.
+        return {
+            col: f"`{col}`" if col in names and col not in self._blob_columns else col
+            for col in self.columns
+        }
+
     def _blob_columns(self) -> Dict[str, str]:
         """Maps each projected Blob (v1 or v2) output column to its source column."""
         cols = self.columns
@@ -662,10 +686,19 @@ class LanceDataset(torch.utils.data.IterableDataset):
             cols = {col: col for col in cols}
         schema = self.dataset.schema
         blob_cols = {}
+        if not isinstance(self.columns, dict) and any(
+            col not in schema.names for col in cols
+        ):
+            # Let the scanner resolve nested paths and metadata columns such as
+            # ``_rowid``, and reject columns that do not exist.
+            try:
+                self.dataset.scanner(columns=list(cols)).projected_schema
+            except ValueError as e:
+                raise KeyError(f"Cannot select columns {list(cols)}: {e}") from e
         for col, source in cols.items():
             # Dict columns map output names to SQL expressions. Only an
             # expression that is a bare column name can select a blob column.
-            if isinstance(self.columns, dict) and source not in schema.names:
+            if source not in schema.names:
                 continue
             if _is_blob_column(schema.field(source)):
                 logging.debug("Column %s is a Blob column", col)
