@@ -616,8 +616,6 @@ async fn test_duplicate_rowid_detection(
             Some(WriteParams {
                 max_rows_per_file: 4,
                 enable_stable_row_ids,
-                // Duplicate handling does not depend on the file version.
-                data_storage_version: Some(LanceFileVersion::V2_2),
                 ..Default::default()
             }),
         )
@@ -687,8 +685,6 @@ async fn test_source_dedupe_behavior_first_seen(
             Some(WriteParams {
                 max_rows_per_file: 2,
                 enable_stable_row_ids,
-                // Duplicate handling does not depend on the file version.
-                data_storage_version: Some(LanceFileVersion::V2_2),
                 ..Default::default()
             }),
         )
