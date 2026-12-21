@@ -229,6 +229,8 @@ impl TableDiscoveryMode {
 /// - `gs://` locations use GCP OAuth2 tokens
 /// - `az://` locations use Azure SAS tokens
 pub struct DirectoryNamespace {
+    /// The root the returned locations are built from: the root as given, or for
+    /// a relative or `~` root, the absolute path it resolved to at build time.
     root: String,
     /// `root` resolved once at build time; the store, the catalog and the tables are
     /// opened from it.

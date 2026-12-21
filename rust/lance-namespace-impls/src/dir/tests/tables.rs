@@ -994,7 +994,7 @@ async fn test_relative_root_stays_put_after_chdir_before_first_write() {
             .unwrap();
         std::env::set_current_dir(&second).unwrap();
 
-        namespace
+        let created = namespace
             .create_table(create_request(), ipc_data.clone())
             .await
             .unwrap();
@@ -1026,8 +1026,8 @@ async fn test_relative_root_stays_put_after_chdir_before_first_write() {
         assert_eq!(table.count_rows(None).await.unwrap(), 1);
         assert_eq!(table.schema().fields.len(), 1);
 
-        // The root is kept as given, so the location returned does not change,
-        // but the metadata comes from the table the namespace created.
+        // The returned locations open the table the namespace created, not the
+        // table of the same name under the current directory.
         let described = namespace
             .describe_table(DescribeTableRequest {
                 id: id.clone(),
@@ -1036,8 +1036,13 @@ async fn test_relative_root_stays_put_after_chdir_before_first_write() {
             })
             .await
             .unwrap();
-        assert_eq!(described.location.as_deref(), Some("db/t.lance"));
         assert_eq!(described.version, Some(table.version().version as i64));
+        for location in [&created.location, &described.location] {
+            let reopened = Dataset::open(location.as_deref().unwrap()).await.unwrap();
+            assert_eq!(reopened.schema().fields.len(), 1);
+            assert_eq!(reopened.version().version, table.version().version);
+            assert_eq!(reopened.count_rows(None).await.unwrap(), 1);
+        }
 
         namespace
             .drop_table(DropTableRequest {
@@ -1060,7 +1065,8 @@ async fn test_relative_root_stays_put_after_chdir_before_first_write() {
 }
 
 /// A `~` root names the home directory, as it does for the store, so the
-/// catalog is opened there and not under a literal `~` in the current directory.
+/// catalog is opened there and not under a literal `~` in the current directory,
+/// and the returned locations name the home directory too.
 #[tokio::test]
 async fn test_tilde_root_opens_the_catalog_under_the_home_directory() {
     let Some(home) = std::env::home_dir() else {
@@ -1077,7 +1083,10 @@ async fn test_tilde_root_opens_the_catalog_under_the_home_directory() {
         namespace.resolved_root,
         expected.as_str().trim_end_matches('/')
     );
-    assert_eq!(namespace.root, "~/lance-ns-tilde-test");
+    assert_eq!(
+        std::path::PathBuf::from(&namespace.root),
+        home.join("lance-ns-tilde-test")
+    );
 }
 
 #[tokio::test]

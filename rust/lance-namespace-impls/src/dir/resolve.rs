@@ -308,8 +308,7 @@ impl DirectoryNamespace {
             .unwrap_or_else(|| "table id '<unknown>'".to_string())
     }
 
-    /// The URI to open the table `id` at. Unlike the location `describe_table`
-    /// returns, it does not follow the current directory when the root is relative.
+    /// The URI to open the table `id` at, under the root resolved at build time.
     pub(super) async fn resolve_table_location(&self, id: &Option<Vec<String>>) -> Result<String> {
         let mut describe_req = DescribeTableRequest::new();
         describe_req.id = id.clone();
@@ -775,10 +774,8 @@ impl DirectoryNamespace {
         Ok(dataset)
     }
 
-    /// The location returned to callers for a root table, under the root as given.
-    ///
-    /// Open the table at [`Self::table_open_uri`] instead: with a relative root
-    /// this one names another table after a change of directory.
+    /// The location returned to callers for a root table. A relative root is
+    /// absolute here, so the location names this table from any directory.
     pub(super) fn table_full_uri(&self, table_name: &str) -> String {
         Self::table_uri_under(&self.root, table_name)
     }

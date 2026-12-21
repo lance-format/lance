@@ -581,6 +581,7 @@ impl DirectoryNamespaceBuilder {
     /// - Storage options are invalid
     pub async fn build(self) -> Result<DirectoryNamespace> {
         let resolved_root = Self::resolved_root(&self.root)?;
+        let root = Self::returned_root(&self.root, &resolved_root);
         let (object_store, base_path) =
             Self::initialize_object_store(&resolved_root, &self.storage_options, &self.session)
                 .await?;
@@ -642,7 +643,7 @@ impl DirectoryNamespaceBuilder {
         };
 
         Ok(DirectoryNamespace {
-            root: self.root,
+            root,
             resolved_root,
             storage_options: self.storage_options,
             session: self.session,
@@ -670,13 +671,29 @@ impl DirectoryNamespaceBuilder {
     /// the tables are opened after the build. Resolve it once here, through the
     /// same resolver the store uses, so `base_path`, the catalog and the tables
     /// come from one resolution and a later change of directory cannot move
-    /// them. URI roots are kept as given, and `root` itself is kept for the
-    /// locations the namespace returns.
+    /// them. URI roots are kept as given.
     fn resolved_root(root: &str) -> Result<String> {
         match url::Url::parse(root) {
             Ok(url) if url.scheme().len() > 1 => Ok(root.to_string()),
             _ => Ok(uri_to_url(root)?.as_str().trim_end_matches('/').to_string()),
         }
+    }
+
+    /// The root the locations the namespace returns are built from.
+    ///
+    /// A relative or `~` root is replaced by the absolute path it resolved to at
+    /// build time, so a caller that opens a returned location after a change of
+    /// directory opens the table the namespace wrote, not one of the same name
+    /// under the new directory. Absolute paths and URIs are kept as given.
+    fn returned_root(root: &str, resolved_root: &str) -> String {
+        if resolved_root == root || std::path::Path::new(root).is_absolute() {
+            return root.to_string();
+        }
+        url::Url::parse(resolved_root)
+            .ok()
+            .and_then(|url| url.to_file_path().ok())
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|| root.to_string())
     }
 
     /// Initialize the Lance ObjectStore based on the configuration
