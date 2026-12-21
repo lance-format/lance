@@ -823,6 +823,14 @@ class _Dataset:
         reference: Optional[int | str | Tuple[Optional[str], Optional[int]]] = None,
         storage_options: Optional[Dict[str, str]] = None,
     ) -> _Dataset: ...
+    def deep_clone(
+        self,
+        target_path: str,
+        reference: Optional[int | str | Tuple[Optional[str], Optional[int]]],
+        storage_options: Optional[Dict[str, str]] = None,
+        *,
+        resume: bool = False,
+    ) -> _Dataset: ...
     def restore(self, *, commit_message: Optional[str] = None) -> None: ...
     def restore_from(
         self, expected_latest_version: int, *, commit_message: Optional[str] = None
