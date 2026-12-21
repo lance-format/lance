@@ -102,7 +102,7 @@ mod tests {
     #[test]
     fn fragmented_physical_selection_is_windowed_after_deletions() {
         let rows = WINDOW_ROWS * 5;
-        let deletion_start = WINDOW_ROWS * 2 + 3;
+        let deletion_start = WINDOW_ROWS * 2 + 4;
         let requested = (0..rows)
             .step_by(5)
             .map(|offset| offset as u32)
