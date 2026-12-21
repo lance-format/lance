@@ -19,6 +19,9 @@
 //! far per-source local BM25 drifts from a globally-consistent ranking.
 //! The merged baseline is always built on local disk under `--cache-dir`,
 //! independent of the LSM `--uri` storage tier.
+//! For reproducible probes, `--corpus-file` reads one UTF-8 document per
+//! line instead of FineWeb. `--include-hits` includes the local primary
+//! keys for each query in the search JSON.
 //!
 //! Two phases, selected with `--phase`:
 //!
@@ -45,6 +48,7 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -114,6 +118,8 @@ struct Args {
     /// Build a single-merged-index ground truth and report the top-k
     /// Jaccard between local-LSM scoring and the merged index.
     with_baseline: bool,
+    include_hits: bool,
+    corpus_file: Option<PathBuf>,
     cache_dir: PathBuf,
     output: Option<PathBuf>,
 }
@@ -130,6 +136,8 @@ impl Default for Args {
             queries: 200,
             k: 10,
             with_baseline: false,
+            include_hits: false,
+            corpus_file: None,
             cache_dir: std::env::temp_dir().join("mem_wal_fineweb_fts_cache"),
             output: None,
         }
@@ -160,6 +168,10 @@ fn parse_args() -> Result<Args> {
             args.with_baseline = true;
             continue;
         }
+        if flag == "--include-hits" {
+            args.include_hits = true;
+            continue;
+        }
         let value = iter
             .next()
             .ok_or_else(|| lance_core::Error::invalid_input(format!("missing value for {flag}")))?;
@@ -178,6 +190,7 @@ fn parse_args() -> Result<Args> {
             "--batch-rows" => args.batch_rows = parse_val(&flag, &value)?,
             "--queries" => args.queries = parse_val(&flag, &value)?,
             "--k" => args.k = parse_val(&flag, &value)?,
+            "--corpus-file" => args.corpus_file = Some(PathBuf::from(value)),
             "--cache-dir" => args.cache_dir = PathBuf::from(value),
             "--output" => args.output = Some(PathBuf::from(value)),
             _ => {
@@ -319,7 +332,24 @@ async fn read_shard_text(
     Ok(taken)
 }
 
-async fn load_corpus(needed_rows: usize, cache_dir: &std::path::Path) -> Result<Vec<String>> {
+async fn load_corpus(needed_rows: usize, args: &Args) -> Result<Vec<String>> {
+    if let Some(path) = &args.corpus_file {
+        let file = std::fs::File::open(path)
+            .map_err(|e| lance_core::Error::io(format!("open {}: {e}", path.display())))?;
+        let rows = BufReader::new(file)
+            .lines()
+            .take(needed_rows)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        if rows.len() < needed_rows {
+            return Err(lance_core::Error::invalid_input(format!(
+                "{} has {} rows, need {needed_rows}",
+                path.display(),
+                rows.len()
+            )));
+        }
+        return Ok(rows);
+    }
+    let cache_dir = &args.cache_dir;
     std::fs::create_dir_all(cache_dir)
         .map_err(|e| lance_core::Error::io(format!("mkdir cache: {e}")))?;
     let shards = list_shard_paths().await?;
@@ -449,7 +479,7 @@ fn build_query_terms(sample: &[String], n: usize) -> Vec<String> {
 
 async fn run_prepare(args: &Args) -> Result<()> {
     let start = Instant::now();
-    let corpus = load_corpus(args.base_rows, &args.cache_dir).await?;
+    let corpus = load_corpus(args.base_rows, args).await?;
     let schema = make_schema();
 
     let total_batches = corpus.len().div_ceil(args.batch_rows);
@@ -687,8 +717,8 @@ async fn run_search(args: &Args) -> Result<serde_json::Value> {
     let total_memtable_rows = args.sstables * args.max_memtable_rows + active_rows;
     let sample_rows = args.base_rows.min(50_000);
     let load_rows = total_memtable_rows.max(sample_rows);
-    println!("loading {load_rows} FineWeb rows for memtable payload + query sample ...");
-    let mt_corpus = load_corpus(load_rows, &args.cache_dir).await?;
+    println!("loading {load_rows} rows for memtable payload + query sample ...");
+    let mt_corpus = load_corpus(load_rows, args).await?;
     let mt_text = &mt_corpus[..total_memtable_rows];
 
     let shard_id = Uuid::new_v4();
@@ -829,7 +859,7 @@ async fn run_search(args: &Args) -> Result<serde_json::Value> {
     // Keep writer alive so the active memtable stays reachable.
     std::mem::forget(writer);
 
-    Ok(json!({
+    let mut result = json!({
         "bench": "mem_wal_fts_read",
         "phase": "search",
         "uri_kind": if is_cloud_uri(&args.uri) { "cloud" } else { "local" },
@@ -847,7 +877,16 @@ async fn run_search(args: &Args) -> Result<serde_json::Value> {
             "mean_us": local_stats.mean_us as u64,
             "qps": local_stats.qps as u64,
         },
-    }))
+    });
+    if args.include_hits {
+        result["local"]["hit_ids"] = json!(
+            queries
+                .iter()
+                .zip(&local.top_ids)
+                .collect::<HashMap<_, _>>()
+        );
+    }
+    Ok(result)
 }
 
 // ----------------------------------------------------------------------

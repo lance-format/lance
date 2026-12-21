@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
-# Run from the workspace root with a FineWeb cache containing at least 50,000
-# text rows. The benchmark loaders still fetch the public shard listing.
+# Run from the workspace root with a FineWeb cache containing at least 1,032
+# text rows. Only the FineWeb benchmark fetches the public shard listing.
 set -euo pipefail
 shopt -s failglob
 cache=$(cd "${1:?Usage: bash test_writer_budgets.sh FINEWEB_CACHE_DIR}" && pwd)
@@ -37,12 +37,19 @@ if bench "$fineweb" "${write_args[@]}" --max-memtable-size 1048576 \
 fi
 grep 'InvalidInput.*max_unflushed_memtable_bytes=1048576' "$work/rejected.log"
 
-table=(--uri "$work/base" --base-rows 32)
+# The first five documents are the whole tier probe: two full generations
+# and one active row. The extra quartz rows serve only the default row cap.
+printf '%s\n' garnet garnet cobalt cobalt >"$work/corpus.txt"
+awk 'BEGIN {for (i = 4; i < 50000; i++) print "quartz"}' >>"$work/corpus.txt"
+table=(--uri "$work/base" --base-rows 1 --corpus-file "$work/corpus.txt")
 bench "$read_bench" --phase prepare "${table[@]}"
-bench "$read_bench" --phase search "${table[@]}" --max-memtable-rows 16 \
-    --batch-rows 4 --queries 2 --k 72 --with-baseline --output "$work/tiers.json"
-jq -e '.sstables == 2 and .active_rows == 8 and .queries == 2 and .jaccard_local_vs_merged == 1' \
-    "$work/tiers.json"
+bench "$read_bench" --phase search "${table[@]}" --max-memtable-rows 2 \
+    --batch-rows 1 --queries 3 --k 3 --include-hits --with-baseline --output "$work/tiers.json"
+# These are the only three terms in the probe. Key 0 is the base row;
+# keys 1,2 and 3,4 are in successive SSTables; key 5 is only in active.
+jq -e '.sstables == 2 and .active_rows == 1 and .queries == 3 and
+    (.local.hit_ids | map_values(sort)) == {garnet: [0,1,2], cobalt: [3,4], quartz: [5]} and
+    .jaccard_local_vs_merged == 1' "$work/tiers.json"
 
 # Leave the row cap at its CLI default; zero SSTables needs only the half-full
 # active generation, not another 200,000 rows.
