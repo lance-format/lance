@@ -273,7 +273,7 @@ impl LanceNamespace for DirectoryNamespace {
 
     async fn describe_table(&self, request: DescribeTableRequest) -> Result<DescribeTableResponse> {
         self.record_op("describe_table");
-        self.describe_table_impl(request).await
+        self.describe_table_impl(request, &self.root).await
     }
 
     async fn table_exists(&self, request: TableExistsRequest) -> Result<()> {
@@ -473,6 +473,7 @@ impl LanceNamespace for DirectoryNamespace {
         let create_mode = CreateTableMode::parse(request.mode.as_deref())?;
         let table_name = Self::table_name_from_id(&request.id)?;
         let table_uri = self.table_full_uri(&table_name);
+        let open_uri = self.table_open_uri(&table_name);
         let status = self.check_table_status(&table_name).await?;
         let (reader, _num_rows) =
             Self::ipc_reader_from_request_data(&request_data, "create_table")?;
@@ -521,7 +522,7 @@ impl LanceNamespace for DirectoryNamespace {
 
         let write_result = self
             .write_reader_to_table(
-                &table_uri,
+                &open_uri,
                 None,
                 reader,
                 write_mode,
@@ -532,7 +533,7 @@ impl LanceNamespace for DirectoryNamespace {
             Ok(dataset) => dataset,
             Err(err) => {
                 if matches!(write_mode, WriteMode::Create)
-                    && self.table_uri_has_actual_manifests(&table_uri).await?
+                    && self.table_uri_has_actual_manifests(&open_uri).await?
                 {
                     return Err(NamespaceError::TableAlreadyExists {
                         message: table_name,
@@ -739,7 +740,7 @@ impl LanceNamespace for DirectoryNamespace {
 
         // The table is found by directory listing: open it directly via its URI
         let table_name = Self::table_name_from_id(&request.id)?;
-        let table_uri = self.table_full_uri(&table_name);
+        let table_uri = self.table_open_uri(&table_name);
 
         // Check table existence and deregistration status before opening the dataset
         let status = self.check_table_status(&table_name).await?;
@@ -792,7 +793,7 @@ impl LanceNamespace for DirectoryNamespace {
         }
 
         let table_name = Self::table_name_from_id(&request.id)?;
-        let table_uri = self.table_full_uri(&table_name);
+        let table_uri = self.table_open_uri(&table_name);
 
         // Check table existence and deregistration status before opening the dataset
         let status = self.check_table_status(&table_name).await?;
@@ -841,7 +842,7 @@ impl LanceNamespace for DirectoryNamespace {
         }
 
         let table_name = Self::table_name_from_id(&request.id)?;
-        let table_uri = self.table_full_uri(&table_name);
+        let table_uri = self.table_open_uri(&table_name);
 
         // Check table existence and deregistration status before opening the dataset
         let status = self.check_table_status(&table_name).await?;
