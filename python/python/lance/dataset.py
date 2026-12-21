@@ -3393,10 +3393,10 @@ class LanceDataset(pa.dataset.Dataset):
             Number of times to retry the operation if there is contention.
             Default is 10.
         retry_timeout : timedelta, optional
-            The timeout used to limit retries. This is the maximum time to spend on
-            the operation before giving up. At least one attempt will be made,
-            regardless of how long it takes to complete. Subsequent attempts will be
-            cancelled once this timeout is reached. Default is 30 seconds.
+            Time budget for retries. The first attempt is always allowed to finish.
+            On later attempts the timeout limits execution and backoff. Once a
+            commit starts, it finishes and returns its result even if the timeout
+            expires. Default is 30 seconds.
         commit_message : str, optional
             Message to store on the delete transaction. It is available in the
             transaction properties returned by :meth:`read_transaction`.
@@ -3610,10 +3610,10 @@ class LanceDataset(pa.dataset.Dataset):
             Number of times to retry the operation if there is contention.
             Default is 10.
         retry_timeout : timedelta, optional
-            The timeout used to limit retries. This is the maximum time to spend on
-            the operation before giving up. At least one attempt will be made,
-            regardless of how long it takes to complete. Subsequent attempts will be
-            cancelled once this timeout is reached. Default is 30 seconds.
+            Time budget for retries. The first attempt is always allowed to finish.
+            On later attempts the timeout limits execution and backoff. Once a
+            commit starts, it finishes and returns its result even if the timeout
+            expires. Default is 30 seconds.
         data_storage_version : str, optional
             Output data file version, such as "2.2", "stable", or "next". If
             omitted, use the dataset's default write version without changing it.
