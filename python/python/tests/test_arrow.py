@@ -17,6 +17,7 @@ import pytest
 from lance.arrow import (
     BFloat16,
     BFloat16Array,
+    BFloat16Type,
     FixedShapeImageTensorArray,
     FixedShapeImageTensorType,
     ImageArray,
@@ -782,3 +783,65 @@ def test_statistics_accumulator_finish_consumes():
         acc.update(pa.array([5], type=pa.int32()))
     with pytest.raises(ValueError, match="consumed"):
         acc.statistics()
+
+
+def test_statistics_accumulator_bfloat16_numeric_order():
+    # 1.0 is bytes 80 3f and 2.0 is bytes 00 40, so byte order reverses them.
+    acc = StatisticsAccumulator(BFloat16Type())
+    assert "lance.bfloat16" in repr(acc)
+    assert "FixedSizeBinary" not in repr(acc)
+    acc.update(bfloat16_array([1.0, 2.0]))
+    stats = acc.statistics()
+
+    assert stats.min is not None
+    assert stats.max is not None
+    assert stats.min.type == BFloat16Type()
+    assert stats.max.type == BFloat16Type()
+    assert stats.min.as_py() == BFloat16(1.0)
+    assert stats.max.as_py() == BFloat16(2.0)
+    assert stats.nan_count == 0
+    assert stats.negative_nan_count == 0
+
+
+def test_statistics_accumulator_bfloat16_nan_excluded():
+    negative_nan = math.copysign(float("nan"), -1.0)
+    acc = StatisticsAccumulator(BFloat16Type())
+    acc.update(bfloat16_array([1.0, float("nan"), negative_nan, None, 2.0]))
+    stats = acc.statistics()
+
+    assert stats.null_count == 1
+    assert stats.nan_count == 2
+    assert stats.negative_nan_count == 1
+    assert stats.min is not None
+    assert stats.max is not None
+    assert stats.min.as_py() == BFloat16(1.0)
+    assert stats.max.as_py() == BFloat16(2.0)
+
+
+def test_statistics_accumulator_bfloat16_rejects_plain_binary():
+    plain = pa.array(
+        [bytes([0x80, 0x3F]), bytes([0x00, 0x40])],
+        type=pa.binary(2),
+    )
+    bf16_acc = StatisticsAccumulator(BFloat16Type())
+    with pytest.raises(ValueError, match="Type mismatch"):
+        bf16_acc.update(plain)
+
+    binary_acc = StatisticsAccumulator(pa.binary(2))
+    with pytest.raises(ValueError, match="Type mismatch"):
+        binary_acc.update(bfloat16_array([1.0, 2.0]))
+
+
+def test_statistics_accumulator_fixed_size_binary_keeps_byte_order():
+    # Unsigned byte order: 00 40 sorts below 80 3f.
+    values = pa.array(
+        [bytes([0x80, 0x3F]), bytes([0x00, 0x40])],
+        type=pa.binary(2),
+    )
+    acc = StatisticsAccumulator(pa.binary(2))
+    acc.update(values)
+    stats = acc.statistics()
+
+    assert stats.nan_count is None
+    assert _scalar_value(stats.min) == bytes([0x00, 0x40])
+    assert _scalar_value(stats.max) == bytes([0x80, 0x3F])

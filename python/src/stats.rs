@@ -6,10 +6,11 @@
 //! The math stays in `lance_arrow::stats`. This module only converts PyArrow
 //! arrays and scalars.
 
-use arrow::pyarrow::{FromPyArrow, PyArrowType, ToPyArrow};
+use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use arrow_array::{Array, make_array};
 use arrow_data::ArrayData;
-use arrow_schema::{ArrowError, DataType};
+use arrow_schema::{ArrowError, Field};
+use lance_arrow::bfloat16::BFLOAT16_EXT_NAME;
 use lance_arrow::scalar::ArrowScalar;
 use lance_arrow::stats::Statistics as ArrowStatistics;
 use lance_arrow::stats::StatisticsAccumulator as ArrowAccumulator;
@@ -94,26 +95,35 @@ pub struct StatisticsAccumulator {
 #[pymethods]
 impl StatisticsAccumulator {
     /// Create an accumulator for arrays of ``data_type``.
+    ///
+    /// Lance ``BFloat16Type`` keeps that extension identity. The storage type
+    /// is ``fixed_size_binary[2]``, which is a different accumulator type.
     #[new]
-    fn new(data_type: PyArrowType<DataType>) -> Self {
-        Self {
-            inner: Some(ArrowAccumulator::new(&data_type.0)),
-        }
+    fn new(data_type: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let field = field_from_pyarrow_type(data_type)?;
+        Ok(Self {
+            inner: Some(ArrowAccumulator::new_for_field(&field)),
+        })
     }
 
     /// Fold ``array`` into the accumulator.
     ///
     /// An empty array is a no-op. A data type other than the constructor type
-    /// raises ``ValueError``.
+    /// raises ``ValueError``. Lance bfloat16 and plain two-byte binary are
+    /// different types.
     fn update(&mut self, array: &Bound<'_, PyAny>) -> PyResult<()> {
+        let field = field_from_pyarrow_type(&array.getattr("type")?)?;
         let data = ArrayData::from_pyarrow_bound(array)?;
         let array = make_array(data);
-        self.inner_mut()?.update(&array).map_err(arrow_to_py)
+        self.inner_mut()?
+            .update_for_field(&array, &field)
+            .map_err(arrow_to_py)
     }
 
     /// Return the current statistics without consuming this accumulator.
     fn statistics(&self, py: Python<'_>) -> PyResult<Statistics> {
-        statistics_to_py(py, &self.inner_ref()?.statistics())
+        let inner = self.inner_ref()?;
+        statistics_to_py(py, &inner.statistics(), inner.is_bfloat16())
     }
 
     /// Return the current statistics and consume this accumulator.
@@ -121,12 +131,16 @@ impl StatisticsAccumulator {
     /// Further ``update``, ``statistics``, or ``finish`` calls raise
     /// ``ValueError``.
     fn finish(&mut self, py: Python<'_>) -> PyResult<Statistics> {
+        let bfloat16 = self.inner_ref()?.is_bfloat16();
         let inner = self.inner.take().ok_or_else(consumed_err)?;
-        statistics_to_py(py, &inner.finish())
+        statistics_to_py(py, &inner.finish(), bfloat16)
     }
 
     fn __repr__(&self) -> String {
         match &self.inner {
+            Some(inner) if inner.is_bfloat16() => {
+                format!("StatisticsAccumulator(data_type={BFLOAT16_EXT_NAME})")
+            }
             Some(inner) => format!("StatisticsAccumulator(data_type={})", inner.data_type()),
             None => "StatisticsAccumulator(finished)".to_string(),
         }
@@ -151,10 +165,22 @@ fn arrow_to_py(err: ArrowError) -> PyErr {
     PyValueError::new_err(err.to_string())
 }
 
-fn statistics_to_py(py: Python<'_>, stats: &ArrowStatistics) -> PyResult<Statistics> {
+fn field_from_pyarrow_type(data_type: &Bound<'_, PyAny>) -> PyResult<Field> {
+    let py = data_type.py();
+    let field = py
+        .import("pyarrow")?
+        .call_method1("field", ("", data_type))?;
+    Field::from_pyarrow_bound(&field).map_err(|err| PyValueError::new_err(err.to_string()))
+}
+
+fn statistics_to_py(
+    py: Python<'_>,
+    stats: &ArrowStatistics,
+    bfloat16: bool,
+) -> PyResult<Statistics> {
     Ok(Statistics {
-        min: scalar_to_py(py, stats.min.as_ref())?,
-        max: scalar_to_py(py, stats.max.as_ref())?,
+        min: scalar_to_py(py, stats.min.as_ref(), bfloat16)?,
+        max: scalar_to_py(py, stats.max.as_ref(), bfloat16)?,
         null_count: stats.null_count,
         nan_count: stats.nan_count,
         negative_nan_count: stats.negative_nan_count,
@@ -163,11 +189,23 @@ fn statistics_to_py(py: Python<'_>, stats: &ArrowStatistics) -> PyResult<Statist
     })
 }
 
-fn scalar_to_py(py: Python<'_>, scalar: Option<&ArrowScalar>) -> PyResult<Option<Py<PyAny>>> {
+fn scalar_to_py(
+    py: Python<'_>,
+    scalar: Option<&ArrowScalar>,
+    bfloat16: bool,
+) -> PyResult<Option<Py<PyAny>>> {
     let Some(scalar) = scalar else {
         return Ok(None);
     };
     let py_array = scalar.as_array().to_data().to_pyarrow(py)?;
+    let py_array = if bfloat16 {
+        let bf16_type = py.import("lance.arrow")?.getattr("BFloat16Type")?.call0()?;
+        py.import("pyarrow")?
+            .getattr("ExtensionArray")?
+            .call_method1("from_storage", (bf16_type, py_array))?
+    } else {
+        py_array
+    };
     Ok(Some(py_array.get_item(0)?.unbind()))
 }
 

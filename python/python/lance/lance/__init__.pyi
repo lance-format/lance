@@ -1438,6 +1438,8 @@ class Statistics:
 class StatisticsAccumulator:
     """Accumulate min, max, null, and NaN statistics for one Arrow type.
 
+    Lance ``BFloat16Type`` keeps bfloat16 identity: min and max compare numeric
+    values, and plain ``fixed_size_binary[2]`` is a different type.
     ``statistics`` does not consume the accumulator. ``finish`` does.
     """
 
