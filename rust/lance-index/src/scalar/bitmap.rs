@@ -83,9 +83,6 @@ use crate::{scalar::IndexReader, scalar::expression::ScalarQueryParser};
 
 pub const BITMAP_LOOKUP_NAME: &str = "bitmap_page_lookup.lance";
 
-pub fn is_bitmap_part_lookup_file(name: &str) -> bool {
-    name.starts_with("part_") && name.ends_with("_bitmap_page_lookup.lance")
-}
 /// The first column of [`BITMAP_LOOKUP_NAME`]: the key each bitmap is
 /// stored under. Its type is the type every key in the index is stored as,
 /// which is what [`BitmapIndex::load`] and
@@ -1407,92 +1404,58 @@ impl BitmapIndex {
     /// Every stored value and its membership bitmap, including the null key.
     ///
     /// Bitmaps are remapped through this index's fragment-reuse mapping, the
-    /// same way query loads are. Legacy `part_*_bitmap_page_lookup.lance`
-    /// shards are read when they are present; otherwise the canonical
-    /// [`BITMAP_LOOKUP_NAME`] file is used. Callers receive decoded
-    /// [`RowAddrTreeMap`]s, never the serialized bytes.
+    /// same way query loads are. The canonical [`BITMAP_LOOKUP_NAME`] file is
+    /// read, matching query opens; leftover `part_*` shards are ignored.
+    /// Callers receive decoded [`RowAddrTreeMap`]s, never the serialized bytes.
     pub async fn value_bitmaps(&self) -> Result<Vec<(ScalarValue, RowAddrTreeMap)>> {
-        let files = self.lookup_files().await?;
         let mut merged: BTreeMap<OrderableScalarValue, RowAddrTreeMap> = BTreeMap::new();
-        for file_name in files {
-            self.read_lookup_file_into(&file_name, &mut merged).await?;
+        let reader = self.store.open_index_file(BITMAP_LOOKUP_NAME).await?;
+        let total_rows = reader.num_rows();
+        if total_rows > 0 {
+            let mut stream = reader
+                .read_range_stream(0..total_rows, Some(&["keys", "bitmaps"]), 4096, 2)
+                .await?;
+            while let Some(batch) = stream.try_next().await? {
+                let keys = batch.column_by_name("keys").ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        BITMAP_LOOKUP_NAME,
+                        "bitmap lookup file is missing the keys column",
+                    )
+                })?;
+                let bitmaps = batch
+                    .column_by_name("bitmaps")
+                    .and_then(|column| column.as_any().downcast_ref::<BinaryArray>())
+                    .ok_or_else(|| {
+                        Error::corrupt_file_named(
+                            BITMAP_LOOKUP_NAME,
+                            "bitmap lookup file has an invalid bitmaps column",
+                        )
+                    })?;
+                for idx in 0..batch.num_rows() {
+                    if bitmaps.is_null(idx) {
+                        return Err(Error::corrupt_file_named(
+                            BITMAP_LOOKUP_NAME,
+                            format!("bitmap lookup row {idx} has a null bitmap"),
+                        ));
+                    }
+                    let key = OrderableScalarValue(ScalarValue::try_from_array(keys, idx)?);
+                    let bitmap = self
+                        .remap_stored_bitmap(deserialize_bitmap(
+                            bitmaps.value(idx),
+                            BITMAP_LOOKUP_NAME,
+                        )?)
+                        .await?;
+                    merged
+                        .entry(key)
+                        .and_modify(|existing| *existing |= &bitmap)
+                        .or_insert(bitmap);
+                }
+            }
         }
         Ok(merged
             .into_iter()
             .map(|(key, bitmap)| (key.0, bitmap))
             .collect())
-    }
-
-    async fn lookup_files(&self) -> Result<Vec<String>> {
-        let listed = self.store.list_files_with_sizes().await?;
-        let mut part_files = Vec::new();
-        let mut has_canonical = false;
-        for file in listed {
-            if file.path == BITMAP_LOOKUP_NAME {
-                has_canonical = true;
-            } else if is_bitmap_part_lookup_file(&file.path) {
-                part_files.push(file.path);
-            }
-        }
-        if !part_files.is_empty() {
-            part_files.sort();
-            return Ok(part_files);
-        }
-        if has_canonical {
-            return Ok(vec![BITMAP_LOOKUP_NAME.to_string()]);
-        }
-        // Older stores may not list files; the canonical name is still the
-        // layout current writers emit.
-        Ok(vec![BITMAP_LOOKUP_NAME.to_string()])
-    }
-
-    async fn read_lookup_file_into(
-        &self,
-        file_name: &str,
-        merged: &mut BTreeMap<OrderableScalarValue, RowAddrTreeMap>,
-    ) -> Result<()> {
-        let reader = self.store.open_index_file(file_name).await?;
-        let total_rows = reader.num_rows();
-        if total_rows == 0 {
-            return Ok(());
-        }
-        let mut stream = reader
-            .read_range_stream(0..total_rows, Some(&["keys", "bitmaps"]), 4096, 2)
-            .await?;
-        while let Some(batch) = stream.try_next().await? {
-            let keys = batch.column_by_name("keys").ok_or_else(|| {
-                Error::corrupt_file_named(
-                    file_name,
-                    "bitmap lookup file is missing the keys column",
-                )
-            })?;
-            let bitmaps = batch
-                .column_by_name("bitmaps")
-                .and_then(|column| column.as_any().downcast_ref::<BinaryArray>())
-                .ok_or_else(|| {
-                    Error::corrupt_file_named(
-                        file_name,
-                        "bitmap lookup file has an invalid bitmaps column",
-                    )
-                })?;
-            for idx in 0..batch.num_rows() {
-                if bitmaps.is_null(idx) {
-                    return Err(Error::corrupt_file_named(
-                        file_name,
-                        format!("bitmap lookup row {idx} has a null bitmap"),
-                    ));
-                }
-                let key = OrderableScalarValue(ScalarValue::try_from_array(keys, idx)?);
-                let bitmap = self
-                    .remap_stored_bitmap(deserialize_bitmap(bitmaps.value(idx), file_name)?)
-                    .await?;
-                merged
-                    .entry(key)
-                    .and_modify(|existing| *existing |= &bitmap)
-                    .or_insert(bitmap);
-            }
-        }
-        Ok(())
     }
 
     /// Merge N source bitmap segments plus an additional `new_data` stream into a

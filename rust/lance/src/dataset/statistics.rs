@@ -11,17 +11,14 @@ use std::{
     sync::Arc,
 };
 
-use arrow_array::{Array, ArrayRef, BinaryArray, RecordBatch, UInt64Array};
+use arrow_array::{ArrayRef, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
 use arrow_select::concat::concat_batches;
 use datafusion::scalar::ScalarValue;
 use futures::{StreamExt, TryStreamExt};
 use lance_core::{Error, Result};
 use lance_index::metrics::NoOpMetricsCollector;
-use lance_index::scalar::IndexStore;
-use lance_index::scalar::bitmap::{
-    BITMAP_LOOKUP_NAME, BITMAP_ROW_ADDR_DOMAIN_VERSION, BitmapIndex, is_bitmap_part_lookup_file,
-};
+use lance_index::scalar::bitmap::BitmapIndex;
 use lance_index::scalar::zonemap::ZoneMapIndex;
 use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
@@ -29,7 +26,6 @@ use lance_io::utils::tracking_store::IoStats;
 use lance_select::{RowAddrSelection, RowAddrTreeMap};
 use roaring::RoaringBitmap;
 
-use super::index::open_index_store;
 use super::overlay::{collect_overlay_stale_frags, overlaid_fragments};
 use super::rowids::get_row_id_index_with;
 use super::{Dataset, fragment::FileFragment, versions};
@@ -378,11 +374,12 @@ impl<'a> DatasetStatistics<'a> {
     /// membership at index-build time and do not subtract later deletions.
     ///
     /// `fragment_ids` limits the result to those fragments. Segments of the
-    /// named index are opened and their `RowAddrTreeMap` postings decoded,
-    /// including legacy `part_*` shards. Row-address and row-id domains are
-    /// both attributed back to fragment ids. Each segment contributes only
-    /// fragments in its current `fragment_bitmap`, so postings left behind
-    /// after an in-place rewrite are not counted with a later replacement.
+    /// named index are opened and their `RowAddrTreeMap` postings decoded
+    /// from the canonical `bitmap_page_lookup.lance` file, the same lookup
+    /// queries read. Row-address and row-id domains are both attributed back
+    /// to fragment ids. Each segment contributes only fragments in its current
+    /// `fragment_bitmap`, so postings left behind after an in-place rewrite
+    /// are not counted with a later replacement.
     ///
     /// # Example
     ///
@@ -511,119 +508,19 @@ async fn load_segment_value_bitmaps(
     field_path: &str,
     stable_row_ids: bool,
 ) -> Result<(DataType, bool, Vec<(ScalarValue, RowAddrTreeMap)>)> {
-    match dataset
+    let opened = dataset
         .open_scalar_index(field_path, &idx.uuid, &NoOpMetricsCollector)
-        .await
-    {
-        Ok(opened) => {
-            let Some(bitmap_index) = opened.as_any().downcast_ref::<BitmapIndex>() else {
-                return Err(Error::invalid_input(format!(
-                    "bitmap_value_counts: index segment {} is not a BitmapIndex",
-                    idx.uuid
-                )));
-            };
-            Ok((
-                bitmap_index.value_type().clone(),
-                bitmap_index.stores_row_addresses() || !stable_row_ids,
-                bitmap_index.value_bitmaps().await?,
-            ))
-        }
-        Err(open_err) => {
-            // Legacy shards keep postings in part_* files, so the canonical
-            // lookup name may be absent and the normal open path fails.
-            let store = open_index_store(dataset, idx, None).await?;
-            match read_store_value_bitmaps(&store).await {
-                Ok((value_type, bitmaps)) => Ok((
-                    value_type,
-                    idx.index_version >= BITMAP_ROW_ADDR_DOMAIN_VERSION as i32 || !stable_row_ids,
-                    bitmaps,
-                )),
-                Err(_) => Err(open_err),
-            }
-        }
-    }
-}
-
-async fn read_store_value_bitmaps(
-    store: &dyn IndexStore,
-) -> Result<(DataType, Vec<(ScalarValue, RowAddrTreeMap)>)> {
-    let listed = store.list_files_with_sizes().await?;
-    let mut part_files = Vec::new();
-    let mut has_canonical = false;
-    for file in listed {
-        if file.path == BITMAP_LOOKUP_NAME {
-            has_canonical = true;
-        } else if is_bitmap_part_lookup_file(&file.path) {
-            part_files.push(file.path);
-        }
-    }
-    let files = if !part_files.is_empty() {
-        part_files.sort();
-        part_files
-    } else if has_canonical {
-        vec![BITMAP_LOOKUP_NAME.to_string()]
-    } else {
-        return Err(Error::invalid_input(
-            "bitmap_value_counts: bitmap lookup file not found",
-        ));
+        .await?;
+    let Some(bitmap_index) = opened.as_any().downcast_ref::<BitmapIndex>() else {
+        return Err(Error::invalid_input(format!(
+            "bitmap_value_counts: index segment {} is not a BitmapIndex",
+            idx.uuid
+        )));
     };
-
-    let mut value_type = None;
-    let mut merged: HashMap<CountKey, (ScalarValue, RowAddrTreeMap)> = HashMap::new();
-    for file_name in files {
-        let reader = store.open_index_file(&file_name).await?;
-        let total_rows = reader.num_rows();
-        if value_type.is_none() {
-            value_type = Some(reader.schema().fields[0].data_type());
-        }
-        if total_rows == 0 {
-            continue;
-        }
-        let mut stream = reader
-            .read_range_stream(0..total_rows, Some(&["keys", "bitmaps"]), 4096, 2)
-            .await?;
-        while let Some(batch) = stream.try_next().await? {
-            let keys = batch.column_by_name("keys").ok_or_else(|| {
-                Error::corrupt_file_named(
-                    &file_name,
-                    "bitmap lookup file is missing the keys column",
-                )
-            })?;
-            let bitmaps = batch
-                .column_by_name("bitmaps")
-                .and_then(|column| column.as_any().downcast_ref::<BinaryArray>())
-                .ok_or_else(|| {
-                    Error::corrupt_file_named(
-                        &file_name,
-                        "bitmap lookup file has an invalid bitmaps column",
-                    )
-                })?;
-            for idx in 0..batch.num_rows() {
-                if bitmaps.is_null(idx) {
-                    return Err(Error::corrupt_file_named(
-                        &file_name,
-                        format!("bitmap lookup row {idx} has a null bitmap"),
-                    ));
-                }
-                let value = ScalarValue::try_from_array(keys, idx)?;
-                let bitmap =
-                    RowAddrTreeMap::deserialize_from(bitmaps.value(idx)).map_err(|err| {
-                        Error::corrupt_file_named(
-                            &file_name,
-                            format!("failed to deserialize bitmap bytes: {err}"),
-                        )
-                    })?;
-                let key = CountKey::from_scalar(&value);
-                merged
-                    .entry(key)
-                    .and_modify(|(_, existing)| *existing |= &bitmap)
-                    .or_insert((value, bitmap));
-            }
-        }
-    }
     Ok((
-        value_type.unwrap_or(DataType::Null),
-        merged.into_values().collect(),
+        bitmap_index.value_type().clone(),
+        bitmap_index.stores_row_addresses() || !stable_row_ids,
+        bitmap_index.value_bitmaps().await?,
     ))
 }
 
@@ -1271,7 +1168,77 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_bitmap_value_counts_reads_part_shards() {
+    async fn test_bitmap_value_counts_ignores_leftover_partial_shard() {
+        let test_dir = TempStrDir::default();
+        let dataset = write_status_dataset(&test_dir, false).await;
+        let expected = counts_map(
+            &dataset
+                .statistics()
+                .bitmap_value_counts("status_bitmap", None)
+                .await
+                .unwrap(),
+        );
+        let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+        let index_dir = std::path::Path::new(test_dir.as_ref())
+            .join("_indices")
+            .join(uuid.to_string());
+
+        // A leftover shard from a smaller index is incomplete relative to the
+        // canonical lookup that queries still open.
+        let shard_dir = TempStrDir::default();
+        let shard_batch =
+            record_batch!(("status", Utf8, [Some("CREATED")]), ("id", Int32, [0])).unwrap();
+        let shard_reader =
+            RecordBatchIterator::new(vec![Ok(shard_batch.clone())], shard_batch.schema());
+        let mut shard_dataset = Dataset::write(shard_reader, shard_dir.as_ref(), None)
+            .await
+            .unwrap();
+        shard_dataset
+            .create_index(
+                &["status"],
+                lance_index::IndexType::Bitmap,
+                Some("status_bitmap".to_string()),
+                &lance_index::scalar::ScalarIndexParams::for_builtin(
+                    lance_index::scalar::BuiltinIndexType::Bitmap,
+                ),
+                false,
+            )
+            .await
+            .unwrap();
+        let shard_uuid = shard_dataset.load_indices().await.unwrap()[0].uuid;
+        let shard_lookup = std::path::Path::new(shard_dir.as_ref())
+            .join("_indices")
+            .join(shard_uuid.to_string())
+            .join("bitmap_page_lookup.lance");
+        std::fs::copy(
+            &shard_lookup,
+            index_dir.join("part_0_bitmap_page_lookup.lance"),
+        )
+        .unwrap();
+        assert!(index_dir.join("bitmap_page_lookup.lance").exists());
+        assert!(index_dir.join("part_0_bitmap_page_lookup.lance").exists());
+
+        let dataset = Dataset::open(test_dir.as_ref()).await.unwrap();
+        let batch = dataset
+            .statistics()
+            .bitmap_value_counts("status_bitmap", None)
+            .await
+            .unwrap();
+        assert_eq!(counts_map(&batch), expected);
+        assert_eq!(
+            expected,
+            BTreeMap::from([
+                ((0, Some("CREATED".to_owned())), 2),
+                ((0, Some("PAID".to_owned())), 1),
+                ((0, None), 1),
+                ((1, Some("PAID".to_owned())), 2),
+                ((1, Some("UNKNOWN".to_owned())), 2),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bitmap_value_counts_preserves_canonical_open_error() {
         let test_dir = TempStrDir::default();
         let dataset = write_status_dataset(&test_dir, false).await;
         let uuid = dataset.load_indices().await.unwrap()[0].uuid;
@@ -1285,14 +1252,14 @@ mod tests {
         .unwrap();
 
         let dataset = Dataset::open(test_dir.as_ref()).await.unwrap();
-        let batch = dataset
+        let err = dataset
             .statistics()
             .bitmap_value_counts("status_bitmap", None)
             .await
-            .unwrap();
-        assert_eq!(
-            counts_map(&batch).get(&(0, Some("CREATED".to_string()))),
-            Some(&2)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("bitmap_page_lookup.lance"),
+            "open error should name the canonical lookup file, got: {err}"
         );
     }
 
