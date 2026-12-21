@@ -938,6 +938,18 @@ fn holds_struct(data_type: &DataType) -> bool {
     }
 }
 
+/// Whether `data_type` has a struct somewhere below it, through variable-size
+/// or fixed-size lists.
+fn schema_list_holds_struct(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Struct(_) => true,
+        DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _) => {
+            schema_list_holds_struct(item.data_type())
+        }
+        _ => false,
+    }
+}
+
 /// The values of `list`, with the items of every entry that is null in `list`
 /// but valid in `other` made null. Those entries become valid when the two
 /// lists are merged, and their items here were never meant to be read. Merging
@@ -1273,6 +1285,114 @@ fn merge_list_with_schema<T: OffsetSizeTrait>(
     )?))
 }
 
+/// Values of a fixed-size list, with items of entries that are null in `nulls`
+/// but valid in `other` made null. `values` must already be sliced to match
+/// `nulls` and `other`.
+fn hide_fixed_size_list_items_revealed_by(
+    values: &ArrayRef,
+    list_len: usize,
+    nulls: Option<&NullBuffer>,
+    other: Option<&NullBuffer>,
+) -> ArrayRef {
+    let Some(nulls) = nulls else {
+        return values.clone();
+    };
+    if list_len == 0 {
+        return values.clone();
+    }
+    let revealed = match other {
+        Some(other) => other.inner() & &!nulls.inner(),
+        None => !nulls.inner(),
+    };
+    if revealed.count_set_bits() == 0 {
+        return values.clone();
+    }
+    let mut items_validity = BooleanBufferBuilder::new(values.len());
+    items_validity.append_n(values.len(), true);
+    for row in revealed.set_indices() {
+        let start = row * list_len;
+        for item in start..start + list_len {
+            items_validity.set_bit(item, false);
+        }
+    }
+    adjust_child_validity(values, Some(&NullBuffer::new(items_validity.finish())))
+}
+
+fn merge_fixed_size_list_with_schema(
+    child_field: &Field,
+    list_size: i32,
+    left: &ArrayRef,
+    right: &ArrayRef,
+    left_parent: Option<&NullBuffer>,
+    right_parent: Option<&NullBuffer>,
+) -> Result<ArrayRef> {
+    let left = adjust_child_validity(left, left_parent);
+    let right = adjust_child_validity(right, right_parent);
+    let left_list = left
+        .as_any()
+        .downcast_ref::<FixedSizeListArray>()
+        .ok_or_else(|| {
+            ArrowError::SchemaError(format!(
+                "Expected fixed-size list array on left side for field '{}', got {:?}",
+                child_field.name(),
+                left.data_type()
+            ))
+        })?;
+    let right_list = right
+        .as_any()
+        .downcast_ref::<FixedSizeListArray>()
+        .ok_or_else(|| {
+            ArrowError::SchemaError(format!(
+                "Expected fixed-size list array on right side for field '{}', got {:?}",
+                child_field.name(),
+                right.data_type()
+            ))
+        })?;
+    let list_len = usize::try_from(list_size).map_err(|_| {
+        ArrowError::InvalidArgumentError(format!(
+            "Negative fixed-size list length {list_size} for field '{}'",
+            child_field.name()
+        ))
+    })?;
+    if left_list.value_length() != list_size || right_list.value_length() != list_size {
+        return Err(ArrowError::SchemaError(format!(
+            "Expected fixed-size list length {list_size} for field '{}', got {} and {}",
+            child_field.name(),
+            left_list.value_length(),
+            right_list.value_length()
+        )));
+    }
+    let left_values = hide_fixed_size_list_items_revealed_by(
+        &left_list
+            .values()
+            .slice(left_list.offset() * list_len, left_list.len() * list_len),
+        list_len,
+        left_list.nulls(),
+        right_list.nulls(),
+    );
+    let right_values = hide_fixed_size_list_items_revealed_by(
+        &right_list
+            .values()
+            .slice(right_list.offset() * list_len, right_list.len() * list_len),
+        list_len,
+        right_list.nulls(),
+        left_list.nulls(),
+    );
+    let merged_values = merge_list_child_values(child_field, left_values, right_values)?;
+    let merged_validity = merge_struct_validity(left_list.nulls(), right_list.nulls());
+    let merged_item_field = Arc::new(
+        child_field
+            .clone()
+            .with_data_type(merged_values.data_type().clone()),
+    );
+    Ok(Arc::new(FixedSizeListArray::try_new(
+        merged_item_field,
+        list_size,
+        merged_values,
+        merged_validity,
+    )?) as ArrayRef)
+}
+
 fn merge_list_child_values(
     child_field: &Field,
     left_values: ArrayRef,
@@ -1302,46 +1422,14 @@ fn merge_list_child_values(
         DataType::LargeList(grandchild) => {
             merge_list_with_schema::<i64>(grandchild, &left_values, &right_values, None, None)
         }
-        DataType::FixedSizeList(grandchild, list_size) => {
-            let left_list = left_values
-                .as_any()
-                .downcast_ref::<FixedSizeListArray>()
-                .ok_or_else(|| {
-                    ArrowError::SchemaError(format!(
-                        "Expected fixed-size list array on left side for field '{}', got {:?}",
-                        child_field.name(),
-                        left_values.data_type()
-                    ))
-                })?;
-            let right_list = right_values
-                .as_any()
-                .downcast_ref::<FixedSizeListArray>()
-                .ok_or_else(|| {
-                    ArrowError::SchemaError(format!(
-                        "Expected fixed-size list array on right side for field '{}', got {:?}",
-                        child_field.name(),
-                        right_values.data_type()
-                    ))
-                })?;
-            let merged_values = merge_list_child_values(
-                grandchild.as_ref(),
-                left_list.values().clone(),
-                right_list.values().clone(),
-            )?;
-            let merged_validity = merge_struct_validity(left_list.nulls(), right_list.nulls());
-            let merged_item_field = Arc::new(
-                grandchild
-                    .as_ref()
-                    .clone()
-                    .with_data_type(merged_values.data_type().clone()),
-            );
-            Ok(Arc::new(FixedSizeListArray::try_new(
-                merged_item_field,
-                *list_size,
-                merged_values,
-                merged_validity,
-            )?) as ArrayRef)
-        }
+        DataType::FixedSizeList(grandchild, list_size) => merge_fixed_size_list_with_schema(
+            grandchild,
+            *list_size,
+            &left_values,
+            &right_values,
+            None,
+            None,
+        ),
         _ => Ok(left_values),
     }
 }
@@ -1644,7 +1732,9 @@ fn merge_with_schema(
                     );
                     columns.push(Arc::new(merged_sub_array) as ArrayRef);
                 }
-                DataType::List(child_field) if holds_struct(child_field.data_type()) => {
+                DataType::List(child_field)
+                    if schema_list_holds_struct(child_field.data_type()) =>
+                {
                     let merged_list = merge_list_with_schema::<i32>(
                         child_field,
                         &left_columns[left_idx],
@@ -1660,7 +1750,9 @@ fn merge_with_schema(
                     );
                     columns.push(merged_list);
                 }
-                DataType::LargeList(child_field) if holds_struct(child_field.data_type()) => {
+                DataType::LargeList(child_field)
+                    if schema_list_holds_struct(child_field.data_type()) =>
+                {
                     let merged_list = merge_list_with_schema::<i64>(
                         child_field,
                         &left_columns[left_idx],
@@ -1676,45 +1768,16 @@ fn merge_with_schema(
                     );
                     columns.push(merged_list);
                 }
-                DataType::FixedSizeList(child_field, list_size) => {
-                    let left_list = left_columns[left_idx]
-                        .as_any()
-                        .downcast_ref::<FixedSizeListArray>()
-                        .ok_or_else(|| {
-                            ArrowError::SchemaError(format!(
-                                "Expected fixed-size list array on left side for field '{}', got {:?}",
-                                field.name(),
-                                left_columns[left_idx].data_type()
-                            ))
-                        })?;
-                    let right_list = right_columns[right_idx]
-                        .as_any()
-                        .downcast_ref::<FixedSizeListArray>()
-                        .ok_or_else(|| {
-                            ArrowError::SchemaError(format!(
-                                "Expected fixed-size list array on right side for field '{}', got {:?}",
-                                field.name(),
-                                right_columns[right_idx].data_type()
-                            ))
-                        })?;
-                    let merged_values = merge_list_child_values(
-                        child_field.as_ref(),
-                        left_list.values().clone(),
-                        right_list.values().clone(),
-                    )?;
-                    let merged_validity =
-                        merge_struct_validity(left_list.nulls(), right_list.nulls());
-                    let merged_item_field = Arc::new(
-                        child_field
-                            .as_ref()
-                            .clone()
-                            .with_data_type(merged_values.data_type().clone()),
-                    );
-                    let merged_list = FixedSizeListArray::try_new(
-                        merged_item_field,
+                DataType::FixedSizeList(child_field, list_size)
+                    if schema_list_holds_struct(child_field.data_type()) =>
+                {
+                    let merged_list = merge_fixed_size_list_with_schema(
+                        child_field,
                         *list_size,
-                        merged_values,
-                        merged_validity,
+                        &left_columns[left_idx],
+                        &right_columns[right_idx],
+                        left_validity,
+                        right_validity,
                     )?;
                     output_fields.push(
                         field
@@ -1722,7 +1785,7 @@ fn merge_with_schema(
                             .clone()
                             .with_data_type(merged_list.data_type().clone()),
                     );
-                    columns.push(Arc::new(merged_list) as ArrayRef);
+                    columns.push(merged_list);
                 }
                 _ => {
                     output_fields.push(left_fields[left_idx].as_ref().clone());
@@ -4795,5 +4858,285 @@ mod tests {
                 assert_eq!(vals.null_count(), 0);
             }
         }
+    }
+
+    #[test]
+    fn test_merge_with_schema_through_fixed_size_list() {
+        for is_large in [false, true] {
+            let make_batch = |name: &str, values: &[i32]| -> RecordBatch {
+                let fields = Fields::from(vec![Field::new(name, DataType::Int32, true)]);
+                let structs = Arc::new(StructArray::new(
+                    fields.clone(),
+                    vec![Arc::new(Int32Array::from(values.to_vec())) as ArrayRef],
+                    None,
+                ));
+                let fixed = Arc::new(FixedSizeListArray::new(
+                    Arc::new(Field::new("item", DataType::Struct(fields), true)),
+                    1,
+                    structs,
+                    None,
+                )) as ArrayRef;
+                let lengths = vec![1; values.len()];
+                let list: ArrayRef = if is_large {
+                    Arc::new(LargeListArray::new(
+                        Arc::new(Field::new("item", fixed.data_type().clone(), true)),
+                        OffsetBuffer::<i64>::from_lengths(lengths),
+                        fixed,
+                        None,
+                    ))
+                } else {
+                    Arc::new(ListArray::new(
+                        Arc::new(Field::new("item", fixed.data_type().clone(), true)),
+                        OffsetBuffer::<i32>::from_lengths(lengths),
+                        fixed,
+                        None,
+                    ))
+                };
+                RecordBatch::try_new(
+                    Arc::new(Schema::new(vec![Field::new(
+                        "items",
+                        list.data_type().clone(),
+                        true,
+                    )])),
+                    vec![list],
+                )
+                .unwrap()
+            };
+
+            let target_struct_fields = Fields::from(vec![
+                Field::new("a", DataType::Int32, true),
+                Field::new("b", DataType::Int32, true),
+            ]);
+            let target_fixed = DataType::FixedSizeList(
+                Arc::new(Field::new(
+                    "item",
+                    DataType::Struct(target_struct_fields),
+                    true,
+                )),
+                1,
+            );
+            let target_list = if is_large {
+                DataType::LargeList(Arc::new(Field::new("item", target_fixed, true)))
+            } else {
+                DataType::List(Arc::new(Field::new("item", target_fixed, true)))
+            };
+            let target_schema = Schema::new(vec![Field::new("items", target_list, true)]);
+
+            let check_values = |merged: &RecordBatch, expected_a: i32, expected_b: i32| {
+                assert_eq!(
+                    merged.schema().as_ref(),
+                    &target_schema,
+                    "right-hand field b was omitted (is_large={is_large})"
+                );
+                let fsl = if is_large {
+                    merged
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<LargeListArray>()
+                        .unwrap()
+                        .values()
+                } else {
+                    merged
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<ListArray>()
+                        .unwrap()
+                        .values()
+                }
+                .as_any()
+                .downcast_ref::<FixedSizeListArray>()
+                .unwrap();
+                let s = fsl.values().as_struct();
+                assert_eq!(
+                    s.column_by_name("a")
+                        .unwrap()
+                        .as_primitive::<Int32Type>()
+                        .values()
+                        .as_ref(),
+                    &[expected_a]
+                );
+                assert_eq!(
+                    s.column_by_name("b")
+                        .unwrap()
+                        .as_primitive::<Int32Type>()
+                        .values()
+                        .as_ref(),
+                    &[expected_b]
+                );
+            };
+
+            let left = make_batch("a", &[10]);
+            let right = make_batch("b", &[20]);
+            let merged = left.merge_with_schema(&right, &target_schema).unwrap();
+            check_values(&merged, 10, 20);
+
+            // Sliced outer list merged with a compact 1-row right batch.
+            let sliced_left = make_batch("a", &[99, 10]).slice(1, 1);
+            let merged_sliced = sliced_left
+                .merge_with_schema(&right, &target_schema)
+                .unwrap();
+            check_values(&merged_sliced, 10, 20);
+
+            // Primitive List/LargeList<FixedSizeList<Int32, 2>> stays left-only.
+            let prim_item = Arc::new(Field::new("item", DataType::Int32, true));
+            let prim_fsl_type = DataType::FixedSizeList(prim_item.clone(), 2);
+            let prim_list_type = if is_large {
+                DataType::LargeList(Arc::new(Field::new("item", prim_fsl_type.clone(), true)))
+            } else {
+                DataType::List(Arc::new(Field::new("item", prim_fsl_type.clone(), true)))
+            };
+            let prim_schema = Arc::new(Schema::new(vec![Field::new("vals", prim_list_type, true)]));
+            let make_prim_batch = |vals: &[i32], valid: bool| -> RecordBatch {
+                let fsl_len = vals.len() / 2;
+                let fsl = Arc::new(FixedSizeListArray::new(
+                    prim_item.clone(),
+                    2,
+                    Arc::new(Int32Array::from(vals.to_vec())) as ArrayRef,
+                    None,
+                )) as ArrayRef;
+                let list: ArrayRef = if is_large {
+                    Arc::new(LargeListArray::new(
+                        Arc::new(Field::new("item", prim_fsl_type.clone(), true)),
+                        OffsetBuffer::<i64>::from_lengths(vec![fsl_len]),
+                        fsl,
+                        Some(NullBuffer::from(vec![valid])),
+                    ))
+                } else {
+                    Arc::new(ListArray::new(
+                        Arc::new(Field::new("item", prim_fsl_type.clone(), true)),
+                        OffsetBuffer::<i32>::from_lengths(vec![fsl_len]),
+                        fsl,
+                        Some(NullBuffer::from(vec![valid])),
+                    ))
+                };
+                RecordBatch::try_new(prim_schema.clone(), vec![list]).unwrap()
+            };
+            let prim_null = make_prim_batch(&[], false);
+            let prim_valid = make_prim_batch(&[1, 2], true);
+            let merged_prim = prim_null
+                .merge_with_schema(&prim_valid, prim_schema.as_ref())
+                .unwrap();
+            assert!(merged_prim.column(0).is_null(0));
+        }
+
+        // Top-level sliced FixedSizeList<Struct { a, b }, 1> preserves both fields.
+        let make_top_fsl = |name: &str, nullable: bool, values: &[i32], valid: Option<&[bool]>| {
+            let fields = Fields::from(vec![Field::new(name, DataType::Int32, nullable)]);
+            let structs = Arc::new(StructArray::new(
+                fields.clone(),
+                vec![Arc::new(Int32Array::from(values.to_vec())) as ArrayRef],
+                None,
+            ));
+            let fsl = Arc::new(FixedSizeListArray::new(
+                Arc::new(Field::new("item", DataType::Struct(fields), true)),
+                1,
+                structs,
+                valid.map(|v| NullBuffer::from(v.to_vec())),
+            )) as ArrayRef;
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![Field::new(
+                    "items",
+                    fsl.data_type().clone(),
+                    true,
+                )])),
+                vec![fsl],
+            )
+            .unwrap()
+        };
+        let make_top_fsl_schema = |a_nullable: bool| {
+            let fields = Fields::from(vec![
+                Field::new("a", DataType::Int32, a_nullable),
+                Field::new("b", DataType::Int32, true),
+            ]);
+            Schema::new(vec![Field::new(
+                "items",
+                DataType::FixedSizeList(
+                    Arc::new(Field::new("item", DataType::Struct(fields), true)),
+                    1,
+                ),
+                true,
+            )])
+        };
+        let top_schema = make_top_fsl_schema(true);
+        let sliced_left = make_top_fsl("a", true, &[99, 10], None).slice(1, 1);
+        let right = make_top_fsl("b", true, &[20], None);
+        let merged_top = sliced_left.merge_with_schema(&right, &top_schema).unwrap();
+        assert_eq!(merged_top.schema().as_ref(), &top_schema);
+        let merged_struct = merged_top
+            .column(0)
+            .as_any()
+            .downcast_ref::<FixedSizeListArray>()
+            .unwrap()
+            .values()
+            .as_struct();
+        assert_eq!(
+            merged_struct
+                .column_by_name("a")
+                .unwrap()
+                .as_primitive::<Int32Type>()
+                .values()
+                .as_ref(),
+            &[10]
+        );
+        assert_eq!(
+            merged_struct
+                .column_by_name("b")
+                .unwrap()
+                .as_primitive::<Int32Type>()
+                .values()
+                .as_ref(),
+            &[20]
+        );
+
+        // Top-level primitive FixedSizeList<Int32, 2> stays left-only.
+        let prim_item = Arc::new(Field::new("item", DataType::Int32, true));
+        let prim_fsl_type = DataType::FixedSizeList(prim_item.clone(), 2);
+        let prim_fsl_schema = Arc::new(Schema::new(vec![Field::new("vec", prim_fsl_type, true)]));
+        let make_prim_fsl = |vals: &[i32], valid: bool| {
+            let fsl = Arc::new(FixedSizeListArray::new(
+                prim_item.clone(),
+                2,
+                Arc::new(Int32Array::from(vals.to_vec())) as ArrayRef,
+                Some(NullBuffer::from(vec![valid])),
+            )) as ArrayRef;
+            RecordBatch::try_new(prim_fsl_schema.clone(), vec![fsl]).unwrap()
+        };
+        let merged_prim_top = make_prim_fsl(&[0, 0], false)
+            .merge_with_schema(&make_prim_fsl(&[1, 2], true), prim_fsl_schema.as_ref())
+            .unwrap();
+        assert!(merged_prim_top.column(0).is_null(0));
+
+        // Null FixedSizeList<Struct> entry revealed by valid right hides nullable `a`
+        // while keeping `b`, and rejects non-nullable `a`.
+        let null_left = make_top_fsl("a", true, &[77], Some(&[false]));
+        let valid_right = make_top_fsl("b", true, &[20], Some(&[true]));
+        let revealed = null_left
+            .merge_with_schema(&valid_right, &top_schema)
+            .unwrap();
+        let revealed_fsl = revealed
+            .column(0)
+            .as_any()
+            .downcast_ref::<FixedSizeListArray>()
+            .unwrap();
+        assert!(revealed_fsl.is_valid(0));
+        let revealed_struct = revealed_fsl.values().as_struct();
+        assert!(revealed_struct.column_by_name("a").unwrap().is_null(0));
+        assert_eq!(
+            revealed_struct
+                .column_by_name("b")
+                .unwrap()
+                .as_primitive::<Int32Type>()
+                .value(0),
+            20
+        );
+
+        let non_null_left = make_top_fsl("a", false, &[77], Some(&[false]));
+        let err = non_null_left
+            .merge_with_schema(&valid_right, &make_top_fsl_schema(false))
+            .unwrap_err();
+        assert!(
+            matches!(err, ArrowError::InvalidArgumentError(_)),
+            "expected InvalidArgumentError, got {err:?}"
+        );
     }
 }

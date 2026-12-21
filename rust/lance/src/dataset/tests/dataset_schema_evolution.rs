@@ -2196,3 +2196,129 @@ async fn test_commit_composite_rejects_unstored_non_nullable_nested_child() {
         2
     );
 }
+
+#[rstest]
+#[case::list("list")]
+#[case::large_list("large_list")]
+#[case::fixed_size_list("fixed_size_list")]
+#[tokio::test]
+async fn test_filtered_scan_list_fixed_size_list_struct(#[case] kind: &str) {
+    use arrow_array::LargeListArray;
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int32Type;
+    use arrow_buffer::OffsetBuffer;
+
+    let dir = TempStrDir::default();
+    let struct_fields = Fields::from(vec![
+        ArrowField::new("a", DataType::Int32, true),
+        ArrowField::new("b", DataType::Int32, true),
+    ]);
+    let structs = Arc::new(StructArray::new(
+        struct_fields.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![10, 11])) as ArrayRef,
+            Arc::new(Int32Array::from(vec![20, 21])) as ArrayRef,
+        ],
+        None,
+    ));
+    let fixed = Arc::new(FixedSizeListArray::new(
+        Arc::new(ArrowField::new(
+            "item",
+            DataType::Struct(struct_fields),
+            true,
+        )),
+        1,
+        structs,
+        None,
+    )) as ArrayRef;
+    let items: ArrayRef = match kind {
+        "list" => Arc::new(ListArray::new(
+            Arc::new(ArrowField::new("item", fixed.data_type().clone(), true)),
+            OffsetBuffer::<i32>::from_lengths([1, 1]),
+            fixed,
+            None,
+        )),
+        "large_list" => Arc::new(LargeListArray::new(
+            Arc::new(ArrowField::new("item", fixed.data_type().clone(), true)),
+            OffsetBuffer::<i64>::from_lengths([1, 1]),
+            fixed,
+            None,
+        )),
+        "fixed_size_list" => fixed,
+        other => unreachable!("unexpected kind: {other}"),
+    };
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("items", items.data_type().clone(), true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int32Array::from(vec![0, 1])), items],
+    )
+    .unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
+        &dir,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let out = dataset
+        .scan()
+        .filter("items IS NOT NULL AND id = 1")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(out.num_rows(), 1);
+    assert_eq!(
+        out.schema().as_ref(),
+        schema.as_ref(),
+        "filtered scan dropped subfield b (kind={kind})"
+    );
+    let fsl_array = match kind {
+        "list" => out
+            .column_by_name("items")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .unwrap()
+            .values()
+            .clone(),
+        "large_list" => out
+            .column_by_name("items")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<LargeListArray>()
+            .unwrap()
+            .values()
+            .clone(),
+        "fixed_size_list" => out.column_by_name("items").unwrap().clone(),
+        other => unreachable!("unexpected kind: {other}"),
+    };
+    let fsl = fsl_array
+        .as_any()
+        .downcast_ref::<FixedSizeListArray>()
+        .unwrap();
+    let s = fsl.values().as_struct();
+    assert_eq!(
+        s.column_by_name("a")
+            .unwrap()
+            .as_primitive::<Int32Type>()
+            .values()
+            .as_ref(),
+        &[11]
+    );
+    assert_eq!(
+        s.column_by_name("b")
+            .unwrap()
+            .as_primitive::<Int32Type>()
+            .values()
+            .as_ref(),
+        &[21]
+    );
+}
