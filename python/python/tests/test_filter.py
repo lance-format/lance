@@ -595,6 +595,36 @@ def test_pyarrow_filter_with_wider_literal(tmp_path: Path, expr, indexed):
     assert sorted(ds.to_table()["id"].to_pylist()) == kept
 
 
+@pytest.mark.parametrize(
+    "expr",
+    [
+        # Rows 0 and 1 match in float32 arithmetic, but only row 1 in float64.
+        pytest.param(
+            (pc.field("f") + pa.scalar(0.1, pa.float32())) > 0.70000004, id="float32"
+        ),
+        pytest.param(
+            (pc.field("u") == 5) & (pc.field("f") * pc.field("f") > 0.5), id="nested"
+        ),
+    ],
+)
+def test_pyarrow_filter_rejects_widened_arithmetic(tmp_path: Path, expr):
+    """Binding the columns as wider types would change the arithmetic, so the
+    expression is rejected instead of selecting or deleting other rows."""
+    table = pa.table(
+        {
+            "id": [0, 1, 2],
+            "f": pa.array([0.6, 0.7, None], pa.float32()),
+            "u": pa.array([5, 5, 5], pa.uint8()),
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path)
+    with pytest.raises(pa.ArrowInvalid):
+        ds.to_table(filter=expr)
+    with pytest.raises(pa.ArrowInvalid):
+        ds.delete(~expr)
+    assert ds.count_rows() == 3
+
+
 def test_duckdb_fixed_size_binary_filter(tmp_path: Path):
     duckdb = pytest.importorskip("duckdb")
 
