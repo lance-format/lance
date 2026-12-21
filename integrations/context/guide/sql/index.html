@@ -1575,9 +1575,23 @@ routed. The decision's <code>topology</code> reports the members' slots, the rou
 feasibility), the other caps priced, the reason, the microseconds pricing
 took and whether the plan had the predicted stages (<code>revalidated</code>);
 <code>distribution.max_tasks_per_stage</code> is the cap the query planned with, and
-<code>EXPLAIN</code> prints the choice. With <code>SQL_STAGE_MAX_TASKS</code> set, fewer than three
-ready members, or <code>SQL_ROUTING_TOPOLOGY_CANDIDATES=1</code>, every streaming query
-plans as routed. Staged (<code>scales</code>) queries always plan as routed.</p>
+<code>EXPLAIN</code> prints the choice. A query that waits for node admission (see
+<a href="#admission">Admission</a>) is checked again once admitted, as the members'
+slots can change while it waits: the caps priced are chosen among again, as
+above, for the slots free then and the time left, and when another one wins,
+the query is planned again with it, once, under a planning permit. The
+prices stay; when the ready members or their slots in all changed, the query
+keeps its plan, as it does when the plan made again does not have the stages
+predicted for it. A query admitted at once, <code>EXPLAIN</code>, a raced query and one
+that runs other hash join builds keep their plan. The decision's
+<code>topology.admitted</code> then reports how long the query waited (<code>waited_ms</code>),
+the members' slots once it was admitted, the cap it runs with
+(<code>tasks_per_stage</code>), the reason, whether it was planned again and that plan
+had the predicted stages (<code>replanned</code>), and the microseconds the check took;
+<code>distribution</code> reports the plan it runs. With <code>SQL_STAGE_MAX_TASKS</code> set,
+fewer than three ready members, or <code>SQL_ROUTING_TOPOLOGY_CANDIDATES=1</code>, every
+streaming query plans as routed. Staged (<code>scales</code>) queries always plan as
+routed.</p>
 <p><strong>Hash join builds.</strong> A streaming query's hash joins are planned with the
 fixed <code>SQL_JOIN_COLLECT_MAX_BYTES</code> before routing (see
 <a href="#join-planning">Join planning</a>), which knows neither how many tasks a
