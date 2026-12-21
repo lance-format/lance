@@ -4,7 +4,7 @@
 //! Exec plan planner
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock};
 
@@ -840,9 +840,11 @@ impl Planner {
         } else {
             DFSchema::try_from(self.schema.as_ref().clone())?
         };
+        let typed_strings = typed_string_values(&function);
         let expr = sql_to_rel
             .sql_to_expr(function, &schema, &mut planner_context)
             .map_err(|e| Error::invalid_input(format!("Error parsing function: {e}")))?;
+        let expr = keep_timestamp_offsets(expr, &typed_strings)?;
         // DataFusion keeps the operand of a simple CASE in an argument, which
         // resolution lowers to one equality per WHEN, so reject a volatile
         // operand as `parse_sql_expr` does.
@@ -1642,6 +1644,52 @@ fn with_utc_zone_if_offset(value: &str, data_type: ArrowDataType) -> ArrowDataTy
         _ => false,
     };
     ArrowDataType::Timestamp(unit, has_offset.then(|| Arc::from("+00:00")))
+}
+
+/// The strings of the typed literals in `expr`, such as `2020-01-01` in
+/// `DATE '2020-01-01'`.
+fn typed_string_values(expr: &SQLExpr) -> HashSet<String> {
+    let mut values = HashSet::new();
+    let _ = visit_expressions(expr, |expr| {
+        if let SQLExpr::TypedString(TypedString { value, .. }) = expr
+            && let Some(value) = value.clone().into_string()
+        {
+            values.insert(value);
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    values
+}
+
+/// Applies [`with_utc_zone_if_offset`] to the timestamp literals that DataFusion planned
+/// in `expr`. It plans `TIMESTAMP '...'` as the same cast as `CAST('...' AS TIMESTAMP)`,
+/// so `typed_strings` tells the literals apart from explicit casts.
+fn keep_timestamp_offsets(expr: Expr, typed_strings: &HashSet<String>) -> Result<Expr> {
+    if typed_strings.is_empty() {
+        return Ok(expr);
+    }
+    let expr = expr.transform_up(|expr| {
+        let zoned_type = match &expr {
+            Expr::Cast(cast) => match cast.expr.as_ref() {
+                Expr::Literal(ScalarValue::Utf8(Some(value)), _)
+                    if typed_strings.contains(value) =>
+                {
+                    let data_type = cast.field.data_type();
+                    let zoned_type = with_utc_zone_if_offset(value, data_type.clone());
+                    (zoned_type != *data_type).then_some(zoned_type)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        Ok(match (zoned_type, expr) {
+            (Some(zoned_type), Expr::Cast(cast)) => Transformed::yes(Expr::Cast(
+                datafusion::logical_expr::Cast::new(cast.expr, zoned_type),
+            )),
+            (_, expr) => Transformed::no(expr),
+        })
+    })?;
+    Ok(expr.data)
 }
 
 #[cfg(test)]
@@ -4488,6 +4536,62 @@ mod tests {
 
         let expected = BooleanArray::from_iter((0..6).map(|i| Some(expected_rows.contains(&i))));
         assert_eq!(result.as_ref(), &expected, "unexpected result for {filter}");
+    }
+
+    // 12:00:00 to 12:00:03 UTC, then a null.
+    #[rstest]
+    #[case::fill_null("coalesce(ts, TIMESTAMP '2024-01-01T12:00:09Z')", [Some(0), Some(1), Some(2), Some(3), Some(9)])]
+    #[case::numeric_offset(
+        "coalesce(ts, TIMESTAMP '2024-01-01 17:00:09+05:00')",
+        [Some(0), Some(1), Some(2), Some(3), Some(9)]
+    )]
+    #[case::second_precision(
+        "coalesce(ts, TIMESTAMP(0) '2024-01-01T12:00:09Z')",
+        [Some(0), Some(1), Some(2), Some(3), Some(9)]
+    )]
+    #[case::nullif("nullif(ts, TIMESTAMP '2024-01-01T12:00:02Z')", [Some(0), Some(1), None, Some(3), None])]
+    #[case::greatest(
+        "greatest(ts, TIMESTAMP '2024-01-01T12:00:02Z')",
+        [Some(2), Some(2), Some(2), Some(3), Some(2)]
+    )]
+    #[case::comparison(
+        "nullif(ts, CASE WHEN ts > TIMESTAMP '2024-01-01T12:00:01Z' THEN ts END)",
+        [Some(0), Some(1), None, None, None]
+    )]
+    fn test_zoned_timestamp_literal_in_function(
+        #[case] sql: &str,
+        #[case] expected_seconds: [Option<i64>; 5],
+        #[values(Some("America/New_York"), Some("UTC"), None)] column_tz: Option<&str>,
+    ) {
+        let start = 1_704_110_400_000_000_i64;
+        let to_micros = |seconds: Option<i64>| seconds.map(|s| start + s * 1_000_000);
+        let ts = TimestampMicrosecondArray::from_iter(
+            [Some(0), Some(1), Some(2), Some(3), None].map(to_micros),
+        )
+        .with_timezone_opt(column_tz);
+        let column_type = ts.data_type().clone();
+        let batch = RecordBatch::try_from_iter(vec![("ts", Arc::new(ts) as ArrayRef)]).unwrap();
+        let planner = Planner::new(batch.schema());
+        let df_schema = DFSchema::try_from(batch.schema().as_ref().clone()).unwrap();
+
+        // Cast to the column's type, as `UpdateBuilder::set` does.
+        let expr = planner
+            .parse_expr(sql)
+            .unwrap()
+            .cast_to(&column_type, &df_schema)
+            .unwrap();
+        let expr = planner.optimize_expr(expr).unwrap();
+        let result = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+
+        let expected = TimestampMicrosecondArray::from_iter(expected_seconds.map(to_micros))
+            .with_timezone_opt(column_tz);
+        assert_eq!(result.as_ref(), &expected, "unexpected result for {sql}");
     }
 
     #[test]
