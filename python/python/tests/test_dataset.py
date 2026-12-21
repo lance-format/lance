@@ -17147,6 +17147,16 @@ class TestLanceScannerTake:
         assert actual.equals(scanner.to_table().take(positions))
         assert actual["id"].to_pylist() == [14, 6, 10, 14]
 
+    def test_take_zero_columns_preserves_duplicate_rows(self, tmp_path):
+        table = pa.table({"id": range(20)}, metadata={b"source": b"test"})
+        ds = lance.write_dataset(table, tmp_path / "ds", max_rows_per_file=4)
+        scanner = ds.scanner(columns=[], filter="id % 2 = 0", limit=5)
+        result = scanner.take([4, 0, 4])
+        assert result.shape == (3, 0)
+        assert result.schema.equals(scanner.projected_schema, check_metadata=True)
+        with pytest.raises(IndexError):
+            scanner.take([0, 5])
+
     def test_take_out_of_bounds_with_scanner_limit(self, tmp_path):
         # The out-of-bounds path must not call count_rows, which rejects
         # scanners carrying a limit (aggregate + limit is invalid).
