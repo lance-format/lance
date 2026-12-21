@@ -582,10 +582,13 @@ materializing whole blobs in SQL:</p>
   namespace, credentials and version resolution as a scan. Use an explicit
   relative path such as <code>'./media.lance'</code> if its name also identifies a table.</li>
 <li><code>column</code> (VARCHAR): A top-level blob column.</li>
-<li><code>version</code> (BIGINT): Dataset version to pin. <code>NULL</code> means the latest version
-  and is only allowed for <code>row_id</code> requests against a dataset whose manifest
-  enables stable row ids. Without stable row ids <code>_rowid</code> is the physical row
-  address, so both selectors require an explicit version there.</li>
+<li><code>version</code>: A positive integer pins a dataset version. Paths, object store
+  URIs and directory-attached tables also accept <code>'tag:release'</code>,
+  <code>'branch:dev'</code> or <code>'branch:dev:3'</code>. Use the same reference as the search
+  that supplies the row IDs in this statement. A new statement resolves the
+  reference again. To reuse physical addresses later, keep both the branch
+  and the version number. <code>NULL</code> selects the latest version and requires
+  <code>row_id</code> on a dataset with stable row IDs.</li>
 <li><code>selector</code> (VARCHAR): One selector kind for the whole call. <code>row_address</code>
   addresses the physical <code>row_address</code> value reported by a previous call at the
   same version. <code>row_id</code> addresses the dataset row id exposed as <code>_rowid</code>:
@@ -608,7 +611,7 @@ materializing whole blobs in SQL:</p>
 <li><code>row_address</code> (UBIGINT): Physical row address of the selected blob at the
   pinned version.</li>
 <li><code>data</code> (BLOB): The requested bytes.</li>
-<li><code>version</code> (UBIGINT): The dataset version the handle was actually pinned to.</li>
+<li><code>version</code> (UBIGINT): The version number on the selected branch.</li>
 </ul>
 <p><code>offset</code> and <code>length</code> are relative to the logical blob value, and ranges of
 blobs that reference an external source are translated by Lance. A NULL blob
