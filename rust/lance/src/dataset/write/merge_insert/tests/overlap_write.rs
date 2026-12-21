@@ -549,6 +549,20 @@ async fn overlap_merge_never_publishes_on_data_upload_failure(#[case] use_rename
     );
     assert_eq!(dataset.manifest.version, 1);
 
+    let versions_prefix = dataset.table_state.base.clone().join("_versions");
+    let mut pre_entries: Vec<Path> = dataset
+        .table_state
+        .object_store
+        .inner
+        .list(Some(&versions_prefix))
+        .try_collect::<Vec<ObjectMeta>>()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.location)
+        .collect();
+    pre_entries.sort();
+
     // Inject failure into data-file single PUTs and run overlapped merge_insert.
     fail_flag.store(true, Ordering::Release);
     let merge_write_params = WriteParams {
@@ -572,7 +586,8 @@ async fn overlap_merge_never_publishes_on_data_upload_failure(#[case] use_rename
         "unexpected error: {err}"
     );
 
-    // Version 2 must never have been published, and no `.tmp` manifest may leak.
+    // Version 2 must never have been published, and no staging manifest may leak
+    // (including RenameCommitHandler's `<target>-<uuid>` staging files).
     let reloaded = DatasetBuilder::from_uri(uri.as_str())
         .with_store_params(store_params.clone())
         .with_commit_handler(handler.clone())
@@ -583,20 +598,21 @@ async fn overlap_merge_never_publishes_on_data_upload_failure(#[case] use_rename
     assert_eq!(reloaded.manifest.version, 1);
     assert_eq!(read_all_kv(&reloaded).await, vec![(1, "seed".to_string())]);
 
-    let versions_prefix = reloaded.table_state.base.clone().join("_versions");
-    let entries: Vec<ObjectMeta> = reloaded
+    let mut post_entries: Vec<Path> = reloaded
         .table_state
         .object_store
         .inner
         .list(Some(&versions_prefix))
-        .try_collect()
+        .try_collect::<Vec<ObjectMeta>>()
         .await
-        .unwrap();
-    assert!(
-        !entries
-            .iter()
-            .any(|m| m.location.as_ref().ends_with(".tmp")),
-        "found leaked .tmp manifest: {entries:?}"
+        .unwrap()
+        .into_iter()
+        .map(|m| m.location)
+        .collect();
+    post_entries.sort();
+    assert_eq!(
+        post_entries, pre_entries,
+        "found leaked staging or manifest entry under _versions"
     );
 
     // Clearing the failure allows subsequent overlapped merge_insert to succeed.
