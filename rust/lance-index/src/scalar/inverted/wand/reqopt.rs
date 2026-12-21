@@ -18,6 +18,8 @@ use super::{PostingIterator, WandDocuments};
 
 #[cfg(test)]
 thread_local! {
+    pub(in crate::scalar::inverted) static MULTI_REVERSED_BATCH: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
     pub(in crate::scalar::inverted) static REVERSED_BATCH: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
@@ -59,6 +61,54 @@ pub(in crate::scalar::inverted) fn eligible_required_cost<'a>(
 
 type Term<'a> = (&'a mut PostingIterator, &'a MemBM25Scorer);
 
+// A covered posting can supply the whole batch, but only if the
+// remaining terms cannot compete without it. Cost chooses among proven
+// drivers and never decides whether a document can be skipped.
+fn necessary_driver(
+    active: u8,
+    mut covered: u8,
+    floor: f32,
+    mut upper_without: impl FnMut(usize) -> f32,
+    mut cost: impl FnMut(usize) -> usize,
+) -> Option<usize> {
+    if active.is_power_of_two() {
+        return (covered != 0).then(|| active.trailing_zeros() as usize);
+    }
+    let mut best = None;
+    while covered != 0 {
+        let i = covered.trailing_zeros() as usize;
+        covered &= covered - 1;
+        if upper_without(i) < floor && best.is_none_or(|j| cost(i) < cost(j)) {
+            best = Some(i);
+        }
+    }
+    best
+}
+
+// A reverse probe can land in a gap in MUST. Compact before joining
+// other optional lists, so even a second hit cannot admit that document.
+fn intersect_required(
+    required: &mut PostingIterator,
+    entries: &mut Vec<(u64, u32)>,
+    targets: &mut Vec<u64>,
+    driver_freqs: &mut [u32],
+) {
+    required.merge_optional_freqs(targets, &mut driver_freqs[..targets.len()]);
+    let mut kept = 0;
+    for i in 0..entries.len() {
+        let required_freq = driver_freqs[i];
+        if required_freq != 0 {
+            let (doc, freq) = entries[i];
+            entries[kept] = (doc, required_freq);
+            targets[kept] = doc;
+            driver_freqs[kept] = freq;
+            kept += 1;
+        }
+    }
+    entries.truncate(kept);
+    targets.truncate(kept);
+}
+
 pub(in crate::scalar::inverted) fn score<'a, D: WandDocuments>(
     documents: &D,
     (required, required_scorer): Term<'a>,
@@ -80,9 +130,10 @@ pub(in crate::scalar::inverted) fn score<'a, D: WandDocuments>(
     while let Some(start) = required.current_doc_id() {
         let end = required.block_end_doc();
         let required_bound = required.block_max_score(required_scorer);
+        let mut bounds = [0.0; 3];
         let mut optional_bound = 0.0;
         let mut active = 0u8;
-        let mut covers_end = false;
+        let mut covered = 0u8;
         for (index, (posting, scorer, global)) in optional.iter_mut().enumerate() {
             if posting.current_doc_id().is_some_and(|doc| doc < start) {
                 posting.next_doc_id(start, true);
@@ -91,12 +142,13 @@ pub(in crate::scalar::inverted) fn score<'a, D: WandDocuments>(
                 // Keep a full required block as the batch even if a dense
                 // optional posting spans many blocks within it.
                 active |= 1 << index;
-                covers_end = end <= posting.block_end_doc();
-                let upper = if covers_end {
+                let upper = if end <= posting.block_end_doc() {
+                    covered |= 1 << index;
                     posting.block_max_score(*scorer)
                 } else {
                     *global.get_or_insert_with(|| posting.global_upper_bound(*scorer))
                 };
+                bounds[index] = upper;
                 optional_bound = next_up_f32(optional_bound + upper);
             }
         }
@@ -107,46 +159,64 @@ pub(in crate::scalar::inverted) fn score<'a, D: WandDocuments>(
             continue;
         }
 
-        if required_bound < min_score && covers_end && active.is_power_of_two() {
+        let driver = if required_bound < min_score {
+            necessary_driver(
+                active,
+                covered,
+                min_score,
+                |omit| {
+                    // Recompute in query order. Subtracting from a rounded sum
+                    // is not a conservative upper bound on the remaining terms.
+                    let mut rest = 0.0;
+                    for (i, &bound) in bounds.iter().enumerate().take(optional.len()) {
+                        if i != omit && active & (1 << i) != 0 {
+                            rest = next_up_f32(rest + bound);
+                        }
+                    }
+                    next_up_f32(required_bound + rest)
+                },
+                |i| optional[i].0.cost(),
+            )
+        } else {
+            None
+        };
+
+        if let Some(index) = driver {
             #[cfg(test)]
-            REVERSED_BATCH.set(true);
-            // A hit on the only active SHOULD is necessary in this interval.
-            // With exactly one active SHOULD, covers_end refers to that posting.
-            // Its current block supplies every candidate for the MUST to check.
-            let index = active.trailing_zeros() as usize;
+            {
+                REVERSED_BATCH.set(true);
+                if !active.is_power_of_two() {
+                    MULTI_REVERSED_BATCH.set(true);
+                }
+            }
             optional[index]
                 .0
                 .take_docs_one_block_upto(end, &mut entries);
-            targets.clear();
-            targets.extend(entries.iter().map(|&(doc, _)| doc));
-            let count = targets.len();
-            let matched = &mut frequencies[index][..count];
-            required.merge_optional_freqs(&targets, matched);
-            // Clear the SHOULD frequency on a MUST miss. The shared floor can
-            // only rise, so required_bound stays below it and the scoring loop
-            // skips candidates with all SHOULD frequencies cleared.
-            for ((_, freq), matched) in entries.iter_mut().zip(matched) {
-                std::mem::swap(freq, matched);
-                if *freq == 0 {
-                    *matched = 0;
-                }
-            }
-            for (other, out) in frequencies[..optional.len()].iter_mut().enumerate() {
-                if other != index {
-                    out[..count].fill(0);
-                }
-            }
-            // A seek during the merge may already have left this block.
+        } else {
+            required.take_docs_one_block_upto(end, &mut entries);
+        }
+        targets.clear();
+        targets.extend(entries.iter().map(|&(doc, _)| doc));
+        if let Some(index) = driver {
+            intersect_required(
+                required,
+                &mut entries,
+                &mut targets,
+                &mut frequencies[index],
+            );
+            // A seek during the merge may already have left this window.
             if required.current_doc_id().is_some_and(|doc| doc <= end) {
                 required.skip_current_block();
             }
-        } else {
-            required.take_docs_one_block_upto(end, &mut entries);
-            targets.clear();
-            targets.extend(entries.iter().map(|&(doc, _)| doc));
-            let count = targets.len();
-            for ((posting, _, _), out) in optional.iter_mut().zip(&mut frequencies) {
-                posting.merge_optional_freqs(&targets, &mut out[..count]);
+        }
+        for (i, ((posting, _, _), out)) in optional.iter_mut().zip(&mut frequencies).enumerate() {
+            if driver != Some(i) {
+                let out = &mut out[..targets.len()];
+                if active & (1 << i) == 0 {
+                    out.fill(0);
+                } else {
+                    posting.merge_optional_freqs(&targets, out);
+                }
             }
         }
         for (index, &(doc, required_freq)) in entries.iter().enumerate() {
@@ -189,4 +259,20 @@ pub(in crate::scalar::inverted) fn score<'a, D: WandDocuments>(
 
     metrics.record_comparisons(comparisons);
     Ok(ControlFlow::Continue(()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::necessary_driver;
+
+    #[test]
+    fn only_strictly_necessary_covered_lists_can_drive() {
+        let choose = |covered, without: [f32; 3]| {
+            necessary_driver(0b111, covered, 10.0, |i| without[i], |i| [12, 2, 7][i])
+        };
+        assert_eq!(choose(0b111, [10.0, 11.0, 10.0]), None);
+        assert_eq!(choose(0b101, [10.0, 9.0, 11.0]), None);
+        assert_eq!(choose(0b111, [9.0, 10.0, 8.0]), Some(2));
+        assert_eq!(choose(0b111, [9.0, 8.0, 7.0]), Some(1));
+    }
 }

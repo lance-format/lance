@@ -963,7 +963,7 @@ mod tests {
     };
     use crate::scalar::inverted::scorer::Scorer;
     use crate::scalar::inverted::tokenizer::InvertedIndexParams;
-    use crate::scalar::inverted::wand::reqopt::REVERSED_BATCH;
+    use crate::scalar::inverted::wand::reqopt::{MULTI_REVERSED_BATCH, REVERSED_BATCH};
     use crate::scalar::lance_format::LanceIndexStore;
 
     struct MaskPreFilter(Arc<RowAddrMask>);
@@ -1259,6 +1259,83 @@ mod tests {
         assert!(REVERSED_BATCH.get());
         assert_eq!(rows.first(), Some(&257));
         assert!(!rows.contains(&256));
+    }
+
+    #[rstest]
+    #[case::block128(128)]
+    #[case::block256(256)]
+    #[tokio::test]
+    async fn reqopt_bulk_reverses_batch_for_one_necessary_optional(#[case] block_size: usize) {
+        let limit = 8;
+        let total = 8 * block_size;
+        let late_tie = block_size + 1;
+        let must_miss = 2 * block_size;
+        let next_block_winner = must_miss + 1;
+        let tied = format!(
+            "required alpha{}{}",
+            " beta".repeat(8),
+            " padding".repeat(16)
+        );
+        let optional_only = format!("alpha{}", " beta".repeat(16));
+        let winner = format!(
+            "required required required required alpha{}",
+            " beta".repeat(12)
+        );
+        let docs = (0..total)
+            .map(|doc| {
+                if doc < limit || doc == late_tie {
+                    // The first batch establishes a floor that needs beta.
+                    tied.as_str()
+                } else if doc == must_miss {
+                    // Both SHOULDs match in the gap before the next MUST block.
+                    optional_only.as_str()
+                } else if doc == next_block_winner {
+                    winner.as_str()
+                } else if doc >= 5 * block_size {
+                    "alpha"
+                } else if doc >= 4 * block_size {
+                    // Keep both SHOULD posting counts above the bulk guard
+                    // without adding probes to the current MUST window.
+                    "alpha beta"
+                } else if doc % 8 == 0 {
+                    "required alpha padding padding padding padding padding padding"
+                } else {
+                    "required padding padding padding padding padding padding padding"
+                }
+            })
+            .collect::<Vec<_>>();
+        // The later tie must replace an earlier hit with a larger row address.
+        let addresses = (0..total as u64).rev().collect::<Vec<_>>();
+        let (_dir, index) = build_segment(
+            &docs,
+            &addresses,
+            InvertedIndexParams::default()
+                .block_size(block_size)
+                .unwrap()
+                .format_version(InvertedListFormatVersion::V3)
+                .num_workers(1),
+        )
+        .await;
+        let query = FtsQuery::Boolean(BooleanQuery::new([
+            (Occur::Must, match_leaf("required", Operator::Or, 1.0)),
+            (Occur::Should, match_leaf("alpha", Operator::Or, 1.0)),
+            (Occur::Should, match_leaf("beta", Operator::Or, 1.0)),
+        ]));
+        MULTI_REVERSED_BATCH.set(false);
+        let rows = assert_reqopt_bulk_partition_parity(
+            &index,
+            &query,
+            RowAddrMask::all_rows(),
+            true,
+            Some(block_size),
+            limit,
+        )
+        .await;
+        assert!(MULTI_REVERSED_BATCH.get());
+        assert!(!rows.contains(&addresses[must_miss]));
+        let mut expected = vec![addresses[next_block_winner], addresses[late_tie]];
+        expected.extend(addresses[2..limit].iter().rev().copied());
+        assert_eq!(rows, expected);
     }
 
     #[tokio::test]
