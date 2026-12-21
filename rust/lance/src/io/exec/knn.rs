@@ -80,6 +80,7 @@ use crate::dataset::rowids::RowAddrToRowId;
 use crate::dataset::{Dataset, ProjectionRequest, TakeBuilder};
 use crate::index::prefilter::lookup::PreparedRowAddrMask;
 use crate::index::prefilter::{DatasetPreFilter, mask_selects_nothing};
+use crate::index::vector::details::vector_index_distance_scales;
 use crate::index::vector::ivf::VectorQueryContract;
 use crate::index::vector::ivf::search_memory::{
     PartitionSearchMemory, SegmentSearchMemory, admit_partitions, with_partition_memory,
@@ -1864,6 +1865,12 @@ impl DisplayAs for ANNIvfSubIndexExec {
 struct ANNIvfEarlySearchResults {
     k: usize,
     initial_ids: Mutex<Vec<u64>>,
+    /// The rows counted so far, when the index can return a row more than once.
+    ///
+    /// A multivector index stores one entry per vector of a row, all under that
+    /// row's id, so its hits have to be counted by distinct row: `k` hits can be
+    /// far fewer than `k` rows. `None` when each row has a single entry.
+    distinct_rows: Option<Mutex<HashSet<u64>>>,
     num_results_found: AtomicUsize,
     deltas_remaining: AtomicUsize,
     all_deltas_done: Notify,
@@ -1876,6 +1883,7 @@ impl ANNIvfEarlySearchResults {
             k,
             // k can exceed the number of indexed rows. Allocate as results arrive.
             initial_ids: Mutex::new(Vec::new()),
+            distinct_rows: None,
             num_results_found: AtomicUsize::new(0),
             deltas_remaining: AtomicUsize::new(deltas_remaining),
             all_deltas_done: Notify::new(),
@@ -1883,8 +1891,26 @@ impl ANNIvfEarlySearchResults {
         }
     }
 
+    /// Count each row once however many of its vectors are found.
+    fn with_multivector_rows(mut self) -> Self {
+        self.distinct_rows = Some(Mutex::new(HashSet::new()));
+        self
+    }
+
     fn record_batch(&self, batch: &RecordBatch) {
         let mut initial_ids = self.initial_ids.lock().unwrap();
+        if let Some(distinct_rows) = &self.distinct_rows {
+            let mut distinct_rows = distinct_rows.lock().unwrap();
+            for &id in batch.column(1).as_primitive::<UInt64Type>().values() {
+                if initial_ids.len() == self.k {
+                    break;
+                }
+                if distinct_rows.insert(id) {
+                    initial_ids.push(id);
+                }
+            }
+            return;
+        }
         let ids_to_record = (self.k - initial_ids.len()).min(batch.num_rows());
         initial_ids.extend(
             batch
@@ -1896,7 +1922,21 @@ impl ANNIvfEarlySearchResults {
         );
     }
 
-    fn record_late_batch(&self, num_rows: usize) {
+    /// Count the rows of a late `batch` that `seg_mask`, if any, still selects.
+    fn record_late_batch(&self, batch: &RecordBatch, seg_mask: Option<&RowAddrMask>) {
+        let num_rows = if let Some(distinct_rows) = &self.distinct_rows {
+            let mut distinct_rows = distinct_rows.lock().unwrap();
+            batch[ROW_ID]
+                .as_primitive::<UInt64Type>()
+                .values()
+                .iter()
+                .filter(|&&id| {
+                    seg_mask.is_none_or(|mask| mask.selected(id)) && distinct_rows.insert(id)
+                })
+                .count()
+        } else {
+            seg_mask.map_or(batch.num_rows(), |mask| num_rows_in_segment(batch, mask))
+        };
         self.num_results_found
             .fetch_add(num_rows, Ordering::Relaxed);
     }
@@ -1986,31 +2026,10 @@ async fn retain_rows_with_vectors(
     if identifiers.is_empty() {
         return Ok(identifiers);
     }
-    let identity = if address_domain { ROW_ADDR } else { ROW_ID };
-    let batch = if address_domain {
-        let dataset = Arc::new(dataset.clone());
-        let projection = Arc::new(
-            ProjectionRequest::try_from_columns([column], dataset.schema())?
-                .into_projection_plan(dataset.clone())?,
-        );
-        TakeBuilder::try_new_from_addresses(dataset, identifiers.clone(), projection)?
-            .with_row_address(true)
-            .execute()
-            .await?
-    } else {
-        let projection = ProjectionRequest::try_from_columns([column, ROW_ID], dataset.schema())?;
-        dataset.take_rows(&identifiers, projection).await?
-    };
+    let (returned, batch) =
+        take_unseen_vectors(dataset, column, &identifiers, address_domain).await?;
     let vectors = KNNVectorDistanceExec::resolve_vector_column(&batch, column)?;
     // Join on the returned identity: a take may omit or reorder rows.
-    let returned = batch
-        .column_by_name(identity)
-        .ok_or_else(|| {
-            Error::internal(format!(
-                "take of unseen prefilter rows is missing {identity}"
-            ))
-        })?
-        .as_primitive::<UInt64Type>();
     let with_vectors = returned
         .values()
         .iter()
@@ -2022,6 +2041,84 @@ async fn retain_rows_with_vectors(
         .into_iter()
         .filter(|identifier| with_vectors.contains(identifier))
         .collect())
+}
+
+/// Read `column` for `identifiers`, returning the identifier of each row read
+/// along with the batch holding its vectors.
+///
+/// See [`retain_rows_with_vectors`] for the domain of the identifiers.
+async fn take_unseen_vectors(
+    dataset: &Dataset,
+    column: &str,
+    identifiers: &[u64],
+    address_domain: bool,
+) -> Result<(UInt64Array, RecordBatch)> {
+    let identity = if address_domain { ROW_ADDR } else { ROW_ID };
+    let batch = if address_domain {
+        let dataset = Arc::new(dataset.clone());
+        let projection = Arc::new(
+            ProjectionRequest::try_from_columns([column], dataset.schema())?
+                .into_projection_plan(dataset.clone())?,
+        );
+        TakeBuilder::try_new_from_addresses(dataset, identifiers.to_vec(), projection)?
+            .with_row_address(true)
+            .execute()
+            .await?
+    } else {
+        let projection = ProjectionRequest::try_from_columns([column, ROW_ID], dataset.schema())?;
+        dataset.take_rows(identifiers, projection).await?
+    };
+    let returned = batch
+        .column_by_name(identity)
+        .ok_or_else(|| {
+            Error::internal(format!(
+                "take of unseen prefilter rows is missing {identity}"
+            ))
+        })?
+        .as_primitive::<UInt64Type>()
+        .clone();
+    Ok((returned, batch))
+}
+
+/// Score the multivector rows that the fewer-than-k shortcut found unprobed.
+///
+/// This search is for one query vector, and its distances are summed with those
+/// of the query's other vectors into the distance of a row. An unscored row
+/// would turn that sum infinite whatever the other vectors found, so these rows
+/// get their real distance, on the scale `index` reports its own distances in.
+/// Rows without a vector are dropped.
+async fn score_unseen_multivectors(
+    dataset: &Dataset,
+    column: &str,
+    identifiers: Vec<u64>,
+    address_domain: bool,
+    index: &dyn VectorIndex,
+    query: &Query,
+) -> Result<RecordBatch> {
+    if identifiers.is_empty() {
+        return Ok(RecordBatch::new_empty(KNN_INDEX_SCHEMA.clone()));
+    }
+    let (returned, batch) =
+        take_unseen_vectors(dataset, column, &identifiers, address_domain).await?;
+    let metric = index.metric_type();
+    let (native_scale, _) = vector_index_distance_scales(metric, [index.index_type()], []);
+    let scored = compute_distance(query.key.clone(), metric, column, batch).await?;
+    let (distances, row_ids): (Vec<_>, Vec<_>) = scored[DIST_COL]
+        .as_primitive::<Float32Type>()
+        .iter()
+        .zip(returned.values())
+        .filter_map(|(distance, row_id)| {
+            let distance = distance.filter(|distance| !distance.is_nan())?;
+            Some((distance * native_scale, *row_id))
+        })
+        .unzip();
+    Ok(RecordBatch::try_new(
+        KNN_INDEX_SCHEMA.clone(),
+        vec![
+            Arc::new(Float32Array::from(distances)),
+            Arc::new(UInt64Array::from(row_ids)),
+        ],
+    )?)
 }
 
 /// Whether an index segment can still produce rows. A segment whose fragments all
@@ -2329,11 +2426,8 @@ impl PartitionSearchControl for LatePartitionSearchControl {
         // The batch this sees is the raw partition result; the stream applies the
         // segment restriction afterwards, so only the rows that survive it may count
         // towards the shared budget.
-        let num_rows = match self.seg_mask.as_ref() {
-            Some(seg_mask) => num_rows_in_segment(batch, seg_mask),
-            None => batch.num_rows(),
-        };
-        self.state.record_late_batch(num_rows);
+        self.state
+            .record_late_batch(batch, self.seg_mask.as_deref());
     }
 }
 
@@ -3330,6 +3424,21 @@ impl ANNIvfSubIndexExec {
                                     && seg_mask.as_ref().is_none_or(|m| m.selected(*addr))
                             })
                             .collect::<Vec<_>>();
+                        if state.distinct_rows.is_some()
+                            && let Some((dataset, column)) = &vector_column
+                        {
+                            let scored = score_unseen_multivectors(
+                                dataset,
+                                column,
+                                not_found_addrs,
+                                address_domain,
+                                index.as_ref(),
+                                &query,
+                            )
+                            .await
+                            .map_err(DataFusionError::from);
+                            return stream::once(async move { scored }).boxed();
+                        }
                         if let Some((dataset, column)) = &vector_column {
                             not_found_addrs = match retain_rows_with_vectors(
                                 dataset,
@@ -3453,7 +3562,7 @@ impl ANNIvfSubIndexExec {
                             rq_query_context,
                         )
                         .await?;
-                        state.record_late_batch(batch.num_rows());
+                        state.record_late_batch(&batch, None);
                         Ok(batch)
                     }
                 },
@@ -3995,7 +4104,14 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                 .collect::<HashMap<_, _>>(),
         );
 
-        let state = Arc::new(ANNIvfEarlySearchResults::new(indices.len(), query.k));
+        let mut state = ANNIvfEarlySearchResults::new(indices.len(), query.k);
+        if matches!(
+            get_vector_type(ds.schema(), &query.column),
+            Ok((DataType::List(_), _))
+        ) {
+            state = state.with_multivector_rows();
+        }
+        let state = Arc::new(state);
         let delta_efs = Arc::new(delta_segment_efs(ds.as_ref(), &indices, &query)?);
         let opened_indices = self.opened_indices.clone();
 
