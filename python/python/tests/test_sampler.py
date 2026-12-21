@@ -1165,6 +1165,26 @@ def test_torch_sampled_row_ids(
     ]
 
 
+@pytest.mark.parametrize("limit,max_takes", [(3, 1), (3, 100), (0, 1), (None, 100)])
+def test_filtered_sample_respects_saved_window(
+    tmp_path, limit, max_takes, preserve_random_state
+):
+    values = [None if i == 8 else i for i in range(20)]
+    lance.write_dataset(
+        pa.table({"id": range(20), "value": values}), tmp_path, max_rows_per_file=4
+    )
+    ds = lance.dataset(
+        tmp_path,
+        default_scan_options={"filter": "id % 2 = 0", "offset": 3, "limit": limit},
+    )
+    expected = ds.to_table(columns=["value"], with_row_id=True).drop_null()
+    batches = maybe_sample(
+        ds, 12, "value", max_takes=max_takes, filt="value is not null", with_row_id=True
+    )
+    actual = pa.Table.from_batches(list(batches), schema=expected.schema)
+    assert actual.sort_by("value").equals(expected)
+
+
 @pytest.mark.parametrize("with_row_id", [False, True])
 def test_filtered_sample_preserves_implicit_row_ids(
     tmp_path, preserve_random_state, with_row_id
