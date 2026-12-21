@@ -287,6 +287,9 @@ pub struct FullSchemaMergeInsertExec {
     /// Whether the ON columns match the schema's unenforced primary key.
     /// If true, inserted_rows_filter will be included in the transaction for conflict detection.
     is_primary_key: bool,
+    /// Optional collector for deferred single-PUT uploads on eligible
+    /// committed merge-insert attempts.
+    pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
 }
 
 impl FullSchemaMergeInsertExec {
@@ -322,12 +325,21 @@ impl FullSchemaMergeInsertExec {
             write_params,
             update_if_deferred: false,
             is_primary_key,
+            pending_data_uploads: None,
         })
     }
 
     /// Marks the `UpdateIf` condition as evaluated by `MergeConditionExec`.
     pub fn with_update_if_deferred(mut self) -> Self {
         self.update_if_deferred = true;
+        self
+    }
+
+    pub(crate) fn with_pending_data_uploads(
+        mut self,
+        pending: Option<lance_io::object_writer::PendingSinglePutCollector>,
+    ) -> Self {
+        self.pending_data_uploads = pending;
         self
     }
 
@@ -638,7 +650,11 @@ impl FullSchemaMergeInsertExec {
         target_bases: Option<&[TargetBaseInfo]>,
         fragments: &[Fragment],
         created_blob_payloads: &BlobPayloadInventory,
+        pending_data_uploads: Option<&lance_io::object_writer::PendingSinglePutCollector>,
     ) {
+        if let Some(pending) = pending_data_uploads {
+            let _ = pending.wait_all().await;
+        }
         cleanup_data_fragments(
             &dataset.table_state.object_store,
             &dataset.table_state.base,
@@ -662,10 +678,12 @@ impl FullSchemaMergeInsertExec {
         source_blob_columns: &[String],
         target_bases: Option<Vec<TargetBaseInfo>>,
         created_blob_payloads: &BlobPayloadInventory,
+        pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
     ) -> lance_core::Result<Vec<Vec<Fragment>>> {
         let writes = streams.into_iter().map(|stream| {
             let splitter = splitter.clone();
             let target_bases = target_bases.clone();
+            let pending_data_uploads = pending_data_uploads.clone();
             async move {
                 let result: lance_core::Result<Vec<Fragment>> = async {
                     // Existing target references can be outside the current
@@ -721,6 +739,7 @@ impl FullSchemaMergeInsertExec {
                         false,
                         Some(created_blob_payloads.clone()),
                         None,
+                        pending_data_uploads,
                     )
                     .await?;
                     Ok(fragments)
@@ -755,6 +774,7 @@ impl FullSchemaMergeInsertExec {
                 target_bases.as_deref(),
                 &written_for_cleanup,
                 created_blob_payloads,
+                pending_data_uploads.as_ref(),
             )
             .await;
             return Err(error);
@@ -1153,6 +1173,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             write_params: self.write_params.clone(),
             update_if_deferred: self.update_if_deferred,
             is_primary_key: self.is_primary_key,
+            pending_data_uploads: self.pending_data_uploads.clone(),
         }))
     }
 
@@ -1271,6 +1292,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
         let created_blob_payloads = self.created_blob_payloads.clone();
         let caller_write_params = self.write_params.clone();
         let is_primary_key = self.is_primary_key;
+        let pending_data_uploads = self.pending_data_uploads.clone();
         let updating_row_ids = {
             let state = merge_state.lock().unwrap();
             state.updating_row_ids.clone()
@@ -1308,6 +1330,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                 checked_source_blob_columns,
                 target_bases_info,
                 &created_blob_payloads,
+                pending_data_uploads.clone(),
             )
             .await?;
             let (mut updated_fragments, mut inserted_fragments) = if separate_streams {
@@ -1357,6 +1380,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                     cleanup_bases.as_deref(),
                     &all_fragments,
                     &created_blob_payloads,
+                    pending_data_uploads.as_ref(),
                 )
                 .await;
                 return Err(error.into());
@@ -1403,6 +1427,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                         cleanup_bases.as_deref(),
                         &all_fragments,
                         &created_blob_payloads,
+                        pending_data_uploads.as_ref(),
                     )
                     .await;
                     return Err(e.into());
@@ -1666,6 +1691,7 @@ mod tests {
                 &[],
                 None,
                 &BlobPayloadInventory::default(),
+                None,
             ),
         )
         .await

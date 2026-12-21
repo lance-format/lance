@@ -124,6 +124,14 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    pub(crate) fn with_pending_data_uploads(
+        mut self,
+        pending: Option<lance_io::object_writer::PendingSinglePutCollector>,
+    ) -> Self {
+        self.inner = self.inner.with_pending_data_uploads(pending);
+        self
+    }
+
     /// Pass an object store to use.
     pub fn with_object_store(mut self, object_store: Arc<ObjectStore>) -> Self {
         self.inner = self.inner.with_object_store(object_store);

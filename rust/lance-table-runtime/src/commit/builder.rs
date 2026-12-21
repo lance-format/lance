@@ -212,7 +212,8 @@ impl<'a> CommitBuilder<'a> {
         }
     }
 
-    pub(crate) fn with_pending_data_uploads(
+    #[doc(hidden)]
+    pub fn with_pending_data_uploads(
         mut self,
         pending: Option<lance_io::object_writer::PendingSinglePutCollector>,
     ) -> Self {
