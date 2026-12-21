@@ -21,6 +21,18 @@ use crate::{
     encoder::{ArrayEncoder, EncodedArray},
 };
 
+/// Bytes one value takes in a packed row. A nested struct is itself packed, so it
+/// takes the bytes of all its children.
+fn packed_byte_width(data_type: &DataType) -> usize {
+    match data_type {
+        DataType::Struct(fields) => fields
+            .iter()
+            .map(|field| packed_byte_width(field.data_type()))
+            .sum(),
+        _ => data_type.byte_width(),
+    }
+}
+
 #[derive(Debug)]
 pub struct PackedStructPageScheduler {
     // We don't actually need these schedulers right now since we decode all the field bytes directly
@@ -58,7 +70,7 @@ impl PageScheduler for PackedStructPageScheduler {
         let mut total_bytes_per_row: u64 = 0;
 
         for field in &self.fields {
-            let bytes_per_field = field.data_type().byte_width() as u64;
+            let bytes_per_field = packed_byte_width(field.data_type()) as u64;
             total_bytes_per_row += bytes_per_field;
         }
 
@@ -106,30 +118,24 @@ struct PackedStructPageDecoder {
     total_bytes_per_row: usize,
 }
 
-impl PrimitivePageDecoder for PackedStructPageDecoder {
-    fn decode(&self, rows_to_skip: u64, num_rows: u64) -> Result<DataBlock> {
-        // Decoding workflow:
-        // rows 0-2: {x: [1, 2, 3], y: [4, 5, 6], z: [7, 8, 9]}
-        // rows 3-5: {x: [10, 11, 12], y: [13, 14, 15], z: [16, 17, 18]}
-        // packed encoding: [
-        // [1, 4, 7, 2, 5, 8, 3, 6, 9],
-        // [10, 13, 16, 11, 14, 17, 12, 15, 18]
-        // ]
-        // suppose bytes_per_field=1, 4, 8 for fields x, y, and z, respectively.
-        // Then total_bytes_per_row = 13
-        // Suppose rows_to_skip=1 and num_rows=2. Then we will slice bytes 13 to 39.
-        // Now we have [2, 5, 8, 3, 6, 9]
-        // We rearrange this to get [BytesMut(2, 3), BytesMut(5, 6), BytesMut(8, 9)] as a Vec<BytesMut>
-        // This is used to reconstruct the struct array later
+impl PackedStructPageDecoder {
+    /// Decodes `fields`, whose bytes start at `start_index` in every packed row.
+    fn decode_fields(
+        &self,
+        fields: &Fields,
+        mut start_index: usize,
+        bytes_to_skip: usize,
+        num_rows: u64,
+    ) -> DataBlock {
+        let mut children = Vec::with_capacity(fields.len());
 
-        let bytes_to_skip = (rows_to_skip as usize) * self.total_bytes_per_row;
-
-        let mut children = Vec::with_capacity(self.fields.len());
-
-        let mut start_index = 0;
-
-        for field in &self.fields {
-            let bytes_per_field = field.data_type().byte_width();
+        for field in fields {
+            let bytes_per_field = packed_byte_width(field.data_type());
+            if let DataType::Struct(nested) = field.data_type() {
+                children.push(self.decode_fields(nested, start_index, bytes_to_skip, num_rows));
+                start_index += bytes_per_field;
+                continue;
+            }
             let mut field_bytes = Vec::with_capacity(bytes_per_field * num_rows as usize);
 
             let mut byte_index = start_index;
@@ -150,11 +156,33 @@ impl PrimitivePageDecoder for PackedStructPageDecoder {
             let child_block = FixedSizeListBlock::from_flat(child_block, field.data_type());
             children.push(child_block);
         }
-        Ok(DataBlock::Struct(StructDataBlock {
+        DataBlock::Struct(StructDataBlock {
             children,
             block_info: BlockInfo::default(),
             validity: None,
-        }))
+        })
+    }
+}
+
+impl PrimitivePageDecoder for PackedStructPageDecoder {
+    fn decode(&self, rows_to_skip: u64, num_rows: u64) -> Result<DataBlock> {
+        // Decoding workflow:
+        // rows 0-2: {x: [1, 2, 3], y: [4, 5, 6], z: [7, 8, 9]}
+        // rows 3-5: {x: [10, 11, 12], y: [13, 14, 15], z: [16, 17, 18]}
+        // packed encoding: [
+        // [1, 4, 7, 2, 5, 8, 3, 6, 9],
+        // [10, 13, 16, 11, 14, 17, 12, 15, 18]
+        // ]
+        // suppose bytes_per_field=1, 4, 8 for fields x, y, and z, respectively.
+        // Then total_bytes_per_row = 13
+        // Suppose rows_to_skip=1 and num_rows=2. Then we will slice bytes 13 to 39.
+        // Now we have [2, 5, 8, 3, 6, 9]
+        // We rearrange this to get [BytesMut(2, 3), BytesMut(5, 6), BytesMut(8, 9)] as a Vec<BytesMut>
+        // This is used to reconstruct the struct array later
+
+        let bytes_to_skip = (rows_to_skip as usize) * self.total_bytes_per_row;
+
+        Ok(self.decode_fields(&self.fields, 0, bytes_to_skip, num_rows))
     }
 }
 
@@ -289,6 +317,50 @@ mod tests {
         let field = Field::new("", data_type, false).with_metadata(metadata);
 
         check_basic_random_case(field, encoding, page_size, use_slicing).await;
+    }
+
+    /// A struct inside a packed struct is packed into the parent's rows.
+    #[test_log::test(tokio::test)]
+    async fn test_nested_packed_struct() {
+        let struct_of = |children: Vec<(&str, ArrayRef)>| -> ArrayRef {
+            let (fields, arrays): (Vec<_>, Vec<_>) = children
+                .into_iter()
+                .map(|(name, array)| (Field::new(name, array.data_type().clone(), false), array))
+                .unzip();
+            Arc::new(StructArray::new(fields.into(), arrays, None))
+        };
+        let packed_rows = |rows: std::ops::Range<i32>| {
+            let ints = |base: i32| -> ArrayRef {
+                Arc::new(Int32Array::from_iter_values(
+                    rows.clone().map(|row| base + row),
+                ))
+            };
+            let bytes: ArrayRef = Arc::new(UInt8Array::from_iter_values(
+                rows.clone().map(|row| row as u8),
+            ));
+            let wide: ArrayRef = Arc::new(UInt64Array::from_iter_values(
+                rows.clone().map(|row| row as u64 * 1_000_000_007),
+            ));
+            let inner = struct_of(vec![
+                ("x", wide),
+                ("deep", struct_of(vec![("y", ints(100))])),
+            ]);
+            struct_of(vec![("a", bytes), ("inner", inner), ("z", ints(200))])
+        };
+
+        let test_cases = TestCases::default()
+            .with_encoding(TestEncoding::Array)
+            .with_range(0..2)
+            .with_range(0..6)
+            .with_range(3..7)
+            .with_indices(vec![1, 3, 7]);
+        let metadata = HashMap::from([("packed".to_string(), "true".to_string())]);
+        check_round_trip_encoding_of_data(
+            vec![packed_rows(0..4), packed_rows(4..8)],
+            &test_cases,
+            metadata,
+        )
+        .await;
     }
 
     #[test_log::test(tokio::test)]

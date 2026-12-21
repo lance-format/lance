@@ -3052,6 +3052,37 @@ mod tests {
         );
     }
 
+    /// A struct nested in a packed 2.0 struct can be read back.
+    #[tokio::test]
+    async fn test_v2_0_packed_struct_with_struct_child_round_trips() {
+        let inner = packed_struct_with_child(
+            "x",
+            Arc::new(arrow_array::Float64Array::from(vec![0.5, 1.5, 2.5])),
+        );
+        let packed = packed_struct_with_child("inner", Arc::new(inner));
+        let field =
+            ArrowField::new("s", packed.data_type().clone(), true).with_metadata(packed_metadata());
+        let schema = Arc::new(ArrowSchema::new(vec![field]));
+        let expected = RecordBatch::try_new(schema.clone(), vec![Arc::new(packed)]).unwrap();
+
+        let fs = FsFixture::default();
+        crate::testing::write_lance_file(
+            arrow_array::RecordBatchIterator::new(vec![Ok(expected.clone())], schema.clone()),
+            &fs,
+            ConcreteFileVersion::V2_0,
+            FileWriterOptions::default(),
+        )
+        .await;
+        let output = crate::testing::read_lance_file(
+            &fs,
+            Arc::<DecoderPlugins>::default(),
+            lance_encoding::decoder::FilterExpression::no_filter(),
+        )
+        .await;
+        let actual = arrow_select::concat::concat_batches(&schema, &output).unwrap();
+        assert_eq!(actual, expected);
+    }
+
     /// Packed structs whose children are values still round-trip: fixed-width
     /// children on every version and variable-width children from 2.2 on.
     #[rstest]
