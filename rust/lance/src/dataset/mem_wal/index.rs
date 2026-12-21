@@ -13,6 +13,7 @@ mod pk;
 mod pk_key;
 mod plugin;
 mod query;
+mod superseded;
 #[cfg(test)]
 pub(crate) mod test_plugin;
 #[cfg(test)]
@@ -55,6 +56,8 @@ pub use query::{
     FtsMemQuery, MemMatches, MemQuery, MemSearchResult, PositionSet, RankedMatch, ScalarQuery,
     SearchContext, VectorMemQuery,
 };
+#[doc(hidden)]
+pub use superseded::SupersededLog;
 
 /// Row position in a memtable: the row's position across all its batches,
 /// which becomes its row id in the flushed file.
@@ -183,6 +186,8 @@ pub struct IndexStore {
     /// and benches.
     durability: Option<(Arc<WriterCursors>, usize)>,
     pk_has_overrides: AtomicBool,
+    superseded_log: SupersededLog,
+    superseded_log_incomplete: AtomicBool,
     /// Whether any row has reached the indexes; an index added after would
     /// miss it.
     has_rows: AtomicBool,
@@ -235,8 +240,8 @@ impl Rows<'_> {
     }
 }
 
-/// One index's share of an insert, reporting whether it saw a rewritten key.
-type IndexTask<'a> = Box<dyn Fn() -> Result<bool> + Send + Sync + 'a>;
+/// One index's share of an insert, reporting `(had_existing, exact_recorded)`.
+type IndexTask<'a> = Box<dyn Fn() -> Result<(bool, bool)> + Send + Sync + 'a>;
 
 impl IndexStore {
     /// An empty store.
@@ -370,14 +375,33 @@ impl IndexStore {
     fn index_rows(&self, rows: Rows<'_>) -> Result<()> {
         self.has_rows.store(true, Ordering::Release);
         let track_overrides = self.should_track_pk_overrides();
+        let superseded_opt =
+            (track_overrides && self.superseded_log_is_complete()).then_some(&self.superseded_log);
 
         let mut tasks: Vec<(&str, IndexTask<'_>)> = Vec::with_capacity(self.indexes.len() + 1);
         for (name, index) in &self.indexes {
             let task: IndexTask<'_> = match self.shared_pk_named(name).filter(|_| track_overrides) {
-                Some(pk) => Box::new(move || {
-                    rows.each(|batch, row_offset| pk.insert_and_report_existing(batch, row_offset))
-                }),
-                None => Box::new(move || rows.insert_into(index.as_ref()).map(|()| false)),
+                Some(pk) => {
+                    if let (Some(log), Some(btree)) = (
+                        superseded_opt,
+                        (index.as_ref() as &dyn std::any::Any).downcast_ref::<BTreeMemIndex>(),
+                    ) {
+                        Box::new(move || {
+                            let had_existing = rows.each(|batch, row_offset| {
+                                btree.insert_and_record_superseded(batch, row_offset, log)
+                            })?;
+                            Ok((had_existing, true))
+                        })
+                    } else {
+                        Box::new(move || {
+                            let had_existing = rows.each(|batch, row_offset| {
+                                pk.insert_and_report_existing(batch, row_offset)
+                            })?;
+                            Ok((had_existing, !had_existing))
+                        })
+                    }
+                }
+                None => Box::new(move || rows.insert_into(index.as_ref()).map(|()| (false, true))),
             };
             tasks.push((name, task));
         }
@@ -385,7 +409,10 @@ impl IndexStore {
             tasks.push((
                 "primary key",
                 Box::new(move || {
-                    rows.each(|batch, row_offset| pk.insert(batch, row_offset, track_overrides))
+                    let had_existing = rows.each(|batch, row_offset| {
+                        pk.insert(batch, row_offset, track_overrides, superseded_opt)
+                    })?;
+                    Ok((had_existing, true))
                 }),
             ));
         }
@@ -393,7 +420,7 @@ impl IndexStore {
         let inline = matches!(rows, Rows::One(..))
             || tasks.len() < 2
             || rows.num_rows() <= PARALLEL_INDEX_MIN_ROWS;
-        let results: Vec<Result<bool>> = if inline {
+        let results: Vec<Result<(bool, bool)>> = if inline {
             tasks.iter().map(|(_, task)| task()).collect()
         } else {
             tasks
@@ -410,12 +437,15 @@ impl IndexStore {
         };
 
         let mut had_existing = false;
+        let mut exact_recorded = true;
         for result in results {
-            had_existing |= result?;
+            let (seen, exact) = result?;
+            had_existing |= seen;
+            exact_recorded &= exact;
         }
         // Set before the indexed count advances, so a reader that can see a
-        // rewrite also sees the flag.
-        self.mark_pk_overrides(had_existing);
+        // rewrite also sees both flags and every recorded superseded position.
+        self.mark_pk_overrides(had_existing, exact_recorded);
         Ok(())
     }
 
@@ -498,7 +528,7 @@ impl IndexStore {
             .as_ref()
             .and_then(PkIndex::owned)
             .map_or(0, |pk| pk.btree().resident_bytes());
-        named + owned_pk
+        named + owned_pk + self.superseded_log.resident_bytes()
     }
 
     /// Batches every index holds, as an exclusive count. Readers snapshot
