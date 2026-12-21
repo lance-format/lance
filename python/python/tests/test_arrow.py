@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
+import math
 import os
 import pickle
 import re
@@ -16,11 +17,14 @@ import pytest
 from lance.arrow import (
     BFloat16,
     BFloat16Array,
+    BFloat16Type,
     FixedShapeImageTensorArray,
     FixedShapeImageTensorType,
     ImageArray,
     ImageURIArray,
     PandasBFloat16Array,
+    Statistics,
+    StatisticsAccumulator,
     bfloat16_array,
 )
 from lance.file import LanceFileReader
@@ -686,3 +690,237 @@ def test_image_array_pickle(tmp_path: Path, png_uris):
         data = pickle.dumps(arr)
         arr2 = pickle.loads(data)
         assert arr == arr2
+
+
+def _scalar_value(scalar: pa.Scalar | None):
+    assert isinstance(scalar, pa.Scalar)
+    return scalar.as_py()
+
+
+def test_statistics_accumulator_int32_with_null():
+    # Matches the Rust StatisticsAccumulator doctest.
+    acc = StatisticsAccumulator(pa.int32())
+    acc.update(pa.array([1, None, 3], type=pa.int32()))
+    stats = acc.statistics()
+
+    assert isinstance(stats, Statistics)
+    assert stats.null_count == 1
+    assert stats.nan_count is None
+    assert stats.negative_nan_count is None
+    assert stats.item_nulls is None
+    assert _scalar_value(stats.min) == 1
+    assert _scalar_value(stats.max) == 3
+    assert isinstance(stats.buffer_memory, int)
+    assert stats.buffer_memory > 0
+    # statistics() does not consume the accumulator.
+    assert _scalar_value(acc.statistics().max) == 3
+
+
+def test_statistics_accumulator_float_nan_sign():
+    negative_nan = math.copysign(float("nan"), -1.0)
+    acc = StatisticsAccumulator(pa.float64())
+    acc.update(
+        pa.array([2.0, float("nan"), negative_nan, None, -7.0], type=pa.float64())
+    )
+    stats = acc.statistics()
+
+    assert stats.null_count == 1
+    assert stats.nan_count == 2
+    assert stats.negative_nan_count == 1
+    assert stats.item_nulls is None
+    assert _scalar_value(stats.min) == -7.0
+    assert _scalar_value(stats.max) == 2.0
+
+
+def test_statistics_accumulator_list_item_nulls():
+    values = pa.array([[1, None, 5], [None, 3]], type=pa.list_(pa.int32()))
+    acc = StatisticsAccumulator(values.type)
+    acc.update(values)
+    stats = acc.statistics()
+
+    assert stats.null_count == 0
+    assert stats.item_nulls == 2
+    assert stats.nan_count is None
+    assert stats.negative_nan_count is None
+    assert _scalar_value(stats.min) == 1
+    assert _scalar_value(stats.max) == 5
+
+
+def test_statistics_accumulator_batches_accumulate():
+    acc = StatisticsAccumulator(pa.int32())
+    acc.update(pa.array([5, 3], type=pa.int32()))
+    first = acc.statistics()
+    assert _scalar_value(first.min) == 3
+    assert _scalar_value(first.max) == 5
+    assert first.null_count == 0
+    first_bytes = first.buffer_memory
+
+    acc.update(pa.array([1, None, 7], type=pa.int32()))
+    stats = acc.statistics()
+    assert _scalar_value(stats.min) == 1
+    assert _scalar_value(stats.max) == 7
+    assert stats.null_count == 1
+    assert stats.buffer_memory > first_bytes
+
+
+def test_statistics_accumulator_dtype_mismatch():
+    acc = StatisticsAccumulator(pa.int32())
+    with pytest.raises(ValueError, match="Type mismatch"):
+        acc.update(pa.array([1.0], type=pa.float64()))
+    stats = acc.statistics()
+    assert stats.null_count == 0
+    assert stats.min is None
+    assert stats.max is None
+
+
+def test_statistics_accumulator_finish_consumes():
+    acc = StatisticsAccumulator(pa.int32())
+    acc.update(pa.array([4], type=pa.int32()))
+    stats = acc.finish()
+    assert _scalar_value(stats.min) == 4
+    assert _scalar_value(stats.max) == 4
+    with pytest.raises(ValueError, match="consumed"):
+        acc.update(pa.array([5], type=pa.int32()))
+    with pytest.raises(ValueError, match="consumed"):
+        acc.statistics()
+
+
+def test_statistics_accumulator_bfloat16_numeric_order():
+    # 1.0 is bytes 80 3f and 2.0 is bytes 00 40, so byte order reverses them.
+    acc = StatisticsAccumulator(BFloat16Type())
+    assert "lance.bfloat16" in repr(acc)
+    assert "FixedSizeBinary" not in repr(acc)
+    acc.update(bfloat16_array([1.0, 2.0]))
+    stats = acc.statistics()
+
+    assert stats.min is not None
+    assert stats.max is not None
+    assert stats.min.type == BFloat16Type()
+    assert stats.max.type == BFloat16Type()
+    assert stats.min.as_py() == BFloat16(1.0)
+    assert stats.max.as_py() == BFloat16(2.0)
+    assert stats.nan_count == 0
+    assert stats.negative_nan_count == 0
+
+
+def test_statistics_accumulator_bfloat16_nan_excluded():
+    negative_nan = math.copysign(float("nan"), -1.0)
+    acc = StatisticsAccumulator(BFloat16Type())
+    acc.update(bfloat16_array([1.0, float("nan"), negative_nan, None, 2.0]))
+    stats = acc.statistics()
+
+    assert stats.null_count == 1
+    assert stats.nan_count == 2
+    assert stats.negative_nan_count == 1
+    assert stats.min is not None
+    assert stats.max is not None
+    assert stats.min.as_py() == BFloat16(1.0)
+    assert stats.max.as_py() == BFloat16(2.0)
+
+
+def test_statistics_accumulator_bfloat16_rejects_plain_binary():
+    plain = pa.array(
+        [bytes([0x80, 0x3F]), bytes([0x00, 0x40])],
+        type=pa.binary(2),
+    )
+    bf16_acc = StatisticsAccumulator(BFloat16Type())
+    with pytest.raises(ValueError, match="Type mismatch"):
+        bf16_acc.update(plain)
+
+    binary_acc = StatisticsAccumulator(pa.binary(2))
+    with pytest.raises(ValueError, match="Type mismatch"):
+        binary_acc.update(bfloat16_array([1.0, 2.0]))
+
+
+def test_statistics_accumulator_fixed_size_binary_keeps_byte_order():
+    # Unsigned byte order: 00 40 sorts below 80 3f.
+    values = pa.array(
+        [bytes([0x80, 0x3F]), bytes([0x00, 0x40])],
+        type=pa.binary(2),
+    )
+    acc = StatisticsAccumulator(pa.binary(2))
+    acc.update(values)
+    stats = acc.statistics()
+
+    assert stats.nan_count is None
+    assert _scalar_value(stats.min) == bytes([0x00, 0x40])
+    assert _scalar_value(stats.max) == bytes([0x80, 0x3F])
+
+
+def _bfloat16_nested(kind: str, values: list[float | None]):
+    storage = bfloat16_array(values)
+    if kind == "fixed_size_list":
+        return pa.FixedSizeListArray.from_arrays(storage, len(values))
+    offset_type = pa.int32() if kind == "list" else pa.int64()
+    offsets = pa.array([0, len(values)], type=offset_type)
+    if kind == "list":
+        return pa.ListArray.from_arrays(offsets, storage)
+    return pa.LargeListArray.from_arrays(offsets, storage)
+
+
+def _plain_binary_nested(kind: str, values: list[bytes]):
+    storage = pa.array(values, type=pa.binary(2))
+    if kind == "fixed_size_list":
+        return pa.FixedSizeListArray.from_arrays(storage, len(values))
+    offset_type = pa.int32() if kind == "list" else pa.int64()
+    offsets = pa.array([0, len(values)], type=offset_type)
+    if kind == "list":
+        return pa.ListArray.from_arrays(offsets, storage)
+    return pa.LargeListArray.from_arrays(offsets, storage)
+
+
+@pytest.mark.parametrize("kind", ["fixed_size_list", "list", "large_list"])
+def test_statistics_accumulator_nested_bfloat16_numeric_order(kind: str):
+    # 1.0 is bytes 80 3f and 2.0 is bytes 00 40, so byte order reverses them.
+    values = _bfloat16_nested(kind, [1.0, 2.0])
+    acc = StatisticsAccumulator(values.type)
+    acc.update(values)
+    stats = acc.statistics()
+
+    assert stats.min is not None
+    assert stats.max is not None
+    assert stats.min.type == BFloat16Type()
+    assert stats.max.type == BFloat16Type()
+    assert stats.min.as_py() == BFloat16(1.0)
+    assert stats.max.as_py() == BFloat16(2.0)
+    assert stats.nan_count == 0
+    assert stats.negative_nan_count == 0
+
+
+@pytest.mark.parametrize("kind", ["fixed_size_list", "list", "large_list"])
+def test_statistics_accumulator_nested_bfloat16_nan_excluded(kind: str):
+    negative_nan = math.copysign(float("nan"), -1.0)
+    values = _bfloat16_nested(kind, [1.0, float("nan"), negative_nan, 2.0])
+    acc = StatisticsAccumulator(values.type)
+    acc.update(values)
+    stats = acc.statistics()
+
+    assert stats.nan_count == 2
+    assert stats.negative_nan_count == 1
+    assert stats.min is not None
+    assert stats.max is not None
+    assert stats.min.type == BFloat16Type()
+    assert stats.max.type == BFloat16Type()
+    assert stats.min.as_py() == BFloat16(1.0)
+    assert stats.max.as_py() == BFloat16(2.0)
+
+
+@pytest.mark.parametrize("kind", ["fixed_size_list", "list", "large_list"])
+def test_statistics_accumulator_nested_bfloat16_rejects_plain_binary(kind: str):
+    bf16_values = _bfloat16_nested(kind, [1.0, 2.0])
+    plain_values = _plain_binary_nested(
+        kind, [bytes([0x80, 0x3F]), bytes([0x00, 0x40])]
+    )
+
+    bf16_acc = StatisticsAccumulator(bf16_values.type)
+    with pytest.raises(ValueError, match="Type mismatch"):
+        bf16_acc.update(plain_values)
+
+    binary_acc = StatisticsAccumulator(plain_values.type)
+    with pytest.raises(ValueError, match="Type mismatch"):
+        binary_acc.update(bf16_values)
+    binary_acc.update(plain_values)
+    stats = binary_acc.statistics()
+    assert stats.nan_count is None
+    assert _scalar_value(stats.min) == bytes([0x00, 0x40])
+    assert _scalar_value(stats.max) == bytes([0x80, 0x3F])
