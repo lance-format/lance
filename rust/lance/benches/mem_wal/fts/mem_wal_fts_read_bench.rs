@@ -656,6 +656,23 @@ fn mean_jaccard(a: &[HashSet<i64>], b: &[HashSet<i64>]) -> f64 {
 }
 
 async fn run_search(args: &Args) -> Result<serde_json::Value> {
+    // The row/batch limits determine generations. Keep the generous byte
+    // threshold and budget the original 20 row equivalents of index/flush
+    // headroom per row on top of it, not inside it.
+    let row_bytes = 2048;
+    let budget_overflow = || {
+        lance_core::Error::invalid_input(format!(
+            "max-memtable-rows={} is too large for the FTS writer byte budget",
+            args.max_memtable_rows
+        ))
+    };
+    let max_memtable_size = args
+        .max_memtable_rows
+        .checked_mul(row_bytes * 100)
+        .ok_or_else(budget_overflow)?;
+    let unflushed_bytes = max_memtable_size
+        .checked_add(max_memtable_size / 5)
+        .ok_or_else(budget_overflow)?;
     let dataset = Arc::new(Dataset::open(&args.uri).await?);
     let arrow_schema: Arc<ArrowSchema> = Arc::new(ArrowSchema::from(dataset.schema()));
     let schema = make_schema();
@@ -675,7 +692,6 @@ async fn run_search(args: &Args) -> Result<serde_json::Value> {
     let mt_text = &mt_corpus[..total_memtable_rows];
 
     let shard_id = Uuid::new_v4();
-    let row_bytes = 2048; // rough FineWeb text row size
     // The memtable freezes at `max_memtable_rows`, giving one generation per cap.
     // `max_memtable_batches` is sized to that same boundary, and
     // `max_memtable_size` kept high so the byte threshold never pre-empts it.
@@ -685,10 +701,10 @@ async fn run_search(args: &Args) -> Result<serde_json::Value> {
         .with_max_wal_persist_retries(3)
         .with_wal_persist_retry_base_delay(Duration::from_millis(50))
         .with_durable_write(false)
-        .with_max_memtable_size(args.max_memtable_rows * row_bytes * 100)
+        .with_max_memtable_size(max_memtable_size)
         .with_max_memtable_rows(args.max_memtable_rows)
         .with_max_memtable_batches(batches_per_gen)
-        .with_max_unflushed_memtable_bytes(args.max_memtable_rows * row_bytes * 20)
+        .with_max_unflushed_memtable_bytes(unflushed_bytes)
         .with_max_wal_flush_interval(Duration::from_secs(60))
         .open()
         .await?;
@@ -740,6 +756,7 @@ async fn run_search(args: &Args) -> Result<serde_json::Value> {
 
     let manifest = writer.manifest().await?;
     let in_memory_refs = writer.in_memory_memtable_refs().await?;
+    let actual_active_rows = in_memory_refs.active.batch_store.total_rows();
     let mut shard_snapshot = ShardSnapshot::new(shard_id);
     if let Some(ref m) = manifest {
         shard_snapshot = shard_snapshot.with_current_generation(m.current_generation);
@@ -759,6 +776,7 @@ async fn run_search(args: &Args) -> Result<serde_json::Value> {
     // case.)
 
     let collector = LsmDataSourceCollector::new(dataset.clone(), vec![shard_snapshot])
+        .with_mem_wal_dir_id(writer.config().dir_id.clone())
         .with_in_memory_memtables(shard_id, in_memory_refs);
     let pk_columns = vec!["id".to_string()];
     let planner = LsmFtsSearchPlanner::new(collector, pk_columns, arrow_schema);
@@ -818,7 +836,7 @@ async fn run_search(args: &Args) -> Result<serde_json::Value> {
         "base_rows": args.base_rows,
         "max_memtable_rows": args.max_memtable_rows,
         "sstables": num_sstables,
-        "active_rows": active_rows,
+        "active_rows": actual_active_rows,
         "k": args.k,
         "queries": queries.len(),
         "jaccard_local_vs_merged": baseline_jaccard,
