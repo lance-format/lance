@@ -445,6 +445,41 @@ mod tests {
         assert_eq!(search_text_ids(&mut updated.scan(), text, 1).await, vec![7]);
     }
 
+    /// An index that covers no live rows answers only when no other index does.
+    /// It scores every row on the fly, and `fast_search` gets nothing from it.
+    #[tokio::test]
+    async fn test_search_prefers_index_that_covers_live_rows() {
+        let mut dataset = write("memory://", 0..0, 4).await;
+        for (name, rows) in [("unused", 0..20), (INDEX_NAME, 20..24)] {
+            dataset
+                .create_index(
+                    &["text"],
+                    IndexType::MinHashLsh,
+                    Some(name.into()),
+                    &params(),
+                    true,
+                )
+                .await
+                .unwrap();
+            dataset
+                .append(
+                    RecordBatchIterator::new(vec![Ok(batch(rows))], schema()),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        let plan = explain(&dataset).await;
+        assert!(plan.contains("MinHashSearch: column=text"), "{plan}");
+        assert_eq!(search_ids(&dataset, 7, 1).await, vec![7]);
+        assert_eq!(search_ids(&dataset, 22, 1).await, vec![22]);
+        assert_eq!(
+            search_text_ids(dataset.scan().fast_search(), row_text(7), 1).await,
+            vec![7]
+        );
+    }
+
     #[tokio::test]
     async fn test_distributed_segments_commit_merge_and_query() {
         let mut dataset = write("memory://", 0..12, 4).await;
