@@ -4,6 +4,7 @@
 //! Compaction tests for the index remap contract area.
 
 use super::*;
+use crate::dataset::NewColumnTransform;
 use crate::dataset::builder::DatasetBuilder;
 use crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY;
 use crate::utils::test::FailingProxyStore;
@@ -2210,4 +2211,97 @@ async fn test_drop_unrelated_index_compatible_with_compact_files(
             .is_none()
     );
     assert_eq!(dataset.count_rows(None).await.unwrap(), 40);
+}
+
+/// Full-text coverage is verified once per snapshot and the result is kept on
+/// the dataset handle. Compaction advances the handle to a snapshot with new
+/// fragments, so the result for the old fragments must not be reused.
+#[rstest]
+#[case::compact_files(false)]
+#[case::commit_compaction(true)]
+#[tokio::test]
+async fn test_full_text_search_after_compacting_a_branch(#[case] distributed: bool) {
+    let test_dir = TempStrDir::default();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("text", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..40)),
+            Arc::new(arrow_array::StringArray::from_iter_values(
+                (0..40).map(|id| if id % 2 == 0 { "needle" } else { "hay" }),
+            )),
+        ],
+    )
+    .unwrap();
+    let mut main = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        test_dir.as_str(),
+        Some(WriteParams {
+            max_rows_per_file: 10,
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    main.create_index(
+        &["text"],
+        IndexType::Inverted,
+        None,
+        &InvertedIndexParams::default(),
+        false,
+    )
+    .await
+    .unwrap();
+
+    let version = main.manifest.version;
+    let mut branch = main.create_branch("dev", version, None).await.unwrap();
+    branch
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![("next".into(), "id + 1".into())]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    async fn matching_ids(dataset: &Dataset) -> Vec<i32> {
+        let mut scanner = dataset.scan();
+        scanner
+            .full_text_search(FullTextSearchQuery::new("needle".to_string()))
+            .unwrap();
+        scanner.project(&["id"]).unwrap();
+        let batch = scanner.try_into_batch().await.unwrap();
+        let mut ids = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+        ids.sort_unstable();
+        ids
+    }
+
+    let expected = (0..40).step_by(2).collect::<Vec<i32>>();
+    assert_eq!(matching_ids(&branch).await, expected);
+
+    let options = CompactionOptions::default();
+    if distributed {
+        let plan = plan_compaction(&branch, &options).await.unwrap();
+        let mut results = Vec::new();
+        for task in plan.compaction_tasks() {
+            results.push(task.execute(&branch).await.unwrap());
+        }
+        commit_compaction(
+            &mut branch,
+            results,
+            Arc::new(DatasetIndexRemapperOptions::default()),
+            &options,
+        )
+        .await
+        .unwrap();
+    } else {
+        compact_files(&mut branch, options, None).await.unwrap();
+    }
+    assert_eq!(branch.get_fragments().len(), 1);
+
+    assert_eq!(matching_ids(&branch).await, expected);
 }
