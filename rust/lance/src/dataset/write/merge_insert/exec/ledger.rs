@@ -16,7 +16,7 @@
 //!                                          ▼
 //!                                 MergeLedger::finish ──► LedgerOutcome
 //!                                                         (deletions,
-//!                                                          key filter, counts)
+//!                                                          key filter)
 //! ```
 
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -32,6 +32,7 @@ use lance_core::{ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID};
 use lance_table::format::RowDatasetVersionSequence;
 use roaring::RoaringTreemap;
 
+use super::MergeInsertMetrics;
 use crate::dataset::utils::CapturedRowIds;
 use crate::dataset::write::merge_insert::assign_action::Action;
 use crate::dataset::write::merge_insert::inserted_rows::{
@@ -221,19 +222,6 @@ impl RowSelection {
     }
 }
 
-/// Row counts of a merge, as reported in `MergeStats` and the node metrics.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(super) struct MergeCounts {
-    pub inserted_rows: usize,
-    pub updated_rows: usize,
-    /// Target rows removed by a delete action; rows replaced by an update are
-    /// counted in `updated_rows` only.
-    pub deleted_rows: usize,
-    /// Rows dropped by `SourceDedupeBehavior::FirstSeen` after the join. Rows
-    /// the source stream dropped before the join are counted by the caller.
-    pub skipped_duplicates: usize,
-}
-
 /// What the ledger collected once every batch has been applied.
 pub(super) struct LedgerOutcome {
     /// Addresses of target rows to delete: those removed by a delete action
@@ -243,7 +231,6 @@ pub(super) struct LedgerOutcome {
     /// Keys of inserted rows; `Some` only if requested with
     /// [`MergeLedger::with_inserted_rows_filter`].
     pub inserted_rows_filter: Option<KeyExistenceFilterBuilder>,
-    pub counts: MergeCounts,
 }
 
 /// Which actions a write node accepts, and how it identifies a target row.
@@ -282,7 +269,9 @@ pub(super) struct MergeLedger {
     captured_row_ids: CapturedRowIds,
     inserted_keys: InsertedKeyTracker,
     inserted_rows_filter: Option<KeyExistenceFilterBuilder>,
-    counts: MergeCounts,
+    /// Row counts are added to the node's metrics as rows are applied, so a
+    /// running or failed merge reports its progress.
+    metrics: MergeInsertMetrics,
 }
 
 impl MergeLedger {
@@ -291,6 +280,7 @@ impl MergeLedger {
         on: Vec<String>,
         dedupe: SourceDedupeBehavior,
         stable_row_ids: bool,
+        metrics: MergeInsertMetrics,
     ) -> Self {
         Self {
             policy,
@@ -301,7 +291,7 @@ impl MergeLedger {
             captured_row_ids: CapturedRowIds::new(stable_row_ids),
             inserted_keys: InsertedKeyTracker::default(),
             inserted_rows_filter: None,
-            counts: MergeCounts::default(),
+            metrics,
         }
     }
 
@@ -312,18 +302,33 @@ impl MergeLedger {
         on: Vec<String>,
         dedupe: SourceDedupeBehavior,
         stable_row_ids: bool,
+        metrics: MergeInsertMetrics,
     ) -> Self {
-        Self::new(WriteNodePolicy::RewriteRows, on, dedupe, stable_row_ids)
+        Self::new(
+            WriteNodePolicy::RewriteRows,
+            on,
+            dedupe,
+            stable_row_ids,
+            metrics,
+        )
     }
 
     /// A ledger for a node that patches columns of matched rows in place.
-    pub fn patch_columns(on: Vec<String>, dedupe: SourceDedupeBehavior) -> Self {
-        Self::new(WriteNodePolicy::PatchColumns, on, dedupe, false)
+    pub fn patch_columns(
+        on: Vec<String>,
+        dedupe: SourceDedupeBehavior,
+        metrics: MergeInsertMetrics,
+    ) -> Self {
+        Self::new(WriteNodePolicy::PatchColumns, on, dedupe, false, metrics)
     }
 
     /// A ledger for a node that only deletes target rows.
-    pub fn delete_only(on: Vec<String>, dedupe: SourceDedupeBehavior) -> Self {
-        Self::new(WriteNodePolicy::DeleteOnly, on, dedupe, false)
+    pub fn delete_only(
+        on: Vec<String>,
+        dedupe: SourceDedupeBehavior,
+        metrics: MergeInsertMetrics,
+    ) -> Self {
+        Self::new(WriteNodePolicy::DeleteOnly, on, dedupe, false, metrics)
     }
 
     /// Records the keys of inserted rows in a filter over the fields
@@ -348,10 +353,6 @@ impl MergeLedger {
         &self.captured_row_ids
     }
 
-    pub fn counts(&self) -> MergeCounts {
-        self.counts
-    }
-
     /// Applies the actions of one batch and returns the rows to write.
     ///
     /// Errors on a `Fail` action, on a duplicate match under
@@ -374,7 +375,7 @@ impl MergeLedger {
         debug_assert_eq!(self.policy, WriteNodePolicy::DeleteOnly);
         self.matched_targets
             .extend(row_addrs.values().iter().copied());
-        self.counts.deleted_rows += row_addrs.len();
+        self.metrics.num_deleted_rows.add(row_addrs.len());
     }
 
     pub fn finish(self) -> LedgerOutcome {
@@ -385,7 +386,6 @@ impl MergeLedger {
         LedgerOutcome {
             removed_row_addrs,
             inserted_rows_filter: self.inserted_rows_filter,
-            counts: self.counts,
         }
     }
 
@@ -398,7 +398,7 @@ impl MergeLedger {
         match self.dedupe {
             SourceDedupeBehavior::Fail => Err(create_duplicate_row_error(batch, row_idx, &self.on)),
             SourceDedupeBehavior::FirstSeen => {
-                self.counts.skipped_duplicates += 1;
+                self.metrics.num_skipped_duplicates.add(1);
                 Ok(false)
             }
         }
@@ -421,7 +421,7 @@ impl MergeLedger {
                     if columns.row_addr.is_valid(row_idx)
                         && self.record_match(columns.row_addr.value(row_idx), batch, row_idx)?
                     {
-                        self.counts.deleted_rows += 1;
+                        self.metrics.num_deleted_rows.add(1);
                     }
                 }
                 Action::UpdateAll => {
@@ -433,7 +433,7 @@ impl MergeLedger {
                             self.captured_row_ids.capture(&[row_ids.value(row_idx)])?;
                         }
                     }
-                    self.counts.updated_rows += 1;
+                    self.metrics.num_updated_rows.add(1);
                     selection.updates.push(row_idx as u32);
                     if let Some(created_at) = columns.created_at {
                         if created_at.is_null(row_idx) {
@@ -449,7 +449,7 @@ impl MergeLedger {
                     if self.dedupe == SourceDedupeBehavior::FirstSeen
                         && !self.inserted_keys.insert(batch, row_idx, &self.on)?
                     {
-                        self.counts.skipped_duplicates += 1;
+                        self.metrics.num_skipped_duplicates.add(1);
                         continue;
                     }
                     if let Some(filter) = &mut self.inserted_rows_filter
@@ -459,7 +459,7 @@ impl MergeLedger {
                             .insert(key)
                             .map_err(|e| DataFusionError::External(Box::new(e)))?;
                     }
-                    self.counts.inserted_rows += 1;
+                    self.metrics.num_inserted_rows.add(1);
                     selection.inserts.push(row_idx as u32);
                 }
                 Action::Nothing => {}
@@ -486,7 +486,7 @@ impl MergeLedger {
                     if !self.record_match(row_ids.value(row_idx), batch, row_idx)? {
                         continue;
                     }
-                    self.counts.updated_rows += 1;
+                    self.metrics.num_updated_rows.add(1);
                     updates.push(row_idx as u32);
                 }
                 // Rows the update condition rejected: the target keeps its
@@ -517,7 +517,7 @@ impl MergeLedger {
                 && columns.row_addr.is_valid(row_idx)
                 && self.record_match(columns.row_addr.value(row_idx), batch, row_idx)?
             {
-                self.counts.deleted_rows += 1;
+                self.metrics.num_deleted_rows.add(1);
             }
         }
         Ok(())
@@ -528,6 +528,7 @@ impl MergeLedger {
 mod tests {
     use super::*;
     use arrow_array::record_batch;
+    use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
     use lance_table::format::key_existence::KeyValue;
     use rstest::rstest;
 
@@ -539,6 +540,27 @@ mod tests {
 
     fn on() -> Vec<String> {
         vec!["key".to_string()]
+    }
+
+    fn metrics() -> MergeInsertMetrics {
+        MergeInsertMetrics::new(&ExecutionPlanMetricsSet::new(), 0)
+    }
+
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct MergeCounts {
+        inserted_rows: usize,
+        updated_rows: usize,
+        deleted_rows: usize,
+        skipped_duplicates: usize,
+    }
+
+    fn counts(ledger: &MergeLedger) -> MergeCounts {
+        MergeCounts {
+            inserted_rows: ledger.metrics.num_inserted_rows.value(),
+            updated_rows: ledger.metrics.num_updated_rows.value(),
+            deleted_rows: ledger.metrics.num_deleted_rows.value(),
+            skipped_duplicates: ledger.metrics.num_skipped_duplicates.value(),
+        }
     }
 
     fn apply(ledger: &mut MergeLedger, batch: &RecordBatch) -> DFResult<RowSelection> {
@@ -561,7 +583,8 @@ mod tests {
 
     #[test]
     fn rewrite_rows_applies_every_action() {
-        let mut ledger = MergeLedger::rewrite_rows(on(), SourceDedupeBehavior::Fail, false);
+        let mut ledger =
+            MergeLedger::rewrite_rows(on(), SourceDedupeBehavior::Fail, false, metrics());
         let batch = record_batch!(
             ("key", Int32, [1, 2, 3, 4]),
             (ROW_ADDR, UInt64, [Some(10), Some(20), None, Some(40)]),
@@ -582,9 +605,10 @@ mod tests {
                 inserts: vec![2],
             }
         );
+        let counts = counts(&ledger);
         let outcome = ledger.finish();
         assert_eq!(
-            outcome.counts,
+            counts,
             MergeCounts {
                 inserted_rows: 1,
                 updated_rows: 1,
@@ -601,8 +625,13 @@ mod tests {
     }
 
     #[rstest]
-    #[case::rewrite_rows(MergeLedger::rewrite_rows(on(), SourceDedupeBehavior::Fail, false))]
-    #[case::patch_columns(MergeLedger::patch_columns(on(), SourceDedupeBehavior::Fail))]
+    #[case::rewrite_rows(MergeLedger::rewrite_rows(
+        on(),
+        SourceDedupeBehavior::Fail,
+        false,
+        metrics()
+    ))]
+    #[case::patch_columns(MergeLedger::patch_columns(on(), SourceDedupeBehavior::Fail, metrics()))]
     fn fail_action_reports_key(#[case] mut ledger: MergeLedger) {
         let batch = record_batch!(
             ("key", Int32, [1, 7]),
@@ -622,7 +651,7 @@ mod tests {
 
     #[test]
     fn delete_only_ignores_other_actions() {
-        let mut ledger = MergeLedger::delete_only(on(), SourceDedupeBehavior::Fail);
+        let mut ledger = MergeLedger::delete_only(on(), SourceDedupeBehavior::Fail, metrics());
         let batch = record_batch!(
             ("key", Int32, [1, 2, 3, 4, 5]),
             (
@@ -642,9 +671,10 @@ mod tests {
 
         let selection = ledger.apply(&controls.view(&batch).unwrap()).unwrap();
         assert_eq!(selection, RowSelection::default());
+        let counts = counts(&ledger);
         let outcome = ledger.finish();
         assert_eq!(
-            outcome.counts,
+            counts,
             MergeCounts {
                 deleted_rows: 1,
                 ..Default::default()
@@ -658,11 +688,12 @@ mod tests {
 
     #[test]
     fn delete_only_records_unmatched_targets() {
-        let mut ledger = MergeLedger::delete_only(on(), SourceDedupeBehavior::Fail);
+        let mut ledger = MergeLedger::delete_only(on(), SourceDedupeBehavior::Fail, metrics());
         ledger.record_unmatched_deletes(&UInt64Array::from(vec![30, 10]));
         ledger.record_unmatched_deletes(&UInt64Array::from(vec![20]));
+        let counts = counts(&ledger);
         let outcome = ledger.finish();
-        assert_eq!(outcome.counts.deleted_rows, 3);
+        assert_eq!(counts.deleted_rows, 3);
         assert_eq!(
             outcome.removed_row_addrs.iter().collect::<Vec<_>>(),
             vec![10, 20, 30]
@@ -673,7 +704,7 @@ mod tests {
     #[case::insert(INSERT)]
     #[case::delete(DELETE)]
     fn patch_columns_rejects_routing_bugs(#[case] action: u8) {
-        let mut ledger = MergeLedger::patch_columns(on(), SourceDedupeBehavior::Fail);
+        let mut ledger = MergeLedger::patch_columns(on(), SourceDedupeBehavior::Fail, metrics());
         let batch = record_batch!(
             ("key", Int32, [1]),
             (ROW_ADDR, UInt64, [Some(10)]),
@@ -692,7 +723,7 @@ mod tests {
 
     #[test]
     fn patch_columns_requires_row_address() {
-        let mut ledger = MergeLedger::patch_columns(on(), SourceDedupeBehavior::Fail);
+        let mut ledger = MergeLedger::patch_columns(on(), SourceDedupeBehavior::Fail, metrics());
         let batch = record_batch!(
             ("key", Int32, [1]),
             (ROW_ADDR, UInt64, [None]),
@@ -711,7 +742,8 @@ mod tests {
 
     #[test]
     fn patch_columns_matches_by_row_id_and_removes_nothing() {
-        let mut ledger = MergeLedger::patch_columns(on(), SourceDedupeBehavior::FirstSeen);
+        let mut ledger =
+            MergeLedger::patch_columns(on(), SourceDedupeBehavior::FirstSeen, metrics());
         // Rows 0 and 2 carry the same row id under different addresses.
         let batch = record_batch!(
             ("key", Int32, [1, 2, 1]),
@@ -723,9 +755,10 @@ mod tests {
 
         let selection = apply(&mut ledger, &batch).unwrap();
         assert_eq!(selection.updates, vec![0]);
+        let counts = counts(&ledger);
         let outcome = ledger.finish();
         assert_eq!(
-            outcome.counts,
+            counts,
             MergeCounts {
                 updated_rows: 1,
                 skipped_duplicates: 1,
@@ -739,7 +772,8 @@ mod tests {
     #[case::update(UPDATE)]
     #[case::delete(DELETE)]
     fn duplicate_match_fails(#[case] action: u8) {
-        let mut ledger = MergeLedger::rewrite_rows(on(), SourceDedupeBehavior::Fail, false);
+        let mut ledger =
+            MergeLedger::rewrite_rows(on(), SourceDedupeBehavior::Fail, false, metrics());
         let first = record_batch!(
             ("key", Int32, [1, 3]),
             (ROW_ADDR, UInt64, [Some(10), Some(30)]),
@@ -764,7 +798,8 @@ mod tests {
     #[case::update(UPDATE, MergeCounts { updated_rows: 2, skipped_duplicates: 1, ..Default::default() })]
     #[case::delete(DELETE, MergeCounts { deleted_rows: 2, skipped_duplicates: 1, ..Default::default() })]
     fn duplicate_match_first_seen(#[case] action: u8, #[case] expected: MergeCounts) {
-        let mut ledger = MergeLedger::rewrite_rows(on(), SourceDedupeBehavior::FirstSeen, true);
+        let mut ledger =
+            MergeLedger::rewrite_rows(on(), SourceDedupeBehavior::FirstSeen, true, metrics());
         let batch = record_batch!(
             ("key", Int32, [1, 1, 3]),
             (ROW_ADDR, UInt64, [Some(10), Some(10), Some(30)]),
@@ -780,8 +815,9 @@ mod tests {
             .unwrap()
             .iter()
             .collect::<Vec<_>>();
+        let counts = counts(&ledger);
         let outcome = ledger.finish();
-        assert_eq!(outcome.counts, expected);
+        assert_eq!(counts, expected);
         assert_eq!(
             outcome.removed_row_addrs.iter().collect::<Vec<_>>(),
             vec![10, 30]
@@ -805,7 +841,7 @@ mod tests {
         #[case] expected_inserts: Vec<u32>,
         #[case] expected_skipped: usize,
     ) {
-        let mut ledger = MergeLedger::rewrite_rows(on(), dedupe, false);
+        let mut ledger = MergeLedger::rewrite_rows(on(), dedupe, false, metrics());
         // NULL keys never equal each other under SQL equality, so rows 3 and 4
         // are both inserted.
         let batch = record_batch!(
@@ -822,14 +858,15 @@ mod tests {
 
         let selection = apply(&mut ledger, &batch).unwrap();
         assert_eq!(selection.inserts, expected_inserts);
-        let counts = ledger.counts();
+        let counts = counts(&ledger);
         assert_eq!(counts.inserted_rows, expected_inserts.len());
         assert_eq!(counts.skipped_duplicates, expected_skipped);
     }
 
     #[test]
     fn null_row_address() {
-        let mut ledger = MergeLedger::rewrite_rows(on(), SourceDedupeBehavior::Fail, true);
+        let mut ledger =
+            MergeLedger::rewrite_rows(on(), SourceDedupeBehavior::Fail, true, metrics());
         // Updates without an address are written but neither deduplicated nor
         // captured; deletes without one remove nothing.
         let batch = record_batch!(
@@ -846,9 +883,10 @@ mod tests {
             ledger.captured_row_ids().row_id_sequence().unwrap().len(),
             0
         );
+        let counts = counts(&ledger);
         let outcome = ledger.finish();
         assert_eq!(
-            outcome.counts,
+            counts,
             MergeCounts {
                 updated_rows: 2,
                 ..Default::default()
@@ -859,7 +897,8 @@ mod tests {
 
     #[test]
     fn stable_row_ids_capture_lineage_of_updates() {
-        let mut ledger = MergeLedger::rewrite_rows(on(), SourceDedupeBehavior::Fail, true);
+        let mut ledger =
+            MergeLedger::rewrite_rows(on(), SourceDedupeBehavior::Fail, true, metrics());
         ledger.track_created_at();
         let batch = record_batch!(
             ("key", Int32, [1, 2, 3, 4]),
@@ -896,7 +935,8 @@ mod tests {
 
     #[test]
     fn updated_row_requires_created_at_version() {
-        let mut ledger = MergeLedger::rewrite_rows(on(), SourceDedupeBehavior::Fail, true);
+        let mut ledger =
+            MergeLedger::rewrite_rows(on(), SourceDedupeBehavior::Fail, true, metrics());
         ledger.track_created_at();
         let batch = record_batch!(
             ("key", Int32, [1]),
@@ -917,8 +957,9 @@ mod tests {
 
     #[test]
     fn inserted_rows_filter_holds_non_null_inserted_keys() {
-        let mut ledger = MergeLedger::rewrite_rows(on(), SourceDedupeBehavior::Fail, false)
-            .with_inserted_rows_filter(vec![0]);
+        let mut ledger =
+            MergeLedger::rewrite_rows(on(), SourceDedupeBehavior::Fail, false, metrics())
+                .with_inserted_rows_filter(vec![0]);
         let batch = record_batch!(
             ("key", Int32, [Some(1), Some(2), None, Some(4)]),
             (ROW_ADDR, UInt64, [None, Some(20), None, None]),
@@ -928,8 +969,9 @@ mod tests {
         .unwrap();
 
         apply(&mut ledger, &batch).unwrap();
+        let counts = counts(&ledger);
         let outcome = ledger.finish();
-        assert_eq!(outcome.counts.inserted_rows, 3);
+        assert_eq!(counts.inserted_rows, 3);
         let filter = outcome.inserted_rows_filter.unwrap();
         // The NULL key and the updated key are not recorded.
         assert_eq!(filter.len(), 2);
@@ -940,7 +982,8 @@ mod tests {
 
     #[test]
     fn invalid_action_code() {
-        let mut ledger = MergeLedger::rewrite_rows(on(), SourceDedupeBehavior::Fail, false);
+        let mut ledger =
+            MergeLedger::rewrite_rows(on(), SourceDedupeBehavior::Fail, false, metrics());
         let batch = record_batch!(
             ("key", Int32, [1]),
             (ROW_ADDR, UInt64, [Some(10)]),

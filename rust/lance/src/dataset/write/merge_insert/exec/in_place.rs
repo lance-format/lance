@@ -32,7 +32,7 @@ use crate::dataset::write::merge_insert::{
     resolve_target_bases,
 };
 
-use super::ledger::{ControlColumnIndices, MergeLedger, SharedLedger, lock_ledger};
+use super::ledger::{ControlColumnIndices, MergeLedger};
 use super::{
     MergeInsertMetrics, MergeInsertOutput, MergeInsertWriteResult, WriteInputLayout,
     add_source_skipped_duplicates,
@@ -219,7 +219,7 @@ impl InPlaceMergeInsertExec {
     fn create_patch_stream(
         &self,
         input_stream: SendableRecordBatchStream,
-        ledger: SharedLedger,
+        mut ledger: MergeLedger,
     ) -> DFResult<SendableRecordBatchStream> {
         let WriteInputLayout {
             controls,
@@ -230,7 +230,7 @@ impl InPlaceMergeInsertExec {
         let schema = output_schema.clone();
         let stream = input_stream.map(move |batch_result| -> DFResult<RecordBatch> {
             let batch = batch_result?;
-            let selection = lock_ledger(&ledger)?.apply(&controls.view(&batch)?)?;
+            let selection = ledger.apply(&controls.view(&batch)?)?;
             project_kept_rows(
                 &batch,
                 selection.updates,
@@ -377,11 +377,12 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
         let metrics = MergeInsertMetrics::new(&self.metrics, partition);
 
         let input_stream = self.input.execute(partition, context)?;
-        let ledger: SharedLedger = Arc::new(Mutex::new(MergeLedger::patch_columns(
+        let ledger = MergeLedger::patch_columns(
             self.params.on.clone(),
             self.params.source_dedupe_behavior,
-        )));
-        let patch_stream = self.create_patch_stream(input_stream, ledger.clone())?;
+            metrics.clone(),
+        );
+        let patch_stream = self.create_patch_stream(input_stream, ledger)?;
 
         let dataset = self.dataset.clone();
         let params = self.params.clone();
@@ -434,7 +435,6 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
                 inserted_fragments.len()
             );
 
-            metrics.record_counts(&lock_ledger(&ledger)?.counts());
             for rewritten in rewritten_fragments {
                 for data_file in &rewritten.added_files {
                     if let Some(size) = data_file.file_size_bytes.get() {

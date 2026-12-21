@@ -921,11 +921,13 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             input_stream
         };
 
+        let metrics = MergeInsertMetrics::new(&self.metrics, partition);
         // Step 1: Create the ledger that interprets each joined row's action.
         let mut ledger = MergeLedger::rewrite_rows(
             self.params.on.clone(),
             self.params.source_dedupe_behavior,
             self.dataset.manifest.uses_stable_row_ids(),
+            metrics.clone(),
         );
         // Inserted keys only reach the transaction when the ON columns are the
         // primary key, so other merges skip collecting them.
@@ -940,7 +942,6 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             ledger = ledger.with_inserted_rows_filter(field_ids);
         }
         let ledger: SharedLedger = Arc::new(Mutex::new(ledger));
-        let metrics = MergeInsertMetrics::new(&self.metrics, partition);
         let separate_streams = spill_budget.is_some();
         let (write_data_streams, splitter) = if separate_streams {
             // A spilled sequence must cover every row in its fragment. Inserts
@@ -1109,7 +1110,6 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
 
             // Step 4: Store physical output for later retrieval
             {
-                metrics.record_counts(&outcome.counts);
                 metrics.bytes_written.add(total_bytes_written);
                 metrics.num_files_written.add(total_files_written);
                 let mut stats = MergeStats::from(&metrics);
@@ -1209,6 +1209,7 @@ mod tests {
             vec!["key".into()],
             SourceDedupeBehavior::Fail,
             true,
+            MergeInsertMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
         )));
         (exec, ledger)
     }

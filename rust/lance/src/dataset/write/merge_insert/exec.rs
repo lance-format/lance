@@ -36,7 +36,7 @@ use crate::dataset::WhenMatched;
 use crate::dataset::blob::BlobPayloadInventory;
 use crate::dataset::transaction::{Operation, Transaction, TransactionBuilder, UpdateMode};
 use crate::dataset::write::{CommitArtifacts, TargetBaseInfo};
-use ledger::{ControlColumnIndices, MergeCounts};
+use ledger::ControlColumnIndices;
 
 #[derive(Debug)]
 pub(super) enum MergeInsertWriteResult {
@@ -242,6 +242,7 @@ pub(super) fn when_matched_label(when_matched: &WhenMatched, update_if_deferred:
     }
 }
 
+#[derive(Clone)]
 pub(super) struct MergeInsertMetrics {
     pub num_inserted_rows: Count,
     pub num_updated_rows: Count,
@@ -308,12 +309,5 @@ impl MergeInsertMetrics {
             num_files_written,
             num_skipped_duplicates,
         }
-    }
-    /// Publishes a ledger's row counts, which `EXPLAIN ANALYZE` reports.
-    fn record_counts(&self, counts: &MergeCounts) {
-        self.num_inserted_rows.add(counts.inserted_rows);
-        self.num_updated_rows.add(counts.updated_rows);
-        self.num_deleted_rows.add(counts.deleted_rows);
-        self.num_skipped_duplicates.add(counts.skipped_duplicates);
     }
 }

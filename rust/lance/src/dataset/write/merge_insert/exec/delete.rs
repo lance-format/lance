@@ -228,14 +228,14 @@ impl ExecutionPlan for DeleteOnlyMergeInsertExec {
             // Delete-only merges write no data files, but still validate any
             // requested target bases so unknown bases fail on every path.
             resolve_target_bases(&dataset, &params).await?;
-            let ledger = MergeLedger::delete_only(on_columns, source_dedupe_behavior);
+            let ledger =
+                MergeLedger::delete_only(on_columns, source_dedupe_behavior, metrics.clone());
             let outcome = Self::collect_deletions(
                 input_stream,
                 ledger,
                 params.deletes_only_unmatched_targets(),
             )
             .await?;
-            metrics.record_counts(&outcome.counts);
             let delete_row_addrs = outcome.removed_row_addrs;
 
             let deletions = write_deletions(
@@ -263,7 +263,7 @@ impl ExecutionPlan for DeleteOnlyMergeInsertExec {
                 bytes_written: 0,
                 num_files_written: 0,
                 num_attempts: 1,
-                num_skipped_duplicates: outcome.counts.skipped_duplicates as u64,
+                num_skipped_duplicates: metrics.num_skipped_duplicates.value() as u64,
             };
             add_source_skipped_duplicates(&mut stats, &source_skipped_duplicates)?;
 
