@@ -3380,7 +3380,8 @@ the repartition or broadcast that heads it (DataFusion Distributed's producer
 head, which the member runs as a copy of its own and the task's <code>head</code>
 names), timed from when it decoded the plan: one interval in, then each
 interval, and once more when the task ends, which is when the owner's stream
-for it ends with the query's execution. A member samples at most as many
+for it ends with the query's execution. Its samples also count what the task
+sent to the tasks reading its partitions (<code>sent</code>). A member samples at most as many
 streaming tasks at once as it has task slots (<code>SQL_WORKER_MAX_TASKS</code>), and
 keeps the samples of at most 256 ended tasks, 16 MiB in all, each for a
 minute, until their owner reads them. Once the query's execution ends, its
@@ -3424,7 +3425,7 @@ query without samples returns <code>query_not_found</code>. The lines are, in or
 <tbody>
 <tr>
 <td><code>header</code></td>
-<td><code>version</code> (5; 4 before node figures had native reservations, 3 before they had Lance reads, 2 before streaming tasks were sampled), <code>query_id</code>, <code>clock</code> (<code>owner_monotonic_ms_since_submit</code>), <code>task_clock</code> (<code>member_monotonic_ms_since_task_start</code>), <code>status</code> (<code>sampled</code>, <code>truncated</code> or <code>shed</code>), <code>requested_interval_ms</code>, <code>interval_ms</code>, <code>stride</code>, and the names of the <code>ops</code> and <code>exchanges</code> columns.</td>
+<td><code>version</code> (6; 5 before streaming tasks' samples gave what they sent, 4 before node figures had native reservations, 3 before they had Lance reads, 2 before streaming tasks were sampled), <code>query_id</code>, <code>clock</code> (<code>owner_monotonic_ms_since_submit</code>), <code>task_clock</code> (<code>member_monotonic_ms_since_task_start</code>), <code>status</code> (<code>sampled</code>, <code>truncated</code> or <code>shed</code>), <code>requested_interval_ms</code>, <code>interval_ms</code>, <code>stride</code>, and the names of the <code>ops</code>, <code>exchanges</code> and <code>sent</code> columns.</td>
 </tr>
 <tr>
 <td><code>plan</code></td>
@@ -3444,7 +3445,7 @@ query without samples returns <code>query_not_found</code>. The lines are, in or
 </tr>
 <tr>
 <td><code>task_plan</code>, <code>task_sample</code>, <code>task_gap</code></td>
-<td>The attempt's plan, samples and gaps, after its <code>task</code> line, as <code>plan</code>, <code>sample</code> and <code>gap</code> lines with the attempt's <code>stage</code>, <code>task</code> and <code>attempt</code> (and a streaming task's <code>kind</code>). They are timed on the <code>task_clock</code>, their operator ids number the attempt's own plan in the same order, and a task sample has no <code>event_seq</code>.</td>
+<td>The attempt's plan, samples and gaps, after its <code>task</code> line, as <code>plan</code>, <code>sample</code> and <code>gap</code> lines with the attempt's <code>stage</code>, <code>task</code> and <code>attempt</code> (and a streaming task's <code>kind</code>). They are timed on the <code>task_clock</code>, their operator ids number the attempt's own plan in the same order, and a task sample has no <code>event_seq</code>. A streaming task's samples also give <code>sent</code> (from version 6): <code>[bytes, encode_ns, wait_ns]</code>, what the task has sent over the network (DataFusion Distributed's Arrow Flight) to the tasks reading its partitions, over every request for them: the encoded bytes it handed to the network, the time it spent encoding them (without the time its plan took to produce their batches), and the time encoded messages waited for memory before they were queued and for room in the queue. With <code>?deltas=true</code>, <code>sent_deltas</code> gives their change since the sample before, and with <code>?rates=true</code>, <code>sent_rates</code> gives bytes per second and the encoding and waiting time per elapsed time; both are null for the first sample, and <code>sent_rates</code> also when the sample before is less than 10 ms earlier.</td>
 </tr>
 <tr>
 <td><code>footer</code></td>
