@@ -35,7 +35,7 @@ use datafusion_physical_plan::empty::EmptyExec;
 use datafusion_physical_plan::projection::ProjectionExec;
 use lance_core::datatypes::OnMissing;
 use lance_core::error::LanceOptionExt;
-use lance_core::{ROW_ADDR, ROW_ID};
+use lance_core::{ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION};
 use lance_index::IndexType;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::pb::{VectorIndexDetails, vector_index_details::Compression};
@@ -1296,15 +1296,25 @@ impl Scanner {
             .plan
         } else {
             let mut columns = vec![q.column.clone()];
+            let mut options = ScanOptions {
+                with_row_id: true,
+                ..Default::default()
+            };
             if let Some(expr) = &filter_plan.full_expr {
-                columns.extend(Planner::column_names_in_expr(expr));
+                for column in Planner::column_names_in_expr(expr) {
+                    match column.as_str() {
+                        ROW_ID => {}
+                        ROW_ADDR => options.with_row_address = true,
+                        ROW_LAST_UPDATED_AT_VERSION => {
+                            options.with_row_last_updated_at_version = true;
+                        }
+                        ROW_CREATED_AT_VERSION => options.with_row_created_at_version = true,
+                        _ => columns.push(column),
+                    }
+                }
             }
             let scan = self.scan_fragments(
-                ScanOptions {
-                    with_row_id: true,
-                    ordered: false,
-                    ..Default::default()
-                },
+                options,
                 Arc::new(self.dataset.schema().project(&columns)?),
                 fragments,
                 None,
