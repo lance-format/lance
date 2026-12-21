@@ -1177,3 +1177,5 @@ async fn test_plan_distributed_branch_cascade_and_lineage_concurrency() {
     let deletes_parallel = run_distributed_deletes(&parent_parallel, &plan_parallel).await;
     assert_eq!(deletes_parallel, deletes_serial);
 }
+
+mod budget;

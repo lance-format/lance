@@ -270,10 +270,10 @@ impl<'a> CleanupTask<'a> {
             location,
             branch_root,
             inspect_lineage,
-            None,
+            Some(self.manifest_budget.as_ref()),
         )
         .await;
-        let (manifest, indexes, _) = match manifest_and_indexes {
+        let (manifest, indexes, permit) = match manifest_and_indexes {
             Ok(manifest_and_indexes) => manifest_and_indexes,
             Err(error)
                 if !matches!(self.action, CleanupAction::DistributedScan)
@@ -435,6 +435,12 @@ impl<'a> CleanupTask<'a> {
                 .branch_referenced_versions
                 .insert(referenced_version);
         }
+
+        // Release decoded manifest memory before returning its budget permit.
+        drop(inspection);
+        drop(snapshot);
+        drop(manifest);
+        drop(permit);
 
         Ok(())
     }
