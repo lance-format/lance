@@ -190,6 +190,27 @@ fn spilled_projection<'a>(
     Ok((data_file, projection))
 }
 
+// An out-of-bounds physical index is file corruption. Validate it once the
+// physical column count is known so the error includes the file and field.
+fn validate_spilled_projection(
+    data_file: &DataFile,
+    projection: &ReaderProjection,
+    num_columns: usize,
+) -> Result<()> {
+    let column_index = projection.column_indices[0] as usize;
+    if column_index < num_columns {
+        return Ok(());
+    }
+    let field_id = projection.schema.fields[0].id;
+    Err(Error::corrupt_file_named(
+        &data_file.path,
+        format!(
+            "spilled row lineage column {field_id} is at column index {column_index}, \
+             but the file has only {num_columns} columns"
+        ),
+    ))
+}
+
 /// Read the hidden `UInt64` column `field_id` of `fragment` in full: one
 /// value per physical row, from the one data file that carries the id.
 ///
@@ -226,22 +247,6 @@ pub(super) async fn read_spilled_column(
     let io =
         Arc::new(LanceEncodingsIo::new(file.clone()).with_read_chunk_size(options.read_chunk_size));
     let file_version = data_file.file_version()?;
-    // An index past the file's columns means the data file entry and the file
-    // disagree. The reader would reject the projection as invalid input without
-    // naming the file, so it is checked here, once the column count is known.
-    let check_column_index = |num_columns: usize| {
-        if (column_index as usize) < num_columns {
-            Ok(())
-        } else {
-            Err(Error::corrupt_file_named(
-                &data_file.path,
-                format!(
-                    "spilled row lineage column {field_id} is at column index {column_index}, \
-                     but the file has only {num_columns} columns"
-                ),
-            ))
-        }
-    };
     if field_id == ROW_ID_FIELD_ID
         && file_version == ConcreteFileVersion::V2_2
         && object_store.scheme() == "s3"
@@ -253,7 +258,7 @@ pub(super) async fn read_spilled_column(
         let metadata = Arc::new(
             FileReader::read_all_metadata(&file.with_metadata_read_size(metadata_size)?).await?,
         );
-        check_column_index(metadata.column_infos.len())?;
+        validate_spilled_projection(data_file, &projection, metadata.column_infos.len())?;
         let page_ranges = aligned_page_ranges(
             &metadata.column_infos[column_index as usize],
             metadata.num_rows,
@@ -375,18 +380,6 @@ async fn open_spilled_projection(
     let io =
         Arc::new(LanceEncodingsIo::new(file.clone()).with_read_chunk_size(options.read_chunk_size));
     let file_version = data_file.file_version()?;
-    let column_index = projection.column_indices[0] as usize;
-    let check_column_index = |num_columns: usize| {
-        if column_index >= num_columns {
-            return Err(Error::corrupt_file_named(
-                &data_file.path,
-                format!(
-                    "spilled row lineage column index {column_index} exceeds {num_columns} file columns",
-                ),
-            ));
-        }
-        Ok(())
-    };
     // A compaction output holds the lineage next to every user column, and
     // decoding all their metadata to read one column would cost as much as
     // opening the file for a scan. Past a few columns, only the one read here
@@ -402,7 +395,11 @@ async fn open_spilled_projection(
         projection.column_indices.len().saturating_mul(4) < live_columns,
         || async {
             let metadata_index = FileReader::read_metadata_index(&file).await?;
-            check_column_index(metadata_index.num_columns() as usize)?;
+            validate_spilled_projection(
+                data_file,
+                &projection,
+                metadata_index.num_columns() as usize,
+            )?;
             let reader = ProjectedFileReader::try_open_with_metadata_index(
                 io.clone(),
                 path.clone(),
@@ -417,7 +414,7 @@ async fn open_spilled_projection(
         },
         || async {
             let metadata = FileReader::read_all_metadata(&file).await?;
-            check_column_index(metadata.column_infos.len())?;
+            validate_spilled_projection(data_file, &projection, metadata.column_infos.len())?;
             ProjectedFileReader::try_open_with_file_metadata(
                 io.clone(),
                 path.clone(),
