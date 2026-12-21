@@ -937,6 +937,7 @@ mod tests {
     const WHOLE: DataType = DataType::Decimal128(20, 0);
     const PRICE32: DataType = DataType::Decimal32(9, 2);
     const PRICE64: DataType = DataType::Decimal64(18, 2);
+    const WIDE_PRICE: DataType = DataType::Decimal256(40, 2);
 
     #[rstest]
     #[case::eq(PRICE, "d = 0.05", 5, Some(true))]
@@ -1058,6 +1059,39 @@ mod tests {
         let result = result.evaluate(&batch).unwrap().into_array(2).unwrap();
         let expected = BooleanArray::from(vec![expected, None]);
         assert_eq!(result.as_boolean(), &expected, "{sql}");
+    }
+
+    /// A computed decimal compares with a fractional number as exactly as a
+    /// column does. As a double, 8.55 becomes 8.550000000000001. `d` holds 8.55
+    /// and a NULL.
+    #[rstest]
+    #[case::eq("d * 1 = 8.55", true)]
+    #[case::ne("d * 1 != 8.55", false)]
+    #[case::gte("d * 1 >= 8.55", true)]
+    #[case::lt("d * 1 < 8.55", false)]
+    #[case::reversed("8.55 <= d * 1", true)]
+    #[case::column_operand("d + d = 17.1", true)]
+    #[case::more_digits("d * 1 < 8.551", true)]
+    #[case::negated("-d = -8.55", true)]
+    #[case::function("abs(d) = 8.55", true)]
+    #[case::between("d * 1 BETWEEN 8.55 AND 9.5", true)]
+    #[case::in_list("d * 1 IN (1.5, 8.55)", true)]
+    #[case::not_in("d * 1 NOT IN (1.5, 8.55)", false)]
+    #[case::not_distinct("(d * 1 IS NOT DISTINCT FROM 8.55) AND d > 0", true)]
+    #[case::exponent("d * 1 < 1e5", true)]
+    #[case::double_expression("CAST(d AS DOUBLE) = 8.55", true)]
+    fn computed_decimal_predicates(
+        #[case] sql: &str,
+        #[case] expected: bool,
+        #[values(PRICE, WIDE_PRICE)] data_type: DataType,
+    ) {
+        let batch = decimal_batch(&data_type, 855);
+        let planner = Planner::new(batch.schema());
+        let expr = planner.optimize_expr(planner.parse_filter(sql).unwrap());
+        let result = planner.create_physical_expr(&expr.unwrap()).unwrap();
+        let result = result.evaluate(&batch).unwrap().into_array(2).unwrap();
+        let matches = result.as_boolean().iter().map(|value| value == Some(true));
+        assert_eq!(matches.collect::<Vec<_>>(), [expected, false], "{sql}");
     }
 
     /// A `BETWEEN` bound or `IN` item that is not a literal keeps the exact

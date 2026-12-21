@@ -620,10 +620,18 @@ impl Planner {
         }
     }
 
+    /// Whether `expr` computes a decimal, such as `price * 2` on a decimal column.
+    fn is_decimal_expr(&self, expr: &Expr) -> bool {
+        DFSchema::try_from(self.schema.as_ref().clone())
+            .and_then(|schema| expr.get_type(&schema))
+            .is_ok_and(|data_type| data_type.is_decimal())
+    }
+
     /// `operand` as an exact decimal literal when it is a fractional number
-    /// such as `0.05` and `column` is a decimal column. Parsed as a float, its
-    /// digits would no longer be known, so a comparison with the column could
-    /// neither be exact nor use an index on it.
+    /// such as `0.05` and `column` is a decimal column, or an expression that
+    /// computes a decimal. Parsed as a float, its digits would no longer be
+    /// known, so a comparison with the column could neither be exact nor use an
+    /// index on it.
     fn decimal_operand(&self, operand: &SQLExpr, column: &Expr) -> Result<Option<Expr>> {
         let (number, negative) = match operand {
             SQLExpr::Value(ValueWithSpan {
@@ -651,15 +659,16 @@ impl Planner {
         if is_integer {
             return Ok(None);
         }
-        if !matches!(
-            self.column_type(column),
-            Some(
-                ArrowDataType::Decimal32(..)
-                    | ArrowDataType::Decimal64(..)
-                    | ArrowDataType::Decimal128(..)
-                    | ArrowDataType::Decimal256(..)
-            )
-        ) {
+        let Some(column_type) = self.column_type(column) else {
+            // DataFusion coerces this comparison, without the lowering that lets
+            // a column be compared with a number of any size. Numbers it may not
+            // convert to a common decimal type stay floats.
+            let decimal = parse_decimal(number, negative)
+                .filter(|decimal| matches!(decimal, ScalarValue::Decimal128(_, _, 0..)))
+                .filter(|_| self.is_decimal_expr(column));
+            return Ok(decimal.map(|decimal| Expr::Literal(decimal, None)));
+        };
+        if !column_type.is_decimal() {
             return Ok(None);
         }
         // Parsed as a float, such a number would round, and the lowering would
