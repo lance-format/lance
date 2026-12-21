@@ -1786,20 +1786,21 @@ pub async fn expects_definition_only(
 /// Retrain a whole segment over `fragment_bitmap` from index parameters alone.
 async fn rebuild_vector_segment(
     dataset: &Dataset,
-    name: &str,
+    reference: &IndexMetadata,
     params: &VectorIndexParams,
     field_path: &str,
     fragment_bitmap: &RoaringBitmap,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<IndexMetadata> {
     let segment = IndexSegmentBuilder::new(dataset, &[field_path], IndexType::Vector, params)
-        .name_hint(name.to_string())
+        .name_hint(reference.name.clone())
+        .with_vector_address_domain(reference.results_are_row_addrs())
         .fragments(fragment_bitmap.iter().collect())
         .progress(progress)
         .without_memory_observation()
         .execute()
         .await?;
-    Ok(segment.into_metadata(name))
+    Ok(segment.into_metadata(&reference.name))
 }
 
 /// True when a segment carries only its definition: nothing to open, nothing
@@ -1865,14 +1866,17 @@ async fn train_from_definition<'a>(
     field_path: &str,
     options: &OptimizeOptions,
 ) -> Result<Option<IndexMergeResults<'a>>> {
-    let params = old_indices
+    let definition = old_indices
         .last()
-        .and_then(|metadata| metadata.index_details.as_deref())
+        .ok_or_else(|| Error::index("Optimize vector index: no definition to train"))?;
+    let params = definition
+        .index_details
+        .as_deref()
         .and_then(details::vector_params_from_details)
         .ok_or_else(|| {
             Error::index(format!(
                 "Optimize vector index: index '{}' awaits training but carries no parameters",
-                old_indices[0].name
+                definition.name
             ))
         })?;
     // Still too few vectors: the definition stands as it is.
@@ -1882,7 +1886,7 @@ async fn train_from_definition<'a>(
     let fragment_bitmap = dataset.table_state.fragment_bitmap.as_ref().clone();
     let segment = rebuild_vector_segment(
         dataset.as_ref(),
-        &old_indices[0].name,
+        definition,
         &params,
         field_path,
         &fragment_bitmap,
@@ -2303,7 +2307,7 @@ async fn merge_indices_impl<'a>(
                 };
                 let segment = rebuild_vector_segment(
                     dataset.as_ref(),
-                    logical_index.name(),
+                    reference_metadata,
                     &params,
                     &field_path,
                     &fragment_bitmap,

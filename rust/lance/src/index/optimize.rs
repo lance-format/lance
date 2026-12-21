@@ -142,6 +142,7 @@ use super::frag_reuse::{
     MissingCoverageReason, OpenPurpose, SegmentRemappingPlan, segment_coverage_reason,
 };
 use super::frag_reuse_reader::FragmentReuseIndex;
+use super::frag_reuse_with_stable_row_ids::ensure_vector_build_allowed_with_frag_reuse;
 use super::loading::{DatasetIndexInternalExt, load_all_indices};
 use super::memory_progress::observing_progress;
 use super::provenance::{
@@ -160,7 +161,6 @@ use super::vector::ivf::{
     IVFIndex as LegacyIvfIndex, VectorSegmentCompatibility, check_legacy_segment_readable,
     optimize_vector_indices, select_steady_state_rebalance, vector_segment_compatibility,
 };
-use super::vector::vector_index_version_for;
 use super::vector::{
     LogicalVectorIndex, VectorIndexParams, build_vector_model_segment, fresh_vector_segment_params,
 };
@@ -1337,6 +1337,13 @@ async fn train_model_segment(
     fragment_ids: Option<&[u32]>,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<IndexMetadata> {
+    let address_domain = segment.results_are_row_addrs();
+    ensure_vector_build_allowed_with_frag_reuse(
+        dataset,
+        &load_all_indices(dataset).await?,
+        address_domain,
+        field_path,
+    )?;
     let uuid = Uuid::new_v4();
     let frag_reuse_index = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
     let built = build_vector_model_segment(
@@ -1347,6 +1354,7 @@ async fn train_model_segment(
         params,
         frag_reuse_index,
         fragment_ids,
+        address_domain,
         progress,
     )
     .await?;
@@ -1361,9 +1369,11 @@ async fn train_model_segment(
             params,
             built.target_partition_size,
         ))),
-        // A freshly trained model segment is built from the dataset the way
-        // any new index is, so it is labelled the same way.
-        index_version: vector_index_version_for(dataset, params.index_type(), params) as i32,
+        index_version: if address_domain {
+            params.index_type().version()
+        } else {
+            params.index_type().row_id_domain_version()
+        },
         created_at: Some(Utc::now()),
         base_id: None,
         files: Some(built.files),
