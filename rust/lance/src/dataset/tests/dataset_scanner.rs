@@ -849,6 +849,84 @@ async fn test_fts_filter_vector_search() {
     assert_eq!(batch.num_rows(), 0);
 }
 
+/// A post-filter reads the JSONB a vector search carries, not JSON text.
+#[rstest]
+#[case::without_docs(&["id"])]
+#[case::with_docs(&["id", "docs"])]
+#[tokio::test]
+async fn test_fts_json_postfilter_vector_search(#[case] projection: &[&str]) {
+    let docs_field =
+        ArrowField::new("docs", DataType::Utf8, true).with_metadata(HashMap::from([(
+            ARROW_EXT_NAME_KEY.to_string(),
+            ARROW_JSON_EXT_NAME.to_string(),
+        )]));
+    let docs: ArrayRef = Arc::new(StringArray::from(vec![
+        Some(r#"{"t":"target"}"#),
+        Some(r#"{"t":"other"}"#),
+        Some(r#"{"t":"other target"}"#),
+        None,
+    ]));
+    let vectors = FixedSizeListArray::try_new_from_values(
+        Float32Array::from_iter_values((0..4).flat_map(|i| [i as f32; 2])),
+        2,
+    )
+    .unwrap();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("vector", vectors.data_type().clone(), false),
+        docs_field,
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..4)),
+            Arc::new(vectors),
+            docs,
+        ],
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["docs"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default()
+                .lance_tokenizer("json".to_string())
+                .stem(false),
+            true,
+        )
+        .await
+        .unwrap();
+
+    for prefilter in [true, false] {
+        let query = MatchQuery::new("t,str,target".to_owned()).with_column(Some("docs".to_owned()));
+        let mut scanner = dataset.scan();
+        scanner
+            .project(projection)
+            .unwrap()
+            .nearest("vector", &Float32Array::from(vec![0.0, 0.0]), 4)
+            .unwrap()
+            .prefilter(prefilter)
+            .filter_query(QueryFilter::Fts(FullTextSearchQuery::new_query(
+                FtsQuery::Match(query),
+            )))
+            .unwrap();
+        let plan = scanner.explain_plan(false).await.unwrap();
+        assert_eq!(plan.contains("FlatMatchFilter:"), !prefilter, "{plan}");
+        let result = scanner.try_into_batch().await.unwrap();
+        let mut ids = result["id"].as_primitive::<Int32Type>().values().to_vec();
+        ids.sort_unstable();
+        assert_eq!(ids, [0, 2], "prefilter={prefilter}\n{plan}");
+    }
+}
+
 #[rstest]
 #[case::list(false)]
 #[case::large_list(true)]
