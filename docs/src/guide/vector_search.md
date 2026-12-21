@@ -653,6 +653,8 @@ By default, this assigns new vectors to the existing IVF partitions and quantize
 
 Retraining is more expensive but can restore recall when existing centroids or codebooks no longer represent the data well.
 
+Retraining and first training of a definition-only index preserve the stored identity domain (row IDs or row addresses). Changing dataset configuration does not convert existing vector segments. To change an index's domain, replace it under the same name: use `create_index(..., name="vector_idx", replace=True)` in Python, or `createIndex` with `.withIndexName("vector_idx").replace(true)` on the `IndexOptions` builder in Java.
+
 Use `fast_search=True` only when it is acceptable to skip recently appended unindexed data. Inspect index coverage before choosing it:
 
 ```python
