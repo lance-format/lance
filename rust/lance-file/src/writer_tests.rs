@@ -3095,6 +3095,70 @@ mod tests {
         assert_eq!(actual.column(0), expected.column(0));
     }
 
+    /// A packed struct with many fixed-width children round-trips on every version,
+    /// including at row widths where other columns switch to full-zip pages.
+    #[rstest]
+    #[case::v2_0(ConcreteFileVersion::V2_0)]
+    #[case::v2_1(ConcreteFileVersion::V2_1)]
+    #[case::v2_2(ConcreteFileVersion::V2_2)]
+    #[case::v2_3(ConcreteFileVersion::V2_3)]
+    #[tokio::test]
+    async fn test_wide_fixed_packed_struct_round_trips(
+        #[case] version: ConcreteFileVersion,
+        // 248 bytes per row is below the full-zip threshold, 256 reaches it, and
+        // 4088 is the widest row that fits twice in a 2.1 mini-block chunk.
+        #[values(31, 32, 511)] num_children: usize,
+        #[values(false, true)] in_list: bool,
+    ) {
+        const NUM_ROWS: usize = 100;
+        let (fields, children): (Vec<_>, Vec<_>) = (0..num_children)
+            .map(|child| {
+                let values = (0..NUM_ROWS).map(|row| (row * 1000 + child) as f64);
+                (
+                    ArrowField::new(format!("c{child}"), DataType::Float64, false),
+                    Arc::new(arrow_array::Float64Array::from_iter_values(values)) as ArrayRef,
+                )
+            })
+            .unzip();
+        let packed = StructArray::new(fields.into(), children, None);
+        let packed_field = ArrowField::new("item", packed.data_type().clone(), true)
+            .with_metadata(packed_metadata());
+        let (field, column): (ArrowField, ArrayRef) = if in_list {
+            let offsets = [0, 0, 1, 40, 100];
+            let list = ListArray::new(
+                Arc::new(packed_field),
+                OffsetBuffer::new(ScalarBuffer::from(offsets.to_vec())),
+                Arc::new(packed),
+                None,
+            );
+            (
+                ArrowField::new("s", list.data_type().clone(), true),
+                Arc::new(list),
+            )
+        } else {
+            (packed_field, Arc::new(packed))
+        };
+        let schema = Arc::new(ArrowSchema::new(vec![field]));
+        let expected = RecordBatch::try_new(schema.clone(), vec![column]).unwrap();
+
+        let fs = FsFixture::default();
+        crate::testing::write_lance_file(
+            arrow_array::RecordBatchIterator::new(vec![Ok(expected.clone())], schema.clone()),
+            &fs,
+            version,
+            FileWriterOptions::default(),
+        )
+        .await;
+        let output = crate::testing::read_lance_file(
+            &fs,
+            Arc::<DecoderPlugins>::default(),
+            lance_encoding::decoder::FilterExpression::no_filter(),
+        )
+        .await;
+        let actual = arrow_select::concat::concat_batches(&schema, &output).unwrap();
+        assert_eq!(actual, expected);
+    }
+
     /// Writers only pack structs, so the packed key on a list or map leaves
     /// its children in their own columns. Readers must map columns the same
     /// way, or the full read fails and projected columns read a neighbor's data.
