@@ -963,6 +963,7 @@ mod tests {
     };
     use crate::scalar::inverted::scorer::Scorer;
     use crate::scalar::inverted::tokenizer::InvertedIndexParams;
+    use crate::scalar::inverted::wand::reqopt::REVERSED_BATCH;
     use crate::scalar::lance_format::LanceIndexStore;
 
     struct MaskPreFilter(Arc<RowAddrMask>);
@@ -1187,6 +1188,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reqopt_bulk_reverses_batch_for_one_locally_active_optional() {
+        let block_size = 128;
+        let total = 8 * block_size;
+        let docs = (0..total)
+            .map(|doc| {
+                if doc < block_size {
+                    "required alpha beta padding padding padding padding padding"
+                } else if doc >= 5 * block_size {
+                    "alpha"
+                } else if doc >= 4 * block_size {
+                    "alpha beta"
+                } else if doc == 2 * block_size {
+                    // A high-scoring beta hit in the gap before the next
+                    // required block. Probing it must cross to that block
+                    // without collecting this row or skipping the next one.
+                    "beta beta beta beta beta beta beta beta"
+                } else if doc == 2 * block_size + 1 {
+                    "required required required required beta beta beta beta beta beta beta beta"
+                } else if doc % 32 == 0 {
+                    "required beta beta beta beta beta beta beta beta"
+                } else {
+                    "required padding padding padding padding padding"
+                }
+            })
+            .collect::<Vec<_>>();
+        let addresses = (0..total as u64).collect::<Vec<_>>();
+        let (_dir, index) = build_segment(
+            &docs,
+            &addresses,
+            InvertedIndexParams::default()
+                .block_size(block_size)
+                .unwrap()
+                .format_version(InvertedListFormatVersion::V3)
+                .num_workers(1),
+        )
+        .await;
+        let query = FtsQuery::Boolean(BooleanQuery::new([
+            (Occur::Must, match_leaf("required", Operator::Or, 1.0)),
+            (Occur::Should, match_leaf("alpha", Operator::Or, 1.0)),
+            (Occur::Should, match_leaf("beta", Operator::Or, 1.0)),
+        ]));
+        REVERSED_BATCH.set(false);
+        let rows = assert_reqopt_bulk_partition_parity(
+            &index,
+            &query,
+            RowAddrMask::all_rows(),
+            true,
+            Some(block_size),
+            16,
+        )
+        .await;
+        assert!(REVERSED_BATCH.get());
+        assert_eq!(rows.first(), Some(&257));
+        assert!(!rows.contains(&256));
+    }
+
+    #[tokio::test]
     async fn reqopt_bulk_preserves_floor_ties_and_reloads_deferred_overflow() {
         let limit = 3;
         let ties = limit + SCORE_FLOOR_RESOLUTION_BATCH_SIZE + 1;
@@ -1332,7 +1390,7 @@ mod tests {
         expected_bulk: bool,
         impact_block_size: Option<usize>,
         limit: usize,
-    ) {
+    ) -> Vec<u64> {
         let params = FtsSearchParams::new().with_limit(Some(limit));
         let metrics = Arc::new(NoOpMetricsCollector);
         let mask = Arc::new(mask);
@@ -1429,6 +1487,7 @@ mod tests {
                 .map(f32::to_bits)
                 .collect::<Vec<_>>(),
         );
+        rows
     }
 
     async fn build_multi_partition_segment(

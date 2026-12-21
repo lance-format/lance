@@ -16,6 +16,12 @@ use crate::scalar::inverted::tokenizer::VALID_BLOCK_SIZES;
 use super::bounds::next_up_f32;
 use super::{PostingIterator, WandDocuments};
 
+#[cfg(test)]
+thread_local! {
+    pub(in crate::scalar::inverted) static REVERSED_BATCH: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 pub(in crate::scalar::inverted) fn eligible_required_cost<'a>(
     mut leaves: impl DoubleEndedIterator<Item = &'a [PostingIterator]> + ExactSizeIterator,
 ) -> Option<usize> {
@@ -75,14 +81,18 @@ pub(in crate::scalar::inverted) fn score<'a, D: WandDocuments>(
         let end = required.block_end_doc();
         let required_bound = required.block_max_score(required_scorer);
         let mut optional_bound = 0.0;
-        for (posting, scorer, global) in &mut optional {
+        let mut active = 0u8;
+        let mut covers_end = false;
+        for (index, (posting, scorer, global)) in optional.iter_mut().enumerate() {
             if posting.current_doc_id().is_some_and(|doc| doc < start) {
                 posting.next_doc_id(start, true);
             }
             if posting.current_doc_id().is_some_and(|doc| doc <= end) {
                 // Keep a full required block as the batch even if a dense
                 // optional posting spans many blocks within it.
-                let upper = if end <= posting.block_end_doc() {
+                active |= 1 << index;
+                covers_end = end <= posting.block_end_doc();
+                let upper = if covers_end {
                     posting.block_max_score(*scorer)
                 } else {
                     *global.get_or_insert_with(|| posting.global_upper_bound(*scorer))
@@ -91,17 +101,53 @@ pub(in crate::scalar::inverted) fn score<'a, D: WandDocuments>(
             }
         }
         let upper = next_up_f32(required_bound + optional_bound);
-        if upper < floor() {
+        let min_score = floor();
+        if upper < min_score {
             required.skip_current_block();
             continue;
         }
 
-        required.take_docs_one_block_upto(end, &mut entries);
-        targets.clear();
-        targets.extend(entries.iter().map(|&(doc, _)| doc));
-        let count = targets.len();
-        for ((posting, _, _), out) in optional.iter_mut().zip(&mut frequencies) {
-            posting.merge_optional_freqs(&targets, &mut out[..count]);
+        if required_bound < min_score && covers_end && active.is_power_of_two() {
+            #[cfg(test)]
+            REVERSED_BATCH.set(true);
+            // A hit on the only active SHOULD is necessary in this interval.
+            // With exactly one active SHOULD, covers_end refers to that posting.
+            // Its current block supplies every candidate for the MUST to check.
+            let index = active.trailing_zeros() as usize;
+            optional[index]
+                .0
+                .take_docs_one_block_upto(end, &mut entries);
+            targets.clear();
+            targets.extend(entries.iter().map(|&(doc, _)| doc));
+            let count = targets.len();
+            let matched = &mut frequencies[index][..count];
+            required.merge_optional_freqs(&targets, matched);
+            // Clear the SHOULD frequency on a MUST miss. The shared floor can
+            // only rise, so required_bound stays below it and the scoring loop
+            // skips candidates with all SHOULD frequencies cleared.
+            for ((_, freq), matched) in entries.iter_mut().zip(matched) {
+                std::mem::swap(freq, matched);
+                if *freq == 0 {
+                    *matched = 0;
+                }
+            }
+            for (other, out) in frequencies[..optional.len()].iter_mut().enumerate() {
+                if other != index {
+                    out[..count].fill(0);
+                }
+            }
+            // A seek during the merge may already have left this block.
+            if required.current_doc_id().is_some_and(|doc| doc <= end) {
+                required.skip_current_block();
+            }
+        } else {
+            required.take_docs_one_block_upto(end, &mut entries);
+            targets.clear();
+            targets.extend(entries.iter().map(|&(doc, _)| doc));
+            let count = targets.len();
+            for ((posting, _, _), out) in optional.iter_mut().zip(&mut frequencies) {
+                posting.merge_optional_freqs(&targets, &mut out[..count]);
+            }
         }
         for (index, &(doc, required_freq)) in entries.iter().enumerate() {
             let min_score = floor();
