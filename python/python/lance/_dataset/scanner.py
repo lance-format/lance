@@ -2418,6 +2418,9 @@ class VectorSearchQuery:
         search_effort: Optional[float] = None,
         rq_graph_scoring: Literal["multi_bit", "one_bit_rerank"] = "multi_bit",
     ):
+        if isinstance(q, Iterator):
+            # The coordinates are read more than once below.
+            q = list(q)
         # The column's element type is only known once the query is used with a
         # dataset. Until then also keep the coordinates in float64, which holds
         # every value of the supported element types exactly.

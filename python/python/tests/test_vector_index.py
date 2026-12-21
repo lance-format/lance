@@ -6355,3 +6355,14 @@ def test_hnsw_returns_k_rows_with_many_duplicate_vectors(tmp_path):
         )["id"].to_numpy()
         assert len(ids) == k
         assert len(np.unique(ids)) == k
+
+
+def test_vector_search_query_reads_one_shot_iterables(tmp_path: Path):
+    values = [[0.0, 0.0], [2.0, 3.0]]
+    table = pa.table(
+        {"id": [0, 1], "vector": pa.array(values, pa.list_(pa.float64(), 2))}
+    )
+    ds = lance.write_dataset(table, tmp_path)
+    query = VectorSearchQuery("vector", iter([2.0, 3.0]), k=1)
+    assert query.inner()["q"].to_pylist() == [2.0, 3.0]
+    assert query._inner_for_dataset(ds)["q"].to_pylist() == [2.0, 3.0]
