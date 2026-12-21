@@ -1094,6 +1094,29 @@ mod tests {
         assert_eq!(matches.collect::<Vec<_>>(), [expected, false], "{sql}");
     }
 
+    /// Coercion decides whether an expression over a decimal column is a decimal.
+    /// A CASE over a narrow decimal and a float is a double, whatever its first
+    /// branch is, and the widest decimals share no decimal type with a literal
+    /// of a larger scale. Both still compare as doubles. `d` holds 8.55 and a
+    /// NULL.
+    #[rstest]
+    #[case::case_eq(PRICE32, "(CASE WHEN d > 0 THEN d ELSE 0.0 END) = 8.55")]
+    #[case::case_eq_64(PRICE64, "(CASE WHEN d > 0 THEN d ELSE 0.0 END) = 8.55")]
+    #[case::case_in(PRICE32, "(CASE WHEN d > 0 THEN d ELSE 0.0 END) IN (1.5, 8.55)")]
+    #[case::case_in_function(PRICE32, "abs(CASE WHEN d > 0 THEN d ELSE 0.0 END) = 8.55")]
+    #[case::case_of_decimals(PRICE, "(CASE WHEN d > 0 THEN d ELSE d END) = 8.55")]
+    #[case::no_common_decimal(DataType::Decimal256(76, 2), "abs(d) < 8.551")]
+    #[case::no_common_decimal_in(DataType::Decimal256(76, 2), "abs(d) NOT IN (8.551, 9.5)")]
+    fn coerced_type_decides_decimal_comparison(#[case] data_type: DataType, #[case] sql: &str) {
+        let batch = decimal_batch(&data_type, 855);
+        let planner = Planner::new(batch.schema());
+        let expr = planner.optimize_expr(planner.parse_filter(sql).unwrap());
+        let result = planner.create_physical_expr(&expr.unwrap()).unwrap();
+        let result = result.evaluate(&batch).unwrap().into_array(2).unwrap();
+        let matches = result.as_boolean().iter().map(|value| value == Some(true));
+        assert_eq!(matches.collect::<Vec<_>>(), [true, false], "{sql}");
+    }
+
     /// A `BETWEEN` bound or `IN` item that is not a literal keeps the exact
     /// lowering of the literal ones. `d` holds `units` hundredths and a NULL,
     /// `e` holds `other` hundredths.
