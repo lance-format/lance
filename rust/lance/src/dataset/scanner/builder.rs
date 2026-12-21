@@ -95,6 +95,7 @@ impl Scanner {
             use_sort_key_views: true,
             sort_input_batch_bytes: None,
             nearest: None,
+            flat_knn_prefilter: None,
             nearest_refine: None,
             probe_params: ProbeParams::default(),
             quantized_refine_factor: None,

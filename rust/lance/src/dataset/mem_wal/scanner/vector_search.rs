@@ -23,12 +23,14 @@ use lance_core::{Error, Result};
 use tracing::instrument;
 
 use crate::dataset::Dataset;
+use crate::dataset::scanner::Scanner;
 use crate::index::DatasetIndexExt;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::vector::details::vector_index_distance_scales;
 use crate::io::exec::TakeExec;
 use crate::io::exec::knn::scale_distance;
 
+use super::block_list::GenMembership;
 use super::collector::LsmDataSourceCollector;
 use super::data_source::LsmDataSource;
 use super::exec::{PkBlockFilterExec, SearchRefillExec};
@@ -56,6 +58,31 @@ impl ProbeBounds {
     }
 }
 
+enum KnnCandidates {
+    /// Cross-generation shadowing was filtered before choosing the candidates.
+    Prefiltered,
+    /// The source sets its candidate budget to its row count, so refill cannot widen it.
+    FullSourceBudget,
+    /// The source may return more candidates when requested.
+    Bounded,
+}
+
+fn prefilter_shadowed_flat_knn(
+    scanner: &mut Scanner,
+    pk_columns: Vec<String>,
+    blocked: &[GenMembership],
+) {
+    let blocked = blocked.to_vec();
+    scanner.with_flat_knn_prefilter(pk_columns.clone(), move |input| {
+        Arc::new(PkBlockFilterExec::new(
+            input,
+            pk_columns.clone(),
+            blocked.clone(),
+            0,
+        ))
+    });
+}
+
 /// Plans vector search queries over LSM data.
 ///
 /// Each source is independently newest-per-PK before the union — the active
@@ -63,8 +90,9 @@ impl ProbeBounds {
 /// (append-only active data can still use HNSW),
 /// SSTables via their within-generation deletion vector — and the
 /// cross-generation block-list drops any PK superseded by a newer generation.
-/// The scanner refills a source's candidates if shadowed rows exhaust its
-/// candidate budget. An explicit over-fetch factor fixes the budget instead.
+/// By default, a wholly flat dataset scan filters shadowed rows before
+/// scoring. A bounded search can refill when shadowed rows exhaust its
+/// candidates. An explicit over-fetch factor fixes that candidate budget.
 /// Each PK reaches the union from exactly one source, and a distance-ordered
 /// merge yields the global top-k.
 ///
@@ -86,10 +114,8 @@ impl ProbeBounds {
 ///                 KNNExec: SSTable gen N (indexed or flat)
 ///         … one per SSTable gen …
 ///         ProjectionExec (canonical output schema)
-///           VectorRefillExec / PkBlockFilterExec: block-list   (base)
-///             ProjectionExec (_distance rescaled, flat unrefined only;
-///                             never under a block-list, which refines)
-///               KNNExec: base table, k (fast_search|flat)[.refine()?]
+///           Base KNN (shadowing prefilter for flat scans,
+///                     refill or bounded filtering for ANN)
 /// ```
 ///
 /// # Index-Only Search (fast_search)
@@ -554,7 +580,10 @@ impl LsmVectorSearchPlanner {
                     (Some(_), Some(factor)) => ((k as f64) * factor).ceil() as usize,
                     _ => k,
                 };
-                let first = Box::pin(self.build_knn_plan(
+                let flat_prefilter = blocked
+                    .filter(|_| refill_planner.is_some())
+                    .map(Vec::as_slice);
+                let (first, candidates) = Box::pin(self.build_knn_plan(
                     &source,
                     query_vector,
                     k,
@@ -562,10 +591,12 @@ impl LsmVectorSearchPlanner {
                     probe_bounds,
                     projection,
                     refine_factor,
+                    flat_prefilter,
                 ))
                 .await?;
-                let knn: Arc<dyn ExecutionPlan> = match (blocked, refill_planner) {
-                    (Some(blocked), Some(planner)) => {
+                let knn: Arc<dyn ExecutionPlan> = match (blocked, candidates, refill_planner) {
+                    (None, _, _) | (_, KnnCandidates::Prefiltered, _) => first,
+                    (Some(blocked), KnnCandidates::Bounded, Some(planner)) => {
                         // Keep the collected dataset version or memtable prefix
                         // and the same memberships for every candidate budget.
                         let planner = planner.clone();
@@ -579,7 +610,7 @@ impl LsmVectorSearchPlanner {
                                 let (planner, source) = (planner.clone(), source.clone());
                                 let (query, projection) = (query.clone(), projection.clone());
                                 Box::pin(async move {
-                                    Box::pin(planner.build_knn_plan(
+                                    let (plan, _) = Box::pin(planner.build_knn_plan(
                                         &source,
                                         &query,
                                         k,
@@ -587,8 +618,10 @@ impl LsmVectorSearchPlanner {
                                         probe_bounds,
                                         projection.as_deref(),
                                         refine_factor,
+                                        None,
                                     ))
-                                    .await
+                                    .await?;
+                                    Ok(plan)
                                 })
                             },
                             k,
@@ -596,13 +629,12 @@ impl LsmVectorSearchPlanner {
                             blocked.clone(),
                         ))
                     }
-                    (Some(blocked), None) => Arc::new(PkBlockFilterExec::new(
+                    (Some(blocked), _, _) => Arc::new(PkBlockFilterExec::new(
                         first,
                         self.pk_columns.clone(),
                         blocked.clone(),
-                        k,
+                        overfetch_factor.map_or(0, |_| k),
                     )),
-                    (None, _) => first,
                 };
                 // Source-local row IDs collide with the base's IDs. Keep
                 // only the base's real IDs for the post-rerank take.
@@ -700,7 +732,8 @@ impl LsmVectorSearchPlanner {
         probe_bounds: ProbeBounds,
         projection: Option<&[String]>,
         refine_factor: Option<u32>,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
+        flat_prefilter: Option<&[GenMembership]>,
+    ) -> Result<(Arc<dyn ExecutionPlan>, KnnCandidates)> {
         match source {
             LsmDataSource::BaseTable { dataset } => {
                 let mut scanner = dataset.scan();
@@ -779,8 +812,15 @@ impl LsmVectorSearchPlanner {
                     // the scanner happens to reconcile.
                     scanner.use_index(false);
                 }
+                let candidates = match flat_prefilter {
+                    Some(blocked) if !indexed => {
+                        prefilter_shadowed_flat_knn(&mut scanner, self.pk_columns.clone(), blocked);
+                        KnnCandidates::Prefiltered
+                    }
+                    _ => KnnCandidates::Bounded,
+                };
                 let plan = wrap_knn_vector_distance_exec(scanner.create_plan().await?)?;
-                scale_distance(plan, scale)
+                Ok((scale_distance(plan, scale)?, candidates))
             }
             LsmDataSource::SsTable { path, .. } => {
                 let dataset = open_sstable(
@@ -809,7 +849,7 @@ impl LsmVectorSearchPlanner {
                 let Some(vector_column) = generation.stored_name(&self.vector_column) else {
                     // The table dropped the column the search names, so this
                     // generation has no candidates to offer.
-                    return self.empty_plan(projection);
+                    return Ok((self.empty_plan(projection)?, KnnCandidates::Prefiltered));
                 };
                 let vector_column = vector_column.to_string();
                 // A predicate this generation cannot answer as written runs
@@ -888,13 +928,25 @@ impl LsmVectorSearchPlanner {
                 if indexed && let Some(refine_factor) = refine_factor {
                     scanner.refine(refine_factor);
                 }
+                let candidates = match flat_prefilter {
+                    Some(blocked) if !indexed => {
+                        prefilter_shadowed_flat_knn(
+                            &mut scanner,
+                            generation.stored_pk_columns()?,
+                            blocked,
+                        );
+                        KnnCandidates::Prefiltered
+                    }
+                    _ if above.is_some() => KnnCandidates::FullSourceBudget,
+                    _ => KnnCandidates::Bounded,
+                };
                 // Boxed for the reason the scan planner's arm gives: a
                 // generation resolves its own schema before scanning, and
                 // the inlined future is too deep for the `Send` proof.
                 let raw_plan =
                     wrap_knn_vector_distance_exec(Box::pin(scanner.create_plan()).await?)?;
                 let plan = scale_distance(raw_plan, scale)?;
-                generation.reconcile_above(plan, &above)
+                Ok((generation.reconcile_above(plan, &above)?, candidates))
             }
             LsmDataSource::ActiveMemTable {
                 batch_store,
@@ -931,7 +983,9 @@ impl LsmVectorSearchPlanner {
                     Some(generation) => match generation.stored_name(&self.vector_column) {
                         Some(stored) => stored.to_string(),
                         // Created before the searched column existed: no candidates.
-                        None => return self.empty_plan(projection),
+                        None => {
+                            return Ok((self.empty_plan(projection)?, KnnCandidates::Prefiltered));
+                        }
                     },
                     None => self.vector_column.clone(),
                 };
@@ -985,10 +1039,16 @@ impl LsmVectorSearchPlanner {
                     scanner.ef(ef);
                 }
                 let plan = scale_distance(Box::pin(scanner.create_plan()).await?, scale)?;
-                match generation {
+                let plan = match generation {
                     Some(generation) => generation.reconcile_above(plan, &above),
                     None => Ok(plan),
-                }
+                }?;
+                let candidates = if above.is_some() {
+                    KnnCandidates::FullSourceBudget
+                } else {
+                    KnnCandidates::Bounded
+                };
+                Ok((plan, candidates))
             }
         }
     }
@@ -1031,6 +1091,10 @@ mod tests {
         BooleanArray, Int32Array, RecordBatch, RecordBatchIterator, builder::FixedSizeListBuilder,
     };
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+    use datafusion::{physical_plan::collect, prelude::SessionContext};
+    use lance_arrow::RecordBatchExt;
+    use lance_datafusion::exec::collect_execution_metrics;
+    use lance_datafusion::utils::{PARTITIONS_SEARCHED_METRIC, ROWS_SCANNED_METRIC};
     use std::collections::HashMap;
 
     fn create_vector_schema() -> Arc<ArrowSchema> {
@@ -1577,7 +1641,7 @@ mod tests {
             .unwrap();
 
         let query = create_query_vector();
-        let hits = LsmScanner::new(Arc::new(base_dataset), vec![], vec!["id".to_string()])
+        let plan = LsmScanner::new(Arc::new(base_dataset), vec![], vec!["id".to_string()])
             .with_in_memory_memtables(
                 uuid::Uuid::new_v4(),
                 InMemoryMemTables {
@@ -1592,12 +1656,21 @@ mod tests {
             )
             .nearest("vector", &query, 1)
             .unwrap()
-            .try_into_batch()
+            .create_plan()
             .await
             .unwrap();
 
-        assert_eq!(hits.num_rows(), 1);
-        assert_eq!(collect_id_dist(&[hits])[0].0, 2);
+        let hits = collect(plan.clone(), SessionContext::new().task_ctx())
+            .await
+            .unwrap();
+        let rows = collect_id_dist(&hits);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, 2);
+        if !indexed {
+            let mut metrics = Default::default();
+            collect_execution_metrics(plan.as_ref(), &mut metrics);
+            assert_eq!(metrics.all_counts.get(ROWS_SCANNED_METRIC), Some(&2));
+        }
     }
 
     /// A prefilter on a vector search must restrict the KNN to rows matching the
@@ -1977,8 +2050,11 @@ mod tests {
     /// filtering plus over-fetch. Gen 1's closest predicate-matching row (id=3)
     /// is superseded by gen 2; a refill lets gen 1 still contribute
     /// the next live predicate match (id=4).
+    #[rstest::rstest]
+    #[case::stored_filter(false)]
+    #[case::deferred_filter(true)]
     #[tokio::test]
-    async fn test_vector_search_sstable_prefilter_composes_with_block_list() {
+    async fn test_vector_search_sstable_prefilter_composes_with_block_list(#[case] deferred: bool) {
         use crate::dataset::mem_wal::scanner::LsmScanner;
         use crate::dataset::mem_wal::scanner::data_source::ShardSnapshot;
         use crate::index::DatasetIndexExt;
@@ -2007,12 +2083,25 @@ mod tests {
             .await
             .unwrap();
 
-        // Gen 2: newer id=3 shadows gen 1's close copy but is far from query.
         let gen2_uri = format!("{}/_mem_wal/{}/gen_2", base_uri, shard_id);
-        let mut gen2 = create_dataset(&gen2_uri, vec![batch_rows(&schema, &[(3, far)])]).await;
-        gen2.create_index(&["vector"], IndexType::Vector, None, &ivf_flat, true)
-            .await
-            .unwrap();
+        let (schema, filter, expected) = if deferred {
+            // Gen 1 lacks the new column, so its search exhausts the source
+            // before the SQL filter. Gen 2 shadows every row in gen 1.
+            let new_field = Field::new("epoch", DataType::Int32, true);
+            let gen2 = batch_rows(&schema, &[(1, far), (3, far), (4, far)])
+                .try_with_column(new_field, Arc::new(Int32Array::from(vec![1; 3])))
+                .unwrap();
+            let schema = gen2.schema();
+            create_dataset(&gen2_uri, vec![gen2]).await;
+            (schema, "epoch IS NULL", Vec::new())
+        } else {
+            // Gen 2 shadows gen 1's close id=3 copy.
+            let mut gen2 = create_dataset(&gen2_uri, vec![batch_rows(&schema, &[(3, far)])]).await;
+            gen2.create_index(&["vector"], IndexType::Vector, None, &ivf_flat, true)
+                .await
+                .unwrap();
+            (schema, "id >= 3", vec![4])
+        };
 
         let snapshot = ShardSnapshot::new(shard_id)
             .with_current_generation(3)
@@ -2020,23 +2109,29 @@ mod tests {
             .with_sstable(2, "gen_2".to_string());
 
         let query = create_query_vector();
-        let hits =
+        let plan =
             LsmScanner::without_base_table(schema, base_uri, vec![snapshot], vec!["id".into()])
-                .filter("id >= 3")
+                .filter(filter)
                 .unwrap()
                 .nearest("vector", &query, 1)
                 .unwrap()
-                .try_into_batch()
+                .nprobes(1)
+                .create_plan()
                 .await
                 .unwrap();
-        let rows = collect_id_dist(&[hits]);
-
-        assert_eq!(rows.len(), 1, "expected one result, got {:?}", rows);
-        assert_eq!(
-            rows[0].0, 4,
-            "SSTable prefilter should return live id=4 after stale id=3 is blocked; got {:?}",
-            rows
-        );
+        let hits = collect(plan.clone(), SessionContext::new().task_ctx())
+            .await
+            .unwrap();
+        let ids: Vec<i32> = collect_id_dist(&hits)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, expected);
+        if deferred {
+            let mut metrics = Default::default();
+            collect_execution_metrics(plan.as_ref(), &mut metrics);
+            assert_eq!(metrics.all_counts.get(PARTITIONS_SEARCHED_METRIC), Some(&1));
+        }
     }
 
     /// An in-memtable update whose *newest* version fails the prefilter must

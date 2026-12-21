@@ -86,7 +86,29 @@ pub(super) struct VectorRefinement {
     pub(super) metric: MetricType,
 }
 
+type FilterFlatKnnInput = dyn Fn(Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> + Send + Sync;
+
+#[derive(Clone)]
+pub(super) struct FlatKnnPrefilter {
+    columns: Vec<String>,
+    filter: Arc<FilterFlatKnnInput>,
+}
+
 impl Scanner {
+    /// Read the filter's columns with the vector and apply it before flat KNN.
+    /// This disables index use so every candidate goes through the filter.
+    pub(crate) fn with_flat_knn_prefilter(
+        &mut self,
+        columns: Vec<String>,
+        filter: impl Fn(Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> + Send + Sync + 'static,
+    ) {
+        self.flat_knn_prefilter = Some(FlatKnnPrefilter {
+            columns,
+            filter: Arc::new(filter),
+        });
+        self.use_index(false);
+    }
+
     pub(super) async fn vector_search_source(
         &self,
         filter_plan: &mut FilterPlan,
@@ -619,6 +641,9 @@ impl Scanner {
             if let Some(refine_expr) = filter_plan.refine_expr.as_ref() {
                 columns.extend(Planner::column_names_in_expr(refine_expr));
             }
+            if let Some(prefilter) = &self.flat_knn_prefilter {
+                columns.extend(prefilter.columns.iter().cloned());
+            }
             let mut vector_scan_projection = self
                 .dataset
                 .empty_projection()
@@ -648,6 +673,9 @@ impl Scanner {
             // the external row-address mask here against the scanned _rowid.
             if let Some(mask) = self.external_row_mask.clone() {
                 plan = Arc::new(RowAddrMaskFilterExec::new(plan, mask));
+            }
+            if let Some(prefilter) = &self.flat_knn_prefilter {
+                plan = (prefilter.filter)(plan);
             }
             self.flat_knn(plan, &q).await
         }

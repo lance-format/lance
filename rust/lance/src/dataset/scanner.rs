@@ -666,6 +666,8 @@ pub struct Scanner {
     sort_input_batch_bytes: Option<usize>,
 
     nearest: Option<Query>,
+    /// A filter over the rows of a wholly flat vector search, before scoring.
+    flat_knn_prefilter: Option<vector::FlatKnnPrefilter>,
     /// When set, score coarse candidates in this separate vector space.
     nearest_refine: Option<vector::VectorRefinement>,
     probe_params: ProbeParams,
