@@ -7835,6 +7835,124 @@ mod test {
         Ok(())
     }
 
+    #[rstest]
+    #[tokio::test]
+    async fn test_add_columns_reader_non_nullable_fixed_size_list_under_nullable_struct_compacts(
+        #[values(false, true)] enable_stable_row_ids: bool,
+        #[values(false, true)] values_nullable: bool,
+    ) -> Result<()> {
+        let make_column = |child: &str, rows: usize| -> ArrayRef {
+            let items: ArrayRef = Arc::new(StructArray::new(
+                ArrowFields::from(vec![ArrowField::new(child, DataType::Int32, false)]),
+                vec![Arc::new(Int32Array::from(
+                    (0..(rows * 2) as i32).collect::<Vec<_>>(),
+                ))],
+                None,
+            ));
+            let item = Arc::new(ArrowField::new("item", items.data_type().clone(), true));
+            let nulls = Some(NullBuffer::from(
+                (0..rows).map(|row| row != 0).collect::<Vec<_>>(),
+            ));
+            let list: ArrayRef = Arc::new(FixedSizeListArray::new(item, 2, items, nulls.clone()));
+            Arc::new(StructArray::new(
+                ArrowFields::from(vec![ArrowField::new(
+                    "values",
+                    list.data_type().clone(),
+                    values_nullable,
+                )]),
+                vec![list],
+                nulls,
+            ))
+        };
+
+        let test_dir = TempStrDir::default();
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int32Array::from(vec![0, 1, 2, 3])) as ArrayRef,
+            ),
+            ("v", make_column("b", 4)),
+        ])?;
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            test_dir.as_str(),
+            Some(WriteParams {
+                enable_stable_row_ids,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        dataset.delete("id = 2").await?;
+
+        let added = RecordBatch::try_from_iter([("v", make_column("a", 3))])?;
+        let added_schema = added.schema();
+        dataset
+            .add_columns(
+                NewColumnTransform::Reader(Box::new(RecordBatchIterator::new(
+                    [Ok(added)],
+                    added_schema,
+                ))),
+                None,
+                None,
+            )
+            .await?;
+
+        let scanned = dataset.scan().try_into_batch().await?;
+        assert_eq!(scanned.num_rows(), 3);
+        assert!(dataset.schema().field("v.values.item.a").is_some());
+
+        let filtered = dataset.scan().filter("id >= 0")?.try_into_batch().await?;
+        assert_eq!(filtered.num_rows(), 3);
+
+        let mut scan_deleted = dataset.scan();
+        scan_deleted.with_row_id().include_deleted_rows();
+        let with_deleted = scan_deleted.try_into_batch().await?;
+        assert_eq!(with_deleted.num_rows(), 4);
+        let deleted_ids = with_deleted
+            .column_by_name("id")
+            .unwrap()
+            .as_primitive::<Int32Type>();
+        let deleted_v = with_deleted.column_by_name("v").unwrap().as_struct();
+        let deleted_row = (0..4).find(|&row| deleted_ids.value(row) == 2).unwrap();
+        assert!(deleted_v.is_null(deleted_row));
+
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                materialize_deletions_threshold: 0.0,
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+
+        let compacted = dataset.scan().try_into_batch().await?;
+        assert_eq!(compacted.num_rows(), 3);
+        let ids = compacted
+            .column_by_name("id")
+            .unwrap()
+            .as_primitive::<Int32Type>();
+        assert_eq!(ids.values().as_ref(), &[0, 1, 3]);
+        let v = compacted.column_by_name("v").unwrap().as_struct();
+        assert!(v.is_null(0));
+        assert!(v.is_valid(1));
+        assert!(v.is_valid(2));
+        let values = v.column_by_name("values").unwrap().as_fixed_size_list();
+        let items = values.values().as_struct();
+        let b_vals = items
+            .column_by_name("b")
+            .unwrap()
+            .as_primitive::<Int32Type>();
+        let a_vals = items
+            .column_by_name("a")
+            .unwrap()
+            .as_primitive::<Int32Type>();
+        assert_eq!(&b_vals.values()[2..6], &[2, 3, 6, 7]);
+        assert_eq!(&a_vals.values()[2..6], &[2, 3, 4, 5]);
+        dataset.validate().await?;
+        Ok(())
+    }
+
     async fn list_element_schema_dataset() -> Result<Dataset> {
         let values = record_batch!(
             ("age", Int32, [25, 35, 40, 28]),

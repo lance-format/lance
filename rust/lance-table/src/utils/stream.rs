@@ -269,14 +269,19 @@ fn align_deleted_fixed_size_lists(
         }
     }
 
+    if list_len == 0 || rows.is_empty() {
+        return Ok(());
+    }
+    let all_item_rows = rows
+        .iter()
+        .copied()
+        .flat_map(|row| row * list_len..(row + 1) * list_len)
+        .collect::<Vec<_>>();
     let remaining = rows
         .iter()
         .copied()
         .filter(|&row| columns.iter().all(|c| c.is_valid(row)))
         .collect::<Vec<_>>();
-    if list_len == 0 || remaining.is_empty() {
-        return Ok(());
-    }
     let item_rows = remaining
         .into_iter()
         .flat_map(|row| row * list_len..(row + 1) * list_len)
@@ -295,7 +300,7 @@ fn align_deleted_fixed_size_lists(
             .iter()
             .map(|c| c.as_fixed_size_list().values().as_struct().clone())
             .collect::<Vec<_>>();
-        if items_nullable {
+        if items_nullable && !item_rows.is_empty() {
             let mismatched_items = item_rows
                 .iter()
                 .copied()
@@ -313,7 +318,7 @@ fn align_deleted_fixed_size_lists(
                 }
             }
         }
-        empty_mismatched_children(&mut child_structs, &item_rows)?;
+        empty_mismatched_children(&mut child_structs, &all_item_rows)?;
         for (column, child) in columns.iter_mut().zip(child_structs) {
             let list = column.as_fixed_size_list();
             let DataType::FixedSizeList(item, _) = column.data_type() else {
@@ -340,7 +345,7 @@ fn align_deleted_fixed_size_lists(
             .iter()
             .map(|c| c.as_fixed_size_list().values().clone())
             .collect::<Vec<_>>();
-        align_deleted_fixed_size_lists(&mut child_values, items_nullable, &item_rows)?;
+        align_deleted_fixed_size_lists(&mut child_values, items_nullable, &all_item_rows)?;
         for (column, child) in columns.iter_mut().zip(child_values) {
             let list = column.as_fixed_size_list();
             let DataType::FixedSizeList(item, _) = column.data_type() else {
@@ -368,6 +373,25 @@ fn empty_mismatched_children(parts: &mut [StructArray], rows: &[usize]) -> Resul
             .unzip();
         let is_struct = |column: &ArrayRef| matches!(column.data_type(), DataType::Struct(_));
         if columns.iter().all(is_struct) {
+            let nullable = holders.iter().all(|&part| {
+                parts[part]
+                    .fields()
+                    .find(&name)
+                    .is_some_and(|(_, f)| f.is_nullable())
+            });
+            let mismatched = rows
+                .iter()
+                .copied()
+                .filter(|&row| {
+                    columns.iter().any(|c| c.is_null(row))
+                        && columns.iter().any(|c| c.is_valid(row))
+                })
+                .collect::<Vec<_>>();
+            if !mismatched.is_empty() && nullable {
+                for column in columns.iter_mut() {
+                    *column = mask_null_rows(column, &mismatched)?;
+                }
+            }
             let mut children = columns
                 .iter()
                 .map(|column| column.as_struct().clone())
@@ -429,7 +453,9 @@ fn same_lengths(left: &ArrayRef, left_row: usize, right: &ArrayRef, right_row: u
         right_row: usize,
     ) -> bool {
         let length = left.value_length(left_row);
-        if length != right.value_length(right_row) {
+        if length != right.value_length(right_row)
+            || (length.as_usize() > 0 && left.is_null(left_row) != right.is_null(right_row))
+        {
             return false;
         }
         let left_start = left.value_offsets()[left_row].as_usize();
@@ -447,7 +473,7 @@ fn same_lengths(left: &ArrayRef, left_row: usize, right: &ArrayRef, right_row: u
             same::<i64>(left.as_list(), left_row, right.as_list(), right_row)
         }
         (DataType::FixedSizeList(_, lsize), DataType::FixedSizeList(_, rsize)) => {
-            if lsize != rsize {
+            if lsize != rsize || left.is_null(left_row) != right.is_null(right_row) {
                 return false;
             }
             let Ok(size) = usize::try_from(*lsize) else {
@@ -455,17 +481,19 @@ fn same_lengths(left: &ArrayRef, left_row: usize, right: &ArrayRef, right_row: u
             };
             let left_vals = left.as_fixed_size_list().values();
             let right_vals = right.as_fixed_size_list().values();
-            !holds_list(left_vals.data_type())
-                || (0..size).all(|item| {
-                    same_lengths(
-                        left_vals,
-                        left_row * size + item,
-                        right_vals,
-                        right_row * size + item,
-                    )
-                })
+            (0..size).all(|item| {
+                let left_item = left_row * size + item;
+                let right_item = right_row * size + item;
+                (left.is_null(left_row)
+                    || left_vals.is_null(left_item) == right_vals.is_null(right_item))
+                    && (!holds_list(left_vals.data_type())
+                        || same_lengths(left_vals, left_item, right_vals, right_item))
+            })
         }
         (DataType::Struct(fields), DataType::Struct(_)) => {
+            if left.is_null(left_row) != right.is_null(right_row) {
+                return false;
+            }
             let (left, right) = (left.as_struct(), right.as_struct());
             fields.iter().zip(left.columns()).all(|(field, left)| {
                 right
@@ -2009,6 +2037,139 @@ mod tests {
         // Only row 1 is deleted; live row 4 still disagrees on validity and must error.
         let left = split_fsl("a", [true, true, true, true, false, true], false);
         let right = split_fsl("b", [true, false, true, true, true, true], false);
+        let error = merge_split_lists(left, right, ReadBatchParams::RangeFull, &[1])
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Cannot merge non-nullable field"),
+            "{error}"
+        );
+    }
+
+    fn split_nullable_struct_with_required_fsl(name: &str, nulls: [bool; 6]) -> RecordBatch {
+        let values = Arc::new(StructArray::from(vec![(
+            Arc::new(Field::new(name, DataType::Int32, false)),
+            Arc::new(Int32Array::from_iter_values(0..12)) as ArrayRef,
+        )]));
+        let item = Arc::new(Field::new("item", values.data_type().clone(), true));
+        let null_buf = Some(NullBuffer::from(nulls.to_vec()));
+        let list: ArrayRef = Arc::new(FixedSizeListArray::new(item, 2, values, null_buf.clone()));
+        let parent = Arc::new(StructArray::new(
+            vec![Field::new("l", list.data_type().clone(), false)].into(),
+            vec![list],
+            null_buf,
+        ));
+        RecordBatch::try_from_iter([("s", parent as ArrayRef)]).unwrap()
+    }
+
+    #[rstest]
+    #[case::full(ReadBatchParams::RangeFull, &[1, 3, 4])]
+    #[case::range(ReadBatchParams::Range(10..16), &[0, 11, 13, 14])]
+    #[case::ranges(ReadBatchParams::Ranges(vec![3..6, 20..23].into()), &[4, 6, 20, 21])]
+    #[tokio::test]
+    async fn test_merge_split_non_nullable_fixed_size_list_under_nullable_struct(
+        #[case] params: ReadBatchParams,
+        #[case] deleted: &[u32],
+    ) {
+        // Rows 1, 3, and 4 are deleted. Rows 1 and 4 disagree on struct/list validity;
+        // row 3 agrees.
+        let left =
+            split_nullable_struct_with_required_fsl("a", [true, true, true, true, false, true]);
+        let right =
+            split_nullable_struct_with_required_fsl("b", [true, false, true, true, true, true]);
+        let merged = merge_split_lists(left, right, params, deleted)
+            .await
+            .unwrap();
+
+        let expected_nulls = [true, false, true, true, false, true];
+        let expected = split_nullable_struct_with_required_fsl("a", expected_nulls)
+            .merge(&split_nullable_struct_with_required_fsl(
+                "b",
+                expected_nulls,
+            ))
+            .unwrap();
+        assert_eq!(merged, expected);
+    }
+
+    #[tokio::test]
+    async fn test_merge_split_non_nullable_fixed_size_list_under_nullable_struct_live_rows_must_match()
+     {
+        // Only row 1 is deleted; live row 4 still disagrees on validity and must error.
+        let left =
+            split_nullable_struct_with_required_fsl("a", [true, true, true, true, false, true]);
+        let right =
+            split_nullable_struct_with_required_fsl("b", [true, false, true, true, true, true]);
+        let error = merge_split_lists(left, right, ReadBatchParams::RangeFull, &[1])
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Cannot merge non-nullable field"),
+            "{error}"
+        );
+    }
+
+    fn split_list_of_fixed_size_lists(
+        name: &str,
+        lengths: [usize; 6],
+        fsl_nulls: &[bool],
+    ) -> RecordBatch {
+        let mut raw_values = Vec::new();
+        for (row, &len) in lengths.iter().enumerate() {
+            for elem in 0..len {
+                for slot in 0..2 {
+                    raw_values.push((row * 100 + elem * 10 + slot) as i32);
+                }
+            }
+        }
+        let struct_vals = Arc::new(StructArray::from(vec![(
+            Arc::new(Field::new(name, DataType::Int32, false)),
+            Arc::new(Int32Array::from(raw_values)) as ArrayRef,
+        )]));
+        let item_field = Arc::new(Field::new("item", struct_vals.data_type().clone(), true));
+        let fsl: ArrayRef = Arc::new(FixedSizeListArray::new(
+            item_field,
+            2,
+            struct_vals,
+            Some(NullBuffer::from(fsl_nulls.to_vec())),
+        ));
+        let fsl_field = Arc::new(Field::new("item", fsl.data_type().clone(), true));
+        let list: ArrayRef = Arc::new(ListArray::new(
+            fsl_field,
+            OffsetBuffer::from_lengths(lengths),
+            fsl,
+            None,
+        ));
+        RecordBatch::try_from_iter([("l", list)]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_merge_split_list_of_fixed_size_lists_validity_mismatch_on_deleted_row() {
+        let lengths = [1, 1, 0, 1, 1, 1];
+        let left = split_list_of_fixed_size_lists("a", lengths, &[true, true, true, false, true]);
+        let right = split_list_of_fixed_size_lists("b", lengths, &[true, false, true, true, true]);
+
+        let merged = merge_split_lists(
+            left.clone(),
+            right.clone(),
+            ReadBatchParams::RangeFull,
+            &[1, 4],
+        )
+        .await
+        .unwrap();
+        let expected_lengths = [1, 0, 0, 1, 0, 1];
+        let expected = split_list_of_fixed_size_lists("a", expected_lengths, &[true, true, true])
+            .merge(&split_list_of_fixed_size_lists(
+                "b",
+                expected_lengths,
+                &[true, true, true],
+            ))
+            .unwrap();
+        assert_eq!(merged, expected);
+
         let error = merge_split_lists(left, right, ReadBatchParams::RangeFull, &[1])
             .await
             .unwrap_err();
