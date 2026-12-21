@@ -982,8 +982,12 @@ mod tests {
         assert_rejected(result, "Cannot create a vector index on column `vec`");
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn test_vector_definition_training_is_refused_before_training_under_frag_reuse() {
+    async fn test_vector_definition_training_is_refused_before_training_under_frag_reuse(
+        #[values(None, Some(20))] max_rows_per_task: Option<u64>,
+        #[values(None, Some(20))] max_rows_per_segment: Option<u64>,
+    ) {
         let mut dataset = stable_row_id_dataset("memory://").await;
         opt_into_row_addr_domain(&mut dataset).await;
         dataset
@@ -1006,7 +1010,10 @@ mod tests {
             .unwrap();
 
         let progress = Arc::new(RecordingProgress::default());
-        let options = OptimizeOptions::default().progress(progress.clone());
+        let options = OptimizeOptions::default()
+            .max_rows_per_task(max_rows_per_task)
+            .max_rows_per_segment(max_rows_per_segment)
+            .progress(progress.clone());
         let result = dataset.optimize_indices(&options).await;
         assert!(
             progress.recorded_events().is_empty(),
@@ -1338,7 +1345,11 @@ mod tests {
     #[case::built_before_compaction(false)]
     #[case::built_after_compaction(true)]
     #[tokio::test]
-    async fn test_address_vector_index_applies_frag_reuse(#[case] is_built_after_compaction: bool) {
+    async fn test_address_vector_index_applies_frag_reuse(
+        #[case] is_built_after_compaction: bool,
+        #[values(None, Some(20))] max_rows_per_task: Option<u64>,
+        #[values(None, Some(20))] max_rows_per_segment: Option<u64>,
+    ) {
         let mut dataset = stable_row_id_dataset("memory://").await;
         opt_into_row_addr_domain(&mut dataset).await;
         if !is_built_after_compaction {
@@ -1391,7 +1402,10 @@ mod tests {
             .unwrap();
         let version = dataset.version().version;
         let progress = Arc::new(RecordingProgress::default());
-        let options = OptimizeOptions::retrain().progress(progress.clone());
+        let options = OptimizeOptions::retrain()
+            .max_rows_per_task(max_rows_per_task)
+            .max_rows_per_segment(max_rows_per_segment)
+            .progress(progress.clone());
         let result = dataset.optimize_indices(&options).await;
         assert!(
             progress.recorded_events().is_empty(),
@@ -1448,10 +1462,7 @@ mod tests {
         assert_eq!(nearest(dataset.clone(), true).await, flat);
 
         opt_into_row_addr_domain(&mut dataset).await;
-        dataset
-            .optimize_indices(&OptimizeOptions::retrain())
-            .await
-            .unwrap();
+        dataset.optimize_indices(&options).await.unwrap();
         assert!(
             dataset
                 .load_indices_by_name("vec_idx")

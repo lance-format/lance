@@ -142,6 +142,7 @@ use super::frag_reuse::{
     MissingCoverageReason, OpenPurpose, SegmentRemappingPlan, segment_coverage_reason,
 };
 use super::frag_reuse_reader::FragmentReuseIndex;
+use super::frag_reuse_with_stable_row_ids::ensure_vector_build_allowed_with_frag_reuse;
 use super::loading::{DatasetIndexInternalExt, load_all_indices};
 use super::memory_progress::observing_progress;
 use super::provenance::{
@@ -1337,6 +1338,9 @@ async fn train_model_segment(
     fragment_ids: Option<&[u32]>,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<IndexMetadata> {
+    let indices = load_all_indices(dataset).await?;
+    ensure_vector_build_allowed_with_frag_reuse(dataset, &indices, params, field_path)?;
+
     let uuid = Uuid::new_v4();
     let frag_reuse_index = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
     let built = build_vector_model_segment(
