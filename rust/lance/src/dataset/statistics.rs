@@ -11,7 +11,10 @@ use std::{
     sync::Arc,
 };
 
-use arrow_array::{ArrayRef, RecordBatch, UInt64Array, new_empty_array};
+use arrow_array::{
+    Array, ArrayRef, DictionaryArray, Int32Array, RecordBatch, UInt64Array, new_empty_array,
+    types::Int32Type,
+};
 use arrow_schema::{DataType, Field, Schema};
 use arrow_select::concat::concat_batches;
 use datafusion::scalar::ScalarValue;
@@ -626,22 +629,12 @@ fn counts_to_batch(
         rows.iter()
             .map(|((fragment_id, _), _)| u64::from(*fragment_id)),
     );
-    // DataFusion rejects an empty iterator, so an empty selection builds a
-    // typed zero-row column instead of calling `iter_to_array`.
-    let values = if rows.is_empty() {
-        new_empty_array(value_type)
-    } else {
-        ScalarValue::iter_to_array(
-            rows.iter()
-                .map(|((_, key), _)| key.to_scalar(value_type))
-                .collect::<Result<Vec<_>>>()?,
-        )
-        .map_err(|err| {
-            Error::invalid_input(format!(
-                "bitmap_value_counts: failed to build the value column: {err}"
-            ))
-        })?
-    };
+    let values = build_value_column(
+        rows.iter()
+            .map(|((_, key), _)| key.to_scalar(value_type))
+            .collect::<Result<Vec<_>>>()?,
+        value_type,
+    )?;
     let count_values = UInt64Array::from_iter_values(rows.iter().map(|(_, count)| *count));
 
     let schema = Arc::new(Schema::new(vec![
@@ -664,6 +657,162 @@ fn counts_to_batch(
     })
 }
 
+/// Build the nullable `value` column for one result batch.
+///
+/// Dictionary keys are assigned by distinct value, not output row. DataFusion
+/// 55.3's `iter_to_array` uses the row index as the key, so repeated categories
+/// overflow a narrow key type even when the distinct set is small. Utf8 and
+/// Binary arrays also use 32-bit offsets, which a single concatenated result
+/// can exceed.
+fn build_value_column(scalars: Vec<ScalarValue>, value_type: &DataType) -> Result<ArrayRef> {
+    if scalars.is_empty() {
+        // DataFusion rejects an empty iterator, so an empty selection builds a
+        // typed zero-row column instead of calling `iter_to_array`.
+        return Ok(new_empty_array(value_type));
+    }
+    if let DataType::Dictionary(key_type, inner_type) = value_type {
+        return build_dictionary_value_column(&scalars, key_type, inner_type);
+    }
+    check_variable_width_offsets(&scalars, value_type)?;
+    ScalarValue::iter_to_array(scalars).map_err(|err| {
+        Error::invalid_input(format!(
+            "bitmap_value_counts: failed to build the value column: {err}"
+        ))
+    })
+}
+
+fn dictionary_inner_scalar(value: &ScalarValue) -> &ScalarValue {
+    match value {
+        ScalarValue::Dictionary(_, inner) => dictionary_inner_scalar(inner),
+        other => other,
+    }
+}
+
+fn dictionary_key_capacity(key_type: &DataType) -> Result<usize> {
+    match key_type {
+        DataType::Int8 => Ok(i8::MAX as usize + 1),
+        DataType::Int16 => Ok(i16::MAX as usize + 1),
+        DataType::Int32 => Ok(i32::MAX as usize + 1),
+        DataType::Int64 => Ok(usize::MAX),
+        DataType::UInt8 => Ok(u8::MAX as usize + 1),
+        DataType::UInt16 => Ok(u16::MAX as usize + 1),
+        DataType::UInt32 => Ok(u32::MAX as usize + 1),
+        DataType::UInt64 => Ok(usize::MAX),
+        other => Err(Error::invalid_input(format!(
+            "bitmap_value_counts: unsupported dictionary key type {other}"
+        ))),
+    }
+}
+
+fn build_dictionary_value_column(
+    scalars: &[ScalarValue],
+    key_type: &DataType,
+    inner_type: &DataType,
+) -> Result<ArrayRef> {
+    let capacity = dictionary_key_capacity(key_type)?;
+    let mut unique: Vec<ScalarValue> = Vec::new();
+    let mut index: HashMap<ScalarValue, i32> = HashMap::new();
+    let mut keys: Vec<Option<i32>> = Vec::with_capacity(scalars.len());
+
+    for scalar in scalars {
+        let inner = dictionary_inner_scalar(scalar);
+        if inner.is_null() {
+            keys.push(None);
+            continue;
+        }
+        if let Some(&key) = index.get(inner) {
+            keys.push(Some(key));
+            continue;
+        }
+        if unique.len() >= capacity {
+            return Err(Error::invalid_input(format!(
+                "bitmap_value_counts: dictionary has {} distinct values, which exceeds the {key_type} key capacity of {capacity}",
+                unique.len() + 1
+            )));
+        }
+        let key = i32::try_from(unique.len()).map_err(|_| {
+            Error::invalid_input(format!(
+                "bitmap_value_counts: dictionary has more distinct values than Int32 keys can address ({})",
+                unique.len()
+            ))
+        })?;
+        unique.push(inner.clone());
+        index.insert(inner.clone(), key);
+        keys.push(Some(key));
+    }
+
+    let values = if unique.is_empty() {
+        new_empty_array(inner_type)
+    } else {
+        check_variable_width_offsets(&unique, inner_type)?;
+        ScalarValue::iter_to_array(unique).map_err(|err| {
+            Error::invalid_input(format!(
+                "bitmap_value_counts: failed to build dictionary values: {err}"
+            ))
+        })?
+    };
+    let dictionary = DictionaryArray::<Int32Type>::try_new(Int32Array::from(keys), values)
+        .map_err(|err| {
+            Error::invalid_input(format!(
+                "bitmap_value_counts: failed to build the dictionary value column: {err}"
+            ))
+        })?;
+    let dictionary_type =
+        DataType::Dictionary(Box::new(key_type.clone()), Box::new(inner_type.clone()));
+    if dictionary.data_type() == &dictionary_type {
+        Ok(Arc::new(dictionary))
+    } else {
+        arrow_cast::cast(&dictionary, &dictionary_type).map_err(|err| {
+            Error::invalid_input(format!(
+                "bitmap_value_counts: failed to cast dictionary keys to {key_type}: {err}"
+            ))
+        })
+    }
+}
+
+fn variable_width_bytes(value: &ScalarValue) -> usize {
+    match dictionary_inner_scalar(value) {
+        ScalarValue::Utf8(Some(text))
+        | ScalarValue::LargeUtf8(Some(text))
+        | ScalarValue::Utf8View(Some(text)) => text.len(),
+        ScalarValue::Binary(Some(bytes))
+        | ScalarValue::LargeBinary(Some(bytes))
+        | ScalarValue::BinaryView(Some(bytes))
+        | ScalarValue::FixedSizeBinary(_, Some(bytes)) => bytes.len(),
+        _ => 0,
+    }
+}
+
+fn uses_i32_offsets(value_type: &DataType) -> bool {
+    matches!(value_type, DataType::Utf8 | DataType::Binary)
+}
+
+fn checked_add_offset_bytes(total: usize, extra: usize, value_type: &DataType) -> Result<usize> {
+    let next = total.checked_add(extra).ok_or_else(|| {
+        Error::invalid_input(format!(
+            "bitmap_value_counts: {value_type} value column byte length overflowed while adding {extra} bytes to {total}"
+        ))
+    })?;
+    if uses_i32_offsets(value_type) && next > i32::MAX as usize {
+        return Err(Error::invalid_input(format!(
+            "bitmap_value_counts: {value_type} value column is {next} bytes, which exceeds Arrow's 32-bit offset limit of {} bytes",
+            i32::MAX
+        )));
+    }
+    Ok(next)
+}
+
+fn check_variable_width_offsets(scalars: &[ScalarValue], value_type: &DataType) -> Result<()> {
+    if !uses_i32_offsets(value_type) {
+        return Ok(());
+    }
+    let mut total = 0usize;
+    for scalar in scalars {
+        total = checked_add_offset_bytes(total, variable_width_bytes(scalar), value_type)?;
+    }
+    Ok(())
+}
+
 fn count_key_order(left: &CountKey, right: &CountKey) -> std::cmp::Ordering {
     match (left, right) {
         (CountKey::Null, CountKey::Null) => std::cmp::Ordering::Equal,
@@ -681,7 +830,8 @@ mod tests {
     use std::sync::Arc;
 
     use arrow_array::{
-        Array, ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, record_batch,
+        Array, ArrayRef, DictionaryArray, Int32Array, RecordBatch, RecordBatchIterator,
+        StringArray, record_batch, types::Int8Type,
     };
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use lance_core::cache::LanceCache;
@@ -1331,5 +1481,91 @@ mod tests {
             .iter()
             .sum();
         assert_eq!(total, dataset.count_rows(None).await.unwrap() as u64);
+    }
+
+    fn dictionary_utf8_scalar(value: &str) -> ScalarValue {
+        ScalarValue::Dictionary(
+            Box::new(DataType::Int8),
+            Box::new(ScalarValue::Utf8(Some(value.to_string()))),
+        )
+    }
+
+    #[test]
+    fn test_counts_to_batch_repeated_dictionary_categories() {
+        // DataFusion 55.3 assigns dictionary keys by output row. Two categories
+        // repeated across 65 fragments produce 130 rows, which overflows Int8
+        // keys even though only two distinct values are present.
+        let value_type = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+        let mut counts = HashMap::new();
+        for fragment_id in 0..65 {
+            counts.insert(
+                (
+                    fragment_id,
+                    CountKey::Value(dictionary_utf8_scalar("CREATED")),
+                ),
+                1,
+            );
+            counts.insert(
+                (fragment_id, CountKey::Value(dictionary_utf8_scalar("PAID"))),
+                1,
+            );
+        }
+
+        let batch = counts_to_batch(counts, &value_type).unwrap();
+        assert_eq!(batch.num_rows(), 130);
+        assert_eq!(batch.schema().field(1).data_type(), &value_type);
+
+        let values = batch["value"]
+            .as_any()
+            .downcast_ref::<DictionaryArray<Int8Type>>()
+            .unwrap();
+        let dictionary = values
+            .values()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let decoded: Vec<_> = (0..values.len())
+            .map(|idx| {
+                dictionary
+                    .value(values.keys().value(idx) as usize)
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            decoded.iter().filter(|value| *value == "CREATED").count(),
+            65
+        );
+        assert_eq!(decoded.iter().filter(|value| *value == "PAID").count(), 65);
+        assert!(dictionary.len() <= 2);
+    }
+
+    #[rstest::rstest]
+    #[case::utf8(DataType::Utf8)]
+    #[case::binary(DataType::Binary)]
+    fn test_counts_to_batch_rejects_i32_offset_overflow(#[case] value_type: DataType) {
+        // A 2 GiB fixture is unnecessary: the bound is checked before Arrow
+        // builds 32-bit offsets, so the unit test can feed the limit directly.
+        let at_limit = checked_add_offset_bytes(i32::MAX as usize, 0, &value_type).unwrap();
+        assert_eq!(at_limit, i32::MAX as usize);
+
+        let err = checked_add_offset_bytes(i32::MAX as usize, 1, &value_type).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }));
+        assert!(
+            err.to_string().contains("32-bit offset"),
+            "overflow should name the Arrow offset limit, got: {err}"
+        );
+
+        let scalars = match &value_type {
+            DataType::Utf8 => vec![
+                ScalarValue::Utf8(Some("CREATED".to_string())),
+                ScalarValue::Utf8(Some("PAID".to_string())),
+            ],
+            DataType::Binary => vec![
+                ScalarValue::Binary(Some(b"CREATED".to_vec())),
+                ScalarValue::Binary(Some(b"PAID".to_vec())),
+            ],
+            other => panic!("unexpected value type {other}"),
+        };
+        check_variable_width_offsets(&scalars, &value_type).unwrap();
     }
 }
