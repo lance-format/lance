@@ -602,17 +602,12 @@ impl FullSchemaMergeInsertExec {
         SendableRecordBatchStream,
         Arc<SplitterTask>,
     )> {
-        let input_schema = input_stream.schema();
         let WriteInputLayout {
             controls,
             data_column_indices,
             output_schema,
-        } = self.prepare_stream_schema(input_schema.clone())?;
-        let controls = controls.with_created_at(&input_schema);
-        if input_schema
-            .column_with_name(ROW_CREATED_AT_VERSION)
-            .is_some()
-        {
+        } = self.prepare_stream_schema(input_stream.schema())?;
+        if controls.has_created_at() {
             lock_ledger(&ledger)?.track_created_at();
         }
 

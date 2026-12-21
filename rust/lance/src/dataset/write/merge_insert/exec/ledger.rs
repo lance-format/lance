@@ -68,13 +68,13 @@ pub(super) struct ControlColumnIndices {
     row_addr: usize,
     /// `None` for inputs whose node never reads row ids (delete-only).
     row_id: Option<usize>,
-    /// `Some` only when the caller asked for created-at versions and the input
-    /// carries them.
+    /// `None` for inputs that do not carry created-at versions.
     created_at: Option<usize>,
 }
 
 impl ControlColumnIndices {
-    /// Locates `_rowaddr`, `_rowid` and `__action`. `input` names the node's
+    /// Locates `_rowaddr`, `_rowid`, `__action` and, if present,
+    /// `_row_created_at_version`. `input` names the node's
     /// input in the error for a missing column.
     pub fn locate(schema: &Schema, input: &str) -> DFResult<Self> {
         let row_addr = control_column_index(schema, ROW_ADDR, input)?;
@@ -84,7 +84,9 @@ impl ControlColumnIndices {
             action,
             row_addr,
             row_id: Some(row_id),
-            created_at: None,
+            created_at: schema
+                .column_with_name(ROW_CREATED_AT_VERSION)
+                .map(|(idx, _)| idx),
         })
     }
 
@@ -100,13 +102,8 @@ impl ControlColumnIndices {
         })
     }
 
-    /// Also reads the created-at versions of updated rows when the input
-    /// carries them, so the ledger can carry them with the captured row ids.
-    pub fn with_created_at(mut self, schema: &Schema) -> Self {
-        self.created_at = schema
-            .column_with_name(ROW_CREATED_AT_VERSION)
-            .map(|(idx, _)| idx);
-        self
+    pub fn has_created_at(&self) -> bool {
+        self.created_at.is_some()
     }
 
     pub fn action(&self) -> usize {
@@ -184,6 +181,14 @@ impl ControlColumns<'_> {
         self.row_id.ok_or_else(|| {
             DataFusionError::Internal(format!(
                 "Expected {ROW_ID} column in merge insert input to track matched rows"
+            ))
+        })
+    }
+
+    fn created_at_versions(&self) -> DFResult<&UInt64Array> {
+        self.created_at.ok_or_else(|| {
+            DataFusionError::Internal(format!(
+                "Expected {ROW_CREATED_AT_VERSION} column in merge insert input to carry lineage"
             ))
         })
     }
@@ -340,7 +345,7 @@ impl MergeLedger {
 
     /// Captures the created-at versions of updated rows alongside their row
     /// ids. Batches must then carry them (see
-    /// [`ControlColumnIndices::with_created_at`]). No-op without stable row ids.
+    /// [`ControlColumnIndices::has_created_at`]). No-op without stable row ids.
     pub fn track_created_at(&mut self) {
         if let CapturedRowIds::SequenceStyle { created_at, .. } = &mut self.captured_row_ids {
             *created_at = Some(RowDatasetVersionSequence::new());
@@ -411,6 +416,11 @@ impl MergeLedger {
         } else {
             None
         };
+        let created_at = if self.captured_row_ids.created_at_sequence().is_some() {
+            Some(columns.created_at_versions()?)
+        } else {
+            None
+        };
         let mut selection = RowSelection::default();
         for row_idx in 0..batch.num_rows() {
             match columns.action(row_idx)? {
@@ -435,7 +445,7 @@ impl MergeLedger {
                     }
                     self.metrics.num_updated_rows.add(1);
                     selection.updates.push(row_idx as u32);
-                    if let Some(created_at) = columns.created_at {
+                    if let Some(created_at) = created_at {
                         if created_at.is_null(row_idx) {
                             return Err(DataFusionError::Internal(
                                 "Updated row has a null created-at version".to_string(),
@@ -564,9 +574,7 @@ mod tests {
     }
 
     fn apply(ledger: &mut MergeLedger, batch: &RecordBatch) -> DFResult<RowSelection> {
-        let controls = ControlColumnIndices::locate(&batch.schema(), "test")
-            .unwrap()
-            .with_created_at(&batch.schema());
+        let controls = ControlColumnIndices::locate(&batch.schema(), "test").unwrap();
         ledger.apply(&controls.view(batch).unwrap())
     }
 
