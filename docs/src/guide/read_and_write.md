@@ -1840,3 +1840,147 @@ The flags cannot retroactively fence an older writer that already read a prior
 manifest. Historical homogeneous datasets remain readable by clients that
 support their file versions; see [table versioning](../format/table/versioning.md)
 for the feature flag contract.
+
+## Checked indexed BM25 candidates
+
+`LanceDataset.checked_indexed_bm25` imports opaque global statistics into an
+immutable, process-local context. It supports exact, unboosted row-level
+`MatchQuery` over a top-level UTF8 field in current-format qualified indices.
+Phrase, fuzzy, prefix, compound and list-element queries are unsupported.
+Only committed index segments contribute; unindexed rows are not searched.
+
+The caller must retain the original query, pinned URI/version, immutable snapshot
+identity, index name and statistics bytes together. V1 checks structure, supported
+profile and corpus metadata; it does **not** authenticate producer query, analyzer,
+immutable snapshot provenance or numerical statistics. Matching the supplied
+snapshot identity verifies the worker's pinned handle, not the payload's origin.
+Historical snapshots without immutable identity are rejected. Treat statistics as
+opaque bytes, not a stable public protobuf contract.
+
+The following small example uses application-assigned workers sequentially.
+Assignments, trusted transport, accepted attempts and completion remain the
+external engine's responsibility. Statistics export requires coordinator access
+to the complete named committed index corpus; this is not distributed statistics
+aggregation or a built-in scheduler.
+
+```python
+import tempfile
+
+import lance
+import pyarrow as pa
+from lance.query import MatchQuery
+
+with tempfile.TemporaryDirectory() as uri:
+    ds = lance.write_dataset(
+        pa.table({"text": ["apple banana", "banana", "apple"]}),
+        uri,
+        enable_stable_row_ids=True,
+    )
+    ds.create_scalar_index("text", "INVERTED", name="text_idx")
+    pinned = lance.dataset(uri, version=ds.version)
+    query_spec = {"query": "banana", "column": "text"}
+    query = MatchQuery(**query_spec)
+    identity = pinned.snapshot_identity
+    if identity is None:
+        raise ValueError("immutable snapshot identity required")
+    payload = pinned.fts_global_statistics(query, index_name="text_idx")
+    trusted_request = dict(
+        uri=uri, version=pinned.version, identity=identity,
+        index="text_idx", query=query_spec, statistics=payload,
+    )
+    checked = pinned.checked_indexed_bm25(
+        query, index_name="text_idx", statistics=payload,
+        expected_snapshot_identity=identity,
+    )
+    order = checked.segment_order  # Native corpus order, never UUID sorting.
+    assignments = [order[::2], order[1::2]]
+    assigned = [u for group in assignments for u in group]
+    if len(assigned) != len(set(assigned)) or set(assigned) != set(order):
+        raise ValueError("incomplete or duplicate assignment")
+
+    batches = []
+    for group in assignments:
+        # In another process, send trusted_request and group, not the context.
+        worker = lance.dataset(trusted_request["uri"], version=trusted_request["version"])
+        context = worker.checked_indexed_bm25(
+            MatchQuery(**trusted_request["query"]),
+            index_name=trusted_request["index"],
+            statistics=trusted_request["statistics"],
+            expected_snapshot_identity=trusted_request["identity"],
+        )
+        # Uncapped is the reference profile. See finite-prefix conditions below.
+        batch = context.search_indexed_segments(group, segment_limit=None)
+        meta = batch.schema.metadata
+        assert meta[b"lance.fts.snapshot_identity"].decode() == identity
+        assert meta[b"lance.fts.dataset_version"].decode() == str(pinned.version)
+        assert meta[b"lance.fts.index_name"] == b"text_idx"
+        assert meta[b"lance.fts.column"] == b"text"
+        assert meta[b"lance.fts.contract"] == b"checked-indexed-match-v1"
+        assert all(r["segment_uuid"] in group for r in batch.to_pylist())
+        assert all(order[r["segment_ordinal"]] == r["segment_uuid"]
+                   for r in batch.to_pylist())
+        batches.append(batch)
+
+    # Row expansion is only for this small explanatory example.
+    rows = [r for batch in batches for r in batch.to_pylist()]
+    policies = {b.schema.metadata[b"lance.fts.rank_policy"] for b in batches}
+    if policies == {b"score_rowaddr"}:
+        addresses = pinned.get_row_addresses([r["row_id"] for r in rows])
+        if addresses.null_count:
+            raise ValueError("candidate snapshot/identity inconsistency")
+        for row, address in zip(rows, addresses.to_pylist()):
+            row["address"] = address
+        rows.sort(key=lambda r: (-r["score"], r["address"],
+                                 r["segment_ordinal"], r["segment_rank"]))
+    elif policies == {b"segment_ordinal_rank"}:
+        rows.sort(key=lambda r: (-r["score"], r["segment_ordinal"], r["segment_rank"]))
+    else:
+        raise ValueError("incompatible ranking policies")
+    winners = rows[:2]
+    ids = pa.array([r["row_id"] for r in winners], type=pa.uint64())
+    materialized = pinned.take_row_ids(
+        ids, columns=["_rowid", "text"], missing_row_policy="error",
+    )
+    assert materialized["_rowid"].to_pylist() == ids.to_pylist()
+    result = materialized.append_column(
+        "score", pa.array([r["score"] for r in winners], type=pa.float32()),
+    )
+```
+
+The returned `RecordBatch` has five non-null fields: `row_id: uint64`,
+`score: float32`, `segment_uuid: utf8`, `segment_ordinal: uint64` and
+`segment_rank: uint64`. Batches concatenate native per-segment results in corpus
+ordinal/rank order, including for noncontiguous assignments. Empty assignments
+and zero limits return the same typed schema. Duplicate, malformed or foreign
+UUIDs are rejected before any selected segment search, even with a zero limit.
+
+Schema metadata uses the `lance.fts.` prefix: `contract`, `snapshot_identity`,
+`dataset_version`, `index_name`, `column`, `row_id_mode` (`stable` or `physical`),
+`coordinate_domain=row_id`, `score_domain=bm25`, `granularity=row`, `rank_policy`
+and `segment_limit` (`null` or decimal). These describe interchange semantics,
+not authentication. Full corpus UUID order stays on the context. Native scores
+and deletion visibility are preserved. Metadata validation may inspect broader
+corpus metadata; only assigned segment postings are searched.
+
+`segment_limit=None` retrieves all matches per segment; zero validates assignments
+and returns empty. A positive integer applies independently to **each segment**,
+with no worker-wide truncation. For `m` assigned segments the result may contain
+up to `m * segment_limit` candidates. Finite per-segment prefixes require runtime
+qualification for the native index layout. Global top-k parity additionally
+requires identical trusted query/global statistics and pinned snapshot, complete
+unique assignment, `segment_limit >= k`, the compatible native comparator, no
+post-selection filtering and no global DISTINCT. Do not divide k among workers.
+Stable datasets require physical addresses for ties; sorting logical IDs changes
+the native policy. Native cutoff completion may internally retrieve more rows.
+
+The engine must accept every assigned contributor exactly once, including empty
+results, reject duplicate attempts and preserve native occurrences rather than
+silently deduplicating row IDs. There is no unindexed-tail completion or residual
+execution here. Existing `take_row_ids` preserves requested order and duplicates;
+strict missing-row handling protects score/row alignment. `get_row_addresses`
+and `take_row_addrs` remain available for address-based consumers.
+
+Contexts cannot be pickled or retargeted by later Dataset checkout. Workers
+reconstruct them from trusted bytes/context. Arrow results own their buffers and
+outlive the context. The default 64 MiB import budget limits encoded bytes and
+native reconstruction checks, not total heap, candidate batches or tie replay.

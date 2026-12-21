@@ -22,6 +22,7 @@ from typing import (
     Iterator,
     List,
     Literal,
+    NoReturn,
     Optional,
     Self,
     Sequence,
@@ -544,6 +545,16 @@ class TagSnapshot:
     def publish(self, target: LanceDataset, metadata: Dict[str, str]) -> None: ...
     def close(self) -> None: ...
 
+class _CheckedIndexedBm25:
+    def __reduce__(self) -> NoReturn: ...
+    @property
+    def snapshot_identity(self) -> str: ...
+    @property
+    def segment_order(self) -> List[str]: ...
+    def search_indexed_segments(
+        self, segment_uuids: Sequence[str], *, segment_limit: int | None = None
+    ) -> pa.RecordBatch: ...
+
 class _Dataset:
     @property
     def uri(self) -> str: ...
@@ -593,6 +604,15 @@ class _Dataset:
         self, query: PyFullTextQuery, *, index_name: Optional[str] = None
     ) -> bytes: ...
     def index_statistics(self, index_name: str) -> str: ...
+    def checked_indexed_bm25(
+        self,
+        query: PyFullTextQuery,
+        *,
+        index_name: str,
+        statistics: bytes,
+        expected_snapshot_identity: str,
+        max_import_bytes: int,
+    ) -> _CheckedIndexedBm25: ...
     def index_scan_statistics(
         self,
         index_name: str,
