@@ -4009,37 +4009,6 @@ mod tests {
         );
     }
 
-    /// Storage rows 7, 9, 11 and 13: the old index no longer owns row 11, the
-    /// update reindexes row 9, and after a deferred compaction node 1 addresses
-    /// a dropped row. Each of those nodes keeps no row.
-    #[rstest::rstest]
-    #[case::stored_positions(None, vec![Some(7), None, None, Some(13)])]
-    #[case::dropped_rows(
-        Some(vec![Some(3), None, Some(0), Some(1), Some(2)]),
-        vec![Some(13), None, Some(7), None, None],
-    )]
-    fn test_old_graph_row_ids_drop_unowned_reindexed_and_dropped_rows(
-        #[case] node_positions: Option<Vec<Option<u32>>>,
-        #[case] expected: Vec<Option<u64>>,
-    ) {
-        let storage_row_ids = UInt64Array::from(vec![7, 9, 11, 13]);
-        let owned = BooleanArray::from(vec![true, true, false, true]);
-        let reassign_ids: RoaringTreemap = [9].into_iter().collect();
-        assert_eq!(
-            pipeline::old_graph_row_ids(
-                &storage_row_ids,
-                Some(&owned),
-                node_positions.as_deref(),
-                &reassign_ids,
-            ),
-            expected
-        );
-        assert_eq!(
-            pipeline::old_graph_row_ids(&storage_row_ids, None, None, &RoaringTreemap::new()),
-            vec![Some(7), Some(9), Some(11), Some(13)]
-        );
-    }
-
     /// A dataset of `clusters` (first id, rows, center) with an IVF_HNSW_FLAT
     /// index "idx" whose partitions are fixed at the cluster centers and whose
     /// target partition size is 500, so partitions split above 2000 rows and

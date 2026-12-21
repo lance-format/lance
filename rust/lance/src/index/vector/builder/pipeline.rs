@@ -1592,7 +1592,7 @@ pub(super) async fn load_partition_graphs<S: IvfSubIndex + 'static, Q: Quantizat
 /// the old index no longer `owned` must not claim the current copy's position.
 /// Nor may a row in `reassign_ids`: a reindexed multivector row can bring a
 /// different vector into this partition under the same row id.
-pub(super) fn old_graph_row_ids(
+fn old_graph_row_ids(
     storage_row_ids: &UInt64Array,
     owned: Option<&BooleanArray>,
     node_positions: Option<&[Option<u32>]>,
@@ -2246,6 +2246,37 @@ pub(in crate::index::vector) mod tests {
             .collect::<Vec<_>>();
         assert_eq!(actual, expected_ids);
         Ok(())
+    }
+
+    /// Storage rows 7, 9, 11 and 13: the old index no longer owns row 11, the
+    /// update reindexes row 9, and after a deferred compaction node 1 addresses
+    /// a dropped row. Each of those nodes keeps no row.
+    #[rstest::rstest]
+    #[case::stored_positions(None, vec![Some(7), None, None, Some(13)])]
+    #[case::dropped_rows(
+        Some(vec![Some(3), None, Some(0), Some(1), Some(2)]),
+        vec![Some(13), None, Some(7), None, None],
+    )]
+    fn test_old_graph_row_ids_drop_unowned_reindexed_and_dropped_rows(
+        #[case] node_positions: Option<Vec<Option<u32>>>,
+        #[case] expected: Vec<Option<u64>>,
+    ) {
+        let storage_row_ids = UInt64Array::from(vec![7, 9, 11, 13]);
+        let owned = BooleanArray::from(vec![true, true, false, true]);
+        let reassign_ids: RoaringTreemap = [9].into_iter().collect();
+        assert_eq!(
+            old_graph_row_ids(
+                &storage_row_ids,
+                Some(&owned),
+                node_positions.as_deref(),
+                &reassign_ids,
+            ),
+            expected
+        );
+        assert_eq!(
+            old_graph_row_ids(&storage_row_ids, None, None, &RoaringTreemap::new()),
+            vec![Some(7), Some(9), Some(11), Some(13)]
+        );
     }
 
     #[rstest::rstest]
