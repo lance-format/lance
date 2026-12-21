@@ -7741,7 +7741,7 @@ def write_dataset(
         if data_obj.num_rows > 1:
             partition_size = -(-data_obj.num_rows // n_jobs)
             partition_readers = [
-                data_obj.slice(offset, partition_size).to_reader()
+                _coerce_reader(data_obj.slice(offset, partition_size))
                 for offset in range(0, data_obj.num_rows, partition_size)
             ]
 
