@@ -28,7 +28,7 @@ use lance::dataset::mem_wal::{
     DatasetMemWalExt, LsmScanner, ShardSnapshot, ShardWriter, arrow_schema_with_field_ids,
     evaluate_sharding_spec,
 };
-use lance::dataset::scanner::DatasetRecordBatchStream;
+use lance::dataset::scanner::{ColumnOrdering, DatasetRecordBatchStream};
 use lance_index::mem_wal::{
     CompactedSsTable as LanceCompactedSsTable, ShardingField, ShardingSpec,
 };
@@ -46,7 +46,7 @@ use crate::reader::LanceReader;
 use crate::rt;
 use crate::scanner::PyFullTextQuery;
 use crate::schema::LanceSchema as PyLanceSchema;
-use crate::utils::parse_distance_type;
+use crate::utils::{PyLance, parse_distance_type};
 
 /// Evaluate a MemWAL sharding spec against one PyArrow RecordBatch.
 #[pyfunction(name = "_evaluate_sharding_spec", signature = (batch, spec, schema))]
@@ -800,6 +800,24 @@ impl PyLsmScanner {
         slf.inner = Some(
             scanner
                 .filter(&expr)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+        );
+        Ok(slf)
+    }
+
+    /// Set the lexicographic ordering of visible rows before pagination.
+    pub fn order_by(
+        mut slf: PyRefMut<'_, Self>,
+        orderings: Option<Vec<PyLance<ColumnOrdering>>>,
+    ) -> PyResult<PyRefMut<'_, Self>> {
+        let scanner = slf
+            .inner
+            .take()
+            .ok_or_else(|| PyRuntimeError::new_err("Scanner has already been consumed"))?;
+        let orderings = orderings.map(|keys| keys.into_iter().map(|key| key.0).collect());
+        slf.inner = Some(
+            scanner
+                .order_by(orderings)
                 .map_err(|e| PyValueError::new_err(e.to_string()))?,
         );
         Ok(slf)
