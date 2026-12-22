@@ -2585,24 +2585,8 @@ mod tests {
     }
 
     #[test]
-    fn test_quantize_residual_row_into_and_prepare_raw_query_from_slice() {
-        use arrow_array::types::UInt8Type;
-        use arrow_array::{RecordBatch, UInt8Array, UInt32Array};
-        use arrow_schema::{Field, Schema};
-        use lance_linalg::distance::{dot, l2};
-
+    fn test_raw_query_slice_and_row_quantization_reject_matrix_rotation() {
         use crate::vector::bq::ex_dot::blocked_ex_code_bytes;
-        use crate::vector::bq::storage::{
-            RABIT_BLOCKED_EX_CODE_COLUMN, RABIT_CODE_COLUMN, RabitDistCalculator, pack_codes,
-        };
-        use crate::vector::bq::transform::{
-            ADD_FACTORS_COLUMN, ERROR_FACTORS_COLUMN, EX_ADD_FACTORS_COLUMN,
-            EX_SCALE_FACTORS_COLUMN, RQTransformer, SCALE_FACTORS_COLUMN,
-        };
-        use crate::vector::storage::DistCalculator;
-        use crate::vector::transform::Transformer;
-        use crate::vector::{ApproxMode, CENTROID_DIST_COLUMN, PART_ID_COLUMN};
-
         // Matrix rotation must fail cleanly (no Float16/Float64 downcast panic).
         {
             let dim = 64usize;
@@ -2653,12 +2637,58 @@ mod tests {
                 assert!(matches!(err, Error::InvalidInput { .. }));
             }
         }
+    }
 
-        // End-to-end parity & distance consistency across metrics, widths, and dims
-        // (including dim=72 where dim % 8 == 0 and dim % 64 != 0).
+    // The grid search and event sweep can round in opposite directions on row 3
+    // even when both codes are near optimal for the rotated residual.
+    const OPPOSITE_ROUNDING_SIGNS: &[u8] = &[
+        241, 245, 243, 115, 209, 24, 102, 153, 202, 164, 111, 75, 234, 93, 237, 19, 72, 226, 94,
+        76, 85, 51, 98, 205, 71, 196, 45, 171, 191, 202, 155, 145,
+    ];
+
+    #[rstest]
+    #[case::parity(
+        &[64, 72, 128],
+        &[DistanceType::L2, DistanceType::Cosine, DistanceType::Dot],
+        &[1, 5, 7, 9],
+        None,
+    )]
+    #[case::opposite_rounding(&[64], &[DistanceType::L2], &[5], Some(OPPOSITE_ROUNDING_SIGNS))]
+    fn test_quantize_residual_row_into_and_prepare_raw_query_from_slice(
+        #[case] dims: &[usize],
+        #[case] metrics: &[DistanceType],
+        #[case] widths: &[u8],
+        #[case] rotation: Option<&[u8]>,
+    ) {
+        use arrow_array::types::UInt8Type;
+        use arrow_array::{RecordBatch, UInt8Array, UInt32Array};
+        use arrow_schema::{Field, Schema};
+        use lance_linalg::distance::{cosine_distance, dot, l2};
+
+        use crate::vector::bq::ex_dot::{blocked_ex_code_bytes, unpack_blocked_row};
+        use crate::vector::bq::storage::{
+            RABIT_BLOCKED_EX_CODE_COLUMN, RABIT_CODE_COLUMN, RabitDistCalculator, pack_codes,
+        };
+        use crate::vector::bq::transform::{
+            ADD_FACTORS_COLUMN, ERROR_FACTORS_COLUMN, EX_ADD_FACTORS_COLUMN,
+            EX_SCALE_FACTORS_COLUMN, RQTransformer, SCALE_FACTORS_COLUMN,
+        };
+        use crate::vector::storage::DistCalculator;
+        use crate::vector::transform::Transformer;
+        use crate::vector::{ApproxMode, CENTROID_DIST_COLUMN, PART_ID_COLUMN};
+        use rand::{RngCore, SeedableRng, rngs::StdRng};
+
         let num_rows = 12usize;
-        for dim in [64usize, 72, 128] {
-            for metric in [DistanceType::L2, DistanceType::Cosine, DistanceType::Dot] {
+        for &dim in dims {
+            let signs = rotation.map_or_else(
+                || {
+                    let mut signs = vec![0; fast_rotation_signs_len(dim)];
+                    StdRng::seed_from_u64(42).fill_bytes(&mut signs);
+                    signs
+                },
+                <[u8]>::to_vec,
+            );
+            for &metric in metrics {
                 let rq_metric = if metric == DistanceType::Cosine {
                     DistanceType::L2
                 } else {
@@ -2709,10 +2739,11 @@ mod tests {
                     })
                     .collect();
 
-                for num_bits in [1u8, 5, 7, 9] {
+                for &num_bits in widths {
                     let params = RQBuildParams::with_rotation_type(num_bits, RQRotationType::Fast);
-                    let quantizer =
+                    let mut quantizer =
                         RabitQuantizer::build(&residual_fsl, rq_metric, &params).unwrap();
+                    quantizer.metadata.fast_rotation_signs = Some(signs.clone());
                     let metadata = quantizer.metadata_ref();
                     let rotated_centroid = quantizer.rotate_fsl_to_f32(&centroid_fsl).unwrap();
 
@@ -2894,6 +2925,32 @@ mod tests {
                             factors.error,
                             batch_error[row]
                         );
+                        if rotation.is_some() {
+                            let range = row * ex_code_len..(row + 1) * ex_code_len;
+                            for (path, codes) in [
+                                ("row", &row_ex_codes[range.clone()]),
+                                ("batch", &batch_ex_codes.unwrap()[range]),
+                            ] {
+                                let mut values = Vec::new();
+                                unpack_blocked_row(codes, ex_bits, dim, &mut values);
+                                let midpoint = (1u32 << ex_bits) as f32 - 0.5;
+                                let centered: Vec<f32> = values
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, &value)| {
+                                        let sign =
+                                            (batch_codes[row * code_len + i / 8] >> (i % 8)) & 1;
+                                        f32::from((sign << ex_bits) | value) - midpoint
+                                    })
+                                    .collect();
+                                // A unit vector bounds the best achievable cosine by one.
+                                let objective = 1.0 - cosine_distance(&scratch.rotated, &centered);
+                                assert!(
+                                    objective >= 0.995,
+                                    "{path} row={row} objective={objective}"
+                                );
+                            }
+                        }
                         if num_bits > 1 {
                             assert!(factors.ex_add.is_finite());
                             assert!(factors.ex_scale.is_finite());
@@ -2968,9 +3025,14 @@ mod tests {
                                 (d_row - d_batch).abs() <= 1e-4 * scale,
                                 "1-bit dist mismatch dim={dim} metric={metric:?} row={row}: row={d_row} batch={d_batch}"
                             );
+                        } else if rotation.is_some() {
+                            for (path, estimate) in [("row", d_row), ("batch", d_batch)] {
+                                assert!(
+                                    (estimate - d_exact).abs() <= 0.05 * scale,
+                                    "{path} row={row} estimate={estimate} exact={d_exact}"
+                                );
+                            }
                         } else {
-                            // Fast grid ex-codes should closely match exact-sweep batch estimates
-                            // and accurately approximate ground truth.
                             assert!(
                                 (d_row - d_batch).abs() <= 0.05 * scale,
                                 "multi-bit row vs batch dist drift dim={dim} metric={metric:?} bits={num_bits} row={row}: row={d_row} batch={d_batch} exact={d_exact}"

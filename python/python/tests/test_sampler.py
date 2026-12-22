@@ -1166,6 +1166,19 @@ def test_torch_sampled_row_ids(
     ]
 
 
+@pytest.mark.parametrize("n", [3, 6])
+def test_sample_including_deleted_rows(tmp_path, n, preserve_numpy_state):
+    ds = lance.write_dataset(pa.table({"id": range(10)}), tmp_path, max_rows_per_file=5)
+    ds.delete("id < 4")
+    view = lance.dataset(
+        tmp_path,
+        default_scan_options={"include_deleted_rows": True, "with_row_id": True},
+    )
+    rows = pa.Table.from_batches(list(maybe_sample(view, n, "id")))
+    assert rows.num_rows == n
+    assert rows.column_names == ["id", "_rowid"]
+
+
 def test_filtered_sample_after_deleted_prefix(tmp_path, preserve_random_state):
     ds = lance.write_dataset(
         pa.table({"id": range(20), "value": [None] * 15 + list(range(15, 20))}),
@@ -1554,6 +1567,14 @@ def test_batch_shard_preserves_snapshot(tmp_path, legacy, computed):
         104,
         105,
     ]
+
+
+def test_sample_empty_projection(tmp_path, preserve_numpy_state):
+    lance.write_dataset(pa.table({"id": range(10)}), tmp_path)
+    view = lance.dataset(tmp_path, default_scan_options={"limit": 5})
+    batches = list(maybe_sample(view, 3, [], batch_size=2))
+    assert sum(map(len, batches)) == 3
+    assert all(batch.num_columns == 0 and len(batch) <= 2 for batch in batches)
 
 
 @pytest.mark.parametrize("max_takes", [1, 100])

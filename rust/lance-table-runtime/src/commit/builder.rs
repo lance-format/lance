@@ -35,8 +35,8 @@ use super::transaction::{
     ensure_prepared_on_published,
 };
 use super::{
-    CommitArtifacts, CommitHooks, CommitIndexHook, CommitLifecycleHook, CommitTransactionOptions,
-    ManifestPublication, ReclaimOnLoss, commit_transaction,
+    CommitArtifacts, CommitHooks, CommitIndexHook, CommitLifecycleHook, CommitStats,
+    CommitTransactionOptions, ManifestPublication, ReclaimOnLoss, commit_transaction_with_stats,
 };
 
 /// The table snapshot or URI to commit to.
@@ -783,6 +783,15 @@ impl<'a> CommitBuilder<'a> {
         self.execute_with_lifecycle(transaction, None).await
     }
 
+    /// [`Self::execute`], also returning what the conflict resolver counted for
+    /// this commit.
+    pub async fn execute_with_stats(
+        self,
+        transaction: Transaction,
+    ) -> Result<(Table, CommitStats)> {
+        self.execute_commit(transaction, None, None, None).await
+    }
+
     #[doc(hidden)]
     pub async fn execute_with_lifecycle(
         self,
@@ -790,6 +799,18 @@ impl<'a> CommitBuilder<'a> {
         lifecycle: Option<&dyn CommitLifecycleHook>,
     ) -> Result<Table> {
         self.execute_with_publication(transaction, lifecycle, None)
+            .await
+    }
+
+    /// [`Self::execute_with_lifecycle`], also returning what the conflict
+    /// resolver counted for this commit.
+    #[doc(hidden)]
+    pub async fn execute_with_lifecycle_and_stats(
+        self,
+        transaction: Transaction,
+        lifecycle: Option<&dyn CommitLifecycleHook>,
+    ) -> Result<(Table, CommitStats)> {
+        self.execute_commit(transaction, lifecycle, None, None)
             .await
     }
 
@@ -803,6 +824,7 @@ impl<'a> CommitBuilder<'a> {
     ) -> Result<Table> {
         self.execute_commit(transaction, Some(lifecycle), None, Some(source))
             .await
+            .map(|(table, _)| table)
     }
 
     pub(crate) async fn execute_with_publication(
@@ -813,6 +835,7 @@ impl<'a> CommitBuilder<'a> {
     ) -> Result<Table> {
         self.execute_commit(transaction, lifecycle, publication, None)
             .await
+            .map(|(table, _)| table)
     }
 
     async fn execute_commit(
@@ -821,7 +844,7 @@ impl<'a> CommitBuilder<'a> {
         lifecycle: Option<&dyn CommitLifecycleHook>,
         mut publication: Option<&mut ManifestPublication>,
         source_table: Option<&Table>,
-    ) -> Result<Table> {
+    ) -> Result<(Table, CommitStats)> {
         let timeout = self.timeout;
         if let Some(t) = timeout
             && t.is_zero()
@@ -892,7 +915,7 @@ impl<'a> CommitBuilder<'a> {
         lifecycle: Option<&dyn CommitLifecycleHook>,
         publication: &mut ManifestPublication,
         source_table: Option<&Table>,
-    ) -> Result<Table> {
+    ) -> Result<(Table, CommitStats)> {
         // Keyed idempotent appends may replay files already published by an
         // earlier attempt, so `NotPublished` on this call never proves those
         // files are unreferenced.
@@ -937,7 +960,7 @@ impl<'a> CommitBuilder<'a> {
         publication: &mut ManifestPublication,
         source_table: Option<&Table>,
         resolved_target: &mut Option<(Arc<ObjectStore>, Path)>,
-    ) -> Result<Table> {
+    ) -> Result<(Table, CommitStats)> {
         if matches!(transaction.operation, Operation::CompositeOperation(_))
             && !self.allow_composite_operations
         {
@@ -1212,6 +1235,7 @@ impl<'a> CommitBuilder<'a> {
             manifest_config
         };
 
+        let mut commit_stats = CommitStats::default();
         let (manifest, manifest_location) = if let Some(dataset) = dest.table() {
             if self.detached {
                 if matches!(manifest_naming_scheme, ManifestNamingScheme::V1) {
@@ -1255,7 +1279,7 @@ impl<'a> CommitBuilder<'a> {
                 if let Some(version) = self.expected_latest_version {
                     options = options.with_expected_latest_version(version);
                 }
-                commit_transaction(
+                let (manifest, location, stats) = commit_transaction_with_stats(
                     dataset,
                     object_store.as_ref(),
                     commit_handler.as_ref(),
@@ -1263,7 +1287,9 @@ impl<'a> CommitBuilder<'a> {
                     options,
                     hooks,
                 )
-                .await?
+                .await?;
+                commit_stats = stats;
+                (manifest, location)
             }
         } else if self.detached {
             // I think we may eventually want this, and we can probably handle it, but leaving a TODO for now
@@ -1313,7 +1339,7 @@ impl<'a> CommitBuilder<'a> {
                 if !Arc::ptr_eq(&committed.state.session, &session) {
                     committed.state.set_session(session);
                 }
-                Ok(committed)
+                Ok((committed, commit_stats))
             }
             CommitDestination::Uri(uri) => {
                 let refs = Refs::new(
@@ -1349,7 +1375,10 @@ impl<'a> CommitBuilder<'a> {
                     self.store_params.clone(),
                     self.base_store_params.clone(),
                 );
-                Ok(Table::from_parts(table_state, Arc::new(manifest), refs))
+                Ok((
+                    Table::from_parts(table_state, Arc::new(manifest), refs),
+                    commit_stats,
+                ))
             }
         }
     }

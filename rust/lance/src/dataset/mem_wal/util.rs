@@ -182,6 +182,30 @@ pub fn shard_manifest_path(base_path: &Path, dir_id: &str, shard_id: &Uuid) -> P
     shard_base_path(base_path, dir_id, shard_id).join("manifest")
 }
 
+/// Registered `base_paths` ID used by MemWAL SSTables for the base table's
+/// managed Blob v2 root (`{base_uri}`).
+///
+/// Managed Blob v2 payloads written by MemWAL live directly under
+/// `{base_path}/_blobs/` so SSTable→base compaction can adopt them without
+/// copying payload bytes and standard `cleanup_old_versions` GC owns their
+/// lifecycle. Distinct from `PRIMARY_BASE_ID` (0), which identifies the
+/// SSTable's own root.
+pub const MEM_WAL_BLOB_BASE_ID: u32 = 1;
+
+/// Base table URI suitable for registering as a MemWAL SSTable's
+/// [`MEM_WAL_BLOB_BASE_ID`] base path.
+///
+/// Strips any query string (e.g. external manifest parameters) and trailing
+/// slashes from `base_uri`.
+pub(crate) fn base_blobs_uri(base_uri: &str) -> String {
+    base_uri
+        .split('?')
+        .next()
+        .unwrap_or(base_uri)
+        .trim_end_matches('/')
+        .to_string()
+}
+
 /// Path to an SSTable directory.
 ///
 /// Returns: `{base_path}/{mem_wal_dir}/{shard_id}/{random_hash}_gen_{generation}/`
@@ -330,6 +354,15 @@ mod tests {
         assert_eq!(
             sstable_path(&base_path, "", &shard_id, "a1b2c3d4", 5).as_ref(),
             "my/dataset/_mem_wal/550e8400-e29b-41d4-a716-446655440000/a1b2c3d4_gen_5"
+        );
+
+        assert_eq!(
+            base_blobs_uri("s3://bucket/my/dataset/"),
+            "s3://bucket/my/dataset"
+        );
+        assert_eq!(
+            base_blobs_uri("s3+ddb://bucket/my/dataset/?ddbTableName=meta"),
+            "s3+ddb://bucket/my/dataset"
         );
 
         // Test with empty base path

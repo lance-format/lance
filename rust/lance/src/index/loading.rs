@@ -18,7 +18,7 @@ use std::time::Instant;
 use arrow_schema::{DataType, Field as ArrowField, Fields};
 use datafusion::common::tree_node::TreeNode;
 use datafusion::logical_expr::Expr;
-use lance_core::cache::{CacheKey, CacheKeySchema, InternalCacheKey, KeyBuilder};
+use lance_core::cache::{CacheKey, CacheKeySchema, InternalCacheKey, KeyBuilder, LanceCache};
 use lance_core::datatypes::{Field, Schema as LanceSchema};
 use lance_core::utils::tracing::{
     IO_TYPE_OPEN_FRAG_REUSE, IO_TYPE_OPEN_MEM_WAL, IO_TYPE_OPEN_VECTOR, TRACE_IO_EVENTS,
@@ -39,7 +39,7 @@ use lance_index::vector::hnsw::HNSW;
 use lance_index::vector::pq::ProductQuantizer;
 use lance_index::vector::quantizer::Quantization;
 use lance_index::vector::sq::ScalarQuantizer;
-use lance_index::vector::storage::ResidentColumns;
+use lance_index::vector::storage::{ResidentColumns, ResidentColumnsSetting};
 use lance_index::vector::v3::subindex::IvfSubIndex;
 use lance_index::{
     INDEX_AUXILIARY_FILE_NAME, INDEX_FILE_NAME, INDEX_METADATA_SCHEMA_KEY, Index,
@@ -290,7 +290,7 @@ pub(crate) struct LegacyVectorIndexCacheKey<'a> {
 }
 
 impl<'a> LegacyVectorIndexCacheKey<'a> {
-    fn new(uuid: &'a Uuid, fri_uuid: Option<&'a Uuid>) -> Self {
+    pub(crate) fn new(uuid: &'a Uuid, fri_uuid: Option<&'a Uuid>) -> Self {
         Self { uuid, fri_uuid }
     }
 }
@@ -371,7 +371,7 @@ impl CacheKey for IvfIndexStateCacheKey<'_> {
 /// Wrapper that stores a live VectorIndex in the cache.
 /// Used for v0.1/v0.2 indices that don't support serializable caching.
 #[derive(Debug, lance_core::deepsize::DeepSizeOf)]
-pub(crate) struct CachedLegacyVectorIndex(Arc<dyn VectorIndex>);
+pub(crate) struct CachedLegacyVectorIndex(pub(crate) Arc<dyn VectorIndex>);
 
 #[derive(Debug, Clone)]
 pub(crate) struct FragReuseIndexCacheKey<'a> {
@@ -1451,18 +1451,7 @@ impl Dataset {
             .await?
             .ok_or_else(|| Error::index(format!("Index with id {} does not exist", uuid)))?;
 
-        // Declared type first, and the legacy file name only for segments that
-        // predate details: an index awaiting training declares itself a vector
-        // index and has no file, so a file-based answer would send it to the
-        // scalar reader.
-        let is_vector_index = if index_meta.index_details.is_some() {
-            segment_has_vector_details(&index_meta)
-        } else if let Some(files) = &index_meta.files {
-            files.iter().any(|f| f.path == INDEX_FILE_NAME)
-        } else {
-            self.legacy_index_has_file(&index_meta, &[INDEX_FILE_NAME])
-                .await?
-        };
+        let is_vector_index = self.is_vector_index_segment(&index_meta).await?;
 
         if is_vector_index {
             let index = self
@@ -1474,6 +1463,23 @@ impl Dataset {
                 .open_scalar_index_with_purpose(column, uuid, metrics, purpose)
                 .await?;
             Ok(index.as_index())
+        }
+    }
+
+    /// Determine whether an index segment is a vector index.
+    ///
+    /// Declared type first, and the legacy file name only for segments that
+    /// predate details: an index awaiting training declares itself a vector
+    /// index and has no file, so a file-based answer would send it to the
+    /// scalar reader.
+    pub(super) async fn is_vector_index_segment(&self, index_meta: &IndexMetadata) -> Result<bool> {
+        if index_meta.index_details.is_some() {
+            Ok(segment_has_vector_details(index_meta))
+        } else if let Some(files) = &index_meta.files {
+            Ok(files.iter().any(|f| f.path == INDEX_FILE_NAME))
+        } else {
+            self.legacy_index_has_file(index_meta, &[INDEX_FILE_NAME])
+                .await
         }
     }
 
@@ -1537,6 +1543,28 @@ impl Dataset {
     ) -> Result<Arc<dyn VectorIndex>> {
         self.open_vector_index_from_metadata_with_plan(column, index_meta, None, purpose, metrics)
             .await
+    }
+
+    pub(crate) async fn open_vector_index_from_metadata_with_purpose_and_schedulers(
+        &self,
+        column: &str,
+        index_meta: &IndexMetadata,
+        metrics: &dyn MetricsCollector,
+        purpose: frag_reuse::OpenPurpose,
+        shared_schedulers: Option<&VectorOpenSchedulers>,
+    ) -> Result<Arc<dyn VectorIndex>> {
+        self.open_vector_index_from_metadata_with_plan_inner(
+            column,
+            index_meta,
+            None,
+            purpose,
+            metrics,
+            false,
+            shared_schedulers,
+            false,
+            None,
+        )
+        .await
     }
 
     /// Query-path open that reuses a live reconstructed `Arc<dyn VectorIndex>`
@@ -1728,8 +1756,165 @@ impl Dataset {
             shared_schedulers,
             compatibility_mode,
             fri_session,
+            true,
+            false,
         ))
         .await
+    }
+
+    /// Open a vector index segment for background compaction/remap without
+    /// admitting state, partitions, resident columns, or live handles into
+    /// foreground caches, and without reading/promoting disk-backed cache tiers.
+    /// Already RAM-resident `IvfIndexState` entries are still reused cleanly.
+    pub(crate) async fn open_vector_index_without_cache_admission(
+        &self,
+        column: &str,
+        index_meta: &IndexMetadata,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<Arc<dyn VectorIndex>> {
+        if !index_meta.local_fragment_aliases.is_empty() {
+            return Err(Error::not_supported(format!(
+                "Vector segment {} stores provisional fragment ids",
+                index_meta.uuid
+            )));
+        }
+        let live_key = OpenedVectorIndexKey {
+            uuid: index_meta.uuid,
+            base_id: index_meta.base_id,
+        };
+        Box::pin(self.open_vector_index_from_metadata_slow(
+            column,
+            index_meta,
+            None,
+            frag_reuse::OpenPurpose::Query,
+            metrics,
+            false,
+            live_key,
+            None,
+            false,
+            None,
+            false,
+            false,
+        ))
+        .await
+    }
+
+    /// Open a single vector index segment strictly for maintenance inspection
+    /// (Tier-2 fallback). Bypasses and never promotes or admits into
+    /// `Session.index_cache` or `metadata_cache`, disables IVF_RQ resident
+    /// column loading, and eagerly validates quantizer metadata at open time.
+    pub(crate) async fn open_vector_index_from_metadata_for_inspection(
+        &self,
+        column: &str,
+        index_meta: &IndexMetadata,
+        staged: Option<&frag_reuse::SegmentRemappingPlan>,
+        purpose: frag_reuse::OpenPurpose,
+    ) -> Result<Arc<dyn VectorIndex>> {
+        if !index_meta.local_fragment_aliases.is_empty() {
+            return Err(Error::not_supported(format!(
+                "Vector segment {} stores provisional fragment ids",
+                index_meta.uuid
+            )));
+        }
+        let live_key = OpenedVectorIndexKey {
+            uuid: index_meta.uuid,
+            base_id: index_meta.base_id,
+        };
+        Box::pin(self.open_vector_index_from_metadata_slow(
+            column,
+            index_meta,
+            staged,
+            purpose,
+            &NoOpMetricsCollector,
+            false,
+            live_key,
+            None,
+            false,
+            None,
+            false,
+            true,
+        ))
+        .await
+    }
+
+    /// Load all maintenance-visible segment metadatas for a logical vector
+    /// index in manifest order, validating non-emptiness and column ownership.
+    ///
+    /// Callers that preserve exact `open_logical_vector_index_for_maintenance`
+    /// error precedence should run physical openability checks on every segment
+    /// before calling `vector::vector_segments_are_address_domain(metadatas.iter())`.
+    pub(crate) async fn load_logical_vector_segment_metadatas_for_maintenance(
+        &self,
+        column: &str,
+        name: &str,
+    ) -> Result<Vec<IndexMetadata>> {
+        // Every segment of the name the manifest registers, each with the
+        // metadata its open sees: the listed one (derived coverage) for a
+        // listed segment, the stored one for a segment the reader excludes.
+        let registered: Vec<Uuid> = load_all_indices(self)
+            .await?
+            .iter()
+            .filter(|metadata| {
+                metadata.name == name && !is_system_index(metadata) && index_is_usable(metadata)
+            })
+            .map(|metadata| metadata.uuid)
+            .collect();
+        let mut metadatas = Vec::with_capacity(registered.len());
+        for uuid in registered {
+            if let Some(metadata) = self
+                .load_index_with_purpose(&uuid, frag_reuse::OpenPurpose::Maintenance)
+                .await?
+            {
+                metadatas.push(metadata);
+            }
+        }
+        if metadatas.is_empty() {
+            return Err(Error::index_not_found(format!("name={name}")));
+        }
+        let field_id = self.schema().field_id(column)?;
+        if let Some(invalid_metadata) = metadatas
+            .iter()
+            .find(|metadata| metadata.fields.first() != Some(&field_id))
+        {
+            return Err(Error::invalid_input(format!(
+                "Logical vector index '{}' contains segment {} that does not belong to column '{}'",
+                name, invalid_metadata.uuid, column
+            )));
+        }
+        Ok(metadatas)
+    }
+
+    /// Probe compact physical descriptors for every maintenance-visible segment
+    /// of a logical vector index in manifest order, then validate the group's
+    /// row-identity domain, preserving `open_logical_vector_index_for_maintenance`
+    /// error ordering without retaining O(N) live `VectorIndex` handles.
+    pub(crate) async fn probe_logical_vector_descriptors_for_maintenance(
+        &self,
+        column: &str,
+        name: &str,
+    ) -> Result<
+        Vec<(
+            IndexMetadata,
+            vector::ivf::descriptor::PhysicalVectorSegmentDescriptor,
+        )>,
+    > {
+        let metadatas = self
+            .load_logical_vector_segment_metadatas_for_maintenance(column, name)
+            .await?;
+        let mut pairs = Vec::with_capacity(metadatas.len());
+        for metadata in metadatas {
+            let descriptor = vector::ivf::descriptor::probe_vector_segment_descriptor(
+                self,
+                column,
+                &metadata,
+                None,
+                frag_reuse::OpenPurpose::Maintenance,
+            )
+            .await?;
+            pairs.push((metadata, descriptor));
+        }
+        vector::vector_segments_are_address_domain(pairs.iter().map(|(metadata, _)| metadata))?;
+        Ok(pairs)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1745,6 +1930,8 @@ impl Dataset {
         shared_schedulers: Option<&VectorOpenSchedulers>,
         compatibility_mode: bool,
         fri_session: Option<&frag_reuse::CompatibilityFriSession>,
+        admit_to_cache: bool,
+        inspection_only: bool,
     ) -> Result<Arc<dyn VectorIndex>> {
         let uuid = &index_meta.uuid;
         let object_store = self.object_store_for_index(index_meta).await?;
@@ -1760,7 +1947,7 @@ impl Dataset {
         let file_cache = self.session.index_cache.with_key_prefix("ivf-file");
         let aux_key = aux_file_key(&object_store, &index_dir, uuid);
         let resident_columns_probe = ResidentColumns::shared(&aux_key);
-        let resident_columns_handle = Some(resident_columns_probe.clone());
+        let resident_columns_handle = admit_to_cache.then(|| resident_columns_probe.clone());
         let file_cache_for_live = file_cache.clone();
         // What the session declares about the index, for whichever IVF open
         // or reconstruction below runs, and where a reconstruction adds the
@@ -1773,17 +1960,21 @@ impl Dataset {
         let open_context = IvfOpenContext {
             rabit_scan_factory: self.session.rabit_scan_factory.clone(),
             origin_latency_hint: self.session.index_origin_latency(),
-            resident_columns: self.session.index_resident_columns(),
+            resident_columns: if admit_to_cache {
+                self.session.index_resident_columns()
+            } else {
+                ResidentColumnsSetting::Off
+            },
             request_planner: self.session.ivf_request_planner().cloned(),
-            file_cache: Some(file_cache),
-            file_owner: index_meta.base_id.is_none().then_some(owner),
+            file_cache: admit_to_cache.then_some(file_cache),
+            file_owner: (admit_to_cache && index_meta.base_id.is_none()).then_some(owner),
             resident_columns_handle,
             io_stats: metrics.io_stats(),
-            disable_resident_columns: compatibility_mode,
-            validate_quantizer_at_open: compatibility_mode,
+            disable_resident_columns: compatibility_mode || !admit_to_cache,
+            validate_quantizer_at_open: compatibility_mode || inspection_only,
         };
-        let no_meta_cache = lance_core::cache::LanceCache::no_cache();
-        let file_metadata_cache = if compatibility_mode {
+        let no_meta_cache = LanceCache::no_cache();
+        let file_metadata_cache = if compatibility_mode || !admit_to_cache {
             &no_meta_cache
         } else {
             self.table_state.metadata_cache.as_ref()
@@ -1791,17 +1982,29 @@ impl Dataset {
         // Snapshot listings and remapping metadata can be read when warming a
         // segment, but charging each new snapshot would accumulate entries that
         // cannot be reclaimed with the retired segment.
-        let resolved = self
-            .index_cache
-            .without_admission_during_prewarm(frag_reuse::open_row_id_remapping_with_session(
-                self,
-                index_meta,
-                staged,
-                purpose,
-                metrics,
-                fri_session,
-            ))
-            .await?;
+        let resolved = if admit_to_cache {
+            self.index_cache
+                .without_admission_during_prewarm(frag_reuse::open_row_id_remapping_with_session(
+                    self,
+                    index_meta,
+                    staged,
+                    purpose,
+                    metrics,
+                    fri_session,
+                ))
+                .await?
+        } else {
+            self.index_cache
+                .without_admission(frag_reuse::open_row_id_remapping_with_session(
+                    self,
+                    index_meta,
+                    staged,
+                    purpose,
+                    metrics,
+                    fri_session,
+                ))
+                .await?
+        };
         // Portable file state is independent of this mapping. Legacy live
         // indices and decoded partitions still use the resolved translation
         // identity, including the current v0 history or tagged fingerprint.
@@ -1816,14 +2019,25 @@ impl Dataset {
             index_file.as_ref(),
         ));
         let cache_key = LegacyVectorIndexCacheKey::new(uuid, frag_reuse_uuid.as_ref());
-        let cached_state = state_cache.get_with_key(&state_key).await;
-        let ticket = if cached_state.is_none() {
-            if let Some(cached) = self.index_cache.get_with_key(&cache_key).await {
+        let cached_state = if inspection_only {
+            None
+        } else if admit_to_cache {
+            state_cache.get_with_key(&state_key).await
+        } else {
+            state_cache.get_resident_with_key(&state_key).await
+        };
+        let ticket = if !inspection_only && cached_state.is_none() {
+            let legacy_hit = if admit_to_cache {
+                self.index_cache.get_with_key(&cache_key).await
+            } else {
+                self.index_cache.get_resident_with_key(&cache_key).await
+            };
+            if let Some(cached) = legacy_hit {
                 return Ok(cached.0.clone());
             }
             // A legacy and a current IVF index can declare the same index type.
             // Coordinate the miss before reading the file to discover its format.
-            if can_reuse_live {
+            if can_reuse_live && admit_to_cache {
                 state_key
                     .precomputed_key(state_cache.namespace())
                     .map(|key| self.session.vector_index_opens.ticket(key))
@@ -1852,15 +2066,19 @@ impl Dataset {
                 });
                 (entry, is_admitted)
             }
-            None => (cached_state, true),
+            None => (cached_state, admit_to_cache),
         };
         if let Some(entry) = cached_state {
             drop(opening);
             drop(ticket);
             log::debug!("Found IvfIndexState in cache uuid: {}", uuid);
-            let partition_cache = query_cache
-                .for_index(uuid, frag_reuse_uuid.as_ref())
-                .with_index_owner(owner);
+            let partition_cache = if admit_to_cache {
+                query_cache
+                    .for_index(uuid, frag_reuse_uuid.as_ref())
+                    .with_index_owner(owner)
+            } else {
+                LanceCache::no_cache()
+            };
             let index = entry
                 .state
                 .reconstruct(
@@ -1871,7 +2089,7 @@ impl Dataset {
                     open_context,
                 )
                 .await?;
-            if can_reuse_live {
+            if can_reuse_live && admit_to_cache {
                 self.record_live_vector_index(
                     live_key,
                     &index,
@@ -1899,16 +2117,21 @@ impl Dataset {
         // Namespace the index cache by the UUID of the index. v2+ partition
         // entries are store-free and remain reusable across object-store
         // generations alongside their serializable state.
-        let index_cache = query_cache
-            .for_index(uuid, frag_reuse_uuid.as_ref())
-            .with_index_owner(owner);
+        let index_cache = if admit_to_cache {
+            query_cache
+                .for_index(uuid, frag_reuse_uuid.as_ref())
+                .with_index_owner(owner)
+        } else {
+            LanceCache::no_cache()
+        };
 
         // Extract the cacheable state before type-erasing to Arc<dyn VectorIndex>.
         fn wrap_ivf<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
             ivf: IVFIndex<S, Q>,
+            admit_to_cache: bool,
         ) -> (Arc<dyn VectorIndex>, Option<IvfStateEntryBox>) {
-            let entry = ivf.to_state_entry();
-            (Arc::new(ivf), Some(entry))
+            let entry = admit_to_cache.then(|| ivf.to_state_entry());
+            (Arc::new(ivf), entry)
         }
 
         const INDEX_FULL_READ_MAX_BYTES: u64 = 16 * 1024 * 1024;
@@ -1990,7 +2213,6 @@ impl Dataset {
             let cached_size = known_size
                 .map(CachedFileSize::new)
                 .unwrap_or_else(CachedFileSize::unknown);
-            let metadata_cache = file_metadata_cache;
             async move {
                 let mut file_scheduler = scheduler.open_file(&aux_file, &cached_size).await?;
                 if let Some(bytes) = read_size {
@@ -2000,7 +2222,7 @@ impl Dataset {
                     file_scheduler,
                     None,
                     Default::default(),
-                    metadata_cache,
+                    file_metadata_cache,
                     FileReaderOptions::default(),
                 )
                 .await
@@ -2102,20 +2324,24 @@ impl Dataset {
                     drop(aux_res);
                     // Only legacy vector file readers consume the V1 handle. A tagged
                     // history is handled by the shared remapper above, including identity.
-                    let frag_reuse_index = self
-                        .index_cache
-                        .without_admission_during_prewarm(async {
-                            let has_tagged_history =
-                                load_all_indices(self).await?.iter().any(|index| {
-                                    index.name == FRAG_REUSE_INDEX_NAME && index.index_version != 0
-                                });
-                            if has_tagged_history {
-                                Ok(None)
-                            } else {
-                                self.open_frag_reuse_index(metrics).await
-                            }
-                        })
-                        .await?;
+                    let open_v1_fri = async {
+                        let has_tagged_history =
+                            load_all_indices(self).await?.iter().any(|index| {
+                                index.name == FRAG_REUSE_INDEX_NAME && index.index_version != 0
+                            });
+                        if has_tagged_history {
+                            Ok(None)
+                        } else {
+                            self.open_frag_reuse_index(metrics).await
+                        }
+                    };
+                    let frag_reuse_index = if admit_to_cache {
+                        self.index_cache
+                            .without_admission_during_prewarm(open_v1_fri)
+                            .await?
+                    } else {
+                        self.index_cache.without_admission(open_v1_fri).await?
+                    };
 
                     // Legacy vector indexes are cached whole and can outlive the files they
                     // were opened from: cleanup unlinks old index files while the cache still
@@ -2164,8 +2390,8 @@ impl Dataset {
 
                         (0, 2) => {
                             info!(target: TRACE_IO_EVENTS, index_uuid=%uuid, r#type=IO_TYPE_OPEN_VECTOR, prepare_us=i64::try_from(prepare_start.elapsed().as_micros()).unwrap_or(i64::MAX), version="0.2", index_type="IVF_PQ");
-                            let v1_meta_cache = if compatibility_mode {
-                                lance_core::cache::LanceCache::no_cache()
+                            let v1_meta_cache = if compatibility_mode || !admit_to_cache {
+                                LanceCache::no_cache()
                             } else {
                                 self.table_state
                                     .metadata_cache
@@ -2238,7 +2464,7 @@ impl Dataset {
                                         open_context,
                                     )
                                     .await?;
-                                Ok(wrap_ivf(ivf))
+                                Ok(wrap_ivf(ivf, admit_to_cache))
                             }
                             DataType::UInt8 => {
                                 let ivf =
@@ -2255,7 +2481,7 @@ impl Dataset {
                                         open_context,
                                     )
                                     .await?;
-                                Ok(wrap_ivf(ivf))
+                                Ok(wrap_ivf(ivf, admit_to_cache))
                             }
                             _ => Err(Error::index(format!(
                                 "the field type {} is not supported for FLAT index",
@@ -2278,7 +2504,7 @@ impl Dataset {
                                     open_context,
                                 )
                                 .await?;
-                            Ok(wrap_ivf(ivf))
+                            Ok(wrap_ivf(ivf, admit_to_cache))
                         }
 
                         "IVF_SQ" => {
@@ -2295,7 +2521,7 @@ impl Dataset {
                                 open_context,
                             )
                             .await?;
-                            Ok(wrap_ivf(ivf))
+                            Ok(wrap_ivf(ivf, admit_to_cache))
                         }
 
                         "IVF_RQ" => {
@@ -2312,7 +2538,7 @@ impl Dataset {
                                 open_context,
                             )
                             .await?;
-                            Ok(wrap_ivf(ivf))
+                            Ok(wrap_ivf(ivf, admit_to_cache))
                         }
 
                         "IVF_HNSW_FLAT" => match element_type {
@@ -2330,7 +2556,7 @@ impl Dataset {
                                     open_context,
                                 )
                                 .await?;
-                                Ok(wrap_ivf(ivf))
+                                Ok(wrap_ivf(ivf, admit_to_cache))
                             }
                             _ => {
                                 let ivf = IVFIndex::<HNSW, FlatQuantizer>::try_new_with_readers(
@@ -2346,7 +2572,7 @@ impl Dataset {
                                     open_context,
                                 )
                                 .await?;
-                                Ok(wrap_ivf(ivf))
+                                Ok(wrap_ivf(ivf, admit_to_cache))
                             }
                         },
 
@@ -2364,7 +2590,7 @@ impl Dataset {
                                 open_context,
                             )
                             .await?;
-                            Ok(wrap_ivf(ivf))
+                            Ok(wrap_ivf(ivf, admit_to_cache))
                         }
 
                         "IVF_HNSW_SQ" => {
@@ -2381,7 +2607,7 @@ impl Dataset {
                                 open_context,
                             )
                             .await?;
-                            Ok(wrap_ivf(ivf))
+                            Ok(wrap_ivf(ivf, admit_to_cache))
                         }
 
                         "IVF_HNSW_PQ" => {
@@ -2398,7 +2624,7 @@ impl Dataset {
                                 open_context,
                             )
                             .await?;
-                            Ok(wrap_ivf(ivf))
+                            Ok(wrap_ivf(ivf, admit_to_cache))
                         }
 
                         _ => Err(Error::index(format!(
@@ -2409,6 +2635,9 @@ impl Dataset {
                 }
             };
         let (index, ivf_entry) = result?;
+        if inspection_only {
+            return Ok(index);
+        }
         metrics.record_index_load();
         // Attribute the one-time index-open I/O (file footers, IVF centroids,
         // quantization metadata) to this query's metrics.  This runs only on a
@@ -2419,6 +2648,9 @@ impl Dataset {
             && let Some(open_stats) = index.open_io_stats()
         {
             io_stats.add_scan_stats(&open_stats);
+        }
+        if !admit_to_cache {
+            return Ok(index);
         }
         if let Some(ivf_entry) = ivf_entry {
             let entry_arc = Arc::new(ivf_entry);
@@ -2697,39 +2929,9 @@ impl DatasetIndexInternalExt for Dataset {
         column: &str,
         name: &str,
     ) -> Result<LogicalVectorIndex> {
-        // Every segment of the name the manifest registers, each with the
-        // metadata its open sees: the listed one (derived coverage) for a
-        // listed segment, the stored one for a segment the reader excludes.
-        let registered: Vec<Uuid> = load_all_indices(self)
-            .await?
-            .iter()
-            .filter(|metadata| {
-                metadata.name == name && !is_system_index(metadata) && index_is_usable(metadata)
-            })
-            .map(|metadata| metadata.uuid)
-            .collect();
-        let mut metadatas = Vec::with_capacity(registered.len());
-        for uuid in registered {
-            if let Some(metadata) = self
-                .load_index_with_purpose(&uuid, frag_reuse::OpenPurpose::Maintenance)
-                .await?
-            {
-                metadatas.push(metadata);
-            }
-        }
-        if metadatas.is_empty() {
-            return Err(Error::index_not_found(format!("name={name}")));
-        }
-        let field_id = self.schema().field_id(column)?;
-        if let Some(invalid_metadata) = metadatas
-            .iter()
-            .find(|metadata| metadata.fields.first() != Some(&field_id))
-        {
-            return Err(Error::invalid_input(format!(
-                "Logical vector index '{}' contains segment {} that does not belong to column '{}'",
-                name, invalid_metadata.uuid, column
-            )));
-        }
+        let metadatas = self
+            .load_logical_vector_segment_metadatas_for_maintenance(column, name)
+            .await?;
         let mut segments = Vec::with_capacity(metadatas.len());
         for metadata in metadatas {
             let index = self
