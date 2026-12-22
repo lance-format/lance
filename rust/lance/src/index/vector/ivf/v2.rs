@@ -1292,6 +1292,19 @@ pub(crate) trait IvfStateEntry: DeepSizeOf + Send + Sync + 'static {
     /// post-remap merging (HNSW, FlatBin, PQ, RQ).
     fn compaction_model_snapshot(&self) -> Option<super::CompactionModelSnapshot>;
 
+    fn sub_index_type(&self) -> SubIndexType;
+    fn quantization_type(&self) -> QuantizationType;
+    fn distance_type(&self) -> DistanceType;
+    fn index_file_size(&self) -> u64;
+    fn aux_file_size(&self) -> u64;
+    fn ivf(&self) -> &IvfModel;
+    fn aux_ivf(&self) -> &IvfModel;
+    fn sub_index_metadata(&self) -> &[String];
+    fn quantizer_from_state(&self) -> Result<Quantizer>;
+    fn raw_rabit_metadata(
+        &self,
+    ) -> Option<lance_index::vector::bq::storage::RabitQuantizationMetadata>;
+
     /// Whether the state carries a prebuilt quantizer for its reconstructions.
     #[cfg(test)]
     fn has_quantizer(&self) -> bool;
@@ -1526,6 +1539,53 @@ impl CacheCodecImpl for IvfStateEntryBox {
 }
 
 impl<Q: Quantization + 'static> IvfStateEntry for IvfIndexState<Q> {
+    fn sub_index_type(&self) -> SubIndexType {
+        self.sub_index_type
+    }
+
+    fn quantization_type(&self) -> QuantizationType {
+        self.quantization_type
+    }
+
+    fn distance_type(&self) -> DistanceType {
+        self.distance_type
+    }
+
+    fn index_file_size(&self) -> u64 {
+        self.index_file_size
+    }
+
+    fn aux_file_size(&self) -> u64 {
+        self.aux_file_size
+    }
+
+    fn ivf(&self) -> &IvfModel {
+        &self.ivf
+    }
+
+    fn aux_ivf(&self) -> &IvfModel {
+        &self.aux_ivf
+    }
+
+    fn sub_index_metadata(&self) -> &[String] {
+        &self.sub_index_metadata
+    }
+
+    fn quantizer_from_state(&self) -> Result<Quantizer> {
+        if let Some(quantizer) = &self.quantizer {
+            return Ok(quantizer.clone());
+        }
+        Q::from_metadata(&self.metadata, self.distance_type)
+    }
+
+    fn raw_rabit_metadata(
+        &self,
+    ) -> Option<lance_index::vector::bq::storage::RabitQuantizationMetadata> {
+        (&self.metadata as &dyn std::any::Any)
+            .downcast_ref::<lance_index::vector::bq::storage::RabitQuantizationMetadata>()
+            .cloned()
+    }
+
     #[cfg(test)]
     fn has_quantizer(&self) -> bool {
         self.quantizer.is_some()
@@ -1909,12 +1969,13 @@ pub(crate) struct IvfOpenContext {
     /// ([`VectorIndex::open_io_stats`]).
     pub(crate) io_stats: Option<IoStats>,
     /// Unconditionally suppress resident-column store checks and loads during
-    /// compatibility-only opens, even when `LANCE_RQ_RESIDENT_COLUMNS=on` is
-    /// set in the environment.
+    /// compatibility-only or maintenance-inspection opens, even when
+    /// `LANCE_RQ_RESIDENT_COLUMNS=on` is set in the environment.
     pub(crate) disable_resident_columns: bool,
     /// Run fallible `storage.quantizer()?` validation before type erasure so
-    /// compatibility fallback never panics in `VectorIndex::quantizer()` on
-    /// malformed quantizer metadata (e.g., `IVF_HNSW_RQ` with `num_bits = 0`).
+    /// compatibility/inspection opens fail immediately instead of panicking in
+    /// `VectorIndex::quantizer()` on malformed quantizer metadata (e.g.,
+    /// `IVF_HNSW_RQ` with `num_bits = 0`).
     pub(crate) validate_quantizer_at_open: bool,
 }
 
