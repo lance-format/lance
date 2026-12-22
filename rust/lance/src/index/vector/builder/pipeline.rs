@@ -2428,6 +2428,87 @@ pub(in crate::index::vector) mod tests {
         Ok(())
     }
 
+    /// A row reassigned within its partition must be inserted as a new node:
+    /// keeping its old node would keep the edges chosen for its old vector.
+    #[tokio::test]
+    async fn reassigned_row_is_reinserted_into_the_graph() -> Result<()> {
+        let values: Vec<f32> = (0..10).map(|i| i as f32 / 10.0).chain([10.0]).collect();
+        let batch = RecordBatch::try_from_iter([("vec", vectors(values))])?;
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            None,
+        )
+        .await?;
+        let moved_row = dataset.scan().with_row_id().try_into_batch().await?[ROW_ID]
+            .as_primitive::<UInt64Type>()
+            .value(0);
+        let params = HnswBuildParams::default().num_edges(4).ef_construction(16);
+        let quantizer = FlatQuantizer::new(1, DistanceType::L2);
+        let first = Uuid::new_v4();
+        build_ivf_index(
+            &options::<HNSW>(&dataset, first, params.clone()),
+            &mut BuildInput {
+                update: None,
+                ivf: Some(model()),
+                quantizer: Some(quantizer.clone()),
+                vectors: VectorInput::Dataset,
+            },
+            Vec::new(),
+        )
+        .await?;
+        let source = ExistingIndex::unfiltered(open::<HNSW>(&dataset, first).await, true);
+
+        let reassign = RoaringTreemap::from_iter([moved_row]);
+        let supplied = RecordBatch::try_from_iter([
+            (
+                ROW_ID,
+                Arc::new(UInt64Array::from(vec![moved_row])) as ArrayRef,
+            ),
+            ("vec", vectors(vec![0.95])),
+        ])?;
+        let id = Uuid::new_v4();
+        let options = options::<HNSW>(&dataset, id, params);
+        let selected = select_vectors(
+            Some(&dataset),
+            "vec",
+            stream::iter([Ok(supplied)]).boxed(),
+            reassign.clone(),
+            None,
+            true,
+        )?;
+        let reader = shuffle_and_quantize(
+            &options,
+            &model(),
+            &quantizer,
+            selected,
+            options.shuffler.as_deref().unwrap(),
+            None,
+        )
+        .await?;
+        write_partitions(
+            &options,
+            &model(),
+            &quantizer,
+            PreparedShuffle::ordinary(reader),
+            vec![source],
+            reassign,
+            &[Some(0), Some(1)],
+        )
+        .await?;
+
+        let partition = open::<HNSW>(&dataset, id)
+            .await
+            .load_partition(0, false, &NoOpMetricsCollector)
+            .await?;
+        // Both merge strategies store the rows they insert after the rows they
+        // keep, so the moved row is stored last unless its old node was kept.
+        let row_ids: Vec<u64> = partition.storage.row_ids().copied().collect();
+        assert_eq!(row_ids.len(), 10);
+        assert_eq!(row_ids.last(), Some(&moved_row), "{row_ids:?}");
+        Ok(())
+    }
+
     #[rstest::rstest]
     #[case::deferred(false)]
     #[case::eager(true)]
