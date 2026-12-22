@@ -37,11 +37,12 @@ use datafusion::execution::context::{SessionContext, SessionState};
 use datafusion::logical_expr::expr::{Case, ScalarFunction};
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawFieldAccessExpr};
+use datafusion::logical_expr::type_coercion::binary::comparison_coercion;
 use datafusion::logical_expr::{
     AggregateUDF, ColumnarValue, ExprSchemable, GetFieldAccess, ScalarFunctionArgs, ScalarUDF,
     ScalarUDFImpl, Signature, Volatility, WindowUDF,
 };
-use datafusion::optimizer::simplify_expressions::SimplifyContext;
+use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
 use datafusion::sql::planner::{
     ContextProvider, NullOrdering, ParserOptions, PlannerContext, SqlToRel,
 };
@@ -620,10 +621,32 @@ impl Planner {
         }
     }
 
+    /// Whether DataFusion compares `expr`, such as `price * 2` on a decimal
+    /// column, with `literal` as decimals. Only the coerced expression tells: a
+    /// `CASE` whose first branch is a decimal can still compute a float, and
+    /// the widest decimals share no decimal type with every literal.
+    fn compares_as_decimal(&self, expr: &Expr, literal: &ScalarValue) -> bool {
+        let coerced_type = || {
+            let schema = Arc::new(DFSchema::try_from(self.schema.as_ref().clone())?);
+            let context = SimplifyContext::builder()
+                .with_schema(schema.clone())
+                .build();
+            ExprSimplifier::new(context)
+                .coerce(expr.clone(), &schema)?
+                .get_type(&schema)
+        };
+        coerced_type().is_ok_and(|data_type: ArrowDataType| {
+            data_type.is_decimal()
+                && comparison_coercion(&data_type, &literal.data_type())
+                    .is_some_and(|common| common.is_decimal())
+        })
+    }
+
     /// `operand` as an exact decimal literal when it is a fractional number
-    /// such as `0.05` and `column` is a decimal column. Parsed as a float, its
-    /// digits would no longer be known, so a comparison with the column could
-    /// neither be exact nor use an index on it.
+    /// such as `0.05` and `column` is a decimal column, or an expression that
+    /// computes a decimal. Parsed as a float, its digits would no longer be
+    /// known, so a comparison with the column could neither be exact nor use an
+    /// index on it.
     fn decimal_operand(&self, operand: &SQLExpr, column: &Expr) -> Result<Option<Expr>> {
         let (number, negative) = match operand {
             SQLExpr::Value(ValueWithSpan {
@@ -651,15 +674,16 @@ impl Planner {
         if is_integer {
             return Ok(None);
         }
-        if !matches!(
-            self.column_type(column),
-            Some(
-                ArrowDataType::Decimal32(..)
-                    | ArrowDataType::Decimal64(..)
-                    | ArrowDataType::Decimal128(..)
-                    | ArrowDataType::Decimal256(..)
-            )
-        ) {
+        let Some(column_type) = self.column_type(column) else {
+            // DataFusion coerces this comparison, without the lowering that lets
+            // a column be compared with a number of any size. Numbers it may not
+            // convert to a common decimal type stay floats.
+            let decimal = parse_decimal(number, negative)
+                .filter(|decimal| matches!(decimal, ScalarValue::Decimal128(_, _, 0..)))
+                .filter(|decimal| self.compares_as_decimal(column, decimal));
+            return Ok(decimal.map(|decimal| Expr::Literal(decimal, None)));
+        };
+        if !column_type.is_decimal() {
             return Ok(None);
         }
         // Parsed as a float, such a number would round, and the lowering would
@@ -1520,8 +1544,7 @@ impl Planner {
             .with_schema(df_schema.clone())
             .with_query_execution_start_time(Some(Utc::now()))
             .build();
-        let simplifier =
-            datafusion::optimizer::simplify_expressions::ExprSimplifier::new(simplify_context);
+        let simplifier = ExprSimplifier::new(simplify_context);
 
         // Coerce before simplify to match DataFusion's analyzer-before-optimizer pipeline.
         let expr = simplifier.coerce(expr, &df_schema)?;
