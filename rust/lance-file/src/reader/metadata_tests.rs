@@ -752,3 +752,112 @@ async fn test_read_global_buffer_out_of_range() {
     let msg = err.to_string();
     assert!(msg.contains('2'), "error should mention the index: {msg}");
 }
+
+#[tokio::test]
+async fn test_read_all_metadata_does_not_sweep_intervening_tail_global_buffer() {
+    use lance_io::scheduler::IoStats;
+
+    let fs = FsFixture::default();
+    let lance_schema =
+        lance_core::datatypes::Schema::try_from(&ArrowSchema::new(vec![Field::new(
+            "foo",
+            DataType::Int32,
+            true,
+        )]))
+        .unwrap();
+    let mut file_writer = versions::v2_1::create_writer(
+        fs.object_store.create(&fs.tmp_path).await.unwrap(),
+        lance_schema,
+        FileWriterOptions::default(),
+    )
+    .unwrap();
+    // Place a 2 MiB tail global buffer between GBO[0] (schema) and column_meta_start.
+    let payload_size = 2 * 1024 * 1024;
+    let buf_index = file_writer
+        .add_tail_global_buffer(Bytes::from(vec![0xAB; payload_size]))
+        .unwrap();
+    assert_eq!(buf_index, 1);
+    file_writer.finish().await.unwrap();
+
+    // Open with a range reader (bypassing whole-file SmallReader) and a small
+    // metadata read size so `read_all_metadata_raw` must decide whether to
+    // sweep `schema_range.start..file_len` or issue targeted reads.
+    let raw_reader: Arc<dyn lance_io::traits::Reader> = fs
+        .object_store
+        .open_range_reader(&fs.tmp_path, None)
+        .await
+        .unwrap()
+        .into();
+    let io = IoStats::new();
+    let file_scheduler = fs
+        .scheduler
+        .open_reader(raw_reader)
+        .with_metadata_read_size(4096)
+        .unwrap()
+        .with_io_stats(io.recorder());
+
+    let metadata = FileReader::read_all_metadata(&file_scheduler)
+        .await
+        .unwrap();
+    assert_eq!(metadata.file_buffers.len(), 2);
+    assert_eq!(metadata.file_buffers[1].size, payload_size as u64);
+    let bytes_read = io.snapshot().bytes_read;
+    assert!(
+        bytes_read < 128 * 1024,
+        "read_all_metadata_raw must not sweep the 2 MiB intervening tail global buffer, read {bytes_read} bytes"
+    );
+}
+
+#[tokio::test]
+async fn test_decode_gbo_table_does_not_sweep_displaced_suffix() {
+    use lance_io::scheduler::IoStats;
+
+    let fs = FsFixture::default();
+    write_file_with_global_buffer(&fs, Bytes::from_static(b"hello")).await;
+
+    let orig = fs
+        .object_store
+        .read_one_all(&fs.tmp_path)
+        .await
+        .unwrap()
+        .to_vec();
+    let footer_start = orig.len() - super::FOOTER_LEN;
+    let footer_bytes = &orig[footer_start..];
+    let gbo_start = u64::from_le_bytes(footer_bytes[16..24].try_into().unwrap()) as usize;
+    let num_global_buffers = u32::from_le_bytes(footer_bytes[24..28].try_into().unwrap()) as usize;
+    let gbo_end = gbo_start + num_global_buffers * 16;
+    assert_eq!(gbo_end, footer_start);
+
+    // Insert a 2 MiB gap between the end of the GBO table and the 40-byte footer
+    // while keeping `global_buff_offsets_start` pointing at the original GBO table.
+    let gap = 2 * 1024 * 1024;
+    let mut displaced = Vec::with_capacity(orig.len() + gap);
+    displaced.extend_from_slice(&orig[..gbo_end]);
+    displaced.resize(gbo_end + gap, 0);
+    displaced.extend_from_slice(footer_bytes);
+    fs.object_store.put(&fs.tmp_path, &displaced).await.unwrap();
+
+    let raw_reader: Arc<dyn lance_io::traits::Reader> = fs
+        .object_store
+        .open_range_reader(&fs.tmp_path, Some(displaced.len() as u64))
+        .await
+        .unwrap()
+        .into();
+    let io = IoStats::new();
+    let file_scheduler = fs
+        .scheduler
+        .open_reader(raw_reader)
+        .with_metadata_read_size(4096)
+        .unwrap()
+        .with_io_stats(io.recorder());
+
+    let metadata = FileReader::read_all_metadata(&file_scheduler)
+        .await
+        .unwrap();
+    assert_eq!(metadata.file_buffers.len(), num_global_buffers);
+    let bytes_read = io.snapshot().bytes_read;
+    assert!(
+        bytes_read < 128 * 1024,
+        "decode_gbo_table must read only the exact GBO range, not the 2 MiB gap to EOF; read {bytes_read} bytes"
+    );
+}
