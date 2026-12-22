@@ -18,6 +18,8 @@ from ._arrow.bf16 import (  # noqa: F401
 )
 from .dependencies import _PANDAS_AVAILABLE
 from .dependencies import numpy as np
+from .lance import Statistics as Statistics
+from .lance import StatisticsAccumulator as StatisticsAccumulator
 from .lance import bfloat16_array
 
 __all__ = [
@@ -32,6 +34,8 @@ __all__ = [
     "ImageScalar",
     "ImageURIArray",
     "ImageURIType",
+    "Statistics",
+    "StatisticsAccumulator",
 ]
 
 # pandas is optional, so its bf16 extension array joins the namespace and __all__
@@ -532,10 +536,13 @@ class FixedShapeImageTensorArray(ImageArray):
         """
         Encode FixedShapeImageTensorArray to PNG bytes and return an EncodedImageArray.
 
+        Null images stay null.
+
         Parameters
         ----------
         encoder : Callable[np.ndarray], optional
-            An encoder function that takes a numpy.ndarray and returns an encoded image.
+            A function that takes a numpy.ndarray of images and returns an Arrow array
+            with one encoded image each. It receives only the images that are not null.
         storage_type : pa.DataType, optional
             The storage type to use for the encoded images. Default is pa.binary().
             To support arrays with more than 2GiB of data, use pa.large_binary().
@@ -586,9 +593,20 @@ class FixedShapeImageTensorArray(ImageArray):
                     "encoder argument."
                 )
 
-        return EncodedImageArray.from_storage(
-            EncodedImageType(storage_type), encoder(self.to_numpy())
-        )
+        if self.null_count == 0:
+            encoded = encoder(self.to_numpy())
+        elif self.null_count == len(self):
+            encoded = pa.nulls(len(self), storage_type)
+        else:
+            # A null image has no pixels to encode. Encode the others, then put
+            # each one back at its position.
+            valid = self.is_valid()
+            present = type(self).from_storage(self.type, self.storage.filter(valid))
+            mask = valid.to_numpy(zero_copy_only=False)
+            positions = pa.array(np.cumsum(mask) - 1, mask=~mask)
+            encoded = encoder(present.to_numpy()).take(positions)
+
+        return EncodedImageArray.from_storage(EncodedImageType(storage_type), encoded)
 
 
 class ImageScalar(pa.ExtensionScalar):
@@ -638,9 +656,9 @@ def cast(
         :py:class:`~lance._arrow.bf16.BFloat16Type`.
 
     """
-    from ml_dtypes import bfloat16
-
     if isinstance(arr.type, BFloat16Type):
+        from ml_dtypes import bfloat16
+
         # Casting bf16 to other float types
         float_type = (
             pa.type_for_alias(target_type)
@@ -665,6 +683,8 @@ def cast(
         mask = arr.is_null().to_numpy(zero_copy_only=False) if arr.null_count else None
         return pa.array(float_arr, mask=mask)
     elif isinstance(target_type, BFloat16Type) or target_type in ["bfloat16", "bf16"]:
+        from ml_dtypes import bfloat16
+
         if not pa.types.is_floating(arr.type):
             raise ValueError(
                 "Only support casting floating array to bfloat16 array,"

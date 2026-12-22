@@ -14,6 +14,8 @@ use arrow_array::{PrimitiveArray, UInt32Array};
 use lance_core::{Error, Result};
 
 #[cfg(target_os = "linux")]
+pub mod buffer_pool;
+#[cfg(target_os = "linux")]
 pub(crate) mod direct;
 pub mod ffi;
 pub mod local;
@@ -23,6 +25,7 @@ pub mod object_writer;
 pub mod read_budget;
 pub mod scheduler;
 pub mod spill;
+pub mod storage;
 pub mod stream;
 #[cfg(test)]
 pub mod testing;
@@ -188,7 +191,7 @@ impl ReadBatchParams {
                 Ok(Self::Range((r.start + start)..(r.start + start + length)))
             }
             Self::Ranges(ranges) => {
-                let mut new_ranges = Vec::with_capacity(ranges.len());
+                let mut new_ranges = Vec::with_capacity(ranges.len().min(length));
                 let mut to_skip = start as u64;
                 let mut to_take = length as u64;
                 let mut total_num_rows = 0;

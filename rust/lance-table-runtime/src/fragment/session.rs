@@ -19,14 +19,21 @@ pub struct FragmentSession {
 
 impl FragmentSession {
     /// Open a reusable reader for logical takes with the supplied projection.
+    ///
+    /// Blob v2 columns are returned as descriptors, as in a default scan.
     pub async fn open(
         fragment: &FileFragment,
         projection: &Schema,
         with_row_address: bool,
     ) -> Result<Self> {
+        // Files store Blob v2 columns as descriptors.
+        let mut projection = projection.clone();
+        for field in &mut projection.fields {
+            field.unload_blobs_recursive();
+        }
         let reader = fragment
             .open(
-                projection,
+                &projection,
                 FragReadConfig::default().with_row_address(with_row_address),
             )
             .await?;

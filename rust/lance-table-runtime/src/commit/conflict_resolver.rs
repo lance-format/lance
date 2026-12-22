@@ -117,6 +117,11 @@ pub struct TransactionRebase<'a> {
     /// settle it at commit time. A same-name CreateIndex that changed what
     /// the index is (its fields or type) still conflicts.
     staged_replay: bool,
+    /// A concurrent non-delete operation modified a fragment this delete also
+    /// modifies. Overlapping rows then still conflict: that operation may have
+    /// moved or changed the rows the delete predicate selected on, even when the
+    /// rows are now covered by the same deletion vector.
+    delete_row_overlap_requires_retry: bool,
 }
 
 /// The fragments a CreateIndex read, and the data files that replacements
@@ -139,6 +144,47 @@ struct ReadFragments {
 /// This happens when we have SRID, FRI, and row-id based indexes
 fn corrupted_by_frag_reuse(index: &IndexMetadata) -> bool {
     !is_system_index(index) && !index.results_are_row_addrs()
+}
+
+/// Whether a deferred-remap rewrite conflicts with user indices in a concurrent
+/// `CreateIndex`: either the table uses stable row IDs and an index stores row
+/// IDs, an index lacks a fragment bitmap, or a rewrite group straddles an
+/// index's fragment bitmap (directly or across earlier recorded compactions).
+fn deferred_rewrite_conflicts_with_indices(
+    new_indices: &[IndexMetadata],
+    groups: &[RewriteGroup],
+    uses_stable_row_ids: bool,
+    untagged_reuse: Option<&UntaggedReuse>,
+) -> bool {
+    if uses_stable_row_ids && new_indices.iter().any(corrupted_by_frag_reuse) {
+        return true;
+    }
+    for index in new_indices {
+        let Some(frag_bitmap) = &index.fragment_bitmap else {
+            return true;
+        };
+        for group in groups {
+            let mut indexed = 0usize;
+            let mut unindexed = 0usize;
+            for frag in &group.old_fragments {
+                let covered = match untagged_reuse {
+                    Some(reuse) => !reuse
+                        .compacted_from(frag.id as u32)
+                        .is_disjoint(frag_bitmap),
+                    None => frag_bitmap.contains(frag.id as u32),
+                };
+                if covered {
+                    indexed += 1;
+                } else {
+                    unindexed += 1;
+                }
+            }
+            if indexed > 0 && unindexed > 0 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// A rewrite's fragment reuse intent as the rebase reads it: the entry at

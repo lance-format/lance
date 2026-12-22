@@ -3790,6 +3790,9 @@ mod composite {
     use std::collections::{HashMap, HashSet};
     use uuid::Uuid;
 
+    mod isolation;
+    mod reserved_ids;
+
     /// A two-fragment dataset, so its two data files can stand in for the files an
     /// action set would otherwise have had to write. Its column is nullable, so
     /// a test may mint a fragment without writing data for it.

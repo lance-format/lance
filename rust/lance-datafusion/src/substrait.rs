@@ -52,8 +52,9 @@ use datafusion_substrait::substrait::proto::{
     r#type::{self, Kind, Struct},
 };
 use datafusion_substrait::variation_const::{
-    DATE_64_TYPE_VARIATION_REF, LARGE_CONTAINER_TYPE_VARIATION_REF, TIME_32_TYPE_VARIATION_REF,
-    TIME_64_TYPE_VARIATION_REF, UNSIGNED_INTEGER_TYPE_VARIATION_REF,
+    DATE_64_TYPE_VARIATION_REF, DEFAULT_MAP_TYPE_VARIATION_REF, DICTIONARY_MAP_TYPE_VARIATION_REF,
+    LARGE_CONTAINER_TYPE_VARIATION_REF, TIME_32_TYPE_VARIATION_REF, TIME_64_TYPE_VARIATION_REF,
+    UNSIGNED_INTEGER_TYPE_VARIATION_REF,
 };
 use lance_core::{Error, Result};
 use prost::Message;
@@ -204,28 +205,36 @@ fn declaration_order(declaration: &SimpleExtensionDeclaration) -> (u8, u32) {
 }
 
 fn count_fields(dtype: &Type) -> usize {
-    match dtype.kind.as_ref().unwrap() {
-        Kind::Struct(struct_type) => struct_type.types.iter().map(count_fields).sum::<usize>() + 1,
-        Kind::List(list_type) => {
-            // Recursively count fields in the list's child type
-            // This is critical for schemas with List<Struct> patterns
-            count_fields(list_type.r#type.as_ref().unwrap())
+    match dtype.kind.as_ref() {
+        Some(Kind::Struct(struct_type)) => {
+            struct_type.types.iter().map(count_fields).sum::<usize>() + 1
         }
+        Some(Kind::List(list_type)) => {
+            // Recursively count fields in the list's child type.
+            // This is critical for schemas with List<Struct> patterns.
+            list_type.r#type.as_deref().map_or(1, count_fields)
+        }
+        Some(Kind::Map(map_type)) => match (map_type.key.as_deref(), map_type.value.as_deref()) {
+            // DataFusion's consumer reads both key and value names for every Kind::Map,
+            // including the dictionary map variation.
+            (Some(key), Some(value)) => count_fields(key) + count_fields(value) - 1,
+            _ => 1,
+        },
         _ => 1,
     }
 }
 
-fn count_fields_without_list_children(dtype: &Type) -> usize {
-    match dtype.kind.as_ref().unwrap() {
-        Kind::Struct(struct_type) => {
+fn count_fields_without_container_children(dtype: &Type) -> usize {
+    match dtype.kind.as_ref() {
+        Some(Kind::Struct(struct_type)) => {
             struct_type
                 .types
                 .iter()
-                .map(count_fields_without_list_children)
+                .map(count_fields_without_container_children)
                 .sum::<usize>()
                 + 1
         }
-        Kind::List(_) => 1,
+        Some(Kind::List(_) | Kind::Map(_)) => 1,
         _ => 1,
     }
 }
@@ -235,7 +244,12 @@ fn append_nested_field_names(
     arrow_type: &DataType,
     names: &mut Vec<String>,
 ) -> Result<()> {
-    match substrait_type.kind.as_ref().unwrap() {
+    let kind = substrait_type.kind.as_ref().ok_or_else(|| {
+        Error::invalid_input_source(
+            "the provided substrait schema contained a type without a kind".into(),
+        )
+    })?;
+    match kind {
         Kind::Struct(substrait_struct) => {
             let DataType::Struct(arrow_fields) = arrow_type else {
                 return Err(Error::invalid_input_source(
@@ -278,6 +292,60 @@ fn append_nested_field_names(
                 .ok_or_else(missing_list_element_type)?;
             append_nested_field_names(substrait_element, arrow_field.data_type(), names)?;
         }
+        Kind::Map(substrait_map) => {
+            let substrait_key = substrait_map
+                .key
+                .as_deref()
+                .ok_or_else(missing_map_key_type)?;
+            let substrait_value = substrait_map
+                .value
+                .as_deref()
+                .ok_or_else(missing_map_value_type)?;
+            match (substrait_map.type_variation_reference, arrow_type) {
+                (DEFAULT_MAP_TYPE_VARIATION_REF, DataType::Map(entries_field, _)) => {
+                    let DataType::Struct(key_and_value) = entries_field.data_type() else {
+                        return Err(Error::invalid_input_source(
+                            format!(
+                                "the input schema map entries field had non-struct type {}",
+                                entries_field.data_type()
+                            )
+                            .into(),
+                        ));
+                    };
+                    if key_and_value.len() != 2 {
+                        return Err(Error::invalid_input_source(
+                            format!(
+                                "the input schema map entries struct had {} fields, expected 2",
+                                key_and_value.len()
+                            )
+                            .into(),
+                        ));
+                    }
+                    append_nested_field_names(substrait_key, key_and_value[0].data_type(), names)?;
+                    append_nested_field_names(
+                        substrait_value,
+                        key_and_value[1].data_type(),
+                        names,
+                    )?;
+                }
+                (
+                    DICTIONARY_MAP_TYPE_VARIATION_REF,
+                    DataType::Dictionary(arrow_key, arrow_value),
+                ) => {
+                    append_nested_field_names(substrait_key, arrow_key, names)?;
+                    append_nested_field_names(substrait_value, arrow_value, names)?;
+                }
+                _ => {
+                    return Err(Error::invalid_input_source(
+                        format!(
+                            "the provided substrait schema contained a map (type variation {}) where the input schema contained {arrow_type}",
+                            substrait_map.type_variation_reference
+                        )
+                        .into(),
+                    ));
+                }
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -293,17 +361,17 @@ fn normalize_substrait_names(
         return Ok(substrait_schema.names.clone());
     }
 
-    // PyArrow stops emitting names below list element types, while DataFusion's
+    // PyArrow stops emitting names below list and map types, while DataFusion's
     // Substrait consumer requires the complete depth-first list of struct names.
     let expected_pyarrow_names = fields
         .types
         .iter()
-        .map(count_fields_without_list_children)
+        .map(count_fields_without_container_children)
         .sum::<usize>();
     if substrait_schema.names.len() != expected_pyarrow_names {
         return Err(Error::invalid_input_source(
             format!(
-                "the provided substrait schema had {} names but its types require either {} names or {} names when list children are omitted",
+                "the provided substrait schema had {} names but its types require either {} names or {} names when list and map children are omitted",
                 substrait_schema.names.len(),
                 expected_names,
                 expected_pyarrow_names
@@ -317,7 +385,7 @@ fn normalize_substrait_names(
     for (substrait_field, arrow_field) in fields.types.iter().zip(arrow_schema.fields().iter()) {
         names.push(substrait_schema.names[name_index].clone());
         append_nested_field_names(substrait_field, arrow_field.data_type(), &mut names)?;
-        name_index += count_fields_without_list_children(substrait_field);
+        name_index += count_fields_without_container_children(substrait_field);
     }
     Ok(names)
 }
@@ -403,9 +471,21 @@ fn missing_list_element_type() -> Error {
     )
 }
 
-/// `Type.kind` is a oneof and `List.element_type` is optional, but the schema
-/// walkers behind `remove_extension_types` unwrap both. Reject a malformed
-/// schema before walking it.
+fn missing_map_key_type() -> Error {
+    Error::invalid_input_source(
+        "the provided substrait schema contained a map without a key type".into(),
+    )
+}
+
+fn missing_map_value_type() -> Error {
+    Error::invalid_input_source(
+        "the provided substrait schema contained a map without a value type".into(),
+    )
+}
+
+/// `Type.kind`, `List.element_type`, `Map.key`, and `Map.value` are optional,
+/// and the schema walkers behind `remove_extension_types` expect them. Reject
+/// a malformed schema before walking it.
 fn validate_schema_types(substrait_type: &Type) -> Result<()> {
     let kind = substrait_type.kind.as_ref().ok_or_else(|| {
         Error::invalid_input_source(
@@ -424,6 +504,15 @@ fn validate_schema_types(substrait_type: &Type) -> Result<()> {
                 .as_ref()
                 .ok_or_else(missing_list_element_type)?;
             validate_schema_types(element)?;
+        }
+        Kind::Map(map_type) => {
+            let key = map_type.key.as_deref().ok_or_else(missing_map_key_type)?;
+            let value = map_type
+                .value
+                .as_deref()
+                .ok_or_else(missing_map_value_type)?;
+            validate_schema_types(key)?;
+            validate_schema_types(value)?;
         }
         _ => {}
     }
@@ -1308,6 +1397,27 @@ pub async fn parse_substrait(
     Ok(decode_filter(&decode_state(state)?, &extended_expr).await?)
 }
 
+/// The number of names Substrait lists for the struct fields inside a value of
+/// `data_type`, not counting the name of the value itself.
+fn nested_name_count(data_type: &DataType) -> usize {
+    match data_type {
+        DataType::Struct(fields) => fields
+            .iter()
+            .map(|field| 1 + nested_name_count(field.data_type()))
+            .sum(),
+        DataType::List(item) | DataType::LargeList(item) => nested_name_count(item.data_type()),
+        // The key and value are not named, only the struct fields inside them.
+        DataType::Map(entries, _) => match entries.data_type() {
+            DataType::Struct(key_value) => key_value
+                .iter()
+                .map(|field| nested_name_count(field.data_type()))
+                .sum(),
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
 /// Parse Substrait Plan bytes containing an AggregateRel.
 pub async fn parse_substrait_aggregate(
     bytes: &[u8],
@@ -1318,24 +1428,23 @@ pub async fn parse_substrait_aggregate(
     let (aggregate_rel, output_names) = extract_aggregate_from_plan(&plan)?;
     let extensions = Extensions::try_from(&plan.extensions)?;
 
+    let df_schema = DFSchema::try_from(input_schema.as_ref().clone())?;
     let mut agg =
         parse_aggregate_rel_with_extensions(&aggregate_rel, input_schema, state, &extensions)
             .await?;
 
-    // Apply aliases from RelRoot.names to expressions
-    if !output_names.is_empty() {
-        let num_groups = agg.group_by.len();
-        for (i, expr) in agg.group_by.iter_mut().enumerate() {
-            if i < output_names.len() {
-                *expr = expr.clone().alias(&output_names[i]);
-            }
+    // Apply aliases from RelRoot.names to expressions. The names are depth-first:
+    // the fields inside a struct follow the name of the output column that holds
+    // them. Also accept plans that name only the output columns.
+    let has_nested_names = output_names.len() > agg.group_by.len() + agg.aggregates.len();
+    let mut names = output_names.into_iter();
+    for expr in agg.group_by.iter_mut().chain(&mut agg.aggregates) {
+        let Some(name) = names.next() else { break };
+        if has_nested_names {
+            let nested = nested_name_count(&expr.get_type(&df_schema)?);
+            names.by_ref().take(nested).for_each(drop);
         }
-        for (i, expr) in agg.aggregates.iter_mut().enumerate() {
-            let name_idx = num_groups + i;
-            if name_idx < output_names.len() {
-                *expr = expr.clone().alias(&output_names[name_idx]);
-            }
-        }
+        *expr = expr.clone().alias(name);
     }
 
     Ok(agg)
@@ -1610,6 +1719,7 @@ mod tests {
     };
     use datafusion_common::{Column, ScalarValue};
     use datafusion_functions::core::expr_ext::FieldAccessor;
+    use datafusion_substrait::logical_plan::producer::to_substrait_plan;
     use datafusion_substrait::substrait::proto::{
         Expression, ExpressionReference, ExtendedExpression, FunctionArgument, FunctionOption,
         NamedStruct, Type, Version,
@@ -3766,6 +3876,51 @@ mod tests {
         assert_eq!(decoded, expr);
     }
 
+    /// A root lists the fields of a struct after the struct itself. They must not
+    /// become the names of the output columns that follow it.
+    #[rstest]
+    #[case::struct_key("SELECT place, count(id), sum(id) FROM source GROUP BY place")]
+    #[case::struct_measure("SELECT min(place), count(id) FROM source")]
+    #[case::list_key("SELECT visits, count(id) FROM source GROUP BY visits")]
+    #[tokio::test]
+    async fn aggregate_names_skip_struct_fields(#[case] sql: &str) {
+        let point = DataType::Struct(Fields::from(vec![Field::new("lat", DataType::Int32, true)]));
+        let place = DataType::Struct(Fields::from(vec![
+            Field::new("city", DataType::Utf8, true),
+            Field::new("point", point, true),
+        ]));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, true),
+            Field::new("place", place.clone(), true),
+            Field::new("visits", DataType::new_list(place, true), true),
+        ]));
+        let ctx = SessionContext::new();
+        ctx.register_batch("source", RecordBatch::new_empty(schema.clone()))
+            .unwrap();
+        let query = ctx.sql(sql).await.unwrap();
+        // The aggregate below the SELECT projection
+        let aggregate = query.logical_plan().inputs()[0].clone();
+        let bytes = to_substrait_plan(&aggregate, &ctx.state())
+            .unwrap()
+            .encode_to_vec();
+
+        let agg = crate::substrait::parse_substrait_aggregate(&bytes, schema, &ctx.state())
+            .await
+            .unwrap();
+
+        let names = agg
+            .group_by
+            .iter()
+            .chain(&agg.aggregates)
+            .map(|expr| expr.schema_name().to_string())
+            .collect::<Vec<_>>();
+        let expected = aggregate.schema().fields().iter();
+        let expected = expected
+            .map(|field| field.name().clone())
+            .collect::<Vec<_>>();
+        assert_eq!(names, expected);
+    }
+
     /// Aggregate decoding resolves functions through its own consumer, so it has
     /// to register the internal UDF as well.
     #[tokio::test]
@@ -3907,6 +4062,222 @@ mod tests {
                 message.contains("starts_with") && message.contains(option),
                 "{message}"
             );
+        }
+    }
+
+    fn map_field(name: &str, key_type: DataType, value_type: DataType) -> Field {
+        let entries = Field::new(
+            "entries",
+            DataType::Struct(
+                vec![
+                    Field::new("key", key_type, false),
+                    Field::new("value", value_type, true),
+                ]
+                .into(),
+            ),
+            false,
+        );
+        Field::new(name, DataType::Map(Arc::new(entries), false), true)
+    }
+
+    #[tokio::test]
+    async fn test_substrait_roundtrip_with_map_of_struct() {
+        let value_struct = DataType::Struct(
+            vec![
+                Field::new("a", DataType::Int32, true),
+                Field::new("b", DataType::Int32, true),
+            ]
+            .into(),
+        );
+        let key_struct = DataType::Struct(
+            vec![
+                Field::new("k1", DataType::Utf8, false),
+                Field::new("k2", DataType::Int32, false),
+            ]
+            .into(),
+        );
+        let other_value_struct = DataType::Struct(
+            vec![
+                Field::new("v1", DataType::Float32, true),
+                Field::new("v2", DataType::Utf8, true),
+            ]
+            .into(),
+        );
+        let single_struct = DataType::Struct(vec![Field::new("a", DataType::Int32, true)].into());
+        let list_of_single =
+            DataType::List(Arc::new(Field::new("item", single_struct.clone(), true)));
+        let map_of_single = map_field("inner", DataType::Utf8, single_struct)
+            .data_type()
+            .clone();
+
+        let cases = [
+            map_field("m", DataType::Utf8, value_struct),
+            map_field("m", key_struct, other_value_struct),
+            map_field("m", DataType::Utf8, list_of_single),
+            Field::new(
+                "lm",
+                DataType::List(Arc::new(Field::new("item", map_of_single.clone(), true))),
+                true,
+            ),
+            map_field("mm", DataType::Utf8, map_of_single.clone()),
+            Field::new(
+                "s",
+                DataType::Struct(
+                    vec![
+                        Field::new("m", map_of_single, true),
+                        Field::new("x", DataType::Int32, true),
+                    ]
+                    .into(),
+                ),
+                true,
+            ),
+        ];
+
+        for field in cases {
+            let schema = Schema::new(vec![field, Field::new("id", DataType::Int32, false)]);
+            assert_substrait_roundtrip(schema, col("id").eq(lit(1i32))).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_parse_substrait_pyarrow_map_and_list_struct_names() {
+        let map_col = map_field(
+            "m",
+            DataType::Utf8,
+            DataType::Struct(vec![Field::new("a", DataType::Int32, true)].into()),
+        );
+        let list_col = list_of_struct("ls", vec![Field::new("b", DataType::Int32, true)]);
+        let expr = col("id").eq(lit(2i32));
+        let state = session_state();
+
+        // Direct PyArrow shallow names: omitting "a" must not shift "ls", "b", and "id".
+        let schema = Arc::new(Schema::new(vec![
+            map_col.clone(),
+            list_col.clone(),
+            Field::new("id", DataType::Int32, false),
+        ]));
+        let bytes = encode_substrait(expr.clone(), schema.clone(), &state).unwrap();
+        let mut envelope = ExtendedExpression::decode(bytes.as_slice()).unwrap();
+        let base_schema = envelope.base_schema.as_mut().unwrap();
+        assert_eq!(base_schema.names, ["m", "a", "ls", "b", "id"]);
+        base_schema.names = ["m", "ls", "id"].map(ToString::to_string).to_vec();
+        let decoded = parse_substrait(&envelope.encode_to_vec(), schema, &state)
+            .await
+            .unwrap();
+        assert_eq!(decoded, expr);
+
+        // Deep names with a leading UserDefined (Null) column before Map<Utf8, Struct>.
+        let null_deep_schema = Arc::new(Schema::new(vec![
+            Field::new("ext", DataType::Null, true),
+            map_col.clone(),
+            Field::new("id", DataType::Int32, false),
+        ]));
+        let bytes = encode_substrait(expr.clone(), null_deep_schema.clone(), &state).unwrap();
+        let decoded = parse_substrait(&bytes, null_deep_schema, &state)
+            .await
+            .unwrap();
+        assert_eq!(decoded, expr);
+
+        // Shallow names with leading placeholder (FixedSizeList) and UserDefined (Null) columns.
+        let placeholder = "__unlikely_name_placeholder_0";
+        let serialized_schema = Arc::new(Schema::new(vec![
+            Field::new(placeholder, DataType::Int8, true),
+            Field::new("ext", DataType::Null, true),
+            map_col.clone(),
+            list_col.clone(),
+            Field::new("id", DataType::Int32, false),
+        ]));
+        let input_schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "vector",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 4),
+                true,
+            ),
+            Field::new("ext", DataType::Null, true),
+            map_col,
+            list_col,
+            Field::new("id", DataType::Int32, false),
+        ]));
+        let bytes = encode_substrait(expr.clone(), serialized_schema, &state).unwrap();
+        let mut envelope = ExtendedExpression::decode(bytes.as_slice()).unwrap();
+        envelope.base_schema.as_mut().unwrap().names = [placeholder, "ext", "m", "ls", "id"]
+            .map(ToString::to_string)
+            .to_vec();
+        let decoded = parse_substrait(&envelope.encode_to_vec(), input_schema, &state)
+            .await
+            .unwrap();
+        assert_eq!(decoded, expr);
+    }
+
+    #[tokio::test]
+    async fn test_substrait_roundtrip_with_dictionary_map_variation() {
+        let primitive_dict = Schema::new(vec![
+            Field::new(
+                "d",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                true,
+            ),
+            Field::new("id", DataType::Int32, false),
+        ]);
+        assert_substrait_roundtrip(primitive_dict, col("id").eq(lit(1i32))).await;
+
+        let struct_dict = Schema::new(vec![
+            Field::new(
+                "d",
+                DataType::Dictionary(
+                    Box::new(DataType::Int32),
+                    Box::new(DataType::Struct(
+                        vec![Field::new("a", DataType::Int32, true)].into(),
+                    )),
+                ),
+                true,
+            ),
+            Field::new("id", DataType::Int32, false),
+        ]);
+        assert_substrait_roundtrip(struct_dict, col("id").eq(lit(1i32))).await;
+    }
+
+    #[tokio::test]
+    async fn test_parse_substrait_rejects_incomplete_map_schema() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let state = session_state();
+        let bytes = encode_substrait(col("id").eq(lit(1i32)), schema.clone(), &state).unwrap();
+
+        let cases = [
+            (None, Some(Box::new(i32_type())), "without a key type"),
+            (Some(Box::new(i32_type())), None, "without a value type"),
+            (
+                Some(Box::new(Type { kind: None })),
+                Some(Box::new(i32_type())),
+                "without a kind",
+            ),
+            (
+                Some(Box::new(i32_type())),
+                Some(Box::new(Type { kind: None })),
+                "without a kind",
+            ),
+        ];
+
+        for (key, value, expected_msg) in cases {
+            let mut envelope = ExtendedExpression::decode(bytes.as_slice()).unwrap();
+            let map = r#type::Map {
+                key,
+                value,
+                ..Default::default()
+            };
+            envelope
+                .base_schema
+                .as_mut()
+                .unwrap()
+                .r#struct
+                .as_mut()
+                .unwrap()
+                .types[0] = substrait_type(Kind::Map(Box::new(map)));
+            let error = parse_substrait(&envelope.encode_to_vec(), schema.clone(), &state)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
+            assert!(error.to_string().contains(expected_msg), "{error}");
         }
     }
 }

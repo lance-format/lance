@@ -240,6 +240,14 @@ pub trait IndexReader: Send + Sync {
         None
     }
 
+    /// Admit decoder scratch, copies and output in this reader's payload pool.
+    /// The caller must establish the bound before reading. An ordinary reader
+    /// or a reader that cannot preserve the reservation returns `None`.
+    #[doc(hidden)]
+    fn with_decode_budget(&self, _bytes: u64) -> Result<Option<Arc<dyn IndexReader>>> {
+        Ok(None)
+    }
+
     /// Optionally prepare byte reads for one binary value without reading its payload.
     ///
     /// `row` is relative to the named column. `None` requests ordinary decoding;
@@ -1113,6 +1121,23 @@ pub trait ScalarIndex: Send + Sync + std::fmt::Debug + Index + DeepSizeOf {
     /// update batch. Index types without such a contract may return `None`.
     fn training_data_type(&self) -> Option<DataType> {
         None
+    }
+
+    /// Whether the stored keys are all null, including an index with no keys.
+    ///
+    /// Return `false` when this cannot be established. Wrapper indices can use
+    /// a positive answer to retrain an empty target with a newly inferred type.
+    /// This describes stored keys, without applying dataset deletions.
+    ///
+    /// ```
+    /// # use lance_index_core::scalar::ScalarIndex;
+    /// # async fn example(index: &dyn ScalarIndex) -> lance_core::Result<()> {
+    /// let is_all_null = index.is_all_null().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    async fn is_all_null(&self) -> Result<bool> {
+        Ok(false)
     }
 
     /// Global `[min, max]` of the indexed column from index metadata, without a

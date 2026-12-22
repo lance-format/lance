@@ -1104,10 +1104,7 @@ impl ExecutionPlan for WarpExec {
             &self.prefilter_source,
             self.dataset.clone(),
             &self.indices,
-            PreFilterMasks {
-                overlay_block: self.overlay_block.clone(),
-                external_mask: self.external_mask.clone(),
-            },
+            PreFilterMasks::row_ids(self.overlay_block.clone(), self.external_mask.clone()),
             &self.metrics,
             // A vector search consults the prefilter against the identifiers
             // its partitions actually store, before anything translates them

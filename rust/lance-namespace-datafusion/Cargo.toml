@@ -21,7 +21,7 @@ lance-namespace.workspace = true
 [dev-dependencies]
 arrow-array.workspace = true
 arrow-schema.workspace = true
-lance-namespace-impls.workspace = true
+lance-namespace-impls = { workspace = true, features = ["rest", "rest-adapter"] }
 tempfile.workspace = true
 tokio.workspace = true
 

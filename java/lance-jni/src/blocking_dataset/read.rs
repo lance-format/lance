@@ -1184,6 +1184,20 @@ fn inner_get_max_clustering_id(env: &mut JNIEnv, java_dataset: JObject) -> Resul
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeGetUUID<'local>(
+    mut env: JNIEnv<'local>,
+    java_dataset: JObject,
+) -> JObject<'local> {
+    let uuid = ok_or_throw!(env, clone_dataset(&mut env, &java_dataset))
+        .inner
+        .uuid();
+    match uuid {
+        Some(uuid) => ok_or_throw!(env, uuid.into_java(&mut env)),
+        None => JObject::null(),
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_lance_Dataset_nativeGetTableMetadata<'local>(
     mut env: JNIEnv<'local>,
     java_dataset: JObject,

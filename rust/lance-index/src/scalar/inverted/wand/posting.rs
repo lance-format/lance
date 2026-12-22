@@ -26,7 +26,9 @@ use crate::scalar::inverted::encoding::{
 };
 use crate::scalar::inverted::impact::{IMPACT_LEVEL1_BLOCKS, ImpactScoreCache, ImpactSkipData};
 use crate::scalar::inverted::index::PositionStreamCodec;
-use crate::scalar::inverted::scorer::{BM25_DOC_WEIGHT_UPPER_BOUND, Scorer, idf};
+use crate::scalar::inverted::scorer::{
+    BM25_DOC_WEIGHT_UPPER_BOUND, Scorer, finite_doc_weight_upper_bound, idf,
+};
 use crate::scalar::inverted::search_memory::{FtsSearchMemory, reserve_bytes, reserve_vec};
 use crate::scalar::inverted::{
     CompressedPositionStorage, CompressedPostingList, DocInfo, PostingList, RawDocInfo,
@@ -101,6 +103,154 @@ pub(super) unsafe fn find_next_geq_avx2(
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn count_below_4_neon(docs: *const u32, target: std::arch::aarch64::uint32x4_t) -> usize {
+    use std::arch::aarch64::*;
+    // SAFETY: the caller guarantees four readable `u32` values at `docs` and
+    // NEON is enabled by `target_feature`. Each `< target` lane is `u32::MAX`
+    // (`-1` mod 2^32), so `-sum` equals the prefix count in `0..=4` for sorted
+    // inputs without signedness conversion across the full `u32` domain.
+    unsafe { 0u32.wrapping_sub(vaddvq_u32(vcltq_u32(vld1q_u32(docs), target))) as usize }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn count_below_8_neon(docs: *const u32, target: std::arch::aarch64::uint32x4_t) -> usize {
+    use std::arch::aarch64::*;
+    // SAFETY: the caller guarantees eight readable `u32` values at `docs` and
+    // NEON is enabled by `target_feature`. Summing `-1`/`0` masks across eight
+    // lanes yields `-(count)` in `-8..=0` mod 2^32.
+    unsafe {
+        let lo = vld1q_u32(docs);
+        let hi = vld1q_u32(docs.add(4));
+        let below = vaddq_u32(vcltq_u32(lo, target), vcltq_u32(hi, target));
+        0u32.wrapping_sub(vaddvq_u32(below)) as usize
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn count_below_16_neon(docs: *const u32, target: std::arch::aarch64::uint32x4_t) -> usize {
+    use std::arch::aarch64::*;
+    // SAFETY: the caller guarantees sixteen readable `u32` values at `docs`
+    // and NEON is enabled by `target_feature`. Summing `-1`/`0` masks across
+    // sixteen lanes yields `-(count)` in `-16..=0` mod 2^32.
+    unsafe {
+        let v0 = vld1q_u32(docs);
+        let v1 = vld1q_u32(docs.add(4));
+        let v2 = vld1q_u32(docs.add(8));
+        let v3 = vld1q_u32(docs.add(12));
+        let b01 = vaddq_u32(vcltq_u32(v0, target), vcltq_u32(v1, target));
+        let b23 = vaddq_u32(vcltq_u32(v2, target), vcltq_u32(v3, target));
+        0u32.wrapping_sub(vaddvq_u32(vaddq_u32(b01, b23))) as usize
+    }
+}
+
+/// NEON `find_next_geq` for sequential cursor sweeps (such as bulk-AND merges):
+/// checks the first four elements with scalar loads to avoid the NEON-to-GP
+/// horizontal reduction latency (`vaddvq_u32`) on tight catch-up steps, then
+/// skips 16-document chunks before counting lanes `< target` with unsigned NEON
+/// comparisons (no sign-bit bias required).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn find_next_geq_neon(
+    docs: *const u32,
+    mut pos: usize,
+    end: usize,
+    target: u32,
+) -> usize {
+    use std::arch::aarch64::vdupq_n_u32;
+    // SAFETY: the caller provides `end` readable values and `pos <= end`, with
+    // `docs[pos..end]` sorted ascending. Every load stays strictly below `end`;
+    // NEON is enabled by `target_feature`.
+    unsafe {
+        for _ in 0..4 {
+            if pos >= end || *docs.add(pos) >= target {
+                return pos;
+            }
+            pos += 1;
+        }
+        let target_lanes = vdupq_n_u32(target);
+        while pos + 16 <= end {
+            if *docs.add(pos + 15) < target {
+                pos += 16;
+                continue;
+            }
+            return pos + count_below_16_neon(docs.add(pos), target_lanes);
+        }
+        if pos + 8 <= end {
+            if *docs.add(pos + 7) < target {
+                pos += 8;
+            } else {
+                return pos + count_below_8_neon(docs.add(pos), target_lanes);
+            }
+        }
+        if pos + 4 <= end {
+            if *docs.add(pos + 3) < target {
+                pos += 4;
+            } else {
+                return pos + count_below_4_neon(docs.add(pos), target_lanes);
+            }
+        }
+        find_next_geq_scalar(docs, pos, end, target)
+    }
+}
+
+/// NEON `find_next_geq` for whole-block seeks (up to 256 sorted DocIDs):
+/// skips 32-document chunks before halving to a 16-wide unsigned NEON count.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn find_next_geq_in_block_neon(
+    docs: *const u32,
+    mut pos: usize,
+    end: usize,
+    target: u32,
+) -> usize {
+    use std::arch::aarch64::vdupq_n_u32;
+    // SAFETY: the caller provides `end` readable values and `pos <= end`, with
+    // `docs[pos..end]` sorted ascending. Every load stays strictly below `end`;
+    // NEON is enabled by `target_feature`.
+    unsafe {
+        let target_lanes = vdupq_n_u32(target);
+        while pos + 32 <= end {
+            if *docs.add(pos + 31) < target {
+                pos += 32;
+                continue;
+            }
+            if *docs.add(pos + 15) < target {
+                return pos + 16 + count_below_16_neon(docs.add(pos + 16), target_lanes);
+            }
+            return pos + count_below_16_neon(docs.add(pos), target_lanes);
+        }
+        if pos + 16 <= end {
+            if *docs.add(pos + 15) < target {
+                pos += 16;
+            } else {
+                return pos + count_below_16_neon(docs.add(pos), target_lanes);
+            }
+        }
+        if pos + 8 <= end {
+            if *docs.add(pos + 7) < target {
+                pos += 8;
+            } else {
+                return pos + count_below_8_neon(docs.add(pos), target_lanes);
+            }
+        }
+        if pos + 4 <= end {
+            if *docs.add(pos + 3) < target {
+                pos += 4;
+            } else {
+                return pos + count_below_4_neon(docs.add(pos), target_lanes);
+            }
+        }
+        find_next_geq_scalar(docs, pos, end, target)
+    }
+}
+
 /// First index in `[pos, docs.len())` where `docs[index] >= target`, or
 /// `docs.len()` if there is none; `docs[pos..]` must be sorted.
 type FindNextGeqFn = unsafe fn(&[u32], usize, u32) -> usize;
@@ -111,7 +261,11 @@ lance_core::dispatch! {
         {
             &[FIND_NEXT_GEQ_LINEAR_AVX2, FIND_NEXT_GEQ_LINEAR]
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        {
+            &[FIND_NEXT_GEQ_LINEAR_NEON, FIND_NEXT_GEQ_LINEAR]
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             &[FIND_NEXT_GEQ_LINEAR]
         }
@@ -119,14 +273,18 @@ lance_core::dispatch! {
 }
 
 lance_core::dispatch! {
-    /// For a whole posting block. Without AVX2, a binary search beats the
-    /// linear catch-up.
+    /// For a whole posting block. Without AVX2 or NEON, a binary search beats
+    /// the linear catch-up.
     pub(super) static FIND_NEXT_GEQ_IN_BLOCK: Dispatch<FindNextGeqFn> = {
         #[cfg(target_arch = "x86_64")]
         {
             &[FIND_NEXT_GEQ_LINEAR_AVX2, FIND_NEXT_GEQ_BINARY]
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        {
+            &[FIND_NEXT_GEQ_BLOCK_NEON, FIND_NEXT_GEQ_BINARY]
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             &[FIND_NEXT_GEQ_BINARY]
         }
@@ -175,6 +333,38 @@ lance_core::target_kernel! {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+lance_core::target_kernel! {
+    #[target_features("neon")]
+    #[candidate(FIND_NEXT_GEQ_LINEAR_NEON: FindNextGeqFn)]
+    fn find_next_geq_linear_neon(docs: &[u32], pos: usize, target: u32) -> usize {
+        assert!(
+            pos <= docs.len(),
+            "posting position {pos} exceeds document count {}",
+            docs.len()
+        );
+        // SAFETY: the assertion guarantees `pos <= docs.len()`, and the NEON
+        // search reads only `docs[pos..docs.len()]`.
+        unsafe { find_next_geq_neon(docs.as_ptr(), pos, docs.len(), target) }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+lance_core::target_kernel! {
+    #[target_features("neon")]
+    #[candidate(FIND_NEXT_GEQ_BLOCK_NEON: FindNextGeqFn)]
+    fn find_next_geq_block_neon(docs: &[u32], pos: usize, target: u32) -> usize {
+        assert!(
+            pos <= docs.len(),
+            "posting position {pos} exceeds document count {}",
+            docs.len()
+        );
+        // SAFETY: the assertion guarantees `pos <= docs.len()`, and the NEON
+        // search reads only `docs[pos..docs.len()]`.
+        unsafe { find_next_geq_in_block_neon(docs.as_ptr(), pos, docs.len(), target) }
+    }
+}
+
 /// # Safety
 /// `docs` points at `end` readable values.
 #[inline]
@@ -209,10 +399,9 @@ fn scorer_upper_bound<S: Scorer + ?Sized>(query_weight: f32, scorer: &S) -> f32 
     if query_weight <= 0.0 {
         return 0.0;
     }
-    match scorer.doc_weight_upper_bound() {
-        Some(bound) if bound.is_finite() && bound >= 0.0 => query_weight * bound,
-        _ => f32::INFINITY,
-    }
+    finite_doc_weight_upper_bound(scorer)
+        .map(|bound| query_weight * bound)
+        .unwrap_or(f32::INFINITY)
 }
 
 /// Per-term data retained after same-position postings are unioned.
@@ -1170,6 +1359,14 @@ impl PostingIterator {
         matches!(&self.list, PostingList::Compressed(list) if list.impacts.is_some())
     }
 
+    #[cfg(test)]
+    pub(in crate::scalar::inverted) fn impact_block_size_for_test(&self) -> Option<usize> {
+        match &self.list {
+            PostingList::Compressed(list) if list.impacts.is_some() => Some(list.block_size),
+            _ => None,
+        }
+    }
+
     #[inline]
     pub(super) fn cost(&self) -> usize {
         if let Some(members) = &self.members {
@@ -1349,7 +1546,7 @@ impl PostingIterator {
                             .map(|value| *value as u32)
                             .collect(),
                     ),
-                    self.position as i32,
+                    self.position,
                 ))
             }
             PostingList::Compressed(ref list) => match list.positions.as_ref().ok_or_else(|| {
@@ -1374,7 +1571,7 @@ impl PostingIterator {
                     } else {
                         PositionValues::Owned(decompress_positions(positions))
                     };
-                    Ok(PositionCursor::new(values, self.position as i32))
+                    Ok(PositionCursor::new(values, self.position))
                 }
                 CompressedPositionStorage::SharedStream(stream) => {
                     let block_idx = self.index >> list.block_shift();
@@ -1447,7 +1644,7 @@ impl PostingIterator {
                             })?;
                             Ok(PositionCursor::new(
                                 PositionValues::Recycled(values),
-                                self.position as i32,
+                                self.position,
                             ))
                         }
                         PositionStreamCodec::VarintDocDelta => {
@@ -1500,7 +1697,7 @@ impl PostingIterator {
                                 .extend_from_slice(&compressed.position_values[start..end]);
                             Ok(PositionCursor::new(
                                 PositionValues::Recycled(values),
-                                self.position as i32,
+                                self.position,
                             ))
                         }
                     }
@@ -1550,7 +1747,7 @@ impl PostingIterator {
         values.values.sort_unstable();
         Ok(PositionCursor::new(
             PositionValues::Recycled(values),
-            self.position as i32,
+            self.position,
         ))
     }
 
@@ -2178,12 +2375,12 @@ impl<'a> PositionValues<'a> {
 #[derive(Debug)]
 pub(super) struct PositionCursor<'a> {
     pub(super) positions: PositionValues<'a>,
-    pub position_in_query: i32,
+    pub position_in_query: u32,
     index: usize,
 }
 
 impl<'a> PositionCursor<'a> {
-    fn new(positions: PositionValues<'a>, position_in_query: i32) -> Self {
+    fn new(positions: PositionValues<'a>, position_in_query: u32) -> Self {
         Self {
             positions,
             position_in_query,
@@ -2195,11 +2392,11 @@ impl<'a> PositionCursor<'a> {
         self.positions.len()
     }
 
-    pub(super) fn relative_position(&self) -> Option<i32> {
+    pub(super) fn relative_position(&self) -> Option<i64> {
         self.positions
             .as_slice()
             .get(self.index)
-            .map(|position| *position as i32 - self.position_in_query)
+            .map(|position| i64::from(*position) - i64::from(self.position_in_query))
     }
 
     /// Advance to the first position at or above `target` and return it, or
@@ -2238,13 +2435,12 @@ impl<'a> PositionCursor<'a> {
         values.get(self.index).copied()
     }
 
-    pub(super) fn advance_to_relative(&mut self, least_relative_pos: i32) {
+    pub(super) fn advance_to_relative(&mut self, least_relative_pos: i64) {
         if self.index >= self.len() {
             return;
         }
-        let least_pos = least_relative_pos + self.position_in_query;
-        let least_pos = least_pos.max(0) as u32;
+        let least_pos = least_relative_pos + i64::from(self.position_in_query);
         let values = self.positions.as_slice();
-        self.index += values[self.index..].partition_point(|&pos| pos < least_pos);
+        self.index += values[self.index..].partition_point(|&pos| i64::from(pos) < least_pos);
     }
 }

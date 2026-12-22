@@ -34,6 +34,7 @@ import pyarrow as pa
 import pytest
 from lance.namespace import LanceNamespace
 from lance_namespace import (
+    AlterTransactionRequest,
     BatchDeleteTableVersionsRequest,
     BatchDeleteTableVersionsResponse,
     CountTableRowsRequest,
@@ -61,6 +62,7 @@ from lance_namespace import (
     DescribeTableResponse,
     DescribeTableVersionRequest,
     DescribeTableVersionResponse,
+    DescribeTransactionRequest,
     DropNamespaceRequest,
     DropNamespaceResponse,
     DropTableRequest,
@@ -679,6 +681,35 @@ class TestTableBranchOperations:
         assert listed.branches["child"].parent_branch == "dev"
 
 
+def test_alter_transaction_applies_actions(tmp_path):
+    ns = lance.namespace.DirectoryNamespace(root=str(tmp_path))
+    location = ns.create_table(
+        CreateTableRequest(id=["table"]), table_to_ipc_bytes(create_test_data())
+    ).location
+    txn_id = ["table", lance.dataset(location).read_transaction(1).uuid]
+
+    def alter(*actions):
+        request = AlterTransactionRequest.from_dict({"id": txn_id, "actions": actions})
+        response = ns.alter_transaction(request)
+        described = ns.describe_transaction(DescribeTransactionRequest(id=txn_id))
+        assert response.status == described.status
+        assert response.properties == described.properties
+        return described
+
+    altered = alter(
+        {"setStatusAction": {"status": "Canceled"}},
+        {"setPropertyAction": {"key": "owner", "value": "etl"}},
+        {"setPropertyAction": {"key": "reason", "value": "duplicate"}},
+    )
+    assert altered.status.upper() == "CANCELED"
+    assert altered.properties["owner"] == "etl"
+    assert altered.properties["reason"] == "duplicate"
+
+    altered = alter({"unsetPropertyAction": {"key": "owner"}})
+    assert "owner" not in altered.properties
+    assert altered.properties["reason"] == "duplicate"
+
+
 class _ForeignCodeError(Exception):
     """Not a LanceNamespaceError, but carries the same integer code as
     TABLE_NOT_FOUND."""
@@ -1046,6 +1077,56 @@ def _get_ops_metric(ns_client, metric_name: str) -> int:
     """Helper to get a specific metric count from namespace client ops metrics."""
     metrics = ns_client.retrieve_ops_metrics()
     return metrics.get(metric_name, 0)
+
+
+@pytest.mark.parametrize(
+    "initial,current,relocated",
+    [
+        pytest.param(None, None, False, id="caller-only"),
+        pytest.param(None, "other", True, id="changed"),
+        pytest.param("catalog", None, True, id="withdrawn"),
+        pytest.param("caller", None, True, id="same-value-withdrawn"),
+        pytest.param("catalog", "catalog", False, id="namespace-override"),
+    ],
+)
+def test_managed_asof_endpoint_origin(tmp_path, initial, current, relocated):
+    # A local table exercises the same option comparison without an S3 service.
+    inner = lance.namespace.DirectoryNamespace(
+        root=str(tmp_path),
+        table_version_tracking_enabled="true",
+        manifest_enabled="true",
+    )
+    table_id = ["items"]
+    data = pa.table({"id": [1, 2]})
+    ds = lance.write_dataset(
+        data, namespace_client=inner, table_id=table_id, max_rows_per_file=1
+    )
+    cutoff = ds.versions()[0]["timestamp"] + timedelta(seconds=1)
+
+    class Catalog(CustomNamespace):
+        endpoint = initial
+
+        def describe_table(self, request):
+            response = super().describe_table(request)
+            options = {"user_agent": "catalog"}
+            if self.endpoint is not None:
+                options["endpoint"] = self.endpoint
+            self.endpoint = current
+            return response.model_copy(update={"storage_options": options})
+
+    context = (
+        pytest.raises(ValueError, match="opened location")
+        if relocated
+        else nullcontext()
+    )
+    with context:
+        snapshot = lance.dataset(
+            namespace_client=Catalog(inner),
+            table_id=table_id,
+            storage_options={"endpoint": "caller"},
+            asof=cutoff,
+        )
+        assert snapshot.to_table() == data
 
 
 @pytest.mark.parametrize("use_custom", [False, True], ids=["DirectoryNS", "CustomNS"])

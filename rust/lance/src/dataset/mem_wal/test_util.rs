@@ -25,12 +25,6 @@ use lance_io::object_store::{
     ObjectStore, ObjectStoreParams, ObjectStoreRegistry, WrappingObjectStore,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShardManifestRenameFailure {
-    BeforePublish,
-    AfterPublish,
-}
-
 #[derive(Debug)]
 struct HeadBarrier {
     started: oneshot::Sender<()>,
@@ -81,15 +75,19 @@ pub struct FailControls {
     get_barriers: StdMutex<Vec<GetBarrier>>,
     /// Fail every write whose path contains this substring.
     fail_writes_under: StdMutex<Option<String>>,
-    /// Hold only writes to the selected object path until released.
-    hold_write_path: StdMutex<Option<Path>>,
     held_put: StdMutex<Option<HeldPut>>,
-    /// Fail the atomic rename to this exact shard manifest destination.
-    manifest_rename_failure: StdMutex<Option<(Path, ShardManifestRenameFailure)>>,
-    manifest_rename_failures: AtomicUsize,
+    held_blob_put: StdMutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
 }
 
 impl FailControls {
+    /// Pause just the next `.blob` sidecar PUT before it writes to the inner store.
+    pub fn hold_next_blob_put(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, wait_for_put) = oneshot::channel();
+        let (release_put, release) = oneshot::channel();
+        *self.held_blob_put.lock().unwrap() = Some((entered, release));
+        (wait_for_put, release_put)
+    }
+
     /// Pause just the next PUT to a path, so a competing writer can publish first.
     pub fn hold_next_put(&self, path: Path) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (entered, wait_for_put) = oneshot::channel();
@@ -109,12 +107,8 @@ impl FailControls {
         self.block_sstable_puts.store(true, Ordering::SeqCst);
     }
     pub fn release_sstable_puts(&self) {
-        self.hold_write_path.lock().unwrap().take();
         self.block_sstable_puts.store(false, Ordering::SeqCst);
         self.sstable_put_release.notify_waiters();
-    }
-    pub fn hold_write_to(&self, path: Path) {
-        *self.hold_write_path.lock().unwrap() = Some(path);
     }
     pub fn sstable_attempts(&self) -> usize {
         self.sstable_put_attempts.load(Ordering::SeqCst)
@@ -128,8 +122,7 @@ impl FailControls {
         let released = self.sstable_put_release.notified();
         tokio::pin!(released);
         released.as_mut().enable();
-        let hold_path = self.hold_write_path.lock().unwrap().as_ref() == Some(location);
-        if self.block_sstable_puts.load(Ordering::SeqCst) || hold_path {
+        if self.block_sstable_puts.load(Ordering::SeqCst) {
             released.await;
         }
         if self
@@ -161,15 +154,6 @@ impl FailControls {
     /// Stop failing the writes [`Self::fail_writes_under`] targets.
     pub fn clear_write_failures(&self) {
         *self.fail_writes_under.lock().unwrap() = None;
-    }
-    pub fn fail_manifest_rename(&self, path: Path, failure: ShardManifestRenameFailure) {
-        *self.manifest_rename_failure.lock().unwrap() = Some((path, failure));
-    }
-    pub fn clear_manifest_rename_failure(&self) {
-        self.manifest_rename_failure.lock().unwrap().take();
-    }
-    pub fn manifest_rename_failures(&self) -> usize {
-        self.manifest_rename_failures.load(Ordering::SeqCst)
     }
     /// Whether a write to `location` should fail.
     fn fails_write(&self, location: &Path) -> bool {
@@ -342,6 +326,11 @@ impl OSObjectStore for FailingObjectStore {
             self.controls
                 .blob_put_attempts
                 .fetch_add(1, Ordering::SeqCst);
+            let held_blob = self.controls.held_blob_put.lock().unwrap().take();
+            if let Some((entered, release)) = held_blob {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
             if self.controls.block_blob_puts.load(Ordering::SeqCst) {
                 std::future::pending::<()>().await;
             }
@@ -462,27 +451,7 @@ impl OSObjectStore for FailingObjectStore {
     }
 
     async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> OSResult<()> {
-        let failure = self
-            .controls
-            .manifest_rename_failure
-            .lock()
-            .unwrap()
-            .as_ref()
-            .filter(|(path, _)| path == to)
-            .map(|(_, failure)| *failure);
-        if failure != Some(ShardManifestRenameFailure::BeforePublish) {
-            self.inner.rename_opts(from, to, opts).await?;
-        }
-        if failure.is_some() {
-            self.controls
-                .manifest_rename_failures
-                .fetch_add(1, Ordering::SeqCst);
-            return Err(object_store::Error::Generic {
-                store: "failing-test-store",
-                source: "injected shard manifest rename failure".into(),
-            });
-        }
-        Ok(())
+        self.inner.rename_opts(from, to, opts).await
     }
 }
 

@@ -276,6 +276,11 @@ use crate::{BufferScheduler, EncodingsIo, SubmittedIoRequest};
 pub(crate) mod byte_views;
 pub use byte_views::schema as byte_view_schema;
 mod late_reads;
+mod reservation;
+
+#[doc(hidden)]
+pub use reservation::retain_batch_reservation;
+use reservation::run_batch_decode;
 
 pub(crate) use late_reads::LateReadGuard;
 use late_reads::{Charge, LateWindow};
@@ -534,7 +539,9 @@ impl PageEncoding {
 }
 
 #[doc(hidden)]
-pub use crate::encodings::logical::primitive::bounded_count::bounded_page_decode_bytes;
+pub use crate::encodings::logical::primitive::bounded_count::{
+    bounded_page_decode_bytes, bounded_page_ranges_decode_bytes,
+};
 
 /// Metadata describing a page in a file
 ///
@@ -860,6 +867,20 @@ impl CoreFieldDecoderStrategy {
         )))
     }
 
+    /// The legacy `ArrayEncoding` carried by a page, if the file provides one.
+    ///
+    /// Callers in the v2.0 scheduler only see legacy pages, but the encoding comes
+    /// from the file: a page that claims a structural layout, or omits the inner
+    /// oneof, must be reported rather than unwrapped.
+    fn legacy_array_encoding(
+        page_encoding: &PageEncoding,
+    ) -> Option<&pb::array_encoding::ArrayEncoding> {
+        match page_encoding {
+            PageEncoding::Legacy(encoding) => encoding.array_encoding.as_ref(),
+            PageEncoding::Structural(_) | PageEncoding::Planar(_) => None,
+        }
+    }
+
     /// Helper method to verify the page encoding of a struct header column
     fn check_simple_struct(column_info: &ColumnInfo, field_name: &str) -> Result<()> {
         Self::ensure_values_encoded(column_info, field_name)?;
@@ -867,18 +888,29 @@ impl CoreFieldDecoderStrategy {
             return Err(Error::invalid_input_source(format!("Due to schema we expected a struct column but we received a column with {} pages and right now we only support struct columns with 1 page", column_info.page_infos.len()).into()));
         }
         let encoding = &column_info.page_infos[0].encoding;
-        match encoding.as_legacy().array_encoding.as_ref().unwrap() {
+        let array_encoding = Self::legacy_array_encoding(encoding).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "the column at index {} mapping to the input field {} is missing a legacy array encoding",
+                column_info.index, field_name
+            ))
+        })?;
+        match array_encoding {
             pb::array_encoding::ArrayEncoding::Struct(_) => Ok(()),
             _ => Err(Error::invalid_input_source(format!("Expected a struct encoding because we have a struct field in the schema but got the encoding {:?}", encoding).into())),
         }
     }
 
-    fn check_packed_struct(column_info: &ColumnInfo) -> bool {
-        let encoding = &column_info.page_infos[0].encoding;
-        matches!(
-            encoding.as_legacy().array_encoding.as_ref().unwrap(),
-            pb::array_encoding::ArrayEncoding::PackedStruct(_)
-        )
+    fn check_packed_struct(column_info: &ColumnInfo) -> Result<bool> {
+        let Some(page) = column_info.page_infos.first() else {
+            return Err(Error::invalid_input(format!(
+                "the column at index {} has no pages",
+                column_info.index
+            )));
+        };
+        Ok(matches!(
+            Self::legacy_array_encoding(&page.encoding),
+            Some(pb::array_encoding::ArrayEncoding::PackedStruct(_))
+        ))
     }
 
     fn create_list_scheduler(
@@ -962,16 +994,25 @@ impl CoreFieldDecoderStrategy {
         )))
     }
 
-    fn unwrap_blob(column_info: &ColumnInfo) -> Option<ColumnInfo> {
-        if let column_encoding::ColumnEncoding::Blob(blob) =
-            column_info.encoding.column_encoding.as_ref().unwrap()
-        {
-            let mut column_info = column_info.clone();
-            column_info.encoding = blob.inner.as_ref().unwrap().as_ref().clone();
-            Some(column_info)
-        } else {
-            None
-        }
+    fn unwrap_blob(column_info: &ColumnInfo) -> Result<Option<ColumnInfo>> {
+        let Some(column_encoding) = column_info.encoding.column_encoding.as_ref() else {
+            return Err(Error::invalid_input(format!(
+                "the column at index {} was missing a ColumnEncoding",
+                column_info.index
+            )));
+        };
+        let column_encoding::ColumnEncoding::Blob(blob) = column_encoding else {
+            return Ok(None);
+        };
+        let inner = blob.inner.as_ref().ok_or_else(|| {
+            Error::invalid_input(format!(
+                "the Blob column at index {} is missing its inner encoding",
+                column_info.index
+            ))
+        })?;
+        let mut column_info = column_info.clone();
+        column_info.encoding = inner.as_ref().clone();
+        Ok(Some(column_info))
     }
 
     fn create_structural_field_scheduler(
@@ -1313,7 +1354,7 @@ impl CoreFieldDecoderStrategy {
         } else if data_type.is_binary_like() {
             let column_info = column_infos.expect_next()?.clone();
             // Column is blob and user is asking for binary data
-            if let Some(blob_col) = Self::unwrap_blob(column_info.as_ref()) {
+            if let Some(blob_col) = Self::unwrap_blob(column_info.as_ref())? {
                 let desc_scheduler = self.create_primitive_scheduler(
                     &BLOB_DESC_LANCE_FIELD,
                     &blob_col,
@@ -1404,17 +1445,17 @@ impl CoreFieldDecoderStrategy {
                 let column_info = column_infos.expect_next()?;
 
                 // Column is blob and user is asking for descriptions
-                if let Some(blob_col) = Self::unwrap_blob(column_info.as_ref()) {
+                if let Some(blob_col) = Self::unwrap_blob(column_info.as_ref())? {
                     // Can use primitive scheduler here since descriptions are always packed struct
                     return self.create_primitive_scheduler(field, &blob_col, buffers, v20_ctx);
                 }
 
-                if Self::check_packed_struct(column_info) {
+                if Self::check_packed_struct(column_info)? {
                     // use packed struct encoding
                     self.create_primitive_scheduler(field, column_info, buffers, v20_ctx)
                 } else {
                     // use default struct encoding
-                    Self::check_simple_struct(column_info, &field.name).unwrap();
+                    Self::check_simple_struct(column_info, &field.name)?;
                     let num_rows = column_info
                         .page_infos
                         .iter()
@@ -1581,7 +1622,12 @@ impl DecodeBatchScheduler {
         decoder_config: &DecoderConfig,
         v20_admission: Option<Arc<V20AdmissionController>>,
     ) -> Result<Self> {
-        assert!(num_rows > 0);
+        if num_rows == 0 {
+            return Err(Error::invalid_input(
+                "Cannot create a decode scheduler for zero rows; empty reads must be \
+                 short-circuited by the caller",
+            ));
+        }
         let buffers = FileBuffers {
             positions_and_sizes: file_buffer_positions_and_sizes,
         };
@@ -1749,12 +1795,17 @@ impl DecodeBatchScheduler {
         priority: Option<Box<dyn PriorityRange>>,
     ) {
         let root_scheduler = self.root_scheduler.as_array();
+        // An empty selection schedules no rows. Guard the log bounds instead of
+        // indexing them so callers may pass an empty slice without panicking.
+        let Some((first_range, last_range)) = ranges.first().zip(ranges.last()) else {
+            return;
+        };
         let rows_requested = ranges.iter().map(|r| r.end - r.start).sum::<u64>();
         trace!(
             "Scheduling {} ranges across {}..{} ({} rows){}",
             ranges.len(),
-            ranges.first().unwrap().start,
-            ranges.last().unwrap().end,
+            first_range.start,
+            last_range.end,
             rows_requested,
             priority
                 .as_ref()
@@ -1820,6 +1871,11 @@ impl DecodeBatchScheduler {
         // tasks are scheduled at the same top level row.
         priority: Option<Box<dyn PriorityRange>>,
     ) {
+        if ranges.is_empty() {
+            // Nothing to schedule. Structural schedulers may assume at least one
+            // requested range, so short-circuit before constructing a job.
+            return;
+        }
         match &self.root_scheduler {
             RootScheduler::Array(_) => {
                 self.do_schedule_ranges_array(ranges, filter, io, schedule_action, priority)
@@ -2662,7 +2718,11 @@ impl<T: RootDecoderType> BatchDecodeIterator<T> {
             self.root_decoder.view_schema(),
         )?;
 
-        Ok(Some(batch))
+        let reservation = self
+            ._io_keepalive
+            .as_ref()
+            .and_then(|io| io.decode_reservation());
+        Ok(Some(retain_batch_reservation(batch, reservation)?))
     }
 }
 
@@ -3129,16 +3189,17 @@ impl StructuralBatchDecodeStream {
             let spawn_batch_decode_tasks = slf.spawn_batch_decode_tasks;
             let has_variable_width = slf.has_variable_width;
             let view_schema = slf.root_decoder.view_schema();
+            let reservation = slf
+                ._io_keepalive
+                .as_ref()
+                .and_then(|io| io.decode_reservation());
             let task = async move {
-                let (batch, data_size) = if spawn_batch_decode_tasks {
-                    lance_core::utils::tokio::spawn(async move {
-                        next_task.into_batch(emitted_batch_size_warning, view_schema)
-                    })
-                    .await
-                    .map_err(|err| Error::wrapped(err.into()))??
-                } else {
-                    next_task.into_batch(emitted_batch_size_warning, view_schema)?
-                };
+                let (batch, data_size) = run_batch_decode(
+                    move || next_task.into_batch(emitted_batch_size_warning, view_schema),
+                    reservation,
+                    spawn_batch_decode_tasks,
+                )
+                .await?;
                 // Dictionary blocks can expand when materialized as Arrow
                 // strings. Budget the buffers handed to the consumer instead
                 // of the smaller intermediate representation.
@@ -3217,7 +3278,7 @@ impl StructuralBatchDecodeStream {
             let view_schema = slf.root_decoder.view_schema();
             let result = next_task
                 .into_batch(emitted_batch_size_warning, view_schema)
-                .map(|(batch, data_size)| {
+                .and_then(|(batch, data_size)| {
                     if slf.batch_size_bytes.is_some() {
                         let data_size = if slf.has_variable_width {
                             batch
@@ -3240,7 +3301,11 @@ impl StructuralBatchDecodeStream {
                                 .store(next.max(1), Ordering::Relaxed);
                         }
                     }
-                    batch
+                    let reservation = slf
+                        ._io_keepalive
+                        .as_ref()
+                        .and_then(|io| io.decode_reservation());
+                    retain_batch_reservation(batch, reservation)
                 });
             Some((result, slf))
         })
@@ -4020,6 +4085,12 @@ async fn create_scheduler_decoder(
     let is_range_request = matches!(&requested_rows, RequestedRows::Ranges(_));
 
     let is_structural = column_infos[0].is_structural();
+    let admitted_io = config.io.decode_reservation().map(|_| config.io.clone());
+    if admitted_io.is_some() && !is_structural {
+        return Err(Error::not_supported(
+            "pre-admitted decoding requires structural encoding",
+        ));
+    }
     let spawn_structural_batch_decode_tasks = should_spawn_structural_batch_decode_tasks(
         is_range_request,
         num_rows,
@@ -4102,7 +4173,7 @@ async fn create_scheduler_decoder(
             spawn_structural_batch_decode_tasks,
             config.batch_size_bytes,
             config.decoder_config.batch_size_bytes_mode,
-            None,
+            admitted_io,
         )
         .into_stream_with_probe(is_range_request && filter.is_noop()));
     }
@@ -4127,7 +4198,7 @@ async fn create_scheduler_decoder(
             spawn_structural_batch_decode_tasks,
             config.batch_size_bytes,
             config.decoder_config.batch_size_bytes_mode,
-            None,
+            admitted_io,
         )
         .into_stream_with_probe(probe_width)
     } else {
@@ -4862,6 +4933,18 @@ impl RequestBatch {
 }
 
 impl EncodingsIo for RequestBatch {
+    fn has_payload_read_budget(&self) -> bool {
+        self.shared.inner.has_payload_read_budget()
+    }
+
+    fn decode_reservation(&self) -> Option<Arc<dyn Send + Sync>> {
+        self.shared.inner.decode_reservation()
+    }
+
+    fn with_decode_budget(&self, bytes: u64) -> Result<Option<Arc<dyn EncodingsIo>>> {
+        self.shared.inner.with_decode_budget(bytes)
+    }
+
     fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {
         self.shared.inner.scoped_io_stats()
     }
@@ -4922,6 +5005,7 @@ pub struct SchedulerContext {
     name: String,
     path: Vec<u32>,
     path_names: Vec<String>,
+    fsl_dimensions: Vec<u64>,
     v20_admission: Option<Arc<V20AdmissionController>>,
 }
 
@@ -4951,6 +5035,7 @@ impl SchedulerContext {
             name: "".to_string(),
             path: Vec::new(),
             path_names: Vec::new(),
+            fsl_dimensions: Vec::new(),
             v20_admission: None,
         }
     }
@@ -5014,6 +5099,26 @@ impl SchedulerContext {
 
     pub(crate) fn pop_index(&mut self) {
         self.path.pop();
+    }
+
+    pub(crate) fn push_fsl_dimension(&mut self, dimension: u64) {
+        self.fsl_dimensions.push(dimension);
+    }
+
+    pub(crate) fn pop_fsl_dimension(&mut self) {
+        self.fsl_dimensions.pop();
+    }
+
+    pub(crate) fn fsl_depth(&self) -> usize {
+        self.fsl_dimensions.len()
+    }
+
+    /// Product of enclosing structural fixed-size-list dimensions, or `None`
+    /// if a dimension is zero or the product overflows `u64`.
+    pub(crate) fn row_group_size(&self) -> Option<u64> {
+        self.fsl_dimensions.iter().try_fold(1u64, |acc, &dim| {
+            (dim > 0).then(|| acc.checked_mul(dim)).flatten()
+        })
     }
 
     pub fn path_name(&self) -> String {
@@ -5634,6 +5739,15 @@ pub async fn decode_batch(
     // The io is synchronous so it shouldn't be possible for any async stuff to still be in progress
     // Still, if we just use now_or_never we hit misfires because some futures (channels) need to be
     // polled twice.
+    if batch.num_rows == 0 {
+        // A zero-row batch has no pages to schedule. Match the non-empty path,
+        // which rebuilds the batch schema from fields and does not carry
+        // schema-level metadata into the decoded batch.
+        let arrow_schema = ArrowSchema::from(batch.schema.as_ref());
+        return Ok(RecordBatch::new_empty(Arc::new(ArrowSchema::new(
+            arrow_schema.fields().clone(),
+        ))));
+    }
 
     let io_scheduler = Arc::new(BufferScheduler::new(batch.data.clone())) as Arc<dyn EncodingsIo>;
     let cache = if let Some(cache) = cache {
@@ -5690,6 +5804,110 @@ mod tests {
     use futures::TryStreamExt;
     use std::{collections::VecDeque, sync::atomic::AtomicUsize, time::Duration};
     use tokio::sync::Barrier;
+
+    #[tokio::test]
+    async fn test_decode_batch_returns_empty_for_zero_rows() {
+        let arrow_schema =
+            ArrowSchema::new(vec![ArrowField::new("value", DataType::UInt32, false)]);
+        let schema = Arc::new(Schema::try_from(&arrow_schema).unwrap());
+        let batch = EncodedBatch {
+            data: Bytes::new(),
+            page_table: Vec::new(),
+            schema,
+            top_level_columns: Vec::new(),
+            num_rows: 0,
+        };
+        let decoded = decode_batch(
+            &batch,
+            &FilterExpression::no_filter(),
+            Arc::new(DecoderPlugins {}),
+            false,
+            EncodedBatchLayout::Structural,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(decoded.num_rows(), 0);
+        assert_eq!(decoded.num_columns(), 1);
+        assert_eq!(decoded.schema().as_ref(), &arrow_schema);
+    }
+
+    #[tokio::test]
+    async fn test_decode_scheduler_rejects_zero_rows() {
+        let arrow_schema =
+            ArrowSchema::new(vec![ArrowField::new("value", DataType::UInt32, false)]);
+        let schema = Schema::try_from(&arrow_schema).unwrap();
+        let column_infos: Vec<Arc<ColumnInfo>> = Vec::new();
+        let file_buffers: Vec<(u64, u64)> = Vec::new();
+        let io = Arc::new(BufferScheduler::new(Bytes::new())) as Arc<dyn EncodingsIo>;
+        let Err(error) = DecodeBatchScheduler::try_new(
+            &schema,
+            &[],
+            &column_infos,
+            &file_buffers,
+            0,
+            Arc::new(DecoderPlugins {}),
+            io,
+            Arc::new(LanceCache::no_cache()),
+            &FilterExpression::no_filter(),
+            &DecoderConfig::default(),
+        )
+        .await
+        else {
+            panic!("expected an invalid-input error for zero rows");
+        };
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn test_schedule_empty_ranges_is_a_noop() {
+        #[derive(Debug)]
+        struct NoopScheduler;
+
+        #[derive(Debug)]
+        struct NoopJob;
+
+        impl StructuralSchedulingJob for NoopJob {
+            fn schedule_next(
+                &mut self,
+                _context: &mut SchedulerContext,
+            ) -> Result<Vec<ScheduledScanLine>> {
+                Ok(Vec::new())
+            }
+        }
+
+        impl StructuralFieldScheduler for NoopScheduler {
+            fn initialize<'a>(
+                &'a mut self,
+                _requested_ranges: Option<&'a [Range<u64>]>,
+                _filter: &'a FilterExpression,
+                _context: &'a SchedulerContext,
+            ) -> BoxFuture<'a, Result<()>> {
+                std::future::ready(Ok(())).boxed()
+            }
+
+            fn schedule_ranges<'a>(
+                &'a self,
+                _ranges: &[Range<u64>],
+                _filter: &FilterExpression,
+            ) -> Result<Box<dyn StructuralSchedulingJob + 'a>> {
+                Ok(Box::new(NoopJob))
+            }
+        }
+
+        let mut scheduler = DecodeBatchScheduler {
+            root_scheduler: RootScheduler::Structural(Box::new(NoopScheduler)),
+            root_fields: Fields::empty(),
+            cache: Arc::new(LanceCache::no_cache()),
+            outer_batch: None,
+            v20_admission: None,
+        };
+        let io = Arc::new(BufferScheduler::new(Bytes::new())) as Arc<dyn EncodingsIo>;
+        let messages = scheduler
+            .schedule_ranges_to_vec(&[], &FilterExpression::no_filter(), io, None)
+            .unwrap();
+        assert!(messages.is_empty());
+    }
 
     #[derive(Debug)]
     struct LiteralPage(u32);
@@ -9501,5 +9719,62 @@ mod tests {
             assert_eq!(b1.num_rows(), t1.num_rows as usize);
             assert_eq!(b2.num_rows(), t2.num_rows as usize);
         }
+    }
+
+    #[test]
+    fn struct_page_without_legacy_array_encoding_is_rejected() {
+        let info = ColumnInfo {
+            index: 3,
+            page_infos: Arc::from([PageInfo {
+                num_rows: 1,
+                priority: 0,
+                encoding: PageEncoding::Legacy(pb::ArrayEncoding {
+                    array_encoding: None,
+                }),
+                buffer_offsets_and_sizes: Arc::new([]),
+            }]),
+            buffer_offsets_and_sizes: Arc::new([]),
+            encoding: pb::ColumnEncoding {
+                column_encoding: Some(pb::column_encoding::ColumnEncoding::Values(())),
+            },
+        };
+
+        let error = CoreFieldDecoderStrategy::check_simple_struct(&info, "s").unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("missing a legacy array encoding"),
+            "{error}"
+        );
+
+        // Without the inner oneof there is no packed struct either, but no panic.
+        assert!(!CoreFieldDecoderStrategy::check_packed_struct(&info).unwrap());
+    }
+
+    #[test]
+    fn blob_column_without_inner_encoding_is_rejected() {
+        let mut info = root_column(1);
+        info.encoding = pb::ColumnEncoding {
+            column_encoding: None,
+        };
+        let error = CoreFieldDecoderStrategy::unwrap_blob(&info).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(
+            error.to_string().contains("missing a ColumnEncoding"),
+            "{error}"
+        );
+
+        info.encoding = pb::ColumnEncoding {
+            column_encoding: Some(pb::column_encoding::ColumnEncoding::Blob(Box::new(
+                pb::Blob { inner: None },
+            ))),
+        };
+        let error = CoreFieldDecoderStrategy::unwrap_blob(&info).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(
+            error.to_string().contains("missing its inner encoding"),
+            "{error}"
+        );
     }
 }

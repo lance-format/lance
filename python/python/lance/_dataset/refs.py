@@ -30,6 +30,13 @@ class Branch(TypedDict):
     metadata: Dict[str, str]
 
 
+class BranchDeletionBlockers(TypedDict):
+    """References and the versions they pin on the branch under inspection."""
+
+    branches: list[tuple[str, int]]
+    tags: list[tuple[str, int]]
+
+
 class Version(TypedDict):
     version: int
     timestamp: int | datetime
@@ -73,7 +80,10 @@ class Tags:
     def observe(self, tag: str) -> TagSnapshot:
         """Read a tag and retain its generation while deciding whether to promote it.
 
-        Inspect ``contents``, then call ``update(reference)`` on the same observation.
+        Inspect ``contents``, then call ``update(reference)`` to retain metadata or
+        ``publish(target, metadata)`` to replace it together with the reference.
+        Pass a checked-out LanceDataset from the same table and keep it unchanged
+        during validation and publication. An empty dict clears the metadata.
         An intervening write or deletion raises ValueError at update. Call ``close()``
         to abandon an observation and release its local file descriptor.
         Observations are process-local. Native memory, supported Unix filesystems,
@@ -91,7 +101,9 @@ class Tags:
             release = ds.tags.observe("release")
             try:
                 if release.contents["version"] == 1:
-                    release.update(2)
+                    target = ds.checkout_version(2)
+                    if validate(target):
+                        release.publish(target, {"qa": "passed"})
             finally:
                 release.close()
         """
@@ -270,6 +282,41 @@ class Branches:
     def __init__(self, dataset: _Dataset):
         self._ds = dataset
 
+    def get(self, branch: str) -> Branch:
+        """
+        Get metadata for a named branch without listing all branches.
+
+        Parameters
+        ----------
+        branch : str
+            Name of the branch.
+
+        Returns
+        -------
+        Branch
+            Branch metadata with the same fields as the values returned by
+            :meth:`list`. The ``parent_version`` field identifies the version
+            of the parent branch from which this branch was created.
+
+        Raises
+        ------
+        ValueError
+            If the branch does not exist, its name is invalid, or it is
+            ``"main"``, which has no branch metadata file.
+
+        Examples
+        --------
+        >>> import tempfile
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> with tempfile.TemporaryDirectory() as uri:
+        ...     ds = lance.write_dataset(pa.table({"id": [1, 2]}), uri)
+        ...     dev = ds.create_branch("dev", metadata={"owner": "analytics"})
+        ...     ds.branches.get("dev")["metadata"]["owner"]
+        'analytics'
+        """
+        return self._ds.get_branch(branch)
+
     def list(self) -> dict[str, Branch]:
         """
         List all dataset branches.
@@ -286,6 +333,35 @@ class Branches:
         List all dataset branches ordered by parent version.
         """
         return self._ds.branches_ordered(order)
+
+    def deletion_blockers(self, branch: str) -> BranchDeletionBlockers:
+        """List descendants and tags that prevent deleting a named branch.
+
+        Both lists contain pairs of a name and a version of ``branch``, including
+        indirect descendants. The two metadata listings can observe different
+        instants. An empty result does not guarantee that deletion will succeed.
+
+        Raises
+        ------
+        ValueError
+            If the branch is missing, invalid, or the default branch.
+        OSError
+            If reference metadata cannot be read or records for the same
+            branch name disagree on its ancestry.
+
+        Examples
+        --------
+        >>> import tempfile
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> with tempfile.TemporaryDirectory() as uri:
+        ...     ds = lance.write_dataset(pa.table({"id": [1]}), uri)
+        ...     dev = ds.create_branch("dev")
+        ...     ds.tags.create("release", ("dev", 1))
+        ...     ds.branches.deletion_blockers("dev")
+        {'branches': [], 'tags': [('release', 1)]}
+        """
+        return self._ds.branch_deletion_blockers(branch)
 
     def delete(self, branch: str) -> None:
         """

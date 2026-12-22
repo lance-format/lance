@@ -28,6 +28,7 @@ use crate::object_store::{
     DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, DEFAULT_MAX_IOP_SIZE, ObjectStore,
     ObjectStoreParams, ObjectStoreProvider, StorageOptions, StorageOptionsAccessor,
     dynamic_credentials::build_dynamic_credential_provider,
+    storage_options::find_option,
     throttle::{
         AimdThrottleState, Transport, cloud_http_connector, reject_http_connector_for_opendal,
         shared_throttle_state, with_throttling,
@@ -271,7 +272,9 @@ impl GcsStoreProvider {
             build_dynamic_credential_provider::<GcpCredential>(accessor).await?
         {
             builder = builder.with_credentials(credentials);
-        } else if let Some(storage_token) = storage_options.get("google_storage_token") {
+        } else if let Some(storage_token) =
+            find_option(&storage_options.0, &["google_storage_token"])
+        {
             let credential = GcpCredential {
                 bearer: storage_token.clone(),
             };
@@ -317,6 +320,11 @@ impl GcsStoreProvider {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for GcsStoreProvider {
+    fn builtin_physical_provider_token(&self) -> Option<super::BuiltinPhysicalProviderToken> {
+        Some(super::BuiltinPhysicalProviderToken::new(
+            super::BuiltinPhysicalStoreKind::Gcp,
+        ))
+    }
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         let block_size = params.block_size.unwrap_or(DEFAULT_CLOUD_BLOCK_SIZE);
         let mut storage_options =
@@ -383,6 +391,10 @@ impl ObjectStoreProvider for GcsStoreProvider {
                 )
             }),
             opendal_path_encoding: use_opendal.then(|| Arc::downgrade(&inner)),
+            builtin_physical_store: Some((
+                super::BuiltinPhysicalStoreKind::Gcp,
+                Arc::downgrade(&inner),
+            )),
             inner,
             external_blob_inner: None,
             _external_blob_origin: None,
@@ -421,7 +433,7 @@ impl StorageOptions {
         for (os_key, os_value) in std::env::vars_os() {
             if let (Some(key), Some(value)) = (os_key.to_str(), os_value.to_str())
                 && key.eq_ignore_ascii_case(token_key)
-                && !self.0.contains_key(token_key)
+                && find_option(&self.0, &[token_key]).is_none()
             {
                 self.0.insert(token_key.to_string(), value.to_string());
             }

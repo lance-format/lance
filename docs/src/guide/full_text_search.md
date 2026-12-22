@@ -376,9 +376,54 @@ A column can have several FTS indices with different analyzers or fragment cover
 
 All clauses must resolve to the selected index's single canonical field. Omitted fields and document granularity are inferred from the index; explicit values must agree. Empty names, missing indices, non-FTS indices, incompatible fields or granularity, and phrase queries without indexed positions fail with an error. Explicit FTS segment UUIDs must also belong to the selected logical index.
 
-An index with empty or partial fragment coverage is valid. Ordinary FTS retrieval scans unindexed rows with the selected index's analyzer; `fast_search` skips that fallback. Existing behavior for combined searches is preserved: FTS reranking of vector candidates evaluates their text directly, including candidates outside the selected FTS index's coverage. Java's global statistics cover committed index segments and exclude unindexed rows.
+An index with empty or partial fragment coverage is valid. Ordinary FTS retrieval scans unindexed rows with the selected index's analyzer; `fast_search` skips that fallback. Existing behavior for combined searches is preserved: FTS reranking of vector candidates evaluates their text directly, including candidates outside the selected FTS index's coverage.
 
 Without a name, Lance preserves its existing selection: the first compatible index in the dataset snapshot's metadata order, including indices with empty coverage. There is no preference for newer indices or greater coverage. Named selection applies to ordinary `Dataset` queries; MemWAL queries do not support this option.
+
+### Search MemWAL tables from Java
+
+For a table with an unenforced primary key, MemWAL initialized, a maintained
+inverted index on `name`, a live writer, and a matching input reader, flush
+before opening a separate reader (in the same or another process):
+
+```java
+writer.put(inputReader);
+writer.flush();
+try (Dataset reader = Dataset.open().allocator(allocator).uri(path).build();
+    LsmScanner scan = LsmScanner.latest(reader);
+    ArrowReader hits =
+        scan.fullTextSearch(FullTextQuery.match("ocean", "name")).scanBatches()) {
+  while (hits.loadNextBatch()) {
+    consume(hits.getVectorSchemaRoot());
+  }
+}
+```
+
+Here `consume` stands for application code. To reuse discovered snapshots
+across multiple scans or planners on the same dataset version, call
+`LsmScanner.fromSnapshots(reader, ShardSnapshot.discover(reader))`.
+
+### Export global BM25 statistics
+
+Unlike ordinary FTS retrieval, global BM25 statistics in Python and Java cover
+only the committed segments of the selected index, not unindexed rows. In
+Python, use a typed query and pass the logical index name explicitly:
+
+```python
+from lance.query import MatchQuery
+
+query = MatchQuery("train Boston", "body")
+exported = {
+    "query": query,
+    "version": dataset.version,
+    "snapshot_identity": dataset.snapshot_identity,
+    "payload": dataset.fts_global_statistics(query, index_name="body_idx"),
+}
+```
+
+The payload is opaque bytes. Keep it associated with the original query,
+dataset version, and snapshot identity when passing it between processes.
+Exporting statistics does not run a distributed search.
 
 ## Phrase Queries
 

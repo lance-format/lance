@@ -140,6 +140,7 @@ if _PANDAS_AVAILABLE:
         no_default,
         register_extension_dtype,
     )
+    from pandas.api.indexers import check_array_indexer
     from pandas.api.types import is_integer
 
     # Define Pandas and register Pandas extensions
@@ -182,12 +183,15 @@ if _PANDAS_AVAILABLE:
         def __getitem__(self, item):
             if isinstance(item, int) or is_integer(item):
                 return self.data[item].as_py()
-            elif isinstance(item, slice):
+            if isinstance(item, slice):
                 return PandasBFloat16Array(self.data[item])
-            elif isinstance(item, np.ndarray) and np.issubdtype(item.dtype, np.bool_):
-                return PandasBFloat16Array(self.data.filter(pa.array(item)))
-            else:
+
+            item = check_array_indexer(self, item)
+            if not isinstance(item, np.ndarray):
                 raise NotImplementedError()
+            if np.issubdtype(item.dtype, np.bool_):
+                return PandasBFloat16Array(self.data.filter(pa.array(item)))
+            return self.take(item)
 
         def __len__(self):
             return len(self.data)
@@ -254,8 +258,21 @@ if _PANDAS_AVAILABLE:
             if data.null_count > 0:
                 if na_value is no_default:
                     na_value = self.dtype.na_value
+                mask = storage.is_null().to_numpy(zero_copy_only=False)
+                if (
+                    na_value is None
+                    and dtype is not None
+                    and np.dtype(dtype) in (np.float32, np.float64)
+                ):
+                    # Keep NumPy's object-cast behavior for signaling NaNs.
+                    with np.errstate(invalid="ignore"):
+                        has_nan = np.isnan(values).any()
+                    if not has_nan:
+                        result = values.astype(dtype)
+                        result[mask] = np.nan
+                        return result
                 values = values.astype(object)
-                values[storage.is_null().to_numpy(zero_copy_only=False)] = na_value
+                values[mask] = na_value
                 if dtype is None:
                     # A NaN fill fits in bfloat16; anything else (None, pd.NA)
                     # needs an object array, as before.

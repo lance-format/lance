@@ -539,6 +539,241 @@ def test_filter_on_column_beside_unsupported_substrait_type(tmp_path, column):
     assert ds.to_table()["id"].to_pylist() == [12]
 
 
+_NS_FILTER_TIME = datetime(2024, 1, 2, 3, 4, 5, 678901)
+
+
+@pytest.mark.parametrize("tz", [None, "UTC", "America/New_York"])
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize(
+    "make_expr",
+    [
+        pytest.param(lambda ts, t: ts == t, id="eq"),
+        pytest.param(lambda ts, t: ts != t, id="ne"),
+        pytest.param(lambda ts, t: ts < t, id="lt"),
+        pytest.param(lambda ts, t: ts <= t, id="le"),
+        pytest.param(lambda ts, t: ts > t, id="gt"),
+        pytest.param(lambda ts, t: ts >= t, id="ge"),
+        pytest.param(lambda ts, t: ~(ts >= t), id="not"),
+        pytest.param(lambda ts, t: ts >= t.replace(microsecond=0), id="seconds"),
+        pytest.param(lambda ts, t: (ts > t) & (pc.field("id") < 5), id="two_columns"),
+        pytest.param(lambda ts, t: ts > pd.Timestamp(t).as_unit("ns"), id="pandas_ns"),
+        pytest.param(
+            lambda ts, t: (
+                ts > pa.scalar(t).cast(pa.timestamp("ns", t.tzinfo and str(t.tzinfo)))
+            ),
+            id="arrow_ns",
+        ),
+        pytest.param(lambda ts, t: pc.field("s", "ts") <= t, id="struct_field"),
+    ],
+)
+def test_pyarrow_filter_on_nanosecond_timestamp(tmp_path: Path, make_expr, indexed, tz):
+    """PyArrow cannot write nanosecond literals to Substrait. The PyArrow table
+    filter is the expected result."""
+    time = (
+        _NS_FILTER_TIME if tz is None else _NS_FILTER_TIME.replace(tzinfo=ZoneInfo(tz))
+    )
+    base = pa.scalar(time).cast(pa.timestamp("ns", tz)).value
+    # Neighbors less than a microsecond away must not compare as equal.
+    values = [None, base - 1000, base - 1, base, base + 1, base + 999, base + 1000, -1]
+    ts = pa.array(values, pa.timestamp("ns", tz))
+    table = pa.table(
+        {
+            "id": range(len(values)),
+            "ts": ts,
+            "s": pa.StructArray.from_arrays([ts], ["ts"]),
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=5)
+    if indexed:
+        ds.create_scalar_index("ts", "BTREE")
+
+    expr = make_expr(pc.field("ts"), time)
+    expected = table.filter(expr)["id"].to_pylist()
+    assert 0 < len(expected) < len(values)
+    assert sorted(ds.to_table(filter=expr)["id"].to_pylist()) == expected
+    assert ds.count_rows(filter=expr) == len(expected)
+
+    ds.delete(expr)
+    kept = [i for i in range(len(values)) if i not in expected]
+    assert sorted(ds.to_table()["id"].to_pylist()) == kept
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pytest.param(pc.field("u8") == 5, id="uint8"),
+        pytest.param(pc.field("u8") < 300, id="uint8_out_of_range"),
+        pytest.param(pc.field("u8") != -1, id="uint8_negative"),
+        pytest.param(~(pc.field("u16") >= 5), id="uint16_not"),
+        pytest.param(pc.field("u32") > 5, id="uint32"),
+        pytest.param(pc.field("u64") <= 5, id="uint64"),
+        pytest.param(pc.field("i8") < 300, id="int8_out_of_range"),
+        pytest.param(pc.field("f32") > 0.7, id="float32_gt"),
+        pytest.param(pc.field("f32") >= 0.1, id="float32_ge"),
+        pytest.param(pc.field("f32") == 0.7, id="float32_eq"),
+        pytest.param(pc.field("fsb") == b"0005", id="fixed_size_binary"),
+        pytest.param(pc.field("fsb") < b"00055", id="fixed_size_binary_longer"),
+        pytest.param(pc.field("s", "i8") > 200, id="struct_int8"),
+        pytest.param(
+            (pc.field("u8") > 3) & (pc.field("fsb") != b"0007"), id="two_columns"
+        ),
+    ],
+)
+@pytest.mark.parametrize("indexed", [False, True])
+def test_pyarrow_filter_with_wider_literal(tmp_path: Path, expr, indexed):
+    """PyArrow casts the column in these comparisons, which its Substrait
+    serializer rejects. The PyArrow dataset filter is the expected result."""
+    values = [None, *range(10)]
+    floats = [None, *(v / 10 for v in range(10))]
+    table = pa.table(
+        {
+            "id": range(len(values)),
+            "u8": pa.array(values, pa.uint8()),
+            "u16": pa.array(values, pa.uint16()),
+            "u32": pa.array(values, pa.uint32()),
+            "u64": pa.array(values, pa.uint64()),
+            "i8": pa.array(values, pa.int8()),
+            "f32": pa.array(floats, pa.float32()),
+            "fsb": pa.array(
+                [None if v is None else b"%04d" % v for v in values], pa.binary(4)
+            ),
+            "s": pa.array([{"i8": v} for v in values], pa.struct([("i8", pa.int8())])),
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=6)
+    if indexed:
+        for column in ["u8", "u16", "u32", "u64", "i8", "f32", "fsb"]:
+            ds.create_scalar_index(column, "BTREE")
+
+    expected = table.filter(expr)["id"].to_pylist()
+    assert sorted(ds.to_table(filter=expr)["id"].to_pylist()) == expected
+    assert ds.count_rows(filter=expr) == len(expected)
+
+    ds.delete(expr)
+    kept = [i for i in range(len(values)) if i not in expected]
+    assert sorted(ds.to_table()["id"].to_pylist()) == kept
+
+
+def test_duckdb_filter_on_nanosecond_timestamp(tmp_path: Path):
+    duckdb = pytest.importorskip("duckdb")
+
+    times = [datetime(2024, 1, 1), datetime(2024, 1, 2), None]
+    table = pa.table({"id": [1, 2, 3], "ts": pa.array(times).cast(pa.timestamp("ns"))})
+    ds = lance.write_dataset(table, tmp_path)  # noqa: F841
+    query = "SELECT id FROM ds WHERE ts >= '2024-01-02'"
+    assert duckdb.sql(query).fetchall() == [(2,)]
+
+
+def test_pyarrow_filter_rejects_sub_microsecond_literal(tmp_path: Path):
+    """A literal that microseconds cannot hold must fail, not be rounded."""
+    table = pa.table({"ts": pa.array([0, 1, 2], pa.timestamp("ns"))})
+    ds = lance.write_dataset(table, tmp_path)
+    with pytest.raises(pa.ArrowNotImplementedError):
+        ds.to_table(filter=pc.field("ts") >= pa.scalar(1, pa.timestamp("ns")))
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        # Rows 0 and 1 match in float32 arithmetic, but only row 1 in float64.
+        pytest.param(
+            (pc.field("f") + pa.scalar(0.1, pa.float32())) > 0.70000004, id="float32"
+        ),
+        pytest.param(
+            (pc.field("u") == 5) & (pc.field("f") * pc.field("f") > 0.5), id="nested"
+        ),
+    ],
+)
+def test_pyarrow_filter_rejects_widened_arithmetic(tmp_path: Path, expr):
+    """Binding the columns as wider types would change the arithmetic, so the
+    expression is rejected instead of selecting or deleting other rows."""
+    table = pa.table(
+        {
+            "id": [0, 1, 2],
+            "f": pa.array([0.6, 0.7, None], pa.float32()),
+            "u": pa.array([5, 5, 5], pa.uint8()),
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path)
+    with pytest.raises(pa.ArrowInvalid):
+        ds.to_table(filter=expr)
+    with pytest.raises(pa.ArrowInvalid):
+        ds.delete(~expr)
+    assert ds.count_rows() == 3
+
+
+def _ns_table_with_other_columns():
+    values = [None, *range(8)]
+    base = pa.scalar(_NS_FILTER_TIME).cast(pa.timestamp("ns")).value
+    return pa.table(
+        {
+            "id": range(len(values)),
+            "ts": pa.array(
+                [None if v is None else base + (v - 2) * 500 for v in values],
+                pa.timestamp("ns"),
+            ),
+            "u8": pa.array(values, pa.uint8()),
+            "f": pa.array(
+                [None if v is None else v / 10 for v in values], pa.float32()
+            ),
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "make_expr",
+    [
+        pytest.param(
+            lambda t: (pc.field("ts") > t) & (pc.field("u8") != 6), id="wider_literal"
+        ),
+        pytest.param(
+            lambda t: (pc.field("ts") > t) | (pc.field("id") + 1 < 3), id="arithmetic"
+        ),
+    ],
+)
+def test_pyarrow_filter_on_nanosecond_timestamp_with_other_columns(
+    tmp_path: Path, make_expr
+):
+    """A nanosecond timestamp comparison next to a wider literal, or next to
+    arithmetic that needs no wider binding. The PyArrow table filter is the
+    expected result."""
+    table = _ns_table_with_other_columns()
+    ds = lance.write_dataset(table, tmp_path)
+    expr = make_expr(_NS_FILTER_TIME)
+    expected = table.filter(expr)["id"].to_pylist()
+    assert 0 < len(expected) < table.num_rows
+    assert sorted(ds.to_table(filter=expr)["id"].to_pylist()) == expected
+    assert ds.count_rows(filter=expr) == len(expected)
+
+
+def test_pyarrow_filter_rejects_widened_arithmetic_with_nanosecond_timestamp(
+    tmp_path: Path,
+):
+    """Binding the timestamp in microseconds must not let arithmetic on a
+    widened column through."""
+    ds = lance.write_dataset(_ns_table_with_other_columns(), tmp_path)
+    expr = (
+        (pc.field("ts") > _NS_FILTER_TIME)
+        & (pc.field("u8") == 5)
+        & (pc.field("f") * pc.field("f") > 0.5)
+    )
+    with pytest.raises((pa.ArrowInvalid, pa.ArrowNotImplementedError)):
+        ds.to_table(filter=expr)
+    with pytest.raises((pa.ArrowInvalid, pa.ArrowNotImplementedError)):
+        ds.delete(~expr)
+    assert ds.count_rows() == 9
+
+
+def test_duckdb_fixed_size_binary_filter(tmp_path: Path):
+    duckdb = pytest.importorskip("duckdb")
+
+    table = pa.table(
+        {"id": [1, 2, 3], "key": pa.array([b"aa", b"bb", None], pa.binary(2))}
+    )
+    ds = lance.write_dataset(table, tmp_path)  # noqa: F841
+    assert duckdb.sql("SELECT id FROM ds WHERE key = 'bb'::BLOB").fetchall() == [(2,)]
+
+
 @pytest.mark.skip(
     reason="requires a release build; see "
     "https://github.com/lance-format/lance/pull/4190"

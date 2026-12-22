@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use futures::future::BoxFuture;
 use lance_core::utils::backoff::Backoff;
 
 use lance_core::utils::tracing::{AUDIT_MODE_DELETE, AUDIT_TYPE_TRANSACTION, TRACE_FILE_AUDIT};
@@ -182,7 +186,9 @@ pub(super) async fn verify_commit_outcome(
             Ok(Some((manifest, location))) => {
                 // Only a guarded first publication can rule out a pending write
                 // at the other key before inspecting the winner there.
-                if required_scheme.is_some_and(|scheme| location.naming_scheme != scheme) {
+                if required_scheme.is_some_and(|scheme| location.naming_scheme != scheme)
+                    || validate_paired_feature_flags(&manifest).is_err()
+                {
                     return CommitOutcome::Unknown;
                 }
                 if keyed_append
@@ -388,6 +394,7 @@ pub async fn write_manifest_file(
         None,
         may_change_schema,
         hooks,
+        None,
     )
     .await
 }
@@ -429,6 +436,45 @@ pub(super) async fn write_manifest_file_for_transaction(
         Some((attempted, submitted, initial_publication)),
         may_change_schema,
         hooks,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn write_manifest_file_for_transaction_with_barrier(
+    storage: impl FnOnce() -> crate::TableStorage,
+    object_store: &ObjectStore,
+    commit_handler: &dyn CommitHandler,
+    base_path: &Path,
+    manifest: &mut Manifest,
+    prev_manifest: Option<&Manifest>,
+    indices: Option<Vec<IndexMetadata>>,
+    config: &ManifestBuildConfig,
+    naming_scheme: ManifestNamingScheme,
+    transaction: Option<lance_table::format::Transaction>,
+    attempted: &Transaction,
+    submitted: &mut bool,
+    initial_publication: Option<&mut InitialManifestPublication>,
+    may_change_schema: bool,
+    hooks: CommitHooks<'_>,
+    durability_barrier: Option<BoxFuture<'static, Result<()>>>,
+) -> std::result::Result<ManifestLocation, CommitError> {
+    publish_manifest(
+        object_store,
+        commit_handler,
+        base_path,
+        manifest,
+        indices,
+        config,
+        naming_scheme,
+        transaction,
+        prev_manifest,
+        storage,
+        Some((attempted, submitted, initial_publication)),
+        may_change_schema,
+        hooks,
+        durability_barrier,
     )
     .await
 }
@@ -452,6 +498,7 @@ async fn publish_manifest(
     )>,
     may_change_schema: bool,
     hooks: CommitHooks<'_>,
+    durability_barrier: Option<BoxFuture<'static, Result<()>>>,
 ) -> std::result::Result<ManifestLocation, CommitError> {
     manifest.update_max_field_id();
     validate_paired_feature_flags(manifest)?;
@@ -576,6 +623,9 @@ async fn publish_manifest(
 
     match attempted {
         Some((attempted, submitted, Some(initial_publication))) => {
+            if let Some(barrier) = durability_barrier {
+                barrier.await.map_err(CommitError::OtherError)?;
+            }
             *submitted = true;
             commit_handler
                 .commit_new_history(
@@ -594,22 +644,55 @@ async fn publish_manifest(
                 .await
         }
         Some((attempted, submitted, None)) => {
-            *submitted = true;
-            commit_handler
-                .commit_with_transaction_id(
-                    manifest,
-                    indices,
-                    base_path,
-                    object_store,
-                    write_manifest_file_to_path,
-                    naming_scheme,
-                    transaction,
-                    &attempted.uuid,
-                    attempted.read_version,
-                )
-                .await
+            if let Some(barrier) = durability_barrier {
+                let barrier_failed = Arc::new(AtomicBool::new(false));
+                let barrier_failed_flag = barrier_failed.clone();
+                let wrapped_barrier: BoxFuture<'static, Result<()>> = Box::pin(async move {
+                    let res = barrier.await;
+                    if res.is_err() {
+                        barrier_failed_flag.store(true, Ordering::Release);
+                    }
+                    res
+                });
+                let res = commit_handler
+                    .commit_with_barrier(
+                        manifest,
+                        indices,
+                        base_path,
+                        object_store,
+                        write_manifest_file_to_path,
+                        naming_scheme,
+                        transaction,
+                        &attempted.uuid,
+                        attempted.read_version,
+                        wrapped_barrier,
+                    )
+                    .await;
+                if !barrier_failed.load(Ordering::Acquire) {
+                    *submitted = true;
+                }
+                res
+            } else {
+                *submitted = true;
+                commit_handler
+                    .commit_with_transaction_id(
+                        manifest,
+                        indices,
+                        base_path,
+                        object_store,
+                        write_manifest_file_to_path,
+                        naming_scheme,
+                        transaction,
+                        &attempted.uuid,
+                        attempted.read_version,
+                    )
+                    .await
+            }
         }
         None => {
+            if let Some(barrier) = durability_barrier {
+                barrier.await.map_err(CommitError::OtherError)?;
+            }
             commit_handler
                 .commit(
                     manifest,

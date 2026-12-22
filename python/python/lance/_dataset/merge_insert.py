@@ -239,6 +239,10 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         updated.  The rows from the target table will be removed and the rows
         from the source table will be added.
 
+        A partial struct updates only the supplied children of a matched row.
+        To clear the struct itself, pass a null struct with all its children
+        in the source schema.
+
         An optional condition may be specified.  This should be an SQL filter
         and, if present, then only matched rows that also satisfy this filter will
         be updated.  The SQL filter should use the prefix `target.` to refer to
@@ -315,11 +319,10 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         """
         Set the timeout used to limit retries.
 
-        This is the maximum time to spend on the operation before giving up. At
-        least one attempt will be made, regardless of how long it takes to complete.
-        Subsequent attempts will be cancelled once this timeout is reached. If
-        the timeout has been reached during the first attempt, the operation
-        will be cancelled immediately before making a second attempt.
+        The first attempt is always allowed to finish. If it uses the whole
+        budget, no further attempt is made. On later attempts the timeout limits
+        execution and backoff. Once a commit starts, it finishes and returns its
+        result even if the timeout expires.
 
         The default is 30 seconds.
         """
@@ -513,13 +516,12 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         >>> plan = builder.explain_plan()  # Uses dataset schema
         >>> print(plan) # doctest: +ELLIPSIS
         MergeInsert: on=[id], when_matched=UpdateAll, when_not_matched=InsertAll, ...
-          CoalescePartitionsExec
-            ProjectionExec: expr=[...]
-              HashJoinExec: mode=CollectLeft, join_type=Right, ...
+          ProjectionExec: expr=[...]
+            HashJoinExec: mode=CollectLeft, join_type=Right, ...
+              CooperativeExec
                 LanceRead: uri=test_dataset/data, projection=[id], ...
-                RepartitionExec: ...
-                  ProjectionExec: expr=[..., true as __merge_source_sentinel]
-                    StreamingTableExec: partition_sizes=1, ...
+              ProjectionExec: expr=[..., true as __merge_source_sentinel]
+                StreamingTableExec: partition_sizes=1, ...
         <BLANKLINE>
 
         This is always the streaming shape. `explain_plan` receives a schema rather
@@ -538,10 +540,9 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         >>> plan = builder.explain_plan(source_schema, verbose=True)
         >>> print(plan) # doctest: +ELLIPSIS
         MergeInsert: on=[id], when_matched=UpdateAll, when_not_matched=InsertAll, ...
-          CoalescePartitionsExec
-            ProjectionExec: expr=[...]
-              HashJoinExec: mode=CollectLeft, join_type=Right, ...
-                ...
+          ProjectionExec: expr=[...]
+            HashJoinExec: mode=CollectLeft, join_type=Right, ...
+              ...
         """
         return super(MergeInsertBuilder, self).explain_plan(schema, verbose=verbose)
 
@@ -601,13 +602,12 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         >>> analysis = builder.analyze_plan(new_data)
         >>> print(analysis) # doctest: +ELLIPSIS
             MergeInsert: elapsed=..., on=[id], ..., metrics=[..., bytes_written=..., ...]
-              CoalescePartitionsExec, elapsed=..., metrics=[output_rows=..., elapsed_compute=...]
-                ProjectionExec: elapsed=..., expr=[...], metrics=[...]
-                  RepartitionExec: ...
-                    HashJoinExec: elapsed=..., mode=CollectLeft, join_type=Right, ...
-                      LanceRead: elapsed=..., ..., metrics=[..., bytes_read=..., ...]
-                      ProjectionExec: elapsed=..., expr=[..., true as __merge_source_sentinel], metrics=[...]
-                        DataSourceExec: ..., metrics=[]
+              ProjectionExec: elapsed=..., expr=[...], metrics=[...]
+                HashJoinExec: elapsed=..., mode=CollectLeft, join_type=Right, ...
+                  CooperativeExec, elapsed=..., metrics=[]
+                    LanceRead: elapsed=..., ..., metrics=[..., bytes_read=..., ...]
+                  ProjectionExec: elapsed=..., expr=[..., true as __merge_source_sentinel], metrics=[...]
+                    DataSourceExec: ..., metrics=[]
 
         The reported plan follows how the source was passed. `new_data` above is a
         `pa.Table`, so it is wrapped in an in-memory table that reports exact

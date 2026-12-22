@@ -8,10 +8,13 @@ use std::{
     io::Cursor,
     ops::Range,
     pin::Pin,
-    sync::{Arc, OnceLock, RwLock},
+    sync::{
+        Arc, OnceLock, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
-use arrow_array::RecordBatchReader;
+use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::{DataType, Schema as ArrowSchema};
 use byteorder::{ByteOrder, LittleEndian, ReadBytesExt};
 use bytes::{Bytes, BytesMut};
@@ -57,8 +60,11 @@ use crate::{
 
 mod binary_slices;
 pub(crate) mod chunked_read;
+mod cursor_text;
 mod decode_dispatch;
 mod error_context;
+mod index_decode_budget;
+mod metadata_budget;
 mod observed_tail;
 mod read_estimate;
 pub(crate) mod single_get;
@@ -575,6 +581,15 @@ impl CachedProjectionPlan {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct AdmittedFlatReadScope {
+    pub(crate) projection: ReaderProjection,
+    pub(crate) disjoint_ranges: Box<[Range<u64>]>,
+    pub(crate) max_selected_rows: u64,
+    pub(crate) max_range_count: usize,
+    pub(crate) consumed: AtomicBool,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct DecodeEngine {
     path: Arc<Path>,
@@ -595,6 +610,8 @@ pub(crate) struct DecodeEngine {
     projection_plans: Arc<RwLock<Vec<Arc<CachedProjectionPlan>>>>,
     /// Optional explicit V2.0 codec memory pool cap (independent of `options.batch_size_bytes`).
     v20_codec_pool_budget: Option<u64>,
+    /// Single-read projection and row-range contract for `FileReader::admit_flat_index_ranges`.
+    pub(crate) admitted_flat_scope: Option<Arc<AdmittedFlatReadScope>>,
 }
 
 /// A projection-scoped reader for a current-format Lance file.
@@ -637,6 +654,7 @@ pub(crate) enum RawFileMetadataOpen {
     Current {
         version: ConcreteFileVersion,
         metadata: RawFileMetadata,
+        metadata_reservation: Option<Arc<dyn Send + Sync>>,
     },
 }
 
@@ -800,6 +818,40 @@ impl FileReader {
             core: self.core.with_scheduler(scheduler),
             metadata: self.metadata.clone(),
         }
+    }
+
+    /// Reserve a caller-sized decode budget from this structural reader's payload pool.
+    /// Returns `None` if the I/O handle cannot preserve pre-admission.
+    #[doc(hidden)]
+    pub fn with_decode_budget(&self, bytes: u64) -> Result<Option<Self>> {
+        if matches!(
+            self.version(),
+            ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0
+        ) || self.core.admitted_flat_scope.is_some()
+        {
+            return Ok(None);
+        }
+        let Some(scheduler) = self.core.scheduler.with_decode_budget(bytes)? else {
+            return Ok(None);
+        };
+        let mut reader = self.with_scheduler(scheduler);
+        // Plans and page schedulers built while decoding can retain allocations.
+        // Keep them on the reader that owns the decode reservation.
+        reader.core.base_plan = Arc::default();
+        reader.core.projection_plans = Arc::default();
+        reader.core.page_pool = Arc::new(StructuralPageSchedulerPool::new_with_file_scoped_cache(
+            reader.core.cache.clone(),
+        ));
+        Ok(Some(reader))
+    }
+
+    /// Attach the read's pre-admitted decode reservation to an assembled batch.
+    #[doc(hidden)]
+    pub fn retain_decode_reservation(&self, batch: RecordBatch) -> Result<RecordBatch> {
+        lance_encoding::decoder::retain_batch_reservation(
+            batch,
+            self.core.scheduler.decode_reservation(),
+        )
     }
 
     /// Returns a clone of this reader whose I/O is additionally recorded into
@@ -1178,10 +1230,9 @@ impl FileReader {
         }
 
         let mut offsets = Vec::with_capacity(footer.num_columns as usize);
-        for col_idx in 0..footer.num_columns {
-            let offset = (col_idx * 16) as usize;
-            let position = LittleEndian::read_u64(&cmo_table[offset..offset + 8]);
-            let length = LittleEndian::read_u64(&cmo_table[offset + 8..offset + 16]);
+        for (col_idx, entry) in cmo_table.as_chunks::<16>().0.iter().enumerate() {
+            let position = LittleEndian::read_u64(&entry[..8]);
+            let length = LittleEndian::read_u64(&entry[8..]);
             let end = position.checked_add(length).ok_or_else(|| {
                 Error::invalid_input(format!(
                     "column metadata range overflows for column index {}, position={}, length={}",
@@ -1202,6 +1253,26 @@ impl FileReader {
         }
 
         Ok(Arc::from(offsets))
+    }
+
+    fn index_metadata_workspace(columns: &Bytes, footer: &Footer) -> Result<u64> {
+        let offset_bytes = footer.num_columns as usize * 16;
+        let offset_start = columns.len().checked_sub(offset_bytes).ok_or_else(|| {
+            Error::corrupt_file_named("column metadata", "missing column offset table")
+        })?;
+        let offsets = Self::decode_cmo_table(columns.slice(offset_start..), footer)?;
+        offsets.iter().try_fold(0u64, |bytes, &(start, len)| {
+            // decode_cmo_table has checked that each range fits the metadata region.
+            let start = (start - footer.column_meta_start) as usize;
+            let column = columns.get(start..start + len as usize).ok_or_else(|| {
+                Error::corrupt_file_named("column metadata", "column exceeds the metadata section")
+            })?;
+            bytes
+                .checked_add(metadata_budget::index_column_workspace(column)?)
+                .ok_or_else(|| {
+                    Error::backpressure("index column metadata allocation bound overflow")
+                })
+        })
     }
 
     async fn optimistic_tail_read(
@@ -1303,15 +1374,68 @@ impl FileReader {
         footer: &Footer,
         version: ConcreteFileVersion,
     ) -> Result<Vec<BufferDescriptor>> {
-        // This could, in theory, trigger another IOP but the GBO table should never be large
-        // enough for that to happen
-        let gbo_bytes = Self::optimistic_tail_read(
-            tail_bytes,
-            footer.global_buff_offsets_start,
-            scheduler,
-            file_len,
-        )
-        .await?;
+        let gbo_bytes = if scheduler.has_payload_read_budget() {
+            let cmo_size = u64::from(footer.num_columns) * 16;
+            let gbo_size = u64::from(footer.num_global_buffers) * 16;
+            let footer_start = file_len - FOOTER_LEN as u64;
+            if footer.column_meta_offsets_start.checked_add(cmo_size)
+                != Some(footer.global_buff_offsets_start)
+                || footer.global_buff_offsets_start.checked_add(gbo_size) != Some(footer_start)
+            {
+                return Err(Error::corrupt_file_named(
+                    "footer",
+                    "offset table sizes disagree with the footer counts",
+                ));
+            }
+            Self::read_range_from_tail_or_scheduler(
+                tail_bytes,
+                file_len - tail_bytes.len() as u64,
+                scheduler,
+                footer.global_buff_offsets_start..footer_start,
+            )
+            .await?
+        } else {
+            let footer_start = file_len - FOOTER_LEN as u64;
+            let expected_bytes = u64::from(footer.num_global_buffers)
+                .checked_mul(16)
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        "footer",
+                        format!(
+                            "Global buffer count {} overflows the table size",
+                            footer.num_global_buffers
+                        ),
+                    )
+                })?;
+            let gbo_end = footer
+                .global_buff_offsets_start
+                .checked_add(expected_bytes)
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        "footer",
+                        format!(
+                            "Global buffer offset table end overflows: {} + {}",
+                            footer.global_buff_offsets_start, expected_bytes
+                        ),
+                    )
+                })?;
+            if gbo_end > footer_start {
+                return Err(Error::corrupt_file_named(
+                    "footer",
+                    format!(
+                        "Global buffer offset table {}..{} extends beyond footer start {}",
+                        footer.global_buff_offsets_start, gbo_end, footer_start
+                    ),
+                ));
+            }
+            Self::read_range_from_tail_or_scheduler(
+                tail_bytes,
+                file_len - tail_bytes.len() as u64,
+                scheduler,
+                footer.global_buff_offsets_start..gbo_end,
+            )
+            .await?
+        };
         let gbo_table = Self::do_decode_gbo_table(&gbo_bytes, footer)?;
         Self::validate_gbo_table(&gbo_table, file_len, version)?;
         Ok(gbo_table)
@@ -1377,7 +1501,18 @@ impl FileReader {
             });
         }
         Self::validate_footer(&footer, file_len)?;
+        if scheduler.has_payload_read_budget() && version != ConcreteFileVersion::V2_2 {
+            return Err(Error::backpressure(
+                "admitted index metadata requires the Lance v2.2 layout",
+            ));
+        }
 
+        // Decoding the GBO retains a Vec. The CMO parser converts an exact
+        // Vec to an Arc slice, which can coexist with that Vec during the copy.
+        let table_bytes = u64::from(footer.num_global_buffers)
+            * std::mem::size_of::<BufferDescriptor>() as u64
+            + u64::from(footer.num_columns) * 2 * std::mem::size_of::<(u64, u64)>() as u64;
+        let table_reservation = scheduler.reserve_payload_workspace(table_bytes)?;
         let gbo_table =
             Self::decode_gbo_table(&tail_bytes, file_len, scheduler, &footer, version).await?;
         if gbo_table.is_empty() {
@@ -1386,7 +1521,6 @@ impl FileReader {
             ));
         }
         let schema_start = gbo_table[0].position;
-        let schema_size = gbo_table[0].size;
         let num_footer_bytes = file_len.checked_sub(schema_start).ok_or_else(|| {
             Error::invalid_input_source(
                 format!(
@@ -1396,53 +1530,130 @@ impl FileReader {
                 .into(),
             )
         })?;
-        let all_metadata_bytes =
-            Self::optimistic_tail_read(&tail_bytes, schema_start, scheduler, file_len).await?;
-        let schema_size = usize::try_from(schema_size).map_err(|_| {
-            Error::corrupt_file_named(
-                "footer",
-                format!("Schema buffer size {schema_size} is too large"),
-            )
-        })?;
-        if schema_size > all_metadata_bytes.len() {
-            return Err(Error::corrupt_file_named(
-                "footer",
-                format!(
-                    "Schema buffer of {schema_size} bytes at {schema_start} extends beyond the file"
-                ),
-            ));
-        }
-        let schema_bytes = all_metadata_bytes.slice(0..schema_size);
-        let (num_rows, schema) = Self::decode_schema(schema_bytes, version)?;
-
-        if footer.column_meta_start < schema_start {
-            return Err(Error::corrupt_file_named(
-                "footer",
-                format!(
-                    "Column metadata start {} precedes the schema at {}",
-                    footer.column_meta_start, schema_start
-                ),
-            ));
-        }
-        let column_metadata_start = usize::try_from(footer.column_meta_start - schema_start)
-            .map_err(|_| {
-                Error::corrupt_file_named("footer", "Column metadata start is too large")
-            })?;
-        let column_metadata_end = usize::try_from(footer.global_buff_offsets_start - schema_start)
-            .map_err(|_| Error::corrupt_file_named("footer", "Column metadata end is too large"))?;
-        if column_metadata_start > column_metadata_end
-            || column_metadata_end > all_metadata_bytes.len()
+        let (num_rows, schema, column_metadata_bytes, schema_reservation) = if scheduler
+            .has_payload_read_budget()
         {
-            return Err(Error::corrupt_file_named(
-                "footer",
-                format!(
-                    "Column metadata region {column_metadata_start}..{column_metadata_end} is outside the {} bytes after the schema",
-                    all_metadata_bytes.len()
-                ),
-            ));
-        }
-        let column_metadata_bytes =
-            all_metadata_bytes.slice(column_metadata_start..column_metadata_end);
+            let schema_range = gbo_table[0].checked_range(0, file_len)?;
+            if schema_range.end > footer.column_meta_start {
+                return Err(Error::corrupt_file_named(
+                    "footer",
+                    "schema buffer overlaps the column metadata",
+                ));
+            }
+            let schema_bytes = Self::read_range_from_tail_or_scheduler(
+                &tail_bytes,
+                tail_offset,
+                scheduler,
+                schema_range,
+            )
+            .await?;
+            let schema_reservation = scheduler.reserve_payload_workspace(
+                metadata_budget::index_schema_workspace(&schema_bytes)?,
+            )?;
+            let (num_rows, schema) = Self::decode_schema(schema_bytes, version)?;
+            let columns = Self::read_range_from_tail_or_scheduler(
+                &tail_bytes,
+                tail_offset,
+                scheduler,
+                footer.column_meta_start..footer.global_buff_offsets_start,
+            )
+            .await?;
+            (num_rows, schema, columns, schema_reservation)
+        } else {
+            const MAX_OPTIMISTIC_METADATA_TAIL_BYTES: u64 = 1024 * 1024;
+            let schema_range = gbo_table[0].checked_range(0, file_len)?;
+            if footer.column_meta_start < schema_start {
+                return Err(Error::corrupt_file_named(
+                    "footer",
+                    format!(
+                        "Column metadata start {} precedes the schema at {}",
+                        footer.column_meta_start, schema_start
+                    ),
+                ));
+            }
+            if footer.column_meta_start > footer.global_buff_offsets_start {
+                return Err(Error::corrupt_file_named(
+                    "footer",
+                    format!(
+                        "Column metadata start {} exceeds global buffer offset table start {}",
+                        footer.column_meta_start, footer.global_buff_offsets_start
+                    ),
+                ));
+            }
+            let can_optimistically_read_tail = schema_range.end == footer.column_meta_start
+                && (num_footer_bytes <= tail_bytes.len() as u64
+                    || num_footer_bytes <= MAX_OPTIMISTIC_METADATA_TAIL_BYTES);
+            if can_optimistically_read_tail {
+                let all_metadata_bytes =
+                    Self::optimistic_tail_read(&tail_bytes, schema_start, scheduler, file_len)
+                        .await?;
+                let schema_size = usize::try_from(gbo_table[0].size).map_err(|_| {
+                    Error::corrupt_file_named(
+                        "footer",
+                        format!("Schema buffer size {} is too large", gbo_table[0].size),
+                    )
+                })?;
+                if schema_size > all_metadata_bytes.len() {
+                    return Err(Error::corrupt_file_named(
+                        "footer",
+                        format!(
+                            "Schema buffer of {schema_size} bytes at {schema_start} extends beyond the file"
+                        ),
+                    ));
+                }
+                let schema_bytes = all_metadata_bytes.slice(0..schema_size);
+                let (num_rows, schema) = Self::decode_schema(schema_bytes, version)?;
+
+                let column_metadata_start =
+                    usize::try_from(footer.column_meta_start - schema_start).map_err(|_| {
+                        Error::corrupt_file_named("footer", "Column metadata start is too large")
+                    })?;
+                let column_metadata_end =
+                    usize::try_from(footer.global_buff_offsets_start - schema_start).map_err(
+                        |_| Error::corrupt_file_named("footer", "Column metadata end is too large"),
+                    )?;
+                if column_metadata_start > column_metadata_end
+                    || column_metadata_end > all_metadata_bytes.len()
+                {
+                    return Err(Error::corrupt_file_named(
+                        "footer",
+                        format!(
+                            "Column metadata region {column_metadata_start}..{column_metadata_end} is outside the {} bytes after the schema",
+                            all_metadata_bytes.len()
+                        ),
+                    ));
+                }
+                (
+                    num_rows,
+                    schema,
+                    all_metadata_bytes.slice(column_metadata_start..column_metadata_end),
+                    None,
+                )
+            } else {
+                let schema_bytes = Self::read_range_from_tail_or_scheduler(
+                    &tail_bytes,
+                    tail_offset,
+                    scheduler,
+                    schema_range,
+                )
+                .await?;
+                let (num_rows, schema) = Self::decode_schema(schema_bytes, version)?;
+                let columns = Self::read_range_from_tail_or_scheduler(
+                    &tail_bytes,
+                    tail_offset,
+                    scheduler,
+                    footer.column_meta_start..footer.global_buff_offsets_start,
+                )
+                .await?;
+                (num_rows, schema, columns, None)
+            }
+        };
+        let column_reservation = if scheduler.has_payload_read_budget() {
+            let bytes = Self::index_metadata_workspace(&column_metadata_bytes, &footer)?;
+            scheduler.reserve_payload_workspace(bytes)?
+        } else {
+            None
+        };
         let column_metadatas = Self::read_all_column_metadata(column_metadata_bytes, &footer)?;
 
         let num_global_buffer_bytes = gbo_table
@@ -1459,15 +1670,21 @@ impl FileReader {
         // is decoded above and never fetched via read_global_buffer) out of the tail
         // so read_global_buffer can serve them without I/O. We copy rather than slice
         // so the much larger tail allocation can be released once decoding is done.
-        let retained_global_buffers = Self::retained_global_buffers_from_tail(
-            &gbo_table,
-            &tail_bytes,
-            tail_offset,
-            file_len,
-        )?;
+        let retained_global_buffers = if scheduler.has_payload_read_budget() {
+            // These are fetched again on demand through the admitted I/O
+            // scope. Do not create an uncharged cache copy of leased bytes.
+            BTreeMap::new()
+        } else {
+            Self::retained_global_buffers_from_tail(&gbo_table, &tail_bytes, tail_offset, file_len)?
+        };
 
+        let metadata_reservation = table_reservation.map(|table_reservation| {
+            Arc::new((table_reservation, schema_reservation, column_reservation))
+                as Arc<dyn Send + Sync>
+        });
         Ok(RawFileMetadataOpen::Current {
             version,
+            metadata_reservation,
             metadata: RawFileMetadata {
                 file_schema: Arc::new(schema),
                 column_metadatas,
@@ -1564,6 +1781,11 @@ impl FileReader {
         scheduler: &FileScheduler,
         known_schema: Option<(Arc<Schema>, u64)>,
     ) -> Result<FileMetadataIndex> {
+        if scheduler.has_payload_read_budget() {
+            return Err(Error::invalid_input(
+                "budgeted metadata must be opened through FileReader to retain its reservation",
+            ));
+        }
         let (tail_bytes, file_len) = Self::read_tail(scheduler).await?;
         let tail_offset = file_len - tail_bytes.len() as u64;
         let (footer, file_version, gbo_table) =
@@ -1605,14 +1827,20 @@ impl FileReader {
         .await?;
         let column_metadata_offsets = Self::decode_cmo_table(cmo_table, &footer)?;
 
-        let retained_global_buffers = Self::retained_global_buffers_from_tail(
-            &gbo_table,
-            &tail_bytes,
-            tail_offset,
-            file_len,
-        )?;
-        let retained_column_metadata =
-            Self::retained_column_metadata_from_tail(&footer, &tail_bytes, tail_offset);
+        let (retained_global_buffers, retained_column_metadata) =
+            if scheduler.has_payload_read_budget() {
+                (BTreeMap::new(), None)
+            } else {
+                (
+                    Self::retained_global_buffers_from_tail(
+                        &gbo_table,
+                        &tail_bytes,
+                        tail_offset,
+                        file_len,
+                    )?,
+                    Self::retained_column_metadata_from_tail(&footer, &tail_bytes, tail_offset),
+                )
+            };
 
         Ok(FileMetadataIndex {
             file_schema,
@@ -2287,6 +2515,7 @@ impl DecodeEngine {
             base_plan: Arc::new(OnceLock::new()),
             projection_plans: Arc::new(RwLock::new(Vec::new())),
             v20_codec_pool_budget: None,
+            admitted_flat_scope: None,
         })
     }
 
@@ -2304,6 +2533,7 @@ impl DecodeEngine {
             base_plan: self.base_plan.clone(),
             projection_plans: self.projection_plans.clone(),
             v20_codec_pool_budget: self.v20_codec_pool_budget,
+            admitted_flat_scope: self.admitted_flat_scope.clone(),
         }
     }
 
@@ -2388,11 +2618,100 @@ impl DecodeEngine {
         plans.push(plan);
     }
 
+    fn require_decode_budget(&self) -> Result<()> {
+        if self.scheduler.has_payload_read_budget() && self.scheduler.decode_reservation().is_none()
+        {
+            return Err(Error::backpressure(
+                "an admitted file read requires a decode workspace reservation",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_admitted_projection(&self, projection: Option<&ReaderProjection>) -> Result<()> {
+        if let Some(scope) = &self.admitted_flat_scope {
+            let effective = projection.unwrap_or(&self.base_projection);
+            if !projections_match(effective, &scope.projection) {
+                return Err(Error::backpressure(
+                    "admitted flat index reader cannot read a different projection",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn consume_admitted_flat_read(
+        &self,
+        requested_rows: &RequestedRows,
+        filter_is_noop: bool,
+        mode: StreamMode,
+    ) -> Result<()> {
+        let Some(scope) = &self.admitted_flat_scope else {
+            return Ok(());
+        };
+        if mode == StreamMode::ByteViews {
+            return Err(Error::backpressure(
+                "admitted flat index reader does not size byte-view conversion",
+            ));
+        }
+        if !filter_is_noop {
+            return Err(Error::backpressure(
+                "admitted flat index reader does not size filter evaluation",
+            ));
+        }
+        let RequestedRows::Ranges(ranges) = requested_rows else {
+            return Err(Error::backpressure(
+                "admitted flat index reader requires row-range reads",
+            ));
+        };
+        if ranges.len() > scope.max_range_count {
+            return Err(Error::backpressure(
+                "admitted flat index reader requested more ranges than admitted",
+            ));
+        }
+        let mut selected_rows = 0u64;
+        for range in ranges {
+            if range.is_empty() {
+                continue;
+            }
+            selected_rows = selected_rows
+                .checked_add(range.end - range.start)
+                .ok_or_else(|| {
+                    Error::backpressure("admitted flat index read row count overflow")
+                })?;
+            let idx = scope
+                .disjoint_ranges
+                .partition_point(|admitted| admitted.end <= range.start);
+            let contained = scope
+                .disjoint_ranges
+                .get(idx)
+                .is_some_and(|admitted| range.start >= admitted.start && range.end <= admitted.end);
+            if !contained {
+                return Err(Error::backpressure(
+                    "admitted flat index reader requested rows outside the admitted ranges",
+                ));
+            }
+        }
+        if selected_rows > scope.max_selected_rows {
+            return Err(Error::backpressure(
+                "admitted flat index reader requested more rows than admitted",
+            ));
+        }
+        if scope.consumed.swap(true, Ordering::AcqRel) {
+            return Err(Error::backpressure(
+                "admitted flat index reader reservation has already been consumed",
+            ));
+        }
+        Ok(())
+    }
+
     async fn resolve_plan(
         &self,
         projection: Option<ReaderProjection>,
         expand_blobs: bool,
     ) -> Result<Arc<CachedProjectionPlan>> {
+        self.require_decode_budget()?;
+        self.validate_admitted_projection(projection.as_ref())?;
         let (is_base, cached) = self.lookup_cached_plan(projection.as_ref());
         if let Some(plan) = cached {
             return Ok(plan);
@@ -2424,6 +2743,8 @@ impl DecodeEngine {
         metadata: &Arc<CachedFileMetadata>,
         projection: Option<ReaderProjection>,
     ) -> Result<Arc<CachedProjectionPlan>> {
+        self.require_decode_budget()?;
+        self.validate_admitted_projection(projection.as_ref())?;
         let (is_base, cached) = self.lookup_cached_plan(projection.as_ref());
         if let Some(plan) = cached {
             return Ok(plan);
@@ -2449,13 +2770,14 @@ impl DecodeEngine {
         batch_size: u32,
         filter: FilterExpression,
     ) -> Result<Pin<Box<dyn Stream<Item = ReadBatchTask> + Send>>> {
+        let requested_rows = params_to_requested_rows(&params, plan.read_len)?;
+        let filter = if matches!(params, ReadBatchParams::Indices(_)) {
+            FilterExpression::no_filter()
+        } else {
+            filter
+        };
+        self.consume_admitted_flat_read(&requested_rows, filter.is_noop(), StreamMode::Default)?;
         let tasks = if let Some(scheduler) = &plan.scheduler {
-            let requested_rows = params_to_requested_rows(&params, plan.read_len)?;
-            let filter = if matches!(params, ReadBatchParams::Indices(_)) {
-                FilterExpression::no_filter()
-            } else {
-                filter
-            };
             scheduler
                 .schedule_and_decode(
                     requested_rows,
@@ -2495,9 +2817,21 @@ impl DecodeEngine {
         }
         let prefer_inline_decode = mode == StreamMode::PreferInline;
         let plan = self.resolve_plan(projection, true).await?;
+        if self.admitted_flat_scope.is_some() && mode == StreamMode::ByteViews {
+            return Err(Error::backpressure(
+                "admitted flat index reader does not size byte-view conversion",
+            ));
+        }
         if plan.output_schema.is_none()
             && let Some(scheduler) = &plan.scheduler
         {
+            let requested_rows = params_to_requested_rows(&params, plan.read_len)?;
+            let effective_filter = if matches!(params, ReadBatchParams::Indices(_)) {
+                FilterExpression::no_filter()
+            } else {
+                filter
+            };
+            self.consume_admitted_flat_read(&requested_rows, effective_filter.is_noop(), mode)?;
             let projected;
             let scheduler = if mode == StreamMode::ByteViews {
                 projected = scheduler.with_byte_views();
@@ -2505,17 +2839,12 @@ impl DecodeEngine {
             } else {
                 scheduler.as_ref()
             };
-            let requested_rows = params_to_requested_rows(&params, plan.read_len)?;
-            let effective_filter = if matches!(params, ReadBatchParams::Indices(_)) {
-                FilterExpression::no_filter()
-            } else {
-                filter
-            };
             // Exact single-page-per-column single-GET fast path: when every
             // projected column has exactly one page matching a contiguous row
             // range within max_iop_size and gap budget, fetch the whole span
             // in one range GET and serve detached buffers from memory.
             let io_for_decode: Arc<dyn EncodingsIo> = if single_get::single_get_range_enabled()
+                && !self.scheduler.has_payload_read_budget()
                 && effective_filter.is_noop()
                 && let RequestedRows::Ranges(ref ranges) = requested_rows
                 && ranges.len() == 1
@@ -2631,6 +2960,11 @@ impl DecodeEngine {
     }
 
     pub(crate) async fn read_global_buffer(&self, index: u32) -> Result<Bytes> {
+        if self.admitted_flat_scope.is_some() {
+            return Err(Error::backpressure(
+                "admitted flat index reader cannot read global buffers",
+            ));
+        }
         let file_buffers = self.metadata_provider.file_buffers();
         let buffer_desc = file_buffers.get(index as usize).ok_or_else(|| {
             Error::invalid_input(format!(
@@ -2888,26 +3222,34 @@ impl FileReader {
                 .with_metadata_read_size(FOOTER_LEN)?
         };
         let context = file_context(&scheduler);
-        let metadata = match Self::read_raw_metadata_for_dispatch(&scheduler)
-            .await
-            .map_err(context)?
-        {
-            RawFileMetadataOpen::Legacy {
-                major_version,
-                minor_version,
-            } => {
-                return Ok(versions::OpenedFileReader::V1 {
+        let (metadata, metadata_reservation) =
+            match Self::read_raw_metadata_for_dispatch(&scheduler)
+                .await
+                .map_err(context)?
+            {
+                RawFileMetadataOpen::Legacy {
                     major_version,
                     minor_version,
-                });
-            }
-            RawFileMetadataOpen::Current { version, metadata } => {
-                Arc::new(versions::finish_metadata(version, metadata).map_err(context)?)
-            }
-        };
+                } => {
+                    return Ok(versions::OpenedFileReader::V1 {
+                        major_version,
+                        minor_version,
+                    });
+                }
+                RawFileMetadataOpen::Current {
+                    version,
+                    metadata,
+                    metadata_reservation,
+                } => (
+                    Arc::new(versions::finish_metadata(version, metadata).map_err(context)?),
+                    metadata_reservation,
+                ),
+            };
         let path = scheduler.reader().path().clone();
         let io = Arc::new(
-            LanceEncodingsIo::new(scheduler).with_read_chunk_size(options.read_chunk_size),
+            LanceEncodingsIo::new(scheduler)
+                .with_read_chunk_size(options.read_chunk_size)
+                .with_metadata_reservation(metadata_reservation),
         );
         Self::try_open_with_file_metadata(
             io,
@@ -2960,6 +3302,11 @@ impl FileReader {
     }
 
     pub async fn read_all_metadata(scheduler: &FileScheduler) -> Result<CachedFileMetadata> {
+        if scheduler.has_payload_read_budget() {
+            return Err(Error::invalid_input(
+                "budgeted metadata must be opened through FileReader to retain its reservation",
+            ));
+        }
         let context = file_context(scheduler);
         match Self::read_raw_metadata_for_dispatch(scheduler)
             .await
@@ -2973,9 +3320,9 @@ impl FileReader {
                 major_version,
                 minor_version,
             )),
-            RawFileMetadataOpen::Current { version, metadata } => {
-                versions::finish_metadata(version, metadata).map_err(context)
-            }
+            RawFileMetadataOpen::Current {
+                version, metadata, ..
+            } => versions::finish_metadata(version, metadata).map_err(context),
         }
     }
 
@@ -3140,8 +3487,14 @@ impl FileReader {
         filter: FilterExpression,
     ) -> Result<Box<dyn RecordBatchReader + Send + 'static>> {
         let plan = self.core.resolve_plan_sync(self.metadata(), projection)?;
+        let requested_rows = params_to_requested_rows(&params, plan.read_len)?;
+        let filter_is_noop = matches!(params, ReadBatchParams::Indices(_)) || filter.is_noop();
+        self.core.consume_admitted_flat_read(
+            &requested_rows,
+            filter_is_noop,
+            StreamMode::Default,
+        )?;
         let reader = if let Some(scheduler) = &plan.scheduler {
-            let requested_rows = params_to_requested_rows(&params, plan.read_len)?;
             scheduler.schedule_and_decode_blocking(
                 requested_rows,
                 filter,

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use lance_table::transaction::RewrittenIndex;
 use lance_table::transaction::action::{
     Action as TxnAction, CompositeOperation, FieldRef, Ref as ActionRef, TombstoneFieldData,
     UserStep,
@@ -68,6 +69,7 @@ fn test_mem_wal_install_conflicts_with_merge() {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            delete_row_overlap_requires_retry: false,
         };
         let result = rebase.check_txn(&merge, 1);
         assert_eq!(result.is_err(), conflicts, "{result:?}");
@@ -98,6 +100,7 @@ fn test_mem_wal_install_conflicts_with_merge() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        delete_row_overlap_requires_retry: false,
     };
     let result = rebase.check_txn(&install, 1);
     assert!(
@@ -155,6 +158,7 @@ fn test_create_index_conflicts_only_on_same_name() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        delete_row_overlap_requires_retry: false,
     };
 
     let same_name = Transaction::new(
@@ -223,6 +227,7 @@ fn test_create_index_conflicts_only_on_same_name() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        delete_row_overlap_requires_retry: false,
     };
     let different_name_result = rebase.check_txn(&different_name, 1);
     assert!(
@@ -294,6 +299,7 @@ fn test_create_index_conflicts_with_concurrent_drop(
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        delete_row_overlap_requires_retry: false,
     };
     let result = rebase.check_txn(&Transaction::new(0, committed_operation, None), 1);
 
@@ -347,6 +353,7 @@ fn test_concurrent_index_drops_are_compatible() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        delete_row_overlap_requires_retry: false,
     };
 
     let result = rebase.check_txn(&Transaction::new(0, drop_operation, None), 1);
@@ -402,6 +409,7 @@ fn test_index_replacement_compatible_with_removing_disjoint_segment() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        delete_row_overlap_requires_retry: false,
     };
 
     let result = rebase.check_txn(&Transaction::new(0, removal_operation, None), 1);
@@ -488,6 +496,7 @@ fn test_create_ngram_index_conflicts_with_overlapping_deferred_rewrite() {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            delete_row_overlap_requires_retry: false,
         };
         let result = rebase.check_txn(&rewrite, 2);
         if expect_conflict {
@@ -589,6 +598,7 @@ fn test_create_json_indices_checks_tagged_rewrite_per_segment(
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        delete_row_overlap_requires_retry: false,
     };
 
     let result = rebase.check_txn(&rewrite, 2);
@@ -679,6 +689,7 @@ fn test_create_index_conflicts_with_deferred_rewrite_under_stable_row_ids() {
             reuse: Default::default(),
 
             staged_replay: false,
+            delete_row_overlap_requires_retry: false,
         };
         // Disjoint from the rewritten fragment, so this only exercises the
         // stable-row-ids check and not the group-straddling check below it.
@@ -703,6 +714,347 @@ fn test_create_index_conflicts_with_deferred_rewrite_under_stable_row_ids() {
                 "fragments without row ids should not trip the stable-row-ids \
                      inference, got {result:?}"
             );
+        }
+    }
+}
+
+#[test]
+fn test_create_index_vs_deferred_rewrite_bitmap_and_fri_checks() {
+    let make_index =
+        |name: &str, fragment_bitmap: Option<RoaringBitmap>, version: u64| IndexMetadata {
+            uuid: Uuid::new_v4(),
+            name: name.to_string(),
+            fields: vec![0],
+            covering_fields: vec![],
+            dataset_version: version,
+            fragment_bitmap,
+            index_details: None,
+            index_version: 0,
+            created_at: None,
+            base_id: None,
+            files: None,
+            clustering_id: None,
+            metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
+        };
+    let make_rebase = |new_indices, removed_indices, untagged_reuse| TransactionRebase {
+        row_history: None,
+        transaction: Transaction::new(
+            1,
+            Operation::CreateIndex {
+                new_indices,
+                removed_indices,
+            },
+            None,
+        ),
+        initial_fragments: HashMap::new(),
+        modified_fragment_ids: HashSet::new(),
+        affected_rows: None,
+        frag_reuse_base: None,
+        conflicting_mem_wal_compacted_sstables: Vec::new(),
+        current_lineage: None,
+        untagged_reuse,
+        current_live: None,
+        current_schema: None,
+        read_fragments: None,
+        read_schema: None,
+        reuse: Default::default(),
+        staged_replay: false,
+        delete_row_overlap_requires_retry: false,
+    };
+    let fri = make_index(
+        FRAG_REUSE_INDEX_NAME,
+        Some(RoaringBitmap::from_iter([3u32])),
+        2,
+    );
+    let old_fri = make_index(FRAG_REUSE_INDEX_NAME, None, 1);
+    let make_rewrite = |old_ids: &[u64], new_id: u64, with_fri: bool| {
+        Transaction::new(
+            1,
+            Operation::Rewrite {
+                groups: vec![RewriteGroup {
+                    old_fragments: old_ids.iter().copied().map(Fragment::new).collect(),
+                    new_fragments: vec![Fragment::new(new_id)],
+                }],
+                rewritten_indices: vec![],
+                frag_reuse_index: with_fri.then(|| fri.clone()),
+            },
+            None,
+        )
+    };
+    let schema = lance_core::datatypes::Schema::try_from(&Schema::new(vec![Field::new(
+        "x",
+        DataType::Int32,
+        false,
+    )]))
+    .unwrap();
+
+    // Missing bitmap, single straddle, full group, disjoint coverage.
+    let rewrite = make_rewrite(&[1, 2], 3, true);
+    for (label, bitmap, expect_retryable) in [
+        ("missing_bitmap", None, true),
+        (
+            "single_straddle",
+            Some(RoaringBitmap::from_iter([1u32])),
+            true,
+        ),
+        (
+            "full_group",
+            Some(RoaringBitmap::from_iter([1u32, 2u32])),
+            false,
+        ),
+        ("disjoint", Some(RoaringBitmap::from_iter([5u32])), false),
+    ] {
+        let mut rebase = make_rebase(vec![make_index("idx", bitmap, 1)], vec![], None);
+        let result = rebase.check_txn(&rewrite, 2);
+        if expect_retryable {
+            assert!(
+                matches!(result, Err(Error::RetryableCommitConflict { .. })),
+                "{label}: expected RetryableCommitConflict, got {result:?}"
+            );
+        } else {
+            assert!(result.is_ok(), "{label}: expected Ok, got {result:?}");
+        }
+    }
+
+    // Pure drop passes.
+    let mut pure_drop = make_rebase(
+        vec![],
+        vec![make_index("idx", Some(RoaringBitmap::from_iter([1u32])), 1)],
+        None,
+    );
+    assert!(pure_drop.check_txn(&rewrite, 2).is_ok());
+
+    // 1-for-1 FRI cleanup passes; mixed FRI + user index is incompatible.
+    let cleanup_fri = make_index(FRAG_REUSE_INDEX_NAME, None, 2);
+    let mut fri_cleanup = make_rebase(vec![cleanup_fri.clone()], vec![old_fri.clone()], None);
+    assert!(fri_cleanup.check_txn(&rewrite, 2).is_ok());
+    let mut mixed_fri = make_rebase(
+        vec![
+            cleanup_fri,
+            make_index("idx", Some(RoaringBitmap::from_iter([1u32])), 1),
+        ],
+        vec![old_fri],
+        None,
+    );
+    assert!(matches!(
+        mixed_fri.check_txn(&rewrite, 2),
+        Err(Error::IncompatibleTransaction { .. })
+    ));
+
+    // Chained deferred compactions: [1, 2] -> [3], then [3, 4] -> [5].
+    let chained_reuse = UntaggedReuse {
+        groups: HashSet::from([Arc::from([1u64, 2u64]), Arc::from([3u64, 4u64])]),
+        sources: HashMap::from([(3, Arc::from([1u64, 2u64])), (5, Arc::from([3u64, 4u64]))]),
+        manifest: Arc::new(lance_table::format::Manifest::new(
+            schema.clone(),
+            Arc::new(vec![]),
+            Default::default(),
+            HashMap::new(),
+        )),
+    };
+    let mut chained = make_rebase(
+        vec![make_index(
+            "idx",
+            Some(RoaringBitmap::from_iter([1u32, 2u32])),
+            1,
+        )],
+        vec![],
+        Some(Box::new(chained_reuse)),
+    );
+    let second_rewrite = make_rewrite(&[3, 4], 5, false);
+    assert!(matches!(
+        chained.check_txn(&second_rewrite, 3),
+        Err(Error::RetryableCommitConflict { .. })
+    ));
+
+    // Folded overlay withdraws the group before the straddle check, so no false conflict fires.
+    let overlay_reuse = UntaggedReuse {
+        groups: HashSet::from([Arc::from([0u64, 1u64])]),
+        sources: HashMap::from([(2, Arc::from([0u64, 1u64]))]),
+        manifest: Arc::new(lance_table::format::Manifest::new(
+            schema,
+            Arc::new(vec![]),
+            Default::default(),
+            HashMap::new(),
+        )),
+    };
+    let mut overlaid = Fragment::new(0);
+    overlaid.overlays = vec![lance_table::format::overlay::DataOverlayFile {
+        data_file: DataFile::new_legacy_from_fields("overlay.lance", vec![0], None),
+        coverage: lance_table::format::overlay::OverlayCoverage::dense(RoaringBitmap::from_iter([
+            0u32,
+        ])),
+        committed_version: 2,
+    }];
+    let overlay_rewrite = Transaction::new(
+        1,
+        Operation::Rewrite {
+            groups: vec![RewriteGroup {
+                old_fragments: vec![overlaid, Fragment::new(1)],
+                new_fragments: vec![Fragment::new(2)],
+            }],
+            rewritten_indices: vec![],
+            frag_reuse_index: None,
+        },
+        None,
+    );
+    let mut folded = make_rebase(
+        vec![make_index("idx", Some(RoaringBitmap::from_iter([0u32])), 1)],
+        vec![],
+        Some(Box::new(overlay_reuse)),
+    );
+    assert!(folded.check_txn(&overlay_rewrite, 2).is_ok());
+    let Operation::CreateIndex { new_indices, .. } = &folded.transaction.operation else {
+        panic!("expected CreateIndex");
+    };
+    assert!(
+        !new_indices[0].fragment_bitmap.as_ref().unwrap().contains(0),
+        "folded overlay should have withdrawn fragment 0"
+    );
+}
+
+#[test]
+fn test_create_index_conflicts_with_committed_deferred_rewrite_under_stable_row_ids() {
+    let row_id_domain_index = IndexMetadata {
+        uuid: Uuid::new_v4(),
+        name: "vector_ivf".to_string(),
+        fields: vec![0],
+        covering_fields: vec![],
+        dataset_version: 1,
+        fragment_bitmap: Some(RoaringBitmap::from_iter([5u32])),
+        index_details: Some(Arc::new(prost_types::Any {
+            type_url: "lance.index.IvfPqIndexDetails".to_string(),
+            value: Vec::new(),
+        })),
+        index_version: 0,
+        created_at: None,
+        base_id: None,
+        files: None,
+        clustering_id: None,
+        metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
+    };
+    let row_addr_domain_index = IndexMetadata {
+        name: "btree_idx".to_string(),
+        index_details: Some(Arc::new(prost_types::Any {
+            type_url: "type.googleapis.com/lance.table.BTreeIndexDetails".to_string(),
+            value: Vec::new(),
+        })),
+        index_version: 1,
+        ..row_id_domain_index.clone()
+    };
+    let fri = IndexMetadata {
+        uuid: Uuid::new_v4(),
+        name: FRAG_REUSE_INDEX_NAME.to_string(),
+        fields: vec![],
+        covering_fields: vec![],
+        dataset_version: 2,
+        fragment_bitmap: Some(RoaringBitmap::from_iter([2u32])),
+        index_details: None,
+        index_version: 0,
+        created_at: None,
+        base_id: None,
+        files: None,
+        clustering_id: None,
+        metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
+    };
+    let schema = lance_core::datatypes::Schema::try_from(&Schema::new(vec![Field::new(
+        "vec",
+        DataType::Int32,
+        false,
+    )]))
+    .unwrap();
+
+    for (label, index, row_id_meta, manifest_srid, expect_conflict) in [
+        (
+            "row_id_meta_only",
+            &row_id_domain_index,
+            Some(RowIdMeta::Inline(InlineRowIds::from(vec![7]))),
+            false,
+            true,
+        ),
+        ("manifest_flag_only", &row_id_domain_index, None, true, true),
+        (
+            "row_addr_under_manifest_flag",
+            &row_addr_domain_index,
+            None,
+            true,
+            false,
+        ),
+        (
+            "no_stable_row_ids",
+            &row_id_domain_index,
+            None,
+            false,
+            false,
+        ),
+    ] {
+        let mut old_fragment = Fragment::new(1);
+        old_fragment.row_id_meta = row_id_meta;
+        let untagged_reuse = manifest_srid.then(|| {
+            let mut manifest = lance_table::format::Manifest::new(
+                schema.clone(),
+                Arc::new(vec![]),
+                Default::default(),
+                HashMap::new(),
+            );
+            manifest.reader_feature_flags |= lance_table::feature_flags::FLAG_STABLE_ROW_IDS;
+            Box::new(UntaggedReuse {
+                groups: HashSet::from([Arc::from([1u64])]),
+                sources: HashMap::from([(2, Arc::from([1u64]))]),
+                manifest: Arc::new(manifest),
+            })
+        });
+        let rewrite = Transaction::new(
+            1,
+            Operation::Rewrite {
+                groups: vec![RewriteGroup {
+                    old_fragments: vec![old_fragment],
+                    new_fragments: vec![Fragment::new(2)],
+                }],
+                rewritten_indices: vec![],
+                frag_reuse_index: untagged_reuse.is_none().then(|| fri.clone()),
+            },
+            None,
+        );
+        let mut rebase = TransactionRebase {
+            row_history: None,
+            transaction: Transaction::new(
+                1,
+                Operation::CreateIndex {
+                    new_indices: vec![index.clone()],
+                    removed_indices: vec![],
+                },
+                None,
+            ),
+            initial_fragments: HashMap::new(),
+            modified_fragment_ids: HashSet::new(),
+            affected_rows: None,
+            frag_reuse_base: None,
+            conflicting_mem_wal_compacted_sstables: Vec::new(),
+            current_lineage: None,
+            untagged_reuse,
+            current_live: None,
+            current_schema: None,
+            read_fragments: None,
+            read_schema: None,
+            reuse: Default::default(),
+            staged_replay: false,
+            delete_row_overlap_requires_retry: false,
+        };
+        let result = rebase.check_txn(&rewrite, 2);
+        if expect_conflict {
+            assert!(
+                matches!(result, Err(Error::RetryableCommitConflict { .. })),
+                "{label}: expected RetryableCommitConflict, got {result:?}"
+            );
+        } else {
+            assert!(result.is_ok(), "{label}: expected Ok, got {result:?}");
         }
     }
 }
@@ -1530,6 +1882,7 @@ fn test_compacted_sstables_conflict_lower_generation_fails() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        delete_row_overlap_requires_retry: false,
     };
 
     let result = rebase.check_txn(&committed_txn, 1);
@@ -1579,6 +1932,7 @@ fn test_compacted_sstables_conflict_equal_generation_fails() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        delete_row_overlap_requires_retry: false,
     };
 
     let result = rebase.check_txn(&committed_txn, 1);
@@ -1629,6 +1983,7 @@ fn test_compacted_sstables_conflict_higher_generation_retryable() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        delete_row_overlap_requires_retry: false,
     };
 
     let result = rebase.check_txn(&committed_txn, 1);
@@ -1679,6 +2034,7 @@ fn test_compacted_sstables_different_shards_ok() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        delete_row_overlap_requires_retry: false,
     };
 
     let result = rebase.check_txn(&committed_txn, 1);
@@ -1739,6 +2095,7 @@ fn test_update_mem_wal_state_vs_create_index_with_compacted_sstables() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        delete_row_overlap_requires_retry: false,
     };
 
     let result = rebase.check_txn(&committed_txn, 1);
@@ -1774,6 +2131,7 @@ fn test_update_mem_wal_state_vs_create_index_with_compacted_sstables() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        delete_row_overlap_requires_retry: false,
     };
 
     let result_higher = rebase_higher.check_txn(&committed_txn, 1);
@@ -1830,6 +2188,7 @@ fn test_create_index_vs_update_mem_wal_state_rebase() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        delete_row_overlap_requires_retry: false,
     };
 
     // CreateIndex of MemWalIndex should be compatible with UpdateMemWalState
@@ -1851,4 +2210,139 @@ fn test_create_index_vs_update_mem_wal_state_rebase() {
         rebase.conflicting_mem_wal_compacted_sstables[0].generation,
         10
     );
+}
+
+#[rstest::rstest]
+#[case::drop_remapped_eager(true, false, false, true, false, true)]
+#[case::drop_remapped_deferred(true, true, false, true, false, true)]
+#[case::drop_kept_eager(true, false, false, true, true, true)]
+#[case::drop_unrelated_eager(true, false, false, false, false, false)]
+#[case::drop_deferred_without_remap(true, true, false, false, false, false)]
+#[case::replace_disjoint_remapped_eager(true, false, true, true, false, true)]
+#[case::replace_disjoint_remapped_deferred(true, true, true, true, false, true)]
+#[case::rewrite_after_drop_eager(false, false, false, true, false, false)]
+#[case::rewrite_after_drop_deferred(false, true, false, true, false, false)]
+fn test_create_index_removal_vs_rewrite(
+    #[case] is_rewrite_committed: bool,
+    #[case] is_deferred: bool,
+    #[case] is_disjoint_replacement: bool,
+    #[case] is_same_uuid: bool,
+    #[case] is_kept_uuid: bool,
+    #[case] expect_conflict: bool,
+) {
+    let target_uuid = Uuid::new_v4();
+    let rewritten_old_id = if is_same_uuid {
+        target_uuid
+    } else {
+        Uuid::new_v4()
+    };
+    let rewritten_new_id = if is_kept_uuid {
+        rewritten_old_id
+    } else {
+        Uuid::new_v4()
+    };
+    let make_index = |uuid, fragment_id| IndexMetadata {
+        uuid,
+        name: "id_idx".to_string(),
+        fields: vec![0],
+        covering_fields: vec![],
+        dataset_version: 1,
+        fragment_bitmap: Some(RoaringBitmap::from_iter([fragment_id])),
+        index_details: None,
+        index_version: 0,
+        created_at: None,
+        base_id: None,
+        files: None,
+        clustering_id: None,
+        metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
+    };
+    let frag_reuse_index = is_deferred.then(|| IndexMetadata {
+        uuid: Uuid::new_v4(),
+        name: FRAG_REUSE_INDEX_NAME.to_string(),
+        fields: vec![],
+        covering_fields: vec![],
+        dataset_version: 2,
+        fragment_bitmap: Some(RoaringBitmap::from_iter([2u32])),
+        index_details: None,
+        index_version: 0,
+        created_at: None,
+        base_id: None,
+        files: None,
+        clustering_id: None,
+        metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
+    });
+    let rewritten_indices = if is_same_uuid || (!is_deferred && is_rewrite_committed) {
+        vec![RewrittenIndex {
+            old_id: rewritten_old_id,
+            new_id: rewritten_new_id,
+            new_index_details: prost_types::Any::default(),
+            new_index_version: 0,
+            new_index_files: None,
+            new_minor_version: None,
+        }]
+    } else {
+        vec![]
+    };
+    let create_index_op = Operation::CreateIndex {
+        new_indices: if is_disjoint_replacement {
+            vec![make_index(Uuid::new_v4(), 9)]
+        } else {
+            vec![]
+        },
+        removed_indices: vec![make_index(target_uuid, 0)],
+    };
+    let rewrite_op = Operation::Rewrite {
+        groups: vec![RewriteGroup {
+            old_fragments: vec![Fragment::new(0), Fragment::new(1)],
+            new_fragments: vec![Fragment::new(2)],
+        }],
+        rewritten_indices,
+        frag_reuse_index,
+    };
+    let (current_op, committed_op) = if is_rewrite_committed {
+        (create_index_op, rewrite_op)
+    } else {
+        (rewrite_op, create_index_op)
+    };
+    let mut rebase = TransactionRebase {
+        row_history: None,
+        transaction: Transaction::new(1, current_op, None),
+        initial_fragments: HashMap::new(),
+        modified_fragment_ids: HashSet::new(),
+        affected_rows: None,
+        frag_reuse_base: None,
+        conflicting_mem_wal_compacted_sstables: Vec::new(),
+        current_lineage: None,
+        untagged_reuse: None,
+        current_live: None,
+        current_schema: None,
+        read_fragments: None,
+        read_schema: None,
+        reuse: Default::default(),
+        staged_replay: false,
+        delete_row_overlap_requires_retry: false,
+    };
+
+    let result = rebase.check_txn(&Transaction::new(1, committed_op, None), 2);
+    if expect_conflict {
+        assert!(
+            matches!(result, Err(Error::RetryableCommitConflict { .. })),
+            "expected retryable conflict, got {result:?}"
+        );
+        let message = result.unwrap_err().to_string();
+        assert!(
+            message.contains("preempted by concurrent transaction")
+                && message.contains("version 2"),
+            "unexpected conflict message: {message}"
+        );
+    } else {
+        assert!(
+            result.is_ok(),
+            "expected compatible transactions, got {result:?}"
+        );
+    }
 }

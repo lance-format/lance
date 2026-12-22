@@ -494,6 +494,14 @@ impl DSMetadataCache {
     pub fn file_metadata_cache(&self, prefix: &Path) -> LanceCache {
         self.0.with_key_prefix(prefix.as_ref())
     }
+
+    /// Scope data-file metadata to the physical object store and its relative
+    /// object path. Different stores in one dataset can use the same path.
+    pub fn data_file_metadata_cache(&self, store_prefix: &str, path: &Path) -> LanceCache {
+        self.0
+            .with_key_prefix(store_prefix)
+            .with_key_prefix(path.as_ref())
+    }
 }
 
 /// Whole-dataset row-id lookup for one manifest and deletion mode.

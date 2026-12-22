@@ -140,6 +140,15 @@ fn in_memory_matches_table(collector: &LsmDataSourceCollector, table_schema: &Sc
         .all(|m| memtable_matches_table(&m.schema, table_schema))
 }
 
+/// Primary-key keys handed to [`LsmPointLookupPlanner::build_source_scan`] so
+/// an SSTable arm can probe its PK sidecar instead of scanning the generation.
+enum IndexedPkKeys<'a> {
+    /// One key, one value per primary-key column.
+    Single(&'a [ScalarValue]),
+    /// Several values for a single-column primary key.
+    ManySingleColumn(&'a [ScalarValue]),
+}
+
 impl LsmPointLookupPlanner {
     /// Create a new planner.
     ///
@@ -312,9 +321,13 @@ impl LsmPointLookupPlanner {
             // through a boxed future's concrete type but stops at a trait
             // object. An arm resolves a generation's schema before it
             // scans, which nests deeply enough to need that.
-            let arm: futures::future::BoxFuture<'_, Result<Arc<dyn ExecutionPlan>>> = Box::pin(
-                self.build_source_scan(&source, projection, &filter_expr, Some(pk_values)),
-            );
+            let arm: futures::future::BoxFuture<'_, Result<Arc<dyn ExecutionPlan>>> =
+                Box::pin(self.build_source_scan(
+                    &source,
+                    projection,
+                    &filter_expr,
+                    Some(IndexedPkKeys::Single(pk_values)),
+                ));
             let scan = arm.await?;
 
             // Each source emits its newest visible match first.
@@ -702,22 +715,28 @@ impl LsmPointLookupPlanner {
             let mut pending: HashSet<ScalarValue> = chunk.iter().cloned().collect();
             for source in &sources {
                 let bloom = self.bloom_filters.get(&source.generation().as_u64());
-                let candidates: Vec<Expr> = pending
+                let candidate_keys: Vec<ScalarValue> = pending
                     .iter()
                     .filter(|k| {
                         bloom.is_none_or(|bf| {
                             bf.check_hash(compute_pk_hash_from_scalars(std::slice::from_ref(*k)))
                         })
                     })
-                    .map(|k| lit(k.clone()))
+                    .cloned()
                     .collect();
-                if candidates.is_empty() {
+                if candidate_keys.is_empty() {
                     continue;
                 }
+                let candidates: Vec<Expr> = candidate_keys.iter().cloned().map(lit).collect();
                 let filter = col(pk.as_str()).in_list(candidates, false);
                 // Type-erased for the same `Send`-proof depth as `plan_lookup_coalesced`.
                 let arm: futures::future::BoxFuture<'_, Result<Arc<dyn ExecutionPlan>>> =
-                    Box::pin(self.build_source_scan(source, projection, &filter, None));
+                    Box::pin(self.build_source_scan(
+                        source,
+                        projection,
+                        &filter,
+                        Some(IndexedPkKeys::ManySingleColumn(&candidate_keys)),
+                    ));
                 let mut stream = arm.await?.execute(0, self.task_ctx.clone())?;
                 while let Some(batch) = stream.try_next().await? {
                     let pk_values = batch.column_by_name(pk).ok_or_else(|| {
@@ -818,7 +837,7 @@ impl LsmPointLookupPlanner {
         source: &LsmDataSource,
         projection: Option<&[String]>,
         filter: &Expr,
-        pk_values: Option<&[ScalarValue]>,
+        indexed_keys: Option<IndexedPkKeys<'_>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         #[cfg(test)]
         self.source_scans
@@ -886,25 +905,44 @@ impl LsmPointLookupPlanner {
                 // coercion semantics for literals of a different type, and the
                 // batched IN path's one scan per source.
                 let pk_columns = generation.stored_pk_columns()?;
-                let indexed_key = pk_values.filter(|values| {
-                    pk_columns.iter().zip(*values).all(|(column, value)| {
-                        dataset
-                            .schema()
-                            .field(column)
-                            .is_some_and(|field| field.data_type() == value.data_type())
-                    })
-                });
-                let scan: Arc<dyn ExecutionPlan> = if let Some(values) = indexed_key {
-                    Arc::new(SsTablePointLookupExec::try_new(
-                        dataset,
-                        values,
-                        stored_projection,
-                    )?)
-                } else {
-                    let mut scanner = dataset.scan();
-                    scanner.project_with_schema(&stored_projection)?;
-                    scanner.filter_expr(stored_filter);
-                    Box::pin(scanner.create_plan()).await?
+                let scan: Arc<dyn ExecutionPlan> = match indexed_keys {
+                    Some(IndexedPkKeys::Single(values))
+                        if pk_columns.iter().zip(values).all(|(column, value)| {
+                            dataset
+                                .schema()
+                                .field(column)
+                                .is_some_and(|field| field.data_type() == value.data_type())
+                        }) =>
+                    {
+                        Arc::new(SsTablePointLookupExec::try_new(
+                            dataset,
+                            values,
+                            stored_projection,
+                        )?)
+                    }
+                    Some(IndexedPkKeys::ManySingleColumn(keys))
+                        if matches!(
+                            pk_columns.as_slice(),
+                            [column] if dataset
+                                .schema()
+                                .field(column)
+                                .is_some_and(|field| !keys.is_empty() && keys.iter().all(|k| {
+                                    k.data_type() == field.data_type()
+                                }))
+                        ) =>
+                    {
+                        Arc::new(SsTablePointLookupExec::try_new_many(
+                            dataset,
+                            keys,
+                            stored_projection,
+                        )?)
+                    }
+                    _ => {
+                        let mut scanner = dataset.scan();
+                        scanner.project_with_schema(&stored_projection)?;
+                        scanner.filter_expr(stored_filter);
+                        Box::pin(scanner.create_plan()).await?
+                    }
                 };
                 // `_tombstone` is carried through so the post-coalesce filter
                 // can drop a deleted key; a generation written before deletes
@@ -3503,6 +3541,315 @@ mod tests {
                 many.as_ref().map(name_at),
                 single.as_ref().map(name_at),
                 "key {id}"
+            );
+        }
+    }
+
+    /// Batched lookup probes the SSTable PK sidecar instead of scanning the
+    /// generation, reading only the fragments holding matched rows. Asserted
+    /// through the cached SSTable dataset's own IO stats: the URI pre-opened
+    /// into the cache must match the path the planner resolves.
+    #[tokio::test]
+    async fn test_lookup_many_sstable_probes_pk_sidecar_without_full_scan() {
+        use crate::dataset::mem_wal::scanner::sstable_cache::SsTableCache;
+        use arrow_array::builder::{FixedSizeListBuilder, Float32Builder};
+        use futures::TryStreamExt;
+
+        const ROWS: i32 = 256;
+        const FRAGMENT_ROWS: usize = 32;
+        const DIM: i32 = 1024;
+
+        let id_metadata = HashMap::from([(
+            "lance-schema:unenforced-primary-key".to_string(),
+            "true".to_string(),
+        )]);
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false).with_metadata(id_metadata),
+            Field::new(
+                "payload",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), DIM),
+                false,
+            ),
+        ]));
+        let ids: Vec<i32> = (0..ROWS).collect();
+        let mut vb = FixedSizeListBuilder::with_capacity(
+            Float32Builder::with_capacity((ROWS * DIM) as usize),
+            DIM,
+            ROWS as usize,
+        );
+        for id in &ids {
+            for d in 0..DIM {
+                // Noisy values so page compression cannot shrink the payload
+                // enough to blur the read-bytes signal.
+                vb.values()
+                    .append_value((id * 7919 + d * 104729).rem_euclid(65521) as f32 / 65521.0);
+            }
+            vb.append(true);
+        }
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(ids)), Arc::new(vb.finish())],
+        )
+        .unwrap();
+
+        let temp = tempfile::tempdir().unwrap();
+        let base_uri = temp.path().to_str().unwrap().to_string();
+        let shard_id = Uuid::new_v4();
+        let sstable_uri = format!("{base_uri}/_mem_wal/{shard_id}/gen_1");
+        let reader = RecordBatchIterator::new([Ok(batch.clone())], schema.clone());
+        let dataset = Dataset::write(
+            reader,
+            &sstable_uri,
+            Some(WriteParams {
+                max_rows_per_file: FRAGMENT_ROWS,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.get_fragments().len(), ROWS as usize / FRAGMENT_ROWS);
+        super::super::block_list::write_pk_sidecar(&sstable_uri, &[batch], &["id"])
+            .await
+            .unwrap();
+
+        // Resolve the SSTable path exactly as the planner does so the cache hit
+        // shares the same dataset handle (and its IO tracker).
+        let resolved =
+            crate::dataset::mem_wal::util::sstable_uri(&base_uri, "", &shard_id, "gen_1");
+        assert_eq!(resolved, sstable_uri);
+        let cache = Arc::new(SsTableCache::new(16));
+        let sstable_ds = cache.get_or_open(&resolved, None, None).await.unwrap();
+
+        let shard = ShardSnapshot::new(shard_id)
+            .with_current_generation(2)
+            .with_sstable(1, "gen_1".to_string());
+        let collector = LsmDataSourceCollector::without_base_table(base_uri.clone(), vec![shard]);
+        let planner = LsmPointLookupPlanner::new(collector, vec!["id".to_string()], schema.clone())
+            .unwrap()
+            .with_sstable_cache(cache.clone());
+
+        let store = &sstable_ds.table_state.object_store;
+        // Baseline: a full scan of the generation reads every fragment.
+        let mut scanner = sstable_ds.scan();
+        scanner.project(&["id", "payload"]).unwrap();
+        let scanned: usize = scanner
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert_eq!(scanned, ROWS as usize);
+        let scan_stats = store.io_stats_incremental();
+        assert!(scan_stats.read_bytes > 0, "baseline scan must read data");
+
+        let keys: Vec<ScalarValue> = [1, 7, 15, 31]
+            .into_iter()
+            .map(|id| ScalarValue::Int32(Some(id)))
+            .collect();
+        let batch = planner.lookup_many(&keys, None).await.unwrap();
+        assert_eq!(sorted_ids(&batch), vec![1, 7, 15, 31]);
+        let lookup_stats = store.io_stats_incremental();
+
+        // Four keys in the first fragment: only that fragment's pages and the
+        // PK sidecar are read, far less than the full generation.
+        assert!(
+            lookup_stats.read_bytes > 0,
+            "lookup must read through the shared SSTable store"
+        );
+        assert!(
+            lookup_stats.read_bytes * 4 < scan_stats.read_bytes,
+            "lookup_many read {} bytes vs {} for a full scan; it must probe \
+             the PK sidecar instead of scanning every fragment",
+            lookup_stats.read_bytes,
+            scan_stats.read_bytes,
+        );
+
+        // The SQL `IN (...)` entry point must route through the same sidecar.
+        use crate::dataset::mem_wal::scanner::LsmScanner;
+        let _ = store.io_stats_incremental();
+        let scanner_shard = ShardSnapshot::new(shard_id)
+            .with_current_generation(2)
+            .with_sstable(1, "gen_1".to_string());
+        let scanner = LsmScanner::without_base_table(
+            schema.clone(),
+            base_uri,
+            vec![scanner_shard],
+            vec!["id".to_string()],
+        )
+        .with_sstable_cache(cache.clone())
+        .filter("id IN (1, 7, 15, 31)")
+        .unwrap();
+        let batches: Vec<RecordBatch> = scanner
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        for batch in &batches {
+            let ids = batch
+                .column_by_name("id")
+                .unwrap()
+                .as_primitive::<arrow_array::types::Int32Type>();
+            got.extend(ids.iter().flatten());
+        }
+        got.sort_unstable();
+        assert_eq!(got, vec![1, 7, 15, 31]);
+        let scanner_stats = store.io_stats_incremental();
+        assert!(
+            scanner_stats.read_bytes > 0,
+            "LsmScanner lookup must read through the shared SSTable store"
+        );
+        assert!(
+            scanner_stats.read_bytes * 4 < scan_stats.read_bytes,
+            "LsmScanner `IN` lookup read {} bytes vs {} for a full scan",
+            scanner_stats.read_bytes,
+            scan_stats.read_bytes,
+        );
+    }
+
+    /// Batched lookup walks fragments in physical order, skips DV-deleted rows,
+    /// returns the same physical-first live row per key as single-key lookup,
+    /// and fills schema-evolved columns with NULLs.
+    #[tokio::test]
+    async fn test_lookup_many_sstable_multi_fragment_matches_per_key() {
+        let stored_schema = create_pk_schema();
+        // Flush writes forward insert order (larger offset is newer) and its
+        // deletion vector masks superseded earlier offsets: `old_1` (offset 1)
+        // is deleted while `new_1` (offset 4, next fragment) stays live. id=2
+        // has two live copies in this synthetic un-deduped data; both lookup
+        // paths pick the physical-first row `first_live_2`.
+        let batch = RecordBatch::try_new(
+            create_pk_schema(),
+            vec![
+                Arc::new(Int32Array::from(vec![2, 1, 2, 3, 1, 4])),
+                Arc::new(StringArray::from(vec![
+                    Some("first_live_2"),
+                    Some("old_1"),
+                    Some("second_live_2"),
+                    Some("gone_3"),
+                    Some("new_1"),
+                    Some("only_4"),
+                ])),
+            ],
+        )
+        .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let base_uri = temp.path().to_str().unwrap().to_string();
+        let shard_id = Uuid::new_v4();
+        let uri = format!("{base_uri}/_mem_wal/{shard_id}/gen_1");
+        let reader = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+        let mut dataset = Dataset::write(
+            reader,
+            &uri,
+            Some(WriteParams {
+                max_rows_per_file: 3,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.get_fragments().len(), 2);
+        super::super::block_list::write_pk_sidecar(&uri, std::slice::from_ref(&batch), &["id"])
+            .await
+            .unwrap();
+        dataset
+            .delete("name = 'old_1' OR name = 'gone_3'")
+            .await
+            .unwrap();
+
+        // The table has since gained a column the stored generation lacks.
+        let mut fields = stored_schema.fields().to_vec();
+        fields.push(Arc::new(Field::new("extra", DataType::Int64, true)));
+        let table_schema = Arc::new(ArrowSchema::new(fields));
+        let shard = ShardSnapshot::new(shard_id)
+            .with_current_generation(2)
+            .with_sstable(1, "gen_1".to_string());
+        let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![shard]);
+        let planner =
+            LsmPointLookupPlanner::new(collector, vec!["id".to_string()], table_schema).unwrap();
+
+        let proj = vec!["name".to_string(), "extra".to_string()];
+        let keys: Vec<ScalarValue> = [1, 2, 3, 4, 99, 1, 2]
+            .into_iter()
+            .map(|id| ScalarValue::Int32(Some(id)))
+            .collect();
+        let batch = planner.lookup_many(&keys, Some(&proj)).await.unwrap();
+        assert_eq!(sorted_ids(&batch), vec![1, 2, 4]);
+        // Repeated keys collapse to one probe through the many-key entry point.
+        let repeated = planner
+            .lookup_many(
+                &[ScalarValue::Int32(Some(1)), ScalarValue::Int32(Some(1))],
+                Some(&proj),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sorted_ids(&repeated), vec![1]);
+        assert_eq!(
+            repeated
+                .column_by_name("name")
+                .unwrap()
+                .as_string::<i32>()
+                .value(0),
+            "new_1"
+        );
+        let names = batch.column_by_name("name").unwrap().as_string::<i32>();
+        let ids = batch
+            .column_by_name("id")
+            .unwrap()
+            .as_primitive::<arrow_array::types::Int32Type>();
+        let extra = batch.column_by_name("extra").unwrap();
+        for r in 0..batch.num_rows() {
+            let want = match ids.value(r) {
+                1 => "new_1",
+                2 => "first_live_2",
+                4 => "only_4",
+                id => panic!("unexpected id {id}"),
+            };
+            assert_eq!(names.value(r), want);
+            assert!(extra.is_null(r), "added column must be NULL");
+        }
+        for id in [1, 2, 3, 4, 99] {
+            let single = planner
+                .lookup(&[ScalarValue::Int32(Some(id))], Some(&proj))
+                .await
+                .unwrap();
+            let many_name = (0..batch.num_rows())
+                .find(|&r| ids.value(r) == id)
+                .map(|r| names.value(r).to_string());
+            assert_eq!(
+                many_name,
+                single.as_ref().map(|b| {
+                    b.column_by_name("name")
+                        .unwrap()
+                        .as_string::<i32>()
+                        .value(0)
+                        .to_string()
+                }),
+                "key {id}",
+            );
+        }
+
+        // Tombstone-preserving variant agrees per key as well (no tombstone
+        // rows here, so deleted rows are simply absent).
+        let many = planner
+            .lookup_many_keep_tombstone(&int32_keys([1, 2, 3, 4, 99, 1, 2]), Some(&proj))
+            .await
+            .unwrap();
+        for id in [1, 2, 3, 4, 99] {
+            let single = planner
+                .lookup_keep_tombstone(&[ScalarValue::Int32(Some(id))], Some(&proj))
+                .await
+                .unwrap();
+            assert_eq!(
+                version_of(&many, id),
+                single.as_ref().and_then(|b| version_of(b, id)),
+                "key {id}",
             );
         }
     }

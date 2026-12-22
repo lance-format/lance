@@ -208,16 +208,22 @@ pub fn validate_packed_struct_drop(manifest: &Manifest, schema: &Schema) -> Resu
 
 /// Compute and validate the resulting schema for dropping `columns` from `manifest`.
 pub fn plan_drop_columns(manifest: &Manifest, columns: &[&str]) -> Result<Schema> {
-    for col in columns {
-        if manifest.schema.field(col).is_none() {
-            return Err(Error::invalid_input(format!(
-                "Column {} does not exist in the dataset",
-                col
-            )));
-        }
-    }
+    let ids = columns
+        .iter()
+        .map(|col| {
+            manifest
+                .schema
+                .field(col)
+                .map(|field| field.id)
+                .ok_or_else(|| {
+                    Error::invalid_input(format!("Column {} does not exist in the dataset", col))
+                })
+        })
+        .collect::<Result<Vec<_>>>()?;
 
-    let columns_to_remove = manifest.schema.project(columns)?;
+    // Selected by field id, not with `Schema::project`, which reads a whole map
+    // for any path through it: dropping `m.entries.value.x` drops only `x`.
+    let columns_to_remove = manifest.schema.project_by_ids(&ids, true);
     let fallback_version = manifest.data_storage_format.lance_file_format();
     let mut new_schema = manifest.schema.clone();
     for field in &columns_to_remove.fields {

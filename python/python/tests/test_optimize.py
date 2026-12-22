@@ -1181,6 +1181,9 @@ def test_defer_index_remap_via_commit_options(
         )
 
 
+VECTOR_ROW_ADDR_DOMAIN = "lance.vector_index.row_addr_domain"
+
+
 def test_defer_index_remap_with_stable_row_ids_allows_only_address_indices(
     tmp_path: Path,
 ):
@@ -1190,18 +1193,36 @@ def test_defer_index_remap_with_stable_row_ids_allows_only_address_indices(
     dataset = lance.write_dataset(
         data, base_dir, max_rows_per_file=1_000, enable_stable_row_ids=True
     )
-    # Every scalar index type now stores row addresses; vector indices still
-    # store stable row IDs.
-    dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
+    # The legacy IVF_PQ writer still stores stable row IDs.
+    legacy_ivf_pq = dict(
+        num_partitions=1, num_sub_vectors=2, index_file_version="legacy"
+    )
+    dataset.create_index("vector", "IVF_PQ", **legacy_ivf_pq)
     options = dict(target_rows_per_fragment=3_000, defer_index_remap=True)
     with pytest.raises(OSError, match=r"vector_idx.*stores stable row IDs"):
         dataset.optimize.compact_files(**options)
 
     dataset.drop_index("vector_idx")
+    # Vector builds on stable row IDs store row addresses only once opted in.
+    dataset.update_config({VECTOR_ROW_ADDR_DOMAIN: "true"})
+    dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
     dataset.optimize.compact_files(**options)
     assert any(idx.name == "__lance_frag_reuse" for idx in dataset.describe_indices())
-    with pytest.raises(ValueError, match="vector indices store stable row IDs"):
-        dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
+    with pytest.raises(ValueError, match="would store stable row IDs"):
+        dataset.create_index("vector", "IVF_PQ", name="legacy_idx", **legacy_ivf_pq)
+    # Without the opt-in a new build would store stable row IDs; the IVF_FLAT
+    # already built keeps row addresses.
+    dataset.delete_config_keys([VECTOR_ROW_ADDR_DOMAIN])
+    with pytest.raises(ValueError, match="would store stable row IDs"):
+        dataset.create_index("vector", "IVF_FLAT", name="row_id_idx", num_partitions=1)
+    query = vectors[2_500]
+    # Compaction left no fragment the opted-in IVF_FLAT was built on, so only
+    # an index that applies the history can find the row without a flat
+    # fallback.
+    nearest = dataset.to_table(
+        nearest={"column": "vector", "q": query, "k": 5}, fast_search=True
+    )
+    assert nearest["i"].to_pylist()[0] == 2_500
     # A BTree stores row addresses, which the history translates.
     dataset.create_scalar_index("i", "BTREE")
     assert "i_idx" in dataset.scanner(filter="i = 7").explain_plan()
@@ -1684,10 +1705,22 @@ def test_remap_row_addrs(tmp_path: Path):
     new = dict(zip(after["id"].to_pylist(), after["_rowaddr"].to_pylist()))
 
     sample = [0, 137, 999]
-    remapped = ds.remap_row_addrs(
-        pa.array([old[i] for i in sample], pa.uint64())
-    ).to_pylist()
-    assert remapped == [new[i] for i in sample]
+    addresses = [old[i] for i in sample]
+    expected = [new[i] for i in sample]
+    assert ds.remap_row_addrs(pa.array(addresses, pa.uint64())).to_pylist() == expected
+    assert ds.remap_row_addrs(pa.array(addresses)).to_pylist() == expected
+    assert ds.remap_row_addrs(addresses).to_pylist() == expected
+    chunks = pa.chunked_array([addresses, [None, addresses[0]]])
+    assert ds.remap_row_addrs(chunks).to_pylist() == expected + [None, expected[0]]
+
+    with pytest.raises(ValueError):
+        ds.remap_row_addrs(pa.array([-1]))
+    with pytest.raises(ValueError):
+        ds.remap_row_addrs([1 << 64])
+    with pytest.raises(TypeError):
+        ds.remap_row_addrs([1.5])
+    with pytest.raises(TypeError):
+        ds.remap_row_addrs(pa.array([1.0]))
 
 
 @pytest.mark.parametrize("min_bytes", [None, 1024 * 1024, 0, -1, 1024 * 1024 + 1])
@@ -2297,3 +2330,56 @@ def test_compaction_commit_message(tmp_path: Path):
     )
     reopened5 = lance.dataset(tmp_path / "ds5")
     assert reopened5.read_transaction(reopened5.version).transaction_properties == {}
+
+
+def test_optimize_indices_and_cleanup_frag_reuse_commit_message(tmp_path: Path):
+    ds = lance.write_dataset(
+        pa.table({"i": range(20)}), tmp_path / "ds", max_rows_per_file=10
+    )
+    ds.create_scalar_index("i", "BTREE")
+    lance.write_dataset(pa.table({"i": range(20, 30)}), tmp_path / "ds", mode="append")
+    ds.checkout_latest()
+
+    # 1. optimize_indices: commit_message overrides transaction_properties
+    ds.optimize.optimize_indices(
+        commit_message="Optimize indices",
+        transaction_properties={
+            "job": "idx-1",
+            LANCE_COMMIT_MESSAGE_KEY: "Ignored",
+        },
+    )
+    reopened = lance.dataset(tmp_path / "ds")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        "job": "idx-1",
+        LANCE_COMMIT_MESSAGE_KEY: "Optimize indices",
+    }
+
+    # 2. Distributed OptimizeIndices.commit with commit_message
+    lance.write_dataset(pa.table({"i": range(30, 40)}), tmp_path / "ds", mode="append")
+    ds.checkout_latest()
+    plan = OptimizeIndices.plan(ds)
+    built = [OptimizeIndexTask.execute(task, ds) for task in plan.tasks]
+    merged = [OptimizeIndexMerge.execute(merge, ds, built) for merge in plan.merges]
+    OptimizeIndices.commit(
+        ds, merged, {"commit_message": "Distributed optimize indices"}
+    )
+    reopened = lance.dataset(tmp_path / "ds")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Distributed optimize indices"
+    }
+
+    # 3. cleanup_frag_reuse_index with commit_message
+    ds.optimize.compact_files(
+        target_rows_per_fragment=100,
+        defer_index_remap=True,
+        num_threads=1,
+    )
+    ds.create_scalar_index("i", "BTREE", replace=True)
+    ds.optimize.cleanup_frag_reuse_index(commit_message="Cleanup frag reuse")
+    reopened = lance.dataset(tmp_path / "ds")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Cleanup frag reuse"
+    }
+
+    # No-op cleanup when nothing remains to trim succeeds without error
+    ds.optimize.cleanup_frag_reuse_index(commit_message="No-op cleanup")

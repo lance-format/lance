@@ -10,8 +10,8 @@
 //! query semantics. Tests live below and in
 //! `dataset/tests/dataset_scanner_plans.rs`.
 
+use crate::dataset::rowids::DomainMask;
 use crate::io::exec::AddRowAddrExec;
-use crate::io::exec::utils::row_id_mask_to_row_addr_domain;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -33,9 +33,8 @@ use datafusion_physical_plan::empty::EmptyExec;
 use datafusion_physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion_physical_plan::projection::ProjectionExec;
 use lance_arrow::SchemaExt as ArrowSchemaExt;
-use lance_core::datatypes::OnMissing;
+use lance_core::datatypes::{OnMissing, format_field_path_minimal};
 use lance_core::{ROW_ADDR, ROW_ID};
-use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::pbold::InvertedIndexDetails;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::query::{
@@ -43,26 +42,31 @@ use lance_index::scalar::inverted::query::{
     fill_fts_query_column,
 };
 use lance_index::scalar::inverted::{
-    CombinedFieldsBM25Scorer, DocumentGranularity, FtsIdentityDomain, INVERTED_INDEX_VERSION_V2,
-    INVERTED_INDEX_VERSION_V3, PreparedFtsQueryLeaf, SCORE_COL, SCORE_FIELD, fts_schema,
-    prepare_fts_global_statistics,
+    CombinedFieldsBM25Scorer, DocumentGranularity, FtsGlobalStatisticsAccumulator,
+    FtsIdentityDomain, INVERTED_INDEX_VERSION_V2, INVERTED_INDEX_VERSION_V3, PreparedFtsQueryLeaf,
+    SCORE_COL, SCORE_FIELD, fts_schema, validate_fts_global_statistics_query,
 };
 use lance_index::scalar::registry::VALUE_COLUMN_NAME;
-use lance_select::RowAddrTreeMap;
+use lance_select::{MaskDomain, RowAddrTreeMap};
 use lance_table::format::{Fragment, IndexMetadata};
 use prost::Message;
 use roaring::RoaringBitmap;
 use uuid::Uuid;
 
 use crate::dataset::Dataset;
-use crate::index::loading::DatasetIndexInternalExt;
+use crate::dataset::index::IndexReadSchedulers;
+use crate::index::loading::{DatasetIndexInternalExt, load_all_indices};
 use crate::index::scalar::fetch_index_details;
 use crate::index::scalar::inverted::{
     load_segment_details, normalize_inverted_details, resolve_fts_field,
     resolve_query_document_granularity, validate_combined_fields_target_column,
 };
 use crate::index::visibility::IndexVisibility;
-use crate::io::exec::fts::segments::open_fts_segments_without_coverage;
+use crate::io::exec::fts::segments::{
+    MIN_CGROUP_FTS_STATS_OPEN_MEMORY_BUDGET_BYTES, estimated_fts_stats_segment_bytes,
+    fts_global_statistics_open_concurrency, fts_stats_budget_permits, fts_stats_first_wave_len,
+    fts_stats_open_memory_budget_for_cgroup, open_fts_segment_without_coverage_shared,
+};
 use crate::io::exec::fts::{
     BoolSlot, BooleanQueryExec, BoostQueryExec, CombinedFieldsQueryExec, CompoundQueryExec,
     CrossColumnCompoundQueryExec, FlatCombinedFieldsExec, FlatMatchFilterExec, FlatMatchQueryExec,
@@ -541,6 +545,21 @@ pub(super) enum FlatMatchFilter<'a> {
     AtEmission(PreFilterSource),
 }
 
+fn page_search_limit(limit: Option<i64>, offset: Option<i64>) -> Result<Option<usize>> {
+    let Some(limit) = limit else {
+        return Ok(None);
+    };
+    let search_limit = limit
+        .checked_add(offset.unwrap_or(0))
+        .and_then(|search_limit| usize::try_from(search_limit).ok())
+        .ok_or_else(|| {
+            Error::invalid_input(format!(
+                "FTS search limit {limit} plus offset {offset:?} is out of range",
+            ))
+        })?;
+    Ok(Some(search_limit))
+}
+
 impl Scanner {
     /// Return opaque protobuf-encoded global BM25 statistics for this scanner's
     /// full-text query.
@@ -573,11 +592,14 @@ impl Scanner {
     /// # }
     /// ```
     pub async fn fts_global_statistics(&self) -> Result<Vec<u8>> {
+        use futures::{StreamExt, TryStreamExt, stream};
+
         let query = self.full_text_query.as_ref().ok_or_else(|| {
             Error::invalid_input("fts_global_statistics requires a full-text query")
         })?;
         let query = self.resolve_full_text_search_query(query).await?;
         validate_fts_query_contract(&query.query)?;
+        validate_fts_global_statistics_query(&query.query)?;
 
         let document_granularity = self.fts_document_granularity(&query.query)?;
         let columns = query
@@ -604,16 +626,102 @@ impl Scanner {
                     "No Inverted index found for column {column} and document granularity {document_granularity:?}"
                 ))
             })?;
+        if segments.is_empty() {
+            return Err(Error::invalid_input(
+                "FTS index requires at least one segment",
+            ));
+        }
         load_segment_details(&self.dataset, &column, &segments).await?;
-        let indices = open_fts_segments_without_coverage(
-            &self.dataset,
-            &column,
-            &segments,
-            &NoOpMetricsCollector,
-        )
-        .await?;
+
         let params = query.params();
-        let prepared = prepare_fts_global_statistics(&indices, &query.query, &params, None).await?;
+        let stored = load_all_indices(&self.dataset).await?;
+        let schedulers = IndexReadSchedulers::default();
+        let open_concurrency =
+            fts_global_statistics_open_concurrency(&self.dataset, &segments).await;
+        let budget_bytes = fts_stats_open_memory_budget_bytes(&segments);
+        let wave0_len = fts_stats_first_wave_len(&segments, open_concurrency, budget_bytes);
+
+        // Wave 0: open the leading byte-budgeted batch preserving segment 0 so
+        // its tokenizer builds the shared accumulator. Small/medium tables fit
+        // entirely in Wave 0 (single parallel wave, full pre-DF cutoff pruning);
+        // large multi-segment tables drop Wave 0 handles before streaming the
+        // remaining segments under the same byte budget.
+        let wave0_opened = stream::iter((0..wave0_len).map(|idx| {
+            let segment = &segments[idx];
+            let dataset = &self.dataset;
+            let column = column.as_str();
+            let stored = stored.as_slice();
+            let schedulers = &schedulers;
+            async move {
+                let index = open_fts_segment_without_coverage_shared(
+                    dataset, column, segment, stored, schedulers,
+                )
+                .await?;
+                #[cfg(test)]
+                let guard = TrackedFtsHandleGuard::enter();
+                #[cfg(test)]
+                return Ok::<_, Error>((index, guard));
+                #[cfg(not(test))]
+                Ok::<_, Error>(index)
+            }
+        }))
+        .buffered(wave0_len)
+        .try_collect::<Vec<_>>()
+        .await?;
+
+        #[cfg(test)]
+        let (wave0, wave0_guards): (Vec<_>, Vec<_>) = wave0_opened.into_iter().unzip();
+        #[cfg(not(test))]
+        let wave0 = wave0_opened;
+
+        let mut accumulator =
+            FtsGlobalStatisticsAccumulator::new(&wave0[0], &query.query, &params)?;
+        accumulator.accumulate_wave(&wave0, None, wave0_len).await?;
+        drop(wave0);
+        #[cfg(test)]
+        drop(wave0_guards);
+
+        if wave0_len < segments.len() {
+            let plan = accumulator.segment_plan();
+            let total_permits = fts_stats_budget_permits(budget_bytes);
+            let byte_gate = Arc::new(tokio::sync::Semaphore::new(total_permits as usize));
+            let mut remaining = stream::iter((wave0_len..segments.len()).map(|idx| {
+                let segment = &segments[idx];
+                let plan = Arc::clone(&plan);
+                let byte_gate = Arc::clone(&byte_gate);
+                let dataset = &self.dataset;
+                let column = column.as_str();
+                let stored = stored.as_slice();
+                let schedulers = &schedulers;
+                let needed = fts_stats_budget_permits(estimated_fts_stats_segment_bytes(segment))
+                    .min(total_permits);
+                async move {
+                    let permit = byte_gate
+                        .acquire_many_owned(needed)
+                        .await
+                        .map_err(|_| Error::internal("FTS statistics open byte gate closed"))?;
+                    let index = open_fts_segment_without_coverage_shared(
+                        dataset, column, segment, stored, schedulers,
+                    )
+                    .await?;
+                    #[cfg(test)]
+                    let guard = TrackedFtsHandleGuard::enter();
+                    let delta = plan.collect_segment_delta(index.as_ref(), None).await;
+                    drop(index);
+                    #[cfg(test)]
+                    drop(guard);
+                    drop(permit);
+                    delta
+                }
+            }))
+            .buffer_unordered(open_concurrency);
+
+            while let Some(delta) = remaining.try_next().await? {
+                accumulator.merge_delta(delta)?;
+            }
+        }
+
+        let prepared = accumulator.finish()?;
         let scorer = prepared.scorer();
 
         let num_docs = u64::try_from(scorer.num_docs).map_err(|_| {
@@ -775,7 +883,7 @@ impl Scanner {
                     self.fts(
                         &filter_plan.expr_filter_plan,
                         query,
-                        self.fts_page_params(query),
+                        self.fts_page_params(query)?,
                     )
                     .await?
                 }
@@ -789,7 +897,7 @@ impl Scanner {
             let params = if filter_plan.vector_filter().is_some() {
                 query.params()
             } else {
-                self.fts_page_params(query)
+                self.fts_page_params(query)?
             };
             filter_plan.make_refine_only();
             self.fts(&ExprFilterPlan::default(), query, params).await
@@ -1269,19 +1377,14 @@ impl Scanner {
     /// An FTS query combined with a vector search (as its filter, re-ranking its
     /// candidates, or re-ranked by it) must use [`FullTextSearchQuery::params`]
     /// instead: the vector search bounds the candidates the page is taken from.
-    fn fts_page_params(&self, query: &FullTextSearchQuery) -> FtsSearchParams {
+    fn fts_page_params(&self, query: &FullTextSearchQuery) -> Result<FtsSearchParams> {
         let params = query.params();
         // A column sort must select the page before relevance can truncate its candidates.
         if params.limit.is_some() || self.ordering.is_some() {
-            return params;
+            return Ok(params);
         }
-        let search_limit = match (self.limit, self.offset) {
-            (Some(limit), Some(offset)) => Some((limit + offset) as usize),
-            (Some(limit), None) => Some(limit as usize),
-            (None, Some(_)) => None, // No limit but has offset - fetch all and let limit_node handle
-            (None, None) => None,
-        };
-        params.with_limit(search_limit)
+        let search_limit = page_search_limit(self.limit, self.offset)?;
+        Ok(params.with_limit(search_limit))
     }
 
     async fn can_unwrap_root_boolean_to_single_leaf(&self, leaf: &FtsQuery) -> Result<bool> {
@@ -2623,7 +2726,9 @@ impl Scanner {
         // Without it a stable-row-id search would filter addresses against row
         // ids and drop allowed rows.
         if let Some(mask) = self.external_row_mask.clone() {
-            let mask = row_id_mask_to_row_addr_domain(&self.dataset, mask).await?;
+            let mask = DomainMask::row_ids(mask)
+                .into_domain(&self.dataset, MaskDomain::RowAddress)
+                .await?;
             return Ok(Arc::new(RowAddrMaskFilterExec::new_by_row_addr(
                 flat_match_plan,
                 mask,
@@ -3052,11 +3157,13 @@ impl Scanner {
                 }
             })
             .collect::<Vec<_>>();
-        // Corpus statistics include documents outside the emission mask. In
-        // particular, stale-row takes must replace every invalidated indexed
-        // document, even when the query cannot return that document.
+        // Corpus statistics include documents outside the emission mask and
+        // `with_fragments` selection. In particular, stale-row takes must
+        // replace every invalidated indexed document, even when the query
+        // cannot return that document.
         let mut corpus_scanner = self.clone();
         corpus_scanner.external_row_mask = None;
+        corpus_scanner.fragments = None;
         let mut plan = corpus_scanner
             .plan_uncovered_rows_scan(
                 fragments,
@@ -3098,7 +3205,9 @@ impl Scanner {
         // what is emitted, not the corpus the scores are computed against, so
         // both children of a mixed plan keep scoring against the same statistics.
         if let Some(mask) = self.external_row_mask.clone() {
-            let mask = row_id_mask_to_row_addr_domain(&self.dataset, mask).await?;
+            let mask = DomainMask::row_ids(mask)
+                .into_domain(&self.dataset, MaskDomain::RowAddress)
+                .await?;
             return Ok(Arc::new(RowAddrMaskFilterExec::new_by_row_addr(
                 flat_plan, mask,
             )));
@@ -3155,8 +3264,6 @@ impl Scanner {
 
         match fts_query {
             FtsQuery::Match(match_query) => {
-                let schema = Arc::new((input.schema()).try_with_column(SCORE_FIELD.clone())?);
-
                 let column = match_query
                     .column
                     .as_ref()
@@ -3169,25 +3276,13 @@ impl Scanner {
                 })?;
                 let resolved =
                     resolve_fts_field(self.dataset.schema(), &column, document_granularity)?;
-                let scan_column = if resolved.has_lists() {
-                    resolved.root_column.clone()
-                } else {
-                    resolved.canonical_path.clone()
-                };
-                let input = if schema.column_with_name(&scan_column).is_none() {
-                    let projection = self
-                        .dataset
-                        .empty_projection()
-                        .union_column(&scan_column, OnMissing::Error)?;
-                    let input = self.take(input, projection)?;
-                    if resolved.has_lists() {
-                        input
-                    } else {
-                        self.ensure_column_alias(input, &scan_column)?
-                    }
-                } else {
-                    input
-                };
+                // The filter walks from the complete root column to the text, so
+                // take whatever part of it the input does not carry yet.
+                let root_projection = self.dataset.empty_projection().union_column(
+                    format_field_path_minimal(&[&resolved.root_column]),
+                    OnMissing::Error,
+                )?;
+                let input = self.take(input, root_projection)?;
 
                 let mut exec = FlatMatchFilterExec::new_with_resolved_field(
                     input,
@@ -3349,6 +3444,91 @@ impl Scanner {
 }
 
 #[cfg(test)]
+pub struct FtsStatsHandleTracker {
+    live: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+    opened: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+impl FtsStatsHandleTracker {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            live: std::sync::atomic::AtomicUsize::new(0),
+            peak: std::sync::atomic::AtomicUsize::new(0),
+            opened: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    pub fn live(&self) -> usize {
+        self.live.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn peak(&self) -> usize {
+        self.peak.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn opened(&self) -> usize {
+        self.opened.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn on_open(&self) {
+        self.opened
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let current = self.live.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        self.peak
+            .fetch_max(current, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn on_drop(&self) {
+        self.live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub static FTS_STATS_LIVE_HANDLE_TRACKER: Arc<FtsStatsHandleTracker>;
+    pub static FTS_STATS_OPEN_MEMORY_BUDGET_OVERRIDE: usize;
+}
+
+fn fts_stats_open_memory_budget_bytes(segments: &[IndexMetadata]) -> usize {
+    #[cfg(test)]
+    if let Ok(override_bytes) = FTS_STATS_OPEN_MEMORY_BUDGET_OVERRIDE.try_with(|bytes| *bytes) {
+        return override_bytes;
+    }
+    let estimated_total = segments.iter().fold(0usize, |acc, segment| {
+        acc.saturating_add(estimated_fts_stats_segment_bytes(segment))
+    });
+    if estimated_total <= MIN_CGROUP_FTS_STATS_OPEN_MEMORY_BUDGET_BYTES {
+        return MIN_CGROUP_FTS_STATS_OPEN_MEMORY_BUDGET_BYTES;
+    }
+    fts_stats_open_memory_budget_for_cgroup(lance_core::memory::cgroup_memory_limit_bytes())
+}
+
+#[cfg(test)]
+struct TrackedFtsHandleGuard(Option<Arc<FtsStatsHandleTracker>>);
+
+#[cfg(test)]
+impl TrackedFtsHandleGuard {
+    fn enter() -> Self {
+        let tracker = FTS_STATS_LIVE_HANDLE_TRACKER.try_with(Arc::clone).ok();
+        if let Some(tracker) = &tracker {
+            tracker.on_open();
+        }
+        Self(tracker)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TrackedFtsHandleGuard {
+    fn drop(&mut self) {
+        if let Some(tracker) = &self.0 {
+            tracker.on_drop();
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
 
@@ -3369,6 +3549,22 @@ mod tests {
     use crate::io::exec::fts::search_after::{
         last_indexed_search_after_stats_for_column, reset_indexed_search_after_stats_for_column,
     };
+
+    #[test]
+    fn test_page_search_limit_rejects_overflow() {
+        let error = page_search_limit(Some(i64::MAX), Some(1)).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        let message = error.to_string();
+        assert!(message.contains("limit"));
+        assert!(message.contains(&i64::MAX.to_string()));
+        assert!(message.contains("offset"));
+        assert!(message.contains("out of range"));
+
+        assert_eq!(page_search_limit(Some(2), Some(1)).unwrap(), Some(3));
+        assert_eq!(page_search_limit(Some(2), None).unwrap(), Some(2));
+        assert_eq!(page_search_limit(None, Some(1)).unwrap(), None);
+        assert_eq!(page_search_limit(None, None).unwrap(), None);
+    }
 
     #[test]
     fn test_fts_query_contract_rejects_invalid_values() {

@@ -10,7 +10,6 @@ import tempfile
 from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Tuple, Union
 
 import pyarrow as pa
-from tqdm.auto import tqdm
 
 from . import write_dataset
 from .dependencies import (
@@ -106,10 +105,12 @@ def vec_to_table(
     if isinstance(data, dict):
         if names is None:
             names = ["id", "vector"]
-        elif not isinstance(names, (list, tuple)) and len(names) == 2:
+        elif not isinstance(names, (list, tuple)) or len(names) != 2:
             raise ValueError(
                 "If data is a dict, names must be a list or tuple of 2 strings"
             )
+        else:
+            names = list(names)
         values = list(data.values())
         if check_ndim:
             ndim = _validate_ndim(values, ndim)
@@ -123,8 +124,12 @@ def vec_to_table(
             names = ["vector"]
         elif isinstance(names, str):
             names = [names]
-        elif not isinstance(names, (list, tuple)) and len(names) == 1:
-            raise ValueError(f"names cannot be more than 1 got {len(names)}")
+        elif not isinstance(names, (list, tuple)):
+            raise ValueError(f"names must be a list or tuple of 1 entry, got {names!r}")
+        elif len(names) != 1:
+            raise ValueError(f"names must contain exactly 1 entry, got {len(names)}")
+        else:
+            names = list(names)
         if check_ndim:
             ndim = _validate_ndim(data, ndim)
         vectors = _normalize_vectors(data, ndim)
@@ -343,6 +348,8 @@ def compute_pq_codes(
     Tuple[Union[str, Path], List[str]]
         The absolute path of the pq codes dataset and shuffle buffers
     """
+    from tqdm.auto import tqdm
+
     from .torch.data import LanceDataset as TorchDataset
 
     torch.backends.cuda.matmul.allow_tf32 = allow_cuda_tf32
@@ -474,6 +481,8 @@ def compute_partitions(
     str
         The absolute path of the partition dataset.
     """
+    from tqdm.auto import tqdm
+
     from .torch import _to_device
     from .torch.data import LanceDataset as TorchDataset
 
@@ -671,6 +680,8 @@ def one_pass_assign_ivf_pq_on_accelerator(
     str
         The absolute path of the ivfpq codes dataset, as precomputed partition buffers.
     """
+    from tqdm.auto import tqdm
+
     from .torch import _to_device
     from .torch.data import LanceDataset as TorchDataset
 

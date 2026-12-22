@@ -28,10 +28,12 @@ async fn test_explain_plan() {
     // Also validate the full string structure with pattern matching
     let expected_pattern = "\
 MergeInsert: on=[id], when_matched=UpdateAll, when_not_matched=InsertAll, when_not_matched_by_source=Keep...
-  CoalescePartitionsExec...
+  ProjectionExec...
     HashJoinExec...
-      LanceRead...
-      StreamingTableExec: partition_sizes=1, projection=[id, name]";
+      CooperativeExec
+        LanceRead...
+      ProjectionExec...
+        StreamingTableExec: partition_sizes=1, projection=[id, name]";
     assert_string_matches(&plan, expected_pattern).unwrap();
 
     // Test with explicit schema
@@ -72,10 +74,12 @@ async fn test_explain_plan_find_or_create() {
 
     let expected_pattern = "\
 MergeInsert: on=[id], when_matched=DoNothing, when_not_matched=InsertAll, when_not_matched_by_source=Keep...
-  CoalescePartitionsExec...
+  ProjectionExec...
     HashJoinExec...join_type=Right...
-      LanceRead...
-      StreamingTableExec: partition_sizes=1, projection=[id, name]";
+      CooperativeExec
+        LanceRead...
+      ProjectionExec...
+        StreamingTableExec: partition_sizes=1, projection=[id, name]";
     assert_string_matches(&plan, expected_pattern).unwrap();
 }
 
@@ -598,8 +602,6 @@ async fn test_merge_insert_with_action_column() {
 async fn test_duplicate_rowid_detection(
     #[values(false, true)] is_full_schema: bool,
     #[values(true, false)] enable_stable_row_ids: bool,
-    #[values(LanceFileVersion::V2_0, LanceFileVersion::V2_1, LanceFileVersion::V2_2)]
-    data_storage_version: LanceFileVersion,
 ) {
     let test_uri = "memory://test_duplicate_rowid_multi_fragment.lance";
 
@@ -614,7 +616,6 @@ async fn test_duplicate_rowid_detection(
             Some(WriteParams {
                 max_rows_per_file: 4,
                 enable_stable_row_ids,
-                data_storage_version: Some(data_storage_version),
                 ..Default::default()
             }),
         )
@@ -665,8 +666,6 @@ async fn test_duplicate_rowid_detection(
 async fn test_source_dedupe_behavior_first_seen(
     #[values(false, true)] is_full_schema: bool,
     #[values(true, false)] enable_stable_row_ids: bool,
-    #[values(LanceFileVersion::V2_0, LanceFileVersion::V2_1, LanceFileVersion::V2_2)]
-    data_storage_version: LanceFileVersion,
 ) {
     let test_uri = format!(
         "memory://test_dedupe_first_seen_{}_{}.lance",
@@ -686,7 +685,6 @@ async fn test_source_dedupe_behavior_first_seen(
             Some(WriteParams {
                 max_rows_per_file: 2,
                 enable_stable_row_ids,
-                data_storage_version: Some(data_storage_version),
                 ..Default::default()
             }),
         )

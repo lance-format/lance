@@ -247,7 +247,10 @@ class KMeans:
     def predict(
         self, data: Union[pa.FixedSizeListArray, "pa.FixedShapeTensorArray", np.ndarray]
     ) -> pa.UInt32Array:
-        """Predict the cluster for each vector in the data."""
+        """Predict the cluster for each vector in the data.
+
+        A null vector or a vector with a null coordinate gets a null cluster ID.
+        """
         arr = self._to_fixed_size_list(data)
         return self._kmeans.predict(arr)
 
@@ -278,7 +281,11 @@ def validate_vector_index(
         If less than this fraction of vectors pass, a ValueError will be raised.
     """
 
-    data = dataset.to_table() if sample_size is None else dataset.sample(sample_size)
+    data = (
+        dataset.to_table(columns=[column])
+        if sample_size is None
+        else dataset.sample(sample_size, columns=[column])
+    )
     vecs = data[column].to_numpy(zero_copy_only=False)
     passes = 0
     total = len(vecs)
@@ -300,7 +307,8 @@ def validate_vector_index(
             # Query the index whose metric the check below expects, when the
             # column has indices with different metrics.
             nearest["metric"] = metric
-        distance = dataset.to_table(nearest=nearest)["_distance"].to_pylist()[0]
+        distances = dataset.to_table(columns=["_distance"], nearest=nearest)
+        distance = distances["_distance"][0].as_py()
         if metric == "dot":
             # The dot distance of a vector to itself is 1 - |v|^2, not 0, and
             # a longer vector may be nearer still. Pass when the result is at

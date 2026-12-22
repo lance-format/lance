@@ -17,7 +17,7 @@ use arrow_array::{Int32Array, RecordBatch};
 use arrow_buffer::MutableBuffer;
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::execution::memory_pool::MemoryConsumer;
-use lance::dataset::mem_wal::{ShardWriter, ShardWriterConfig};
+use lance::dataset::mem_wal::{MAX_WAL_FLUSH_INTERVAL, ShardWriter, ShardWriterConfig};
 use lance::memory::{
     IvfPartitionCopies, METRIC_COMPONENT, METRIC_IVF_PARTITION_BACKING, describe_metrics,
     refresh_metrics, set_observation,
@@ -240,7 +240,8 @@ async fn check_components(snapshotter: &Snapshotter) {
             shard_id: Uuid::new_v4(),
             durable_write: false,
             enable_memtable: false,
-            max_wal_flush_interval: None,
+            // Keep the put pending: the ticker does not fire during the test.
+            max_wal_flush_interval: Some(MAX_WAL_FLUSH_INTERVAL),
             ..Default::default()
         },
         schema,

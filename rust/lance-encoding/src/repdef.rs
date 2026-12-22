@@ -130,7 +130,10 @@ pub type LevelBuffer = Vec<u16>;
 pub(crate) struct MiniBlockRepDefSplit {
     /// Top-level row offset, relative to the original unsplit page.
     pub(crate) row_start: u64,
-    /// Number of top-level rows in this split.
+    /// Number of rows in this split, in the unit of the page's own row count.
+    ///
+    /// Fixed-size-list layers multiply that count by their dimension, so this can be
+    /// larger than the number of top-level rows.
     pub(crate) num_rows: u64,
     /// Rep/def level range, relative to the original unsplit page.
     pub(crate) level_range: Range<usize>,
@@ -308,7 +311,47 @@ unsafe fn pack_def_le_32_avx2(ptr: *const u16, cmp: u16) -> u32 {
     }
 }
 
-#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline]
+unsafe fn pack_def_le_32_neon(ptr: *const u16, cmp: u16) -> u32 {
+    use std::arch::aarch64::*;
+    const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    // SAFETY: Caller guarantees `ptr` is valid for 32 `u16` reads; NEON is mandatory on aarch64.
+    unsafe {
+        let cmp_vec = vdupq_n_u16(cmp);
+        let weights = vld1q_u8(WEIGHTS.as_ptr());
+
+        let v0 = vld1q_u16(ptr);
+        let v1 = vld1q_u16(ptr.add(8));
+        let v2 = vld1q_u16(ptr.add(16));
+        let v3 = vld1q_u16(ptr.add(24));
+
+        let m0 = vcleq_u16(v0, cmp_vec);
+        let m1 = vcleq_u16(v1, cmp_vec);
+        let m2 = vcleq_u16(v2, cmp_vec);
+        let m3 = vcleq_u16(v3, cmp_vec);
+
+        // Extract low bytes of each 16-bit comparison mask in lane order (little-endian).
+        let n0 = vuzp1q_u8(vreinterpretq_u8_u16(m0), vreinterpretq_u8_u16(m1));
+        let n1 = vuzp1q_u8(vreinterpretq_u8_u16(m2), vreinterpretq_u8_u16(m3));
+
+        let b0 = vandq_u8(n0, weights);
+        let b1 = vandq_u8(n1, weights);
+
+        let p0 = vpaddq_u8(b0, b1);
+        let p1 = vpaddq_u8(p0, p0);
+        let p2 = vpaddq_u8(p1, p1);
+        vgetq_lane_u32(vreinterpretq_u32_u8(p2), 0)
+    }
+}
+
+#[cfg(any(
+    test,
+    not(any(
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "aarch64", target_endian = "little"),
+    ))
+))]
 #[inline]
 fn pack_def_le_32_scalar(slice: &[u16], cmp: u16) -> u32 {
     debug_assert_eq!(slice.len(), 32);
@@ -327,7 +370,15 @@ fn pack_def_le_32(slice: &[u16], cmp: u16) -> u32 {
         // SAFETY: `target_feature = "avx2"` is enabled at compile time and `slice.len() == 32`.
         unsafe { pack_def_le_32_avx2(slice.as_ptr(), cmp) }
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        // SAFETY: NEON is mandatory on aarch64, target is little-endian, and `slice.len() == 32`.
+        unsafe { pack_def_le_32_neon(slice.as_ptr(), cmp) }
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "aarch64", target_endian = "little"),
+    )))]
     {
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
@@ -482,6 +533,20 @@ impl NormalizedStructuralPlan {
                 num_slots: *num_values,
             },
         })
+    }
+
+    /// Number of page rows for each top-level row.
+    ///
+    /// Every fixed-size-list layer repeats the rows and levels around it once per item,
+    /// so this is the product of the dimensions of those layers.
+    pub(crate) fn page_rows_per_row(&self) -> u64 {
+        self.layers
+            .iter()
+            .map(|layer| match layer {
+                RawRepDef::Fsl(fsl) => fsl.dimension as u64,
+                _ => 1,
+            })
+            .product()
     }
 
     /// Returns the structure of the given top-level rows, as if they were the whole page.
@@ -675,6 +740,7 @@ impl NormalizedStructuralPlan {
         let (context, bits_per_level) = self.to_serializer();
         context.build_with_miniblock_repdef_budget(
             bits_per_level.map(max_levels_for_bits),
+            self.page_rows_per_row(),
             num_rows,
             num_values,
         )
@@ -1330,6 +1396,7 @@ impl SerializerContext {
         &mut self,
         def_meaning: &[DefinitionInterpretation],
         max_levels_per_page: Option<u64>,
+        page_rows_per_row: u64,
         num_rows: u64,
         num_values: u64,
     ) -> Result<MiniBlockRepDefBudget> {
@@ -1368,7 +1435,7 @@ impl SerializerContext {
 
         let max_schema_rep = def_meaning.iter().filter(|level| level.is_list()).count() as u16;
         let max_visible_level = SerializedRepDefs::max_visible_level(def_meaning);
-        let should_plan = !self.has_fsl && max_schema_rep > 0 && max_visible_level.is_some();
+        let should_plan = max_schema_rep > 0 && max_visible_level.is_some();
 
         if !should_plan {
             self.normalize_specials();
@@ -1382,6 +1449,7 @@ impl SerializerContext {
         let mut saw_structural_overhead = false;
         let mut single_row_over_budget_levels = None;
 
+        let mut row_starts_remaining = 0u64;
         let mut current_row_level_start = None;
         let mut current_row_num_values = 0u64;
 
@@ -1410,7 +1478,7 @@ impl SerializerContext {
                 {
                     splits.push(MiniBlockRepDefSplit {
                         row_start: current_page_row_start,
-                        num_rows: current_page_num_rows,
+                        num_rows: current_page_num_rows * page_rows_per_row,
                         level_range: current_page_level_start..current_page_level_end,
                         value_start: current_page_value_start,
                         num_values: current_page_num_values,
@@ -1448,7 +1516,11 @@ impl SerializerContext {
                 *def_level -= SPECIAL_THRESHOLD;
             }
 
-            if rep_level == max_schema_rep {
+            if rep_level == max_schema_rep && row_starts_remaining > 0 {
+                // Another fixed-size-list copy of the level that started this row
+                row_starts_remaining -= 1;
+            } else if rep_level == max_schema_rep {
+                row_starts_remaining = page_rows_per_row.saturating_sub(1);
                 if let Some(level_start) = current_row_level_start {
                     finish_row(level_start, idx, current_row_num_values)?;
                     current_row_num_values = 0;
@@ -1478,10 +1550,11 @@ impl SerializerContext {
         };
         finish_row(level_start, self.rep_levels.len(), current_row_num_values)?;
 
-        if counted_rows != num_rows {
+        if counted_rows * page_rows_per_row != num_rows {
             return Err(Error::internal(format!(
-                "Cannot plan structural page splits: expected {} top-level row starts, found {}",
-                num_rows, counted_rows
+                "Cannot plan structural page splits: expected {} page rows, found {}",
+                num_rows,
+                counted_rows * page_rows_per_row
             )));
         }
         if counted_values != num_values {
@@ -1493,14 +1566,19 @@ impl SerializerContext {
         if !saw_structural_overhead {
             return Ok(MiniBlockRepDefBudget::WithinBudget);
         }
-        if let Some(row_num_levels) = single_row_over_budget_levels {
+        // Rows with fixed-size-list layers stay in mini-block pages of their own, where only
+        // a chunk that really holds too many levels is an error. Older readers misalign
+        // these rows in full-zip pages.
+        if let Some(row_num_levels) = single_row_over_budget_levels
+            && !self.has_fsl
+        {
             return Ok(MiniBlockRepDefBudget::SingleRowOverBudget(row_num_levels));
         }
 
         if current_page_num_rows > 0 {
             splits.push(MiniBlockRepDefSplit {
                 row_start: current_page_row_start,
-                num_rows: current_page_num_rows,
+                num_rows: current_page_num_rows * page_rows_per_row,
                 level_range: current_page_level_start..current_page_level_end,
                 value_start: current_page_value_start,
                 num_values: current_page_num_values,
@@ -1551,6 +1629,7 @@ impl SerializerContext {
     fn build_with_miniblock_repdef_budget(
         mut self,
         max_levels_per_page: Option<u64>,
+        page_rows_per_row: u64,
         num_rows: u64,
         num_values: u64,
     ) -> Result<(SerializedRepDefs, MiniBlockRepDefBudget)> {
@@ -1574,6 +1653,7 @@ impl SerializerContext {
         let budget = self.normalize_specials_and_plan_splits(
             &def_meaning,
             max_levels_per_page,
+            page_rows_per_row,
             num_rows,
             num_values,
         )?;
@@ -2436,20 +2516,59 @@ impl RepDefUnraveler {
     /// [`lance_core::datatypes::validate_fixed_size_list_dimensions`]) and is
     /// rejected here rather than allowed to run off the end of the buffer.
     pub fn decimate(&mut self, dimension: usize) -> Result<()> {
+        let mut level_phase = 0;
+        let mut item_phase = 0;
+        self.decimate_with_phase(dimension, &mut level_phase, &mut item_phase)?;
+        if level_phase != 0 || item_phase != 0 {
+            return Err(Error::invalid_input(
+                "Incomplete fixed-size-list structural group",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Decimates one unraveler while carrying level and item phase across shard boundaries.
+    ///
+    /// Level phase and item phase are tracked separately because an enclosing list/map can
+    /// emit `dimension`-replicated invisible null/empty markers that contribute to
+    /// `rep_levels`/`def_levels` without contributing to `num_items`.
+    fn decimate_with_phase(
+        &mut self,
+        dimension: usize,
+        level_phase: &mut usize,
+        item_phase: &mut u64,
+    ) -> Result<()> {
         if dimension == 0 {
             return Err(Error::invalid_input(
                 "Cannot decimate repetition/definition levels with a fixed-size-list dimension of 0; dimension must be a positive integer",
             ));
         }
         if let Some(sparse) = self.sparse.as_mut() {
+            if *level_phase != 0 || *item_phase != 0 {
+                return Err(Error::invalid_input(
+                    "Incomplete fixed-size-list structural group",
+                ));
+            }
             return sparse.decimate(dimension);
         }
+        let dim_u64 = dimension as u64;
+        let skip_levels = (dimension - *level_phase) % dimension;
+        let skip_items = (dim_u64 - *item_phase) % dim_u64;
+        let advance_phase = |phase: u64, len: u64, dim: u64| -> u64 {
+            let rem = len % dim;
+            if rem >= dim - phase {
+                rem - (dim - phase)
+            } else {
+                phase + rem
+            }
+        };
+
         if let Some(rep_levels) = &mut self.rep_levels {
-            if !rep_levels.len().is_multiple_of(dimension)
-                || self
-                    .def_levels
-                    .as_ref()
-                    .is_some_and(|defs| defs.len() != rep_levels.len())
+            let orig_len = rep_levels.len();
+            if self
+                .def_levels
+                .as_ref()
+                .is_some_and(|defs| defs.len() != orig_len)
             {
                 return Err(Error::invalid_input(
                     "Incomplete fixed-size-list structural group",
@@ -2457,37 +2576,51 @@ impl RepDefUnraveler {
             }
             // Both visible slots and enclosing null/empty markers are expanded
             // by the writer. Keep their coordinates in lockstep when collapsing.
-            let len = rep_levels.len() / dimension;
-            for write in 0..len {
-                rep_levels[write] = rep_levels[write * dimension];
+            let mut read_idx = skip_levels;
+            let mut write_idx = 0;
+            while read_idx < orig_len {
+                rep_levels[write_idx] = rep_levels[read_idx];
                 if let Some(defs) = &mut self.def_levels {
-                    defs[write] = defs[write * dimension];
+                    defs[write_idx] = defs[read_idx];
+                }
+                write_idx += 1;
+                match read_idx.checked_add(dimension) {
+                    Some(next) => read_idx = next,
+                    None => break,
                 }
             }
-            rep_levels.truncate(len);
+            rep_levels.truncate(write_idx);
             if let Some(defs) = &mut self.def_levels {
-                defs.truncate(len);
+                defs.truncate(write_idx);
             }
-            self.num_items /= dimension as u64;
-            return Ok(());
+            *level_phase = advance_phase(*level_phase as u64, orig_len as u64, dim_u64) as usize;
+        } else if let Some(def_levels) = self.def_levels.as_mut() {
+            let orig_len = def_levels.len();
+            let mut read_idx = skip_levels;
+            let mut write_idx = 0;
+            while read_idx < orig_len {
+                def_levels[write_idx] = def_levels[read_idx];
+                write_idx += 1;
+                match read_idx.checked_add(dimension) {
+                    Some(next) => read_idx = next,
+                    None => break,
+                }
+            }
+            def_levels.truncate(write_idx);
+            *level_phase = advance_phase(*level_phase as u64, orig_len as u64, dim_u64) as usize;
+        } else {
+            // An all-valid unraveler still logically represents `num_items` entries,
+            // so advance `level_phase` to keep any following page with `def_levels` aligned.
+            *level_phase = advance_phase(*level_phase as u64, self.num_items, dim_u64) as usize;
         }
-        self.num_items /= dimension as u64;
-        let Some(def_levels) = self.def_levels.as_mut() else {
-            return Ok(());
+
+        let orig_items = self.num_items;
+        self.num_items = if orig_items > skip_items {
+            (orig_items - skip_items).div_ceil(dim_u64)
+        } else {
+            0
         };
-        let mut read_idx = 0;
-        let mut write_idx = 0;
-        while read_idx < def_levels.len() {
-            // SAFETY: `read_idx` is checked against the length by the loop condition and
-            // `dimension >= 1` (checked above) means `write_idx <= read_idx`, so both
-            // indices are in bounds.
-            unsafe {
-                *def_levels.get_unchecked_mut(write_idx) = *def_levels.get_unchecked(read_idx);
-            }
-            write_idx += 1;
-            read_idx += dimension;
-        }
-        def_levels.truncate(write_idx);
+        *item_phase = advance_phase(*item_phase, orig_items, dim_u64);
         Ok(())
     }
 }
@@ -2556,8 +2689,20 @@ impl CompositeRepDefUnraveler {
     }
 
     fn decimate(&mut self, dimension: usize) -> Result<()> {
+        if dimension == 0 {
+            return Err(Error::invalid_input(
+                "Cannot decimate repetition/definition levels with a fixed-size-list dimension of 0; dimension must be a positive integer",
+            ));
+        }
+        let mut level_phase = 0;
+        let mut item_phase = 0;
         for unraveler in &mut self.unravelers {
-            unraveler.decimate(dimension)?;
+            unraveler.decimate_with_phase(dimension, &mut level_phase, &mut item_phase)?;
+        }
+        if level_phase != 0 || item_phase != 0 {
+            return Err(Error::invalid_input(
+                "Incomplete fixed-size-list structural group",
+            ));
         }
         for comparison in &mut self.comparisons {
             comparison.decimate(dimension)?;
@@ -3371,7 +3516,9 @@ impl ControlWordParser {
 
 #[cfg(test)]
 mod tests {
-    use arrow_buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
+    use std::sync::Arc;
+
+    use arrow_buffer::{BooleanBufferBuilder, NullBuffer, OffsetBuffer, ScalarBuffer};
 
     use crate::encodings::logical::primitive::sparse::{
         SparsePositionPlan, SparseStructuralLayerPlan, SparseStructuralPlan, SparseValidityMeaning,
@@ -3382,7 +3529,10 @@ mod tests {
         SerializedRepDefs, max_visible_level,
     };
 
-    use super::{NormalizedStructuralLayer, NormalizedStructuralPlan, RepDefBuilder};
+    use super::{
+        NormalizedStructuralLayer, NormalizedStructuralPlan, RepDefBuilder, append_def_le_bitmap,
+        pack_def_le_32, pack_def_le_32_scalar,
+    };
 
     /// Slicing rows must give the same structure as building it from sliced arrays.
     #[test]
@@ -4897,5 +5047,299 @@ mod tests {
         // Zero-width leaves (e.g. `Null` / `FixedSizeBinary(0)`) still charge `2 B/item`
         // so they cannot buffer unbounded `def_levels` into one page.
         assert_eq!(flat_bool.summary(0).estimated_serialization_bytes(), 8);
+    }
+
+    #[test]
+    fn test_repdef_composite_decimate_nullable_fsl() {
+        let cases: &[(usize, &[usize], &[bool])] = &[
+            (2, &[1, 1], &[true]),
+            (3, &[2, 1], &[false]),
+            (3, &[1, 1, 1], &[true]),
+            (3, &[4, 2], &[true, false]),
+            (3, &[2, 4], &[false, true]),
+        ];
+
+        for &(dimension, splits, fsl_valid) in cases {
+            let total_items = fsl_valid.len() * dimension;
+            let mut builder = RepDefBuilder::default();
+            builder.add_fsl(Some(validity(fsl_valid)), dimension, fsl_valid.len());
+            builder.add_no_null(total_items);
+            let encoded = RepDefBuilder::serialize(vec![builder]);
+            let def = encoded.definition_levels.unwrap();
+            let def_meaning: Arc<[DefinitionInterpretation]> = encoded.def_meaning.into();
+
+            let mut expected = CompositeRepDefUnraveler::new(vec![RepDefUnraveler::new(
+                None,
+                Some(def.as_ref().to_vec()),
+                def_meaning.clone(),
+                total_items as u64,
+            )]);
+            expected.unravel_validity(total_items).unwrap();
+            let expected_validity = expected
+                .unravel_fsl_validity(fsl_valid.len(), dimension)
+                .unwrap();
+
+            let mut offset = 0usize;
+            let mut shards = Vec::with_capacity(splits.len());
+            for &len in splits {
+                shards.push(RepDefUnraveler::new(
+                    None,
+                    Some(def.as_ref()[offset..offset + len].to_vec()),
+                    def_meaning.clone(),
+                    len as u64,
+                ));
+                offset += len;
+            }
+            assert_eq!(offset, total_items);
+
+            let mut actual = CompositeRepDefUnraveler::new(shards);
+            actual.unravel_validity(total_items).unwrap();
+            let actual_validity = actual
+                .unravel_fsl_validity(fsl_valid.len(), dimension)
+                .unwrap();
+            assert_eq!(
+                actual_validity, expected_validity,
+                "dimension={dimension}, splits={splits:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_repdef_composite_decimate_all_valid_fsl_under_nullable_struct() {
+        let mut builder = RepDefBuilder::default();
+        builder.add_validity_bitmap(validity(&[true, false, true]));
+        builder.add_fsl(None, 3, 3);
+        builder.add_no_null(9);
+        let encoded = RepDefBuilder::serialize(vec![builder]);
+        let def = encoded.definition_levels.unwrap();
+        let def_meaning: Arc<[DefinitionInterpretation]> = encoded.def_meaning.into();
+
+        // Mixed shard: all-valid `None` shard followed by `Some` shards across a group boundary.
+        let mut mixed = CompositeRepDefUnraveler::new(vec![
+            RepDefUnraveler::new(None, None, def_meaning.clone(), 2),
+            RepDefUnraveler::new(
+                None,
+                Some(def.as_ref()[2..3].to_vec()),
+                def_meaning.clone(),
+                1,
+            ),
+            RepDefUnraveler::new(None, Some(def.as_ref()[3..9].to_vec()), def_meaning, 6),
+        ]);
+        mixed.unravel_validity(9).unwrap();
+        assert_eq!(mixed.unravel_fsl_validity(3, 3).unwrap(), None);
+        let outer = mixed.unravel_validity(3).unwrap().unwrap();
+        assert_eq!(outer.iter().collect::<Vec<_>>(), vec![true, false, true]);
+
+        // All-`None` shards split mid-group: `num_items` sum must equal 9 / 3 = 3, not floor sum 1.
+        let all_valid_meaning: Arc<[DefinitionInterpretation]> = Arc::from([
+            DefinitionInterpretation::AllValidItem,
+            DefinitionInterpretation::AllValidItem,
+            DefinitionInterpretation::NullableItem,
+        ]);
+        let mut all_none = CompositeRepDefUnraveler::new(vec![
+            RepDefUnraveler::new(None, None, all_valid_meaning.clone(), 2),
+            RepDefUnraveler::new(None, None, all_valid_meaning.clone(), 1),
+            RepDefUnraveler::new(None, None, all_valid_meaning.clone(), 4),
+            RepDefUnraveler::new(None, None, all_valid_meaning, 2),
+        ]);
+        all_none.unravel_validity(9).unwrap();
+        assert_eq!(all_none.unravel_fsl_validity(3, 3).unwrap(), None);
+        assert_eq!(
+            all_none.unravelers.iter().map(|u| u.num_items).sum::<u64>(),
+            3
+        );
+        let outer_all_none = all_none.unravel_validity(3).unwrap();
+        assert!(outer_all_none.is_none());
+    }
+
+    #[test]
+    fn test_repdef_composite_decimate_list_fsl_split_invisible_marker() {
+        let mut builder = RepDefBuilder::default();
+        builder.add_offsets(
+            offsets_32(&[0, 0, 0, 1, 3]),
+            Some(validity(&[false, true, true, true])),
+        );
+        builder.add_fsl(Some(validity(&[true, false, true])), 3, 3);
+        builder.add_no_null(9);
+        let encoded = RepDefBuilder::serialize(vec![builder]);
+        let rep = encoded.repetition_levels.unwrap();
+        let def = encoded.definition_levels.unwrap();
+        let def_meaning: Arc<[DefinitionInterpretation]> = encoded.def_meaning.into();
+        let max_vis = max_visible_level(&def_meaning);
+
+        let mut expected = CompositeRepDefUnraveler::new(vec![RepDefUnraveler::new(
+            Some(rep.as_ref().to_vec()),
+            Some(def.as_ref().to_vec()),
+            def_meaning.clone(),
+            9,
+        )]);
+        expected.unravel_validity(9).unwrap();
+        let expected_fsl = expected.unravel_fsl_validity(3, 3).unwrap();
+        let (expected_offsets, expected_nulls) = expected.unravel_offsets::<i32>().unwrap();
+
+        // Splits at 1, 4, 7 cut inside the null list marker, the empty list marker,
+        // and the first visible FSL slot so level phase and item phase diverge.
+        let bounds = [0usize, 1, 4, 7, rep.len()];
+        let mut shards = Vec::new();
+        for pair in bounds.windows(2) {
+            let (start, end) = (pair[0], pair[1]);
+            let num_items = def.as_ref()[start..end]
+                .iter()
+                .filter(|&&d| d <= max_vis)
+                .count() as u64;
+            shards.push(RepDefUnraveler::new(
+                Some(rep.as_ref()[start..end].to_vec()),
+                Some(def.as_ref()[start..end].to_vec()),
+                def_meaning.clone(),
+                num_items,
+            ));
+        }
+
+        let mut actual = CompositeRepDefUnraveler::new(shards);
+        actual.unravel_validity(9).unwrap();
+        let actual_fsl = actual.unravel_fsl_validity(3, 3).unwrap();
+        let (actual_offsets, actual_nulls) = actual.unravel_offsets::<i32>().unwrap();
+
+        assert_eq!(actual_fsl, expected_fsl);
+        assert_eq!(actual_offsets.as_ref(), expected_offsets.as_ref());
+        assert_eq!(actual_nulls, expected_nulls);
+    }
+
+    #[test]
+    fn test_repdef_composite_decimate_rejects_incomplete_and_zero_dimension() {
+        let def_meaning: Arc<[DefinitionInterpretation]> = Arc::from([
+            DefinitionInterpretation::AllValidItem,
+            DefinitionInterpretation::NullableItem,
+        ]);
+        let mut incomplete = CompositeRepDefUnraveler::new(vec![
+            RepDefUnraveler::new(None, Some(vec![0, 0]), def_meaning.clone(), 2),
+            RepDefUnraveler::new(None, Some(vec![0, 0]), def_meaning.clone(), 2),
+        ]);
+        incomplete.unravel_validity(4).unwrap();
+        let err = incomplete.unravel_fsl_validity(1, 3).unwrap_err();
+        assert!(matches!(err, lance_core::Error::InvalidInput { .. }));
+        assert!(
+            err.to_string()
+                .contains("Incomplete fixed-size-list structural group")
+        );
+
+        let mut misaligned_sparse = CompositeRepDefUnraveler::new(vec![
+            RepDefUnraveler::new(None, Some(vec![0, 0]), def_meaning, 2),
+            RepDefUnraveler::new_sparse(SparseStructuralPlan {
+                layers: Vec::new(),
+                num_visible_items: 0,
+            }),
+        ]);
+        let err = misaligned_sparse.decimate(3).unwrap_err();
+        assert!(matches!(err, lance_core::Error::InvalidInput { .. }));
+        assert!(
+            err.to_string()
+                .contains("Incomplete fixed-size-list structural group")
+        );
+
+        let mut empty = CompositeRepDefUnraveler::new(vec![]);
+        let err = empty.decimate(0).unwrap_err();
+        assert!(matches!(err, lance_core::Error::InvalidInput { .. }));
+        assert!(
+            err.to_string()
+                .contains("dimension must be a positive integer")
+        );
+    }
+
+    #[test]
+    fn test_pack_def_le_32_matches_scalar_oracle() {
+        let cmp_values = [0u16, 1, 2, 127, 128, 32767, 32768, 65534, 65535];
+        let mut state: u64 = 0xd1b5_4a32_d192_ed03;
+        let mut next_u16 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u16
+        };
+
+        for &cmp in &cmp_values {
+            let lo = cmp.saturating_sub(1);
+            let hi = cmp.saturating_add(1);
+            let mut cases: Vec<[u16; 32]> = vec![
+                [0; 32],
+                [u16::MAX; 32],
+                [lo; 32],
+                [cmp; 32],
+                [hi; 32],
+                std::array::from_fn(|i| if i % 2 == 0 { cmp } else { hi }),
+                std::array::from_fn(|i| if i % 2 == 0 { hi } else { lo }),
+            ];
+
+            // Verify every single bit position independently.
+            for bit in 0..32 {
+                let mut only_true = [hi; 32];
+                only_true[bit] = cmp;
+                cases.push(only_true);
+
+                let mut only_false = [lo; 32];
+                only_false[bit] = hi;
+                cases.push(only_false);
+            }
+
+            // Seeded random vectors spanning the full u16 domain.
+            let boundary_pool = [0u16, 1, lo, cmp, hi, u16::MAX];
+            for iter in 0..64 {
+                let buf = std::array::from_fn(|_| {
+                    if iter % 2 == 0 {
+                        next_u16()
+                    } else {
+                        boundary_pool[(next_u16() as usize) % boundary_pool.len()]
+                    }
+                });
+                cases.push(buf);
+            }
+
+            for buf in &cases {
+                let expected = pack_def_le_32_scalar(buf, cmp);
+                let actual = pack_def_le_32(buf, cmp);
+                assert_eq!(actual, expected, "mismatch for cmp={cmp}, buf={buf:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_append_def_le_bitmap_aligned_and_unaligned() {
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_u16 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u16
+        };
+
+        let prefix_lens = [0usize, 1, 3, 7, 8, 13, 31, 33, 64];
+        let payload_lens = [0usize, 1, 7, 8, 15, 31, 32, 33, 63, 64, 65, 96, 129, 259];
+        let cmp_values = [0u16, 1, 32767, 32768, 65535];
+
+        for &cmp in &cmp_values {
+            for &prefix_len in &prefix_lens {
+                for &payload_len in &payload_lens {
+                    let def_levels: Vec<u16> = (0..payload_len).map(|_| next_u16()).collect();
+                    let mut actual = BooleanBufferBuilder::new(prefix_len + payload_len);
+                    let mut expected = BooleanBufferBuilder::new(prefix_len + payload_len);
+                    for i in 0..prefix_len {
+                        let bit = i % 3 == 0;
+                        actual.append(bit);
+                        expected.append(bit);
+                    }
+
+                    append_def_le_bitmap(&mut actual, &def_levels, cmp);
+                    for &d in &def_levels {
+                        expected.append(d <= cmp);
+                    }
+
+                    assert_eq!(
+                        actual.finish(),
+                        expected.finish(),
+                        "mismatch for cmp={cmp}, prefix_len={prefix_len}, payload_len={payload_len}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -44,9 +44,11 @@ use dataset::cleanup::{
     ExpireVersionsPlan, ExpireVersionsStats,
 };
 use dataset::io_stats::IoStats;
+use dataset::manifest_info::{ManifestInfo, ManifestWriterVersion};
 use dataset::merge_insert::MergeInsertBuilder;
 use dataset::optimize::{
-    PyCompaction, PyCompactionMetrics, PyCompactionPlan, PyCompactionTask, PyRewriteResult,
+    PyCompaction, PyCompactionMetrics, PyCompactionPlan, PyCompactionTask, PyPackEvacuationMetrics,
+    PyRewriteResult,
 };
 use dataset::optimize_indices::{
     PyIndexSegmentResult, PyOptimizeIndexMerge, PyOptimizeIndexTask, PyOptimizeIndices,
@@ -70,6 +72,7 @@ use std::ptr::NonNull;
 pub(crate) mod arrow;
 pub(crate) mod bitmap;
 pub(crate) mod blob;
+pub(crate) mod cancel;
 #[cfg(feature = "datagen")]
 pub(crate) mod datagen;
 pub(crate) mod dataset;
@@ -89,6 +92,7 @@ pub(crate) mod rowids;
 pub(crate) mod scanner;
 pub(crate) mod schema;
 pub(crate) mod session;
+pub(crate) mod stats;
 pub(crate) mod storage_options;
 pub(crate) mod tracing;
 pub(crate) mod transaction;
@@ -280,12 +284,22 @@ fn lance(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     set_log_file_target(&mut log_builder);
     init_logging(log_builder);
 
+    cancel::init(py)?;
     m.add_class::<FFILanceTableProvider>()?;
+    m.add_class::<cancel::PyCancelToken>()?;
+    m.add(
+        "QueryCancelledError",
+        py.get_type::<cancel::QueryCancelledError>(),
+    )?;
+    m.add_wrapped(wrap_pyfunction!(cancel::_bound_cancel_tokens))?;
     m.add_class::<Scanner>()?;
     m.add_class::<scanner::PyAggregateSplitPlan>()?;
     m.add_class::<Dataset>()?;
+    m.add_class::<fts::PyCheckedIndexedBm25>()?;
     m.add_class::<dataset::PyTagSnapshot>()?;
     m.add_class::<DatasetBasePath>()?;
+    m.add_class::<ManifestWriterVersion>()?;
+    m.add_class::<ManifestInfo>()?;
     m.add_class::<FileFragment>()?;
     m.add_class::<OverlayWriter>()?;
     m.add_class::<FragmentAddColumnsCleanup>()?;
@@ -311,6 +325,8 @@ fn lance(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<LancePageMetadata>()?;
     m.add_class::<LanceBufferDescriptor>()?;
     m.add_class::<BFloat16>()?;
+    m.add_class::<stats::Statistics>()?;
+    m.add_class::<stats::StatisticsAccumulator>()?;
     m.add_class::<CleanupStats>()?;
     m.add_class::<ExpireVersionsStats>()?;
     m.add_class::<ExpireVersionsPlan>()?;
@@ -325,6 +341,7 @@ fn lance(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCompactionPlan>()?;
     m.add_class::<PyRewriteResult>()?;
     m.add_class::<PyCompactionMetrics>()?;
+    m.add_class::<PyPackEvacuationMetrics>()?;
     m.add_class::<PyOptimizeIndices>()?;
     m.add_class::<PyOptimizeIndicesPlan>()?;
     m.add_class::<PyOptimizeIndexTask>()?;
@@ -361,6 +378,7 @@ fn lance(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_wrapped(wrap_pyfunction!(write_dataset))?;
     m.add_wrapped(wrap_pyfunction!(dataset::blob::read_blob_files))?;
     m.add_wrapped(wrap_pyfunction!(dataset::blob::read_blob_file_ranges))?;
+    m.add_wrapped(wrap_pyfunction!(dataset::optimize::evacuate_blob_packs))?;
     m.add_wrapped(wrap_pyfunction!(serialize_row_addrs))?;
     m.add_wrapped(wrap_pyfunction!(write_fragments))?;
     m.add_wrapped(wrap_pyfunction!(write_fragments_transaction))?;

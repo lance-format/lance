@@ -95,6 +95,7 @@ public class LanceScanner implements org.apache.arrow.dataset.scanner.Scanner {
               options.getLateMaterialization(),
               options.getColumnOrderings(),
               options.isUseScalarIndex(),
+              options.getScalarIndexPolicy().toRustString(),
               options.getIgnoredScalarIndices(),
               options.getOrderedIndex().toRustString(),
               options.isFastSearch(),
@@ -136,6 +137,7 @@ public class LanceScanner implements org.apache.arrow.dataset.scanner.Scanner {
       Optional<MaterializationStyle> lateMaterialization,
       Optional<List<ColumnOrdering>> columnOrderings,
       boolean useScalarIndex,
+      String scalarIndexPolicy,
       Optional<List<String>> ignoredScalarIndices,
       String orderedIndex,
       boolean fastSearch,
@@ -309,8 +311,8 @@ public class LanceScanner implements org.apache.arrow.dataset.scanner.Scanner {
    * fragment slices, filters or projections calling functions such as {@code now()} that can change
    * between planning and the scans, and legacy (v1) storage are refused with {@link
    * UnsupportedOperationException}. Candidate fragments that share an ID, a data file without a
-   * recorded size under {@link SplitOptions.Builder#maxBytes}, and a plan of more than 100,000
-   * splits are refused with {@link IllegalArgumentException}.
+   * recorded size when a byte cap applies, and a plan of more than 100,000 splits are refused with
+   * {@link IllegalArgumentException}.
    *
    * <pre>{@code
    * ScanOptions scan = new ScanOptions.Builder()
@@ -328,15 +330,16 @@ public class LanceScanner implements org.apache.arrow.dataset.scanner.Scanner {
    *
    * @param options caps on the size of each split
    * @return the splits, each a list of fragment slices
-   * @throws IllegalArgumentException if the scanner is closed, a cap is not positive, or the plan
-   *     is refused as described above
+   * @throws IllegalArgumentException if the scanner is closed, the caps are invalid, or the plan is
+   *     refused as described above
    * @throws UnsupportedOperationException if the scan sets an option refused above
    */
   public List<List<FragmentSlice>> planSplits(SplitOptions options) {
     long[] plan;
     try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
       Preconditions.checkArgument(nativeScannerHandle != 0, "Scanner is closed");
-      plan = nativePlanSplits(options.getMaxRows(), options.getMaxBytes());
+      Preconditions.checkNotNull(options, "options");
+      plan = nativePlanSplitsWithOptions(options);
     }
     return decodeSplits(plan);
   }
@@ -379,7 +382,7 @@ public class LanceScanner implements org.apache.arrow.dataset.scanner.Scanner {
     Preconditions.checkNotNull(options, "options");
     try (LockManager.ReadLock ignored = lockManager.acquireReadLock()) {
       Preconditions.checkArgument(nativeScannerHandle != 0, "Scanner is closed");
-      return nativePlanAggregateSplits(allocator, options.getMaxRows(), options.getMaxBytes());
+      return nativePlanAggregateSplitsWithOptions(allocator, options);
     } catch (IOException e) {
       throw new LanceException("Failed to plan aggregate splits", e);
     }
@@ -431,9 +434,8 @@ public class LanceScanner implements org.apache.arrow.dataset.scanner.Scanner {
     }
   }
 
-  private native AggregateSplitPlan nativePlanAggregateSplits(
-      BufferAllocator allocator, Optional<Long> maxRows, Optional<Long> maxBytes)
-      throws IOException;
+  private native AggregateSplitPlan nativePlanAggregateSplitsWithOptions(
+      BufferAllocator allocator, SplitOptions options) throws IOException;
 
   private native void nativeExecuteAggregateSplit(
       Optional<List<FragmentSlice>> split, long streamAddress) throws IOException;
@@ -453,7 +455,7 @@ public class LanceScanner implements org.apache.arrow.dataset.scanner.Scanner {
 
   private static native byte[] nativeSerializeRowAddresses(long[] rowAddresses);
 
-  private native long[] nativePlanSplits(Optional<Long> maxRows, Optional<Long> maxBytes);
+  private native long[] nativePlanSplitsWithOptions(SplitOptions options);
 
   private native ScanStats nativeGetStats();
 

@@ -22,12 +22,14 @@ from typing import (
     Iterator,
     List,
     Literal,
+    NoReturn,
     Optional,
     Self,
     Sequence,
     Tuple,
     Union,
 )
+from uuid import UUID
 
 import pyarrow as pa
 from lance_namespace import LanceNamespace
@@ -35,7 +37,8 @@ from lance_namespace import LanceNamespace
 from .._arrow.bf16 import BFloat16Array
 from .._dataset.index import Index
 from .._dataset.merge_insert import MergeInsertAnalysis
-from .._dataset.refs import Branch, Tag, Version, VersionRef
+from .._dataset.refs import Branch, BranchDeletionBlockers, Tag, Version, VersionRef
+from .._dataset.scanner import ColumnOrdering
 from .._dataset.stats import DataStatistics
 from .._dataset.transaction import (
     AlterColumn,
@@ -46,6 +49,7 @@ from .._dataset.transaction import (
     UpdateResult,
 )
 from ..commit import CommitLock
+from ..dataset import LanceDataset
 from ..fragment import (
     DataFile,
     FragmentMetadata,
@@ -73,6 +77,7 @@ from .indices import IndexNGramStatistics as IndexNGramStatistics
 from .indices import IndexScanStatistics as IndexScanStatistics
 from .indices import IndexSegment as IndexSegment
 from .indices import IndexTermStatistics as IndexTermStatistics
+from .indices import ScalarIndexEvaluation as ScalarIndexEvaluation
 from .optimize import (
     Compaction as Compaction,
 )
@@ -99,6 +104,9 @@ from .optimize import (
 )
 from .optimize import (
     OptimizeIndicesPlan as OptimizeIndicesPlan,
+)
+from .optimize import (
+    PackEvacuationMetrics as PackEvacuationMetrics,
 )
 from .optimize import (
     RewriteResult as RewriteResult,
@@ -179,6 +187,11 @@ def tokenize(
 
 class CleanupStats:
     bytes_removed: int
+    """Estimated bytes removed. May be a lower bound when
+    ``bytes_removed_is_estimate`` is true."""
+    bytes_removed_is_estimate: bool
+    """True when ``bytes_removed`` may undercount: the fast path derives some
+    sizes without listing."""
     old_versions: int
     data_files_removed: int
     transaction_files_removed: int
@@ -502,6 +515,15 @@ def read_blob_file_ranges(
     io_buffer_size: Optional[int] = None,
     preserve_order: Optional[bool] = None,
 ) -> List[Tuple[int, Optional[bytes]]]: ...
+def _evacuate_blob_packs(
+    dataset: Any,
+    *,
+    columns: Optional[Iterable[str]] = None,
+    min_dead_bytes_ratio: Optional[float] = None,
+    min_reclaim_to_rewrite_ratio: Optional[float] = None,
+    max_bytes_to_rewrite: Optional[int] = None,
+    force: Optional[bool] = None,
+) -> PackEvacuationMetrics: ...
 
 class LanceBlobFile:
     def close(self): ...
@@ -523,7 +545,18 @@ class TagSnapshot:
     def update(
         self, reference: int | str | Tuple[Optional[str], Optional[int]]
     ) -> None: ...
+    def publish(self, target: LanceDataset, metadata: Dict[str, str]) -> None: ...
     def close(self) -> None: ...
+
+class _CheckedIndexedBm25:
+    def __reduce__(self) -> NoReturn: ...
+    @property
+    def snapshot_identity(self) -> str: ...
+    @property
+    def segment_order(self) -> List[str]: ...
+    def search_indexed_segments(
+        self, segment_uuids: Sequence[str], *, segment_limit: int | None = None
+    ) -> pa.RecordBatch: ...
 
 class _Dataset:
     @property
@@ -568,7 +601,30 @@ class _Dataset:
     def data_storage_version(self) -> str: ...
     @property
     def has_stable_row_ids(self) -> bool: ...
+    @property
+    def snapshot_identity(self) -> str | None: ...
+    def fts_global_statistics(
+        self, query: PyFullTextQuery, *, index_name: Optional[str] = None
+    ) -> bytes: ...
+    def evaluate_assigned_scalar_filter(
+        self,
+        filter: str,
+        *,
+        index_name: str,
+        expected_snapshot_identity: str,
+        scope_fragments: Bitmap | Sequence[int],
+        assigned_segments: Sequence[str | UUID],
+    ) -> ScalarIndexEvaluation: ...
     def index_statistics(self, index_name: str) -> str: ...
+    def checked_indexed_bm25(
+        self,
+        query: PyFullTextQuery,
+        *,
+        index_name: str,
+        statistics: bytes,
+        expected_snapshot_identity: str,
+        max_import_bytes: int,
+    ) -> _CheckedIndexedBm25: ...
     def index_scan_statistics(
         self,
         index_name: str,
@@ -645,6 +701,7 @@ class _Dataset:
         ordered_results: Optional[bool] = None,
         ordered_index: Optional[str] = None,
         fragment_slices: Optional[List[Tuple[int, int, int]]] = None,
+        scalar_index_policy: Optional[str] = None,
     ) -> _Scanner: ...
     def count_rows(self, filter: Optional[str] = None) -> int: ...
     def take(
@@ -657,6 +714,14 @@ class _Dataset:
     def take_rows(
         self,
         row_indices: Union[List[int], pa.Array, pa.ChunkedArray],
+        columns: Optional[List[str]] = None,
+        columns_with_transform: Optional[List[Tuple[str, str]]] = None,
+        ignore_deletions: bool = False,
+        missing_row_policy: Literal["ignore", "error"] = "ignore",
+    ) -> pa.RecordBatch: ...
+    def take_row_addrs(
+        self,
+        row_addrs: Union[List[int], pa.Array, pa.ChunkedArray],
         columns: Optional[List[str]] = None,
         columns_with_transform: Optional[List[Tuple[str, str]]] = None,
         ignore_deletions: bool = False,
@@ -755,6 +820,8 @@ class _Dataset:
     ) -> int | None: ...
     def count_versions(self) -> int: ...
     def version_refs(self) -> List[VersionRef]: ...
+    def uuid(self) -> Optional[str]: ...
+    def manifest_info(self) -> ManifestInfo: ...
     def version(self) -> int: ...
     def current_version(self) -> Version: ...
     def latest_version(self) -> int: ...
@@ -767,6 +834,14 @@ class _Dataset:
         target_path: str,
         reference: Optional[int | str | Tuple[Optional[str], Optional[int]]] = None,
         storage_options: Optional[Dict[str, str]] = None,
+    ) -> _Dataset: ...
+    def deep_clone(
+        self,
+        target_path: str,
+        reference: Optional[int | str | Tuple[Optional[str], Optional[int]]],
+        storage_options: Optional[Dict[str, str]] = None,
+        *,
+        resume: bool = False,
     ) -> _Dataset: ...
     def restore(self, *, commit_message: Optional[str] = None) -> None: ...
     def restore_from(
@@ -783,6 +858,7 @@ class _Dataset:
         delete_concurrency: Optional[int] = None,
         keep_one_micros: Optional[Tuple[int, int]] = None,
         policy_json: Optional[str] = None,
+        unverified_min_age: Optional[timedelta] = None,
     ) -> CleanupStats: ...
     def explain_cleanup_old_versions(
         self,
@@ -796,6 +872,7 @@ class _Dataset:
         max_files: int = 1000,
         keep_one_micros: Optional[Tuple[int, int]] = None,
         policy_json: Optional[str] = None,
+        unverified_min_age: Optional[timedelta] = None,
     ) -> CleanupExplanation: ...
     def get_version(self, tag: str) -> int: ...
     # Tag operations
@@ -822,6 +899,8 @@ class _Dataset:
         metadata: Dict[str, str],
     ) -> None: ...
     # Branch operations
+    def get_branch(self, branch: str) -> Branch: ...
+    def branch_deletion_blockers(self, branch: str) -> BranchDeletionBlockers: ...
     def branches(self) -> Dict[str, Branch]: ...
     def branches_ordered(self, order: Optional[str]) -> List[Tuple[str, Branch]]: ...
     def create_branch(
@@ -840,17 +919,22 @@ class _Dataset:
     ) -> None: ...
     def optimize_indices(self, **kwargs): ...
     def start_tracking_index_minor_versions(self) -> None: ...
-    def cleanup_frag_reuse_index(self) -> None: ...
+    def cleanup_frag_reuse_index(
+        self, *, commit_message: Optional[str] = None
+    ) -> None: ...
     def create_index(
         self,
         columns: List[str],
         index_type: str,
         name: Optional[str] = None,
         replace: Optional[bool] = None,
+        train: Optional[bool] = None,
         storage_options: Optional[Dict[str, str]] = None,
         kwargs: Optional[Dict[str, Any]] = None,
+        *,
+        commit_message: Optional[str] = None,
     ): ...
-    def drop_index(self, name: str): ...
+    def drop_index(self, name: str, *, commit_message: Optional[str] = None): ...
     def prewarm_index(
         self,
         name: str,
@@ -860,7 +944,12 @@ class _Dataset:
     ): ...
     def merge_existing_index_segments(self, segments: List[Index]) -> Index: ...
     def commit_existing_index_segments(
-        self, index_name: str, column: str, segments: List[Union[IndexSegment, Index]]
+        self,
+        index_name: str,
+        column: str,
+        segments: List[Union[IndexSegment, Index]],
+        *,
+        commit_message: Optional[str] = None,
     ) -> None: ...
     def count_fragments(self) -> int: ...
     def fragment_ids(self, filter: Optional[Union[str, bytes]] = None) -> Bitmap: ...
@@ -892,6 +981,7 @@ class _Dataset:
         enable_stable_row_ids: Optional[bool] = None,
         commit_timeout: Optional[timedelta] = None,
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        enable_table_uuid: bool = False,
         **kwargs,
     ) -> _Dataset: ...
     @staticmethod
@@ -910,6 +1000,7 @@ class _Dataset:
         commit_timeout: Optional[timedelta] = None,
         append_idempotency_property: Optional[str] = None,
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        enable_table_uuid: bool = False,
     ) -> _Dataset: ...
     @staticmethod
     def commit_batch(
@@ -1056,14 +1147,34 @@ class _Scanner:
     ) -> tuple[list[pa.RecordBatch], int]: ...
     def _with_fragment_id(self) -> tuple[_Scanner, str]: ...
     def plan_splits(
-        self, max_rows: int | None = None, max_bytes: int | None = None
+        self,
+        max_rows: int | None = None,
+        max_bytes: int | None = None,
+        *,
+        indexed_max_fragments: int | None = None,
+        unindexed_max_fragments: int | None = None,
+        unindexed_max_rows: int | None = None,
+        unindexed_max_bytes: int | None = None,
     ) -> list[list[tuple[int, int, int]]]: ...
     def plan_aggregate_splits(
-        self, max_rows: int | None = None, max_bytes: int | None = None
+        self,
+        max_rows: int | None = None,
+        max_bytes: int | None = None,
+        *,
+        indexed_max_fragments: int | None = None,
+        unindexed_max_fragments: int | None = None,
+        unindexed_max_rows: int | None = None,
+        unindexed_max_bytes: int | None = None,
     ) -> _AggregateSplitPlan: ...
     def execute_aggregate_split(
         self, split: list[tuple[int, int, int]]
     ) -> pa.RecordBatchReader: ...
+    def _read_with_total_hits(
+        self, up_to: int | None = None
+    ) -> tuple[pa.RecordBatchReader, int, Literal["eq", "gte"]]: ...
+    def _read_page(
+        self, page_size: int, page_token: str | None = None
+    ) -> tuple[pa.RecordBatchReader, str | None]: ...
     def to_pyarrow(self, output_limit: int | None = None) -> pa.RecordBatchReader: ...
 
 class _Fragment:
@@ -1145,6 +1256,7 @@ class _Fragment:
     def schema(self) -> pa.Schema: ...
     def data_files(self) -> List[DataFile]: ...
     def deletion_file(self) -> Optional[str]: ...
+    def deletion_vector(self) -> Optional[Bitmap]: ...
     @property
     def physical_rows(self) -> int: ...
     @property
@@ -1158,10 +1270,38 @@ class _OverlayWriter:
 
 def iops_counter() -> int: ...
 def bytes_read_counter() -> int: ...
+
+class QueryCancelledError(RuntimeError):
+    """A blocking Lance call was stopped because its CancelToken was cancelled."""
+
+class CancelToken:
+    """Cancels blocking Lance calls made in Python contexts it is bound to.
+
+    ``with token:`` binds it to the current context; ``token.cancel()`` from any
+    thread makes the running call raise :class:`QueryCancelledError` within
+    about 100ms. Bindings follow ``contextvars`` propagation, including
+    ``asyncio.to_thread``. Readers surface cancellation as an Arrow error.
+    Meant for reads: a cancelled write may already have committed.
+    """
+
+    def __init__(self) -> None: ...
+    def cancel(self, reason: Optional[str] = None) -> bool: ...
+    @property
+    def cancelled(self) -> bool: ...
+    @property
+    def reason(self) -> Optional[str]: ...
+    def __enter__(self) -> "CancelToken": ...
+    def __exit__(self, *args: Any) -> bool: ...
+
+def _bound_cancel_tokens() -> int: ...
 def stable_version() -> str: ...
 def _write_dataset(
-    reader: pa.RecordBatchReader, uri: str | Path | _Dataset, params: Dict[str, Any]
-): ...
+    reader: pa.RecordBatchReader,
+    uri: str | Path | _Dataset,
+    params: Dict[str, Any],
+    *,
+    additional_readers: Optional[List[pa.RecordBatchReader]] = None,
+) -> _Dataset: ...
 def _write_fragments(
     dataset_uri: str | Path | _Dataset,
     reader: ReaderLike,
@@ -1252,6 +1392,7 @@ class _LsmScanner:
     def latest(dataset: _Dataset) -> _LsmScanner: ...
     def project(self, columns: List[str]) -> Self: ...
     def filter(self, expr: str) -> Self: ...
+    def order_by(self, orderings: Optional[list[ColumnOrdering]]) -> Self: ...
     def full_text_search(self, query: PyFullTextQuery) -> Self: ...
     def limit(self, n: Optional[int] = None, offset: Optional[int] = None) -> Self: ...
     def with_row_address(self) -> Self: ...
@@ -1329,6 +1470,7 @@ class BFloat16:
     @classmethod
     def from_bytes(cls, bytes: bytes) -> BFloat16: ...
     def as_float(self) -> float: ...
+    def __float__(self) -> float: ...
     def __lt__(self, other: BFloat16) -> bool: ...
     def __le__(self, other: BFloat16) -> bool: ...
     def __eq__(self, other: object) -> bool: ...
@@ -1337,6 +1479,36 @@ class BFloat16:
     def __ge__(self, other: BFloat16) -> bool: ...
 
 def bfloat16_array(values: Sequence[float | None]) -> BFloat16Array: ...
+
+class Statistics:
+    """Snapshot from :class:`StatisticsAccumulator`.
+
+    ``min`` and ``max`` are PyArrow scalars, or ``None`` when no value
+    contributes to the extrema. ``nan_count`` and ``negative_nan_count`` are
+    ``None`` when a NaN sign split is not tracked. ``item_nulls`` is ``None``
+    for non-list types.
+    """
+
+    min: Optional[pa.Scalar]
+    max: Optional[pa.Scalar]
+    null_count: int
+    nan_count: Optional[int]
+    negative_nan_count: Optional[int]
+    item_nulls: Optional[int]
+    buffer_memory: int
+
+class StatisticsAccumulator:
+    """Accumulate min, max, null, and NaN statistics for one Arrow type.
+
+    Lance ``BFloat16Type`` keeps bfloat16 identity: min and max compare numeric
+    values, and plain ``fixed_size_binary[2]`` is a different type.
+    ``statistics`` does not consume the accumulator. ``finish`` does.
+    """
+
+    def __init__(self, data_type: pa.DataType) -> None: ...
+    def update(self, array: pa.Array) -> None: ...
+    def statistics(self) -> Statistics: ...
+    def finish(self) -> Statistics: ...
 
 class PyFullTextQuery:
     @staticmethod
@@ -1434,6 +1606,32 @@ class ScanStatistics:
 
     Nested and concurrent stages overlap; summing these values does not
     reconstruct query wall time."""
+
+class ManifestWriterVersion:
+    @property
+    def library(self) -> str: ...
+    @property
+    def version(self) -> str: ...
+    @property
+    def prerelease(self) -> Optional[str]: ...
+    @property
+    def build_metadata(self) -> Optional[str]: ...
+
+class ManifestInfo:
+    @property
+    def writer_version(self) -> Optional[ManifestWriterVersion]: ...
+    @property
+    def reader_feature_flags(self) -> int: ...
+    @property
+    def writer_feature_flags(self) -> int: ...
+    @property
+    def max_fragment_id(self) -> Optional[int]: ...
+    @property
+    def next_row_id(self) -> int: ...
+    @property
+    def index_section(self) -> Optional[int]: ...
+    @property
+    def uses_fragment_tree(self) -> bool: ...
 
 class DatasetBasePath:
     def __init__(

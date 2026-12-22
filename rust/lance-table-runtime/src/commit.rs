@@ -49,10 +49,12 @@ pub use publish::{
 pub(crate) use transaction::ManifestPublication;
 #[doc(hidden)]
 pub use transaction::{
-    CommitTransactionOptions, ConcurrentVersion, ReclaimOnLoss, check_versions_since_read,
-    commit_attempt_budget, commit_transaction,
+    CommitStats, CommitTransactionOptions, ConcurrentVersion, ReclaimOnLoss,
+    check_versions_since_read, commit_attempt_budget, commit_transaction,
+    commit_transaction_with_stats,
 };
 #[doc(hidden)]
+pub(crate) use transactions::same_read_snapshot;
 pub use transactions::{TransactionReadSource, load_and_sort_new_transactions};
 
 #[cfg(feature = "dynamodb")]

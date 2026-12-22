@@ -112,6 +112,11 @@ impl TosStoreProvider {
 
 #[lance_derive::async_trait]
 impl ObjectStoreProvider for TosStoreProvider {
+    fn builtin_physical_provider_token(&self) -> Option<super::BuiltinPhysicalProviderToken> {
+        Some(super::BuiltinPhysicalProviderToken::new(
+            super::BuiltinPhysicalStoreKind::Tos,
+        ))
+    }
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
         let block_size = params.block_size.unwrap_or(DEFAULT_CLOUD_BLOCK_SIZE);
         let storage_options =
@@ -148,6 +153,10 @@ impl ObjectStoreProvider for TosStoreProvider {
             scheme: "tos".to_string(),
             opendal_path_encoding: Some(Arc::downgrade(&inner)),
             directory_store: Some((directory_store, Arc::downgrade(&inner))),
+            builtin_physical_store: Some((
+                super::BuiltinPhysicalStoreKind::Tos,
+                Arc::downgrade(&inner),
+            )),
             inner,
             external_blob_inner: None,
             mutation_backend: None,
@@ -174,9 +183,10 @@ impl ObjectStoreProvider for TosStoreProvider {
 
 #[cfg(test)]
 mod tests {
+    use futures::TryStreamExt;
     use http::{Method, Request, Response};
     use object_store::path::Path;
-    use object_store::{ObjectStoreExt as _, memory::InMemory};
+    use object_store::{ObjectStore as _, ObjectStoreExt as _, memory::InMemory};
     use opendal::{Buffer, HttpBody, HttpTransport, HttpTransporter, OperationContext, Operator};
     use rstest::rstest;
     use serde_json::json;
@@ -205,6 +215,7 @@ mod tests {
         fail_delete: Option<String>,
         list_requests: Arc<Mutex<BTreeSet<ListRequest>>>,
         page_size: Option<usize>,
+        expected_start_after: Option<&'static str>,
     }
 
     impl HttpTransport for HierarchicalTos {
@@ -221,6 +232,13 @@ mod tests {
                     .query_pairs()
                     .find(|(key, _)| key == "continuation-token")
                     .map(|(_, value)| value.into_owned());
+                let start_after = url
+                    .query_pairs()
+                    .find(|(key, _)| key == "start-after")
+                    .map(|(_, value)| value.into_owned());
+                if token.is_none() {
+                    assert_eq!(start_after.as_deref(), self.expected_start_after);
+                }
                 let delimiter = url
                     .query_pairs()
                     .find(|(key, _)| key == "delimiter")
@@ -247,9 +265,10 @@ mod tests {
                         }
                     })
                     .collect::<BTreeSet<_>>();
+                let after = token.or(start_after);
                 let mut remaining = entries
                     .iter()
-                    .filter(|(key, _)| token.as_ref().is_none_or(|token| key > token));
+                    .filter(|(key, _)| after.as_ref().is_none_or(|after| key > after));
                 let page = remaining
                     .by_ref()
                     .take(self.page_size.unwrap_or(usize::MAX))
@@ -315,7 +334,7 @@ mod tests {
         }
     }
 
-    async fn hierarchical_store(mock: HierarchicalTos) -> Arc<ObjectStore> {
+    fn mock_tos_store(mock: HierarchicalTos) -> OpendalStore {
         let operator = Operator::from_iter::<Tos>(HashMap::from([
             ("bucket".to_string(), "test-bucket".to_string()),
             (
@@ -328,13 +347,69 @@ mod tests {
         ]))
         .unwrap()
         .with_context(OperationContext::new().with_http_transport(HttpTransporter::new(mock)));
-        let native = Arc::new(OpendalStore::new(operator));
+        OpendalStore::new(operator)
+    }
+
+    async fn hierarchical_store(mock: HierarchicalTos) -> Arc<ObjectStore> {
+        let native = Arc::new(mock_tos_store(mock));
         let directories = Arc::new(native.directory_view());
         let (mut store, _) = ObjectStore::from_uri("memory://").await.unwrap();
         let store_mut = Arc::get_mut(&mut store).unwrap();
         store_mut.inner = native;
         store_mut.set_directory_store(Some(directories));
         store
+    }
+
+    #[tokio::test]
+    async fn dynamic_listing_forwards_start_after() {
+        let store = DynamicOpenDalStore::new(
+            "tos",
+            HashMap::new(),
+            Arc::new(StorageOptionsAccessor::with_provider(Arc::new(
+                StaticMockStorageOptionsProvider {
+                    options: HashMap::new(),
+                },
+            ))),
+            |options| Ok(options.clone()),
+            |_| {
+                Ok(mock_tos_store(HierarchicalTos {
+                    keys: Arc::new(Mutex::new(BTreeSet::from([
+                        "data/a".into(),
+                        "data/b".into(),
+                        "data/c".into(),
+                        "other/d".into(),
+                    ]))),
+                    expected_start_after: Some("data/a"),
+                    page_size: Some(1),
+                    ..Default::default()
+                }))
+            },
+        );
+        let paths = store
+            .list_with_offset(Some(&Path::from("data")), &Path::from("data/a"))
+            .map_ok(|meta| meta.location)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(paths, [Path::from("data/b"), Path::from("data/c")]);
+    }
+
+    #[rstest]
+    #[case::raw_precedes_escaped("data/$", "data/#x")]
+    #[case::literal_percent("data/#x", "data/%23x")]
+    #[tokio::test]
+    async fn list_offset_preserves_encoded_path_order(#[case] offset: &str, #[case] key: &str) {
+        let store = mock_tos_store(HierarchicalTos {
+            keys: Arc::new(Mutex::new(BTreeSet::from([key.into(), "data/!".into()]))),
+            ..Default::default()
+        });
+        let paths = store
+            .list_with_offset(Some(&Path::from("data")), &Path::from(offset))
+            .map_ok(|meta| meta.location)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(paths, [Path::from(key)]);
     }
 
     #[rstest]

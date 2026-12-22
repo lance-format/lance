@@ -37,11 +37,140 @@ pub(crate) fn strip(schema: &mut Schema) {
     schema.metadata.retain(|key, _| !key.starts_with(PREFIX));
 }
 
+/// Managed blob objects referenced by one field, keyed by descriptor.
+pub type ManagedBlobObjects = BTreeMap<ManagedBlobObject, ManagedBlobExtent>;
+
 /// Complete references keyed by file-local field IDs from the file's footer schema.
+///
 /// Merge, overwrite or import may remap manifest IDs in `DataFile.fields`. Translate
 /// them through physical column indices before lookup, or scan if unmappable.
-/// A missing field requires a scan. An empty map proves absence of Managed references.
-pub type ManagedBlobRefSummary = BTreeMap<i32, BTreeMap<ManagedBlobObject, ManagedBlobExtent>>;
+/// A missing field requires a scan. An empty summary proves absence of Managed
+/// references.
+///
+/// The keys are field IDs, not column positions. A summary keyed by physical columns is
+/// a [`PhysicalBlobRefSummary`]; neither type can be used where the other is expected.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FieldIdBlobRefSummary(BTreeMap<i32, ManagedBlobObjects>);
+
+/// Complete references keyed by physical column index within one file.
+///
+/// A physical column is what `DataFile.column_indices` maps a manifest field slot to,
+/// which is the form cleanup needs once manifest IDs have been remapped. This is only
+/// built by the remap that validates the file layout, so a field ID cannot end up here.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PhysicalBlobRefSummary(BTreeMap<i32, ManagedBlobObjects>);
+
+#[deprecated(
+    note = "use FieldIdBlobRefSummary or PhysicalBlobRefSummary; field IDs and physical columns are different key spaces"
+)]
+pub type ManagedBlobRefSummary = FieldIdBlobRefSummary;
+
+impl FieldIdBlobRefSummary {
+    pub fn new() -> Self {
+        Self(BTreeMap::new())
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The objects referenced by `field_id`, or None when the field is absent.
+    pub fn get(&self, field_id: i32) -> Option<&ManagedBlobObjects> {
+        self.0.get(&field_id)
+    }
+
+    pub fn contains_key(&self, field_id: i32) -> bool {
+        self.0.contains_key(&field_id)
+    }
+
+    pub fn insert(
+        &mut self,
+        field_id: i32,
+        objects: ManagedBlobObjects,
+    ) -> Option<ManagedBlobObjects> {
+        self.0.insert(field_id, objects)
+    }
+
+    /// The objects referenced by `field_id`, created empty when absent.
+    pub fn get_or_insert_default(&mut self, field_id: i32) -> &mut ManagedBlobObjects {
+        self.0.entry(field_id).or_default()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (i32, &ManagedBlobObjects)> {
+        self.0
+            .iter()
+            .map(|(&field_id, objects)| (field_id, objects))
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &ManagedBlobObjects> {
+        self.0.values()
+    }
+
+    pub(crate) fn remove(&mut self, field_id: i32) -> Option<ManagedBlobObjects> {
+        self.0.remove(&field_id)
+    }
+}
+
+impl From<BTreeMap<i32, ManagedBlobObjects>> for FieldIdBlobRefSummary {
+    fn from(fields: BTreeMap<i32, ManagedBlobObjects>) -> Self {
+        Self(fields)
+    }
+}
+
+impl<const N: usize> From<[(i32, ManagedBlobObjects); N]> for FieldIdBlobRefSummary {
+    fn from(fields: [(i32, ManagedBlobObjects); N]) -> Self {
+        Self(fields.into_iter().collect())
+    }
+}
+
+impl FromIterator<(i32, ManagedBlobObjects)> for FieldIdBlobRefSummary {
+    fn from_iter<T: IntoIterator<Item = (i32, ManagedBlobObjects)>>(iter: T) -> Self {
+        Self(iter.into_iter().collect())
+    }
+}
+
+impl PhysicalBlobRefSummary {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The objects referenced by `column`, or None when the column has no summary.
+    pub fn get(&self, column: i32) -> Option<&ManagedBlobObjects> {
+        self.0.get(&column)
+    }
+
+    pub fn contains_key(&self, column: i32) -> bool {
+        self.0.contains_key(&column)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (i32, &ManagedBlobObjects)> {
+        self.0.iter().map(|(&column, objects)| (column, objects))
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &ManagedBlobObjects> {
+        self.0.values()
+    }
+
+    pub(crate) fn insert(&mut self, column: i32, objects: ManagedBlobObjects) {
+        self.0.insert(column, objects);
+    }
+
+    pub(crate) fn remove(&mut self, column: i32) -> Option<ManagedBlobObjects> {
+        self.0.remove(&column)
+    }
+
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(i32) -> bool) {
+        self.0.retain(|&column, _| keep(column));
+    }
+}
 
 /// Physical descriptor identity, before resolving the file's table base.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -64,8 +193,8 @@ pub struct ManagedBlobExtent {
 fn physical_summary(
     schema: &Schema,
     count: u32,
-    mut fields: ManagedBlobRefSummary,
-) -> Option<ManagedBlobRefSummary> {
+    mut fields: FieldIdBlobRefSummary,
+) -> Option<PhysicalBlobRefSummary> {
     let stored = stored_physical_fields(schema, count).ok()?;
     // Two incorrect packing markers can cancel in the total column count.
     if stored
@@ -81,12 +210,12 @@ fn physical_summary(
     {
         return None;
     }
-    let mut columns = ManagedBlobRefSummary::new();
+    let mut columns = PhysicalBlobRefSummary::default();
     for (index, field) in stored.into_iter().enumerate() {
         if field.is_blob_v2()
             && field.is_packed_struct()
             && has_blob_v2_descriptor_layout(field)
-            && let Some(objects) = fields.remove(&field.id)
+            && let Some(objects) = fields.remove(field.id)
         {
             columns.insert(i32::try_from(index).ok()?, objects);
         }
@@ -146,10 +275,10 @@ impl FileReader {
     pub async fn read_managed_blob_column_summary(
         file: &FileScheduler,
         column: i32,
-    ) -> lance_core::Result<Option<BTreeMap<ManagedBlobObject, ManagedBlobExtent>>> {
+    ) -> lance_core::Result<Option<ManagedBlobObjects>> {
         Ok(Self::read_managed_blob_columns(file, usize::MAX)
             .await?
-            .remove(&column))
+            .remove(column))
     }
 
     /// Read the index once, keyed by physical column. Missing columns require
@@ -163,7 +292,7 @@ impl FileReader {
     pub async fn read_managed_blob_columns(
         file: &FileScheduler,
         budget: usize,
-    ) -> lance_core::Result<ManagedBlobRefSummary> {
+    ) -> lance_core::Result<PhysicalBlobRefSummary> {
         let (schema, buffers, version, footer) = Self::read_schema_layout(file)
             .await
             .map_err(file_context(file))?;
@@ -200,7 +329,7 @@ impl FileReader {
         let Some(decode_column) = projection.structural_column_decoder() else {
             return Ok(Default::default());
         };
-        summaries.retain(|&index, _| {
+        summaries.retain(|index| {
             decode_column(index as u32, &columns[index as usize]).is_ok_and(|column| {
                 matches!(
                     column.encoding.column_encoding,
@@ -225,12 +354,12 @@ impl FileReader {
     /// ```
     /// # async fn example(reader: &lance_file::reader::FileReader, file_field_id: i32) -> lance_core::Result<()> {
     /// let summary = reader.read_managed_blob_ref_summary().await?;
-    /// let needs_scan = summary.as_ref().is_none_or(|fields| !fields.contains_key(&file_field_id));
+    /// let needs_scan = summary.as_ref().is_none_or(|fields| !fields.contains_key(file_field_id));
     /// # Ok(()) }
     /// ```
     pub async fn read_managed_blob_ref_summary(
         &self,
-    ) -> lance_core::Result<Option<ManagedBlobRefSummary>> {
+    ) -> lance_core::Result<Option<FieldIdBlobRefSummary>> {
         let Some(index) = summary_index(self.schema(), self.metadata().file_buffers.len()) else {
             return Ok(None);
         };
@@ -238,14 +367,14 @@ impl FileReader {
     }
 }
 
-pub(crate) fn encode(summary: &ManagedBlobRefSummary) -> Option<Bytes> {
+pub(crate) fn encode(summary: &FieldIdBlobRefSummary) -> Option<Bytes> {
     if summary.is_empty() {
         return None;
     }
     let mut bytes = HEADER.to_vec();
     bytes.put_u32_le(0);
     bytes.put_u32_le(summary.len().try_into().ok()?);
-    for (&id, objects) in summary {
+    for (id, objects) in summary.iter() {
         bytes.put_i32_le(id);
         bytes.put_u32_le(objects.len().try_into().ok()?);
         for (object, extent) in objects {
@@ -270,14 +399,14 @@ pub(crate) fn encode(summary: &ManagedBlobRefSummary) -> Option<Bytes> {
     Some(bytes.into())
 }
 
-pub(crate) fn decode(bytes: &[u8]) -> Option<ManagedBlobRefSummary> {
+pub(crate) fn decode(bytes: &[u8]) -> Option<FieldIdBlobRefSummary> {
     let mut data = bytes.strip_prefix(HEADER)?;
     let checksum = data.try_get_u32_le().ok()?;
     if crc32c_bytes(data) != checksum {
         return None;
     }
     // Never reserve memory from unchecked counts or lengths.
-    let mut summary = ManagedBlobRefSummary::new();
+    let mut summary = FieldIdBlobRefSummary::new();
     for _ in 0..data.try_get_u32_le().ok()? {
         let id = data.try_get_i32_le().ok()?;
         let mut objects = BTreeMap::new();
@@ -337,7 +466,7 @@ mod tests {
         let mut schema = Schema::try_from(batch.schema_ref().as_ref()).unwrap();
         schema.fields[0].id = 1;
         schema.fields[1].id = 0;
-        let empty = || BTreeMap::from([(0, BTreeMap::new())]);
+        let empty = || FieldIdBlobRefSummary::from([(0, BTreeMap::new())]);
         assert!(physical_summary(&schema, 1, empty()).is_none());
         assert!(physical_summary(&schema, 2, empty()).unwrap().is_empty());
         schema.fields[0].id = 0;
@@ -371,7 +500,7 @@ mod tests {
                 },
             ),
         ]);
-        let summary = BTreeMap::from([(7, objects)]);
+        let summary = FieldIdBlobRefSummary::from([(7, objects)]);
         assert_eq!(encode(&summary).unwrap().as_ref(), bytes);
         assert_eq!(decode(bytes), Some(summary));
     }
@@ -429,7 +558,7 @@ mod tests {
         )
         .unwrap();
         writer.write_batch(&batch).await.unwrap();
-        let mut bytes = encode(&BTreeMap::from([(0, BTreeMap::new())]))
+        let mut bytes = encode(&FieldIdBlobRefSummary::from([(0, BTreeMap::new())]))
             .unwrap()
             .to_vec();
         assert!(decode(&bytes).is_some());
@@ -480,7 +609,7 @@ mod tests {
         .unwrap();
         writer.write_batch(&batch).await.unwrap();
         writer
-            .finish_with_managed_blob_ref_summary(&BTreeMap::from([(0, BTreeMap::new())]))
+            .finish_with_managed_blob_ref_summary(&[(0, BTreeMap::new())].into())
             .await
             .unwrap();
         let reader = open_lance_file(&fs, Default::default(), Default::default()).await;
@@ -521,7 +650,7 @@ mod tests {
             .await
             .unwrap();
         writer
-            .finish_with_managed_blob_ref_summary(&BTreeMap::from([(0, BTreeMap::new())]))
+            .finish_with_managed_blob_ref_summary(&[(0, BTreeMap::new())].into())
             .await
             .unwrap();
         let reader = open_lance_file(&fs, Default::default(), Default::default()).await;
@@ -544,7 +673,7 @@ mod tests {
             writer.add_schema_metadata(key, "1");
         }
         writer
-            .finish_with_managed_blob_ref_summary(&BTreeMap::new())
+            .finish_with_managed_blob_ref_summary(&FieldIdBlobRefSummary::new())
             .await
             .unwrap();
         let reader = open_lance_file(&out, Default::default(), Default::default()).await;

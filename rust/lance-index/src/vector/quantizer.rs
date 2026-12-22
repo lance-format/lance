@@ -365,11 +365,14 @@ pub trait QuantizerStorage: Clone + Sized + DeepSizeOf + VectorStore {
                     }
                 }
 
-                let indices = UInt32Array::from(indices);
                 let new_row_ids = UInt64Array::from(new_row_ids);
-                let b = b
-                    .take(&indices)?
-                    .replace_column_by_name(ROW_ID, Arc::new(new_row_ids))?;
+                let b = if indices.len() == b.num_rows() {
+                    b.replace_column_by_name(ROW_ID, Arc::new(new_row_ids))?
+                } else {
+                    let indices = UInt32Array::from(indices);
+                    b.take(&indices)?
+                        .replace_column_by_name(ROW_ID, Arc::new(new_row_ids))?
+                };
                 Ok(b)
             })
             .collect::<Result<Vec<_>>>()?;

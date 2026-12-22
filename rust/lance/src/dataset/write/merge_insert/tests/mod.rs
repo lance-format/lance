@@ -8,6 +8,7 @@ mod concurrency;
 /// `MergeConditionExec` on the rows they gate, never through the target scan.
 mod deferred_conditions;
 mod indexed;
+mod overlap_write;
 mod semantics;
 mod subcols;
 mod subcols_indexed;

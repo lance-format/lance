@@ -23,7 +23,7 @@ use lance_core::Result;
 
 use crate::expr::safe_coerce_scalar;
 use crate::logical_expr::{ColumnTypes, coerce_expr, resolve_column_type};
-use crate::planner::Planner;
+use crate::planner::{Planner, parse_decimal};
 
 /// Inclusive lower and exclusive upper bounds, exactly representable as f64.
 fn int_bounds(data_type: &DataType) -> Option<(f64, f64)> {
@@ -222,7 +222,8 @@ fn decimal_scalar(units: i256, data_type: &DataType) -> Option<ScalarValue> {
 /// column's precision.
 ///
 /// Operands outside the precision compare as constants: Arrow requires every
-/// decimal value to fit its precision.
+/// decimal value to fit its precision. A float operand, which only constant
+/// folding produces, compares as its shortest round-trip decimal.
 fn lower_decimal(
     column: &Expr,
     op: Operator,
@@ -249,7 +250,30 @@ fn lower_decimal(
             data_type,
         });
     }
-    let (value, value_scale) = exact_value(&scalar)?;
+    let (value, value_scale) = match &scalar {
+        // A float operand is a constant the planner folded, such as
+        // `0.1 + 0.2`, so no digits as written remain. It compares as the
+        // shortest decimal that rounds back to the same f64.
+        ScalarValue::Float16(_) | ScalarValue::Float32(_) | ScalarValue::Float64(_) => {
+            let ScalarValue::Float64(Some(float)) = scalar.cast_to(&DataType::Float64).ok()? else {
+                return None;
+            };
+            if !float.is_finite() {
+                // Float filters treat every NaN as above finite values.
+                return Some(Lowered {
+                    column: column.clone(),
+                    data_type,
+                    comparison: out_of_range(op, float.is_nan() || float > 0.0)?,
+                    needs_rewrite: true,
+                });
+            }
+            exact_value(&parse_decimal(
+                &format!("{:e}", float.abs()),
+                float.is_sign_negative(),
+            )?)?
+        }
+        _ => exact_value(&scalar)?,
+    };
     let ten = i256::from_i128(10);
     let max = ten
         .checked_pow(u32::from(precision))?
@@ -848,17 +872,33 @@ mod tests {
         );
     }
 
-    /// Numbers no 256-bit decimal can hold exactly stay floats and keep the
-    /// existing error, as the filter guide documents.
+    /// Numbers no 256-bit decimal can hold exactly are rejected, as the
+    /// filter guide documents, rather than rounded to a float that the
+    /// lowering would then compare as exact.
     #[rstest]
     #[case::too_many_fraction_digits("d > 1e-80")]
     #[case::exponent_past_scale("d < 1e200")]
+    #[case::rounds_to_one(
+        "d = 0.999999999999999999999999999999999999999999999999999999999999999999999999999999998"
+    )]
+    #[case::rounds_to_one_negative(
+        "d = -0.999999999999999999999999999999999999999999999999999999999999999999999999999999998"
+    )]
+    #[case::rounds_to_one_between(
+        "d BETWEEN 0.999999999999999999999999999999999999999999999999999999999999999999999999999999998 AND 2"
+    )]
+    #[case::rounds_to_one_in_list(
+        "d IN (2, 0.999999999999999999999999999999999999999999999999999999999999999999999999999999998)"
+    )]
+    #[case::rounds_to_one_left(
+        "0.999999999999999999999999999999999999999999999999999999999999999999999999999999998 = d"
+    )]
     fn decimal_column_with_unrepresentable_numbers(#[case] sql: &str) {
-        let planner = Planner::new(decimal_batch(&PRICE, 0).schema());
+        let planner = Planner::new(decimal_batch(&PRICE, 100).schema());
         let error = planner.parse_filter(sql).unwrap_err();
         assert!(
             matches!(error, lance_core::Error::InvalidInput { .. })
-                && error.to_string().contains("could not convert"),
+                && error.to_string().contains("do not fit a 256-bit decimal"),
             "{sql}: {error}"
         );
     }
@@ -897,6 +937,7 @@ mod tests {
     const WHOLE: DataType = DataType::Decimal128(20, 0);
     const PRICE32: DataType = DataType::Decimal32(9, 2);
     const PRICE64: DataType = DataType::Decimal64(18, 2);
+    const WIDE_PRICE: DataType = DataType::Decimal256(40, 2);
 
     #[rstest]
     #[case::eq(PRICE, "d = 0.05", 5, Some(true))]
@@ -931,6 +972,14 @@ mod tests {
     #[case::below_one_unit(PRICE, "d > 0.001", 0, Some(false))]
     #[case::below_one_unit_gt(PRICE, "d > 0.001", 1, Some(true))]
     #[case::nested(PRICE, "d = (0.05)", 5, Some(true))]
+    #[case::float_arithmetic(PRICE, "d > 0.1 + 0.2", 30, Some(false))]
+    #[case::float_arithmetic_above(PRICE, "d > 0.1 + 0.2", 31, Some(true))]
+    #[case::float_product(PRICE, "d = 10 * 1.5", 1500, Some(true))]
+    #[case::float_quotient(PRICE, "d = 1.0 / 4", 25, Some(true))]
+    #[case::float_between(PRICE, "d BETWEEN 0.1 * 2 AND 0.3", 20, Some(true))]
+    #[case::float_in_list(PRICE, "d IN (0.1 * 2, 1)", 20, Some(true))]
+    #[case::float_negative(PRICE, "d < -0.1 * 0.5", -6, Some(true))]
+    #[case::float_infinite(PRICE, "d < 1e308 * 10", 0, Some(true))]
     #[case::cast(PRICE, "d < CAST('0.055' AS DECIMAL(5, 3))", 5, Some(true))]
     #[case::simple_case(
         PRICE,
@@ -1010,6 +1059,96 @@ mod tests {
         let result = result.evaluate(&batch).unwrap().into_array(2).unwrap();
         let expected = BooleanArray::from(vec![expected, None]);
         assert_eq!(result.as_boolean(), &expected, "{sql}");
+    }
+
+    /// A computed decimal compares with a fractional number as exactly as a
+    /// column does. As a double, 8.55 becomes 8.550000000000001. `d` holds 8.55
+    /// and a NULL.
+    #[rstest]
+    #[case::eq("d * 1 = 8.55", true)]
+    #[case::ne("d * 1 != 8.55", false)]
+    #[case::gte("d * 1 >= 8.55", true)]
+    #[case::lt("d * 1 < 8.55", false)]
+    #[case::reversed("8.55 <= d * 1", true)]
+    #[case::column_operand("d + d = 17.1", true)]
+    #[case::more_digits("d * 1 < 8.551", true)]
+    #[case::negated("-d = -8.55", true)]
+    #[case::function("abs(d) = 8.55", true)]
+    #[case::between("d * 1 BETWEEN 8.55 AND 9.5", true)]
+    #[case::in_list("d * 1 IN (1.5, 8.55)", true)]
+    #[case::not_in("d * 1 NOT IN (1.5, 8.55)", false)]
+    #[case::not_distinct("(d * 1 IS NOT DISTINCT FROM 8.55) AND d > 0", true)]
+    #[case::exponent("d * 1 < 1e5", true)]
+    #[case::double_expression("CAST(d AS DOUBLE) = 8.55", true)]
+    fn computed_decimal_predicates(
+        #[case] sql: &str,
+        #[case] expected: bool,
+        #[values(PRICE, WIDE_PRICE)] data_type: DataType,
+    ) {
+        let batch = decimal_batch(&data_type, 855);
+        let planner = Planner::new(batch.schema());
+        let expr = planner.optimize_expr(planner.parse_filter(sql).unwrap());
+        let result = planner.create_physical_expr(&expr.unwrap()).unwrap();
+        let result = result.evaluate(&batch).unwrap().into_array(2).unwrap();
+        let matches = result.as_boolean().iter().map(|value| value == Some(true));
+        assert_eq!(matches.collect::<Vec<_>>(), [expected, false], "{sql}");
+    }
+
+    /// Coercion decides whether an expression over a decimal column is a decimal.
+    /// A CASE over a narrow decimal and a float is a double, whatever its first
+    /// branch is, and the widest decimals share no decimal type with a literal
+    /// of a larger scale. Both still compare as doubles. `d` holds 8.55 and a
+    /// NULL.
+    #[rstest]
+    #[case::case_eq(PRICE32, "(CASE WHEN d > 0 THEN d ELSE 0.0 END) = 8.55")]
+    #[case::case_eq_64(PRICE64, "(CASE WHEN d > 0 THEN d ELSE 0.0 END) = 8.55")]
+    #[case::case_in(PRICE32, "(CASE WHEN d > 0 THEN d ELSE 0.0 END) IN (1.5, 8.55)")]
+    #[case::case_in_function(PRICE32, "abs(CASE WHEN d > 0 THEN d ELSE 0.0 END) = 8.55")]
+    #[case::case_of_decimals(PRICE, "(CASE WHEN d > 0 THEN d ELSE d END) = 8.55")]
+    #[case::no_common_decimal(DataType::Decimal256(76, 2), "abs(d) < 8.551")]
+    #[case::no_common_decimal_in(DataType::Decimal256(76, 2), "abs(d) NOT IN (8.551, 9.5)")]
+    fn coerced_type_decides_decimal_comparison(#[case] data_type: DataType, #[case] sql: &str) {
+        let batch = decimal_batch(&data_type, 855);
+        let planner = Planner::new(batch.schema());
+        let expr = planner.optimize_expr(planner.parse_filter(sql).unwrap());
+        let result = planner.create_physical_expr(&expr.unwrap()).unwrap();
+        let result = result.evaluate(&batch).unwrap().into_array(2).unwrap();
+        let matches = result.as_boolean().iter().map(|value| value == Some(true));
+        assert_eq!(matches.collect::<Vec<_>>(), [true, false], "{sql}");
+    }
+
+    /// A common decimal type is capped at 38 digits, so a computed
+    /// `Decimal128(38, 0)` compared with a literal of a larger scale would be
+    /// cast to fewer integral digits and overflow. Such a comparison runs on
+    /// `Decimal256` and stays exact: a double would round
+    /// `0.00000000000000000001` to zero. `d` holds `units` and a NULL.
+    #[rstest]
+    #[case::tiny_literal("abs(d) > 0.00000000000000000001", 10_i128.pow(18), true)]
+    #[case::tiny_literal_not_in(
+        "abs(d) NOT IN (0.00000000000000000001, 0.5)",
+        10_i128.pow(18),
+        true
+    )]
+    #[case::zero_less("abs(d) < 0.00000000000000000001", 0, true)]
+    #[case::zero_equal("abs(d) = 0.00000000000000000001", 0, false)]
+    #[case::zero_between("abs(d) BETWEEN 0.00000000000000000001 AND 1", 0, false)]
+    #[case::zero_not_in("abs(d) NOT IN (0.00000000000000000001)", 0, true)]
+    #[case::zero_distinct("abs(d) IS DISTINCT FROM 0.00000000000000000001", 0, true)]
+    #[case::large_value("abs(d) > 0.5", 10_i128.pow(23), true)]
+    fn computed_decimal_without_room_for_literal_scale(
+        #[case] sql: &str,
+        #[case] units: i128,
+        #[case] expected: bool,
+    ) {
+        let batch = decimal_batch(&DataType::Decimal128(38, 0), units);
+        let planner = Planner::new(batch.schema());
+        let expr = planner.optimize_expr(planner.parse_filter(sql).unwrap());
+        let result = planner.create_physical_expr(&expr.unwrap()).unwrap();
+        let result = result.evaluate(&batch).unwrap().into_array(2).unwrap();
+        let matches = result.as_boolean().iter().map(|value| value == Some(true));
+        // `IS DISTINCT FROM` is true for the NULL row too.
+        let null_row = sql.contains("DISTINCT");
+        assert_eq!(matches.collect::<Vec<_>>(), [expected, null_row], "{sql}");
     }
 
     /// A `BETWEEN` bound or `IN` item that is not a literal keeps the exact

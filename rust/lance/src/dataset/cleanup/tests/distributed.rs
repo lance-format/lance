@@ -7,7 +7,7 @@ use super::*;
 use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
 use std::num::NonZeroU32;
 
-struct Fence;
+pub(super) struct Fence;
 #[async_trait::async_trait]
 impl CleanupDeleteFence for Fence {
     async fn check(&self) -> Result<()> {
@@ -22,7 +22,7 @@ struct Deletes {
     aux: Vec<CleanupDeleteRecord>,
     manifests: Vec<CleanupDeleteRecord>,
 }
-struct Ready {
+pub(super) struct Ready {
     header: CleanupPlanHeader,
     summary: CleanupScanSummary,
     deletes: Deletes,
@@ -31,7 +31,7 @@ fn input<T: Send + 'static>(items: Vec<T>) -> BoxStream<'static, Result<T>> {
     stream::iter(items.into_iter().rev().map(Ok)).boxed()
 }
 impl Ready {
-    async fn execute(
+    pub(super) async fn execute(
         self,
         ds: &Dataset,
         fence: Arc<dyn CleanupDeleteFence>,
@@ -57,10 +57,10 @@ fn partitions() -> NonZeroU32 {
 }
 
 #[derive(Clone)]
-struct Inventory {
-    watermark: DateTime<Utc>,
-    entries: Vec<InventoryEntry>,
-    fail: bool,
+pub(super) struct Inventory {
+    pub(super) watermark: DateTime<Utc>,
+    pub(super) entries: Vec<InventoryEntry>,
+    pub(super) fail: bool,
 }
 impl InventoryStream for Inventory {
     fn completion_watermark(&self) -> DateTime<Utc> {
@@ -76,7 +76,10 @@ impl InventoryStream for Inventory {
         .boxed()
     }
 }
-async fn prepare(op: &CleanupOperation<'_>, inventory: Option<Inventory>) -> Result<Ready> {
+pub(super) async fn prepare(
+    op: &CleanupOperation<'_>,
+    inventory: Option<Inventory>,
+) -> Result<Ready> {
     let layout = inventory.as_ref().map(|i| InventoryLayout {
         shards: NonZeroU32::new(3).unwrap(),
         completion_watermark: i.watermark,
@@ -622,6 +625,7 @@ async fn fence_error_is_never_a_payload_outcome(
         .join("_blobs")
         .join("unused.blob");
     ds.table_state.object_store.put(&payload, b"abc").await?;
+    age_past_blob_upload_deadline(&f);
     let ready = prepare(&ds.cleanup(expire_below(2, true)), None).await?;
     assert_eq!(ready.deletes.payloads.len(), 1);
     let deletes = base_paths::count_deletes(&f);
@@ -944,6 +948,7 @@ async fn invalid_reducer_output_precedes_every_delete(
             .join(format!("{n}.blob"));
         ds.table_state.object_store.put(&extra, b"dead").await?;
     }
+    age_past_blob_upload_deadline(&f);
     let mut ready = prepare(&ds.cleanup(expire_below(2, true)), None).await?;
     assert!(
         !ready.deletes.payloads.is_empty()
@@ -1083,6 +1088,7 @@ async fn recheck_after_waiting_for_rate_limit() -> Result<()> {
             )
             .await?;
     }
+    age_past_blob_upload_deadline(&f);
     let op = ds
         .cleanup(expire_below(1, true))
         .with_delete_concurrency(1)?

@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int32Type;
 use lance::dataset::WriteParams;
+use lance::dataset::optimize::{CompactionOptions, compact_files};
 use lance::dataset::scanner::ColumnOrdering;
 use lance::index::{DatasetIndexExt, DatasetIndexInternalExt};
 use lance::{Dataset, Error};
@@ -19,8 +20,9 @@ use lance_datagen::{BatchCount, RowCount, array, gen_batch};
 use lance_index::IndexType;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::progress::IndexBuildProgress;
-use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::InvertedIndexParams;
+use lance_index::scalar::{BuiltinIndexType, FullTextSearchQuery, ScalarIndexParams};
+use rstest::rstest;
 
 #[derive(Debug, Default)]
 struct CheckOptimizeConcurrency {
@@ -225,4 +227,99 @@ async fn test_optimize_num_threads_rejects_zero_before_work() {
             .contains("num_threads must be greater than 0")
     );
     assert_eq!(dataset.version().version, version);
+}
+
+#[rstest]
+#[case::eager(false)]
+#[case::deferred(true)]
+#[tokio::test]
+async fn test_stale_btree_optimize_after_compaction(#[case] defer_index_remap: bool) {
+    let mut dataset = Dataset::write(
+        gen_batch()
+            .col("id", array::step::<Int32Type>())
+            .into_reader_rows(RowCount::from(4), BatchCount::from(3)),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: 4,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 3);
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+            false,
+        )
+        .await
+        .unwrap();
+    dataset.delete("id % 3 = 0").await.unwrap();
+    dataset
+        .append(
+            gen_batch()
+                .col("id", array::step_custom::<Int32Type>(12, 1))
+                .into_reader_rows(RowCount::from(2), BatchCount::from(1)),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut stale = dataset.clone();
+
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            defer_index_remap,
+            target_rows_per_fragment: 8,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let compacted_version = dataset.version_id();
+    let compacted_indices = dataset.load_indices().await.unwrap();
+
+    let error = stale
+        .optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::RetryableCommitConflict { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("commit conflict"), "{error}");
+    assert!(error.to_string().contains("Please retry"), "{error}");
+    assert!(!error.to_string().contains("Rebuild"), "{error}");
+    stale.checkout_latest().await.unwrap();
+    assert_eq!(stale.version_id(), compacted_version);
+    assert_eq!(stale.load_indices().await.unwrap(), compacted_indices);
+
+    stale
+        .optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(stale.count_rows(None).await.unwrap(), 10);
+    for predicate in ["id = 0", "id = 1", "id >= 12"] {
+        let indexed = stale
+            .scan()
+            .filter(predicate)
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let scanned = stale
+            .scan()
+            .filter(predicate)
+            .unwrap()
+            .use_scalar_index(false)
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(indexed, scanned, "{predicate}");
+    }
 }

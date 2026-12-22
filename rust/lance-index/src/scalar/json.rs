@@ -94,12 +94,6 @@ const JSON_MINOR_VERSION: u32 = 0;
 /// The current batch and the spill I/O buffers are additional.
 const JSON_TYPE_INFERENCE_MEMORY_LIMIT: usize = 8 * 1024 * 1024;
 
-#[cfg(test)]
-tokio::task_local! {
-    /// Overrides cgroup memory limit for JSON training sort tests without mutating env vars.
-    static TEST_JSON_SORT_MEMORY_LIMIT: u64;
-}
-
 /// The version a build predating `JsonIndexDetails::target_index_version` used
 /// when loading the target, for the targets whose format has changed since.
 ///
@@ -174,6 +168,8 @@ pub struct JsonIndex {
     /// `Unspecified` for an index built before the field existed.
     recorded_target_data_type: i32,
     target_plugin_name: Option<String>,
+    /// The target contains no non-null values.
+    is_target_all_null: bool,
 }
 
 impl JsonIndex {
@@ -183,6 +179,7 @@ impl JsonIndex {
             path,
             recorded_target_data_type: crate::pb::JsonTargetDataType::Unspecified as i32,
             target_plugin_name: None,
+            is_target_all_null: false,
         }
     }
 
@@ -194,6 +191,55 @@ impl JsonIndex {
     pub fn with_target_data_type(mut self, target_data_type: i32) -> Self {
         self.recorded_target_data_type = target_data_type;
         self
+    }
+
+    /// Whether maintenance must check new values for a fallback type change.
+    ///
+    /// Utf8 is the fallback when training sees no values. Numeric and boolean
+    /// types were learned earlier and remain usable for null-only segments.
+    ///
+    /// ```
+    /// # use lance_index::scalar::json::JsonIndex;
+    /// fn needs_source_values(index: &JsonIndex) -> bool {
+    ///     index.needs_type_inference()
+    /// }
+    /// ```
+    pub fn needs_type_inference(&self) -> bool {
+        self.is_target_all_null
+            && matches!(
+                JsonTargetDataType::try_from(self.target_data_type_to_record()),
+                Ok(JsonTargetDataType::Unspecified | JsonTargetDataType::Utf8)
+            )
+    }
+
+    /// Whether newly indexed values require rebuilding this fallback target.
+    ///
+    /// Consumes input up to the first non-null path value without retaining
+    /// batches. Null-only input and values of the existing type can be merged
+    /// incrementally. A type change requires rebuilding every segment to keep
+    /// their null entries in the same query domain.
+    ///
+    /// ```
+    /// # use lance_index::scalar::json::JsonIndex;
+    /// # use datafusion_execution::SendableRecordBatchStream;
+    /// # async fn check(index: &JsonIndex, new_rows: SendableRecordBatchStream)
+    /// #     -> lance_core::Result<bool> {
+    /// index.needs_type_rebuild(new_rows).await
+    /// # }
+    /// ```
+    pub async fn needs_type_rebuild(&self, new_data: SendableRecordBatchStream) -> Result<bool> {
+        if !self.needs_type_inference() {
+            return Ok(false);
+        }
+        let target_type = self.resolve_target_data_type()?.map(DataType::from);
+        let mut values = JsonIndexPlugin::extract_json(new_data, self.path.clone())?;
+        while let Some(batch) = values.try_next().await? {
+            if let Some(inferred_type) = JsonIndexPlugin::infer_type_from_batch(&batch, &self.path)?
+            {
+                return Ok(Some(inferred_type) != target_type);
+            }
+        }
+        Ok(false)
     }
 
     /// The raw `JsonTargetDataType` to write into details this index produces.
@@ -217,8 +263,8 @@ impl JsonIndex {
             .unwrap_or(crate::pb::JsonTargetDataType::Unspecified as i32)
     }
 
-    /// The type the target index was trained on, or `None` when it cannot be
-    /// recovered and a rebuild has to infer it from the data again.
+    /// The type the target index was trained on, including a fallback Utf8
+    /// type. Returns `None` only when the type cannot be recovered.
     ///
     /// Prefers the value the details recorded. Indices built before that field
     /// existed record `Unspecified`, and so does a value this build does not
@@ -254,6 +300,7 @@ struct JsonIndexState {
     path: String,
     target_data_type: i32,
     target_plugin_name: String,
+    is_target_all_null: bool,
 }
 
 impl JsonIndexState {
@@ -265,6 +312,7 @@ impl JsonIndexState {
         Ok(Self {
             path: index.path.clone(),
             target_data_type: index.recorded_target_data_type,
+            is_target_all_null: index.is_target_all_null,
             target_plugin_name: index
                 .target_plugin_name
                 .clone()
@@ -278,6 +326,7 @@ impl JsonIndexState {
             path: self.path.clone(),
             recorded_target_data_type: self.target_data_type,
             target_plugin_name: Some(self.target_plugin_name.clone()),
+            is_target_all_null: self.is_target_all_null,
         })
     }
 }
@@ -481,15 +530,25 @@ impl ScalarIndex for JsonIndex {
     fn update_criteria(&self) -> UpdateCriteria {
         let target_criteria = self.target_index.update_criteria();
         UpdateCriteria {
+            // The maintenance planner checks new values for a type change
+            // before deciding whether the fallback target needs rebuilding.
             requires_old_data: target_criteria.requires_old_data,
             data_criteria: json_scan_criteria(&target_criteria.data_criteria),
         }
     }
 
+    async fn is_all_null(&self) -> Result<bool> {
+        Ok(self.is_target_all_null)
+    }
+
     fn derive_index_params(&self) -> Result<ScalarIndexParams> {
         let target_params = self.target_index.derive_index_params()?;
         let params = JsonIndexParameters {
-            target_data_type: self.resolve_target_data_type()?,
+            target_data_type: if self.needs_type_inference() {
+                None
+            } else {
+                self.resolve_target_data_type()?
+            },
             ..JsonIndexParameters::new(self.path.clone(), target_params)
         };
         Ok(params.into())
@@ -1565,24 +1624,31 @@ impl JsonIndexPlugin {
     async fn sort_stream_by_value(
         data: SendableRecordBatchStream,
     ) -> Result<SendableRecordBatchStream> {
-        #[cfg(test)]
-        let memory_limit = TEST_JSON_SORT_MEMORY_LIMIT
-            .try_with(|limit| *limit)
+        let explicit_pool = std::env::var("LANCE_MEM_POOL_SIZE")
             .ok()
-            .or_else(cgroup_memory_limit_bytes);
-        #[cfg(not(test))]
-        let memory_limit = cgroup_memory_limit_bytes();
-        let has_explicit_pool =
-            std::env::var("LANCE_MEM_POOL_SIZE").is_ok_and(|bytes| bytes.parse::<u64>().is_ok());
+            .and_then(|bytes| bytes.parse::<u64>().ok());
+        let (plan, options) =
+            Self::sort_by_value_plan(data, cgroup_memory_limit_bytes(), explicit_pool)?;
+        execute_plan(plan, options)
+    }
+
+    /// Build the plan [`Self::sort_stream_by_value`] executes, given the process
+    /// memory limit and the pool size `LANCE_MEM_POOL_SIZE` sets explicitly, if any.
+    fn sort_by_value_plan(
+        data: SendableRecordBatchStream,
+        memory_limit: Option<u64>,
+        explicit_pool: Option<u64>,
+    ) -> Result<(Arc<dyn ExecutionPlan>, LanceExecutionOptions)> {
         let mut options = LanceExecutionOptions {
             use_spilling: true,
+            mem_pool_size: explicit_pool,
             ..Default::default()
         };
         let is_constrained = memory_limit
             .and_then(|l| lance_core::memory::constrained_cgroup_limit_bytes(Some(l)))
             .is_some();
         if let Some(limit) = memory_limit
-            && !has_explicit_pool
+            && explicit_pool.is_none()
             && options.use_spilling()
         {
             let pool_cap = if is_constrained {
@@ -1594,7 +1660,7 @@ impl JsonIndexPlugin {
         }
         let mut input: Arc<dyn datafusion_physical_plan::ExecutionPlan> =
             Arc::new(OneShotExec::new(data));
-        if options.use_spilling() && (is_constrained || has_explicit_pool) {
+        if options.use_spilling() && (is_constrained || explicit_pool.is_some()) {
             let effective_pool = options.mem_pool_size();
             let max_input_bytes =
                 usize::try_from((effective_pool / 6).clamp(1, 16 << 20)).unwrap_or(16 << 20);
@@ -1613,7 +1679,7 @@ impl JsonIndexPlugin {
             },
         };
         let plan = Arc::new(SortExec::new([sort_expr].into(), input));
-        execute_plan(plan, options)
+        Ok((plan, options))
     }
 }
 
@@ -2107,6 +2173,14 @@ impl ScalarIndexPlugin for JsonIndexPlugin {
         let target_plugin_name = target_plugin.name().to_string();
         let mut index = JsonIndex::new(target_index, json_details.path)
             .with_target_data_type(json_details.target_data_type);
+        // Only fallback or unrecoverable types need all-null detection. Learned
+        // types, including unknown future variants, survive maintenance unchanged.
+        if matches!(
+            JsonTargetDataType::try_from(index.target_data_type_to_record()),
+            Ok(JsonTargetDataType::Unspecified | JsonTargetDataType::Utf8)
+        ) {
+            index.is_target_all_null = index.target_index.is_all_null().await?;
+        }
         index.target_plugin_name = Some(target_plugin_name);
         Ok(Arc::new(index))
     }
@@ -2211,6 +2285,21 @@ impl ScalarIndexPlugin for JsonIndexPlugin {
             .resolve_target(&registry)?
             .ok_or_else(|| Error::not_supported("JSON index target reader is unavailable"))?;
         Ok(json_details.render_details(plugin.details_as_json(target)?))
+    }
+
+    async fn load_statistics(
+        &self,
+        index_store: Arc<dyn IndexStore>,
+        index_details: &prost_types::Any,
+    ) -> Result<Option<serde_json::Value>> {
+        let registry = self.registry()?;
+        let json_details = crate::pb::JsonIndexDetails::decode(index_details.value.as_slice())?;
+        let Some((target_details, target_plugin)) = json_details.resolve_target(&registry)? else {
+            return Ok(None);
+        };
+        target_plugin
+            .load_statistics(index_store, target_details)
+            .await
     }
 }
 
@@ -4183,24 +4272,22 @@ mod tests {
 
     /// A variant added after this build must survive a compaction this build
     /// performs, rather than being erased on the way through.
+    #[rstest]
+    #[case::with_values(r#"{"v": 1}"#)]
+    #[case::all_null(r#"{"v": null}"#)]
     #[tokio::test]
     #[serial_test::serial(LANCE_DF_SPILL_POOL)]
-    async fn test_json_unknown_target_data_type_survives_remap() {
+    async fn test_json_unknown_target_data_type_survives_remap(#[case] doc: &str) {
         const FUTURE_VARIANT: i32 = 99;
 
         let (store, _tmpdir) = local_json_index_store();
-        let details = train_json_index(
-            store.clone(),
-            "btree",
-            TrainingOrdering::None,
-            "v",
-            &[r#"{"v": 1}"#],
-        )
-        .await
-        .index_details;
+        let details = train_json_index(store.clone(), "btree", TrainingOrdering::None, "v", &[doc])
+            .await
+            .index_details;
         let future_details = details_with_target_data_type(&details, FUTURE_VARIANT);
 
         let index = load_json_index(store, &future_details).await;
+        assert!(!index.update_criteria().requires_old_data);
         let (dest_store, _dest_dir) = local_json_index_store();
         let remapped = index
             .remap(&RowAddrRemap::empty(), dest_store.as_ref())
@@ -4737,9 +4824,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_json_sort_stream_by_value_8x12mib_constrained_intermediate_merge() {
+    async fn test_json_sort_by_value_8x12mib_constrained_intermediate_merge() {
         use arrow_array::{StringArray, UInt64Array};
         use futures::stream;
+        use lance_datafusion_exec::exec::{execute_plan_with_diagnostics, new_task_context};
 
         let schema = Arc::new(Schema::new(vec![
             Field::new(VALUE_COLUMN_NAME, DataType::Utf8, true),
@@ -4764,14 +4852,27 @@ mod tests {
         }
         let input: SendableRecordBatchStream =
             Box::pin(RecordBatchStreamAdapter::new(schema, stream::iter(batches)));
-        let sorted = TEST_JSON_SORT_MEMORY_LIMIT
-            .scope(
-                256 * 1024 * 1024,
-                JsonIndexPlugin::sort_stream_by_value(input),
-            )
-            .await
-            .unwrap();
+        let (plan, options) =
+            JsonIndexPlugin::sort_by_value_plan(input, Some(256 * 1024 * 1024), None).unwrap();
+        let ctx = new_task_context(&options).unwrap();
+        let counts = Arc::new(std::sync::Mutex::new(None));
+        let report = Arc::clone(&counts);
+        let sorted = execute_plan_with_diagnostics(
+            plan,
+            options,
+            ctx,
+            Arc::new(move |diag| {
+                *report.lock().unwrap() = Some(diag.summary.all_counts.clone());
+            }),
+        )
+        .unwrap();
         let out: Vec<RecordBatch> = sorted.try_collect().await.unwrap();
+        let counts = counts.lock().unwrap().take().unwrap();
+        assert!(
+            counts.get("intermediate_merge_runs_written") > Some(&0)
+                && counts.get("intermediate_merge_runs_read") > Some(&0),
+            "expected an intermediate merge pass, got {counts:?}"
+        );
         let got_addrs: Vec<u64> = out
             .iter()
             .flat_map(|b| {

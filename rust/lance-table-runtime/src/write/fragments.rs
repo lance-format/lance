@@ -18,6 +18,7 @@ use lance_core::{
 };
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::ObjectStore;
+use lance_io::object_writer::PendingSinglePutCollector;
 use lance_io::stream::SendableRecordBatchStream;
 use lance_io::stream::chunker::{
     break_stream, break_stream_with_sizes, chunk_stream, chunk_stream_with_sizes,
@@ -55,6 +56,7 @@ pub struct FragmentWriteOptions<'a> {
     pub created_blob_payloads: Option<BlobPayloadInventory>,
     pub sidecar_rewrite: Option<Arc<SidecarRewrite>>,
     pub seed_hook: Option<&'a dyn WriteSeedHook>,
+    pub pending_single_puts: Option<PendingSinglePutCollector>,
 }
 
 fn take_batch_rows(batches: &mut VecDeque<RecordBatch>, max_rows: usize) -> Vec<RecordBatch> {
@@ -112,6 +114,7 @@ async fn do_write_fragments_impl<OpenWriter, OpenWriterFuture>(
     preassigned_data_file_name: Option<Arc<String>>,
     created_blob_payloads: Option<BlobPayloadInventory>,
     mut dictionary_budget: Option<DictionaryValueBudget>,
+    pending_single_puts: Option<PendingSinglePutCollector>,
 ) -> Result<Vec<Fragment>>
 where
     OpenWriter: Fn(Arc<ObjectStore>, Schema, Path, WriterOptions) -> OpenWriterFuture + Send + Sync,
@@ -413,6 +416,12 @@ where
     drop(buffered_reader);
 
     if let Err(error) = write_result {
+        // Wait for any deferred single-PUT uploads started during this call
+        // before deleting written fragment files so cleanup cannot race an
+        // in-flight upload and leave an orphan behind.
+        if let Some(pending) = &pending_single_puts {
+            let _ = pending.wait_all().await;
+        }
         // A retry can reuse a preassigned file and its sidecars. Their paths
         // alone do not establish that this attempt owns them.
         if !has_preassigned_file_name {
@@ -714,6 +723,7 @@ pub async fn write_fragments_with_v1_buffer_accounting(
         created_blob_payloads,
         sidecar_rewrite,
         seed_hook,
+        pending_single_puts,
     } = options;
     params.max_rows_per_group = params.max_rows_per_group.min(params.max_rows_per_file);
     validate_external_blob_write_params(&params)?;
@@ -759,6 +769,7 @@ pub async fn write_fragments_with_v1_buffer_accounting(
         disable_dictionary_split,
         sidecar_rewrite,
         v1_buffer_accounting,
+        pending_single_puts,
     ))
     .await?;
     Ok((fragments, schema))
@@ -797,6 +808,7 @@ pub async fn write_fragments_direct(
         disable_dictionary_split,
         sidecar_rewrite,
         None,
+        None,
     )
     .await
 }
@@ -818,6 +830,7 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
     disable_dictionary_split: bool,
     sidecar_rewrite: Option<Arc<SidecarRewrite>>,
     v1_buffer_accounting: Option<crate::optimize::budget::V1ChunkedBufferAccounting>,
+    pending_single_puts: Option<PendingSinglePutCollector>,
 ) -> Result<Vec<Fragment>> {
     validate_row_limits(version, &params)?;
     let buffered_reader = if let Some(file_row_counts) = file_row_counts.as_ref() {
@@ -898,6 +911,7 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
         }
         ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 => None,
     };
+    let pending_for_open = pending_single_puts.clone();
     do_write_fragments_impl(
         version,
         dataset,
@@ -908,9 +922,11 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
         params,
         move |object_store, schema, base_dir, options| {
             let sidecar_rewrite = sidecar_rewrite.clone();
+            let pending_single_puts = pending_for_open.clone();
             async move {
                 let mut options = options;
                 options.sidecar_rewrite = sidecar_rewrite;
+                options.pending_single_puts = pending_single_puts;
                 open_writer(version, &object_store, &schema, &base_dir, options).await
             }
         },
@@ -921,6 +937,7 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
         preassigned_data_file_name,
         created_blob_payloads,
         dictionary_budget,
+        pending_single_puts,
     )
     .await
 }
@@ -1370,6 +1387,7 @@ mod tests {
             None,
             None,
             SeedCollector::disabled(),
+            None,
             None,
             None,
             None,

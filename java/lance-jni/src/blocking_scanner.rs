@@ -17,8 +17,8 @@ use jni::sys::{JNI_TRUE, jboolean, jint};
 use jni::{JNIEnv, sys::jlong};
 use lance::dataset::scanner::{
     AggregateExpr, AggregateSplitPlan, ColumnOrdering, DatasetRecordBatchStream,
-    ExecutionStatsCallback, ExecutionSummaryCounts, FragmentSlice, MaterializationStyle,
-    OrderedIndexMode, Scanner, SplitOptions,
+    ExecutionStatsCallback, ExecutionSummaryCounts, FragmentSlice, IndexSplitPolicy,
+    MaterializationStyle, OrderedIndexMode, Scanner, SplitOptions,
 };
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::{
@@ -336,6 +336,7 @@ pub(crate) struct ScannerOptions<'a> {
     pub late_materialization_obj: JObject<'a>,
     pub column_orderings: JObject<'a>,
     pub use_scalar_index: jboolean,
+    pub scalar_index_policy: JString<'a>,
     pub ignored_scalar_indices_obj: JObject<'a>,
     pub ordered_index: JString<'a>,
     pub fast_search: jboolean,
@@ -387,6 +388,23 @@ fn parse_physical_row_addresses(
             Error::input_error(format!("Failed to deserialize physicalRowAddresses: {e}"))
         })
     })
+}
+
+pub(crate) fn read_column_orderings(
+    env: &mut JNIEnv,
+    orderings: &JObject,
+) -> Result<Vec<ColumnOrdering>> {
+    let list = env.get_list(orderings)?;
+    let mut keys = Vec::with_capacity(list.size(env)? as usize);
+    let mut iter = list.iter(env)?;
+    while let Some(key) = iter.next(env)? {
+        keys.push(ColumnOrdering {
+            column_name: env.get_string_from_method(&key, "getColumnName")?,
+            nulls_first: env.get_boolean_from_method(&key, "isNullFirst")?,
+            ascending: env.get_boolean_from_method(&key, "isAscending")?,
+        });
+    }
+    Ok(keys)
 }
 
 pub(crate) fn get_ordered_index_mode(env: &mut JNIEnv, name: &JString) -> Result<OrderedIndexMode> {
@@ -501,6 +519,8 @@ pub(crate) fn build_scanner_with_options<'a>(
     }
 
     scanner.use_scalar_index(options.use_scalar_index == JNI_TRUE);
+    let policy: String = env.get_string(&options.scalar_index_policy)?.into();
+    scanner.scalar_index_policy(policy.parse()?);
     if let Some(ignored_scalar_indices) =
         env.get_strings_opt(&options.ignored_scalar_indices_obj)?
     {
@@ -678,21 +698,7 @@ pub(crate) fn build_scanner_with_options<'a>(
     })?;
 
     env.get_optional(&options.column_orderings, |env, java_obj| {
-        let list = env.get_list(&java_obj)?;
-        let mut iter = list.iter(env)?;
-        let mut results = Vec::with_capacity(list.size(env)? as usize);
-        while let Some(elem) = iter.next(env)? {
-            let column_name = env.get_string_from_method(&elem, "getColumnName")?;
-            let nulls_first = env.get_boolean_from_method(&elem, "isNullFirst")?;
-            let ascending = env.get_boolean_from_method(&elem, "isAscending")?;
-            let col_order = ColumnOrdering {
-                ascending,
-                nulls_first,
-                column_name,
-            };
-            results.push(col_order)
-        }
-        scanner.order_by(Some(results))?;
+        scanner.order_by(Some(read_column_orderings(env, &java_obj)?))?;
         Ok(())
     })?;
 
@@ -746,14 +752,15 @@ pub extern "system" fn Java_org_lance_ipc_LanceScanner_createScanner<'local>(
     late_materialization_obj: JObject<'local>, // Optional<MaterializationStyle>
     column_orderings: JObject<'local>,    // Optional<List<ColumnOrdering>>
     use_scalar_index: jboolean,           // boolean
+    scalar_index_policy: JString<'local>,
     ignored_scalar_indices_obj: JObject<'local>, // Optional<List<String>>
-    ordered_index: JString<'local>,       // String
-    fast_search: jboolean,                // boolean
-    substrait_aggregate_obj: JObject<'local>, // Optional<ByteBuffer>
-    collect_stats: jboolean,              // boolean
-    include_deleted_rows: jboolean,       // boolean
-    strict_batch_size: jboolean,          // boolean
-    disable_scoring_autoprojection: jboolean, // boolean
+    ordered_index: JString<'local>,              // String
+    fast_search: jboolean,                       // boolean
+    substrait_aggregate_obj: JObject<'local>,    // Optional<ByteBuffer>
+    collect_stats: jboolean,                     // boolean
+    include_deleted_rows: jboolean,              // boolean
+    strict_batch_size: jboolean,                 // boolean
+    disable_scoring_autoprojection: jboolean,    // boolean
 ) -> JObject<'local> {
     ok_or_throw!(
         env,
@@ -784,6 +791,7 @@ pub extern "system" fn Java_org_lance_ipc_LanceScanner_createScanner<'local>(
             late_materialization_obj,
             column_orderings,
             use_scalar_index,
+            scalar_index_policy,
             ignored_scalar_indices_obj,
             ordered_index,
             fast_search,
@@ -824,6 +832,7 @@ fn inner_create_scanner<'local>(
     late_materialization_obj: JObject<'local>,
     column_orderings: JObject<'local>,
     use_scalar_index: jboolean,
+    scalar_index_policy: JString<'local>,
     ignored_scalar_indices_obj: JObject<'local>,
     ordered_index: JString<'local>,
     fast_search: jboolean,
@@ -863,6 +872,7 @@ fn inner_create_scanner<'local>(
         late_materialization_obj,
         column_orderings,
         use_scalar_index,
+        scalar_index_policy,
         ignored_scalar_indices_obj,
         ordered_index,
         fast_search,
@@ -1027,15 +1037,14 @@ fn inner_count_rows(env: &mut JNIEnv, j_scanner: JObject) -> Result<u64> {
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_lance_ipc_LanceScanner_nativePlanSplits<'local>(
+pub extern "system" fn Java_org_lance_ipc_LanceScanner_nativePlanSplitsWithOptions<'local>(
     mut env: JNIEnv<'local>,
     j_scanner: JObject<'local>,
-    max_rows: JObject<'local>,
-    max_bytes: JObject<'local>,
+    options: JObject<'local>,
 ) -> JLongArray<'local> {
     ok_or_throw_with_return!(
         env,
-        inner_plan_splits(&mut env, j_scanner, max_rows, max_bytes),
+        inner_plan_splits(&mut env, j_scanner, options),
         JLongArray::default()
     )
 }
@@ -1043,12 +1052,11 @@ pub extern "system" fn Java_org_lance_ipc_LanceScanner_nativePlanSplits<'local>(
 fn inner_plan_splits<'local>(
     env: &mut JNIEnv<'local>,
     j_scanner: JObject,
-    max_rows: JObject,
-    max_bytes: JObject,
+    options: JObject,
 ) -> Result<JLongArray<'local>> {
-    let options = split_options(env, max_rows, max_bytes)?;
+    let (options, policy) = split_options(env, &options)?;
     let scanner = scanner_ref(env, j_scanner)?;
-    let splits = block_on(scanner.inner.plan_splits(&options))?;
+    let splits = block_on(scanner.inner.plan_splits_by_index(&options, &policy))?;
     pack_splits(env, &splits)
 }
 
@@ -1060,9 +1068,9 @@ fn scanner_ref(env: &mut JNIEnv, j_scanner: JObject) -> Result<BlockingScanner> 
     Ok(scanner.clone())
 }
 
-fn split_options(env: &mut JNIEnv, max_rows: JObject, max_bytes: JObject) -> Result<SplitOptions> {
-    let mut cap = |name: &str, obj: &JObject| -> Result<Option<u64>> {
-        env.get_long_opt(obj)?
+fn split_options(env: &mut JNIEnv, options: &JObject) -> Result<(SplitOptions, IndexSplitPolicy)> {
+    let mut cap = |name: &str, getter: &str| -> Result<Option<u64>> {
+        env.get_optional_i64_from_method(options, getter)?
             .map(|value| {
                 u64::try_from(value).map_err(|_| {
                     Error::input_error(format!(
@@ -1072,10 +1080,24 @@ fn split_options(env: &mut JNIEnv, max_rows: JObject, max_bytes: JObject) -> Res
             })
             .transpose()
     };
-    Ok(SplitOptions {
-        max_rows: cap("maxRows", &max_rows)?,
-        max_bytes: cap("maxBytes", &max_bytes)?,
-    })
+    let limits = SplitOptions {
+        max_rows: cap("maxRows", "getMaxRows")?,
+        max_bytes: cap("maxBytes", "getMaxBytes")?,
+    };
+    let mut policy = IndexSplitPolicy::default();
+    if let Some(limit) = cap("indexedMaxFragments", "getIndexedMaxFragments")? {
+        policy = policy.with_indexed_max_fragments(limit);
+    }
+    if let Some(limit) = cap("unindexedMaxFragments", "getUnindexedMaxFragments")? {
+        policy = policy.with_unindexed_max_fragments(limit);
+    }
+    if let Some(limit) = cap("unindexedMaxRows", "getUnindexedMaxRows")? {
+        policy = policy.with_unindexed_max_rows(limit);
+    }
+    if let Some(limit) = cap("unindexedMaxBytes", "getUnindexedMaxBytes")? {
+        policy = policy.with_unindexed_max_bytes(limit);
+    }
+    Ok((limits, policy))
 }
 
 /// Each split crosses as its slice count followed by one (fragment ID, row
@@ -1116,22 +1138,23 @@ fn pack_splits<'local>(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_lance_ipc_LanceScanner_nativePlanAggregateSplits<'local>(
+pub extern "system" fn Java_org_lance_ipc_LanceScanner_nativePlanAggregateSplitsWithOptions<
+    'local,
+>(
     mut env: JNIEnv<'local>,
     j_scanner: JObject<'local>,
     allocator: JObject<'local>,
-    max_rows: JObject<'local>,
-    max_bytes: JObject<'local>,
+    options: JObject<'local>,
 ) -> JObject<'local> {
     let result = (|| -> Result<_> {
-        let options = split_options(&mut env, max_rows, max_bytes)?;
+        let (options, policy) = split_options(&mut env, &options)?;
         let scanner = scanner_ref(&mut env, j_scanner)?;
         // Coordinator work must not overwrite the last worker's scan statistics.
         let mut planner = scanner.inner;
         if scanner.stats.is_some() {
             Arc::make_mut(&mut planner).scan_stats_callback(Arc::new(|_| {}));
         }
-        let plan = block_on(planner.plan_aggregate_splits(&options))?;
+        let plan = block_on(planner.plan_aggregate_splits_by_index(&options, &policy))?;
         let assignments = pack_splits(&mut env, plan.splits())?;
         let obj = env.new_object(
             "org/lance/ipc/AggregateSplitPlan",

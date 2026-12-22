@@ -24,6 +24,8 @@ type DataFileIdentity = (Option<u32>, String);
 /// Overwrite assigns new IDs to every field, except that a new table keeps the
 /// IDs its fields carry. Merge matches fields by name and type, not positional
 /// Arrow IDs.
+/// Fragments of an Overwrite may also have been staged as appends, which use the
+/// table's own field IDs; those are matched to the new schema by name.
 /// Project may use explicit IDs for renames; its conversion must leave missing
 /// IDs unassigned. New file mappings follow the resolved schema; retained files
 /// are unchanged. Call this at the conversion boundary, before committing the
@@ -40,6 +42,14 @@ pub fn resolve_arrow_field_ids(
     manifest: Option<&Manifest>,
     operation: &mut Operation,
 ) -> Result<()> {
+    if let Some(manifest) = manifest
+        && let Operation::Overwrite {
+            schema, fragments, ..
+        } = operation
+    {
+        resolve_append_staged_field_ids(&manifest.schema, schema, fragments)?;
+    }
+
     if manifest.is_some_and(|manifest| !manifest.uses_non_reusable_field_ids()) {
         match operation {
             Operation::Overwrite { schema, .. }
@@ -216,6 +226,176 @@ fn canonicalize_raw_project_schema(manifest: &Manifest, schema: &mut Schema) -> 
     schema.validate()?;
     schema.verify_primary_key()?;
     Ok(())
+}
+
+/// Renumber overwrite fragments that carry the table's field IDs.
+///
+/// Fragments written in append mode, the default for staged writes, use the IDs
+/// `table_schema` gives their columns. An Arrow `schema` has no IDs and is
+/// numbered by position, so committing those fragments unchanged reads a column
+/// from another column's data, or as null, whenever the two numberings differ.
+///
+/// Writers store fields in schema order, so a numbering explains a fragment only
+/// if it knows every ID in the fragment's files and puts them in that order. A
+/// fragment is rejected if both numberings explain it but disagree, or if it mixes
+/// the table's IDs with IDs that the new schema does not have.
+fn resolve_append_staged_field_ids(
+    table_schema: &Schema,
+    schema: &Schema,
+    fragments: &mut [Fragment],
+) -> Result<()> {
+    let mut positional = schema.clone();
+    positional.try_set_field_id(None)?;
+    let mut by_position = schema.clone();
+    by_position.try_reassign_field_ids(None)?;
+    if !positional
+        .fields_pre_order()
+        .map(|field| field.id)
+        .eq(by_position.fields_pre_order().map(|field| field.id))
+    {
+        // The caller supplied field IDs, so they are not positional.
+        return Ok(());
+    }
+
+    let mut table_to_positional = HashMap::new();
+    for field in &positional.fields {
+        let table_field = table_schema
+            .fields
+            .iter()
+            .find(|table_field| table_field.name == field.name);
+        if let Some(table_field) = table_field {
+            match_field_ids_by_name(table_field, field, &mut table_to_positional);
+        }
+    }
+    let positional_ids = positional
+        .fields_pre_order()
+        .map(|field| (field.id, field.id))
+        .collect::<HashMap<_, _>>();
+
+    let explains = |fragment: &Fragment, ids: &HashMap<i32, i32>| {
+        fragment.referenced_lance_files().all(|file| {
+            // Positional IDs ascend in schema order.
+            let mut previous = -1;
+            file.fields.iter().filter(|id| **id >= 0).all(|id| {
+                ids.get(id)
+                    .is_some_and(|&position| std::mem::replace(&mut previous, position) < position)
+            })
+        })
+    };
+
+    for fragment in fragments {
+        let field_ids = fragment
+            .referenced_lance_files()
+            .flat_map(|file| file.fields.iter().copied())
+            .filter(|id| *id >= 0)
+            .collect::<HashSet<_>>();
+        let changes_ids = field_ids.iter().any(|id| {
+            table_to_positional
+                .get(id)
+                .is_some_and(|position| position != id)
+        });
+        if !changes_ids {
+            continue;
+        }
+
+        let from_table = explains(fragment, &table_to_positional);
+        if from_table && explains(fragment, &positional_ids) {
+            return Err(Error::invalid_input(format!(
+                "Fragment {} has ambiguous field IDs: it omits columns of the overwrite schema, \
+                 and its files can be read as using either the table's IDs or the new schema's. \
+                 Pass a LanceSchema with explicit field IDs",
+                fragment.id
+            )));
+        }
+        if !from_table {
+            if field_ids.iter().all(|id| positional_ids.contains_key(id)) {
+                continue;
+            }
+            return Err(Error::invalid_input(format!(
+                "Fragment {} uses the table's field IDs together with IDs that are not in the \
+                 overwrite schema, so its columns cannot be matched to an Arrow schema. \
+                 Pass a LanceSchema with explicit field IDs",
+                fragment.id
+            )));
+        }
+        check_renumbered_files_readable(fragment, table_schema, &positional, &table_to_positional)?;
+        remap_fragment_field_ids(
+            std::slice::from_mut(fragment),
+            &table_to_positional,
+            &HashSet::new(),
+        );
+    }
+    Ok(())
+}
+
+/// Reject renumbering a fragment whose files would not read back under the new IDs.
+///
+/// A file keeps the layout it was written with, so each renumbered field must
+/// decode the same way under the new schema, for example both packed or both
+/// not. A legacy file locates columns in its page table by their offset from
+/// the smallest field ID, so its IDs can only move together.
+fn check_renumbered_files_readable(
+    fragment: &Fragment,
+    table_schema: &Schema,
+    schema: &Schema,
+    table_to_positional: &HashMap<i32, i32>,
+) -> Result<()> {
+    let reject = |reason: String| {
+        Err(Error::invalid_input(format!(
+            "Fragment {} was written with the table's field IDs and cannot be matched to \
+             the overwrite schema by name: {reason}. Write the fragments with \
+             mode=\"overwrite\" or pass a LanceSchema with explicit field IDs",
+            fragment.id
+        )))
+    };
+    for file in fragment.referenced_lance_files() {
+        let ids = file.fields.iter().filter(|id| **id >= 0);
+        for id in ids.clone() {
+            let (Some(before), Some(after)) = (
+                table_schema.field_by_id(*id),
+                table_to_positional
+                    .get(id)
+                    .and_then(|new_id| schema.field_by_id(*new_id)),
+            ) else {
+                continue;
+            };
+            if let Some(key) = changed_decoding_key(before, after) {
+                return reject(format!(
+                    "the table's field `{}` and the new field `{}` differ in `{key}`, \
+                     so the stored data has another layout",
+                    before.name, after.name
+                ));
+            }
+        }
+        if matches!(file.file_version(), Ok(ConcreteFileVersion::V1)) {
+            let mut shifts = ids.filter_map(|id| table_to_positional.get(id).map(|new| new - id));
+            if let Some(shift) = shifts.next()
+                && shifts.any(|other| other != shift)
+            {
+                return reject(format!(
+                    "its legacy file {} stores columns by their offset from the smallest \
+                     field ID, and the new IDs do not keep those offsets",
+                    file.path
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Record the ID in `field` for each ID in `table_field`, matching children by name.
+fn match_field_ids_by_name(table_field: &Field, field: &Field, ids: &mut HashMap<i32, i32>) {
+    let both_blobs = (table_field.is_blob() || table_field.is_blob_v2())
+        && (field.is_blob() || field.is_blob_v2());
+    if table_field.logical_type != field.logical_type && !both_blobs {
+        return;
+    }
+    ids.insert(table_field.id, field.id);
+    for child in &field.children {
+        if let Some(table_child) = table_field.child(&child.name) {
+            match_field_ids_by_name(table_child, child, ids);
+        }
+    }
 }
 
 fn canonicalize_schema(
@@ -409,6 +589,9 @@ pub fn validate_operation(manifest: Option<&Manifest>, operation: &Operation) ->
             // Fragments must contain all fields in the schema
             schema_fragments_valid(Some(manifest), &manifest.schema, fragments)
         }
+        Operation::Rewrite { groups, .. } => groups.iter().try_for_each(|group| {
+            schema_fragments_valid(Some(manifest), &manifest.schema, &group.new_fragments)
+        }),
         Operation::Project { schema, .. } => {
             // Recheck the actual input files after rebasing over other commits.
             validate_packed_struct_drop(manifest, schema)?;
@@ -680,10 +863,11 @@ pub fn schema_fragments_valid(
 }
 
 pub fn schema_fragments_modern_valid(schema: &Schema, fragments: &[Fragment]) -> Result<()> {
-    // A field is "required" when it, and all of its ancestors, are non-nullable:
-    // it can never be null, so a fragment that stores no data for it violates the
-    // schema. Nullable fields -- and anything under a nullable ancestor -- may be
-    // omitted and are filled with nulls on read (#3016 / #3041).
+    // A field is "required" when it is non-nullable AND either every ancestor
+    // is non-nullable or its parent container is physically present in the
+    // fragment (`subtree_has_present`). Nullable fields, and anything under an
+    // absent nullable container, may be omitted and are filled with nulls on
+    // read (#3016 / #3041 / #7462).
     //
     // Coverage is taken from each data file's *physical* schema
     // (`DataFile::schema`), not from the raw `fields` list, because a field id in
@@ -704,8 +888,7 @@ pub fn schema_fragments_modern_valid(schema: &Schema, fragments: &[Fragment]) ->
     }
     fn missing(field: &Field, fragment: &Fragment) -> Error {
         Error::invalid_input(format!(
-            "Fragment {} does not contain non-nullable field \"{}\" (id {}); \
-             appending data that omits a non-nullable column is not allowed",
+            "Fragment {} does not contain non-nullable field \"{}\" (id {})",
             fragment.id, field.name, field.id
         ))
     }
@@ -722,13 +905,20 @@ pub fn schema_fragments_modern_valid(schema: &Schema, fragments: &[Fragment]) ->
                     return Err(missing(field, fragment));
                 }
             } else {
-                // The container (struct/list) is present iff some id in its subtree
-                // is physically stored; a bare structural header does not qualify
-                // because `DataFile::schema` already excludes it from `present`.
-                if required && !subtree_has_present(field, present) {
+                // The container (struct/list/map) is present iff some id in its
+                // subtree is physically stored; a bare V2.1+ placeholder header
+                // does not qualify because `DataFile::schema` already excludes it
+                // from `present`.
+                let has_present = subtree_has_present(field, present);
+                if required && !has_present {
                     return Err(missing(field, fragment));
                 }
-                check(&field.children, required, present, fragment)?;
+                // Once a container is physically present in this fragment, any
+                // non-nullable direct child cannot be omitted: the fragment
+                // supplies rows for this container, so an omitted non-nullable
+                // child would read back as unmasked null. An absent nullable
+                // container stays all-null on read and masks its whole subtree.
+                check(&field.children, required || has_present, present, fragment)?;
             }
         }
         Ok(())
@@ -1460,15 +1650,17 @@ mod tests {
     #[case::all_fields(vec![vec![0, 2, 3]], true, None)]
     #[case::missing_required_column(vec![vec![2, 3]], true, Some("id"))]
     #[case::missing_required_child(vec![vec![0, 3]], false, Some("required"))]
+    #[case::missing_required_child_under_nullable_parent(vec![vec![0, 3]], true, Some("required"))]
     #[case::missing_nullable_child(vec![vec![0, 2]], true, None)]
     #[case::missing_nullable_parent(vec![vec![0]], true, None)]
     #[case::missing_required_parent(vec![vec![0]], false, Some("value"))]
     #[case::split_files(vec![vec![0, 2], vec![3]], true, None)]
     #[case::empty_fragment(vec![], true, Some("id"))]
-    fn test_modern_append_field_coverage(
+    fn test_modern_output_field_coverage(
         #[case] file_fields: Vec<Vec<i32>>,
         #[case] parent_nullable: bool,
         #[case] missing_field: Option<&str>,
+        #[values(false, true)] rewrite: bool,
         #[values(
             ConcreteFileVersion::V2_0,
             ConcreteFileVersion::V2_1,
@@ -1477,8 +1669,8 @@ mod tests {
         )]
         version: ConcreteFileVersion,
     ) {
-        // A struct child is required only when it and all of its ancestors are
-        // non-nullable, so coverage comes from the files' physical schema.
+        // A non-nullable struct child is required whenever its parent container
+        // is present, so coverage comes from the files' physical schema.
         let schema = LanceSchema::try_from(&ArrowSchema::new(vec![
             ArrowField::new("id", DataType::Int32, false),
             ArrowField::new(
@@ -1499,34 +1691,263 @@ mod tests {
                 lance_file::versions::data_file_columns(version, file_schema);
             DataFile::new("data.lance", fields, column_indices, version, None, None)
         };
-        let mut complete = Fragment::new(1);
-        complete.files.push(make_file(&schema));
-        let mut partial = Fragment::new(2);
+        let complete = |id| Fragment {
+            files: vec![make_file(&schema)],
+            ..Fragment::new(id)
+        };
+        let inputs = [complete(0), complete(1)];
+        let mut partial = Fragment::new(3);
         partial.files = file_fields
             .iter()
             .map(|fields| make_file(&schema.project_by_ids(fields, false)))
             .collect();
+        let outputs = vec![complete(2), partial];
+        let operation = if rewrite {
+            Operation::Rewrite {
+                groups: inputs
+                    .iter()
+                    .zip(outputs)
+                    .map(|(old, new)| crate::transaction::RewriteGroup {
+                        old_fragments: vec![old.clone()],
+                        new_fragments: vec![new],
+                    })
+                    .collect(),
+                rewritten_indices: vec![],
+                frag_reuse_index: None,
+            }
+        } else {
+            Operation::Append { fragments: outputs }
+        };
         let manifest = Manifest::new(
             schema,
-            Arc::new(vec![]),
+            Arc::new(inputs.into()),
             DataStorageFormat::new(version),
             HashMap::new(),
         );
-        let result = validate_operation(
-            Some(&manifest),
-            &Operation::Append {
-                fragments: vec![complete, partial],
-            },
-        );
+        let result = validate_operation(Some(&manifest), &operation);
         if let Some(missing_field) = missing_field {
             let error = result.unwrap_err();
             assert!(matches!(error, Error::InvalidInput { .. }));
             let message = error.to_string();
-            assert!(message.contains("Fragment 2"), "{message}");
+            assert!(message.contains("Fragment 3"), "{message}");
             assert!(message.contains(missing_field), "{message}");
         } else {
             result.unwrap();
         }
+    }
+
+    #[rstest::rstest]
+    fn test_modern_valid_present_nullable_containers(
+        #[values(
+            ConcreteFileVersion::V2_1,
+            ConcreteFileVersion::V2_2,
+            ConcreteFileVersion::V2_3
+        )]
+        version: ConcreteFileVersion,
+    ) {
+        let make_file = |file_schema: &LanceSchema| {
+            let (fields, column_indices) =
+                lance_file::versions::data_file_columns(version, file_schema);
+            DataFile::new("data.lance", fields, column_indices, version, None, None)
+        };
+        let validate_subset = |schema: &LanceSchema, ids: &[i32]| {
+            let mut fragment = Fragment::new(1);
+            fragment
+                .files
+                .push(make_file(&schema.project_by_ids(ids, false)));
+            schema_fragments_modern_valid(schema, &[fragment])
+        };
+
+        // List<Struct { a: nullable, b: NOT NULL }> for all list/item nullability pairs.
+        for list_nullable in [true, false] {
+            for item_nullable in [true, false] {
+                let schema = LanceSchema::try_from(&ArrowSchema::new(vec![
+                    ArrowField::new("id", DataType::Int32, false),
+                    ArrowField::new(
+                        "items",
+                        DataType::List(Arc::new(ArrowField::new(
+                            "item",
+                            DataType::Struct(
+                                vec![
+                                    ArrowField::new("a", DataType::Int32, true),
+                                    ArrowField::new("b", DataType::Int32, false),
+                                ]
+                                .into(),
+                            ),
+                            item_nullable,
+                        ))),
+                        list_nullable,
+                    ),
+                ]))
+                .unwrap();
+                let id = schema.fields[0].id;
+                let a = schema.fields[1].children[0].children[0].id;
+                let b = schema.fields[1].children[0].children[1].id;
+
+                let err = validate_subset(&schema, &[id, a]).unwrap_err();
+                assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+                assert!(err.to_string().contains("\"b\""), "{err}");
+                validate_subset(&schema, &[id, a, b]).unwrap();
+                if list_nullable {
+                    validate_subset(&schema, &[id]).unwrap();
+                } else {
+                    let err = validate_subset(&schema, &[id]).unwrap_err();
+                    assert!(err.to_string().contains("\"items\""), "{err}");
+                }
+            }
+        }
+
+        // LargeList<Struct { a: nullable, b: NOT NULL }>.
+        let large_list_schema = LanceSchema::try_from(&ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new(
+                "items",
+                DataType::LargeList(Arc::new(ArrowField::new(
+                    "item",
+                    DataType::Struct(
+                        vec![
+                            ArrowField::new("a", DataType::Int32, true),
+                            ArrowField::new("b", DataType::Int32, false),
+                        ]
+                        .into(),
+                    ),
+                    true,
+                ))),
+                true,
+            ),
+        ]))
+        .unwrap();
+        let id = large_list_schema.fields[0].id;
+        let a = large_list_schema.fields[1].children[0].children[0].id;
+        let b = large_list_schema.fields[1].children[0].children[1].id;
+        validate_subset(&large_list_schema, &[id]).unwrap();
+        let err = validate_subset(&large_list_schema, &[id, a]).unwrap_err();
+        assert!(err.to_string().contains("\"b\""), "{err}");
+        validate_subset(&large_list_schema, &[id, a, b]).unwrap();
+
+        // Map<Utf8, Int32>: absent nullable map is allowed; value without key is rejected.
+        let entries = ArrowField::new(
+            "entries",
+            DataType::Struct(
+                vec![
+                    ArrowField::new("key", DataType::Utf8, false),
+                    ArrowField::new("value", DataType::Int32, true),
+                ]
+                .into(),
+            ),
+            false,
+        );
+        let map_schema = LanceSchema::try_from(&ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("m", DataType::Map(Arc::new(entries), false), true),
+        ]))
+        .unwrap();
+        let id = map_schema.fields[0].id;
+        let key = map_schema.fields[1].children[0].children[0].id;
+        let val = map_schema.fields[1].children[0].children[1].id;
+        validate_subset(&map_schema, &[id]).unwrap();
+        let err = validate_subset(&map_schema, &[id, val]).unwrap_err();
+        assert!(err.to_string().contains("\"key\""), "{err}");
+        validate_subset(&map_schema, &[id, key, val]).unwrap();
+
+        // Map<Utf8, Struct(nullable) { x: nullable, y: NOT NULL }>.
+        let entries_struct = ArrowField::new(
+            "entries",
+            DataType::Struct(
+                vec![
+                    ArrowField::new("key", DataType::Utf8, false),
+                    ArrowField::new(
+                        "value",
+                        DataType::Struct(
+                            vec![
+                                ArrowField::new("x", DataType::Int32, true),
+                                ArrowField::new("y", DataType::Int32, false),
+                            ]
+                            .into(),
+                        ),
+                        true,
+                    ),
+                ]
+                .into(),
+            ),
+            false,
+        );
+        let map_struct_schema = LanceSchema::try_from(&ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("m", DataType::Map(Arc::new(entries_struct), false), true),
+        ]))
+        .unwrap();
+        let id = map_struct_schema.fields[0].id;
+        let key = map_struct_schema.fields[1].children[0].children[0].id;
+        let x = map_struct_schema.fields[1].children[0].children[1].children[0].id;
+        let y = map_struct_schema.fields[1].children[0].children[1].children[1].id;
+        validate_subset(&map_struct_schema, &[id, key]).unwrap();
+        let err = validate_subset(&map_struct_schema, &[id, key, x]).unwrap_err();
+        assert!(err.to_string().contains("\"y\""), "{err}");
+        validate_subset(&map_struct_schema, &[id, key, x, y]).unwrap();
+
+        // Nested Struct(nullable) { a: nullable, t: Struct(nullable) { c: NOT NULL, d: nullable } }.
+        let nested_schema = LanceSchema::try_from(&ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new(
+                "s",
+                DataType::Struct(
+                    vec![
+                        ArrowField::new("a", DataType::Int32, true),
+                        ArrowField::new(
+                            "t",
+                            DataType::Struct(
+                                vec![
+                                    ArrowField::new("c", DataType::Int32, false),
+                                    ArrowField::new("d", DataType::Int32, true),
+                                ]
+                                .into(),
+                            ),
+                            true,
+                        ),
+                    ]
+                    .into(),
+                ),
+                true,
+            ),
+        ]))
+        .unwrap();
+        let id = nested_schema.fields[0].id;
+        let a = nested_schema.fields[1].children[0].id;
+        let c = nested_schema.fields[1].children[1].children[0].id;
+        let d = nested_schema.fields[1].children[1].children[1].id;
+        validate_subset(&nested_schema, &[id, a]).unwrap();
+        let err = validate_subset(&nested_schema, &[id, a, d]).unwrap_err();
+        assert!(err.to_string().contains("\"c\""), "{err}");
+        validate_subset(&nested_schema, &[id, a, c, d]).unwrap();
+
+        // Nullable Blob v2 under existing nullable Struct { a: nullable, blob: BlobV2(nullable) }.
+        let blob_field = ArrowField::new(
+            "blob",
+            lance_core::datatypes::BLOB_V2_DESC_TYPE.clone(),
+            true,
+        )
+        .with_metadata(HashMap::from([
+            (lance_arrow::BLOB_META_KEY.to_string(), "true".to_string()),
+            (
+                ARROW_EXT_NAME_KEY.to_string(),
+                lance_arrow::BLOB_V2_EXT_NAME.to_string(),
+            ),
+        ]));
+        let blob_schema = LanceSchema::try_from(&ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new(
+                "s",
+                DataType::Struct(
+                    vec![ArrowField::new("a", DataType::Int32, true), blob_field].into(),
+                ),
+                true,
+            ),
+        ]))
+        .unwrap();
+        let id = blob_schema.fields[0].id;
+        let a = blob_schema.fields[1].children[0].id;
+        validate_subset(&blob_schema, &[id, a]).unwrap();
     }
 
     #[rstest::rstest]
@@ -1760,6 +2181,148 @@ mod tests {
             };
             assert_eq!(schema.fields[0].id, i32::MAX);
         }
+    }
+
+    fn int_schema(names: &[&str]) -> LanceSchema {
+        let fields = names
+            .iter()
+            .map(|name| ArrowField::new(*name, DataType::Int32, true))
+            .collect::<Vec<_>>();
+        LanceSchema::try_from(&ArrowSchema::new(fields)).unwrap()
+    }
+
+    /// A table whose live columns are `columns`, given as `(name, field id)`.
+    fn table_with_columns(columns: &[(&str, i32)], non_reusable: bool) -> Manifest {
+        let mut schema = int_schema(&columns.iter().map(|(name, _)| *name).collect::<Vec<_>>());
+        for (field, (_, id)) in schema.fields.iter_mut().zip(columns) {
+            field.id = *id;
+        }
+        let ids = columns.iter().map(|(_, id)| *id).collect();
+        let mut manifest = manifest_with_file_fields(schema, ids);
+        if non_reusable {
+            manifest.activate_non_reusable_field_ids();
+        }
+        manifest
+    }
+
+    fn resolve_overwrite(
+        manifest: &Manifest,
+        mut schema: LanceSchema,
+        file_fields: Vec<i32>,
+    ) -> Result<(LanceSchema, Vec<i32>)> {
+        for field in &mut schema.fields {
+            clear_field_ids(field);
+        }
+        let mut fragment = fragment_with_file_fields(0, "new.lance", file_fields);
+        (
+            fragment.files[0].file_major_version,
+            fragment.files[0].file_minor_version,
+        ) = ConcreteFileVersion::V2_0.to_data_file_numbers();
+        let mut operation = Operation::Overwrite {
+            fragments: vec![fragment],
+            schema,
+            config_upsert_values: None,
+            initial_bases: None,
+        };
+        resolve_arrow_field_ids(Some(manifest), &mut operation)?;
+        let Operation::Overwrite {
+            schema, fragments, ..
+        } = operation
+        else {
+            unreachable!();
+        };
+        Ok((schema, fragments[0].files[0].fields.to_vec()))
+    }
+
+    /// Fragments staged in append mode carry the table's IDs. Each stored
+    /// column must resolve to the column of the same name in the new schema.
+    #[rstest::rstest]
+    #[case::same_layout(&[("a", 0), ("b", 1)], &["a", "b"])]
+    #[case::reordered(&[("a", 0), ("b", 1)], &["b", "a"])]
+    #[case::earlier_column_dropped(&[("b", 1), ("c", 2)], &["b", "c"])]
+    #[case::first_column_cast(&[("a", 3), ("b", 1)], &["a", "b"])]
+    #[case::subset(&[("a", 0), ("b", 1)], &["b"])]
+    fn overwrite_matches_append_staged_fragments_by_name(
+        #[case] table: &[(&str, i32)],
+        #[case] columns: &[&str],
+        #[values(false, true)] non_reusable: bool,
+    ) {
+        let manifest = table_with_columns(table, non_reusable);
+        let staged = columns
+            .iter()
+            .map(|column| manifest.schema.field(column).unwrap().id)
+            .collect();
+
+        let (schema, file_fields) =
+            resolve_overwrite(&manifest, int_schema(columns), staged).unwrap();
+
+        let stored = file_fields
+            .iter()
+            .map(|id| schema.field_by_id(*id).unwrap().name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(stored, columns);
+    }
+
+    #[rstest::rstest]
+    fn overwrite_keeps_fragments_numbered_by_the_new_schema(
+        #[values(false, true)] non_reusable: bool,
+    ) {
+        let manifest = table_with_columns(&[("b", 0), ("a", 1)], non_reusable);
+
+        // Written in overwrite mode: `a` is 0 and `b` is 1 in the files.
+        let (schema, file_fields) =
+            resolve_overwrite(&manifest, int_schema(&["a", "b"]), vec![0, 1]).unwrap();
+
+        let stored = file_fields
+            .iter()
+            .map(|id| schema.field_by_id(*id).unwrap().name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(stored, ["a", "b"]);
+    }
+
+    #[test]
+    fn overwrite_matches_reordered_struct_children_by_name() {
+        let schema = |children: [&str; 2]| {
+            let children = children.map(|name| ArrowField::new(name, DataType::Int32, true));
+            LanceSchema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+                "s",
+                DataType::Struct(children.to_vec().into()),
+                true,
+            )]))
+            .unwrap()
+        };
+        let manifest = manifest_with_file_fields(schema(["x", "y"]), vec![0, 1, 2]);
+
+        let (_, file_fields) =
+            resolve_overwrite(&manifest, schema(["y", "x"]), vec![0, 2, 1]).unwrap();
+
+        assert_eq!(file_fields, [0, 1, 2]);
+    }
+
+    #[test]
+    fn overwrite_rejects_partial_fragment_with_two_readings() {
+        let manifest = table_with_columns(&[("a", 0), ("b", 1)], false);
+
+        // ID 1 is `b` in the table but `a` in the new schema.
+        let err = resolve_overwrite(&manifest, int_schema(&["b", "a"]), vec![1]).unwrap_err();
+
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(err.to_string().contains("ambiguous field IDs"), "{err}");
+    }
+
+    /// `merge_columns` on a table whose column 0 was dropped: the first file still
+    /// lists the dropped column, and the second has a new ID.
+    #[test]
+    fn overwrite_rejects_fragment_mixing_table_and_unknown_ids() {
+        let manifest = table_with_columns(&[("b", 1)], false);
+
+        let err = resolve_overwrite(&manifest, int_schema(&["b", "c"]), vec![0, 1, 2]).unwrap_err();
+
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(
+            err.to_string().contains("not in the overwrite schema"),
+            "{err}"
+        );
     }
 
     #[test]

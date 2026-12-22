@@ -35,8 +35,8 @@ use super::transaction::{
     ensure_prepared_on_published,
 };
 use super::{
-    CommitArtifacts, CommitHooks, CommitIndexHook, CommitLifecycleHook, CommitTransactionOptions,
-    ManifestPublication, ReclaimOnLoss, commit_transaction,
+    CommitArtifacts, CommitHooks, CommitIndexHook, CommitLifecycleHook, CommitStats,
+    CommitTransactionOptions, ManifestPublication, ReclaimOnLoss, commit_transaction_with_stats,
 };
 
 /// The table snapshot or URI to commit to.
@@ -143,6 +143,7 @@ pub struct CommitBuilder<'a> {
     artifacts: Option<CommitArtifacts>,
     index_hook: Option<Arc<dyn CommitIndexHook>>,
     use_stable_row_ids: Option<bool>,
+    enable_table_uuid: bool,
     use_non_reusable_field_ids: bool,
     enable_v2_manifest_paths: bool,
     manifest_config: ManifestBuildConfig,
@@ -168,6 +169,7 @@ pub struct CommitBuilder<'a> {
     /// Whether the caller has opted in to committing a composite operation.
     allow_composite_operations: bool,
     expected_latest_version: Option<u64>,
+    pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
 }
 
 /// Default timeout applied to [`CommitBuilder::execute`] when none is set.
@@ -182,6 +184,7 @@ impl<'a> CommitBuilder<'a> {
             artifacts: None,
             index_hook: None,
             use_stable_row_ids: None,
+            enable_table_uuid: false,
             use_non_reusable_field_ids: false,
             enable_v2_manifest_paths: true,
             manifest_config: ManifestBuildConfig::default(),
@@ -205,7 +208,17 @@ impl<'a> CommitBuilder<'a> {
             inherited_field_ids: false,
             allow_composite_operations: false,
             expected_latest_version: None,
+            pending_data_uploads: None,
         }
+    }
+
+    #[doc(hidden)]
+    pub fn with_pending_data_uploads(
+        mut self,
+        pending: Option<lance_io::object_writer::PendingSinglePutCollector>,
+    ) -> Self {
+        self.pending_data_uploads = pending;
+        self
     }
 
     pub(crate) fn with_initial_insert_mode(mut self, mode: WriteMode) -> Self {
@@ -223,6 +236,18 @@ impl<'a> CommitBuilder<'a> {
     /// **Default is false.**
     pub fn use_stable_row_ids(mut self, use_stable_row_ids: bool) -> Self {
         self.use_stable_row_ids = Some(use_stable_row_ids);
+        self
+    }
+
+    /// Assign a persistent UUID on creation. Existing tables and clones keep
+    /// their current or source setting. Defaults to false.
+    ///
+    /// ```rust
+    /// use lance_table_runtime::commit::CommitBuilder;
+    /// let _builder = CommitBuilder::new("memory://dataset").enable_table_uuid(true);
+    /// ```
+    pub fn enable_table_uuid(mut self, enabled: bool) -> Self {
+        self.enable_table_uuid = enabled;
         self
     }
 
@@ -691,11 +716,9 @@ impl<'a> CommitBuilder<'a> {
             }
             table.state.commit_handler = handler.clone();
             table.state.clear_loaded_index_metadata();
-            table.refs = Refs::new(
-                table.state.object_store.clone(),
-                handler.clone(),
-                table.branch_location(),
-            );
+            table
+                .refs
+                .rebind(table.state.object_store.clone(), handler.clone());
         }
         Ok(table)
     }
@@ -760,6 +783,15 @@ impl<'a> CommitBuilder<'a> {
         self.execute_with_lifecycle(transaction, None).await
     }
 
+    /// [`Self::execute`], also returning what the conflict resolver counted for
+    /// this commit.
+    pub async fn execute_with_stats(
+        self,
+        transaction: Transaction,
+    ) -> Result<(Table, CommitStats)> {
+        self.execute_commit(transaction, None, None, None).await
+    }
+
     #[doc(hidden)]
     pub async fn execute_with_lifecycle(
         self,
@@ -767,6 +799,18 @@ impl<'a> CommitBuilder<'a> {
         lifecycle: Option<&dyn CommitLifecycleHook>,
     ) -> Result<Table> {
         self.execute_with_publication(transaction, lifecycle, None)
+            .await
+    }
+
+    /// [`Self::execute_with_lifecycle`], also returning what the conflict
+    /// resolver counted for this commit.
+    #[doc(hidden)]
+    pub async fn execute_with_lifecycle_and_stats(
+        self,
+        transaction: Transaction,
+        lifecycle: Option<&dyn CommitLifecycleHook>,
+    ) -> Result<(Table, CommitStats)> {
+        self.execute_commit(transaction, lifecycle, None, None)
             .await
     }
 
@@ -780,6 +824,7 @@ impl<'a> CommitBuilder<'a> {
     ) -> Result<Table> {
         self.execute_commit(transaction, Some(lifecycle), None, Some(source))
             .await
+            .map(|(table, _)| table)
     }
 
     pub(crate) async fn execute_with_publication(
@@ -790,6 +835,7 @@ impl<'a> CommitBuilder<'a> {
     ) -> Result<Table> {
         self.execute_commit(transaction, lifecycle, publication, None)
             .await
+            .map(|(table, _)| table)
     }
 
     async fn execute_commit(
@@ -798,11 +844,14 @@ impl<'a> CommitBuilder<'a> {
         lifecycle: Option<&dyn CommitLifecycleHook>,
         mut publication: Option<&mut ManifestPublication>,
         source_table: Option<&Table>,
-    ) -> Result<Table> {
+    ) -> Result<(Table, CommitStats)> {
         let timeout = self.timeout;
         if let Some(t) = timeout
             && t.is_zero()
         {
+            if let Some(pending) = &self.pending_data_uploads {
+                let _ = pending.wait_all().await;
+            }
             if self.append_idempotency_property.is_none()
                 && let Some(artifacts) = self.artifacts.take()
                 && let Some((store, base)) = self.resolve_early_cleanup_target().await
@@ -866,7 +915,7 @@ impl<'a> CommitBuilder<'a> {
         lifecycle: Option<&dyn CommitLifecycleHook>,
         publication: &mut ManifestPublication,
         source_table: Option<&Table>,
-    ) -> Result<Table> {
+    ) -> Result<(Table, CommitStats)> {
         // Keyed idempotent appends may replay files already published by an
         // earlier attempt, so `NotPublished` on this call never proves those
         // files are unreferenced.
@@ -880,6 +929,7 @@ impl<'a> CommitBuilder<'a> {
         } else {
             None
         };
+        let pending_for_cleanup = self.pending_data_uploads.clone();
         let mut resolved_target: Option<(Arc<ObjectStore>, Path)> = None;
         let result = self
             .execute_attempt(
@@ -895,6 +945,9 @@ impl<'a> CommitBuilder<'a> {
             && let Some(artifacts) = artifacts
             && let Some((store, base)) = resolved_target.or(early_target)
         {
+            if let Some(pending) = &pending_for_cleanup {
+                let _ = pending.wait_all().await;
+            }
             artifacts.reclaim(store.as_ref(), &base).await;
         }
         result
@@ -907,7 +960,7 @@ impl<'a> CommitBuilder<'a> {
         publication: &mut ManifestPublication,
         source_table: Option<&Table>,
         resolved_target: &mut Option<(Arc<ObjectStore>, Path)>,
-    ) -> Result<Table> {
+    ) -> Result<(Table, CommitStats)> {
         if matches!(transaction.operation, Operation::CompositeOperation(_))
             && !self.allow_composite_operations
         {
@@ -1068,9 +1121,11 @@ impl<'a> CommitBuilder<'a> {
                 } else {
                     transaction.read_version
                 };
-                CommitDestination::Table(
-                    Self::bind_catalog(dataset, &commit_handler, version).await?,
-                )
+                let mut bound = Self::bind_catalog(dataset, &commit_handler, version).await?;
+                if !Arc::ptr_eq(&bound.state.session, &session) {
+                    Arc::make_mut(&mut bound).state.set_session(session.clone());
+                }
+                CommitDestination::Table(bound)
             }
             CommitDestination::Uri(uri) => {
                 // Check if it already exists.
@@ -1180,12 +1235,16 @@ impl<'a> CommitBuilder<'a> {
             manifest_config
         };
 
+        let mut commit_stats = CommitStats::default();
         let (manifest, manifest_location) = if let Some(dataset) = dest.table() {
             if self.detached {
                 if matches!(manifest_naming_scheme, ManifestNamingScheme::V1) {
                     return Err(Error::not_supported_source(
                         "detached commits cannot be used with v1 manifest paths".into(),
                     ));
+                }
+                if let Some(pending) = &self.pending_data_uploads {
+                    pending.wait_all().await?;
                 }
                 let mut options = CommitTransactionOptions::new(
                     &manifest_config,
@@ -1212,6 +1271,7 @@ impl<'a> CommitBuilder<'a> {
                 .with_retry_timeout(self.retry_timeout)
                 .with_reclaim_on_loss(self.reclaim_on_loss)
                 .with_allow_overwrite_rebase(self.allow_overwrite_rebase)
+                .with_pending_data_uploads(self.pending_data_uploads.clone())
                 .with_affected_rows(self.affected_rows.as_ref())
                 .with_inserted_row_count(self.inserted_row_count)
                 .with_append_idempotency_key(append_idempotency_key);
@@ -1219,7 +1279,7 @@ impl<'a> CommitBuilder<'a> {
                 if let Some(version) = self.expected_latest_version {
                     options = options.with_expected_latest_version(version);
                 }
-                commit_transaction(
+                let (manifest, location, stats) = commit_transaction_with_stats(
                     dataset,
                     object_store.as_ref(),
                     commit_handler.as_ref(),
@@ -1227,7 +1287,9 @@ impl<'a> CommitBuilder<'a> {
                     options,
                     hooks,
                 )
-                .await?
+                .await?;
+                commit_stats = stats;
+                (manifest, location)
             }
         } else if self.detached {
             // I think we may eventually want this, and we can probably handle it, but leaving a TODO for now
@@ -1235,6 +1297,9 @@ impl<'a> CommitBuilder<'a> {
                 "detached commits cannot currently be used to create new datasets".into(),
             ));
         } else {
+            if let Some(pending) = &self.pending_data_uploads {
+                pending.wait_all().await?;
+            }
             commit_new_dataset_with_publication(
                 object_store.as_ref(),
                 source_store.as_deref(),
@@ -1247,6 +1312,7 @@ impl<'a> CommitBuilder<'a> {
                 metadata_cache.as_ref(),
                 session.clone(),
                 self.inherited_field_ids,
+                self.enable_table_uuid,
                 hooks,
                 Some(publication),
                 source_table,
@@ -1270,8 +1336,10 @@ impl<'a> CommitBuilder<'a> {
             CommitDestination::Table(dataset) => {
                 let mut committed = dataset.as_ref().clone();
                 committed.set_manifest(Arc::new(manifest), manifest_location);
-                committed.state.session = session;
-                Ok(committed)
+                if !Arc::ptr_eq(&committed.state.session, &session) {
+                    committed.state.set_session(session);
+                }
+                Ok((committed, commit_stats))
             }
             CommitDestination::Uri(uri) => {
                 let refs = Refs::new(
@@ -1307,7 +1375,10 @@ impl<'a> CommitBuilder<'a> {
                     self.store_params.clone(),
                     self.base_store_params.clone(),
                 );
-                Ok(Table::from_parts(table_state, Arc::new(manifest), refs))
+                Ok((
+                    Table::from_parts(table_state, Arc::new(manifest), refs),
+                    commit_stats,
+                ))
             }
         }
     }

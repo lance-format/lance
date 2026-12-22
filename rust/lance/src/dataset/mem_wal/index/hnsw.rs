@@ -10,12 +10,11 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::Float32Type;
-use arrow_array::{Array, FixedSizeListArray, Float32Array, RecordBatch};
+use arrow_array::types::{ArrowPrimitiveType, Float16Type, Float32Type};
+use arrow_array::{Array, FixedSizeListArray, Float16Array, Float32Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use lance_arrow::FixedSizeListArrayExt;
 use lance_core::{Error, ROW_ID, Result};
@@ -41,8 +40,12 @@ use lance_linalg::distance::DistanceType;
 use object_store::path::Path;
 use prost::Message;
 
-use super::super::hnsw::{ArrowFixedSizeListVectorStore, BuildParams, HnswGraph, SearchParams};
+use super::super::hnsw::{
+    ArrowFixedSizeListVectorStore, BuildParams, HnswElement, HnswGraph, SearchParams,
+    count_fsl_eligible_rows, is_f32_slice_eligible, validate_fsl_batch,
+};
 use super::super::memtable::batch_store::StoredBatch;
+use super::super::scanner::coerce_f16_query;
 use super::plugin::{
     FlushContext, FlushOutcome, GenerationWrite, MemIndex, MemIndexBuildContext, MemIndexPlugin,
     MemIndexSpec, ResolveContext, ResolvedIndex,
@@ -52,8 +55,6 @@ use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::vector::details::{vector_index_details_default, vector_params_from_details};
 
 pub use super::RowPosition;
-
-const MEM_HNSW_DIM_PLACEHOLDER: usize = 0;
 
 /// Write-optimized default HNSW build parameters for MemTable indexes.
 ///
@@ -79,8 +80,6 @@ pub struct HnswMemIndex {
     field_id: i32,
     column: String,
     distance_type: DistanceType,
-    /// Vector dimension (lazy-initialized on first insert).
-    dim: AtomicUsize,
     /// Capacity (max vectors) for both the HNSW graph and vector store.
     capacity: usize,
     /// Maximum number of Arrow batches retained by reference.
@@ -90,8 +89,44 @@ pub struct HnswMemIndex {
 }
 
 struct HnswState {
-    storage: Arc<ArrowFixedSizeListVectorStore>,
+    storage: HnswStorage,
     graph: HnswGraph,
+}
+
+enum HnswStorage {
+    Float16(Arc<ArrowFixedSizeListVectorStore<Float16Type>>),
+    Float32(Arc<ArrowFixedSizeListVectorStore>),
+}
+
+impl HnswStorage {
+    fn shape(&self) -> (DataType, usize) {
+        match self {
+            Self::Float16(store) => (DataType::Float16, store.dim()),
+            Self::Float32(store) => (DataType::Float32, store.dim()),
+        }
+    }
+
+    fn resident_bytes(&self) -> usize {
+        match self {
+            Self::Float16(store) => store.resident_bytes(),
+            Self::Float32(store) => store.resident_bytes(),
+        }
+    }
+
+    fn to_record_batch(&self, total_rows: Option<u64>) -> Result<RecordBatch> {
+        match self {
+            Self::Float16(store) => store.to_record_batch(total_rows),
+            Self::Float32(store) => store.to_record_batch(total_rows),
+        }
+    }
+
+    #[cfg(test)]
+    fn committed_len(&self) -> usize {
+        match self {
+            Self::Float16(store) => store.committed_len(),
+            Self::Float32(store) => store.committed_len(),
+        }
+    }
 }
 
 impl std::fmt::Debug for HnswMemIndex {
@@ -100,7 +135,7 @@ impl std::fmt::Debug for HnswMemIndex {
             .field("field_id", &self.field_id)
             .field("column", &self.column_name())
             .field("distance_type", &self.distance_type)
-            .field("dim", &self.dim.load(Ordering::Acquire))
+            .field("dim", &self.dim())
             .field("capacity", &self.capacity)
             .field("len", &self.len())
             .finish()
@@ -120,7 +155,6 @@ impl HnswMemIndex {
             field_id,
             column,
             distance_type,
-            dim: AtomicUsize::new(MEM_HNSW_DIM_PLACEHOLDER),
             capacity,
             max_batches,
             build_params,
@@ -150,7 +184,7 @@ impl HnswMemIndex {
 
     /// Vector dimension. Returns 0 before the first insert.
     pub fn dim(&self) -> usize {
-        self.dim.load(Ordering::Acquire)
+        self.state.get().map_or(0, |state| state.storage.shape().1)
     }
 
     pub fn len(&self) -> usize {
@@ -168,58 +202,105 @@ impl HnswMemIndex {
         match self.state.get() {
             Some(s) => s.graph.resident_bytes() + s.storage.resident_bytes(),
             None => {
-                HnswGraph::reserved_bytes(self.capacity, &build_params_of(&self.build_params))
-                    + ArrowFixedSizeListVectorStore::reserved_bytes(self.capacity, self.max_batches)
+                HnswGraph::reserved_bytes(self.capacity, &BuildParams::from(&self.build_params))
+                    + ArrowFixedSizeListVectorStore::<Float32Type>::reserved_bytes(
+                        self.capacity,
+                        self.max_batches,
+                    )
+                    .max(
+                        ArrowFixedSizeListVectorStore::<Float16Type>::reserved_bytes(
+                            self.capacity,
+                            self.max_batches,
+                        ),
+                    )
             }
         }
     }
 
-    fn ensure_state(&self, dim: usize) -> Result<&HnswState> {
-        if let Some(state) = self.state.get() {
-            if state.storage.dim() != dim {
+    fn batch_vectors<'a>(&self, batch: &'a RecordBatch) -> Result<&'a FixedSizeListArray> {
+        let column = batch.column_by_name(self.column_name()).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "HNSW index column '{}' is not in the inserted batch schema",
+                self.column_name()
+            ))
+        })?;
+        column.as_fixed_size_list_opt().ok_or_else(|| {
+            Error::invalid_input(format!(
+                "Column '{}' is not a FixedSizeList, got {:?}",
+                self.column_name(),
+                column.data_type()
+            ))
+        })
+    }
+
+    fn validate_shape(
+        &self,
+        (element, dim): &(DataType, usize),
+        expected: Option<&(DataType, usize)>,
+    ) -> Result<()> {
+        if !matches!(element, DataType::Float16 | DataType::Float32) {
+            return Err(Error::invalid_input(format!(
+                "Column '{}' must be FixedSizeList<Float16> or FixedSizeList<Float32>, got values type {element:?}",
+                self.column_name()
+            )));
+        }
+        if *dim == 0 {
+            return Err(Error::invalid_input("dim must be greater than 0"));
+        }
+        if let Some((expected_element, expected_dim)) = expected {
+            if expected_element != element {
                 return Err(Error::invalid_input(format!(
-                    "HNSW index column '{}' dimension changed: expected {}, got {}",
-                    self.column_name(),
-                    state.storage.dim(),
-                    dim
+                    "HNSW index column '{}' element type changed: expected {expected_element}, got {element}",
+                    self.column_name()
                 )));
             }
-            return Ok(state);
+            if expected_dim != dim {
+                return Err(Error::invalid_input(format!(
+                    "HNSW index column '{}' dimension changed: expected {expected_dim}, got {dim}",
+                    self.column_name()
+                )));
+            }
         }
+        Ok(())
+    }
 
-        let state = HnswState {
-            storage: Arc::new(ArrowFixedSizeListVectorStore::try_new(
-                self.capacity,
-                self.max_batches,
-                dim,
-                self.distance_type,
-            )?),
-            graph: HnswGraph::try_new(self.capacity, to_lance_hnsw_params(&self.build_params)?)?,
-        };
-        self.dim.store(dim, Ordering::Release);
-
-        if self.state.set(state).is_err() {
-            // Another writer initialized first. The shard writer has a
-            // single-writer contract, but handle the race defensively.
-            let Some(state) = self.state.get() else {
-                return Err(Error::internal(
-                    "HNSW state initialization raced but no state was installed",
-                ));
+    fn ensure_state(&self, shape: &(DataType, usize)) -> Result<&HnswState> {
+        if self.state.get().is_none() {
+            let (element, dim) = shape;
+            let storage = match element {
+                DataType::Float16 => HnswStorage::Float16(Arc::new(
+                    ArrowFixedSizeListVectorStore::<Float16Type>::try_new_typed(
+                        self.capacity,
+                        self.max_batches,
+                        *dim,
+                        self.distance_type,
+                    )?,
+                )),
+                DataType::Float32 => {
+                    HnswStorage::Float32(Arc::new(ArrowFixedSizeListVectorStore::try_new(
+                        self.capacity,
+                        self.max_batches,
+                        *dim,
+                        self.distance_type,
+                    )?))
+                }
+                _ => unreachable!("validated HNSW vector element type"),
             };
-            if state.storage.dim() != dim {
-                return Err(Error::invalid_input(format!(
-                    "HNSW index column '{}' dimension changed: expected {}, got {}",
-                    self.column_name(),
-                    state.storage.dim(),
-                    dim
-                )));
-            }
-            return Ok(state);
+            let state = HnswState {
+                storage,
+                graph: HnswGraph::try_new(self.capacity, BuildParams::from(&self.build_params))?,
+            };
+            // The shard writer is single-writer. If a standalone caller raced
+            // the initializer, check the winning store's shape below.
+            let _ = self.state.set(state);
         }
 
-        self.state
+        let state = self
+            .state
             .get()
-            .ok_or_else(|| Error::internal("HNSW state was not installed after initialization"))
+            .ok_or_else(|| Error::internal("HNSW state was not installed after initialization"))?;
+        self.validate_shape(shape, Some(&state.storage.shape()))?;
+        Ok(state)
     }
 
     /// Insert vectors from a single batch.
@@ -232,104 +313,103 @@ impl HnswMemIndex {
     /// pinned until the index is dropped (all-null batches retain nothing). The
     /// graph then indexes the dense id range assigned to this batch.
     pub fn insert(&self, batch: &RecordBatch, row_offset: u64) -> Result<()> {
-        let (col_idx, _) = batch
-            .schema()
-            .column_with_name(self.column_name())
-            .ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "HNSW index column '{}' is not in the inserted batch schema",
-                    self.column_name()
-                ))
-            })?;
-        let column = batch.column(col_idx);
-        let fsl_ref = column.as_fixed_size_list_opt().ok_or_else(|| {
-            Error::invalid_input(format!(
-                "Column '{}' is not a FixedSizeList, got {:?}",
-                self.column_name(),
-                column.data_type()
-            ))
-        })?;
-        if fsl_ref.is_empty() {
+        let vectors = self.batch_vectors(batch)?;
+        if vectors.is_empty() {
             return Ok(());
         }
-        if fsl_ref.values().as_primitive_opt::<Float32Type>().is_none() {
-            return Err(Error::invalid_input(format!(
-                "Column '{}' must be FixedSizeList<Float32>, got values type {:?}",
-                self.column_name(),
-                fsl_ref.values().data_type()
-            )));
+        let shape = (vectors.value_type(), vectors.value_length() as usize);
+        self.validate_shape(&shape, None)?;
+        let state = self.ensure_state(&shape)?;
+        match &state.storage {
+            HnswStorage::Float16(store) => {
+                Self::append_and_index(store, &state.graph, vectors, row_offset)
+            }
+            HnswStorage::Float32(store) => {
+                Self::append_and_index(store, &state.graph, vectors, row_offset)
+            }
         }
-        // Null-vector rows (e.g. tombstones) are skipped inside `append_batch`,
-        // which yields an empty range for an all-null batch — handled below.
-        let dim = fsl_ref.value_length() as usize;
-        let state = self.ensure_state(dim)?;
-        let vectors = Arc::new(fsl_ref.clone());
-        let id_range = state.storage.append_batch(vectors, row_offset)?;
-        if id_range.is_empty() {
+    }
+
+    fn append_and_index<T: HnswElement>(
+        store: &Arc<ArrowFixedSizeListVectorStore<T>>,
+        graph: &HnswGraph,
+        vectors: &FixedSizeListArray,
+        row_offset: u64,
+    ) -> Result<()> {
+        let ids = store.append_batch(Arc::new(vectors.clone()), row_offset)?;
+        if ids.is_empty() {
             return Ok(());
         }
-        let snapshot = state.storage.snapshot();
-        state.graph.insert_batch(id_range, &snapshot)
+        graph.insert_batch(ids, &store.snapshot())
     }
 
     /// Insert vectors from multiple batches.
     pub fn insert_batches(&self, batches: &[StoredBatch]) -> Result<()> {
-        let mut combined_range: Option<std::ops::Range<u32>> = None;
-        let mut state: Option<&HnswState> = None;
-
+        // Validate the entire group's shape before publishing any batch.
+        let mut validated = Vec::with_capacity(batches.len());
+        let mut expected_shape = self.state.get().map(|state| state.storage.shape());
         for stored in batches {
-            let (col_idx, _) = stored
-                .data
-                .schema()
-                .column_with_name(self.column_name())
-                .ok_or_else(|| {
-                    Error::invalid_input(format!(
-                        "HNSW index column '{}' is not in the inserted batch schema",
-                        self.column_name()
-                    ))
-                })?;
-            let column = stored.data.column(col_idx);
-            let fsl_ref = column.as_fixed_size_list_opt().ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "Column '{}' is not a FixedSizeList, got {:?}",
-                    self.column_name(),
-                    column.data_type()
-                ))
-            })?;
-            if fsl_ref.is_empty() {
+            let vectors = self.batch_vectors(&stored.data)?;
+            if vectors.is_empty() {
                 continue;
             }
-            if fsl_ref.values().as_primitive_opt::<Float32Type>().is_none() {
-                return Err(Error::invalid_input(format!(
-                    "Column '{}' must be FixedSizeList<Float32>, got values type {:?}",
-                    self.column_name(),
-                    fsl_ref.values().data_type()
-                )));
-            }
-            // Null-vector rows (e.g. tombstones) are skipped inside
-            // `append_batch`; an all-null batch yields an empty range, handled
-            // by the `id_range.is_empty()` continue below.
-            let dim = fsl_ref.value_length() as usize;
-            let current_state = match state {
-                Some(state) => {
-                    if state.storage.dim() != dim {
-                        return Err(Error::invalid_input(format!(
-                            "HNSW index column '{}' dimension changed: expected {}, got {}",
-                            self.column_name(),
-                            state.storage.dim(),
-                            dim
-                        )));
-                    }
-                    state
-                }
-                None => self.ensure_state(dim)?,
-            };
-            state = Some(current_state);
+            let shape = (vectors.value_type(), vectors.value_length() as usize);
+            self.validate_shape(&shape, expected_shape.as_ref())?;
+            expected_shape.get_or_insert(shape);
+            validated.push((vectors, stored.row_offset));
+        }
+        if validated.is_empty() {
+            return Ok(());
+        }
 
+        let shape = expected_shape.expect("non-empty group has a validated vector shape");
+        let state = self.ensure_state(&shape)?;
+        match &state.storage {
+            HnswStorage::Float16(store) => Self::append_group(store, &state.graph, &validated),
+            HnswStorage::Float32(store) => Self::append_group(store, &state.graph, &validated),
+        }
+    }
+
+    fn append_group<T: HnswElement>(
+        store: &Arc<ArrowFixedSizeListVectorStore<T>>,
+        graph: &HnswGraph,
+        validated: &[(&FixedSizeListArray, u64)],
+    ) -> Result<()> {
+        let dim = store.dim();
+        let mut total_raw_non_null_rows = 0usize;
+        let mut raw_non_empty_batches = 0usize;
+        let mut raw_overflow = false;
+        for &(fsl_ref, _) in validated {
+            let non_null = validate_fsl_batch::<T>(fsl_ref, dim)?;
+            if non_null > 0 {
+                match total_raw_non_null_rows.checked_add(non_null) {
+                    Some(sum) => total_raw_non_null_rows = sum,
+                    None => raw_overflow = true,
+                }
+                raw_non_empty_batches += 1;
+            }
+        }
+
+        if raw_overflow || !store.fits_upper_bound(total_raw_non_null_rows, raw_non_empty_batches) {
+            let mut total_eligible_rows = 0usize;
+            let mut total_eligible_batches = 0usize;
+            for &(fsl_ref, _) in validated {
+                let eligible = count_fsl_eligible_rows::<T>(fsl_ref, dim, store.distance_type())?;
+                if eligible > 0 {
+                    total_eligible_rows =
+                        total_eligible_rows.checked_add(eligible).ok_or_else(|| {
+                            Error::internal("HNSW batch eligible vector count overflow".to_string())
+                        })?;
+                    total_eligible_batches += 1;
+                }
+            }
+            store.check_capacity(total_eligible_rows, total_eligible_batches)?;
+        }
+
+        let mut combined_range: Option<std::ops::Range<u32>> = None;
+        for &(fsl_ref, row_offset) in validated {
             let vectors = Arc::new(fsl_ref.clone());
-            let id_range = current_state
-                .storage
-                .append_batch(vectors, stored.row_offset)?;
+            let id_range = store.append_batch(vectors, row_offset)?;
             if id_range.is_empty() {
                 continue;
             }
@@ -350,9 +430,8 @@ impl HnswMemIndex {
             }
         }
 
-        if let (Some(state), Some(id_range)) = (state, combined_range) {
-            let snapshot = state.storage.snapshot();
-            state.graph.insert_batch(id_range, &snapshot)?;
+        if let Some(id_range) = combined_range {
+            graph.insert_batch(id_range, &store.snapshot())?;
         }
         Ok(())
     }
@@ -381,33 +460,59 @@ impl HnswMemIndex {
         if query.null_count() > 0 {
             return Err(Error::invalid_input("HNSW query vector must not be null"));
         }
+        let query_values = query.value(0);
+        if query_values.null_count() > 0 {
+            return Err(Error::invalid_input(
+                "HNSW query vector values must not be null",
+            ));
+        }
+        if !matches!(
+            query_values.data_type(),
+            DataType::Float16 | DataType::Float32
+        ) {
+            return Err(Error::invalid_input(format!(
+                "HNSW query must contain Float16 or Float32 values, got {:?}",
+                query_values.data_type()
+            )));
+        }
         let Some(state) = self.state.get() else {
             return Ok(Vec::new());
         };
-        if query.value_length() as usize != state.storage.dim() {
+        let dim = state.storage.shape().1;
+        if query.value_length() as usize != dim {
             return Err(Error::invalid_input(format!(
-                "HNSW query dimension mismatch: expected {}, got {}",
-                state.storage.dim(),
+                "HNSW query dimension mismatch: expected {dim}, got {}",
                 query.value_length()
             )));
         }
-        let query_values = query.value(0);
-        let Some(query_values) = query_values.as_primitive_opt::<Float32Type>() else {
-            return Err(Error::invalid_input(format!(
-                "HNSW query must contain Float32 values, got {:?}",
-                query_values.data_type()
-            )));
-        };
 
         let ef_actual = ef.unwrap_or(k.max(DEFAULT_SEARCH_EF)).max(k);
-        let snapshot = state.storage.snapshot();
-        let mut out: Vec<_> = state
-            .graph
-            .search(
-                query_values.values(),
-                SearchParams::new(ef_actual, ef_actual),
-                &snapshot,
-            )?
+        let params = SearchParams::new(ef_actual, ef_actual);
+        let results = match &state.storage {
+            HnswStorage::Float16(store) => {
+                let query = coerce_f16_query(query_values)?;
+                let values = query.as_primitive::<Float16Type>().values();
+                if !Float16Type::row_eligible(values, self.distance_type) {
+                    return Ok(Vec::new());
+                }
+                state.graph.search(values, params, &store.snapshot())?
+            }
+            HnswStorage::Float32(store) => {
+                let values = query_values
+                    .as_primitive_opt::<Float32Type>()
+                    .ok_or_else(|| {
+                        Error::invalid_input(
+                            "HNSW query for a Float32 column must contain Float32 values",
+                        )
+                    })?
+                    .values();
+                if !is_f32_slice_eligible(values, self.distance_type) {
+                    return Ok(Vec::new());
+                }
+                state.graph.search(values, params, &store.snapshot())?
+            }
+        };
+        let mut out: Vec<_> = results
             .into_iter()
             .filter_map(|result| {
                 if result.row_id <= max_row_position && result.distance.is_finite() {
@@ -448,23 +553,15 @@ impl HnswMemIndex {
     }
 }
 
-fn to_lance_hnsw_params(params: &HnswBuildParams) -> Result<BuildParams> {
-    let params = build_params_of(params);
-    // Validate by constructing a tiny graph with these params. This keeps
-    // invalid builder options as boundary errors instead of delayed panics.
-    HnswGraph::try_new(1, params.clone())?;
-    Ok(params)
-}
-
-/// The same field-for-field translation without the validating build, so sizing
-/// questions can be answered off a config that has not been accepted yet.
-fn build_params_of(params: &HnswBuildParams) -> BuildParams {
-    BuildParams {
-        max_level: params.max_level,
-        m: params.m,
-        ef_construction: params.ef_construction,
-        prefetch_distance: params.prefetch_distance,
-        ..BuildParams::default()
+impl From<&HnswBuildParams> for BuildParams {
+    fn from(params: &HnswBuildParams) -> Self {
+        Self {
+            max_level: params.max_level,
+            m: params.m,
+            ef_construction: params.ef_construction,
+            prefetch_distance: params.prefetch_distance,
+            ..Self::default()
+        }
     }
 }
 
@@ -517,10 +614,17 @@ impl MemIndex for HnswMemIndex {
         let (uuid, dir) = generation.new_index_dir();
         // The reader routes every query through IVF; with one partition the
         // centroid's value is irrelevant.
-        let centroid = FixedSizeListArray::try_new_from_values(
-            Float32Array::from(vec![0.0f32; dim]),
-            dim as i32,
-        )?;
+        let centroid = match storage[FLAT_COLUMN].as_fixed_size_list().value_type() {
+            DataType::Float16 => FixedSizeListArray::try_new_from_values(
+                Float16Array::from(vec![Float16Type::default_value(); dim]),
+                dim as i32,
+            )?,
+            DataType::Float32 => FixedSizeListArray::try_new_from_values(
+                Float32Array::from(vec![0.0f32; dim]),
+                dim as i32,
+            )?,
+            _ => unreachable!("HNSW storage contains a validated vector element type"),
+        };
         write_sq_storage(
             generation,
             &dir,
@@ -590,8 +694,17 @@ async fn write_sq_storage(
     };
     let vectors = vectors.as_fixed_size_list();
     let mut sq = ScalarQuantizer::new(8, dim);
-    let bounds: Range<f64> = sq.update_bounds::<Float32Type>(vectors)?;
-    let codes = sq.transform::<Float32Type>(vectors as &dyn Array)?;
+    let (bounds, codes): (Range<f64>, _) = match vectors.value_type() {
+        DataType::Float16 => (
+            sq.update_bounds::<Float16Type>(vectors)?,
+            sq.transform::<Float16Type>(vectors)?,
+        ),
+        DataType::Float32 => (
+            sq.update_bounds::<Float32Type>(vectors)?,
+            sq.transform::<Float32Type>(vectors)?,
+        ),
+        _ => unreachable!("HNSW storage contains a validated vector element type"),
+    };
 
     let schema = ArrowSchema::new(vec![
         Field::new(ROW_ID, DataType::UInt64, false),
@@ -782,7 +895,7 @@ impl MemIndexPlugin for HnswMemIndexPlugin {
         ctx.check_top_level_columns()?;
         let not_a_vector = |found: String| {
             Error::invalid_input(format!(
-                "HNSW index '{}' requires a FixedSizeList<Float32> column with dimension > 0; \
+                "HNSW index '{}' requires a FixedSizeList<Float16> or FixedSizeList<Float32> column with dimension > 0; \
                  column '{column}' is {found}",
                 ctx.name
             ))
@@ -792,13 +905,14 @@ impl MemIndexPlugin for HnswMemIndexPlugin {
             .field(column)
             .ok_or_else(|| Error::internal(format!("column '{column}' passed validation")))?;
         match field.data_type() {
-            DataType::FixedSizeList(item, dim) if item.data_type() == &DataType::Float32 => {
+            DataType::FixedSizeList(item, dim)
+                if matches!(item.data_type(), DataType::Float16 | DataType::Float32) =>
+            {
                 // Checked here because an insert runs after its row is durable.
                 if dim <= 0 {
                     return Err(not_a_vector(format!("of dimension {dim}")));
                 }
-                to_lance_hnsw_params(&ctx.params::<HnswParams>()?.build_params)?;
-                Ok(())
+                BuildParams::from(&ctx.params::<HnswParams>()?.build_params).validate()
             }
             other => Err(not_a_vector(format!("{other:?}"))),
         }
@@ -859,6 +973,7 @@ impl MemIndexSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use half::f16;
 
     use arrow_array::{Float32Array, Int32Array};
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
@@ -1151,10 +1266,10 @@ mod tests {
             .as_fixed_size_list_opt()
             .unwrap()
             .clone();
-        state
-            .storage
-            .append_batch(Arc::new(vectors), n as u64)
-            .unwrap();
+        let HnswStorage::Float32(store) = &state.storage else {
+            panic!("expected Float32 store");
+        };
+        store.append_batch(Arc::new(vectors), n as u64).unwrap();
         assert!(
             state.storage.committed_len() > state.graph.len(),
             "the test needs storage ahead of the graph"
@@ -1656,5 +1771,438 @@ mod tests {
                 && !ids.contains(&8),
             "null-vector rows must never appear in flushed HNSW results: {ids:?}"
         );
+    }
+
+    #[test]
+    fn test_f16_hnsw_rejects_mixed_group_before_publication() {
+        let vectors = FixedSizeListArray::try_new_from_values(
+            Float16Array::from(vec![f16::ONE, f16::ZERO, f16::ZERO, f16::ONE]),
+            2,
+        )
+        .unwrap();
+        let half_batch = StoredBatch::new(
+            RecordBatch::try_from_iter([("vector", Arc::new(vectors) as arrow_array::ArrayRef)])
+                .unwrap(),
+            10,
+            0,
+        );
+        let single_precision =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![1.0, 1.0]), 2).unwrap();
+        let float_batch = StoredBatch::new(
+            RecordBatch::try_from_iter([(
+                "vector",
+                Arc::new(single_precision) as arrow_array::ArrayRef,
+            )])
+            .unwrap(),
+            12,
+            1,
+        );
+        let index = HnswMemIndex::with_capacity(
+            0,
+            "vector".into(),
+            DistanceType::Cosine,
+            mem_wal_hnsw_default(),
+            4,
+            4,
+        );
+
+        let error = index
+            .insert_batches(&[half_batch.clone(), float_batch.clone()])
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(
+            error.to_string().contains("element type changed"),
+            "{error}"
+        );
+        assert_eq!(index.dim(), 0);
+
+        index.insert_batches(&[half_batch]).unwrap();
+        let error = index.insert_batches(&[float_batch]).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(
+            error.to_string().contains("element type changed"),
+            "{error}"
+        );
+        assert_eq!(index.len(), 2);
+        let query = |values: Vec<f32>| {
+            FixedSizeListArray::try_new_from_values(Float32Array::from(values), 2).unwrap()
+        };
+        let results = index
+            .search(&query(vec![1.0, 0.0]), 1, None, u64::MAX)
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert!(
+            results[0].0.abs() <= 1e-6,
+            "expected a near-zero cosine distance, got {}",
+            results[0].0
+        );
+        assert_eq!(results[0].1, 10);
+        for values in [vec![1e-12, 0.0], vec![1e8, 1.0]] {
+            assert!(
+                index
+                    .search(&query(values), 1, None, u64::MAX)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_index_nonfinite_child_null_and_cosine_zero_flush_and_coverage_gaps(
+        #[values(DataType::Float16, DataType::Float32)] element_type: DataType,
+    ) {
+        use crate::Dataset;
+        use crate::dataset::mem_wal::index::IndexStore;
+        use crate::dataset::mem_wal::manifest::ShardManifestStore;
+        use crate::dataset::mem_wal::memtable::MemTable;
+        use crate::dataset::mem_wal::memtable::flush::MemTableFlusher;
+        use crate::index::{DatasetIndexExt, IndexScanStatisticsOptions};
+        use futures::TryStreamExt;
+        use lance_io::object_store::{ObjectStore, ObjectStoreParams};
+        use uuid::Uuid;
+
+        for metric in [DistanceType::L2, DistanceType::Cosine, DistanceType::Dot] {
+            let dim = 4usize;
+            let temp_dir = tempfile::tempdir().unwrap();
+            let base_uri = format!("file://{}", temp_dir.path().display());
+            let (store, base_path) = ObjectStore::from_uri_and_params(
+                Default::default(),
+                &base_uri,
+                &ObjectStoreParams::default(),
+            )
+            .await
+            .unwrap();
+
+            let shard_id = Uuid::new_v4();
+            let manifest_store = Arc::new(ShardManifestStore::new(
+                store.clone(),
+                &base_path,
+                "",
+                shard_id,
+                2,
+            ));
+            let (epoch, _manifest) = manifest_store.claim_epoch(0).await.unwrap();
+
+            let make_batch = |ids: &[i32], rows: Vec<Option<[Option<f32>; 4]>>| {
+                let vectors =
+                    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(rows, dim as i32);
+                let vector_type = DataType::FixedSizeList(
+                    Arc::new(Field::new("item", element_type.clone(), true)),
+                    dim as i32,
+                );
+                let vectors = arrow::compute::cast(&vectors, &vector_type).unwrap();
+                let schema = Arc::new(ArrowSchema::new(vec![
+                    Field::new("id", DataType::Int32, false),
+                    Field::new("vector", vector_type, true),
+                ]));
+                RecordBatch::try_new(
+                    schema,
+                    vec![
+                        Arc::new(arrow_array::Int32Array::from_iter_values(
+                            ids.iter().copied(),
+                        )),
+                        vectors,
+                    ],
+                )
+                .unwrap()
+            };
+
+            // Batch 1 starts with non-finite / zero / child-null rows at id=0..5 (entry-point region)
+            // plus 64 finite rows so parallel Rayon HNSW build + SQ8 flush both run at non-trivial degree.
+            let mut b1_ids = vec![0, 1, 2, 3, 4, 5, 6];
+            let mut b1_vecs: Vec<Option<[Option<f32>; 4]>> = vec![
+                Some([Some(f32::NEG_INFINITY); 4]), // id 0: -inf (Cosine panic repro on main)
+                Some([Some(f32::INFINITY); 4]),     // id 1: +inf (L2 SQ8 null JSON repro on main)
+                Some([Some(f32::NAN), Some(1.0), Some(1.0), Some(1.0)]), // id 2: partial NaN
+                Some([Some(0.0); 4]), // id 3: zero (eligible under L2/Dot, skipped under Cosine)
+                Some([Some(3.0), None, Some(4.0), Some(0.0)]), // id 4: child null (eligible under Cosine -> [0.6, 0, 0.8, 0], skipped under L2/Dot)
+                None,                                          // id 5: outer null
+                Some([None, None, None, None]), // id 6: all-child-null (skipped on all metrics)
+            ];
+            for i in 0..64 {
+                b1_ids.push(100 + i);
+                let base = 1.0 + i as f32 * 0.1;
+                b1_vecs.push(Some([Some(base), Some(base * 0.5), Some(1.0), Some(0.25)]));
+            }
+            let batch1 = make_batch(&b1_ids, b1_vecs);
+
+            // Batch 2 is 100% ineligible (NaN / +inf / outer null).
+            let batch2 = make_batch(
+                &[200, 201, 202],
+                vec![
+                    Some([Some(f32::NAN); 4]),
+                    Some([Some(f32::INFINITY); 4]),
+                    None,
+                ],
+            );
+
+            // Batch 3 has exact target [10.0, 0.0, 0.0, 0.0] at id=301 after a leading -inf row.
+            let batch3 = make_batch(
+                &[300, 301],
+                vec![
+                    Some([Some(f32::NEG_INFINITY), Some(1.0), Some(0.0), Some(0.0)]),
+                    Some([Some(10.0), Some(0.0), Some(0.0), Some(0.0)]),
+                ],
+            );
+
+            let schema = batch1.schema();
+            let lance_schema = lance_core::datatypes::Schema::try_from(schema.as_ref()).unwrap();
+            let specs = vec![MemIndexSpec::hnsw("vec_idx", 1, "vector", metric)];
+
+            let mut memtable = MemTable::new(schema, 1, vec![0]).unwrap();
+            memtable.set_indexes(IndexStore::from_specs(&specs, &lance_schema, 256, 8).unwrap());
+            memtable.insert(batch1).await.unwrap();
+            memtable.insert(batch2).await.unwrap();
+            let durable = memtable.insert(batch3).await.unwrap() + 1;
+
+            let result = MemTableFlusher::new(
+                store,
+                base_path,
+                base_uri.clone(),
+                "",
+                shard_id,
+                manifest_store,
+            )
+            .flush_with_indexes(&memtable, epoch, &specs, 1, durable)
+            .await
+            .unwrap();
+
+            let generation = Dataset::open(&format!(
+                "{}/_mem_wal/{}/{}",
+                base_uri.trim_end_matches('/'),
+                shard_id,
+                result.sstable.path
+            ))
+            .await
+            .unwrap();
+
+            // 1. All 76 rows remain intact in SSTable data storage.
+            assert_eq!(generation.count_rows(None).await.unwrap(), 76);
+
+            // 2. Flushed `IVF_HNSW_SQ` vector search on the untouched flushed SSTable succeeds
+            // without SQ metadata JSON errors and never returns NaN/±inf/outer-null rows,
+            // while honoring Cosine vs L2/Dot child-null parity.
+            let query_child = Float32Array::from(vec![3.0_f32, 0.0, 4.0, 0.0]);
+            let mut scanner = generation.scan();
+            scanner
+                .project(&["id"])
+                .unwrap()
+                .nearest("vector", &query_child, 76)
+                .unwrap()
+                .ef(76)
+                .use_index(true)
+                .fast_search();
+            let plan = scanner.explain_plan(false).await.unwrap();
+            assert!(plan.contains("ANNSubIndex: name=vec_idx"), "{plan}");
+            let batches: Vec<RecordBatch> = scanner
+                .try_into_stream()
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let ids: Vec<i32> = batches
+                .iter()
+                .flat_map(|b| {
+                    b.column_by_name("id")
+                        .unwrap()
+                        .as_primitive::<arrow_array::types::Int32Type>()
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            for forbidden in [0, 1, 2, 5, 6, 200, 201, 202, 300] {
+                assert!(
+                    !ids.contains(&forbidden),
+                    "metric={metric:?}: ineligible row id={forbidden} leaked into SSTable index: {ids:?}"
+                );
+            }
+            assert!(
+                ids.contains(&301),
+                "metric={metric:?}: finite row 301 missing"
+            );
+            if metric == DistanceType::Cosine {
+                assert!(
+                    ids.contains(&4),
+                    "Cosine must retain child-null row id=4 matching normalize_fsl/coverage_gaps"
+                );
+                assert!(!ids.contains(&3), "Cosine must exclude zero-norm row id=3");
+            } else {
+                assert!(
+                    !ids.contains(&4),
+                    "metric={metric:?} must exclude child-null row id=4"
+                );
+                assert!(
+                    ids.contains(&3),
+                    "metric={metric:?} must retain all-zero finite row id=3"
+                );
+            }
+
+            // 3. Persist the inferred `VectorIndexDetails` from `load_indices()` and run
+            // `index_scan_statistics` with `with_coverage_gaps(true)` to prove `missing_live_rows == Some(0)`
+            // (100% row-eligibility parity with `coverage_gaps::eligible_live_rows` across all 3 metrics).
+            let inferred = (*generation.load_indices().await.unwrap()).clone();
+            let read_version = generation.manifest.version;
+            let with_details = Dataset::commit(
+                crate::dataset::WriteDestination::Dataset(Arc::new(generation)),
+                crate::dataset::transaction::Operation::CreateIndex {
+                    new_indices: inferred.clone(),
+                    removed_indices: inferred,
+                },
+                Some(read_version),
+                None,
+                None,
+                Arc::new(Default::default()),
+                false,
+            )
+            .await
+            .unwrap();
+            let stats = with_details
+                .index_scan_statistics(
+                    "vec_idx",
+                    IndexScanStatisticsOptions::default()
+                        .with_segment_stats(true)
+                        .with_coverage_gaps(true),
+                )
+                .await
+                .unwrap();
+            let coverage = stats.coverage.expect("coverage must be populated");
+            assert_eq!(
+                coverage.missing_live_rows,
+                Some(0),
+                "metric={metric:?}: flushed SSTable HNSW coverage disagreed with coverage_gaps: {:?}",
+                coverage
+            );
+            assert_eq!(
+                stats.segments[0]
+                    .ivf
+                    .as_ref()
+                    .map(|ivf| ivf.indexed_vector_entries),
+                Some(66),
+                "metric={metric:?}: expected exactly 66 eligible vectors stored in flushed SSTable"
+            );
+        }
+    }
+
+    #[test]
+    fn test_insert_batches_prevalidation_atomicity_and_search_query_validation() {
+        let index = HnswMemIndex::with_capacity(
+            1,
+            "vector".to_string(),
+            DistanceType::Cosine,
+            mem_wal_hnsw_default(),
+            8,
+            4,
+        );
+
+        let good_vec = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            [Some([Some(1.0), Some(0.0)]), Some([Some(0.0), Some(1.0)])],
+            2,
+        );
+        let good_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "vector",
+            good_vec.data_type().clone(),
+            true,
+        )]));
+        let good_batch = StoredBatch::new(
+            RecordBatch::try_new(good_schema, vec![Arc::new(good_vec)]).unwrap(),
+            0,
+            0,
+        );
+
+        let wrong_dim_vec = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            [Some([Some(1.0), Some(0.0), Some(0.0)])],
+            3,
+        );
+        let wrong_dim_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "vector",
+            wrong_dim_vec.data_type().clone(),
+            true,
+        )]));
+        let wrong_dim_batch = StoredBatch::new(
+            RecordBatch::try_new(wrong_dim_schema, vec![Arc::new(wrong_dim_vec)]).unwrap(),
+            2,
+            1,
+        );
+
+        // Second batch fails validation -> batch 0 must NOT have mutated storage!
+        let err = index
+            .insert_batches(&[good_batch.clone(), wrong_dim_batch])
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }));
+        assert!(
+            index.state.get().is_none(),
+            "failed prevalidation must not initialize or partially populate HnswState"
+        );
+
+        // Insert good_batch cleanly, then test capacity-overflow batch pair atomicity.
+        index
+            .insert_batches(std::slice::from_ref(&good_batch))
+            .unwrap();
+        assert_eq!(index.state.get().unwrap().storage.committed_len(), 2);
+        assert_eq!(index.state.get().unwrap().graph.indexed_len(), 2);
+
+        let big_vec = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            (0..6).map(|i| Some([Some(1.0 + i as f32), Some(1.0)])),
+            2,
+        );
+        let big_batch_1 = StoredBatch::new(
+            RecordBatch::try_new(
+                good_batch.data.schema(),
+                vec![Arc::new(big_vec.slice(0, 4))],
+            )
+            .unwrap(),
+            2,
+            1,
+        );
+        let big_batch_2 = StoredBatch::new(
+            RecordBatch::try_new(
+                good_batch.data.schema(),
+                vec![Arc::new(big_vec.slice(2, 4))],
+            )
+            .unwrap(),
+            6,
+            2,
+        );
+        // Remaining row capacity is 6, but big_batch_1 (4) + big_batch_2 (4) = 8 > 6:
+        // neither batch may commit to storage.
+        assert!(index.insert_batches(&[big_batch_1, big_batch_2]).is_err());
+        assert_eq!(index.state.get().unwrap().storage.committed_len(), 2);
+        assert_eq!(index.state.get().unwrap().graph.indexed_len(), 2);
+
+        // Query validation on HnswMemIndex::search:
+        // 1. Outer null -> InvalidInput
+        let outer_null_q = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            [None::<[Option<f32>; 2]>],
+            2,
+        );
+        assert!(matches!(
+            index.search(&outer_null_q, 2, None, 10),
+            Err(Error::InvalidInput { .. })
+        ));
+        // 2. Child null -> InvalidInput
+        let child_null_q = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            [Some([Some(1.0), None])],
+            2,
+        );
+        assert!(matches!(
+            index.search(&child_null_q, 2, None, 10),
+            Err(Error::InvalidInput { .. })
+        ));
+        // 3. Non-finite (NaN / ±inf) and Cosine zero-norm -> Ok(empty)
+        for bad_q in [
+            [f32::NAN, 1.0],
+            [f32::INFINITY, 1.0],
+            [f32::NEG_INFINITY, 1.0],
+            [0.0, 0.0],
+        ] {
+            let q = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                [Some([Some(bad_q[0]), Some(bad_q[1])])],
+                2,
+            );
+            assert!(index.search(&q, 2, None, 10).unwrap().is_empty());
+        }
     }
 }

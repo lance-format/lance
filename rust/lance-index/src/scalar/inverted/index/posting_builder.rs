@@ -293,12 +293,13 @@ impl PostingListBuilder {
             .ok_or_else(|| Error::invalid_input("FTS merge scratch size overflow"))
     }
 
-    pub fn for_each_entry<E>(
+    fn for_each_entry_slice<E>(
         &self,
-        mut visit: impl FnMut(u32, u32, Option<Vec<u32>>) -> std::result::Result<(), E>,
+        mut visit: impl FnMut(u32, u32, Option<&[u32]>) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
         let block_size = self.block_size();
         let mut decoded_positions = Vec::new();
+        let mut frequencies = Vec::new();
 
         if let Some(full_blocks) = self
             .overflow
@@ -306,7 +307,7 @@ impl PostingListBuilder {
             .and_then(|overflow| overflow.full_blocks.as_deref())
         {
             let mut doc_ids = Vec::with_capacity(block_size);
-            let mut frequencies = Vec::with_capacity(block_size);
+            frequencies.reserve(block_size);
             for (block_index, block) in full_blocks.encoded_blocks.iter().enumerate() {
                 doc_ids.clear();
                 frequencies.clear();
@@ -326,7 +327,7 @@ impl PostingListBuilder {
                 {
                     let positions = self.with_positions.then(|| {
                         let end = offset + frequency as usize;
-                        let doc_positions = decoded_positions[offset..end].to_vec();
+                        let doc_positions = &decoded_positions[offset..end];
                         offset = end;
                         doc_positions
                     });
@@ -337,22 +338,20 @@ impl PostingListBuilder {
 
         decoded_positions.clear();
         if self.with_positions && self.tail_len > 0 {
-            let tail_frequencies = self
-                .tail_entries()
-                .map(|(_, frequency)| frequency)
-                .collect::<Vec<_>>();
+            frequencies.clear();
+            frequencies.extend(self.tail_entries().map(|(_, frequency)| frequency));
             self.overflow
                 .as_deref()
                 .expect("positions must exist for posting list")
                 .tail_positions
-                .decode_into(tail_frequencies.as_slice(), &mut decoded_positions)
+                .decode_into(frequencies.as_slice(), &mut decoded_positions)
                 .expect("tail position stream decoding should succeed");
         }
         let mut tail_offset = 0usize;
         for (doc_id, frequency) in self.tail_entries() {
             let positions = self.with_positions.then(|| {
                 let end = tail_offset + frequency as usize;
-                let doc_positions = decoded_positions[tail_offset..end].to_vec();
+                let doc_positions = &decoded_positions[tail_offset..end];
                 tail_offset = end;
                 doc_positions
             });
@@ -360,6 +359,15 @@ impl PostingListBuilder {
         }
 
         Ok(())
+    }
+
+    pub fn for_each_entry<E>(
+        &self,
+        mut visit: impl FnMut(u32, u32, Option<Vec<u32>>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        self.for_each_entry_slice(|doc_id, frequency, positions| {
+            visit(doc_id, frequency, positions.map(<[u32]>::to_vec))
+        })
     }
 
     pub fn add(&mut self, doc_id: u32, term_positions: PositionRecorder) {
@@ -864,14 +872,14 @@ impl PostingListBuilder {
 
     fn build_legacy_positions(&self) -> Result<ListArray> {
         let mut positions_builder = ListBuilder::new(LargeBinaryBuilder::new());
-        self.for_each_entry(|_doc_id, frequency, positions| {
+        self.for_each_entry_slice(|_doc_id, frequency, positions| {
             let positions = positions.ok_or_else(|| {
                 Error::index(format!(
                     "legacy position writer missing positions for frequency {}",
                     frequency
                 ))
             })?;
-            let compressed = super::super::encoding::compress_positions(positions.as_slice())?;
+            let compressed = super::super::encoding::compress_positions(positions)?;
             for block_idx in 0..compressed.len() {
                 positions_builder
                     .values()
@@ -1162,11 +1170,112 @@ pub(super) fn compute_block_score_and_impact_block(
     let mut block_max_score = f32::MIN;
     for (doc_id, freq) in doc_ids.zip(frequencies) {
         let doc_len = docs.num_tokens(doc_id);
-        let doc_norm = K1 * (1.0 - B + B * doc_len as f32 / avgdl);
+        let doc_norm = bm25_length_norm(doc_len as f32, avgdl);
         let freq_f32 = freq as f32;
         let score = freq_f32 / (freq_f32 + doc_norm);
         block_max_score = block_max_score.max(score);
         impact_block.push((doc_id, freq, doc_len));
     }
     block_max_score * idf_scale
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type ExpectedEntry = (u32, u32, Option<Vec<u32>>);
+
+    fn build_posting_list(
+        with_positions: bool,
+        num_docs: usize,
+    ) -> (PostingListBuilder, Vec<ExpectedEntry>) {
+        let mut builder = PostingListBuilder::new(with_positions);
+        let mut expected = Vec::with_capacity(num_docs);
+        for i in 0..num_docs {
+            let doc_id = i as u32 * 3 + 1;
+            let freq = (i % 4 + 1) as u32;
+            if with_positions {
+                let positions: Vec<u32> = (0..freq).map(|p| (i as u32) * 10 + p * 2).collect();
+                builder.add_slice(doc_id, freq, Some(&positions));
+                expected.push((doc_id, freq, Some(positions)));
+            } else {
+                builder.add_slice(doc_id, freq, None);
+                expected.push((doc_id, freq, None));
+            }
+        }
+        (builder, expected)
+    }
+
+    #[test]
+    fn test_for_each_entry_slice_matches_expected() {
+        let block_size = LEGACY_BLOCK_SIZE;
+        let doc_counts = [0, 5, block_size, 2 * block_size + 7];
+
+        for with_positions in [false, true] {
+            for &num_docs in &doc_counts {
+                let (builder, expected) = build_posting_list(with_positions, num_docs);
+
+                let mut sliced = Vec::new();
+                builder
+                    .for_each_entry_slice(|doc_id, freq, positions| {
+                        sliced.push((doc_id, freq, positions.map(<[u32]>::to_vec)));
+                        Ok::<(), ()>(())
+                    })
+                    .unwrap();
+
+                let mut owned = Vec::new();
+                builder
+                    .for_each_entry(|doc_id, freq, positions| {
+                        owned.push((doc_id, freq, positions));
+                        Ok::<(), ()>(())
+                    })
+                    .unwrap();
+
+                assert_eq!(
+                    sliced, expected,
+                    "slice mismatch for with_positions={with_positions}, num_docs={num_docs}"
+                );
+                assert_eq!(
+                    owned, expected,
+                    "owned mismatch for with_positions={with_positions}, num_docs={num_docs}"
+                );
+                assert_eq!(sliced.len(), num_docs);
+            }
+        }
+    }
+
+    #[test]
+    fn test_for_each_entry_slice_short_circuits_on_err() {
+        let block_size = LEGACY_BLOCK_SIZE;
+        let (builder, _) = build_posting_list(true, 2 * block_size + 7);
+
+        // Stop inside full blocks.
+        let mut visited = 0usize;
+        let err = builder
+            .for_each_entry_slice(|_, _, _| {
+                visited += 1;
+                if visited == 3 {
+                    return Err("stop-in-block");
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(err, "stop-in-block");
+        assert_eq!(visited, 3);
+
+        // Stop inside tail.
+        let stop_at = 2 * block_size + 2;
+        let mut visited = 0usize;
+        let err = builder
+            .for_each_entry_slice(|_, _, _| {
+                visited += 1;
+                if visited == stop_at {
+                    return Err("stop-in-tail");
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(err, "stop-in-tail");
+        assert_eq!(visited, stop_at);
+    }
 }

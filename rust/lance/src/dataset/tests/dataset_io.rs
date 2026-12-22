@@ -45,8 +45,9 @@ use arrow_array::{
     ArrayRef, BooleanArray, Decimal32Array, Decimal64Array, Decimal128Array, Int8Array,
     Int8DictionaryArray, Int32Array, Int64Array, RecordBatchIterator, StringArray, UInt8Array,
     UInt8DictionaryArray, UInt32Array,
+    builder::{MapBuilder, StringBuilder, StringDictionaryBuilder},
     cast::as_string_array,
-    types::{Float32Type, Int32Type},
+    types::{Float32Type, Int8Type, Int32Type},
 };
 use arrow_ord::sort::sort_to_indices;
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema, TimeUnit};
@@ -68,7 +69,7 @@ use prost::Message;
 
 use crate::index::DatasetIndexExt;
 use crate::index::vector::VectorIndexParams;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 use lance_io::object_store::{
@@ -82,11 +83,170 @@ use lance_table::io::manifest::read_manifest;
 use object_store::path::Path;
 use object_store::{
     CopyOptions, Error as OSError, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as OSResult,
+    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as OSResult,
 };
 use rand::{SeedableRng, rngs::StdRng};
 use roaring::RoaringBitmap;
 use rstest::rstest;
+
+#[tokio::test]
+async fn store_scoped_file_metadata_is_reused_without_aliasing() {
+    use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+
+    let uri = "shared-memory://metadata-cache-primary/table";
+    let bases = [
+        BasePath::new(
+            1,
+            "shared-memory://metadata-cache-a/table".into(),
+            None,
+            true,
+        ),
+        BasePath::new(
+            2,
+            "shared-memory://metadata-cache-b/table".into(),
+            None,
+            true,
+        ),
+    ];
+    let session = Arc::new(Session::default());
+    let batch =
+        |values: &[i32]| arrow_array::record_batch!(("id", Int32, values.to_vec())).unwrap();
+    let initial = batch(&[10]);
+    let schema = initial.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(initial)], schema),
+        uri,
+        Some(WriteParams {
+            session: Some(session.clone()),
+            initial_bases: Some(bases.to_vec()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    for (base, values) in bases.iter().zip([&[20, 21][..], &[30][..]]) {
+        let dataset_handle = Arc::new(dataset);
+        let mut tx = InsertBuilder::new(dataset_handle.clone())
+            .with_params(&WriteParams {
+                mode: WriteMode::Append,
+                target_bases: Some(vec![base.id]),
+                ..Default::default()
+            })
+            .execute_uncommitted(vec![batch(values)])
+            .await
+            .unwrap();
+        let Operation::Append { fragments } = &mut tx.operation else {
+            panic!("expected an append");
+        };
+        let file = &mut fragments[0].files[0];
+        assert_eq!(file.base_id, Some(base.id));
+        let (store, path) = ObjectStore::from_uri_and_params(
+            session.store_registry(),
+            &base.path,
+            &ObjectStoreParams::default(),
+        )
+        .await
+        .unwrap();
+        let directory = path.join("data");
+        store
+            .inner
+            .copy(
+                &directory.clone().join(file.path.as_str()),
+                &directory.join("shared.lance"),
+            )
+            .await
+            .unwrap();
+        file.path = "shared.lance".into();
+        dataset = CommitBuilder::new(dataset_handle)
+            .execute(tx)
+            .await
+            .unwrap();
+    }
+
+    let mut reader = DatasetBuilder::from_uri(uri).with_session(session.clone());
+    for base in &bases {
+        reader = reader.with_base_store_params(&base.path, ObjectStoreParams::default());
+    }
+    let dataset = reader.load().await.unwrap();
+    let fragments = dataset.get_fragments();
+    let read = async |index: usize, expected: &[i32]| {
+        let batch = dataset
+            .scan()
+            .with_fragments(vec![fragments[index].metadata().clone()])
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(
+            batch["id"].as_primitive::<Int32Type>().values().as_ref(),
+            expected,
+        );
+    };
+    read(1, &[20, 21]).await;
+    read(2, &[30]).await;
+
+    for (index, expected_rows) in [(1, 2), (2, 1)] {
+        let fragment = &fragments[index];
+        let data_file = &fragment.metadata().files[0];
+        let (store, path) = dataset.resolve_data_file_location(data_file).await.unwrap();
+        let config = SchedulerConfig::max_bandwidth(&store);
+        let scheduler = ScanScheduler::new(store, config);
+        let file = scheduler
+            .open_file(&path, &data_file.file_size_bytes)
+            .await
+            .unwrap();
+        let metadata = fragment.get_file_metadata(&file).await.unwrap();
+        let cached = fragment.get_file_metadata(&file).await.unwrap();
+        assert_eq!(metadata.num_rows, expected_rows);
+        assert!(Arc::ptr_eq(&metadata, &cached));
+    }
+
+    // The spill reader uses a different projection path from ordinary scans.
+    // Give its two files the same relative key and different physical layouts.
+    let table = dataset.table_view().to_table();
+    for (base, expected_ids) in bases.iter().zip([100..102, 300..301]) {
+        let ids = lance_table::rowids::RowIdSequence::from(expected_ids.clone());
+        let created =
+            lance_table::format::RowDatasetVersionSequence::from_uniform_row_count(ids.len(), 1);
+        let lineage =
+            crate::dataset::rowids::place_carried_row_lineage(&dataset, 0, &ids, &created)
+                .await
+                .unwrap();
+        let mut fragment = Fragment::new(u64::from(base.id));
+        fragment.physical_rows = Some(ids.len() as usize);
+        lineage.apply(&mut fragment);
+        let [file] = fragment.files.as_mut_slice() else {
+            panic!("expected one spilled lineage file");
+        };
+        let (primary, original) = dataset.resolve_data_file_location(file).await.unwrap();
+        let (store, root) = ObjectStore::from_uri_and_params(
+            session.store_registry(),
+            &base.path,
+            &ObjectStoreParams::default(),
+        )
+        .await
+        .unwrap();
+        let data = primary
+            .inner
+            .get(&original)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        file.path = "shared-lineage.lance".into();
+        file.base_id = Some(base.id);
+        store
+            .inner
+            .put(&root.join("data").join(file.path.as_str()), data.into())
+            .await
+            .unwrap();
+
+        let actual = lance_table_runtime::rowids::read_spilled_row_ids(&table, &fragment)
+            .await
+            .unwrap();
+        assert!(actual.iter().eq(expected_ids));
+    }
+}
 
 pub(super) fn file_object_store_uri(path: &std::path::Path) -> String {
     let path = path.to_str().unwrap().replace('\\', "/");
@@ -1831,6 +1991,7 @@ async fn test_write_manifest(
         "stable" | "next"
     ));
     assert_eq!(manifest.reader_feature_flags, 0);
+    assert_eq!(manifest.table_uuid, None);
     assert_eq!(manifest.writer_feature_flags, 0);
 
     // Create one with deletions
@@ -2187,24 +2348,38 @@ async fn same_fragment_mixed_v2_files_validate_and_scan() {
     assert_eq!(actual, expected);
 }
 
+#[rstest]
+#[case::unknown_flags(false, None, feature_flags::FLAG_UNKNOWN)]
+#[case::different_table_uuid(true, Some(uuid::Uuid::new_v4()), feature_flags::FLAG_TABLE_UUID)]
+#[case::current_without_uuid(false, Some(uuid::Uuid::new_v4()), feature_flags::FLAG_TABLE_UUID)]
+#[case::target_without_uuid(true, None, 0)]
 #[tokio::test]
-async fn test_restore_rejects_unknown_target_flags() {
+async fn test_restore_target_manifest(
+    #[case] enable_table_uuid: bool,
+    #[case] target_uuid: Option<uuid::Uuid>,
+    #[case] target_flags: u64,
+) {
     let test_uri = TempStrDir::default();
     let data = gen_batch()
         .col("i", array::step::<Int32Type>())
         .into_reader_rows(RowCount::from(1), BatchCount::from(1));
-    let dataset = Dataset::write(data, &test_uri, None).await.unwrap();
+    let params = WriteParams {
+        enable_table_uuid,
+        ..Default::default()
+    };
+    let dataset = Dataset::write(data, &test_uri, Some(params)).await.unwrap();
 
     let write_config = ManifestBuildConfig::default().with_auto_set_feature_flags(false);
-    let mut unknown_manifest = dataset.manifest.as_ref().clone();
-    unknown_manifest.version = 2;
-    unknown_manifest.reader_feature_flags |= feature_flags::FLAG_UNKNOWN;
-    unknown_manifest.writer_feature_flags |= feature_flags::FLAG_UNKNOWN;
+    let mut target = dataset.manifest.as_ref().clone();
+    target.version = 2;
+    target.table_uuid = target_uuid;
+    target.writer_feature_flags = target_flags;
+    target.reader_feature_flags = target_flags & feature_flags::FLAG_UNKNOWN;
     write_manifest_file(
         dataset.table_state.object_store.as_ref(),
         dataset.table_state.commit_handler.as_ref(),
         &dataset.table_state.base,
-        &mut unknown_manifest,
+        &mut target,
         None,
         &write_config,
         dataset.table_state.manifest_location.naming_scheme,
@@ -2232,7 +2407,7 @@ async fn test_restore_rejects_unknown_target_flags() {
     .await
     .unwrap();
 
-    let error = Dataset::commit(
+    let result = Dataset::commit(
         &test_uri,
         Operation::Restore { version: 2 },
         Some(3),
@@ -2241,10 +2416,18 @@ async fn test_restore_rejects_unknown_target_flags() {
         Default::default(),
         false,
     )
-    .await
-    .unwrap_err();
+    .await;
 
-    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+    if target_flags == feature_flags::FLAG_UNKNOWN {
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+    } else if target_uuid.is_some() {
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains("table_uuid"), "{error}");
+    } else {
+        assert_eq!(result.unwrap().uuid(), Some(dataset.uuid().unwrap()));
+    }
 }
 
 #[tokio::test]
@@ -2644,6 +2827,18 @@ async fn test_deep_clone(
         ))),
         ..Default::default()
     };
+    let preview = branch
+        .explain_deep_clone(cloned_uri, "tag", Some(store_params.clone()))
+        .await
+        .unwrap();
+    assert_eq!(preview.version, original_version);
+    assert_eq!(preview.branch.as_deref(), Some("branch"));
+    assert!(!preview.may_retain_external_blobs);
+    assert!(
+        !clone_dir.exists(),
+        "preview must not create the destination"
+    );
+
     // Perform deep clone
     let cloned_dataset = branch
         .deep_clone(cloned_uri, "tag", Some(store_params.clone()))
@@ -2681,6 +2876,19 @@ async fn test_deep_clone(
     let src_del = count_files(store, &branch_root, "_deletions").await;
     let dst_del = count_files(store, &dst_root, "_deletions").await;
     assert_eq!(src_del, dst_del);
+    let mut copied_bytes = 0;
+    for prefix in ["data", "_indices", "_deletions"] {
+        let root = dst_root.clone().join(prefix);
+        let mut files = store.read_dir_all(&root, None);
+        while let Some(meta) = files.next().await.transpose().unwrap() {
+            copied_bytes += meta.size;
+        }
+    }
+    assert_eq!(
+        preview.copy_operations,
+        (dst_data + dst_idx + dst_del) as u64
+    );
+    assert_eq!(preview.source_bytes, copied_bytes);
 
     // Validate index exists in cloned dataset
     let cloned_indices = cloned_dataset.load_indices().await.unwrap();
@@ -2747,8 +2955,9 @@ async fn test_deep_clone(
     }
 }
 
+#[rstest]
 #[tokio::test]
-async fn test_deep_clone_copies_blob_v2_sidecars() {
+async fn test_deep_clone_copies_blob_v2_sidecars(#[values(false, true)] managed_blobs: bool) {
     let test_dir = TempStdDir::default();
     let source_dir = test_dir.join("blob_source");
     let clone_dir = test_dir.join("blob_clone");
@@ -2760,10 +2969,16 @@ async fn test_deep_clone_copies_blob_v2_sidecars() {
             .with_inline_size_threshold(4)
             .with_dedicated_size_threshold(NonZeroUsize::new(12).unwrap()),
     );
-    let schema = Arc::new(ArrowSchema::new(vec![
-        ArrowField::new("id", DataType::Int32, false),
-        blob_field,
-    ]));
+    let schema = Arc::new(
+        ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            blob_field,
+        ])
+        .with_metadata(HashMap::from([(
+            "lance.blob.managed".to_string(),
+            managed_blobs.to_string(),
+        )])),
+    );
     let mut blobs = BlobArrayBuilder::new(2);
     for value in expected_blobs {
         blobs.push_bytes(value).unwrap();
@@ -2807,12 +3022,32 @@ async fn test_deep_clone_copies_blob_v2_sidecars() {
     )
     .await;
 
+    let preview = source
+        .explain_deep_clone(clone_dir.to_str().unwrap(), source.version().version, None)
+        .await
+        .unwrap();
+    assert!(preview.may_retain_external_blobs);
+    assert!(!clone_dir.exists());
     let cloned = Arc::new(
         source
             .deep_clone(clone_dir.to_str().unwrap(), source.version().version, None)
             .await
             .unwrap(),
     );
+    // Managed Blob v2 tables use _blobs; the opt-out path uses
+    // sidecars under data. Neither should be omitted from the estimate.
+    let mut copied_files = 0;
+    let mut copied_bytes = 0;
+    for prefix in ["data", "_indices", "_blobs"] {
+        let root = cloned.table_state.base.clone().join(prefix);
+        let mut files = cloned.table_state.object_store.read_dir_all(&root, None);
+        while let Some(meta) = files.next().await.transpose().unwrap() {
+            copied_files += 1;
+            copied_bytes += meta.size;
+        }
+    }
+    assert_eq!(preview.copy_operations, copied_files);
+    assert_eq!(preview.source_bytes, copied_bytes);
     let cloned_indices = cloned.load_indices().await.unwrap();
     assert_eq!(cloned_indices.len(), 1);
     assert_eq!(cloned_indices[0].name, "id_idx");
@@ -4690,6 +4925,98 @@ async fn write_splits_files_before_dictionary_outgrows_key_type(
         concat_utf8(&actual).as_ref(),
         concat_utf8(&batches).as_ref()
     );
+    dataset.validate().await.unwrap();
+}
+
+/// The same split for a dictionary under a Map, which the encoder merges per page
+/// like any other dictionary. Map columns need file version 2.2.
+#[rstest]
+#[tokio::test]
+async fn write_splits_files_before_map_dictionary_outgrows_key_type(
+    #[values(false, true)] is_compaction: bool,
+) {
+    let batches = [0, 28, 128]
+        .into_iter()
+        .map(|start| {
+            let mut builder = MapBuilder::new(
+                None,
+                StringBuilder::new(),
+                StringDictionaryBuilder::<Int8Type>::new(),
+            );
+            for i in (start..start + 100).cycle().take(1000) {
+                builder.keys().append_value("k");
+                builder.values().append_value(format!("v{i}"));
+                builder.append(true).unwrap();
+            }
+            RecordBatch::try_from_iter([("m", Arc::new(builder.finish()) as ArrayRef)]).unwrap()
+        })
+        .collect::<Vec<_>>();
+    let schema = batches[0].schema();
+    let params = || {
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        })
+    };
+    let reader = |batches: Vec<RecordBatch>| {
+        RecordBatchIterator::new(batches.into_iter().map(Ok), schema.clone())
+    };
+
+    let dataset = if is_compaction {
+        let mut dataset = Dataset::write(reader(vec![batches[0].clone()]), "memory://", params())
+            .await
+            .unwrap();
+        for batch in &batches[1..] {
+            dataset
+                .append(reader(vec![batch.clone()]), None)
+                .await
+                .unwrap();
+        }
+        let metrics = compact_files(&mut dataset, CompactionOptions::default(), None)
+            .await
+            .unwrap();
+        assert_eq!((metrics.fragments_removed, metrics.fragments_added), (3, 2));
+        dataset
+    } else {
+        Dataset::write(reader(batches.clone()), "memory://", params())
+            .await
+            .unwrap()
+    };
+    let rows_per_fragment = dataset
+        .get_fragments()
+        .iter()
+        .map(|fragment| fragment.metadata().physical_rows)
+        .collect::<Vec<_>>();
+    assert_eq!(rows_per_fragment, [Some(2000), Some(1000)]);
+
+    // The files' dictionaries cannot share one Int8 array, so compare the values as strings.
+    let map_values = |batch: &RecordBatch| {
+        arrow_cast::cast(batch["m"].as_map().values(), &DataType::Utf8).unwrap()
+    };
+    let actual = dataset
+        .scan()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let dictionary_type = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+    assert!(
+        actual
+            .iter()
+            .all(|batch| batch["m"].as_map().values().data_type() == &dictionary_type)
+    );
+    let actual = actual.iter().map(map_values).collect::<Vec<_>>();
+    let expected = batches.iter().map(map_values).collect::<Vec<_>>();
+    let concat = |arrays: &[ArrayRef]| {
+        let arrays = arrays
+            .iter()
+            .map(|array| array.as_ref())
+            .collect::<Vec<_>>();
+        arrow_select::concat::concat(&arrays).unwrap()
+    };
+    assert_eq!(concat(&actual).as_ref(), concat(&expected).as_ref());
     dataset.validate().await.unwrap();
 }
 

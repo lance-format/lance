@@ -76,6 +76,184 @@ fn bulk_and_and_classic_publish_identical_query_order_score_bits(
     assert_eq!(classic_score, bulk_score);
 }
 
+#[rstest]
+#[case::small(LEGACY_BLOCK_SIZE)]
+#[case::large(MAX_POSTING_BLOCK_SIZE)]
+fn bulk_and_fused_narrow_window_preserves_bounds_and_score_bits(#[case] block_size: usize) {
+    let num_docs = (block_size * 3) as u32;
+    let docs = CostOnlyDocuments {
+        total_docs: num_docs as usize,
+        visible_cost_upper_bound: num_docs as usize,
+    };
+    let build = |mode| {
+        let postings = [0.75_f32, 0.103, 0.0019]
+            .into_iter()
+            .enumerate()
+            .map(|(term, weight)| {
+                let mut doc_ids = (term as u32..num_docs).collect::<Vec<_>>();
+                doc_ids.truncate(doc_ids.len() - term);
+                let freqs = doc_ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, doc)| {
+                        if i < block_size {
+                            1
+                        } else {
+                            1 + (doc + term as u32) % 7
+                        }
+                    })
+                    .collect();
+                let len = doc_ids.len();
+                PostingIterator::with_query_weight(
+                    format!("t{term}"),
+                    term as u32,
+                    term as u32,
+                    weight,
+                    generate_impact_posting_list_with_freqs_and_block_size(
+                        doc_ids,
+                        freqs,
+                        vec![1; len],
+                        block_size,
+                    ),
+                    docs.len(),
+                )
+            });
+        Wand::new(Operator::And, postings, &docs, UnitScorer).with_bulk_and_mode(mode)
+    };
+
+    // Staggered block ends let a high floor skip up to the lead boundary.
+    // At the lower floor the next follower block can still compete.
+    for (target, floor, is_competitive, wide_skips) in [
+        (2, 100.0, false, 1),
+        (2, 1.0, false, 0),
+        (block_size as u32 + 1, 1.0, true, 0),
+    ] {
+        let mut classic = build(BulkAndMode::Off);
+        classic.score_first_and_enabled = false;
+        classic.threshold = floor;
+        classic.and_move_to_next_block(u64::from(target));
+
+        let mut bulk = build(BulkAndMode::On);
+        bulk.threshold = floor;
+        let prepared = bulk.prepare_bulk_narrow_window(target);
+        assert_eq!(prepared.is_some(), is_competitive);
+        assert_eq!(bulk.and_window_stats.windows_wide, wide_skips);
+        if let Some((end, followers)) = prepared {
+            let classic_followers = classic.lead[1..]
+                .iter()
+                .map(|posting| f64::from(posting.block_max_score(&classic.scorer)))
+                .sum::<f64>();
+            assert_eq!(Some(end), classic.up_to);
+            assert_eq!(followers.to_bits(), classic_followers.to_bits());
+        }
+        assert_eq!(bulk.up_to, classic.up_to);
+        assert_eq!(
+            bulk.and_max_score.to_bits(),
+            classic.and_max_score.to_bits()
+        );
+        assert!(
+            bulk.lead
+                .iter()
+                .zip(&classic.lead)
+                .all(|(bulk, classic)| { bulk.block_idx == classic.block_idx })
+        );
+    }
+}
+
+#[rstest]
+#[case::all_below_floor(&[], 2)]
+#[case::alternating_windows(&[1, 3, 5], 3)]
+#[case::adjacent_competitive_windows(&[1, 2, 5], 2)]
+fn bulk_and_fused_narrow_window_skips_low_bounds_and_resumes(
+    #[case] competitive_blocks: &[usize],
+    #[case] limit: usize,
+    #[values(LEGACY_BLOCK_SIZE, MAX_POSTING_BLOCK_SIZE)] block_size: usize,
+) {
+    let num_docs = 5 * block_size + 3;
+    let docs = CostOnlyDocuments {
+        total_docs: num_docs,
+        visible_cost_upper_bound: num_docs,
+    };
+    let floor = 10.0_f32;
+    // Ordinary docs score seven. Each competitive block has one hit,
+    // including the partial tail when there are competitive blocks.
+    let competitive = competitive_blocks
+        .iter()
+        .zip([2_u32, 4, 8])
+        .map(|(&block, freq)| (block * block_size + 2, freq))
+        .collect::<Vec<_>>();
+    let run = |mode| {
+        let postings = [1.0, 2.0, 4.0]
+            .into_iter()
+            .enumerate()
+            .map(|(term, weight)| {
+                let mut freqs = vec![1; num_docs];
+                for &(doc, freq) in &competitive {
+                    freqs[doc] = freq + term as u32;
+                }
+                PostingIterator::with_query_weight(
+                    format!("t{term}"),
+                    term as u32,
+                    term as u32,
+                    weight,
+                    generate_impact_posting_list_with_freqs_and_block_size(
+                        (0..num_docs as u32).collect(),
+                        freqs,
+                        vec![1; num_docs],
+                        block_size,
+                    ),
+                    docs.len(),
+                )
+            });
+        let shared = Arc::new(AtomicU32::new(floor.to_bits()));
+        let mut wand = Wand::new(Operator::And, postings, &docs, UnitScorer)
+            .with_bulk_and_mode(mode)
+            .with_shared_threshold(shared.clone());
+        let mut hits = wand
+            .search(
+                &FtsSearchParams::default().with_limit(Some(limit)),
+                &NoOpMetricsCollector,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|mut hit| {
+                hit.freqs.sort_unstable();
+                (hit.document, hit.doc_length, hit.freqs)
+            })
+            .collect::<Vec<_>>();
+        hits.sort_unstable_by_key(|hit| hit.0);
+        if mode == BulkAndMode::On {
+            assert!(wand.bulk_and_searches > 0);
+            assert_eq!(wand.and_window_stats.windows_skipped, 6 - competitive.len());
+            assert!(wand.and_window_stats.windows_sliced >= competitive.len());
+            assert!(wand.and_window_stats.candidates_returned >= competitive.len());
+            if competitive.is_empty() {
+                assert_eq!(wand.and_window_stats.candidates_returned, 0);
+            }
+        }
+        (hits, shared.load(Ordering::Relaxed))
+    };
+
+    let bulk = run(BulkAndMode::On);
+    assert_eq!(bulk, run(BulkAndMode::Off));
+    let (hits, shared_floor) = bulk;
+    let winners = &competitive[competitive.len().saturating_sub(limit)..];
+    if let Some(&(_, kth_freq)) = winners.first() {
+        assert_eq!(hits.len(), winners.len());
+        for ((doc, length, freqs), &(expected_doc, freq)) in hits.iter().zip(winners) {
+            assert_eq!(*doc, expected_doc as u64);
+            assert_eq!(*length, 1);
+            assert_eq!(freqs.as_slice(), &[(0, freq), (1, freq + 1), (2, freq + 2)]);
+        }
+        let kth_freq = kth_freq as f32;
+        let kth_score = kth_freq + 2.0 * (kth_freq + 1.0) + 4.0 * (kth_freq + 2.0);
+        assert_eq!(shared_floor, kth_score.to_bits());
+    } else {
+        assert!(hits.is_empty());
+        assert_eq!(shared_floor, floor.to_bits());
+    }
+}
+
 /// The bulk conjunction path must return exactly the classic loop's
 /// results — same docs, freqs, and doc lengths — for both plain AND and
 /// phrase queries, across multi-block lists with heap/threshold pruning

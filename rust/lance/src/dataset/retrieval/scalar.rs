@@ -8,18 +8,22 @@ use datafusion_expr::Expr;
 use lance_index::{
     metrics::NoOpMetricsCollector,
     prefilter::PreFilter,
+    scalar::BuiltinIndexType,
     scalar::expression::{ScalarIndexExpr, ScalarIndexLoader, create_filter_plan},
 };
-use lance_select::{MaskDomain, RowAddrMask};
-use lance_table::format::Fragment;
+use lance_select::{IndexExprResult, MaskDomain, RowAddrMask, RowAddrTreeMap};
+use lance_table::format::{Fragment, index_details_are_row_addrs};
 use roaring::RoaringBitmap;
 use uuid::Uuid;
 
 use crate::index::DatasetIndexExt;
 use crate::index::prefilter::DatasetPreFilter;
+use crate::index::scalar::{IndexDetails, fetch_index_details};
 use crate::index::visibility::IndexVisibility;
-use crate::io::exec::scalar_index::{ScalarIndexExec, ScopedScalarIndexLoader};
-use crate::{Dataset, Result};
+use crate::io::exec::scalar_index::{
+    ScalarIndexExec, ScopedScalarIndexLoader, finalize_to_row_addrs,
+};
+use crate::{Dataset, Error, Result};
 
 /// Proof that a scalar mask exactly evaluates a predicate within the requested
 /// fragment and segment scope.
@@ -113,14 +117,280 @@ pub async fn evaluate_scoped_exact_scalar_filter(
         MaskDomain::RowAddress => result,
         MaskDomain::RowId => dataset.row_id_result_to_row_addrs(result).await?,
     };
-    let filter = Box::pin(async move { Ok(Arc::new(result.drop_nulls().lower)) });
+    Ok(ExactScalarEval::Exact {
+        mask: restrict_scalar_mask(dataset, scope, result.drop_nulls().lower).await?,
+        domain: MaskDomain::RowAddress,
+    })
+}
+
+/// Evaluate a resolved predicate over assigned segments of one logical scalar index.
+///
+/// The returned pair contains full-predicate bounds and the fragments for which
+/// evaluation coverage was established. Initially only single-key B-tree is
+/// supported.
+/// Keep `scope_fragments` as explicit caller context: it is not included in the
+/// native result or its serialized evaluation-coverage column.
+///
+/// Within the pinned requested scope, `lower` contains guaranteed live matches
+/// and `upper` contains every possible live match. Successful evaluation uses
+/// the existing complete-predicate, contributor-coverage and overlay checks,
+/// then finalizes both endpoints to live physical row addresses. Native
+/// non-exact bounds are retained. Exactness alone is not a coverage proof.
+///
+/// In this initial profile, coverage is either the complete requested scope or
+/// empty. If planning cannot prove safe evaluation (including uncovered
+/// fragments, omitted overlapping contributors or stale overlays), no postings
+/// are evaluated: the result is an empty lower bound, a compact full-fragment
+/// upper bound over the requested scope, and empty evaluation coverage. Those
+/// upper candidates require the full original predicate to be evaluated; they
+/// are not final rows. Interpret full-fragment markers only within the pinned
+/// snapshot's physical row bounds.
+///
+/// `index_name` is required and is the only eligible logical index. UUIDs in
+/// `assigned_segments` must be unique compatible committed segments of that
+/// name in the opened snapshot; an older segment build version is allowed.
+/// All requested fragment IDs must exist. Validation precedes empty shortcuts
+/// and execution-set construction, and does not mutate caller-owned inputs.
+///
+/// An empty scope returns an exact empty interval and empty coverage after
+/// validation. A nonempty scope with no assigned segments or an ignored selected
+/// name returns unknown bounds and empty coverage. Other indices never supply a
+/// fallback. Unsupported predicate shapes also return unknown bounds.
+///
+/// # Errors
+///
+/// Empty/unknown names, duplicate/foreign/uncommitted UUIDs and unknown fragment
+/// IDs are invalid input, even for an empty scope. Unsupported families/formats,
+/// metadata corruption, I/O and unexpected execution failures remain errors.
+///
+/// This is a local snapshot-bound primitive. The caller owns global assignment
+/// completeness, worker ownership, result merging and residual evaluation.
+/// Existing exact-only retrieval APIs retain their original contract.
+/// Only assigned segments contribute to search. This does not promise that
+/// metadata discovery is limited to them: native validation may inspect other
+/// segments' metadata. Legacy segments without embedded details can require
+/// object-store existence probes.
+///
+/// # Example
+///
+/// ```
+/// # use std::sync::Arc;
+/// # use datafusion_expr::{col, lit};
+/// # use lance::{Dataset, Result};
+/// use lance::dataset::retrieval::evaluate_assigned_scalar_filter;
+/// use lance::index::DatasetIndexExt;
+/// use lance_select::result::IndexExprResultWireFormat;
+///
+/// # async fn evaluate(dataset: Arc<Dataset>) -> Result<()> {
+/// let segments = dataset.load_indices_by_name("value_idx").await?;
+/// let assigned = segments.iter().map(|segment| segment.uuid).collect::<Vec<_>>();
+/// let scope = dataset.fragment_bitmap().as_ref().clone();
+/// let (bounds, coverage) = evaluate_assigned_scalar_filter(
+///     &dataset, "value_idx", &col("value").eq(lit(1i32)), &scope, &assigned, &[],
+/// ).await?;
+/// if bounds.is_exact() && coverage == scope {
+///     let _batch = bounds.serialize(&coverage, IndexExprResultWireFormat::TwoMask)?;
+///     // Retain the requested scope and snapshot context alongside this batch.
+/// } else {
+///     // Preserve both bounds and arrange full-predicate residual evaluation.
+/// }
+/// # Ok(())
+/// # }
+/// ```
+pub async fn evaluate_assigned_scalar_filter(
+    dataset: &Arc<Dataset>,
+    index_name: &str,
+    expr: &Expr,
+    scope_fragments: &RoaringBitmap,
+    assigned_segments: &[Uuid],
+    ignored_scalar_index_names: &[String],
+) -> Result<(IndexExprResult, RoaringBitmap)> {
+    if index_name.is_empty() {
+        return Err(Error::invalid_input("index_name must be nonempty"));
+    }
+    // Preserve duplicate detection before constructing the execution UUID set.
+    let mut sorted = assigned_segments.to_vec();
+    sorted.sort_unstable();
+    if let Some(pair) = sorted.windows(2).find(|pair| pair[0] == pair[1]) {
+        return Err(Error::invalid_input(format!(
+            "assigned_segments contains duplicate UUID {}",
+            pair[0]
+        )));
+    }
+
+    let selected = assigned_segments.iter().copied().collect::<HashSet<_>>();
+    let indices = dataset.load_indices().await?;
+    let named = indices
+        .iter()
+        .filter(|index| index.name == index_name)
+        .collect::<Vec<_>>();
+    let first = named.first().ok_or_else(|| {
+        Error::invalid_input(format!(
+            "Index '{index_name}' is not committed in dataset version {}",
+            dataset.version().version
+        ))
+    })?;
+    let field_id = first.keyed_field().ok_or_else(|| {
+        Error::not_supported(format!(
+            "Index '{index_name}' must have exactly one keyed scalar field"
+        ))
+    })?;
+    let field = dataset.schema().field_by_id(field_id).ok_or_else(|| {
+        Error::internal(format!(
+            "Index '{index_name}' references missing field ID {field_id}"
+        ))
+    })?;
+    let column = dataset
+        .schema()
+        .field_ancestry_by_id(field_id)
+        .map(|ancestors| {
+            lance_core::datatypes::format_field_path(
+                &ancestors
+                    .iter()
+                    .map(|field| field.name.as_str())
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .unwrap_or_else(|| field.name.clone());
+    let mut assigned_address_domain = None;
+    let committed = named.iter().map(|index| index.uuid).collect::<HashSet<_>>();
+    for index in &named {
+        if index.keyed_field() != Some(field_id) {
+            return Err(Error::invalid_input(format!(
+                "Index '{index_name}' segment {} has incompatible keyed fields",
+                index.uuid
+            )));
+        }
+        let details = IndexDetails(fetch_index_details(dataset, &column, index).await?);
+        if details.is_vector() {
+            return Err(Error::invalid_input(format!(
+                "Index '{index_name}' is not a scalar index"
+            )));
+        }
+        let plugin = details.get_plugin()?;
+        if !plugin
+            .name()
+            .eq_ignore_ascii_case(BuiltinIndexType::BTree.as_str())
+        {
+            return Err(Error::not_supported(format!(
+                "Index '{index_name}' uses {}; assigned scalar evaluation currently supports only B-tree",
+                plugin.name()
+            )));
+        }
+        if index.index_version < 0 || index.index_version as u32 > plugin.version() {
+            return Err(Error::not_supported(format!(
+                "Index '{index_name}' segment {} has unsupported format version {}",
+                index.uuid, index.index_version
+            )));
+        }
+        if selected.contains(&index.uuid) {
+            let address_domain =
+                index_details_are_row_addrs(details.0.as_ref(), index.index_version);
+            if assigned_address_domain.is_some_and(|previous| previous != address_domain) {
+                return Err(Error::invalid_input(format!(
+                    "assigned_segments for index '{index_name}' mixes row-ID and row-address segments"
+                )));
+            }
+            assigned_address_domain = Some(address_domain);
+        }
+    }
+    for uuid in assigned_segments {
+        if !committed.contains(uuid) {
+            return Err(Error::invalid_input(format!(
+                "assigned_segments UUID {uuid} is not committed under index '{index_name}' in dataset version {}",
+                dataset.version().version
+            )));
+        }
+    }
+    let unknown_fragments = scope_fragments - dataset.fragment_bitmap().as_ref();
+    if let Some(fragment) = unknown_fragments.min() {
+        return Err(Error::invalid_input(format!(
+            "scope_fragments contains unknown fragment ID {fragment}"
+        )));
+    }
+
+    if scope_fragments.is_empty() {
+        return Ok((
+            IndexExprResult::exact(RowAddrMask::allow_nothing()),
+            RoaringBitmap::new(),
+        ));
+    }
+    let unknown_result = || {
+        let mut upper = RowAddrTreeMap::new();
+        for fragment in scope_fragments.iter() {
+            upper.insert_fragment(fragment);
+        }
+        (
+            IndexExprResult::at_most(RowAddrMask::from_allowed(upper)),
+            RoaringBitmap::new(),
+        )
+    };
+    if assigned_segments.is_empty()
+        || ignored_scalar_index_names
+            .iter()
+            .any(|name| name == index_name)
+    {
+        return Ok(unknown_result());
+    }
+
+    let mut ignored = ignored_scalar_index_names
+        .iter()
+        .cloned()
+        .collect::<HashSet<_>>();
+    ignored.extend(
+        indices
+            .iter()
+            .filter(|index| index.name != index_name)
+            .map(|index| index.name.clone()),
+    );
+    let ignored = ignored.into_iter().collect::<Vec<_>>();
+    let Ok((index_expr, scope)) = plan_exact_scalar_filter(
+        dataset,
+        expr,
+        Some(scope_fragments),
+        &ignored,
+        Some(&selected),
+    )
+    .await?
+    else {
+        return Ok(unknown_result());
+    };
+    // The existing planner proves complete-predicate, contributor coverage and
+    // overlay freshness. Do not equate native bound exactness with those proofs.
+    let loader = ScopedScalarIndexLoader::for_expr(
+        &index_expr,
+        dataset,
+        Some(scope_fragments),
+        Some(&selected),
+    );
+    let result = index_expr
+        .evaluate_nullable(&loader, &NoOpMetricsCollector)
+        .await?;
+    let result = finalize_to_row_addrs(dataset, result.drop_nulls()).await?;
+    let result = result
+        .try_map(|mask| {
+            let scope = scope.clone();
+            async move {
+                let mask = restrict_scalar_mask(dataset, scope, mask).await?;
+                Ok::<_, Error>(Arc::unwrap_or_clone(mask))
+            }
+        })
+        .await?;
+    Ok((result, scope))
+}
+
+// Reuse the exact helper's physical-scope and deletion finalization for each
+// endpoint. IndexExprResult::try_map runs this only once for an exact interval.
+async fn restrict_scalar_mask(
+    dataset: &Arc<Dataset>,
+    scope: RoaringBitmap,
+    mask: RowAddrMask,
+) -> Result<Arc<RowAddrMask>> {
+    let filter = Box::pin(async move { Ok(Arc::new(mask)) });
     let prefilter =
         DatasetPreFilter::new_restricted_to_fragments(dataset.clone(), scope, Some(filter), true);
     prefilter.wait_for_ready().await?;
-    Ok(ExactScalarEval::Exact {
-        mask: prefilter.mask(),
-        domain: MaskDomain::RowAddress,
-    })
+    Ok(prefilter.mask())
 }
 
 async fn plan_exact_scalar_filter(
@@ -147,7 +417,7 @@ async fn plan_exact_scalar_filter(
     }
 
     let info = dataset
-        .scalar_index_info_for_filter(expr, None, &ignored, true)
+        .scalar_index_info_for_filter(expr, None, None, &ignored, true)
         .await?;
     let plan = create_filter_plan(expr.clone(), &info, true)?;
     if !plan.is_exact_index_search() {

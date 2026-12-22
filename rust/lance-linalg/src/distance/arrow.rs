@@ -3,6 +3,8 @@
 
 //! Shared validation, support table, and dtype dispatch for Arrow vectors.
 
+use std::borrow::Cow;
+
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float16Type, Float32Type, Float64Type, Int8Type, UInt8Type};
 use arrow_array::{Array, ArrowPrimitiveType, FixedSizeListArray, Float32Array, ListArray};
@@ -12,8 +14,8 @@ use num_traits::AsPrimitive;
 
 use super::{
     Cosine, DistanceType, Dot, L2, Normalize, cosine_distance_batch_into,
-    cosine_multivec::MultivecCosine, dot_distance_batch_into, hamming, l2_distance_batch_into,
-    norm_l2,
+    cosine_multivec::MultivecCosine, dot_distance_batch_into, hamming, int8,
+    l2_distance_batch_into, norm_l2,
 };
 use crate::Result;
 
@@ -154,6 +156,28 @@ impl Operation<'_> {
             _ => Err(self.error("UInt8 values require Hamming distance")),
         }
     }
+
+    fn int8(self, query: &[i8], values: &[i8], dim: usize) -> Result<Vec<f32>> {
+        match self {
+            Self::Batch(metric) => {
+                let mut distances = vec![0.0; values.len() / dim];
+                match metric {
+                    DistanceType::L2 => {
+                        int8::l2_distance_batch_into(query, values, dim, &mut distances)
+                    }
+                    DistanceType::Cosine => {
+                        int8::cosine_distance_batch_into(query, values, dim, &mut distances)
+                    }
+                    DistanceType::Dot => {
+                        int8::dot_distance_batch_into(query, values, dim, &mut distances)
+                    }
+                    _ => return Err(self.error("Hamming requires UInt8 values")),
+                }
+                Ok(distances)
+            }
+            _ => Err(self.error("unsupported vector element type Int8")),
+        }
+    }
 }
 
 /// Validate before the only Arrow dtype dispatch used by distances and norms.
@@ -210,15 +234,31 @@ pub(super) fn dispatch(
         DataType::Float32 if int8_query => numeric_int8_query(operation, query, vectors, dim),
         DataType::Float32 => numeric::<Float32Type>(operation, query, vectors, dim),
         DataType::Float64 => numeric::<Float64Type>(operation, query, vectors, dim),
-        DataType::Int8 | DataType::Int16 | DataType::Int32 => {
-            numeric_int8_query(operation, query, vectors, dim)
+        DataType::Int8 => {
+            let query = query
+                .ok_or_else(|| operation.error("Int8 values require a query"))?
+                .as_primitive::<Int8Type>()
+                .values();
+            operation.int8(query, &vector_values::<Int8Type>(vectors), dim)
         }
+        DataType::Int16 | DataType::Int32 => numeric_int8_query(operation, query, vectors, dim),
         DataType::UInt8 => operation.binary(
             query.map_or(&[], |q| q.as_primitive::<UInt8Type>().values().as_ref()),
-            vectors.values().as_primitive::<UInt8Type>().values(),
+            &vector_values::<UInt8Type>(vectors),
             dim,
         ),
         _ => Err(operation.error(format!("unsupported vector element type {dtype}"))),
+    }
+}
+
+// Kernels only see a slice. Match the legacy Int8 conversion by treating
+// null components as zero, regardless of the bytes under the null bitmap.
+fn vector_values<T: ArrowPrimitiveType>(vectors: &FixedSizeListArray) -> Cow<'_, [T::Native]> {
+    let values = vectors.values().as_primitive::<T>();
+    if values.null_count() == 0 {
+        Cow::Borrowed(values.values())
+    } else {
+        Cow::Owned(values.iter().map(Option::unwrap_or_default).collect())
     }
 }
 
@@ -247,7 +287,7 @@ where
 {
     operation.numeric(
         query.map_or(&[], |q| q.as_primitive::<T>().values().as_ref()),
-        vectors.values().as_primitive::<T>().values(),
+        &vector_values::<T>(vectors),
         dim,
     )
 }

@@ -5,7 +5,7 @@
 
 use super::expiry::VersionExpiry;
 use super::inspection::{
-    ManifestBudget, is_removed_detached_version, needs_full_index_metadata, read_listed_manifest,
+    ManifestBudget, is_removed_detached_version, is_tagged_frag_reuse_index, read_listed_manifest,
 };
 use super::locations::remove_prefix;
 use super::{CleanupAction, CleanupInspection, CleanupOperation, CleanupTask, DeleteExecution};
@@ -176,13 +176,19 @@ impl<'a> CleanupTask<'a> {
                         // this cleanup has no reason to inspect the fork version.
                         let inspect_lineage =
                             expiring_source || self.tags.is_tagged(Some(branch), location.version);
-                        self.process_branch_referenced_manifests(
-                            &branch_location.path,
-                            location,
-                            *root_version_number,
-                            inspect_lineage,
-                            &inspection,
-                        )
+                        let branch_path = &branch_location.path;
+                        let inspection = &inspection;
+                        async move {
+                            self.process_branch_referenced_manifests(
+                                branch_path,
+                                location,
+                                *root_version_number,
+                                inspect_lineage,
+                                inspection,
+                            )
+                            .await
+                            .map(|_| ())
+                        }
                     },
                 )
                 .await?;
@@ -264,16 +270,16 @@ impl<'a> CleanupTask<'a> {
         referenced_version: u64,
         inspect_lineage: bool,
         inspection: &Mutex<CleanupInspection>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let (location, manifest_and_indexes) = read_listed_manifest(
             &self.dataset.table_state.object_store,
             location,
             branch_root,
             inspect_lineage,
-            None,
+            Some(self.manifest_budget.as_ref()),
         )
         .await;
-        let (manifest, indexes, _) = match manifest_and_indexes {
+        let (manifest, indexes, permit) = match manifest_and_indexes {
             Ok(manifest_and_indexes) => manifest_and_indexes,
             Err(error)
                 if !matches!(self.action, CleanupAction::DistributedScan)
@@ -284,10 +290,11 @@ impl<'a> CleanupTask<'a> {
                     manifest_path = %location.path,
                     "Skipping branch detached manifest removed after it was listed"
                 );
-                return Ok(());
+                return Ok(false);
             }
             Err(error) => return Err(error),
         };
+        let _permit = permit;
         let manifest = Arc::new(manifest);
         // Even an untagged branch can register a new base inside the parent's
         // _blobs directory after the fork, independently of source expiry.
@@ -318,7 +325,7 @@ impl<'a> CleanupTask<'a> {
         let mut branch_parent_map_ids: Vec<String> = Vec::new();
         let mut fri_unresolvable = false;
         for entry in indexes.iter() {
-            if needs_full_index_metadata(&entry.summary) {
+            if is_tagged_frag_reuse_index(&entry.summary) {
                 let index = entry.metadata.as_ref().ok_or_else(|| {
                     Error::internal(format!(
                         "selective index read did not decode fragment reuse entry {}",
@@ -430,12 +437,19 @@ impl<'a> CleanupTask<'a> {
                 .insert(map_id);
             is_referenced = true;
         }
-        if inspect_lineage && is_referenced {
+        let marked_referenced = inspect_lineage && is_referenced;
+        if marked_referenced {
             inspection
                 .branch_referenced_versions
                 .insert(referenced_version);
         }
 
-        Ok(())
+        // Release decoded manifest memory before returning its budget permit.
+        drop(inspection);
+        drop(snapshot);
+        drop(manifest);
+        drop(_permit);
+
+        Ok(marked_referenced)
     }
 }

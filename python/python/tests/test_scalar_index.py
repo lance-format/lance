@@ -2,16 +2,22 @@
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
 import collections.abc
+import gc
 import json
 import os
+import pickle
 import random
 import re
 import shutil
 import string
 import subprocess
 import sys
+import textwrap
 import uuid
+import weakref
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -33,11 +39,14 @@ from lance._dataset.scanner import (
     _scanner_from_snapshot,
     _snapshot_scanner_builder,
 )
+from lance.bitmap import Bitmap
 from lance.file import LanceFileReader
-from lance.indices import IndexConfig
+from lance.indices import IndexConfig, ScalarIndexEvaluation
+from lance.optimize import Compaction, CompactionTask
 from lance.query import (
     BooleanQuery,
     BoostQuery,
+    CheckedIndexedBm25,
     CombinedFieldsQuery,
     DocumentGranularity,
     FullTextOperator,
@@ -127,6 +136,956 @@ def _commit_segmented_btree_index(dataset, column, index_name):
         for fragment in dataset.get_fragments()
     ]
     return dataset.commit_existing_index_segments(index_name, column, segments)
+
+
+@pytest.fixture(params=[False, True], ids=["physical", "stable"])
+def assigned_scalar_dataset(tmp_path, request):
+    ds = lance.write_dataset(
+        pa.table({"id": range(12), "value": [None, 0, 1, 2] * 3, "payload": range(12)}),
+        tmp_path,
+        max_rows_per_file=4,
+        enable_stable_row_ids=request.param,
+    )
+    ds = _commit_segmented_btree_index(ds, "value", "value_idx")
+    description = next(d for d in ds.describe_indices() if d.name == "value_idx")
+    assert len(ds.get_fragments()) == len(description.segments) == 3
+    assert set().union(*(set(s.fragment_ids) for s in description.segments)) == set(
+        ds.fragment_ids()
+    )
+    return ds
+
+
+def _assigned_scalar(ds, sql="value >= 1", **overrides):
+    args = dict(
+        index_name="value_idx",
+        expected_snapshot_identity=ds.snapshot_identity,
+        scope_fragments=ds.fragment_ids(),
+    )
+    if "assigned_segments" not in overrides:
+        segments = next(
+            d for d in ds.describe_indices() if d.name == "value_idx"
+        ).segments
+        args["assigned_segments"] = [s.uuid for s in segments]
+    args.update(overrides)
+    return ds.evaluate_assigned_scalar_filter(sql, **args)
+
+
+def _assigned_addresses(result, size=3):
+    chunks = list(result.iter_row_addresses(batch_size=size))
+    assert all(
+        c.type == pa.uint64() and c.null_count == 0 and 0 < len(c) <= size
+        for c in chunks
+    )
+    addresses = [a for chunk in chunks for a in chunk.to_pylist()]
+    assert addresses == sorted(set(addresses))
+    return addresses
+
+
+def _assigned_oracle(ds, sql, scope=None, indexed=False):
+    scope = ds.fragment_ids() if scope is None else scope
+    return sorted(
+        address
+        for fragment in ds.get_fragments()
+        if fragment.fragment_id in scope
+        for batch in fragment.to_batches(
+            columns=[], filter=sql, use_scalar_index=indexed, with_row_address=True
+        )
+        for address in batch["_rowaddr"].to_pylist()
+    )
+
+
+@contextmanager
+def _assigned_hidden_payloads(root, temporary):
+    def restore(source, hidden):
+        if source.exists() or source.is_symlink():
+            raise FileExistsError(f"refusing to overwrite restored payload {source}")
+        shutil.move(hidden, source)
+
+    with ExitStack() as cleanup:
+
+        def hide(segment):
+            source = root / segment
+            hidden = temporary / (segment + "-hidden")
+            if hidden.exists() or hidden.is_symlink():
+                raise FileExistsError(hidden)
+            shutil.move(source, hidden)
+            cleanup.callback(restore, source, hidden)
+            assert not source.exists() and hidden.is_dir()
+
+        yield hide
+
+
+@pytest.mark.parametrize("error", [RuntimeError, AssertionError])
+def test_assigned_scalar_payload_restoration(tmp_path, error):
+    root = tmp_path / "_indices"
+    for segment in ("a", "b"):
+        (root / segment).mkdir(parents=True)
+        (root / segment / "marker").write_text(segment)
+    with pytest.raises(error, match="injected cleanup failure"):
+        with _assigned_hidden_payloads(root, tmp_path) as hide:
+            hide("a")
+            hide("b")
+            raise error("injected cleanup failure")
+    for segment in ("a", "b"):
+        assert (root / segment / "marker").read_text() == segment
+        assert not (tmp_path / (segment + "-hidden")).exists()
+
+
+@pytest.mark.parametrize(
+    "sql,expected",
+    [
+        ("value = 1", [2, 6, 10]),
+        ("value <> 1", [1, 3, 5, 7, 9, 11]),
+        ("value > 1", [3, 7, 11]),
+        ("value >= 1", [2, 3, 6, 7, 10, 11]),
+        ("value < 1", [1, 5, 9]),
+        ("value <= 1", [1, 2, 5, 6, 9, 10]),
+        ("value BETWEEN 0 AND 1", [1, 2, 5, 6, 9, 10]),
+        ("value IN (0, 2)", [1, 3, 5, 7, 9, 11]),
+        ("value NOT IN (0, 2)", [2, 6, 10]),
+        ("value IS NULL", [0, 4, 8]),
+        ("value IS NOT NULL", [1, 2, 3, 5, 6, 7, 9, 10, 11]),
+        ("NOT (value = 1)", [1, 3, 5, 7, 9, 11]),
+        ("value >= 0 AND value < 2", [1, 2, 5, 6, 9, 10]),
+        ("value = 0 OR value = 2", [1, 3, 5, 7, 9, 11]),
+        ("value = 99", []),
+    ],
+)
+def test_assigned_scalar_predicates(assigned_scalar_dataset, sql, expected):
+    ds = assigned_scalar_dataset
+    result = _assigned_scalar(ds, sql)
+    assert isinstance(result, ScalarIndexEvaluation)
+    assert result.bounds_are_exact and not result.requires_residual
+    assert result.evaluated_fragments == result.scope_fragments == ds.fragment_ids()
+    addresses = _assigned_addresses(result)
+    assert (
+        addresses
+        == _assigned_oracle(ds, sql)
+        == _assigned_oracle(ds, sql, indexed=True)
+    )
+    rows = ds.take_row_addrs(addresses, columns=["id"], missing_row_policy="error")
+    assert rows["id"].to_pylist() == expected
+
+
+@pytest.mark.parametrize(
+    "kind,values,sql,expected",
+    [
+        (pa.int32(), [None, -(2**31), 0, 2**31 - 1], "value >= 0", [2, 3]),
+        (pa.int64(), [None, -(2**63), 0, 2**63 - 1], "value >= 0", [2, 3]),
+        (pa.uint32(), [None, 0, 2**31, 2**32 - 1], "value > 0", [2, 3]),
+        (
+            pa.uint64(),
+            [None, 0, 2**63, 2**64 - 1],
+            "value >= 9223372036854775808",
+            [2, 3],
+        ),
+        (pa.string(), [None, "", "a", "z"], "value >= 'a'", [2, 3]),
+        (pa.bool_(), [None, False, True, True], "value = true", [2, 3]),
+        (pa.float32(), [None, -0.0, 0.0, 2.5], "value = 0", [1, 2]),
+        (pa.float64(), [None, -0.0, 0.0, 2.5], "value = 0", [1, 2]),
+    ],
+)
+def test_assigned_scalar_types(tmp_path, kind, values, sql, expected):
+    ds = lance.write_dataset(
+        pa.table({"id": range(4), "value": pa.array(values, type=kind)}), tmp_path
+    )
+    ds.create_scalar_index("value", "BTREE", name="value_idx")
+    result = _assigned_scalar(ds, sql)
+    assert not result.requires_residual
+    addresses = _assigned_addresses(result, 1)
+    assert (
+        addresses
+        == _assigned_oracle(ds, sql)
+        == _assigned_oracle(ds, sql, indexed=True)
+    )
+    assert (
+        ds.take_row_addrs(addresses, columns=["id"], missing_row_policy="error")[
+            "id"
+        ].to_pylist()
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "TRUE",
+        "FALSE",
+        "value IN (1, NULL)",
+        "value NOT IN (1, NULL)",
+        "value = NULL",
+        "value + 1 > 1",
+        "value >= 0 AND payload > 5",
+    ],
+)
+def test_assigned_scalar_native_refusal_and_residual(
+    assigned_scalar_dataset, sql, record_property
+):
+    ds = assigned_scalar_dataset
+    result = _assigned_scalar(ds, sql)
+    record_property(
+        "native_outcome",
+        json.dumps(
+            {
+                "sql": sql,
+                "exact": result.bounds_are_exact,
+                "requires_residual": result.requires_residual,
+                "evaluated": list(result.evaluated_fragments),
+            }
+        ),
+    )
+    # Native optimizer may safely simplify a predicate into an exact plan.
+    # Either outcome must retain full predicate semantics; never fake an empty answer.
+    if result.requires_residual:
+        assert not result.evaluated_fragments
+        assert result.to_arrow().num_rows == 2
+        with pytest.raises(ValueError, match="exact"):
+            result.iter_row_addresses()
+        addresses = _assigned_oracle(ds, sql)
+    else:
+        addresses = _assigned_addresses(result)
+    assert addresses == _assigned_oracle(ds, sql, indexed=True)
+
+
+@pytest.mark.parametrize(
+    "sql", ["FALSE AND random() > 0", "TRUE OR now() > TIMESTAMP '2000-01-01'"]
+)
+def test_assigned_scalar_determinism(assigned_scalar_dataset, sql):
+    with pytest.raises(NotImplementedError, match="deterministic"):
+        _assigned_scalar(assigned_scalar_dataset, sql)
+
+
+@pytest.mark.parametrize(
+    "sql", ["value IN ()", "unknown_column = 1", "value >", "value = 'not_an_integer'"]
+)
+def test_assigned_scalar_sql_errors(assigned_scalar_dataset, sql):
+    with pytest.raises((ValueError, OSError)):
+        _assigned_scalar(assigned_scalar_dataset, sql)
+
+
+@pytest.mark.parametrize(
+    "sql", ["value > (SELECT 1)", "value > $1", "sum(value) OVER () > 0"]
+)
+def test_assigned_scalar_non_row_forms(assigned_scalar_dataset, sql):
+    # Parser rejection may precede the expression visitor. Neither path may
+    # execute a non-row-level predicate or silently replace it with a literal.
+    with pytest.raises((ValueError, NotImplementedError, OSError)):
+        _assigned_scalar(assigned_scalar_dataset, sql)
+
+
+def test_assigned_scalar_layouts(assigned_scalar_dataset):
+    ds = assigned_scalar_dataset
+    segments = next(d for d in ds.describe_indices() if d.name == "value_idx").segments
+    scope = ds.fragment_ids()
+    reference = _assigned_oracle(ds, "value >= 1")
+    repeated_scope = list(scope) * 2
+    original_scope = repeated_scope.copy()
+    normalized = _assigned_scalar(ds, scope_fragments=repeated_scope)
+    assert normalized.scope_fragments == scope and repeated_scope == original_scope
+    repeated = _assigned_addresses(normalized)
+    assert sorted(set(reference + repeated)) == reference
+    assert len(reference + repeated) == 2 * len(reference)
+    for assignments in (
+        [segments],
+        [segments[::2], segments[1::2]],
+        [[s] for s in reversed(segments)],
+    ):
+        addresses = []
+        completed = Bitmap()
+        for group in assignments:
+            owned = Bitmap(f for s in group for f in s.fragment_ids)
+            assert owned.isdisjoint(completed)
+            result = _assigned_scalar(
+                ds,
+                scope_fragments=owned,
+                assigned_segments=[uuid.UUID(s.uuid) for s in group],
+            )
+            assert not result.requires_residual and result.evaluated_fragments == owned
+            addresses += _assigned_addresses(result)
+            completed |= owned
+        assert completed == scope and sorted(addresses) == reference
+    forward = _assigned_scalar(ds).to_arrow()
+    reversed_result = _assigned_scalar(
+        ds, assigned_segments=[s.uuid for s in reversed(segments)]
+    ).to_arrow()
+    # Assignment order is context, not a row ranking; native bound columns agree.
+    assert forward.replace_schema_metadata(None).equals(
+        reversed_result.replace_schema_metadata(None)
+    )
+
+
+def test_assigned_scalar_empty_and_metadata(assigned_scalar_dataset):
+    ds = assigned_scalar_dataset
+    caller_scope = ds.fragment_ids()
+    result = _assigned_scalar(ds, "value = 99", scope_fragments=caller_scope)
+    assert caller_scope == ds.fragment_ids()
+    caller_scope.clear()
+    assert result.scope_fragments == ds.fragment_ids()
+    batch = result.to_arrow()
+    assert batch.num_rows == 2
+    assert batch.schema.remove_metadata() == pa.schema(
+        [
+            pa.field("mask_domain", pa.uint8(), nullable=False),
+            pa.field("lower", pa.binary()),
+            pa.field("upper", pa.binary()),
+            pa.field("fragments_covered", pa.binary()),
+        ]
+    )
+    assert batch["mask_domain"].to_pylist() == [1, 1]
+    assert batch["upper"].null_count == 2
+    assert batch["lower"][0].as_py() is None and batch["lower"][1].as_py() is not None
+    assert batch["fragments_covered"][0].as_py() is not None
+    assert result.bounds_are_exact and not result.requires_residual
+    assert _assigned_addresses(result) == []
+    metadata = batch.schema.metadata
+    assert set(metadata) == {
+        b"lance.scalar." + key
+        for key in (
+            b"contract",
+            b"snapshot_identity",
+            b"dataset_version",
+            b"index_name",
+            b"filter",
+            b"assigned_segments",
+            b"scope_fragments",
+        )
+    }
+    assert metadata[b"lance.scalar.contract"] == b"assigned-scalar-bounds-v1"
+    assert (
+        metadata[b"lance.scalar.snapshot_identity"].decode()
+        == result.snapshot_identity
+        == ds.snapshot_identity
+    )
+    assert metadata[b"lance.scalar.dataset_version"] == str(ds.version).encode()
+    assert metadata[b"lance.scalar.index_name"] == b"value_idx"
+    assert metadata[b"lance.scalar.filter"] == b"value = 99"
+    assert metadata[b"lance.scalar.scope_fragments"].startswith(b"roaring-hex:")
+    assert (
+        bytes.fromhex(
+            metadata[b"lance.scalar.scope_fragments"].split(b":", 1)[1].decode()
+        )
+        == batch["fragments_covered"][0].as_py()
+    )
+    assert json.loads(metadata[b"lance.scalar.assigned_segments"]) == [
+        s.uuid for s in ds.describe_indices()[0].segments
+    ]
+    scope = result.scope_fragments
+    evaluated = result.evaluated_fragments
+    scope.clear()
+    evaluated.clear()
+    assert result.scope_fragments == result.evaluated_fragments == ds.fragment_ids()
+    unknown = _assigned_scalar(ds, assigned_segments=[])
+    assert unknown.requires_residual and not unknown.bounds_are_exact
+    assert (
+        not unknown.evaluated_fragments and unknown.to_arrow()["upper"].null_count < 2
+    )
+    empty = _assigned_scalar(ds, scope_fragments=[])
+    assert empty.bounds_are_exact and not empty.requires_residual
+    assert _assigned_addresses(empty) == []
+
+
+@pytest.mark.parametrize("empty_scope", [False, True])
+@pytest.mark.parametrize(
+    "bad", ["duplicate", "canonical_duplicate", "unknown", "foreign"]
+)
+def test_assigned_scalar_bad_assignments(assigned_scalar_dataset, bad, empty_scope):
+    ds = assigned_scalar_dataset
+    assigned = [s.uuid for s in ds.describe_indices()[0].segments]
+    if bad == "duplicate":
+        assigned += [assigned[0]]
+    elif bad == "canonical_duplicate":
+        assigned += [uuid.UUID(assigned[0])]
+    elif bad == "unknown":
+        assigned += [str(uuid.uuid4())]
+    else:
+        ds.create_scalar_index("payload", "BTREE", name="other_idx")
+        assigned += [
+            next(d for d in ds.describe_indices() if d.name == "other_idx")
+            .segments[0]
+            .uuid
+        ]
+    with pytest.raises(ValueError):
+        _assigned_scalar(
+            ds,
+            scope_fragments=[] if empty_scope else ds.fragment_ids(),
+            assigned_segments=assigned,
+        )
+
+
+@pytest.mark.parametrize(
+    "override,error",
+    [
+        ({"assigned_segments": "uuid"}, TypeError),
+        ({"assigned_segments": b"uuid"}, TypeError),
+        ({"assigned_segments": iter([])}, TypeError),
+        ({"assigned_segments": [1]}, TypeError),
+        ({"assigned_segments": ["broken"]}, ValueError),
+        ({"scope_fragments": [True]}, TypeError),
+        ({"scope_fragments": [-1]}, ValueError),
+        ({"scope_fragments": [2**32]}, ValueError),
+        ({"scope_fragments": [1.5]}, TypeError),
+        ({"scope_fragments": [99]}, ValueError),
+        ({"scope_fragments": iter([])}, TypeError),
+        ({"index_name": ""}, ValueError),
+        ({"index_name": "absent"}, ValueError),
+        ({"expected_snapshot_identity": "broken"}, ValueError),
+        ({"expected_snapshot_identity": "v1:" + "0" * 64}, ValueError),
+    ],
+)
+def test_assigned_scalar_arguments(assigned_scalar_dataset, override, error):
+    with pytest.raises(error):
+        _assigned_scalar(assigned_scalar_dataset, **override)
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [b"value = 1", 1, MatchQuery("a", "value"), pa.compute.field("value") == 1],
+)
+def test_assigned_scalar_filter_type(assigned_scalar_dataset, predicate):
+    with pytest.raises(TypeError):
+        _assigned_scalar(assigned_scalar_dataset, predicate)
+
+
+@pytest.mark.parametrize(
+    "size,error",
+    [
+        (True, TypeError),
+        (1.5, TypeError),
+        ("1", TypeError),
+        (0, ValueError),
+        (-1, OverflowError),
+        (2**100, OverflowError),
+    ],
+)
+def test_assigned_scalar_batch_size(assigned_scalar_dataset, size, error):
+    with pytest.raises(error):
+        _assigned_scalar(assigned_scalar_dataset).iter_row_addresses(batch_size=size)
+
+
+def test_assigned_scalar_batch_size_membership(assigned_scalar_dataset):
+    ds = assigned_scalar_dataset
+    result = _assigned_scalar(ds)
+    expected = _assigned_addresses(result, 1)
+    for chunks in (
+        result.iter_row_addresses(),
+        result.iter_row_addresses(batch_size=sys.maxsize),
+    ):
+        assert [a for chunk in chunks for a in chunk.to_pylist()] == expected
+    for fragment in (2**32 - 1, 2**32 - 2):
+        assert fragment not in ds.fragment_ids()
+        with pytest.raises(ValueError, match="unknown fragment ID"):
+            _assigned_scalar(ds, scope_fragments=[fragment])
+
+
+def test_assigned_scalar_custom_sequence(assigned_scalar_dataset):
+    ds = assigned_scalar_dataset
+    assigned = [s.uuid for s in ds.describe_indices()[0].segments][::-1]
+
+    class SentinelError(Exception):
+        pass
+
+    class FiniteSequence(collections.abc.Sequence):
+        def __init__(self, values, failure=None):
+            self.values = values
+            self.failure = failure
+            self.accesses = []
+
+        def __len__(self):
+            if self.failure == "len":
+                raise SentinelError("sentinel len")
+            return len(self.values)
+
+        def __getitem__(self, position):
+            if self.failure == "item":
+                raise SentinelError("sentinel item")
+            self.accesses.append(position)
+            return self.values[position]
+
+        def __iter__(self):
+            raise AssertionError("binding must use finite indexed access")
+
+    sequence = FiniteSequence(assigned)
+    scope = FiniteSequence(list(ds.fragment_ids()))
+    result = _assigned_scalar(ds, assigned_segments=sequence, scope_fragments=scope)
+    assert _assigned_addresses(result) == _assigned_oracle(ds, "value >= 1")
+    assert sequence.accesses == list(range(len(assigned)))
+    assert scope.accesses == list(range(len(scope)))
+    assert (
+        json.loads(result.to_arrow().schema.metadata[b"lance.scalar.assigned_segments"])
+        == assigned
+    )
+    with pytest.raises(ValueError, match="duplicate UUID"):
+        _assigned_scalar(
+            ds, assigned_segments=FiniteSequence(assigned + [uuid.UUID(assigned[0])])
+        )
+    for failure in ("len", "item"):
+        for keyword, values in (
+            ("assigned_segments", assigned),
+            ("scope_fragments", list(ds.fragment_ids())),
+        ):
+            with pytest.raises(SentinelError, match=f"^sentinel {failure}$"):
+                _assigned_scalar(ds, **{keyword: FiniteSequence(values, failure)})
+
+
+@pytest.mark.parametrize("family", ["BITMAP", "ZONEMAP"])
+def test_assigned_scalar_unadmitted_family(tmp_path, family):
+    ds = lance.write_dataset(pa.table({"value": [0, 1, None]}), tmp_path)
+    ds.create_scalar_index("value", family, name="value_idx")
+    with pytest.raises(NotImplementedError, match="B-tree"):
+        _assigned_scalar(ds)
+
+
+def test_assigned_scalar_all_null(tmp_path):
+    ds = lance.write_dataset(
+        pa.table({"value": pa.array([None] * 4, type=pa.int64())}), tmp_path
+    )
+    ds.create_scalar_index("value", "BTREE", name="value_idx")
+    for sql in ("value IS NULL", "value IS NOT NULL", "NOT (value = 1)"):
+        result = _assigned_scalar(ds, sql)
+        assert not result.requires_residual
+        assert _assigned_addresses(result) == _assigned_oracle(ds, sql)
+
+
+def test_assigned_scalar_missing_identity():
+    fixture = Path(__file__).resolve().parents[3] / "test_data/v0.5.9/no_fragments"
+    ds = lance.dataset(fixture)
+    assert ds.snapshot_identity is None
+    with pytest.raises(ValueError, match="no immutable snapshot identity"):
+        ds.evaluate_assigned_scalar_filter(
+            "TRUE",
+            index_name="value_idx",
+            expected_snapshot_identity="v1:" + "0" * 64,
+            scope_fragments=[],
+            assigned_segments=[],
+        )
+
+
+def test_assigned_scalar_snapshot_lifetime(assigned_scalar_dataset):
+    ds = lance.dataset(
+        assigned_scalar_dataset.uri, version=assigned_scalar_dataset.version
+    )
+    reference = weakref.ref(ds)
+    old_version = ds.version
+    pinned = lance.dataset(ds.uri, version=old_version)
+    result = _assigned_scalar(ds)
+    expected = _assigned_oracle(ds, "value >= 1")
+    first = result.iter_row_addresses(batch_size=1)
+    second = result.iter_row_addresses(batch_size=1)
+    assert next(first).equals(next(second))
+    ds.create_scalar_index("value", "BTREE", name="value_idx", replace=True)
+    ds.checkout_latest()
+    reopened = ds.checkout_version(old_version)
+    assert reopened.snapshot_identity == result.snapshot_identity
+    assert ds.snapshot_identity != result.snapshot_identity
+    with pytest.raises(ValueError, match="mismatch"):
+        _assigned_scalar(ds, expected_snapshot_identity=result.snapshot_identity)
+    old_ids = json.loads(
+        result.to_arrow().schema.metadata[b"lance.scalar.assigned_segments"]
+    )
+    with pytest.raises(ValueError):
+        _assigned_scalar(ds, assigned_segments=old_ids)
+    assert _assigned_addresses(_assigned_scalar(pinned)) == expected
+    batch = result.to_arrow()
+    for obj in (result, first):
+        with pytest.raises(TypeError, match="process-local"):
+            pickle.dumps(obj)
+    with pytest.raises(TypeError):
+        ScalarIndexEvaluation()
+    with pytest.raises(AttributeError):
+        result.snapshot_identity = "bad"
+    del ds, result, obj, reopened
+    gc.collect()
+    assert reference() is None
+    assert [a for chunk in first for a in chunk.to_pylist()] == expected[1:]
+    assert [a for chunk in second for a in chunk.to_pylist()] == expected[1:]
+    del pinned, first, second
+    gc.collect()
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, batch.schema) as writer:
+        writer.write_batch(batch)
+    assert (
+        pa.ipc.open_stream(sink.getvalue())
+        .read_next_batch()
+        .equals(batch, check_metadata=True)
+    )
+
+
+def test_assigned_scalar_updated_rows(assigned_scalar_dataset):
+    ds = assigned_scalar_dataset
+    ds.update({"value": "0"}, where="id = 2")
+    expected = _assigned_oracle(ds, "value >= 1")
+    result = _assigned_scalar(ds)
+    if result.requires_residual:
+        assert not result.evaluated_fragments
+        with pytest.raises(ValueError):
+            result.iter_row_addresses()
+        actual = expected  # Existing scoped residual reader, not index completion.
+    else:
+        actual = _assigned_addresses(result)
+    assert actual == _assigned_oracle(ds, "value >= 1", indexed=True)
+    rows = ds.take_row_addrs(actual, columns=["id"], missing_row_policy="error")
+    assert sorted(rows["id"].to_pylist()) == [3, 6, 7, 10, 11]
+
+
+def test_assigned_scalar_delete_and_tail(assigned_scalar_dataset):
+    ds = assigned_scalar_dataset
+    ds.delete("id = 2")
+    exact = _assigned_scalar(ds)
+    assert _assigned_addresses(exact) == _assigned_oracle(ds, "value >= 1")
+    ds = lance.write_dataset(
+        pa.table({"id": [12], "value": [2], "payload": [12]}), ds.uri, mode="append"
+    )
+    description = next(d for d in ds.describe_indices() if d.name == "value_idx")
+    indexed = Bitmap(f for s in description.segments for f in s.fragment_ids)
+    scope = ds.fragment_ids()
+    assert indexed < scope
+    mixed = _assigned_scalar(ds)
+    assert mixed.requires_residual and not mixed.evaluated_fragments
+    with pytest.raises(ValueError):
+        mixed.iter_row_addresses()
+    completed = _assigned_addresses(_assigned_scalar(ds, scope_fragments=indexed))
+    completed += _assigned_oracle(ds, "value >= 1", scope - indexed)
+    assert sorted(completed) == _assigned_oracle(ds, "value >= 1", indexed=True)
+
+
+@pytest.mark.parametrize("stable", [False, True])
+@pytest.mark.parametrize("fully_covered", [False, True])
+def test_assigned_scalar_compaction(tmp_path, stable, fully_covered, record_property):
+    ds = lance.write_dataset(
+        pa.table({"id": range(8), "value": [0, 1] * 4}),
+        tmp_path,
+        max_rows_per_file=4,
+        enable_stable_row_ids=stable,
+    )
+    if fully_covered:
+        ds.create_scalar_index("value", "BTREE", name="value_idx")
+    else:
+        ds = _commit_segmented_btree_index(ds, "value", "value_idx")
+    original = {
+        "fragments": list(ds.fragment_ids()),
+        "segments": [
+            {"uuid": s.uuid, "coverage": list(s.fragment_ids)}
+            for s in ds.describe_indices()[0].segments
+        ],
+    }
+    old_rows = ds.to_table(columns=[], with_row_address=True)["_rowaddr"]
+    ds.delete("id = 1")
+    options = dict(
+        target_rows_per_fragment=8,
+        defer_index_remap=True,
+        materialize_deletions=True,
+        num_threads=1,
+    )
+    # Match P3's explicit rewrite task. Automatic planning keeps differing
+    # index-coverage groups apart, which cannot create this contributor fixture.
+    plan = Compaction.plan(ds, options)
+    assert plan.tasks
+    task_json = json.loads(plan.tasks[0].json())
+    task_json["task"]["fragments"] = [f.metadata.to_json() for f in ds.get_fragments()]
+    task = CompactionTask.from_json(json.dumps(task_json))
+    assert task.kind == "rewrite_fragments"
+    assert [f.id for f in task.fragments] == original["fragments"]
+    Compaction.commit(ds, [task.execute(ds)], options)
+    scope = ds.fragment_ids()
+    assert len(scope) == 1
+    mapped = ds.remap_row_addrs(old_rows)
+    assert mapped is not None
+    assert {a >> 32 for a in mapped.to_pylist() if a is not None} == set(scope)
+    description = next(d for d in ds.describe_indices() if d.name == "value_idx")
+    record_property(
+        "compaction_topology",
+        json.dumps(
+            {
+                "stable": stable,
+                "fully_covered": fully_covered,
+                "original": original,
+                "destination": list(scope),
+                "remapped": mapped.to_pylist(),
+                "segments": [
+                    {"uuid": s.uuid, "coverage": list(s.fragment_ids)}
+                    for s in description.segments
+                ],
+            }
+        ),
+    )
+    if fully_covered:
+        assert any(scope <= s.fragment_ids for s in description.segments)
+        result = _assigned_scalar(ds, "value = 1")
+        assert not result.requires_residual
+        addresses = _assigned_addresses(result)
+        assert addresses == _assigned_oracle(ds, "value = 1")
+        rows = ds.take_row_addrs(
+            addresses, columns=["id", "_rowid"], missing_row_policy="error"
+        )
+        assert sorted(rows["id"].to_pylist()) == [3, 5, 7]
+        if stable:
+            assert rows["_rowid"].to_pylist() != addresses
+    else:
+        assert len(description.segments) >= 2
+        assert all(scope.isdisjoint(s.fragment_ids) for s in description.segments)
+        assignments = [
+            [description.segments[0].uuid],
+            [s.uuid for s in description.segments],
+        ]
+        for assigned in assignments:
+            result = _assigned_scalar(ds, "value = 1", assigned_segments=assigned)
+            assert result.requires_residual and not result.evaluated_fragments
+            with pytest.raises(ValueError):
+                result.iter_row_addresses()
+        assert len(_assigned_oracle(ds, "value = 1")) == 3
+        root = Path(ds.uri) / "_indices"
+        with _assigned_hidden_payloads(root, tmp_path) as hide:
+            for segment in description.segments:
+                hide(segment.uuid)
+            fresh = lance.dataset(
+                ds.uri,
+                version=ds.version,
+                session=lance.Session(index_cache_size_bytes=0),
+            )
+            refused = _assigned_scalar(
+                fresh,
+                "value = 1",
+                scope_fragments=scope,
+                assigned_segments=[s.uuid for s in description.segments],
+            )
+            assert refused.requires_residual and not refused.evaluated_fragments
+        assert all((root / s.uuid).is_dir() for s in description.segments)
+
+
+def test_assigned_scalar_concurrent(assigned_scalar_dataset):
+    ds = assigned_scalar_dataset
+    result = _assigned_scalar(ds)
+    expected = _assigned_addresses(result)
+
+    def consume(i):
+        local = _assigned_scalar(ds) if i % 2 else result
+        return _assigned_addresses(local, 1)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(consume, range(4))) == [expected] * 4
+
+
+def test_assigned_scalar_payload_isolation(
+    assigned_scalar_dataset, tmp_path, record_property
+):
+    source = assigned_scalar_dataset
+    description = next(d for d in source.describe_indices() if d.name == "value_idx")
+    selected, *unassigned = description.segments
+    assert description.details is not None and selected.fragment_ids
+    assert all(s.fragment_ids.isdisjoint(selected.fragment_ids) for s in unassigned)
+    root = Path(source.uri) / "_indices"
+    assert all((root / s.uuid).is_dir() for s in description.segments)
+    expected = _assigned_oracle(source, "value >= 1", selected.fragment_ids)
+    with _assigned_hidden_payloads(root, tmp_path) as hide:
+        for segment in unassigned:
+            hide(segment.uuid)
+        worker = lance.dataset(
+            source.uri,
+            version=source.version,
+            session=lance.Session(index_cache_size_bytes=0),
+        )
+        args = dict(
+            scope_fragments=selected.fragment_ids, assigned_segments=[selected.uuid]
+        )
+        result = _assigned_scalar(worker, **args)
+        assert not result.requires_residual and _assigned_addresses(result) == expected
+        hide(selected.uuid)
+        for scope in ([], selected.fragment_ids):
+            with pytest.raises(ValueError, match="not committed"):
+                _assigned_scalar(
+                    worker,
+                    scope_fragments=scope,
+                    assigned_segments=[selected.uuid, str(uuid.uuid4())],
+                )
+        missing = lance.dataset(
+            source.uri,
+            version=source.version,
+            session=lance.Session(index_cache_size_bytes=0),
+        )
+        with pytest.raises(OSError, match=selected.uuid) as missing_error:
+            _assigned_scalar(missing, **args)
+    assert all((root / s.uuid).is_dir() for s in description.segments)
+    record_property(
+        "payload_isolation",
+        json.dumps(
+            {
+                "selected": selected.uuid,
+                "unassigned": [s.uuid for s in unassigned],
+                "index_cache_size_bytes": 0,
+                "negative_error": str(missing_error.value),
+                "restored": True,
+            }
+        ),
+    )
+
+
+def test_assigned_scalar_independent_workers(assigned_scalar_dataset):
+    ds = assigned_scalar_dataset
+    description = ds.describe_indices()[0]
+    fragments = list(ds.fragment_ids())
+    script = textwrap.dedent("""
+        import json, sys
+        import lance
+        uri, version, identity, scope, assigned = sys.argv[1:]
+        ds = lance.dataset(uri, version=int(version))
+        assert ds.snapshot_identity == identity
+        result = ds.evaluate_assigned_scalar_filter(
+            "value >= 1", index_name="value_idx", expected_snapshot_identity=identity,
+            scope_fragments=json.loads(scope), assigned_segments=json.loads(assigned),
+        )
+        assert not result.requires_residual
+        assert set(result.evaluated_fragments) == set(json.loads(scope))
+        addresses = [a for chunk in result.iter_row_addresses(batch_size=2)
+                     for a in chunk.to_pylist()]
+        sys.stdout.write(json.dumps(addresses))
+    """)
+    actual = []
+    for owned in (fragments[::2], fragments[1::2]):
+        assigned = [
+            s.uuid for s in description.segments if not s.fragment_ids.isdisjoint(owned)
+        ]
+        child = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                script,
+                str(ds.uri),
+                str(ds.version),
+                ds.snapshot_identity,
+                json.dumps(owned),
+                json.dumps(assigned),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert child.returncode == 0, child.stdout + child.stderr
+        actual += json.loads(child.stdout)
+    assert sorted(actual) == _assigned_oracle(ds, "value >= 1")
+
+
+@pytest.mark.parametrize("deny", [False, True], ids=["success", "selected-error"])
+def test_assigned_scalar_releases_gil(tmp_path, deny, record_property):
+    script = textwrap.dedent("""
+        import json, re, sys, threading
+        from pathlib import Path, PureWindowsPath
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import lance
+        import pyarrow as pa
+
+        root = Path(sys.argv[1])
+        deny = sys.argv[2] == "True"
+        local = lance.write_dataset(pa.table({"value": [0, 1, None]}), root)
+        local.create_scalar_index("value", "BTREE", name="value_idx")
+        segments = [s.uuid for s in local.describe_indices()[0].segments]
+        scope = list(local.fragment_ids())
+        def object_key(path, base):
+            return "/bucket/ds/" + path.relative_to(base).as_posix()
+        winroot = PureWindowsPath("C:/fixture")
+        nested = winroot / "_indices" / "id" / "data.lance"
+        assert object_key(nested, winroot) == "/bucket/ds/_indices/id/data.lance"
+        files = {object_key(path, root): path.read_bytes()
+                 for path in root.rglob("*") if path.is_file()}
+        active = threading.Event()
+        served = []
+        class Storage(BaseHTTPRequestHandler):
+            def do_GET(self):
+                path = self.path.partition("?")[0]
+                if active.is_set():
+                    served.append(path)
+                if active.is_set() and deny and "/_indices/" in path:
+                    self.send_error(403, "GIL_PROGRESS")
+                    return
+                data = files.get(path)
+                if data is None:
+                    self.send_error(404)
+                    return
+                size = len(data)
+                start, end = 0, size - 1
+                header = self.headers.get("Range")
+                if header:
+                    match = re.fullmatch("bytes=([0-9]*)-([0-9]*)", header)
+                    if not match or not any(match.groups()):
+                        self.send_error(416)
+                        return
+                    first, last = match.groups()
+                    if first:
+                        start = int(first)
+                        end = min(int(last), size - 1) if last else size - 1
+                    else:
+                        start = max(size - int(last), 0)
+                    if start > end:
+                        self.send_error(416)
+                        return
+                part = data[start:end+1]
+                self.send_response(206 if header else 200)
+                self.send_header("Content-Length", str(len(part)))
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("ETag", '"fixture"')
+                self.send_header("Last-Modified", self.date_time_string(0))
+                if header:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(part)
+            do_HEAD = do_GET
+            def log_message(self, *args):
+                pass
+        server = HTTPServer(("127.0.0.1", 0), Storage)
+        responder = threading.Thread(target=server.serve_forever, daemon=True)
+        responder.start()
+        error = None
+        try:
+            remote = lance.LanceDataset(
+                "s3://bucket/ds", version=local.version,
+                serialized_manifest=local._ds.serialized_manifest(),
+                session=lance.Session(index_cache_size_bytes=0),
+                storage_options={"aws_access_key_id": "test",
+                    "aws_secret_access_key": "test", "aws_region": "us-east-1",
+                    "allow_http": "true", "client_max_retries": "0",
+                    "aws_endpoint": f"http://127.0.0.1:{server.server_port}"},
+            )
+            identity = remote.snapshot_identity
+            active.set()
+            try:
+                result = remote.evaluate_assigned_scalar_filter(
+                    "value >= 1", index_name="value_idx",
+                    expected_snapshot_identity=identity,
+                    scope_fragments=scope, assigned_segments=segments,
+                )
+            except OSError as exc:
+                error = str(exc)
+                assert deny and "403" in error
+                assert any(segment in error for segment in segments)
+            finally:
+                active.clear()
+            assert bool(error) == deny
+            if not deny:
+                assert not result.requires_residual
+                assert sum(len(c) for c in result.iter_row_addresses()) == 1
+            assert served and any("/_indices/" in path for path in served)
+        finally:
+            active.clear()
+            server.shutdown()
+            server.server_close()
+            responder.join()
+        assert not responder.is_alive() and server.socket.fileno() == -1
+        sys.stdout.write(json.dumps({"requests": served, "error": error,
+                                    "responder_alive": responder.is_alive(),
+                                    "server_fd": server.socket.fileno()}))
+    """)
+    child = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path), str(deny)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert child.returncode == 0, child.stdout + child.stderr
+    evidence = json.loads(child.stdout)
+    assert evidence["requests"] and not evidence["responder_alive"]
+    assert evidence["server_fd"] == -1 and bool(evidence["error"]) == deny
+    record_property("native_http_progress", evidence)
 
 
 def test_create_scalar_index_rejects_invalid_uuid(tmp_path):
@@ -501,6 +1460,1156 @@ def test_fts_fragment_build_requires_uncommitted_api(tmp_path):
     ds = lance.write_dataset(pa.table({"text": ["match"]}), tmp_path)
     with pytest.raises(ValueError, match="create_index_uncommitted"):
         ds.create_scalar_index("text", "INVERTED", fragment_ids=[0])
+
+
+def _fts_statistics_fields(payload):
+    """Read only the varint/bytes fields used in native FTS test payloads.
+
+    This test-only reader avoids a protobuf runtime dependency. It is not a
+    Python API or a general decoder for application use.
+    """
+    fields = collections.defaultdict(list)
+    offset = 0
+
+    def varint():
+        nonlocal offset
+        value = 0
+        for shift in range(0, 70, 7):
+            byte = payload[offset]
+            offset += 1
+            value |= (byte & 127) << shift
+            if byte < 128:
+                return value
+        raise AssertionError("invalid test payload varint")
+
+    while offset < len(payload):
+        key = varint()
+        field, wire = key >> 3, key & 7
+        if wire == 0:
+            value = varint()
+        else:
+            assert wire == 2, f"unexpected test payload wire type {wire}"
+            size = varint()
+            value = payload[offset : offset + size]
+            offset += size
+            assert len(value) == size
+        fields[field].append(value)
+    return fields
+
+
+@pytest.fixture
+def fts_statistics_dataset(tmp_path):
+    chunks = [
+        ["common apple apple", "common banana", "common apple banana", "common plain"],
+        ["common banana banana banana", "common plain"],
+        [
+            "common kiwi apple",
+            "common apple banana",
+            "common plain plain plain plain",
+            "common banana",
+            "common apple banana",
+        ],
+    ]
+    ds = lance.write_dataset(pa.table({"text": chunks[0]}), tmp_path)
+    ds.create_scalar_index(
+        "text",
+        "INVERTED",
+        name="text_idx",
+        base_tokenizer="simple",
+        lower_case=True,
+        stem=True,
+        remove_stop_words=False,
+    )
+    for texts in chunks[1:]:
+        ds = lance.write_dataset(pa.table({"text": texts}), tmp_path, mode="append")
+        ds.optimize.optimize_indices(index_names=["text_idx"], num_indices_to_merge=0)
+    assert len(ds.describe_indices()[0].segments) == 3
+    return ds
+
+
+@pytest.mark.parametrize("operator", [FullTextOperator.AND, FullTextOperator.OR])
+def test_fts_global_statistics(fts_statistics_dataset, operator):
+    ds = fts_statistics_dataset
+    query = MatchQuery(
+        "COMMON Apple apple BANANA kiwi absentword", "text", operator=operator
+    )
+    payload = ds.fts_global_statistics(query, index_name="text_idx")
+    assert isinstance(payload, bytes)
+    assert payload == ds.fts_global_statistics(query)
+    assert payload == ds.fts_global_statistics(query, index_name="text_idx")
+    message = _fts_statistics_fields(payload)
+    assert message[1] == [1]  # Native V1.
+    assert message[2] == [ds.version]
+    terms = [term.decode() for term in message[3]]
+    assert terms == ["absentword", "appl", "banana", "common", "kiwi"]
+    (corpus_bytes,) = message[4]
+    corpus = _fts_statistics_fields(corpus_bytes)
+    assert corpus[1] == [b"text_idx"]
+    assert corpus[2] == [b"text"]
+    assert corpus[3] == [1]  # Row granularity.
+    assert corpus[4] == [1]  # Document counts, not vocabulary size.
+    assert len(corpus[5]) == 3
+    assert set(corpus[5]) == {
+        uuid.UUID(segment.uuid).bytes for segment in ds.describe_indices()[0].segments
+    }
+    assert corpus[6] == [11]
+    assert corpus[7] == [32]
+    frequencies = {}
+    for item in corpus[8]:
+        item = _fts_statistics_fields(item)
+        term = terms[item[1][0]]
+        assert term not in frequencies
+        frequencies[term] = item[2][0]
+    assert frequencies == {
+        "absentword": 0,
+        "appl": 5,
+        "banana": 6,
+        "common": 11,
+        "kiwi": 1,
+    }
+    (leaf_bytes,) = message[5]
+    leaf = _fts_statistics_fields(leaf_bytes)
+    assert leaf[5] == [1]  # Exact query groups were not lost to expansion.
+    tokens = [_fts_statistics_fields(token) for token in leaf[4]]
+    assert [(terms[token[1][0]], token[2][0]) for token in tokens] == [
+        ("common", 0),
+        ("appl", 1),
+        ("appl", 2),
+        ("banana", 3),
+        ("kiwi", 4),
+        ("absentword", 5),
+    ]
+
+    # Appending matching rows changes the snapshot, not the indexed corpus.
+    latest = lance.write_dataset(
+        pa.table({"text": ["apple kiwi absentword"] * 3}), ds.uri, mode="append"
+    )
+    after = _fts_statistics_fields(
+        latest.fts_global_statistics(query, index_name="text_idx")
+    )
+    assert after[2] == [latest.version]
+    assert after[4] == message[4]
+    assert after[5] == message[5]
+
+
+def test_fts_global_statistics_bytes_ownership(tmp_path):
+    ds = lance.write_dataset(pa.table({"text": ["apple apple", "banana"]}), tmp_path)
+    ds.create_scalar_index("text", "INVERTED", name="text_idx")
+    query = MatchQuery("apple", "text")
+    payload = ds.fts_global_statistics(query, index_name="text_idx")
+    repeated = ds.fts_global_statistics(query, index_name="text_idx")
+    reference = weakref.ref(ds)
+    del ds
+    gc.collect()
+    assert reference() is None
+    assert payload == repeated
+    assert _fts_statistics_fields(payload)[1] == [1]
+
+
+def test_fts_global_statistics_named_index(tmp_path):
+    ds = create_named_fts_dataset(tmp_path)
+    query = MatchQuery("hello", "text")
+    raw = _fts_statistics_fields(ds.fts_global_statistics(query, index_name="raw_idx"))
+    simple = _fts_statistics_fields(
+        ds.fts_global_statistics(query, index_name="simple_idx")
+    )
+    raw_corpus = _fts_statistics_fields(raw[4][0])
+    simple_corpus = _fts_statistics_fields(simple[4][0])
+    assert raw_corpus[1] == [b"raw_idx"]
+    assert simple_corpus[1] == [b"simple_idx"]
+    assert _fts_statistics_fields(raw_corpus[8][0])[2] == [2]
+    assert _fts_statistics_fields(simple_corpus[8][0])[2] == [4]
+
+
+@pytest.mark.parametrize("index_name", ["", "missing_idx", "ngram_idx"])
+def test_fts_global_statistics_invalid_index(tmp_path, index_name):
+    ds = create_named_fts_dataset(tmp_path)
+    ds.create_scalar_index("text", "NGRAM", name="ngram_idx", replace=False)
+    with pytest.raises(ValueError, match=index_name or "empty"):
+        ds.fts_global_statistics(MatchQuery("hello", "text"), index_name=index_name)
+
+
+def test_fts_global_statistics_requires_query_object(fts_statistics_dataset):
+    with pytest.raises(TypeError, match="FullTextQuery"):
+        fts_statistics_dataset.fts_global_statistics("common")
+
+
+def test_fts_global_statistics_releases_gil(tmp_path):
+    # As in the fragment-statistics regression, a Python HTTP responder must
+    # acquire the GIL during native I/O. The subprocess timeout detects a
+    # deadlock; there is no assertion about how fast the export finishes.
+    script = textwrap.dedent(
+        """
+        import re
+        import sys
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from pathlib import Path
+
+        import lance
+        import pyarrow as pa
+        from lance.query import MatchQuery
+
+        local = lance.write_dataset(pa.table({"text": ["common apple"]}), sys.argv[1])
+        local.create_scalar_index("text", "INVERTED", name="text_idx")
+        # Index metadata is read from the manifest even with serialized_manifest.
+        manifests = {
+            f"/bucket/ds/_versions/{path.name}": path.read_bytes()
+            for path in (Path(sys.argv[1]) / "_versions").glob("*.manifest")
+        }
+        assert manifests, "fixture must contain committed manifests"
+        exporting = threading.Event()
+        served = threading.Event()
+
+        class IndexRead(BaseHTTPRequestHandler):
+            def do_GET(self):
+                path = self.path.partition("?")[0]
+                if "/_indices/" in path:
+                    if exporting.is_set():
+                        served.set()
+                    self.send_error(403, "GIL_PROGRESS")
+                    return
+                content = manifests.get(path)
+                if content is None:
+                    self.send_error(404)
+                    return
+                size = len(content)
+                start, end = 0, size - 1
+                byte_range = self.headers.get("Range")
+                if byte_range:
+                    match = re.fullmatch("bytes=([0-9]*)-([0-9]*)", byte_range)
+                    if not match or not any(match.groups()):
+                        self.send_error(416)
+                        return
+                    first, last = match.groups()
+                    if first:
+                        start = int(first)
+                        end = min(int(last), size - 1) if last else size - 1
+                    else:
+                        start = max(size - int(last), 0)
+                    if start > end:
+                        self.send_error(416)
+                        return
+                payload = content[start : end + 1]
+                self.send_response(206 if byte_range else 200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Last-Modified", self.date_time_string(0))
+                self.send_header("ETag", '"fixture-manifest"')
+                self.send_header("Accept-Ranges", "bytes")
+                if byte_range:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(payload)
+
+            do_HEAD = do_GET
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), IndexRead)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            remote = lance.LanceDataset(
+                "s3://bucket/ds", version=local.version,
+                serialized_manifest=local._ds.serialized_manifest(),
+                session=lance.Session(index_cache_size_bytes=0),
+                storage_options={
+                    "aws_access_key_id": "test", "aws_secret_access_key": "test",
+                    "aws_region": "us-east-1", "allow_http": "true",
+                    "aws_endpoint": f"http://127.0.0.1:{server.server_port}",
+                    "client_max_retries": "0",
+                },
+            )
+            exporting.set()
+            try:
+                remote.fts_global_statistics(
+                    MatchQuery("common", "text"), index_name="text_idx"
+                )
+            except OSError:
+                pass
+            else:
+                raise AssertionError("remote index read must fail")
+            finally:
+                exporting.clear()
+            assert served.is_set(), "Python responder did not execute during native I/O"
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+        """
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+
+
+def _checked_bm25(ds, query=None, **overrides):
+    query = MatchQuery("common", "text") if query is None else query
+    arguments = dict(
+        index_name="text_idx",
+        expected_snapshot_identity=ds.snapshot_identity,
+    )
+    if "statistics" not in overrides:
+        arguments["statistics"] = ds.fts_global_statistics(query, index_name="text_idx")
+    arguments.update(overrides)
+    return ds.checked_indexed_bm25(query, **arguments)
+
+
+def _merge_checked_bm25(ds, batches):
+    rows = [row for batch in batches for row in batch.to_pylist()]
+    if ds.has_stable_row_ids:
+        addresses = ds.get_row_addresses([row["row_id"] for row in rows])
+        assert addresses.null_count == 0
+        for row, address in zip(rows, addresses.to_pylist()):
+            row["address"] = address
+        rows.sort(
+            key=lambda row: (
+                -row["score"],
+                row["address"],
+                row["segment_ordinal"],
+                row["segment_rank"],
+            )
+        )
+    else:
+        rows.sort(
+            key=lambda row: (-row["score"], row["segment_ordinal"], row["segment_rank"])
+        )
+    return rows
+
+
+@pytest.mark.parametrize("stable", [False, True])
+@pytest.mark.parametrize("merged_segment", [False, True])
+def test_checked_bm25_ranking(tmp_path, stable, merged_segment):
+    # > K+128 equal-score hits exercises native cutoff replay. Several
+    # segments; native segment merge is also exercised without assuming its
+    # partition count (the writer may consolidate small source partitions).
+    data = pa.table({"id": range(560), "text": ["common apple"] * 560})
+    ds = lance.write_dataset(
+        data, tmp_path, max_rows_per_file=140, enable_stable_row_ids=stable
+    )
+    staged = [
+        ds.create_index_uncommitted(
+            "text",
+            "INVERTED",
+            name="text_idx",
+            fragment_ids=[fragment.fragment_id],
+            num_workers=1,
+            remove_stop_words=False,
+        )
+        for fragment in ds.get_fragments()
+    ]
+    if merged_segment:
+        staged = [*staged[:2], ds.merge_existing_index_segments(staged[2:])]
+    ds = ds.commit_existing_index_segments("text_idx", "text", staged)
+    # Exclude an indexed match and append an unindexed match. fast_search is
+    # essential: the ordinary full-snapshot oracle would include the tail.
+    ds.delete("id = 0")
+    ds = lance.write_dataset(
+        pa.table({"id": [560], "text": ["common apple"]}), tmp_path, mode="append"
+    )
+    query = MatchQuery("common", "text")
+    checked = _checked_bm25(ds, query)
+    order = checked.segment_order
+    assert len(order) == len(staged)
+    # Public descriptions preserve native committed metadata order.
+    assert order == tuple(s.uuid for s in ds.describe_indices()[0].segments)
+    uncapped = _merge_checked_bm25(ds, [checked.search_indexed_segments(order)])
+    assert len(uncapped) == 559
+    assert len({row["score"] for row in uncapped}) == 1
+    if stable:
+        ids = [row["row_id"] for row in uncapped]
+        assert ids != ds.get_row_addresses(ids).to_pylist()
+    layouts = [[order], [order[::2], order[1::2]], [(u,) for u in reversed(order)]]
+    for k in (1, 3, 10):
+        native = ds.to_table(
+            columns=["_score"],
+            with_row_id=True,
+            fast_search=True,
+            limit=k,
+            full_text_query={"query": query, "index_name": "text_idx"},
+        )
+        assert [row["row_id"] for row in uncapped[:k]] == native["_rowid"].to_pylist()
+        assert [row["score"] for row in uncapped[:k]] == native["_score"].to_pylist()
+        for assignments in layouts:
+            batches = [
+                checked.search_indexed_segments(group, segment_limit=k)
+                for group in assignments
+            ]
+            merged = _merge_checked_bm25(ds, batches)
+            assert [row["row_id"] for row in merged[:k]] == native["_rowid"].to_pylist()
+            assert [row["score"] for row in merged[:k]] == native["_score"].to_pylist()
+    bounded = checked.search_indexed_segments(order, segment_limit=3)
+    assert bounded.num_rows == 3 * len(order)  # No worker-wide top-k.
+    insufficient = _merge_checked_bm25(
+        ds, [checked.search_indexed_segments(order, segment_limit=1)]
+    )
+    assert [r["row_id"] for r in insufficient[:3]] != [
+        r["row_id"] for r in uncapped[:3]
+    ]
+
+
+@pytest.mark.parametrize("operator", [FullTextOperator.AND, FullTextOperator.OR])
+@pytest.mark.parametrize("terms", ["apple apple banana", "apple absentword", "common"])
+def test_checked_bm25_global_scores(fts_statistics_dataset, operator, terms):
+    ds = fts_statistics_dataset
+    query = MatchQuery(terms, "text", operator=operator)
+    checked = _checked_bm25(ds, query)
+    order = checked.segment_order
+    for limit in (None, 0, 1, 5):
+        batches = [
+            checked.search_indexed_segments(group, segment_limit=limit)
+            for group in (order[::2], order[1::2])
+        ]
+        merged = _merge_checked_bm25(ds, batches)
+        native = ds.to_table(
+            columns=["_score"],
+            with_row_id=True,
+            fast_search=True,
+            limit=limit,
+            full_text_query={"query": query, "index_name": "text_idx"},
+        )
+        expected_count = native.num_rows
+        assert [r["row_id"] for r in merged[:expected_count]] == native[
+            "_rowid"
+        ].to_pylist()
+        assert [r["score"] for r in merged[:expected_count]] == native[
+            "_score"
+        ].to_pylist()
+        if limit is None:
+            assert len(merged) == expected_count
+
+
+def test_checked_bm25_assignments_and_schema(fts_statistics_dataset):
+    ds = fts_statistics_dataset
+    checked = _checked_bm25(ds)
+    order = checked.segment_order
+    all_rows = checked.search_indexed_segments(order)
+    reversed_rows = checked.search_indexed_segments(list(reversed(order)))
+    assert all_rows.equals(reversed_rows, check_metadata=True)
+    assert checked.search_indexed_segments([order[0].upper()]).equals(
+        checked.search_indexed_segments([order[0]]), check_metadata=True
+    )
+    assert all_rows.schema.remove_metadata() == pa.schema(
+        [
+            pa.field("row_id", pa.uint64(), nullable=False),
+            pa.field("score", pa.float32(), nullable=False),
+            pa.field("segment_uuid", pa.string(), nullable=False),
+            pa.field("segment_ordinal", pa.uint64(), nullable=False),
+            pa.field("segment_rank", pa.uint64(), nullable=False),
+        ]
+    )
+    expected_metadata = {
+        b"lance.fts.contract": b"checked-indexed-match-v1",
+        b"lance.fts.snapshot_identity": ds.snapshot_identity.encode(),
+        b"lance.fts.dataset_version": str(ds.version).encode(),
+        b"lance.fts.index_name": b"text_idx",
+        b"lance.fts.column": b"text",
+        b"lance.fts.row_id_mode": b"physical",
+        b"lance.fts.coordinate_domain": b"row_id",
+        b"lance.fts.score_domain": b"bm25",
+        b"lance.fts.granularity": b"row",
+        b"lance.fts.rank_policy": b"segment_ordinal_rank",
+        b"lance.fts.segment_limit": b"null",
+    }
+    assert all_rows.schema.metadata == expected_metadata
+    for ordinal, segment in enumerate(order):
+        single = checked.search_indexed_segments([uuid.UUID(segment)])
+        assert set(single["segment_ordinal"].to_pylist()) == {ordinal}
+        assert set(single["segment_uuid"].to_pylist()) == {segment}
+        assert single["segment_rank"].to_pylist() == list(range(single.num_rows))
+    empty = checked.search_indexed_segments([])
+    assert empty.num_rows == 0
+    assert empty.schema.equals(all_rows.schema, check_metadata=True)
+    zero = checked.search_indexed_segments(order, segment_limit=0)
+    assert zero.num_rows == 0
+    assert zero.schema.remove_metadata() == all_rows.schema.remove_metadata()
+    assert zero.schema.metadata == {
+        **expected_metadata,
+        b"lance.fts.segment_limit": b"0",
+    }
+    for limit in (None, 0):
+        for assignment in (
+            [order[0], uuid.UUID(order[0])],
+            [order[0], str(uuid.uuid4())],
+        ):
+            with pytest.raises(ValueError, match="assigned FTS segment"):
+                checked.search_indexed_segments(assignment, segment_limit=limit)
+    with pytest.raises(ValueError, match="UUID"):
+        checked.search_indexed_segments(["broken"])
+    for assignment in (order[0], [1], None, iter(order)):
+        with pytest.raises(TypeError):
+            checked.search_indexed_segments(assignment)
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, all_rows.schema) as writer:
+        writer.write_batch(all_rows)
+    restored = pa.ipc.open_stream(sink.getvalue()).read_next_batch()
+    assert restored.equals(all_rows, check_metadata=True)
+
+
+@pytest.mark.parametrize(
+    "value,error",
+    [
+        (True, TypeError),
+        (1.5, TypeError),
+        ("1", TypeError),
+        (-1, OverflowError),
+        (1 << 100, OverflowError),
+    ],
+)
+def test_checked_bm25_numeric_arguments(fts_statistics_dataset, value, error):
+    ds = fts_statistics_dataset
+    with pytest.raises(error):
+        _checked_bm25(ds, max_import_bytes=value)
+    checked = _checked_bm25(ds)
+    with pytest.raises(error):
+        checked.search_indexed_segments([], segment_limit=value)
+    with pytest.raises(error):
+        checked._inner.search_indexed_segments([], segment_limit=value)
+    with pytest.raises(error):
+        ds._ds.checked_indexed_bm25(
+            MatchQuery("common", "text").inner,
+            index_name="text_idx",
+            statistics=ds.fts_global_statistics(MatchQuery("common", "text")),
+            expected_snapshot_identity=ds.snapshot_identity,
+            max_import_bytes=value,
+        )
+
+
+@pytest.mark.parametrize(
+    "override,error,match",
+    [
+        ({"statistics": b"\x80"}, ValueError, "decode"),
+        ({"max_import_bytes": 1}, ValueError, "max_import_bytes"),
+        ({"max_import_bytes": 0}, ValueError, "positive"),
+        ({"max_import_bytes": None}, TypeError, "integer"),
+        ({"statistics": bytearray()}, TypeError, "bytes"),
+        ({"statistics": "bad"}, TypeError, "bytes"),
+        ({"index_name": ""}, ValueError, "empty"),
+        ({"index_name": 1}, TypeError, "str"),
+        ({"index_name": "missing"}, ValueError, "index"),
+        ({"expected_snapshot_identity": "broken"}, ValueError, "invalid"),
+        ({"expected_snapshot_identity": "v1:" + "0" * 64}, ValueError, "mismatch"),
+        ({"expected_snapshot_identity": None}, TypeError, "str"),
+    ],
+)
+def test_checked_bm25_import_errors(fts_statistics_dataset, override, error, match):
+    with pytest.raises(error, match=match):
+        _checked_bm25(fts_statistics_dataset, **override)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        PhraseQuery("common apple", "text"),
+        MatchQuery("common", "text", fuzziness=None),
+        MatchQuery("common", "text", fuzziness=1),
+        MatchQuery("common", "text", prefix_length=1),
+        MatchQuery("common", "text", last_as_prefix=True),
+        MatchQuery("common", "text", boost=2.0),
+        MatchQuery(
+            "common", "text", document_granularity=DocumentGranularity.LIST_ELEMENT
+        ),
+        MatchQuery("common", "text") | MatchQuery("apple", "text"),
+    ],
+)
+def test_checked_bm25_unsupported_profile(fts_statistics_dataset, query):
+    ds = fts_statistics_dataset
+    payload = ds.fts_global_statistics(
+        MatchQuery("common", "text"), index_name="text_idx"
+    )
+    with pytest.raises(NotImplementedError):
+        _checked_bm25(ds, query, statistics=payload)
+
+
+def test_checked_bm25_trusted_query_association(fts_statistics_dataset):
+    ds = fts_statistics_dataset
+    producer = MatchQuery("apple", "text")
+    payload = ds.fts_global_statistics(producer, index_name="text_idx")
+    trusted = _checked_bm25(ds, producer, statistics=payload)
+    # V1 cannot authenticate the original query text. Importing another exact
+    # Match query may succeed and reconstruct the producer's payload tokens.
+    mispaired = _checked_bm25(ds, MatchQuery("banana", "text"), statistics=payload)
+    assert trusted.search_indexed_segments(trusted.segment_order).equals(
+        mispaired.search_indexed_segments(mispaired.segment_order), check_metadata=True
+    )
+    with pytest.raises(TypeError, match="FullTextQuery"):
+        ds.checked_indexed_bm25(
+            "apple",
+            index_name="text_idx",
+            statistics=payload,
+            expected_snapshot_identity=ds.snapshot_identity,
+        )
+
+
+def test_checked_bm25_no_snapshot_identity():
+    fixture = Path(__file__).resolve().parents[3] / "test_data/v0.5.9/no_fragments"
+    ds = lance.dataset(fixture)
+    assert ds.snapshot_identity is None
+    with pytest.raises(ValueError, match="no immutable snapshot identity"):
+        ds.checked_indexed_bm25(
+            MatchQuery("apple", "text"),
+            index_name="text_idx",
+            statistics=b"",
+            expected_snapshot_identity="v1:" + "0" * 64,
+        )
+
+
+def test_checked_bm25_wrong_and_replaced_index(tmp_path):
+    ds = create_named_fts_dataset(tmp_path)
+    query = MatchQuery("hello", "text")
+    payload = ds.fts_global_statistics(query, index_name="raw_idx")
+    checked = ds.checked_indexed_bm25(
+        query,
+        index_name="raw_idx",
+        statistics=payload,
+        expected_snapshot_identity=ds.snapshot_identity,
+    )
+    with pytest.raises(ValueError):
+        ds.checked_indexed_bm25(
+            query,
+            index_name="simple_idx",
+            statistics=payload,
+            expected_snapshot_identity=ds.snapshot_identity,
+        )
+    foreign = (
+        next(d for d in ds.describe_indices() if d.name == "simple_idx")
+        .segments[0]
+        .uuid
+    )
+    with pytest.raises(ValueError, match="validated corpus"):
+        checked.search_indexed_segments([foreign], segment_limit=0)
+    old_order = checked.segment_order
+    before = checked.search_indexed_segments(old_order)
+    ds.create_scalar_index("text", "INVERTED", name="raw_idx", replace=True)
+    replaced = ds.fts_global_statistics(query, index_name="raw_idx")
+    new = ds.checked_indexed_bm25(
+        query,
+        index_name="raw_idx",
+        statistics=replaced,
+        expected_snapshot_identity=ds.snapshot_identity,
+    )
+    assert not set(old_order) & set(new.segment_order)
+    with pytest.raises(ValueError, match="validated corpus"):
+        new.search_indexed_segments(old_order, segment_limit=0)
+    with pytest.raises(ValueError):
+        ds.checked_indexed_bm25(
+            query,
+            index_name="raw_idx",
+            statistics=payload,
+            expected_snapshot_identity=ds.snapshot_identity,
+        )
+    # Bypass ONLY the earlier numeric-version check in this test-private wire
+    # mutation to exercise the independently checked committed UUID set.
+    assert payload[:3] == b"\x08\x01\x10" and payload[3] < 128 and ds.version < 128
+    changed_version = payload[:3] + bytes([ds.version]) + payload[4:]
+    with pytest.raises(ValueError, match="segment"):
+        ds.checked_indexed_bm25(
+            query,
+            index_name="raw_idx",
+            statistics=changed_version,
+            expected_snapshot_identity=ds.snapshot_identity,
+        )
+    assert checked.search_indexed_segments(old_order).equals(
+        before, check_metadata=True
+    )
+
+
+@pytest.mark.parametrize("stable", [False, True])
+def test_checked_bm25_ownership_and_materialization(tmp_path, stable):
+    ds = lance.write_dataset(
+        pa.table({"id": range(6), "text": ["common"] * 6}),
+        tmp_path,
+        max_rows_per_file=2,
+        enable_stable_row_ids=stable,
+    )
+    deleted_id = ds.to_table(filter="id = 2", with_row_id=True)["_rowid"].to_pylist()[0]
+    ds.delete("id = 2")
+    ds.create_scalar_index("text", "INVERTED", name="text_idx")
+    pinned = lance.dataset(tmp_path, version=ds.version)
+    query = MatchQuery("common", "text")
+    payload = ds.fts_global_statistics(query, index_name="text_idx")
+    checked = ds.checked_indexed_bm25(
+        query,
+        index_name="text_idx",
+        statistics=payload,
+        expected_snapshot_identity=ds.snapshot_identity,
+    )
+    reference = weakref.ref(ds)
+    # checkout_latest mutates the original wrapper; the native context must not
+    # follow it. checkout_version returns a separate wrapper on this revision.
+    latest = lance.write_dataset(
+        pa.table({"id": [6], "text": ["tail"]}), tmp_path, mode="append"
+    )
+    ds.checkout_latest()
+    assert ds.version == latest.version != pinned.version
+    assert (
+        ds.checkout_version(pinned.version).snapshot_identity
+        == checked.snapshot_identity
+    )
+    del ds, query, payload, latest
+    gc.collect()
+    assert reference() is None
+    batch = checked.search_indexed_segments(checked.segment_order)
+    assert batch.equals(
+        checked.search_indexed_segments(checked.segment_order), check_metadata=True
+    )
+    assert batch.schema.metadata[b"lance.fts.row_id_mode"] == (
+        b"stable" if stable else b"physical"
+    )
+    assert batch.schema.metadata[b"lance.fts.rank_policy"] == (
+        b"score_rowaddr" if stable else b"segment_ordinal_rank"
+    )
+    with pytest.raises(TypeError):
+        CheckedIndexedBm25()
+    with pytest.raises(TypeError, match="process-local"):
+        pickle.dumps(checked)
+    with pytest.raises(TypeError, match="process-local"):
+        pickle.dumps(checked._inner)
+    for attr, value in (
+        ("snapshot_identity", "bad"),
+        ("segment_order", ()),
+        ("_inner", None),
+    ):
+        with pytest.raises(AttributeError):
+            setattr(checked, attr, value)
+    with pytest.raises(AttributeError):
+        del checked._inner
+    del checked
+    gc.collect()
+    # Arrow buffers own their data, even after the context has been destroyed.
+    ids = batch["row_id"].to_pylist()
+    requested = [ids[-1], ids[0], ids[-1]]
+    rows = pinned.take_row_ids(
+        requested, columns=["_rowid", "id"], missing_row_policy="error"
+    )
+    assert rows["_rowid"].to_pylist() == requested
+    assert rows["id"].to_pylist()[0] == rows["id"].to_pylist()[2]
+    all_rows = pinned.take_row_ids(
+        batch["row_id"], columns=["_rowid", "id"], missing_row_policy="error"
+    )
+    assert all_rows["_rowid"].to_pylist() == ids
+    assert len(batch["score"]) == all_rows.num_rows == 5
+    address = pinned.get_row_addresses(requested)
+    assert address.null_count == 0
+    physical = pinned.take_row_addrs(address, columns=["id"])
+    assert physical["id"].to_pylist() == rows["id"].to_pylist()
+    with pytest.raises(ValueError):
+        pinned.take_row_ids([2**64 - 2], missing_row_policy="error")
+    with pytest.raises(ValueError):
+        pinned.take_row_ids([deleted_id], missing_row_policy="error")
+    expected = batch.to_pydict()
+    del pinned
+    gc.collect()
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, batch.schema) as writer:
+        writer.write_batch(batch)
+    restored = pa.ipc.open_stream(sink.getvalue()).read_next_batch()
+    assert restored.to_pydict() == expected
+    assert restored.schema.equals(batch.schema, check_metadata=True)
+
+
+def test_checked_bm25_concurrent_context(fts_statistics_dataset):
+    checked = _checked_bm25(fts_statistics_dataset)
+    groups = [checked.segment_order[::2], checked.segment_order[1::2]]
+    expected = [checked.search_indexed_segments(group) for group in groups]
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [
+            executor.submit(checked.search_indexed_segments, group)
+            for group in groups * 2
+        ]
+        actual = [future.result(timeout=30) for future in futures]
+    for i, batch in enumerate(actual):
+        assert batch.equals(expected[i % 2], check_metadata=True)
+    assert actual[0] is not actual[2]
+
+
+def test_checked_bm25_assigned_payload_isolation(fts_statistics_dataset, tmp_path):
+    source = fts_statistics_dataset
+    query = MatchQuery("common", "text")
+    payload = source.fts_global_statistics(query, index_name="text_idx")
+    worker = lance.dataset(
+        source.uri,
+        version=source.version,
+        session=lance.Session(index_cache_size_bytes=0),
+    )
+    checked = _checked_bm25(worker, query, statistics=payload)
+    assigned, *unassigned = checked.segment_order
+    root = Path(source.uri) / "_indices"
+    for segment in unassigned:
+        shutil.move(root / segment, tmp_path / (segment + "-hidden"))
+    # Metadata discovery may access the corpus; postings for unassigned UUIDs
+    # must not be required. Missing selected postings must still surface.
+    assert checked.search_indexed_segments([assigned]).num_rows > 0
+    shutil.move(root / assigned, tmp_path / (assigned + "-hidden"))
+    with pytest.raises(ValueError, match="position 1"):
+        checked.search_indexed_segments([assigned, str(uuid.uuid4())])
+    assert checked.search_indexed_segments([assigned], segment_limit=0).num_rows == 0
+    with pytest.raises((OSError, ValueError), match=assigned):
+        checked.search_indexed_segments([assigned])
+
+
+def test_checked_bm25_payload_version(fts_statistics_dataset):
+    ds = fts_statistics_dataset
+    payload = ds.fts_global_statistics(
+        MatchQuery("common", "text"), index_name="text_idx"
+    )
+    assert payload[:2] == b"\x08\x01"  # Test-private V1 field; not a public codec.
+    with pytest.raises(NotImplementedError, match="version"):
+        _checked_bm25(ds, statistics=b"\x08\x02" + payload[2:])
+    with pytest.raises(ValueError):
+        _checked_bm25(
+            ds, MatchQuery("common", "text", json_path=""), statistics=payload
+        )
+
+
+@pytest.mark.parametrize("stable", [False, True])
+def test_checked_bm25_native_partition_prefixes(tmp_path, stable):
+    # A small index-specific build budget forces multiple native partitions;
+    # it does not change the protected launcher's resource configuration.
+    texts = [
+        "common " + " ".join(f"term{doc}x{i}" for i in range(1024)) for doc in range(32)
+    ]
+    ds = lance.write_dataset(
+        pa.table({"text": texts}), tmp_path, enable_stable_row_ids=stable
+    )
+    ds.create_scalar_index(
+        "text",
+        "INVERTED",
+        name="text_idx",
+        memory_limit=1,
+        num_workers=1,
+        stem=False,
+        remove_stop_words=False,
+    )
+    checked = _checked_bm25(ds)
+    (segment,) = checked.segment_order
+    files = list((tmp_path / "_indices" / segment).glob("part_*_docs.lance"))
+    assert len(files) > 1, "fixture must contain multiple native partitions"
+    uncapped = _merge_checked_bm25(ds, [checked.search_indexed_segments([segment])])
+    assert len(uncapped) == 32
+    for k in (1, 3, 5):
+        batch = checked.search_indexed_segments([segment], segment_limit=k)
+        rows = _merge_checked_bm25(ds, [batch])
+        native = ds.to_table(
+            columns=["_score"],
+            with_row_id=True,
+            fast_search=True,
+            limit=k,
+            full_text_query={
+                "query": MatchQuery("common", "text"),
+                "index_name": "text_idx",
+            },
+        )
+        assert [r["row_id"] for r in rows] == native["_rowid"].to_pylist()
+        assert [r["score"] for r in rows] == native["_score"].to_pylist()
+        assert [r["row_id"] for r in rows] == [r["row_id"] for r in uncapped[:k]]
+
+
+def test_checked_bm25_replay_sensitive_ties(tmp_path):
+    ds = lance.write_dataset(
+        pa.table({"id": range(640), "text": ["common apple"] * 640}),
+        tmp_path,
+        max_rows_per_file=160,
+        enable_stable_row_ids=True,
+    )
+    staged = [
+        ds.create_index_uncommitted(
+            "text",
+            "INVERTED",
+            name="text_idx",
+            fragment_ids=[fragment.fragment_id],
+            num_workers=1,
+            remove_stop_words=False,
+        )
+        for fragment in ds.get_fragments()
+    ]
+    assert len(staged) == 4
+    # Native merge appends source docs in order. Verify the resulting physical
+    # layout below rather than assuming input order alone creates the fixture.
+    merged = ds.merge_existing_index_segments([staged[1], staged[0]])
+    ds = ds.commit_existing_index_segments(
+        "text_idx", "text", [staged[2], merged, staged[3]]
+    )
+    checked = _checked_bm25(ds)
+    order = checked.segment_order
+    assert len(order) == 3
+    segment = str(merged.uuid)
+    assert segment in order
+    docs_files = list((tmp_path / "_indices" / segment).glob("part_*_docs.lance"))
+    assert len(docs_files) == 1, "fixture requires one known posting-doc order"
+    stored = (
+        LanceFileReader(str(docs_files[0]), columns=["_rowaddr", "_num_tokens"])
+        .read_all()
+        .to_table()
+    )
+    posting_addresses = stored["_rowaddr"].to_pylist()
+    assert len(posting_addresses) == len(set(posting_addresses)) == 320
+    assert set(stored["_num_tokens"].to_pylist()) == {2}
+    address_order = sorted(posting_addresses)
+    assert posting_addresses != address_order
+    assert posting_addresses.index(address_order[0]) >= 160
+    uncapped_segment = checked.search_indexed_segments([segment])
+    assert uncapped_segment.num_rows == 320
+    assert len(set(uncapped_segment["score"].to_pylist())) == 1
+    assert ds.get_row_addresses(uncapped_segment["row_id"]).to_pylist() == address_order
+    uncapped_global = _merge_checked_bm25(ds, [checked.search_indexed_segments(order)])
+    assert len(uncapped_global) == 640
+    assert len({row["score"] for row in uncapped_global}) == 1
+    for k in (1, 3, 10):
+        assert len(posting_addresses) > k + 128
+        # Negative control: even reranking the widened posting-doc prefix loses
+        # required low-address winners. Native completion must retrieve beyond it.
+        initial = posting_addresses[: k + 128]
+        assert not set(address_order[:k]) & set(initial)
+        assert sorted(initial)[:k] != address_order[:k]
+        finite = checked.search_indexed_segments([segment], segment_limit=k)
+        assert finite.to_pydict() == uncapped_segment.slice(0, k).to_pydict()
+        assert ds.get_row_addresses(finite["row_id"]).to_pylist() == address_order[:k]
+        native = ds.to_table(
+            columns=["_score"],
+            with_row_id=True,
+            fast_search=True,
+            limit=k,
+            full_text_query={
+                "query": MatchQuery("common", "text"),
+                "index_name": "text_idx",
+            },
+        )
+        for assignments in (
+            [order],
+            [order[::2], order[1::2]],
+            [(u,) for u in reversed(order)],
+        ):
+            rows = _merge_checked_bm25(
+                ds,
+                [
+                    checked.search_indexed_segments(group, segment_limit=k)
+                    for group in assignments
+                ],
+            )[:k]
+            assert [r["row_id"] for r in rows] == native["_rowid"].to_pylist()
+            assert [r["score"] for r in rows] == native["_score"].to_pylist()
+            assert [r["row_id"] for r in rows] == [
+                r["row_id"] for r in uncapped_global[:k]
+            ]
+            materialized = ds.take_row_ids(
+                [r["row_id"] for r in rows],
+                columns=["_rowid", "id"],
+                missing_row_policy="error",
+            )
+            assert materialized["_rowid"].to_pylist() == native["_rowid"].to_pylist()
+            assert materialized["id"].to_pylist() == list(range(k))
+
+
+def test_checked_bm25_stable_address_ties(tmp_path):
+    ds = lance.write_dataset(
+        pa.table({"id": range(420), "text": ["common"] * 420}),
+        tmp_path,
+        max_rows_per_file=140,
+        enable_stable_row_ids=True,
+    )
+    original = ds.get_fragments()
+    ds.delete("id = 0")
+    metrics = ds.optimize.compact_files(
+        target_rows_per_fragment=140,
+        materialize_deletions=True,
+        materialize_deletions_threshold=0.0,
+        excluded_fragment_ids=[fragment.fragment_id for fragment in original[1:]],
+        num_threads=1,
+    )
+    assert metrics.fragments_removed == metrics.fragments_added == 1
+    # Build current-format indices AFTER the rewrite; no legacy remap profile.
+    staged = [
+        ds.create_index_uncommitted(
+            "text",
+            "INVERTED",
+            name="text_idx",
+            fragment_ids=[fragment.fragment_id],
+            num_workers=1,
+            remove_stop_words=False,
+        )
+        for fragment in ds.get_fragments()
+    ]
+    ds = ds.commit_existing_index_segments("text_idx", "text", staged)
+    checked = _checked_bm25(ds)
+    rows = _merge_checked_bm25(
+        ds, [checked.search_indexed_segments(checked.segment_order)]
+    )
+    ids = [row["row_id"] for row in rows]
+    assert ids != sorted(ids), "fixture must invert logical-ID and address tie order"
+    native = ds.to_table(
+        columns=["_score"],
+        with_row_id=True,
+        fast_search=True,
+        limit=3,
+        full_text_query={
+            "query": MatchQuery("common", "text"),
+            "index_name": "text_idx",
+        },
+    )
+    merged = _merge_checked_bm25(
+        ds,
+        [
+            checked.search_indexed_segments(group, segment_limit=3)
+            for group in (checked.segment_order[::2], checked.segment_order[1::2])
+        ],
+    )
+    assert (
+        [row["row_id"] for row in merged[:3]] == native["_rowid"].to_pylist() == ids[:3]
+    )
+    assert [row["score"] for row in merged[:3]] == native["_score"].to_pylist()
+    assert ids[:3] != sorted(ids)[:3]
+
+
+def test_checked_bm25_null_and_absent_terms(tmp_path):
+    ds = lance.write_dataset(
+        pa.table({"text": pa.array([None, "", "common", None], type=pa.string())}),
+        tmp_path,
+        max_rows_per_file=2,
+    )
+    ds = build_distributed_fts_index(ds, "text", index_name="text_idx")
+    checked = _checked_bm25(ds)
+    assert checked.search_indexed_segments(checked.segment_order).num_rows == 1
+    absent = _checked_bm25(ds, MatchQuery("absentword", "text"))
+    empty = absent.search_indexed_segments(absent.segment_order)
+    assert empty.num_rows == 0
+    assert empty.schema.equals(
+        absent.search_indexed_segments([]).schema, check_metadata=True
+    )
+
+
+@pytest.mark.parametrize("phase", ["import", "search"])
+def test_checked_bm25_releases_gil(tmp_path, phase):
+    # Python HTTP progress is necessary for native I/O to finish. A timeout is
+    # only a deadlock guard, never a throughput assertion. Use P1's Range pattern.
+    script = textwrap.dedent(
+        """
+        import re
+        import sys
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from pathlib import Path, PureWindowsPath
+        import lance
+        import pyarrow as pa
+        from lance.query import MatchQuery
+
+        root = Path(sys.argv[1])
+        phase = sys.argv[2]
+        local = lance.write_dataset(pa.table({"text": ["common apple"]}), root)
+        local.create_scalar_index("text", "INVERTED", name="text_idx")
+        query = MatchQuery("common", "text")
+        payload = local.fts_global_statistics(query, index_name="text_idx")
+        def object_key(path, base):
+            return "/bucket/ds/" + path.relative_to(base).as_posix()
+
+        # Exercise the actual key helper with Windows paths on every platform.
+        windows_root = PureWindowsPath("C:/fixture")
+        nested = windows_root / "_indices" / "id" / "docs.lance"
+        assert object_key(nested, windows_root) == "/bucket/ds/_indices/id/docs.lance"
+        files = {object_key(path, root): path.read_bytes()
+                 for path in root.rglob("*") if path.is_file()}
+        active = threading.Event()
+        served = []
+
+        class Storage(BaseHTTPRequestHandler):
+            def do_GET(self):
+                path = self.path.partition("?")[0]
+                if active.is_set():
+                    served.append(path)
+                if active.is_set() and phase == "search" and "/_indices/" in path:
+                    self.send_error(403, "GIL_PROGRESS")
+                    return
+                content = files.get(path)
+                if content is None:
+                    self.send_error(404)
+                    return
+                size = len(content)
+                start, end = 0, size - 1
+                byte_range = self.headers.get("Range")
+                if byte_range:
+                    match = re.fullmatch("bytes=([0-9]*)-([0-9]*)", byte_range)
+                    if not match or not any(match.groups()):
+                        self.send_error(416)
+                        return
+                    first, last = match.groups()
+                    if first:
+                        start = int(first)
+                        end = min(int(last), size - 1) if last else size - 1
+                    else:
+                        start = max(size - int(last), 0)
+                    if start > end:
+                        self.send_error(416)
+                        return
+                part = content[start:end + 1]
+                self.send_response(206 if byte_range else 200)
+                self.send_header("Content-Length", str(len(part)))
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Last-Modified", self.date_time_string(0))
+                self.send_header("ETag", '"fixture"')
+                self.send_header("Accept-Ranges", "bytes")
+                if byte_range:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(part)
+
+            do_HEAD = do_GET
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Storage)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            remote = lance.LanceDataset(
+                "s3://bucket/ds", version=local.version,
+                serialized_manifest=local._ds.serialized_manifest(),
+                session=lance.Session(index_cache_size_bytes=0),
+                storage_options={"aws_access_key_id": "test",
+                                 "aws_secret_access_key": "test",
+                                 "aws_region": "us-east-1", "allow_http": "true",
+                                 "aws_endpoint": f"http://127.0.0.1:{server.server_port}",
+                                 "client_max_retries": "0"},
+            )
+            if phase == "import":
+                active.set()
+            checked = remote.checked_indexed_bm25(
+                query, index_name="text_idx", statistics=payload,
+                expected_snapshot_identity=remote.snapshot_identity,
+            )
+            if phase == "search":
+                active.set()
+                try:
+                    checked.search_indexed_segments(checked.segment_order)
+                except OSError:
+                    pass
+                else:
+                    raise AssertionError("assigned payload failure must propagate")
+            active.clear()
+            assert served, "no Python HTTP progress during native call"
+            if phase == "search":
+                assert any("/_indices/" in path for path in served)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+        """
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path), phase],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
 
 
 def test_create_inverted_index_progress_callback_error_on_last_start_aborts_build(
@@ -2893,6 +5002,39 @@ def test_fts_on_list(tmp_path):
     assert results.num_rows == 6
 
 
+@pytest.mark.parametrize("index_type", ["inverted", "fts"])
+def test_fts_index_config_document_granularity(tmp_path, index_type):
+    tags = [["alpha beta", "gamma alpha"], ["beta"], ["alpha"]]
+    ds = lance.write_dataset(pa.table({"id": [0, 1, 2], "tags": tags}), tmp_path)
+    config = IndexConfig(
+        index_type=index_type, parameters={"document_granularity": "list_element"}
+    )
+    expected = sorted(
+        (row, [pos])
+        for row, elements in enumerate(tags)
+        for pos, text in enumerate(elements)
+        if "alpha" in text.split()
+    )
+
+    def search():
+        return ds.to_table(full_text_query=MatchQuery("alpha", "tags"))
+
+    ds.create_scalar_index("tags", config, name="tags_idx")
+    hits = search()
+    assert "_doc_index" in hits.schema.names
+    assert (
+        sorted(zip(hits["id"].to_pylist(), hits["_doc_index"].to_pylist())) == expected
+    )
+
+    # An explicit argument still takes precedence over the config.
+    ds.create_scalar_index(
+        "tags", config, name="tags_idx", document_granularity=DocumentGranularity.ROW
+    )
+    hits = search()
+    assert "_doc_index" not in hits.schema.names
+    assert sorted(hits["id"].to_pylist()) == [0, 2]
+
+
 @pytest.mark.parametrize(
     "list_type",
     [
@@ -3021,6 +5163,33 @@ def test_fts_on_list_elements(tmp_path, list_type):
             "INVERTED",
             document_granularity=list_element,
         )
+
+
+def test_fts_on_nested_text_lists(tmp_path):
+    captions = pa.array(
+        [
+            [["red apple", None], None, ["green"]],
+            [],
+            None,
+            [[None]],
+            [["green"], ["red berry"]],
+        ],
+        type=pa.list_(pa.large_list(pa.string())),
+    )
+    ds = lance.write_dataset(
+        pa.table({"id": range(len(captions)), "captions": captions}),
+        tmp_path,
+        max_rows_per_file=2,
+    )
+    unit = DocumentGranularity.LIST_ELEMENT
+    query = MatchQuery("red", "captions", document_granularity=unit)
+    ds.create_scalar_index("captions", "INVERTED", document_granularity=unit)
+
+    hits = ds.to_table(columns=["id"], full_text_query=query, fast_search=True)
+    assert sorted(zip(hits["id"].to_pylist(), hits["_doc_index"].to_pylist())) == [
+        (0, [0, 0]),
+        (4, [1, 0]),
+    ]
 
 
 def test_fts_fuzzy_query(tmp_path):
@@ -4597,6 +6766,89 @@ def test_null_handling():
     check()
     dataset.create_scalar_index("y", index_type="BTREE")
     check()
+
+
+def test_bitmap_in_coalesces_adjacent_postings():
+    session = lance.Session(index_cache_size_bytes=0)
+    keys = np.arange(32768, dtype=np.int32) % 512
+    ds = lance.write_dataset(
+        pa.table({"key": keys, "id": np.arange(len(keys))}),
+        f"memory://bitmap-in-{uuid.uuid4()}",
+        session=session,
+    )
+    ds.create_scalar_index("key", "BITMAP")
+
+    def read(predicate):
+        scanner = ds.scanner(filter=predicate, columns=["id"], scan_in_order=True)
+        assert "ScalarIndexQuery" in scanner.explain_plan()
+        ds.io_stats_incremental()
+        data = scanner.to_table()
+        return data, ds.io_stats_incremental()
+
+    keys_in_reverse = ", ".join(str(key) for key in reversed(range(64, 320)))
+    expected, range_io = read("key >= 64 AND key < 320")
+    actual, in_io = read(f"key IN ({keys_in_reverse})")
+    assert actual.equals(expected)
+    assert in_io.read_iops <= range_io.read_iops + 2
+
+
+@pytest.mark.parametrize("read_memory_limit", [None, 8 * 1024 * 1024])
+@pytest.mark.parametrize("cache_size", [0, 16 * 1024])
+def test_bitmap_in_posting_runs_with_partial_coverage(
+    tmp_path, read_memory_limit, cache_size
+):
+    indexed = [value % 64 for value in range(512)] + [None]
+    appended = [60, None, 5, 23, 50]
+    session = lance.Session(
+        index_cache_size_bytes=cache_size, read_memory_limit=read_memory_limit
+    )
+    ds = lance.write_dataset(
+        pa.table({"key": indexed, "id": range(len(indexed))}),
+        tmp_path,
+        session=session,
+    )
+    ds.create_scalar_index("key", "BITMAP")
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "key": appended,
+                "id": range(len(indexed), len(indexed) + len(appended)),
+            }
+        ),
+        ds,
+        mode="append",
+    )
+
+    assert ds.session().read_memory_limit() == read_memory_limit
+    assert ds.describe_indices()[0].num_rows_indexed == len(indexed)
+
+    cases = [
+        (list(range(5, 17)) + list(range(22, 40)), False, False),
+        (list(range(5, 40, 2)), False, False),
+        (list(range(5, 17)) + list(range(22, 40)), True, False),
+        (list(range(5, 17)) + list(range(22, 40)), False, True),
+    ]
+    for keys, with_null, negate in cases:
+        literals = ", ".join(map(str, [*reversed(keys), keys[0], 999]))
+        if with_null:
+            literals += ", NULL"
+        predicate = f"key IN ({literals})"
+        if negate:
+            predicate = f"NOT ({predicate})"
+        scanner = ds.scanner(columns=["id"], filter=predicate, scan_in_order=True)
+        if not (with_null or negate):
+            assert "ScalarIndexQuery" in scanner.explain_plan()
+        wanted = set(keys)
+        expected = [
+            row
+            for row, key in enumerate(indexed + appended)
+            if key is not None and (key not in wanted if negate else key in wanted)
+        ]
+        assert scanner.to_table()["id"].to_pylist() == expected
+        limited = ds.scanner(
+            columns=["id"], filter=predicate, order_by=["id"], limit=11, offset=7
+        )
+        assert limited.to_table()["id"].to_pylist() == expected[7:18]
 
 
 def test_nan_handling(tmp_path: Path):
@@ -8675,6 +10927,112 @@ def test_row_address_index_maintenance(tmp_path, index_type):
     # both rows remain available through physical-address coverage as well.
     dataset.optimize.optimize_indices()
     _assert_row_address_case(index_type, dataset, 16)
+
+
+def test_require_full_scalar_index(tmp_path):
+    ds = lance.write_dataset(
+        pa.table({"id": [0, None, 2, 3]}), tmp_path, max_rows_per_file=2
+    )
+    ds.create_scalar_index("id", "BTREE")
+    defaults = {"scalar_index_policy": "require_full", "with_row_id": True}
+    saved = lance.dataset(tmp_path, default_scan_options=defaults)
+    covered = saved.scanner(filter="id IS NULL")
+    assert saved.schema.names == ["id", "_rowid"]
+    assert covered.dataset_schema == covered.to_table().schema
+    with pytest.raises(ValueError, match="require_full.*exact"):
+        saved.to_table()
+
+    ds = lance.write_dataset(pa.table({"id": [4, None]}), ds, mode="append")
+    opts = dict(filter="id IS NULL", scalar_index_policy="require_full")
+    assert ds.to_table(filter="id IS NULL").num_rows == 2
+    assert ds.to_table(filter="id IS NULL", fast_search=True).num_rows == 1
+    covered = ds.scanner(fragments=ds.get_fragments()[:2], **opts)
+    assert covered.to_table().num_rows == 1
+
+    pinned = ds.scanner(**opts)
+    for call in (pinned.explain_plan, pinned.count_rows, pinned.to_reader):
+        with pytest.raises(ValueError, match="require_full.*2 of 3 fragments"):
+            call()
+
+    ds.optimize.optimize_indices()
+    assert ds.to_table(**opts).equals(
+        ds.to_table(filter="id IS NULL", use_scalar_index=False)
+    )
+    with pytest.raises(ValueError, match="require_full.*2 of 3 fragments"):
+        pinned.to_table()
+
+
+@pytest.mark.parametrize("bitmaps", [(True, False), (False, True), (True, True)])
+def test_require_full_scalar_index_zonemap_nulls(tmp_path, bitmaps):
+    ds = lance.write_dataset(
+        pa.table({"v": [1, None, 2, None], "id": [1, 2, 3, 4]}),
+        tmp_path,
+        max_rows_per_file=2,
+    )
+    segments = [
+        ds.create_index_uncommitted(
+            column="v",
+            index_type=IndexConfig(
+                "ZONEMAP", {"rows_per_zone": 2, "store_null_bitmap": bitmap}
+            ),
+            name="v_z",
+            fragment_ids=[fragment.fragment_id],
+        )
+        for fragment, bitmap in zip(ds.get_fragments(), bitmaps)
+    ]
+    ds = ds.commit_existing_index_segments("v_z", "v", segments)
+    expected = ds.to_table(filter="v IS NULL", use_scalar_index=False)
+    assert ds.to_table(filter="v IS NULL").equals(expected)
+    assert ds.to_table(filter="v IS NOT NULL").equals(
+        ds.to_table(filter="v IS NOT NULL", use_scalar_index=False)
+    )
+    empty = ds.scanner(
+        fragments=[], filter="v IS NULL", scalar_index_policy="require_full"
+    )
+    assert empty.count_rows() == 0
+    assert empty.to_table().equals(expected.slice(0, 0))
+
+    for fragment, bitmap in zip(ds.get_fragments(), bitmaps):
+        subset = dict(fragments=[fragment], filter="v IS NULL")
+        scan = ds.scanner(**subset, scalar_index_policy="require_full")
+        if bitmap:
+            assert scan.to_table().equals(
+                ds.scanner(**subset, use_scalar_index=False).to_table()
+            )
+        else:
+            with pytest.raises(ValueError, match="require_full.*exact"):
+                scan.explain_plan()
+
+    strict = ds.scanner(filter="v IS NULL", scalar_index_policy="require_full")
+    if all(bitmaps):
+        assert strict.to_table().equals(expected)
+    else:
+        with pytest.raises(ValueError, match="require_full.*exact"):
+            strict.explain_plan()
+
+
+@pytest.mark.parametrize(
+    "predicate", ["id >= 0", pa.compute.field("id") >= 0], ids=["sql", "arrow"]
+)
+def test_require_full_scalar_index_count_rows(tmp_path, predicate):
+    ds = lance.write_dataset(pa.table({"id": [0, 1]}), tmp_path)
+    ds.create_scalar_index("id", "BTREE")
+    ds = lance.write_dataset(pa.table({"id": [2]}), ds, mode="append")
+    strict = {"scalar_index_policy": "require_full"}
+    saved = lance.dataset(tmp_path, default_scan_options=strict)
+    with pytest.raises(ValueError, match="require_full.*1 of 2 fragments"):
+        ds.count_rows(filter=predicate, **strict)
+    with pytest.raises(ValueError, match="require_full.*1 of 2 fragments"):
+        saved.count_rows(filter=predicate)
+    assert saved.count_rows(filter=predicate, scalar_index_policy="auto") == 3
+
+    empty = lance.dataset(tmp_path, default_scan_options={**strict, "fragments": []})
+    assert empty.count_rows(filter=predicate) == 0
+
+
+def test_scalar_index_policy_validation(ts_index_dataset):
+    with pytest.raises(ValueError, match="unknown scalar_index_policy 'always'"):
+        ts_index_dataset.scanner(scalar_index_policy="always")
 
 
 @pytest.mark.parametrize(

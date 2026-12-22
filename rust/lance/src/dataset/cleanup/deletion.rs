@@ -21,6 +21,7 @@ use lance_core::utils::tracing::{
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
 use lance_table::system_index::mem_wal::is_mem_wal_dir_name;
+use object_store::ObjectStoreExt;
 use object_store::path::Path;
 use std::collections::{HashMap, HashSet};
 use std::future;
@@ -155,6 +156,7 @@ impl<'a> CleanupTask<'a> {
     ) -> Result<DeleteState> {
         let cleanup_result = Mutex::new(CleanupRunResult {
             unresolved_local_reference,
+            mem_wal_blobs_orphan_gc_skipped: inspection.mem_wal_skip_blobs_orphan_gc,
             ..Default::default()
         });
         let deletes_files = self.action.deletes_files();
@@ -202,6 +204,8 @@ impl<'a> CleanupTask<'a> {
     pub(super) async fn local_staging_files(
         &self,
         verification_threshold: DateTime<Utc>,
+        mem_wal_blobs_watermark: Option<DateTime<Utc>>,
+        mem_wal_skip_blobs_orphan_gc: bool,
     ) -> Result<stream::BoxStream<'_, Result<CleanupFile>>> {
         let data_dir = self.dataset.data_dir();
         let blobs_dir = self.dataset.table_state.base.clone().join("_blobs");
@@ -233,8 +237,13 @@ impl<'a> CleanupTask<'a> {
         ];
         if self.fast_path {
             local_staging_roots.clear();
-        } else if self.inventory.is_some() {
-            local_staging_roots.retain(|(dir, _)| dir != &data_dir && dir != &blobs_dir);
+        } else {
+            if self.inventory.is_some() {
+                local_staging_roots.retain(|(dir, _)| dir != &data_dir && dir != &blobs_dir);
+            }
+            if mem_wal_skip_blobs_orphan_gc {
+                local_staging_roots.retain(|(dir, _)| dir != &blobs_dir);
+            }
         }
         // Avoid listing every dataset root on remote stores that cannot expose
         // hidden local staging files.
@@ -259,13 +268,21 @@ impl<'a> CleanupTask<'a> {
         }
         let local_staging_files = stream::iter(local_staging_roots)
             .flat_map(move |(dir, kind)| {
+                let is_blobs = dir == blobs_dir;
                 self.dataset
                     .table_state
                     .object_store
                     .read_local_staging_files(&dir)
                     .try_filter_map(move |meta| {
-                        let can_remove = self.policy.delete_unverified
-                            || meta.last_modified < verification_threshold;
+                        let protected = is_blobs
+                            && super::mem_wal::MemWalBlobsGuard::protects_blob(
+                                mem_wal_blobs_watermark,
+                                mem_wal_skip_blobs_orphan_gc,
+                                meta.last_modified,
+                            );
+                        let can_remove = !protected
+                            && (self.policy.delete_unverified
+                                || meta.last_modified < verification_threshold);
                         future::ready(Ok(can_remove.then_some(CleanupFile {
                             path: meta.location,
                             kind,
@@ -335,6 +352,54 @@ impl<'a> CleanupTask<'a> {
         self.fast_path || (!self.policy.delete_unverified && last_modified >= threshold)
     }
 
+    pub(super) fn maybe_in_progress_for_blobs(
+        &self,
+        last_modified: DateTime<Utc>,
+        threshold: DateTime<Utc>,
+        mem_wal_watermark: Option<DateTime<Utc>>,
+        mem_wal_skip_orphan_gc: bool,
+    ) -> bool {
+        super::mem_wal::MemWalBlobsGuard::protects_blob(
+            mem_wal_watermark,
+            mem_wal_skip_orphan_gc,
+            last_modified,
+        ) || self.maybe_in_progress(last_modified, threshold)
+    }
+
+    /// Whether MemWAL protection keeps `path`, a `_blobs/` object an expired
+    /// manifest may verify. Reads its `last_modified` when the caller has
+    /// none and the guard needs it; `None` if the object is already gone.
+    pub(super) async fn vetoes_verified_blob(
+        &self,
+        path: &Path,
+        last_modified: Option<DateTime<Utc>>,
+        inspection: &CleanupInspection,
+    ) -> Result<Option<bool>> {
+        let dir_id = inspection.inspected_mem_wal_dir_id.as_deref();
+        let skip = inspection.mem_wal_skip_blobs_orphan_gc;
+        if dir_id.is_none() || skip {
+            return Ok(Some(skip));
+        }
+        let last_modified = match last_modified {
+            Some(ts) => ts,
+            None => match self.dataset.table_state.object_store.inner.head(path).await {
+                Ok(meta) => meta.last_modified,
+                Err(object_store::Error::NotFound { .. }) => return Ok(None),
+                Err(error) => {
+                    return Err(Error::io(format!(
+                        "failed to read last_modified of {path} for MemWAL blob protection: {error}"
+                    )));
+                }
+            },
+        };
+        Ok(Some(super::mem_wal::MemWalBlobsGuard::vetoes_verified(
+            dir_id,
+            inspection.mem_wal_blobs_watermark,
+            skip,
+            last_modified,
+        )))
+    }
+
     pub(super) fn classify_path(&self, path: &Path) -> Option<ListedFile> {
         let relative_path = self.relative_listing_path(path);
         ListedFile::classify(&relative_path)
@@ -370,6 +435,7 @@ impl<'a> CleanupTask<'a> {
         let inspection = inspection;
         let state = self.delete_state(&inspection, payloads.unresolved_local_reference)?;
         let data_dir = self.dataset.data_dir();
+        let blobs_dir = self.dataset.table_state.base.clone().join("_blobs");
         let local_data_references = OnceCell::new();
         let local_sidecar_references = OnceCell::new();
 
@@ -378,6 +444,7 @@ impl<'a> CleanupTask<'a> {
             let inspection_ref = &inspection;
             let local_data_references = &local_data_references;
             let local_sidecar_references = &local_sidecar_references;
+            let is_blobs = dir == blobs_dir;
             self.dataset
                 .table_state
                 .object_store
@@ -401,8 +468,27 @@ impl<'a> CleanupTask<'a> {
                     telemetry::record_listed_object();
                     // If a file is new-ish then it might be part of an ongoing operation and so we only
                     // delete it if we can verify it is part of an old version.
-                    let maybe_in_progress =
-                        self.maybe_in_progress(obj_meta.last_modified, verification_threshold);
+                    let (maybe_in_progress, guarded) = if is_blobs {
+                        (
+                            self.maybe_in_progress_for_blobs(
+                                obj_meta.last_modified,
+                                verification_threshold,
+                                inspection_ref.mem_wal_blobs_watermark,
+                                inspection_ref.mem_wal_skip_blobs_orphan_gc,
+                            ),
+                            super::mem_wal::MemWalBlobsGuard::vetoes_verified(
+                                inspection_ref.inspected_mem_wal_dir_id.as_deref(),
+                                inspection_ref.mem_wal_blobs_watermark,
+                                inspection_ref.mem_wal_skip_blobs_orphan_gc,
+                                obj_meta.last_modified,
+                            ),
+                        )
+                    } else {
+                        (
+                            self.maybe_in_progress(obj_meta.last_modified, verification_threshold),
+                            false,
+                        )
+                    };
                     self.cleanup_file_if_not_referenced(
                         obj_meta.location,
                         obj_meta.size,
@@ -412,7 +498,7 @@ impl<'a> CleanupTask<'a> {
                         local_sidecar_references,
                     )
                     .await
-                    .map(|file| file.map(|file| (file, maybe_in_progress)))
+                    .map(|file| file.map(|file| (file, maybe_in_progress, guarded)))
                 })
                 .boxed()
         };
@@ -459,7 +545,6 @@ impl<'a> CleanupTask<'a> {
 
         // Both roots can contain payloads. Finish the join before the first delete.
         let base = &self.dataset.table_state.base;
-        let blobs_dir = base.clone().join("_blobs");
         let data = if self.fast_path || self.inventory.is_some() {
             let source = if let Some(inventory) = &self.inventory {
                 inventory
@@ -474,15 +559,19 @@ impl<'a> CleanupTask<'a> {
                     .map(move |(relative, &size_bytes)| {
                         let mut path = base.clone();
                         path.extend(relative.parts());
-                        Ok(CleanupFile {
-                            path,
-                            size_bytes,
-                            kind: CleanupFileKind::Data,
-                            unverified: false,
-                        })
+                        Ok((
+                            CleanupFile {
+                                path,
+                                size_bytes,
+                                kind: CleanupFileKind::Data,
+                                unverified: false,
+                            },
+                            None,
+                        ))
                     });
                 std::mem::take(&mut payloads.expired)
                     .stream()
+                    .map_ok(|file| (file, None))
                     .chain(stream::iter(files))
                     .boxed()
             };
@@ -491,15 +580,38 @@ impl<'a> CleanupTask<'a> {
             let local_data_references = &local_data_references;
             let local_sidecar_references = &local_sidecar_references;
             source
-                .try_filter_map(move |file| async move {
+                .try_filter_map(move |(file, last_modified)| async move {
                     if !self.in_data_scope(&file.path, data_dir, blobs_dir).await? {
                         return Ok(None);
                     }
+                    let is_blob = file.path.prefix_matches(blobs_dir);
+                    let young = if self.inventory.is_some() && is_blob {
+                        last_modified.is_none_or(|ts| {
+                            super::mem_wal::MemWalBlobsGuard::protects_blob(
+                                inspection.mem_wal_blobs_watermark,
+                                inspection.mem_wal_skip_blobs_orphan_gc,
+                                ts,
+                            )
+                        })
+                    } else {
+                        false
+                    };
+                    let guarded = if is_blob {
+                        let Some(guarded) = self
+                            .vetoes_verified_blob(&file.path, last_modified, inspection)
+                            .await?
+                        else {
+                            return Ok(None);
+                        };
+                        guarded
+                    } else {
+                        false
+                    };
                     let candidate = self
                         .cleanup_file_if_not_referenced(
                             file.path,
                             file.size_bytes,
-                            false,
+                            young,
                             inspection,
                             local_data_references,
                             local_sidecar_references,
@@ -509,7 +621,7 @@ impl<'a> CleanupTask<'a> {
                         if self.fast_path {
                             candidate.unverified = false;
                         }
-                        (candidate, false)
+                        (candidate, young, guarded)
                     }))
                 })
                 .boxed()
@@ -529,7 +641,7 @@ impl<'a> CleanupTask<'a> {
         let mut descriptors = super::external_merge::DescriptorQueue::default();
         let mut lookahead = Vec::new();
         let local_root = OnceCell::new();
-        while let Some((file, young)) = data.try_next().await? {
+        while let Some((file, young, guarded)) = data.try_next().await? {
             if file.kind == CleanupFileKind::Data
                 && matches!(file.path.extension(), Some("blob" | "payload"))
             {
@@ -539,7 +651,7 @@ impl<'a> CleanupTask<'a> {
                 let Some(key) = self.listed_payload_key(&file, &local_root).await? else {
                     continue;
                 };
-                payloads.list(key, file, young).await?;
+                payloads.list(key, file, young, guarded).await?;
             } else if file.kind == CleanupFileKind::Data {
                 descriptors.push(file, &mut payloads).await?;
             } else {
@@ -561,22 +673,27 @@ impl<'a> CleanupTask<'a> {
         // never be referenced, even inside a retained index or blob directory.
         // Scan without the retained-manifest cutoff: an orphan can be newer than
         // every retained manifest and still age past the unverified threshold.
-        let local_staging_files = self.local_staging_files(verification_threshold).await?;
-        let old_manifests = inspection.old_manifests.clone();
-        let manifest_files = stream::iter(old_manifests)
+        let local_staging_files = self
+            .local_staging_files(
+                verification_threshold,
+                inspection.mem_wal_blobs_watermark,
+                inspection.mem_wal_skip_blobs_orphan_gc,
+            )
+            .await?;
+        let manifest_files = stream::iter(&inspection.old_manifests)
             .map(|(path, expired)| async move {
                 let size_bytes = if self.fast_path {
                     expired.size_bytes.unwrap_or_default()
                 } else {
                     expired_manifest_size(
                         &self.dataset.table_state.object_store,
-                        &path,
+                        path,
                         expired.size_bytes,
                     )
                     .await?
                 };
                 Ok::<CleanupFile, Error>(CleanupFile {
-                    path,
+                    path: path.clone(),
                     kind: CleanupFileKind::Manifest,
                     unverified: false,
                     size_bytes,
@@ -588,7 +705,7 @@ impl<'a> CleanupTask<'a> {
         let auxiliary = descriptors
             .stream()
             .chain(stream::iter(lookahead.into_iter().map(Ok)))
-            .chain(unreferenced_files.map_ok(|(file, _)| file))
+            .chain(unreferenced_files.map_ok(|(file, _, _)| file))
             .chain(local_staging_files)
             .boxed();
         for (step, all_files) in [
@@ -608,7 +725,11 @@ impl<'a> CleanupTask<'a> {
             }
         }
         self.forget_versions(&state, &inspection).await?;
-        self.finish_deletion(state, verification_threshold).await
+        let result = self.finish_deletion(state, verification_threshold).await?;
+        if self.action.deletes_files() {
+            self.invalidate_stale_version_caches(&inspection).await;
+        }
+        Ok(result)
     }
 
     // False denotes an empty managed-namespace sweep. It must not prune directories.
@@ -893,7 +1014,11 @@ impl<'a> CleanupTask<'a> {
                 }
             }
         }
-        let cleanup_result = cleanup_result.into_inner().unwrap();
+        let mut cleanup_result = cleanup_result.into_inner().unwrap();
+        // The fast path skips listings, so its byte counts can come from managed
+        // blob extents and manifests whose listed size was missing. The listing
+        // path counts exact object sizes.
+        cleanup_result.stats.bytes_removed_is_estimate = self.fast_path;
         if deletes_files {
             telemetry::record_removals(&cleanup_result.stats);
         }

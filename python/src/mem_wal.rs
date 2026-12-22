@@ -28,8 +28,7 @@ use lance::dataset::mem_wal::{
     DatasetMemWalExt, LsmScanner, ShardSnapshot, ShardWriter, arrow_schema_with_field_ids,
     evaluate_sharding_spec,
 };
-use lance::dataset::scanner::DatasetRecordBatchStream;
-use lance_arrow::deepcopy::deep_copy_batch;
+use lance::dataset::scanner::{ColumnOrdering, DatasetRecordBatchStream};
 use lance_index::mem_wal::{
     CompactedSsTable as LanceCompactedSsTable, ShardingField, ShardingSpec,
 };
@@ -47,7 +46,7 @@ use crate::reader::LanceReader;
 use crate::rt;
 use crate::scanner::PyFullTextQuery;
 use crate::schema::LanceSchema as PyLanceSchema;
-use crate::utils::parse_distance_type;
+use crate::utils::{PyLance, parse_distance_type};
 
 /// Evaluate a MemWAL sharding spec against one PyArrow RecordBatch.
 #[pyfunction(name = "_evaluate_sharding_spec", signature = (batch, spec, schema))]
@@ -328,13 +327,8 @@ impl PyShardWriter {
             let Some(batch) = reader.next() else {
                 break;
             };
-            // FFI buffer lengths cannot reveal opaque owners such as NumPy
-            // allocations. Copy every buffer, including nulls and dictionary
-            // children, so buffered batches cannot retain those foreign owners.
-            let batch = deep_copy_batch(&batch?)
-                .map_err(|e| PyIOError::new_err(format!("Failed to copy batch: {e}")))?;
             buffer
-                .push(batch)
+                .push_copy(&batch?)
                 .map_err(|e| PyIOError::new_err(e.to_string()))?;
         }
         py.check_signals()?;
@@ -806,6 +800,24 @@ impl PyLsmScanner {
         slf.inner = Some(
             scanner
                 .filter(&expr)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+        );
+        Ok(slf)
+    }
+
+    /// Set the lexicographic ordering of visible rows before pagination.
+    pub fn order_by(
+        mut slf: PyRefMut<'_, Self>,
+        orderings: Option<Vec<PyLance<ColumnOrdering>>>,
+    ) -> PyResult<PyRefMut<'_, Self>> {
+        let scanner = slf
+            .inner
+            .take()
+            .ok_or_else(|| PyRuntimeError::new_err("Scanner has already been consumed"))?;
+        let orderings = orderings.map(|keys| keys.into_iter().map(|key| key.0).collect());
+        slf.inner = Some(
+            scanner
+                .order_by(orderings)
                 .map_err(|e| PyValueError::new_err(e.to_string()))?,
         );
         Ok(slf)
@@ -1342,12 +1354,12 @@ fn closed_memtable_stats(stats_before_close: MemTableStats) -> MemTableStats {
 mod tests {
     use arrow_array::{Int32Array, record_batch};
     use futures::FutureExt;
-    use lance::dataset::mem_wal::ShardWriterConfig;
+    use lance::dataset::mem_wal::WriterOptions;
     use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY;
 
     use super::*;
 
-    async fn open_writer(config: ShardWriterConfig) -> (ShardWriter, RecordBatch) {
+    async fn open_writer(options: WriterOptions) -> (ShardWriter, RecordBatch) {
         let batch = record_batch!(("id", Int32, [1])).unwrap();
         let mut dataset = LanceDataset::write(
             RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
@@ -1358,7 +1370,9 @@ mod tests {
         .unwrap();
         dataset.initialize_mem_wal().execute().await.unwrap();
         let writer = dataset
-            .mem_wal_writer(config.shard_id, config)
+            .mem_wal_writer_builder(Uuid::new_v4())
+            .with_options(options)
+            .open()
             .await
             .unwrap();
         (writer, batch)
@@ -1366,8 +1380,11 @@ mod tests {
 
     #[tokio::test]
     async fn flush_releases_writer_and_excludes_later_generations() {
-        let (writer, batch) =
-            open_writer(ShardWriterConfig::default().with_durable_write(false)).await;
+        let (writer, batch) = open_writer(WriterOptions {
+            durable_write: Some(false),
+            ..Default::default()
+        })
+        .await;
         writer.put(vec![batch.clone()]).await.unwrap();
         let inner = TokioMutex::new(Some(writer));
         {
@@ -1395,8 +1412,11 @@ mod tests {
 
     #[tokio::test]
     async fn flush_rejects_wal_only_writer() {
-        let (writer, _) =
-            open_writer(ShardWriterConfig::default().with_enable_memtable(false)).await;
+        let (writer, _) = open_writer(WriterOptions {
+            enable_memtable: Some(false),
+            ..Default::default()
+        })
+        .await;
         let inner = TokioMutex::new(Some(writer));
         let err = PyShardWriter::flush_pending(&inner).await.unwrap_err();
         assert!(matches!(err, lance::Error::InvalidInput { .. }));
@@ -1435,7 +1455,7 @@ mod tests {
                 .await
                 .unwrap();
             let writer = dataset
-                .mem_wal_writer(Uuid::new_v4(), ShardWriterConfig::default())
+                .mem_wal_writer_builder(Uuid::new_v4()).open()
                 .await
                 .unwrap();
             writer.put(vec![batch]).await.unwrap();

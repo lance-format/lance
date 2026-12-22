@@ -784,6 +784,65 @@ impl ScalarIndex for BloomFilterIndex {
         })?;
         Ok(ScalarIndexParams::for_builtin(BuiltinIndexType::BloomFilter).with_params(&params))
     }
+
+    async fn is_all_null(&self) -> Result<bool> {
+        if self.num_zones() == 0 {
+            return Ok(true);
+        }
+        let (bounds, null_rows) = if let Some(lazy) = &self.lazy {
+            let meta = lazy.load_zone_meta().await?;
+            if meta.bounds.iter().enumerate().any(|(i, bound)| {
+                bound.length > 0 && meta.has_null_bits[i / 8] & (1 << (i % 8)) == 0
+            }) {
+                return Ok(false);
+            }
+            let null_rows = lazy.load_null_rows(None).await?;
+            (meta.bounds.clone(), null_rows)
+        } else {
+            (
+                self.zones.iter().map(|zone| zone.bound.clone()).collect(),
+                self.null_rows.clone().map(Arc::new),
+            )
+        };
+        let Some(null_rows) = null_rows else {
+            return Ok(false);
+        };
+        let all_null = bounds.iter().all(|bound| {
+            if bound.length == 0 {
+                return true;
+            }
+            let Ok(fragment_id) = u32::try_from(bound.fragment_id) else {
+                return false;
+            };
+            match null_rows.get(&fragment_id) {
+                Some(lance_select::RowAddrSelection::Full) => true,
+                Some(lance_select::RowAddrSelection::Partial(rows)) => {
+                    let Some(end) = bound.start.checked_add(bound.length as u64) else {
+                        return false;
+                    };
+                    let (Ok(start), Ok(last)) =
+                        (u32::try_from(bound.start), u32::try_from(end - 1))
+                    else {
+                        return false;
+                    };
+                    rows.range_cardinality(start..=last) == bound.length as u64
+                }
+                None => false,
+            }
+        });
+        if all_null {
+            return Ok(true);
+        }
+        // Bounds include gaps from deletions made before training. An empty
+        // filter proves no non-null keys were inserted, regardless of the span.
+        if let Some(lazy) = &self.lazy {
+            return lazy.has_no_values().await;
+        }
+        Ok(self
+            .zones
+            .iter()
+            .all(|zone| zone.bloom_filter.to_bytes().iter().all(|&byte| byte == 0)))
+    }
 }
 
 fn remap_zone(
@@ -1046,6 +1105,16 @@ async fn merge_bloomfilter_segments(
         probability: first.0.probability,
     };
 
+    if new_data.is_none()
+        && let Some(files) = try_stream_ordered_merge(source_indices, &params, dest_store).await?
+    {
+        return Ok(CreatedIndex {
+            index_details: prost_types::Any::from_msg(&pb::BloomFilterIndexDetails::default())?,
+            index_version: BLOOMFILTER_INDEX_VERSION,
+            files,
+        });
+    }
+
     let mut blocks = Vec::new();
     let mut merged_null_rows = RowAddrTreeMap::new();
     let mut has_missing_null_bitmap = false;
@@ -1177,6 +1246,94 @@ async fn merge_bloomfilter_segments(
         index_version: BLOOMFILTER_INDEX_VERSION,
         files,
     })
+}
+
+/// Stream ordered, disjoint ranges without retaining all filter payloads.
+async fn try_stream_ordered_merge(
+    source_indices: &[(&BloomFilterIndex, &RoaringBitmap)],
+    params: &BloomFilterIndexBuilderParams,
+    dest_store: &dyn IndexStore,
+) -> Result<Option<Vec<IndexFile>>> {
+    const TARGET_BATCH_BYTES: usize = 8 * 1024 * 1024;
+    let mut sources = Vec::with_capacity(source_indices.len());
+    for (source, fragments) in source_indices {
+        if source.batch_remapper.is_some() {
+            return Ok(None);
+        }
+        if fragments.is_empty() {
+            continue;
+        }
+        let Some(lazy) = source.lazy.as_deref() else {
+            return Ok(None);
+        };
+        if source.frag_reuse_index.is_some()
+            || source.number_of_items != params.number_of_items
+            || source.probability != params.probability
+        {
+            return Ok(None);
+        }
+        let meta = lazy.load_zone_meta().await?;
+        let mut kept = meta.bounds.iter().filter_map(|bound| {
+            u32::try_from(bound.fragment_id)
+                .is_ok_and(|f| fragments.contains(f))
+                .then_some((bound.fragment_id, bound.start))
+        });
+        let first = kept.next();
+        let mut last = first;
+        for key in kept {
+            if last.is_some_and(|prev| prev > key) {
+                return Ok(None);
+            }
+            last = Some(key);
+        }
+        sources.push((first, last, lazy, *fragments));
+    }
+    if sources.is_empty() {
+        return Ok(None);
+    }
+    // Preserve the previous stable sort, including within-source ties. Equal
+    // ranges across sources (including edge ties) use the old full merge.
+    sources.sort_by_key(|item| item.0);
+    if sources.windows(2).any(|pair| {
+        pair[0]
+            .1
+            .zip(pair[1].0)
+            .is_some_and(|(end, start)| end >= start)
+    }) {
+        return Ok(None);
+    }
+
+    let mut schema = BLOOMFILTER_SCHEMA.as_ref().clone();
+    schema.metadata.insert(
+        BLOOMFILTER_ITEM_META_KEY.to_string(),
+        params.number_of_items.to_string(),
+    );
+    schema.metadata.insert(
+        BLOOMFILTER_PROBABILITY_META_KEY.to_string(),
+        params.probability.to_string(),
+    );
+    let file = dest_store
+        .new_index_file(BLOOMFILTER_FILENAME, Arc::new(schema))
+        .await?;
+    let mut writer = BloomFilterBatchWriter::new(file, MAX_BLOOMFILTER_ARRAY_LENGTH);
+    let mut null_rows = RowAddrTreeMap::new();
+    let mut has_missing_null_bitmap = false;
+    for (_, _, lazy, fragments) in sources {
+        match lazy.load_null_rows(None).await? {
+            Some(rows) => {
+                let mut filtered = rows.as_ref().clone();
+                filtered.retain_fragments(fragments.iter());
+                null_rows |= &filtered;
+            }
+            None => has_missing_null_bitmap = true,
+        }
+        lazy.emit_merge_zones(fragments, &mut writer, TARGET_BATCH_BYTES)
+            .await?;
+    }
+    let file = writer
+        .finish((!has_missing_null_bitmap).then_some(null_rows))
+        .await?;
+    Ok(Some(vec![file]))
 }
 
 fn default_number_of_items() -> u64 {

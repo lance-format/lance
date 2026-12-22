@@ -233,7 +233,7 @@ fn carry_coverage<T: TableVersion>(
         .collect::<RoaringBitmap>();
 
     let mut merged_coverage = staged_coverage.clone();
-    frag_reuse_index.remap_fragment_bitmap(&mut merged_coverage)?;
+    frag_reuse_index.remap_fragment_bitmap_for_index(&mut merged_coverage, index_name)?;
 
     // An applicable mapping can still be short of what these segments need.
     // Fragments compacted more than once need every link in the chain, and a trim
@@ -1121,7 +1121,7 @@ pub(crate) async fn validate_srid_fri_staged_coverage(
         let details = frag_reuse::load_frag_reuse_index_details(dataset, entry).await?;
         let reuse = frag_reuse::open_frag_reuse_index(entry.uuid, &details).await?;
         let mut projected = coverage.clone();
-        reuse.remap_fragment_bitmap(&mut projected)?;
+        reuse.remap_fragment_bitmap_for_index(&mut projected, &segment.name)?;
 
         // A segment may describe its source snapshot correctly while a later
         // compaction moves rows whose indexed values have since changed.
@@ -1311,6 +1311,44 @@ pub(super) async fn validate_srid_merge_sources(
     Ok(without_build_proof)
 }
 
+/// Whether every source is proven built on `dataset`'s snapshot, by this call's
+/// own build or by a coverage record bound to exactly this snapshot. A stamped
+/// version is not proof: a merge carries its oldest input's version but can hold
+/// values written after it.
+pub(super) async fn sources_built_on_snapshot(
+    dataset: &Dataset,
+    sources: &[IndexMetadata],
+    local_built_indices: &[IndexMetadata],
+) -> Result<bool> {
+    let version = dataset.manifest.version;
+    for source in sources {
+        if source.dataset_version != version {
+            return Ok(false);
+        }
+        let Some(coverage) = &source.fragment_bitmap else {
+            return Ok(false);
+        };
+        let mut unproven = coverage & dataset.fragment_bitmap().as_ref();
+        if let Some(built) = local_built_coverage(local_built_indices, source) {
+            unproven -= built;
+        }
+        if unproven.is_empty() {
+            continue;
+        }
+        let Some(record) = read_staged_coverage_record(dataset, source)
+            .await?
+            .filter(|(record, _)| record.snapshot_version == version)
+        else {
+            return Ok(false);
+        };
+        match staged_v0::validate_build(dataset, source, Some(record)).await? {
+            Some(build) if unproven.is_subset(&build.physical) => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
 async fn unverified_coverage(
     dataset: &Dataset,
     segment: &IndexMetadata,
@@ -1355,6 +1393,7 @@ async fn unverified_coverage(
         return Ok(coverage);
     }
     let record = read_staged_coverage_record(dataset, segment).await?;
+    let has_record = record.is_some();
     if record
         .as_ref()
         .is_some_and(|(record, _)| other_detached(record.snapshot_version))
@@ -1448,6 +1487,19 @@ async fn unverified_coverage(
     });
     let mut seen = verified.clone();
     let indexed = indexed_field_ids(dataset.schema(), &segment.fields, &segment.covering_fields)?;
+    // The walk below reads every version since the build, which is slow on a
+    // busy table; a record written with the segment avoids it.
+    tracing::warn!(
+        index_uuid = %segment.uuid,
+        built_version = segment.dataset_version,
+        current_version = dataset.manifest.version,
+        reason = if has_record {
+            "coverage record did not settle all coverage"
+        } else {
+            "no coverage record"
+        },
+        "Verifying index coverage by reading every table version since the segment was built"
+    );
     let mut history = History::new(dataset).await?;
     let versions: Vec<_> = history
         .retained
@@ -1638,7 +1690,7 @@ async fn find_registered_v0_sources(
         };
         let sources = physical - dataset.fragment_bitmap().as_ref();
         let mut destinations = sources.clone();
-        reuse.remap_fragment_bitmap(&mut destinations)?;
+        reuse.remap_fragment_bitmap_for_index(&mut destinations, &segment.name)?;
         destinations &= dataset.fragment_bitmap().as_ref();
         if destinations.is_empty() || !destinations.is_subset(unverified) {
             continue;

@@ -105,6 +105,34 @@ On Linux, a restricted process may be unable to identify the filesystem of an op
     To remove a version that has been tagged, you must first `LanceDataset.tags.delete()`
     the associated tag. 
 
+### Publish a validated snapshot
+
+`update` retains the old metadata. A later `replace_metadata` by name could
+apply the validation result to a different release. Use `publish` to replace the
+target and all metadata together if the observed tag is still current.
+
+```python
+release = ds.tags.observe("prod")
+try:
+    target = ds.checkout_version(("candidate", 2))
+    if validate(target):
+        release.publish(target, metadata={"qa": "passed", "run": "r17"})
+finally:
+    release.close()
+```
+
+Keep the checkout unchanged throughout validation and publication. An empty
+map clears all metadata. Lance rereads the committed manifest and checks the
+branch generation before writing the tag. After a conflict, observe the tag
+again and reconsider the release. If the response is lost, first read the tag
+to see whether publication succeeded.
+
+This requires a native write-once manifest with a transaction and timestamp.
+The same storage limits as `observe` apply. Use native memory, supported local
+Unix filesystems with Lance coordination, or native GCS or Azure with the
+default HTTP transport. Cloud writes must fit a single PUT. Coordinate cleanup
+and table deletion separately while validating and publishing a version.
+
 ## Branches
 
 Branches manage parallel lines of dataset evolution. You can create a branch from an existing version or tag, read and write to it independently, and checkout different branches. You can `create`, `delete`, `list`, and `checkout` branches.
@@ -269,6 +297,27 @@ references to them in the metadata map.
     ```
 
 If a local branch deletion reports a path conflict and the branch is still listed, resolve the conflicting path and retry the delete. If cleanup failed after Lance removed the branch reference, ordinary deletion reports that the branch does not exist. To finish cleanup from Rust, resolve the conflict, coordinate with other writers to keep the name unused, verify that the branch is still absent, then call `Dataset::force_delete_branch`.
+
+When a tag write and branch deletion overlap, one or both operations can report a
+conflict. Read the branch and tags again before retrying. This also applies to
+forced deletion, reserving a child from the source branch, completing a
+reservation, and creating branches under a shared top-level directory during
+recursive cleanup. A conflict during cleanup can occur after the branch
+reference was removed. After resolving the conflict, check whether the branch
+still exists before retrying cleanup.
+
+Writers coordinate through temporary objects under `_refs/intents/`. They need
+permission to write, list and delete these objects. This requires strongly
+consistent reads and listings and clients that all follow the protocol. Coordinate
+writers externally when using older clients, storage with delayed visibility,
+or different names for the same physical branch.
+
+An interrupted request or a failed cleanup can leave an operation record behind.
+The conflict reports its path. Records do not expire because a delayed request
+could still complete. Before removing a record manually, stop writers, confirm
+that no requests can still take effect, and check the branch reference, tags and
+version files to determine what completed. Remove only the confirmed abandoned
+record. If you cannot establish the outcome, keep the record and investigate.
 
 !!! note
 

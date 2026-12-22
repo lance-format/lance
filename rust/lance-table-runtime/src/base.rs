@@ -20,7 +20,6 @@ use tokio::sync::OnceCell;
 
 use crate::caches::DSMetadataCache;
 use crate::paths::{DATA_DIR, INDICES_DIR, TRANSACTIONS_DIR};
-use crate::refs::Refs;
 use crate::{Table, TableState, TableView};
 
 /// Coalesces concurrent first resolutions into one store build. Keyed by
@@ -763,10 +762,9 @@ impl TableView<'_> {
             object_store.apply_wrapper(wrapper.as_ref());
         }
         cloned.state.object_store = Arc::new(object_store);
-        cloned.refs = Refs::new(
+        cloned.refs.rebind(
             cloned.state.object_store.clone(),
             cloned.state.commit_handler.clone(),
-            cloned.branch_location(),
         );
 
         let store_params = self

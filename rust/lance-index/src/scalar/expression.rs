@@ -334,6 +334,24 @@ pub trait ScalarIndexPlanner: std::fmt::Debug + Send + Sync {
     fn plan<'a>(&self, conjuncts: &'a [Expr]) -> Option<ScalarIndexPlan<'a>>;
 }
 
+// Execution combines all segments with the chosen name. A ZoneMap without
+// a null bitmap makes the whole IS NULL lookup inexact, even when a segment
+// with exact null positions was registered first.
+fn first_null_query(
+    mut queries: impl Iterator<Item = IndexedExpression>,
+) -> Option<IndexedExpression> {
+    let mut first = queries.next()?;
+    if let Some(ScalarIndexExpr::Query(search)) = &mut first.scalar_query
+        && !search.needs_recheck
+    {
+        search.needs_recheck = queries.any(|other| {
+            matches!(other.scalar_query, Some(ScalarIndexExpr::Query(segment))
+                if segment.index_name == search.index_name && segment.needs_recheck)
+        });
+    }
+    Some(first)
+}
+
 /// A generic parser that wraps multiple scalar query parsers
 ///
 /// It will search each parser in order and return the first non-None result
@@ -426,9 +444,11 @@ impl ScalarQueryParser for MultiQueryParserView<'_> {
             .find_map(|parser| parser.visit_is_bool(column, value))
     }
     fn visit_is_null(&self, column: &str) -> Option<IndexedExpression> {
-        self.parsers
-            .iter()
-            .find_map(|parser| parser.visit_is_null(column))
+        first_null_query(
+            self.parsers
+                .iter()
+                .filter_map(|parser| parser.visit_is_null(column)),
+        )
     }
     fn visit_comparison(
         &self,
@@ -496,9 +516,11 @@ impl ScalarQueryParser for MultiQueryParser {
             .find_map(|parser| parser.visit_is_bool(column, value))
     }
     fn visit_is_null(&self, column: &str) -> Option<IndexedExpression> {
-        self.parsers
-            .iter()
-            .find_map(|parser| parser.visit_is_null(column))
+        first_null_query(
+            self.parsers
+                .iter()
+                .filter_map(|parser| parser.visit_is_null(column)),
+        )
     }
     fn visit_comparison(
         &self,
@@ -1523,11 +1545,14 @@ impl IndexedExpression {
     ///
     /// If the expression contains both an index query and a refine expression then it
     /// cannot be negated today and None will be returned (we give up trying to use indices)
+    ///
+    /// An inexact index query and one that reports NULL rows as FALSE cannot be negated
+    /// either, because the negation would claim rows that do not match.
     fn maybe_not(self) -> Option<Self> {
         match (self.scalar_query, self.refine_expr) {
             (Some(_), Some(_)) => None,
             (Some(scalar_query), None) => {
-                if scalar_query.needs_recheck() {
+                if scalar_query.needs_recheck() || !scalar_query.reports_null_rows() {
                     return None;
                 }
                 Some(Self {
@@ -6465,6 +6490,22 @@ mod tests {
             )),
             false,
         );
+    }
+
+    #[test]
+    fn null_recheck_is_scoped_to_the_chosen_index() {
+        let mut multi = MultiQueryParser::single(Box::new(
+            SargableQueryParser::new("a".into(), "ZoneMap".into(), true).with_exact_null_tracking(),
+        ));
+        for name in ["b", "a"] {
+            multi.add(Box::new(SargableQueryParser::new(
+                name.into(),
+                "ZoneMap".into(),
+                true,
+            )));
+            let query = multi.visit_is_null("v").unwrap().scalar_query.unwrap();
+            assert_eq!(query.needs_recheck(), name == "a");
+        }
     }
 
     #[test]

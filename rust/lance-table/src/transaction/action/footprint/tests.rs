@@ -2407,35 +2407,36 @@ fn check_verdict(ours: &Operation, committed: &[Operation]) -> Verdict {
     Footprint::of(&Transaction::new(read.version, ours.clone(), None), &read).check(&window)
 }
 
+fn append_local(token: u32) -> Vec<Action> {
+    vec![
+        Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+            id: Ref::Local(token),
+            physical_rows: 3,
+            row_id_meta: None,
+            last_updated_at_version_meta: None,
+            created_at_version_meta: None,
+            clustering_id: None,
+            metadata: Default::default(),
+            data_change: true,
+        })),
+        Action::AddDataFile(
+            AddDataFile::try_new_unchecked(
+                Ref::Local(token),
+                DataFile {
+                    column_indices: vec![0, 1].into(),
+                    ..unbound(field_file(&format!("new-{token}"), A))
+                },
+                vec![FieldRef::Committed(A), FieldRef::Committed(C)],
+                None,
+                true,
+            )
+            .unwrap(),
+        ),
+    ]
+}
+
 #[test]
 fn test_composite_key_assertions_across_steps() {
-    let append_local = |token: u32| -> Vec<Action> {
-        vec![
-            Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
-                id: Ref::Local(token),
-                physical_rows: 3,
-                row_id_meta: None,
-                last_updated_at_version_meta: None,
-                created_at_version_meta: None,
-                clustering_id: None,
-                metadata: Default::default(),
-                data_change: true,
-            })),
-            Action::AddDataFile(
-                AddDataFile::try_new_unchecked(
-                    Ref::Local(token),
-                    DataFile {
-                        column_indices: vec![0, 1].into(),
-                        ..unbound(field_file(&format!("new-{token}"), A))
-                    },
-                    vec![FieldRef::Committed(A), FieldRef::Committed(C)],
-                    None,
-                    true,
-                )
-                .unwrap(),
-            ),
-        ]
-    };
     let keyed_step = |token: u32, hashes: &[u64]| {
         let mut actions = append_local(token);
         actions.push(key_assertion(hashes));
@@ -2514,4 +2515,183 @@ fn test_empty_key_assertion_and_key_schema_evolution_conflicts() {
         found.cause,
         ConflictCause::Changed(Part::FieldDefinition(A))
     );
+}
+
+#[rstest::rstest]
+#[case::shared_domain_disjoint(A, 99, true)]
+#[case::domain_missing_from_one_step(C, 99, false)]
+#[case::collision_in_two_domain_step(A, 11, false)]
+#[case::collision_in_one_domain_step(A, 23, false)]
+fn key_evidence_must_cover_every_inserting_step(
+    #[case] field: i32,
+    #[case] hash: u64,
+    #[case] compatible: bool,
+    #[values(false, true)] reverse_steps: bool,
+) {
+    let a = FieldRef::Committed(A);
+    let c = FieldRef::Committed(C);
+    let both_keys = keyed_insert(&[(a, &[11]), (c, &[41])]);
+    let mut only_a = append_local(1);
+    only_a.push(key_assertion(&[23]));
+    let mut steps = vec![
+        UserStep::new("both domains", both_keys),
+        UserStep::new("only a", only_a),
+    ];
+    if reverse_steps {
+        steps.reverse();
+    }
+    let committed = Operation::CompositeOperation(CompositeOperation::new(steps));
+    let ours = set(keyed_insert(&[(FieldRef::Committed(field), &[hash])]));
+    let verdict = check_verdict(&ours, &[committed]);
+    assert_eq!(
+        matches!(verdict, Verdict::Compatible(_)),
+        compatible,
+        "{verdict:?}"
+    );
+}
+
+#[rstest::rstest]
+#[case::first(Some(0), false)]
+#[case::middle(Some(1), false)]
+#[case::last(Some(2), false)]
+#[case::unknown_middle(Some(1), true)]
+#[case::all_disjoint(None, false)]
+fn key_conflict_in_an_intervening_commit(#[case] culprit: Option<usize>, #[case] unknown: bool) {
+    let ours = merge_insert(&[42]);
+    let committed = (0..3)
+        .map(|i| {
+            if culprit == Some(i) {
+                if unknown {
+                    append()
+                } else {
+                    merge_insert(&[42])
+                }
+            } else {
+                merge_insert(&[i as u64])
+            }
+        })
+        .collect::<Vec<_>>();
+    match (check_verdict(&ours, &committed), culprit) {
+        (Verdict::Conflict(found), Some(index)) => assert_eq!(found.committed, Some(index)),
+        (Verdict::Compatible(_), None) => {}
+        (verdict, _) => panic!("unexpected key verdict: {verdict:?}"),
+    }
+}
+
+fn v1_delete_frag0(at: &Manifest, df: Option<DeletionFile>) -> Operation {
+    let mut frag = at.fragments[0].clone();
+    frag.deletion_file = df;
+    Operation::Delete {
+        updated_fragments: vec![frag],
+        deleted_fragment_ids: vec![],
+        predicate: String::new(),
+    }
+}
+
+#[test]
+fn test_aba_deletion_cycle_conflicts() {
+    let read = table();
+    let set_frag0 = |at: &Manifest| v1_delete_frag0(at, Some(deletion_file(1)));
+    let restore_frag0 = |at: &Manifest| v1_delete_frag0(at, None);
+
+    let v2_pending = delete_rows(0);
+    let Verdict::Conflict(v2_conflict) =
+        verdict_over(&read, &v2_pending, &[|_| delete_rows(0), restore_frag0])
+    else {
+        panic!("expected conflict on V2 delete -> V1 restore cycle");
+    };
+    assert_eq!(
+        v2_conflict.cause,
+        ConflictCause::Changed(Part::Deletions(0))
+    );
+
+    let Verdict::Conflict(v1_aba_conflict) =
+        verdict_over(&read, &v2_pending, &[set_frag0, restore_frag0])
+    else {
+        panic!("expected conflict on V1 delete -> V1 restore cycle");
+    };
+    assert_eq!(
+        v1_aba_conflict.cause,
+        ConflictCause::Changed(Part::Deletions(0))
+    );
+
+    let v1_pending = Operation::Update {
+        removed_fragment_ids: vec![],
+        updated_fragments: vec![read.fragments[0].clone()],
+        new_fragments: vec![],
+        fields_for_preserving_frag_bitmap: vec![],
+        update_mode: Some(UpdateMode::RewriteRows),
+        inserted_rows_filter: None,
+        compacted_sstables: vec![],
+        fields_modified: vec![],
+        mem_wal_dir_id: None,
+        updated_fragment_offsets: None,
+    };
+    let Verdict::Conflict(v1_conflict) =
+        verdict_over(&read, &v1_pending, &[|_| delete_rows(0), restore_frag0])
+    else {
+        panic!("expected conflict for V1 Update over ABA deletion cycle");
+    };
+    assert_eq!(
+        v1_conflict.cause,
+        ConflictCause::Changed(Part::Deletions(0))
+    );
+
+    // Column-only rewrites still commute with deletion changes on the same fragment.
+    let v1_col_only = |at: &Manifest| -> Operation {
+        let mut updated = at.fragments[0].clone();
+        updated.files[1].path = "c-v1-reencoded-0.lance".into();
+        Operation::Update {
+            removed_fragment_ids: vec![],
+            updated_fragments: vec![updated],
+            new_fragments: vec![],
+            fields_for_preserving_frag_bitmap: vec![],
+            update_mode: Some(UpdateMode::RewriteColumns),
+            inserted_rows_filter: None,
+            compacted_sstables: vec![],
+            fields_modified: vec![C as u32],
+            mem_wal_dir_id: None,
+            updated_fragment_offsets: None,
+        }
+    };
+    assert!(matches!(
+        verdict_over(&read, &delete_rows(0), &[v1_col_only]),
+        Verdict::Compatible(_)
+    ));
+    assert!(matches!(
+        verdict_over(&read, &reencode_c(0), &[|_| delete_rows(0), restore_frag0]),
+        Verdict::Compatible(_)
+    ));
+}
+
+#[test]
+fn test_merge_aba_deletion_cycle_conflicts() {
+    fn merge_frag0(at: &Manifest, df: Option<DeletionFile>) -> Operation {
+        let mut fragments = (*at.fragments).clone();
+        fragments[0].deletion_file = df;
+        Operation::Merge {
+            fragments,
+            schema: at.schema.clone(),
+            preserves_nullability: true,
+        }
+    }
+
+    let read = table();
+    let Verdict::Conflict(conflict) = verdict_over(
+        &read,
+        &delete_rows(0),
+        &[
+            |at| merge_frag0(at, Some(deletion_file(1))),
+            |at| merge_frag0(at, None),
+        ],
+    ) else {
+        panic!("expected conflict on Merge ABA deletion cycle");
+    };
+    assert_eq!(conflict.cause, ConflictCause::Changed(Part::Deletions(0)));
+
+    // A Merge that leaves deletion_file unchanged still commutes with SetDeletionFile.
+    assert!(matches!(
+        verdict_over(&read, &delete_rows(0), &[|at| merge_frag0(at, None)]),
+        Verdict::Compatible(_)
+    ));
 }

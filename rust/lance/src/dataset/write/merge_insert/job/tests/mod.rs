@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+mod build_side;
 mod indexed;
 mod plans;
 mod spilled_lineage;
@@ -50,3 +51,41 @@ pub(super) use lance_table::format::RowIdMeta;
 pub(super) use lance_table::rowids::version::RowDatasetVersionMeta;
 pub(super) use std::collections::HashMap;
 pub(super) use std::io::Write;
+
+/// Planning entry points for tests, resolving the route as execution does.
+impl MergeInsertJob {
+    /// Plans the merge as `execute` runs a streamed source: replayed when
+    /// retries can spill, one-shot otherwise.
+    async fn create_plan(self, provider: Arc<dyn TableProvider>) -> Result<Arc<dyn ExecutionPlan>> {
+        let source_mode = self.stream_source_mode();
+        Ok(self
+            .plan_with_source(provider, source_mode, None, BuildSideChoice::Auto)
+            .await?
+            .plan)
+    }
+
+    /// The plan engine's route for `source`, or `None` on the legacy engine.
+    async fn plan_route(&self, source: &Schema) -> Result<Option<PlanRoute>> {
+        let (route, _) = self.resolve_route(source).await?;
+        Ok(match route.engine {
+            EngineRoute::Plan(route) => Some(route),
+            EngineRoute::Legacy(_) => None,
+        })
+    }
+
+    /// [`Self::create_plan_with_source`] on the route resolved for `provider`.
+    async fn plan_with_source(
+        self,
+        provider: Arc<dyn TableProvider>,
+        source_mode: SourceProviderMode,
+        prepared_source: Option<&PreparedSource>,
+        build_side: BuildSideChoice,
+    ) -> Result<PlannedMerge> {
+        let route = self
+            .plan_route(provider.schema().as_ref())
+            .await?
+            .expect("the merge should run on the plan engine");
+        self.create_plan_with_source(route, provider, source_mode, prepared_source, build_side)
+            .await
+    }
+}

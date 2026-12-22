@@ -80,3 +80,4 @@ mod optimize;
 mod optimize_deletions;
 mod statistics;
 pub(super) mod support;
+mod vector_compatibility;

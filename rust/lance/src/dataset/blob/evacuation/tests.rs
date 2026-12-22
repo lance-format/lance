@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     dataset::{
-        DeleteBuilder, ReadParams, WriteParams,
+        DeleteBuilder, InsertBuilder, ReadParams, WriteParams,
         blob::test_util::{managed_blob_schema, with_legacy_blob_reads},
         builder::DatasetBuilder,
         cleanup::CleanupPolicy,
@@ -25,6 +25,7 @@ use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_table::{feature_flags::MANAGED_BLOBS_META_KEY, format::BasePath};
+use lance_table_runtime::blob::evacuation::pinned_paths;
 use lance_table_runtime::{
     blob::{
         BlobDescriptor, BlobDescriptorArrayBuilder, BlobRange, blob_field, locate::StoredBlob,
@@ -33,6 +34,7 @@ use lance_table_runtime::{
     fragment::FragReadConfig,
 };
 use rstest::rstest;
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::{fs, sync::Arc};
 
@@ -708,16 +710,18 @@ async fn write_columns(
     let (fields, arrays) = columns.into_iter().unzip();
     let schema = Arc::new(managed_blob_schema(fields));
     let batch = RecordBatch::try_new(schema.clone(), arrays).unwrap();
-    let ds = Dataset::write(
-        RecordBatchIterator::new([Ok(batch)], schema),
-        dir,
-        Some(WriteParams {
-            data_storage_version: params.data_storage_version.or(Some(LanceFileVersion::V2_2)),
-            ..params
-        }),
-    )
-    .await
-    .unwrap();
+    let write_params = WriteParams {
+        data_storage_version: params.data_storage_version.or(Some(LanceFileVersion::V2_2)),
+        ..params
+    };
+    let mut insert = InsertBuilder::new(dir).with_params(&write_params);
+    if write_params.max_rows_per_file >= batch.num_rows() {
+        insert = insert.with_preassigned_data_file_name(format!("{}.lance", uuid::Uuid::new_v4()));
+    }
+    let ds = insert
+        .execute_stream(RecordBatchIterator::new([Ok(batch)], schema))
+        .await
+        .unwrap();
     let root = std::path::Path::new(dir.as_ref()).join("_blobs");
     fs::create_dir_all(&root).unwrap();
     fs::write(root.join("shared.blob"), b"0123456789").unwrap();
@@ -1108,11 +1112,31 @@ async fn sibling_blob_producer_liveness(
         WriteParams {
             initial_bases: separate_base
                 .then(|| vec![BasePath::new(7, base.to_string(), None, false)]),
-            target_bases: separate_base.then(|| vec![7]),
             ..Default::default()
         },
     )
     .await;
+    if separate_base {
+        let mut fragments = ds.manifest.fragments.to_vec();
+        let file = &mut fragments[0].files[0];
+        let src = std::path::Path::new(dir.as_ref())
+            .join("data")
+            .join(&file.path);
+        let dst = std::path::Path::new(base.as_ref()).join(&file.path);
+        fs::rename(&src, &dst).unwrap();
+        file.base_id = Some(7);
+        let overwrite = Operation::Overwrite {
+            schema: ds.schema().clone(),
+            fragments,
+            config_upsert_values: None,
+            initial_bases: None,
+        };
+        let version = ds.version_id();
+        ds = CommitBuilder::new(Arc::new(ds))
+            .execute(Transaction::new(version, overwrite, None))
+            .await
+            .unwrap();
+    }
     let file = &ds.manifest.fragments[0].files[0];
     let producer_path = file.path.clone();
     assert_eq!(file.fields.len(), 2);

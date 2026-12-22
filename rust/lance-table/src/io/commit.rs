@@ -54,8 +54,10 @@ use url::Url;
 pub mod dynamodb;
 pub mod external_manifest;
 mod local_initial;
+mod manifest_target;
 #[doc(hidden)]
 pub use local_initial::InitialHistoryLock;
+use manifest_target::ManifestTarget;
 
 use lance_core::{Error, Result};
 use lance_io::object_store::{
@@ -863,6 +865,29 @@ pub(crate) fn default_list_manifest_locations<'a>(
     }
 }
 
+/// Physical candidates for numbered checkout before namespace registration.
+/// Filter before inferring the order. A nested V2 registration can sort ahead
+/// of a V1 history, whose filenames require numeric sorting.
+#[doc(hidden)]
+pub fn list_canonical_manifests<'a>(
+    base_path: &'a Path,
+    object_store: &'a ObjectStore,
+    before: Option<u64>,
+) -> BoxStream<'a, Result<ManifestLocation>> {
+    let locations = list_manifests(base_path, &object_store.inner)
+        .try_filter(move |location| {
+            future::ready(
+                before.is_none_or(|upper| location.version < upper)
+                    && location.path
+                        == location
+                            .naming_scheme
+                            .manifest_path(base_path, location.version),
+            )
+        })
+        .boxed();
+    latest_first(locations, object_store.list_is_lexically_ordered)
+}
+
 fn latest_first(
     locations: BoxStream<'_, Result<ManifestLocation>>,
     list_is_lexically_ordered: bool,
@@ -961,6 +986,12 @@ pub enum InitialManifestPublication {
     Published,
 }
 
+/// Registered versions and their manifest timestamps, newest version first.
+/// A listing error stops traversal immediately. A manifest read error only
+/// applies once lookup reaches that version, after any newer storage-only gap.
+#[doc(hidden)]
+pub type VersionTimestamps<'a> = BoxStream<'a, Result<(u64, Result<DateTime<Utc>>)>>;
+
 /// Catalog responsible for protecting a table's tagged snapshots.
 #[lance_derive::async_trait]
 pub trait VersionTagResolver: Send + Sync {
@@ -978,6 +1009,21 @@ pub trait VersionTagResolver: Send + Sync {
     /// ```
     fn versions_derived_from_storage(&self) -> bool {
         false
+    }
+
+    /// Stream independently registered snapshots in descending version order
+    /// for timestamp lookup. None retains the handler's physical listing.
+    /// This read-only view must never be used as a maintenance inventory.
+    #[doc(hidden)]
+    fn registered_timestamps<'a>(
+        &'a self,
+        _base: &'a Path,
+        _uri: &'a str,
+        _store: &'a ObjectStore,
+        _registry: Arc<ObjectStoreRegistry>,
+        _params: Option<&'a ObjectStoreParams>,
+    ) -> Option<VersionTimestamps<'a>> {
+        None
     }
 
     /// Merge catalog tags into the storage inventory and resolve each pinned
@@ -1272,6 +1318,50 @@ pub trait CommitHandler: Debug + Send + Sync {
             manifest_writer,
             naming_scheme,
             transaction,
+        )
+        .await
+    }
+
+    /// Commit a manifest whose referenced data files are still uploading behind
+    /// `durability_barrier`.
+    ///
+    /// Implementations MUST NOT publish `manifest` (make it visible to readers)
+    /// unless `durability_barrier` resolves to `Ok(())`.
+    ///
+    /// The default implementation awaits `durability_barrier` first and then
+    /// delegates to [`Self::commit_with_transaction_id`], preserving strict
+    /// durability for all commit handlers (including single-PUT handlers like
+    /// [`ConditionalPutCommitHandler`], which still benefit from overlapping the
+    /// data upload with pre-commit `_versions/` catch-up).
+    ///
+    /// Two-step handlers such as [`RenameCommitHandler`] may override this to
+    /// overlap staging the temporary manifest with `durability_barrier`, gating
+    /// the final atomic publish on both succeeding.
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_with_barrier(
+        &self,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &Path,
+        object_store: &ObjectStore,
+        manifest_writer: ManifestWriter,
+        naming_scheme: ManifestNamingScheme,
+        transaction: Option<Transaction>,
+        transaction_uuid: &str,
+        read_version: u64,
+        durability_barrier: futures::future::BoxFuture<'static, Result<()>>,
+    ) -> std::result::Result<ManifestLocation, CommitError> {
+        durability_barrier.await.map_err(CommitError::OtherError)?;
+        self.commit_with_transaction_id(
+            manifest,
+            indices,
+            base_path,
+            object_store,
+            manifest_writer,
+            naming_scheme,
+            transaction,
+            transaction_uuid,
+            read_version,
         )
         .await
     }
@@ -1871,21 +1961,10 @@ impl CommitHandler for UnsafeCommitHandler {
             );
         }
 
-        let version_path = naming_scheme.manifest_path(base_path, manifest.version);
+        let target = ManifestTarget::new(object_store, base_path, manifest.version, naming_scheme);
         let res =
-            manifest_writer(object_store, manifest, indices, &version_path, transaction).await?;
-
-        write_version_hint(object_store, base_path, manifest.version).await;
-
-        Ok(ManifestLocation {
-            version: manifest.version,
-            size: Some(res.size as u64),
-            naming_scheme,
-            path: version_path,
-            e_tag: res.e_tag,
-            identity: None,
-            last_modified: None,
-        })
+            manifest_writer(object_store, manifest, indices, &target.path, transaction).await?;
+        Ok(target.finish(res.size, res.e_tag).await)
     }
 }
 
@@ -1995,7 +2074,7 @@ where
         naming_scheme: ManifestNamingScheme,
         transaction: Option<Transaction>,
     ) -> std::result::Result<ManifestLocation, CommitError> {
-        let path = naming_scheme.manifest_path(base_path, manifest.version);
+        let target = ManifestTarget::new(object_store, base_path, manifest.version, naming_scheme);
         // Hold the lease in a guard so the lock is released even if this future
         // is cancelled before we reach an explicit release below. The explicit
         // releases are still preferred since they report the correct success
@@ -2003,7 +2082,7 @@ where
         let lease = LeaseGuard::new(self.lock(manifest.version).await?);
 
         // Head the location and make sure it's not already committed
-        match object_store.stat(&path).await {
+        match object_store.stat(&target.path).await {
             Ok(_) => {
                 // The path already exists, so it's already committed
                 // Release the lock
@@ -2020,24 +2099,13 @@ where
                 return Err(CommitError::OtherError(e.into()));
             }
         }
-        let res = manifest_writer(object_store, manifest, indices, &path, transaction).await;
+        let res = manifest_writer(object_store, manifest, indices, &target.path, transaction).await;
 
         // Release the lock
         lease.release(res.is_ok()).await?;
 
         let res = res?;
-
-        write_version_hint(object_store, base_path, manifest.version).await;
-
-        Ok(ManifestLocation {
-            version: manifest.version,
-            size: Some(res.size as u64),
-            naming_scheme,
-            path,
-            e_tag: res.e_tag,
-            identity: None,
-            last_modified: None,
-        })
+        Ok(target.finish(res.size, res.e_tag).await)
     }
 }
 
@@ -2078,10 +2146,117 @@ where
     }
 }
 
+fn is_unsupported_io_error(io_err: &io::Error) -> bool {
+    if io_err.kind() == io::ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(windows)]
+    if io_err.raw_os_error() == Some(1) {
+        // ERROR_INVALID_FUNCTION (e.g. CreateHardLinkW on exFAT).
+        return true;
+    }
+    false
+}
+
+/// Returns true when `rename_if_not_exists` failed with an unsupported error
+/// (for example, `NotSupported`/`NotImplemented` or POSIX `ENOSYS`/`EOPNOTSUPP`,
+/// including errors wrapped inside `io::Error::get_ref()`).
+fn is_unsupported_rename_error(err: &ObjectStoreError) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(source) = current {
+        if let Some(
+            ObjectStoreError::NotSupported { .. } | ObjectStoreError::NotImplemented { .. },
+        ) = source.downcast_ref::<ObjectStoreError>()
+        {
+            return true;
+        }
+        if let Some(io_err) = source.downcast_ref::<io::Error>() {
+            if is_unsupported_io_error(io_err) {
+                return true;
+            }
+            // `io::Error::source()` delegates to the inner error's `source()`,
+            // skipping `io_err.get_ref()` itself.
+            if let Some(inner) = io_err.get_ref() {
+                current = Some(inner);
+                continue;
+            }
+        }
+        current = source.source();
+    }
+    false
+}
+
 /// A commit implementation that uses a temporary path and renames the object.
 ///
 /// This only works for object stores that support atomic rename if not exist.
 pub struct RenameCommitHandler;
+
+impl RenameCommitHandler {
+    async fn publish_staged_manifest(
+        target: ManifestTarget<'_>,
+        tmp_path: &Path,
+        size: usize,
+    ) -> std::result::Result<ManifestLocation, CommitError> {
+        let object_store = target.object_store;
+        match object_store
+            .rename_if_not_exists(tmp_path, &target.path)
+            .await
+        {
+            Ok(_) => {
+                let mut location = target.finish(size, None).await;
+                // Without an atomic rename the store publishes by copying, so the
+                // staging object's token need not describe the final path.
+                location.e_tag = object_store
+                    .inner
+                    .head(&location.path)
+                    .await
+                    .map_err(|error| CommitError::OtherError(error.into()))?
+                    .e_tag;
+                Ok(location)
+            }
+            Err(ObjectStoreError::AlreadyExists { .. }) => {
+                // Another transaction has already been committed
+                // Attempt to clean up temporary object, but ignore errors if we can't
+                let _ = object_store.delete(tmp_path).await;
+
+                Err(CommitError::CommitConflict)
+            }
+            Err(e) => {
+                // Clean up the staging object on any failed publication.
+                if let Err(cleanup_err) = object_store.delete(tmp_path).await
+                    && !matches!(cleanup_err, Error::NotFound { .. })
+                {
+                    debug!(
+                        "Failed to clean up staging manifest {} after rename failure: {}",
+                        tmp_path, cleanup_err
+                    );
+                }
+
+                // Only diagnose atomic publication as unsupported when the
+                // destination manifest is confirmed absent; otherwise preserve
+                // the original error (e.g. a post-publish delete/sync failure).
+                if is_unsupported_rename_error(&e)
+                    && matches!(
+                        object_store.inner.head(&target.path).await,
+                        Err(ObjectStoreError::NotFound { .. })
+                    )
+                {
+                    return Err(CommitError::OtherError(Error::not_supported(format!(
+                        "Storage backend does not support atomic non-overwriting publication \
+                         (required by RenameCommitHandler to publish '{}'): {e}. \
+                         Use a filesystem or object store that supports atomic conditional \
+                         rename/hard-link creation, configure an external manifest store or \
+                         commit lock, or (in Rust for strictly single-writer workloads) \
+                         explicitly configure UnsafeCommitHandler.",
+                        target.path
+                    ))));
+                }
+
+                Err(CommitError::OtherError(e.into()))
+            }
+        }
+    }
+}
 
 #[lance_derive::async_trait]
 impl CommitHandler for RenameCommitHandler {
@@ -2124,44 +2299,56 @@ impl CommitHandler for RenameCommitHandler {
         // Create a temporary object, then use `rename_if_not_exists` to commit.
         // If failed, clean up the temporary object.
 
-        let path = naming_scheme.manifest_path(base_path, manifest.version);
-        let tmp_path = make_staging_manifest_path(&path)?;
+        let target = ManifestTarget::new(object_store, base_path, manifest.version, naming_scheme);
+        let tmp_path = make_staging_manifest_path(&target.path)?;
 
         let res = manifest_writer(object_store, manifest, indices, &tmp_path, transaction).await?;
 
-        match object_store.rename_if_not_exists(&tmp_path, &path).await {
-            Ok(_) => {
-                // Successfully committed
-                write_version_hint(object_store, base_path, manifest.version).await;
-                // Without an atomic rename the store publishes by copying, so the
-                // staging object's token need not describe the final path.
-                let published = object_store
-                    .inner
-                    .head(&path)
-                    .await
-                    .map_err(|error| CommitError::OtherError(error.into()))?;
-                Ok(ManifestLocation {
-                    version: manifest.version,
-                    path,
-                    size: Some(res.size as u64),
-                    naming_scheme,
-                    e_tag: published.e_tag,
-                    identity: None,
-                    last_modified: None,
-                })
-            }
-            Err(ObjectStoreError::AlreadyExists { .. }) => {
-                // Another transaction has already been committed
-                // Attempt to clean up temporary object, but ignore errors if we can't
-                let _ = object_store.delete(&tmp_path).await;
+        Self::publish_staged_manifest(target, &tmp_path, res.size).await
+    }
 
-                return Err(CommitError::CommitConflict);
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_with_barrier(
+        &self,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &Path,
+        object_store: &ObjectStore,
+        manifest_writer: ManifestWriter,
+        naming_scheme: ManifestNamingScheme,
+        transaction: Option<Transaction>,
+        _transaction_uuid: &str,
+        _read_version: u64,
+        durability_barrier: futures::future::BoxFuture<'static, Result<()>>,
+    ) -> std::result::Result<ManifestLocation, CommitError> {
+        let target = ManifestTarget::new(object_store, base_path, manifest.version, naming_scheme);
+        let tmp_path = make_staging_manifest_path(&target.path)?;
+
+        // Stage the temporary manifest concurrently with awaiting data-file
+        // durability. Wait for BOTH futures so neither leaks and no atomic
+        // rename happens unless both succeed.
+        let (barrier_res, stage_res) = tokio::join!(
+            durability_barrier,
+            manifest_writer(object_store, manifest, indices, &tmp_path, transaction),
+        );
+
+        let res = match (barrier_res, stage_res) {
+            (Ok(()), Ok(res)) => res,
+            (Err(barrier_err), Ok(_)) => {
+                let _ = object_store.delete(&tmp_path).await;
+                return Err(CommitError::OtherError(barrier_err));
             }
-            Err(e) => {
-                // Something else went wrong
-                return Err(CommitError::OtherError(e.into()));
+            (Err(barrier_err), Err(_)) => {
+                let _ = object_store.delete(&tmp_path).await;
+                return Err(CommitError::OtherError(barrier_err));
             }
-        }
+            (Ok(()), Err(stage_err)) => {
+                let _ = object_store.delete(&tmp_path).await;
+                return Err(stage_err.into());
+            }
+        };
+
+        Self::publish_staged_manifest(target, &tmp_path, res.size).await
     }
 }
 
@@ -2215,7 +2402,7 @@ impl CommitHandler for ConditionalPutCommitHandler {
         naming_scheme: ManifestNamingScheme,
         transaction: Option<Transaction>,
     ) -> std::result::Result<ManifestLocation, CommitError> {
-        let path = naming_scheme.manifest_path(base_path, manifest.version);
+        let target = ManifestTarget::new(object_store, base_path, manifest.version, naming_scheme);
 
         let memory_store = ObjectStore::memory();
         let dummy_path = "dummy";
@@ -2228,10 +2415,10 @@ impl CommitHandler for ConditionalPutCommitHandler {
         )
         .await?;
         let dummy_data = memory_store.read_one_all(&dummy_path.into()).await?;
-        let size = dummy_data.len() as u64;
+        let size = dummy_data.len();
         let res = object_store
             .put_payload_opts(
-                &path,
+                &target.path,
                 dummy_data.into(),
                 PutOptions {
                     mode: object_store::PutMode::Create,
@@ -2246,17 +2433,7 @@ impl CommitHandler for ConditionalPutCommitHandler {
                 _ => CommitError::OtherError(err.into()),
             })?;
 
-        write_version_hint(object_store, base_path, manifest.version).await;
-
-        Ok(ManifestLocation {
-            version: manifest.version,
-            path,
-            size: Some(size),
-            naming_scheme,
-            e_tag: res.e_tag,
-            identity: None,
-            last_modified: None,
-        })
+        Ok(target.finish(size, res.e_tag).await)
     }
 }
 
@@ -3214,6 +3391,45 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case::plain_put(UnsafeCommitHandler)]
+    #[case::locked_put(TrackingLock { released: Arc::new(AtomicBool::new(false)) })]
+    #[case::rename(RenameCommitHandler)]
+    #[case::conditional_put(ConditionalPutCommitHandler)]
+    #[tokio::test]
+    async fn object_store_commit_reports_published_manifest(
+        #[case] handler: impl CommitHandler,
+        #[values(ManifestNamingScheme::V1, ManifestNamingScheme::V2)] scheme: ManifestNamingScheme,
+    ) {
+        let store = non_lexical_memory_store();
+        let base = Path::from("test/table");
+        let mut manifest = test_manifest();
+        manifest.version = 42;
+        let location = handler
+            .commit(
+                &mut manifest,
+                None,
+                &base,
+                &store,
+                write_manifest_file_to_path,
+                scheme,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let path = scheme.manifest_path(&base, 42);
+        let published = store.inner.head(&path).await.unwrap();
+        assert_eq!(location.path, path);
+        assert_eq!(location.version, 42);
+        assert_eq!(location.naming_scheme, scheme);
+        assert_eq!(location.size, Some(published.size));
+        assert_eq!(location.e_tag, published.e_tag);
+        assert!(location.identity.is_none());
+        assert!(location.last_modified.is_none());
+        assert_eq!(read_version_from_hint(&store, &base).await, Some(42));
+    }
+
+    #[rstest::rstest]
     #[case::cos("cos")]
     #[case::cosn("cosn")]
     #[tokio::test]
@@ -3543,5 +3759,417 @@ mod tests {
         let location = current_manifest_path(&object_store, &base).await.unwrap();
         assert_eq!(location.version, 1);
         assert_eq!(location.path, v1_path);
+    }
+
+    struct FailingRenameStore {
+        inner: Arc<dyn OSObjectStore>,
+        publish_before_error: bool,
+        error_factory: Arc<dyn Fn() -> ObjectStoreError + Send + Sync>,
+    }
+
+    impl std::fmt::Debug for FailingRenameStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("FailingRenameStore").finish_non_exhaustive()
+        }
+    }
+
+    impl std::fmt::Display for FailingRenameStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "FailingRenameStore")
+        }
+    }
+
+    #[async_trait]
+    impl OSObjectStore for FailingRenameStore {
+        async fn put_opts(
+            &self,
+            path: &Path,
+            data: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(path, data, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            path: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(path, opts).await
+        }
+
+        async fn get_opts(&self, path: &Path, opts: GetOptions) -> object_store::Result<GetResult> {
+            self.inner.get_opts(path, opts).await
+        }
+
+        async fn get_ranges(
+            &self,
+            path: &Path,
+            ranges: &[Range<u64>],
+        ) -> object_store::Result<Vec<Bytes>> {
+            self.inner.get_ranges(path, ranges).await
+        }
+
+        fn delete_stream(
+            &self,
+            paths: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(paths)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            opts: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, opts).await
+        }
+
+        async fn rename_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            _opts: object_store::RenameOptions,
+        ) -> object_store::Result<()> {
+            if self.publish_before_error {
+                self.inner.copy_if_not_exists(from, to).await?;
+            }
+            Err((self.error_factory)())
+        }
+    }
+
+    fn store_with_rename_error(
+        publish_before_error: bool,
+        error_factory: impl Fn() -> ObjectStoreError + Send + Sync + 'static,
+    ) -> ObjectStore {
+        let mut object_store = ObjectStore::memory();
+        object_store.inner = Arc::new(FailingRenameStore {
+            inner: object_store.inner.clone(),
+            publish_before_error,
+            error_factory: Arc::new(error_factory),
+        });
+        object_store
+    }
+
+    #[rstest::rstest]
+    #[case::commit(false)]
+    #[case::commit_with_barrier(true)]
+    #[tokio::test]
+    async fn test_rename_commit_handler_cleans_up_staging_file_on_error(
+        #[case] with_barrier: bool,
+    ) {
+        let object_store = store_with_rename_error(false, || ObjectStoreError::Generic {
+            store: "test",
+            source: io::Error::other("transient rename failure").into(),
+        });
+        let base = Path::from("base");
+        let handler = RenameCommitHandler;
+        let mut manifest = test_manifest();
+        manifest.version = 1;
+
+        let result = if with_barrier {
+            handler
+                .commit_with_barrier(
+                    &mut manifest,
+                    None,
+                    &base,
+                    &object_store,
+                    write_manifest_file_to_path,
+                    ManifestNamingScheme::V2,
+                    None,
+                    "tx-1",
+                    0,
+                    Box::pin(async { Ok(()) }),
+                )
+                .await
+        } else {
+            handler
+                .commit(
+                    &mut manifest,
+                    None,
+                    &base,
+                    &object_store,
+                    write_manifest_file_to_path,
+                    ManifestNamingScheme::V2,
+                    None,
+                )
+                .await
+        };
+
+        match result {
+            Err(CommitError::OtherError(Error::IO { source, .. })) => {
+                assert!(
+                    source.to_string().contains("transient rename failure"),
+                    "expected original rename error to be preserved, got: {source}"
+                );
+            }
+            other => panic!("expected CommitError::OtherError(Error::IO), got: {other:?}"),
+        }
+
+        let versions_prefix = base.clone().join(VERSIONS_DIR);
+        let leftover: Vec<_> = object_store
+            .inner
+            .list(Some(&versions_prefix))
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(
+            leftover.is_empty(),
+            "expected staging manifest to be deleted after failed rename, found: {:?}",
+            leftover
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::not_supported("not_supported", false)]
+    #[case::not_implemented("not_implemented", false)]
+    #[case::nested_not_supported("nested_not_supported", false)]
+    #[case::io_wrapped_not_implemented("io_wrapped_not_implemented", false)]
+    #[case::io_unsupported_commit("io_unsupported", false)]
+    #[case::io_unsupported_barrier("io_unsupported", true)]
+    #[tokio::test]
+    async fn test_rename_commit_handler_reports_unsupported_rename_and_cleans_up(
+        #[case] kind: &str,
+        #[case] with_barrier: bool,
+    ) {
+        let kind_owned = kind.to_string();
+        let object_store = store_with_rename_error(false, move || match kind_owned.as_str() {
+            "not_supported" => ObjectStoreError::NotSupported {
+                source: "rename_if_not_exists unsupported".into(),
+            },
+            "not_implemented" => ObjectStoreError::NotImplemented {
+                operation: "rename_if_not_exists".into(),
+                implementer: "test".into(),
+            },
+            "nested_not_supported" => ObjectStoreError::Generic {
+                store: "wrapper",
+                source: Box::new(ObjectStoreError::NotSupported {
+                    source: "nested rename_if_not_exists unsupported".into(),
+                }),
+            },
+            "io_wrapped_not_implemented" => ObjectStoreError::Generic {
+                store: "wrapper",
+                source: io::Error::other(ObjectStoreError::NotImplemented {
+                    operation: "rename_if_not_exists".into(),
+                    implementer: "test".into(),
+                })
+                .into(),
+            },
+            "io_unsupported" => ObjectStoreError::Generic {
+                store: "LocalFileSystem",
+                source: io::Error::new(io::ErrorKind::Unsupported, "Function not implemented")
+                    .into(),
+            },
+            _ => unreachable!(),
+        });
+        let base = Path::from("base");
+        let handler = RenameCommitHandler;
+        let mut manifest = test_manifest();
+        manifest.version = 1;
+
+        let err = if with_barrier {
+            handler
+                .commit_with_barrier(
+                    &mut manifest,
+                    None,
+                    &base,
+                    &object_store,
+                    write_manifest_file_to_path,
+                    ManifestNamingScheme::V2,
+                    None,
+                    "tx-1",
+                    0,
+                    Box::pin(async { Ok(()) }),
+                )
+                .await
+                .unwrap_err()
+        } else {
+            handler
+                .commit(
+                    &mut manifest,
+                    None,
+                    &base,
+                    &object_store,
+                    write_manifest_file_to_path,
+                    ManifestNamingScheme::V2,
+                    None,
+                )
+                .await
+                .unwrap_err()
+        };
+
+        match err {
+            CommitError::OtherError(Error::NotSupported { source, .. }) => {
+                let msg = source.to_string();
+                assert!(
+                    msg.contains("atomic non-overwriting publication"),
+                    "expected actionable error describing atomic publication, got: {msg}"
+                );
+                assert!(
+                    msg.contains("UnsafeCommitHandler"),
+                    "expected actionable guidance in error message, got: {msg}"
+                );
+            }
+            other => {
+                panic!("expected CommitError::OtherError(Error::NotSupported), got: {other:?}")
+            }
+        }
+
+        let versions_prefix = base.clone().join(VERSIONS_DIR);
+        let leftover: Vec<_> = object_store
+            .inner
+            .list(Some(&versions_prefix))
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(
+            leftover.is_empty(),
+            "expected staging manifest to be deleted after unsupported rename, found: {:?}",
+            leftover
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::io_unsupported("io_unsupported", "post-publish sync unsupported")]
+    #[case::explicit_not_supported("explicit_not_supported", "post-copy delete unsupported")]
+    #[tokio::test]
+    async fn test_rename_commit_handler_preserves_error_when_destination_already_published(
+        #[case] kind: &str,
+        #[case] expected_msg: &str,
+    ) {
+        let kind_owned = kind.to_string();
+        let object_store = store_with_rename_error(true, move || match kind_owned.as_str() {
+            "io_unsupported" => ObjectStoreError::Generic {
+                store: "LocalFileSystem",
+                source: io::Error::new(io::ErrorKind::Unsupported, "post-publish sync unsupported")
+                    .into(),
+            },
+            "explicit_not_supported" => ObjectStoreError::NotSupported {
+                source: "post-copy delete unsupported".into(),
+            },
+            _ => unreachable!(),
+        });
+        let base = Path::from("base");
+        let handler = RenameCommitHandler;
+        let mut manifest = test_manifest();
+        manifest.version = 1;
+
+        let err = handler
+            .commit(
+                &mut manifest,
+                None,
+                &base,
+                &object_store,
+                write_manifest_file_to_path,
+                ManifestNamingScheme::V2,
+                None,
+            )
+            .await
+            .unwrap_err();
+
+        match err {
+            CommitError::OtherError(err) => {
+                let msg = err.to_string();
+                assert!(
+                    msg.contains(expected_msg),
+                    "expected original post-publish error to be preserved, got: {msg}"
+                );
+                assert!(
+                    !msg.contains("atomic non-overwriting publication"),
+                    "must not misdiagnose already-published manifest as unsupported publication: {msg}"
+                );
+            }
+            other => panic!("expected CommitError::OtherError, got: {other:?}"),
+        }
+
+        // Destination remains published, while the staging file was cleaned up.
+        let final_path = ManifestNamingScheme::V2.manifest_path(&base, 1);
+        let versions_prefix = base.clone().join(VERSIONS_DIR);
+        let entries: Vec<_> = object_store
+            .inner
+            .list(Some(&versions_prefix))
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].location, final_path);
+    }
+
+    #[tokio::test]
+    async fn test_rename_commit_handler_success_and_conflict_cleanup() {
+        let object_store = ObjectStore::memory();
+        let base = Path::from("base");
+        let handler = RenameCommitHandler;
+        let mut manifest = test_manifest();
+        manifest.version = 1;
+
+        let location = handler
+            .commit(
+                &mut manifest,
+                None,
+                &base,
+                &object_store,
+                write_manifest_file_to_path,
+                ManifestNamingScheme::V2,
+                None,
+            )
+            .await
+            .unwrap();
+        let final_path = ManifestNamingScheme::V2.manifest_path(&base, 1);
+        assert_eq!(location.version, 1);
+        assert_eq!(location.path, final_path);
+        assert!(location.e_tag.is_some());
+
+        // A second commit for the same version must return CommitConflict and
+        // clean up its staging file.
+        let mut conflicting = test_manifest();
+        conflicting.version = 1;
+        let err = handler
+            .commit(
+                &mut conflicting,
+                None,
+                &base,
+                &object_store,
+                write_manifest_file_to_path,
+                ManifestNamingScheme::V2,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CommitError::CommitConflict));
+
+        let versions_prefix = base.clone().join(VERSIONS_DIR);
+        let entries: Vec<_> = object_store
+            .inner
+            .list(Some(&versions_prefix))
+            .try_collect()
+            .await
+            .unwrap();
+        let paths: Vec<_> = entries.into_iter().map(|m| m.location).collect();
+        assert!(
+            paths.contains(&final_path),
+            "expected committed manifest to remain present: {paths:?}"
+        );
+        assert!(
+            paths
+                .iter()
+                .all(|p| *p == final_path || *p == version_hint_path(&base)),
+            "expected no leftover staging manifests after conflict, found: {paths:?}"
+        );
     }
 }

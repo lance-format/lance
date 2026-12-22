@@ -14,6 +14,7 @@ use lance_core::datatypes::{Field, LogicalType};
 #[cfg(test)]
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::OnceLock;
 
 /// What changed between the manifest `since` and the latest one, and the
 /// footprints of the transactions committed in between.
@@ -28,6 +29,8 @@ pub struct Window<'a> {
     /// Committed fields any commit in the window removed. One may be back in
     /// the latest schema under the same id, reused by a field added since.
     removed_fields: HashSet<i32>,
+    /// Committed fragments whose deletion file changed in the window.
+    modified_deletions: OnceLock<HashSet<u64>>,
     /// How many fragments the check looked up, so a test can pin that the
     /// cost follows what the transactions touch rather than the table.
     #[cfg(test)]
@@ -64,9 +67,28 @@ impl<'a> Window<'a> {
             latest,
             committed,
             removed_fields: removed_before,
+            modified_deletions: OnceLock::new(),
             #[cfg(test)]
             fragment_lookups: Cell::new(0),
         }
+    }
+
+    fn modified_deletions(&self) -> &HashSet<u64> {
+        self.modified_deletions.get_or_init(|| {
+            let total: usize = self
+                .committed
+                .iter()
+                .map(|footprint| footprint.did.modified_deletions.len())
+                .sum();
+            if total == 0 {
+                return HashSet::new();
+            }
+            let mut modified = HashSet::with_capacity(total);
+            for footprint in &self.committed {
+                modified.extend(footprint.did.modified_deletions.iter().copied());
+            }
+            modified
+        })
     }
 
     /// Fragment `id` in `manifest`, counted in tests.
@@ -88,10 +110,12 @@ impl<'a> Window<'a> {
             Part::FragmentExists(id) => {
                 self.fragment(since, *id).is_some() != self.fragment(latest, *id).is_some()
             }
-            Part::DataFiles(id)
-            | Part::Overlays(id)
-            | Part::RowVersions(id)
-            | Part::Deletions(id) => self.piece_changed(*id, part),
+            Part::DataFiles(id) | Part::Overlays(id) | Part::RowVersions(id) => {
+                self.piece_changed(*id, part)
+            }
+            Part::Deletions(id) => {
+                self.modified_deletions().contains(id) || self.piece_changed(*id, part)
+            }
             Part::FieldData { fragment, field } => {
                 self.fragment(since, *fragment).map(|f| backing(f, *field))
                     != self.fragment(latest, *fragment).map(|f| backing(f, *field))
@@ -123,8 +147,10 @@ impl<'a> Window<'a> {
                         != latest.schema.field_by_id(*id).is_some()
             }
             Part::FieldDefinition(id) => {
-                since.schema.field_by_id(*id).map(definition)
-                    != latest.schema.field_by_id(*id).map(definition)
+                // A new field can reuse both the old id and its exact definition.
+                self.removed_fields.contains(id)
+                    || since.schema.field_by_id(*id).map(definition)
+                        != latest.schema.field_by_id(*id).map(definition)
             }
             Part::FieldTypeIdentity(id) => match (
                 since.schema.field_by_id(*id),

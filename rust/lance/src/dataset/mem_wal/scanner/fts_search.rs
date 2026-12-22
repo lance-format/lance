@@ -59,16 +59,19 @@ use lance_index::scalar::inverted::query::{
 use lance_index::scalar::inverted::{DOC_INDEX_COL, DOC_INDEX_FIELD, DocumentGranularity};
 use tracing::instrument;
 
-use self::refill::{FtsRefillExec, SourceScanner, SourceSearch};
+use self::refill::{SourceScanner, SourceSearch};
 use super::block_list::{GenMembership, compute_source_block_lists};
 use super::collector::LsmDataSourceCollector;
 use super::data_source::{LsmDataSource, LsmGeneration};
-use super::exec::{FirstByPkExec, MEMTABLE_GEN_COLUMN, MemtableGenTagExec, PkBlockFilterExec};
+use super::exec::{FirstByPkExec, PkBlockFilterExec, SearchRefillExec};
 use super::generation_read::{GenerationRead, memtable_matches_table};
+use super::planner::fold_not_tombstone;
 use super::projection::{
-    project_to_canonical, resolve_data_fields, top_level_of, validate_projection_names,
+    SystemColumns, project_to_canonical, resolve_data_fields, top_level_of,
+    validate_projection_names,
 };
 use super::sstable_cache::{DatasetCache, SsTableWarmer, open_sstable};
+use crate::dataset::mem_wal::TOMBSTONE;
 use crate::dataset::mem_wal::index::FtsMemQuery;
 use crate::dataset::mem_wal::index::IndexStore;
 use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
@@ -338,6 +341,17 @@ struct SourceQuery {
     /// Each column the narrowed query names, as the table names it, paired with
     /// the name the source stores it under.
     stored_columns: Vec<(String, String)>,
+}
+
+/// Whether any stored column referenced by the narrowed FTS query is a stored
+/// primary-key column. Tombstone rows keep primary-key values intact and set
+/// all other columns to NULL, so only queries touching a PK column can match
+/// a tombstone row.
+fn queries_pk_column(stored_columns: &[(String, String)], stored_pk_columns: &[String]) -> bool {
+    !stored_pk_columns.is_empty()
+        && stored_columns
+            .iter()
+            .any(|(_, stored)| stored_pk_columns.iter().any(|pk| pk == stored))
 }
 
 /// Narrow `query` to a source, `None` when nothing can match there.
@@ -679,8 +693,7 @@ pub struct LsmFtsSearchPlanner {
     warmer: Option<Arc<dyn SsTableWarmer>>,
     /// Optional candidate budget for a source whose hits may be superseded.
     overfetch_factor: Option<f64>,
-    with_row_address: bool,
-    with_memtable_gen: bool,
+    system_columns: SystemColumns,
     /// Optional prefilter predicate applied to every source arm so FTS hits
     /// failing the predicate are dropped. Base/SSTable arms use the dataset
     /// scanner's native filter; memtable arms filter the materialized hits.
@@ -704,8 +717,7 @@ impl LsmFtsSearchPlanner {
             sstable_cache: None,
             warmer: None,
             overfetch_factor: None,
-            with_row_address: false,
-            with_memtable_gen: false,
+            system_columns: SystemColumns::default(),
             filter: None,
         }
     }
@@ -727,13 +739,8 @@ impl LsmFtsSearchPlanner {
         self
     }
 
-    pub(super) fn with_system_columns(
-        mut self,
-        with_row_address: bool,
-        with_memtable_gen: bool,
-    ) -> Self {
-        self.with_row_address = with_row_address;
-        self.with_memtable_gen = with_memtable_gen;
+    pub(super) fn with_system_columns(mut self, columns: SystemColumns) -> Self {
+        self.system_columns = columns;
         self
     }
 
@@ -985,22 +992,13 @@ impl LsmFtsSearchPlanner {
             .map(super::validate_overfetch_factor)
             .transpose()?;
 
-        // A physical generation field wins when the caller projects it. A
-        // field read only for a deferred filter is dropped before tagging.
-        let include_generation = self.with_memtable_gen
-            && target_schema
-                .column_with_name(MEMTABLE_GEN_COLUMN)
-                .is_none();
-        let tag = |plan: Arc<dyn ExecutionPlan>, generation| -> Arc<dyn ExecutionPlan> {
-            if include_generation {
-                Arc::new(MemtableGenTagExec::new(plan, generation))
-            } else {
-                plan
-            }
-        };
         if sources.is_empty() {
             let empty = self.empty_plan(&target_schema)?;
-            return Ok((tag(empty, LsmGeneration::BASE_TABLE), document_granularity));
+            return Ok((
+                self.system_columns
+                    .tag_generation(empty, LsmGeneration::BASE_TABLE),
+                document_granularity,
+            ));
         }
 
         // Per-source PK block sets for cross-generation dedup (NEWER(G) per
@@ -1038,7 +1036,7 @@ impl LsmFtsSearchPlanner {
 
         let mut per_source_plans = Vec::with_capacity(sources.len());
         for (source, plan) in sources.iter().zip(built) {
-            per_source_plans.push(tag(
+            per_source_plans.push(self.system_columns.tag_generation(
                 project_to_canonical(plan, &target_schema)?,
                 source.generation(),
             ));
@@ -1227,7 +1225,7 @@ impl LsmFtsSearchPlanner {
             _ => Ok(query.clone()),
         };
         let document_granularity = query_document_granularity(query)?;
-        let (scanner, bound_query, reconciliation) = match source {
+        let (scanner, bound_query, reconciliation, active_has_filter) = match source {
             LsmDataSource::BaseTable { dataset } => {
                 let mut scanner = dataset.scan();
                 // Resolve against the *source* schema so a nested path narrows the
@@ -1250,6 +1248,7 @@ impl LsmFtsSearchPlanner {
                     SourceScanner::Dataset(Box::new(scanner)),
                     bind(query)?,
                     None,
+                    false,
                 )
             }
             LsmDataSource::SsTable { path, .. } => {
@@ -1284,13 +1283,23 @@ impl LsmFtsSearchPlanner {
                     self.filter.as_ref(),
                     computed_columns(document_granularity),
                 )?;
+                let stored_pk_columns = generation.stored_pk_columns()?;
+                let filter_tombstones = dataset.schema().field(TOMBSTONE).is_some()
+                    && queries_pk_column(&narrowed.stored_columns, &stored_pk_columns);
+                let folded;
+                let effective_filter = if filter_tombstones {
+                    folded = fold_not_tombstone(stored_filter.as_ref());
+                    Some(&folded)
+                } else {
+                    stored_filter.as_ref()
+                };
                 // Resolve against the *source* schema so a nested path narrows the
                 // struct rather than flattening it; expressions cannot express a
                 // partial nested projection, only a schema can.
                 scanner.project_with_schema(
                     &dataset.schema().project(&generation.stored_projection())?,
                 )?;
-                if let Some(ref stored) = stored_filter {
+                if let Some(stored) = effective_filter {
                     // See the base arm: `prefilter(true)` makes this a true
                     // prefilter rather than a lossy post-filter on the BM25 top-k.
                     scanner.filter_expr(stored.clone());
@@ -1300,6 +1309,7 @@ impl LsmFtsSearchPlanner {
                     SourceScanner::Dataset(Box::new(scanner)),
                     narrowed.query,
                     Some((generation, above)),
+                    false,
                 )
             }
             LsmDataSource::ActiveMemTable {
@@ -1388,31 +1398,47 @@ impl LsmFtsSearchPlanner {
                 // The append-only inverted index keeps an updated row's old
                 // postings live, so the memtable FTS exec needs PK columns to
                 // drop stale hits before it applies the query limit.
+                let filter_tombstones = schema.column_with_name(TOMBSTONE).is_some()
+                    && queries_pk_column(stored_columns, &pk_columns);
                 if !pk_columns.is_empty() {
                     scanner.with_pk_columns(pk_columns);
                 }
 
-                let (bound_query, reconciliation) = if let Some(mut generation) = generation {
-                    let (stored_filter, above) = generation.split_fts_filter(
-                        self.filter.as_ref(),
-                        computed_columns(document_granularity),
-                    )?;
-                    scanner.project(&generation.stored_projection())?;
-                    if let Some(stored) = stored_filter {
-                        scanner.filter_expr(stored);
-                    }
-                    (narrowed.query, Some((generation, above)))
-                } else {
-                    scanner.project(data_columns)?;
-                    if let Some(ref filter) = self.filter {
-                        scanner.filter_expr(filter.clone());
-                    }
-                    (bind(query)?, None)
-                };
+                let (bound_query, reconciliation, active_has_filter) =
+                    if let Some(mut generation) = generation {
+                        let (stored_filter, above) = generation.split_fts_filter(
+                            self.filter.as_ref(),
+                            computed_columns(document_granularity),
+                        )?;
+                        scanner.project(&generation.stored_projection())?;
+                        let effective = if filter_tombstones {
+                            Some(fold_not_tombstone(stored_filter.as_ref()))
+                        } else {
+                            stored_filter
+                        };
+                        let has_filter = effective.is_some();
+                        if let Some(stored) = effective {
+                            scanner.filter_expr(stored);
+                        }
+                        (narrowed.query, Some((generation, above)), has_filter)
+                    } else {
+                        scanner.project(data_columns)?;
+                        let effective = if filter_tombstones {
+                            Some(fold_not_tombstone(self.filter.as_ref()))
+                        } else {
+                            self.filter.clone()
+                        };
+                        let has_filter = effective.is_some();
+                        if let Some(filter) = effective {
+                            scanner.filter_expr(filter);
+                        }
+                        (bind(query)?, None, has_filter)
+                    };
                 (
                     SourceScanner::MemTable(Box::new(scanner)),
                     bound_query,
                     reconciliation,
+                    active_has_filter,
                 )
             }
         };
@@ -1428,7 +1454,7 @@ impl LsmFtsSearchPlanner {
                 // Keep exact cross-generation blocking on the single-pass
                 // path for filters, multi-column queries, or a suffix
                 // already known to be outside the requested prefix.
-                let can_prune = self.filter.is_none()
+                let can_prune = !active_has_filter
                     && columns.len() == 1
                     && batch_store.len() <= *visible_batch_count;
                 (self.pk_columns.is_empty()
@@ -1453,9 +1479,14 @@ impl LsmFtsSearchPlanner {
             return Ok(first);
         };
         if let Some(k) = fetch.filter(|&k| k > 0 && overfetch.is_none()) {
-            return Ok(Arc::new(FtsRefillExec::new(
+            let search = Arc::new(search);
+            return Ok(Arc::new(SearchRefillExec::new(
+                "FtsRefillExec",
                 first,
-                search,
+                move |budget| {
+                    let search = search.clone();
+                    Box::pin(async move { search.plan(Some(budget)).await })
+                },
                 k,
                 self.pk_columns.clone(),
                 blocked.to_vec(),
@@ -1532,9 +1563,6 @@ impl LsmFtsSearchPlanner {
             ordered.push(SCORE_COLUMN.to_string());
         }
 
-        if self.with_row_address && !ordered.iter().any(|name| name == ROW_ADDR) {
-            ordered.push(ROW_ADDR.to_owned());
-        }
         let data_names: Vec<String> = ordered
             .iter()
             .filter(|name| !computed_columns.contains(&name.as_str()) && !is_system_column(name))
@@ -1560,7 +1588,11 @@ impl LsmFtsSearchPlanner {
                 fields.push(field);
             }
         }
-        Ok((Arc::new(Schema::new(fields)), data_names))
+        Ok((
+            self.system_columns
+                .append_row_address(Arc::new(Schema::new(fields)))?,
+            data_names,
+        ))
     }
 
     fn empty_plan(&self, schema: &SchemaRef) -> Result<Arc<dyn ExecutionPlan>> {
@@ -1570,12 +1602,16 @@ impl LsmFtsSearchPlanner {
 }
 
 #[cfg(test)]
+mod tombstone_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::dataset::mem_wal::index::IndexStore;
     use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
     use crate::dataset::mem_wal::scanner::collector::{InMemoryMemTableRef, InMemoryMemTables};
     use crate::dataset::{Dataset, WriteParams};
+    use crate::index::DatasetIndexExt;
     use arrow_array::builder::{ListBuilder, StringBuilder};
     use arrow_array::cast::AsArray;
     use arrow_array::{
@@ -1584,7 +1620,8 @@ mod tests {
     };
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use futures::TryStreamExt;
-    use lance_index::scalar::inverted::query::{MatchQuery, Occur, Operator};
+    use lance_index::IndexType;
+    use lance_index::scalar::inverted::query::{MatchQuery, Occur, Operator, PhraseQuery};
     use std::collections::HashMap;
 
     fn fts_schema() -> Arc<ArrowSchema> {
@@ -4099,6 +4136,107 @@ mod tests {
             vec![1],
             "the phrase matches row 1 only; row 2 carries the terms reversed"
         );
+    }
+
+    #[rstest::rstest]
+    #[case::maintained(true)]
+    #[case::transient(false)]
+    #[tokio::test]
+    async fn memwal_phrase_positions_match_flat(#[case] maintained: bool) {
+        let schema = fts_schema();
+        let batch = make_batch(
+            &schema,
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9],
+            &[
+                "alpha beta beta delta gamma",
+                "alpha beta gamma",
+                "alpha beta delta gamma",
+                "alpha beta delta epsilon gamma",
+                "alpha beta alpha beta delta gamma",
+                "alpha beta delta beta delta gamma",
+                "alpha beta beta beta filler gamma",
+                "alpha beta gamma delta gamma",
+                "gamma beta alpha",
+            ],
+        );
+        let params = InvertedIndexParams::default().with_position(true);
+        let mut flat = write_dataset(
+            "memory://",
+            vec![make_batch(&schema, &[99], &["unrelated"])],
+        )
+        .await;
+        flat.create_index(&["text"], IndexType::Inverted, None, &params, false)
+            .await
+            .unwrap();
+        // Appended rows run through the flat scanner with the index's analyzer.
+        flat.append(
+            RecordBatchIterator::new([Ok(batch.clone())], schema.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+        let batch_store = Arc::new(BatchStore::with_capacity(16));
+        let mut indexes = IndexStore::new();
+        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        if maintained {
+            indexes
+                .add_fts_with_params("text_fts".to_string(), 1, "text".to_string(), params)
+                .unwrap();
+        }
+        let (_, row_offset, batch_position) = batch_store.append(batch.clone()).unwrap();
+        indexes
+            .insert_with_batch_position(&batch, row_offset, Some(batch_position))
+            .unwrap();
+        let collector = LsmDataSourceCollector::without_base_table("memory://".to_string(), vec![])
+            .with_in_memory_memtables(
+                uuid::Uuid::new_v4(),
+                InMemoryMemTables {
+                    active: InMemoryMemTableRef {
+                        batch_store,
+                        index_store: Arc::new(indexes),
+                        schema: schema.clone(),
+                        generation: 1,
+                    },
+                    frozen: vec![],
+                },
+            );
+        let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], schema);
+
+        for (phrase, slop, expected) in [
+            ("alpha beta gamma", 1, &[1, 2, 3, 5, 8][..]),
+            ("alpha beta gamma", 0, &[2, 8][..]),
+            ("alpha the beta gamma", 1, &[1, 5, 6, 7][..]),
+            ("alpha beta the the gamma", 0, &[1, 4, 8][..]),
+            ("beta beta gamma", 1, &[1, 5, 6, 7][..]),
+            ("beta gamma", 1, &[1, 2, 3, 5, 6, 7, 8][..]),
+            ("beta gamma", 0, &[2, 8][..]),
+        ] {
+            let query = IndexFtsQuery::Phrase(
+                PhraseQuery::new(phrase.to_string())
+                    .with_column(Some("text".to_string()))
+                    .with_slop(slop),
+            );
+            let flat_batch = flat
+                .scan()
+                .full_text_search(FullTextSearchQuery::new_query(query.clone()))
+                .unwrap()
+                .project(&["id"])
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap();
+            let mut flat_ids = flat_batch["id"]
+                .as_primitive::<arrow_array::types::Int32Type>()
+                .values()
+                .to_vec();
+            flat_ids.sort_unstable();
+            assert_eq!(flat_ids, expected, "flat: {phrase:?}, slop={slop}");
+            assert_eq!(
+                search_ids(&planner, query).await,
+                expected,
+                "MemWAL: {phrase:?}, slop={slop}"
+            );
+        }
     }
 
     /// A multi-match reaches the active memtable across every queried column,

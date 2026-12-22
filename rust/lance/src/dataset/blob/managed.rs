@@ -311,7 +311,15 @@ fn prefix_location<'a>(prefix: &'a str, scheme: &str) -> Option<&'a str> {
 /// `None` for primary storage, or `Some(id)` for a registered base. Write the
 /// returned array only to that base, using the same base registry. Reusing
 /// primary-storage objects in a registered base requires a registered base
-/// whose URI matches the dataset URI; otherwise this function returns an error.
+/// whose path is spelled exactly like the dataset URI, or resolves to the same
+/// storage authority, store prefix and path with the same effective store
+/// params (so a trailing slash or scheme case is tolerated). A differently
+/// spelled base also needs its store to share the dataset store's backend, or
+/// both must come from the same built-in local or cloud provider, so such a
+/// `memory://` or custom-provider base usually does not match.
+/// If several match, a base marked `is_dataset_root` wins, then an exact
+/// spelling, then the lowest ID. If none matches, this function returns an
+/// error.
 ///
 /// ```
 /// # use std::sync::Arc;
@@ -343,6 +351,23 @@ pub async fn preserve_managed_descriptors(
         target_base_id,
     ))
     .await
+}
+
+/// Convert a scanned descriptor batch (with `_rowaddr`) from `source` into a
+/// writer-prepared batch for `target` without downloading out-of-line managed payloads.
+pub async fn prepare_blob_descriptors_for_target(
+    source: &Arc<Dataset>,
+    target: &Dataset,
+    batch: arrow_array::RecordBatch,
+    keep_row_addr: bool,
+) -> Result<arrow_array::RecordBatch> {
+    let plan = super::BlobV2BatchRewritePlan::try_new_for_target(
+        source,
+        target,
+        batch.schema().as_ref(),
+        keep_row_addr,
+    )?;
+    plan.transform_batch(source, batch).await
 }
 
 #[cfg(test)]

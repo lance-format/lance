@@ -2933,6 +2933,38 @@ pub async fn test_row_meta_columns(
 }
 
 #[rstest]
+#[case::prefilter(true)]
+#[case::postfilter(false)]
+#[tokio::test]
+async fn test_fts_limit_offset_overflow(#[case] prefilter: bool) {
+    let dataset = gen_batch()
+        .col("text", array::cycle_utf8_literals(&["needle"]))
+        .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(1))
+        .await
+        .unwrap();
+    let query = FullTextSearchQuery::new("needle".into())
+        .with_column("text".into())
+        .unwrap();
+    let error = dataset
+        .scan()
+        .full_text_search(query)
+        .unwrap()
+        .prefilter(prefilter)
+        .limit(Some(i64::MAX), Some(1))
+        .unwrap()
+        .create_plan()
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    let message = error.to_string();
+    assert!(
+        message.contains("FTS") && message.contains("limit") && message.contains("offset"),
+        "{message}"
+    );
+}
+
+#[rstest]
 #[case::flat(false, false)]
 #[case::indexed(true, false)]
 #[case::mixed(true, true)]
@@ -3548,4 +3580,1028 @@ async fn test_fts_global_statistics_empty_corpus(#[case] texts: Vec<Option<&str>
     assert_eq!(corpus.terms.len(), 1);
     assert_eq!(corpus.terms[0].term_index, Some(0));
     assert_eq!(corpus.terms[0].document_frequency, Some(0));
+}
+
+#[tokio::test]
+async fn test_fts_global_statistics_bounded_handles_and_single_pass_reads() {
+    use lance_index::optimize::OptimizeOptions;
+    use lance_io::object_store::ObjectStoreParams;
+    use lance_io::utils::tracking_store::IOTracker;
+
+    use crate::dataset::builder::DatasetBuilder;
+    use crate::dataset::scanner::fts::{
+        FTS_STATS_LIVE_HANDLE_TRACKER, FTS_STATS_OPEN_MEMORY_BUDGET_OVERRIDE, FtsStatsHandleTracker,
+    };
+    use crate::io::exec::fts::segments::{
+        FTS_STATS_OPEN_MEMORY_BUDGET_BYTES, MAX_CONCURRENT_FTS_STATS_OPENS,
+    };
+
+    let test_dir = TempStrDir::default();
+    let num_segments = 16usize;
+    let params = InvertedIndexParams::default()
+        .lower_case(true)
+        .stem(false)
+        .with_position(true);
+
+    let make_segment = |seg: usize| {
+        let letter = (b'p' - seg as u8) as char;
+        let ids: Vec<i32> = (0..16).map(|r| (seg * 16 + r) as i32).collect();
+        let texts: Vec<String> = (0..16)
+            .map(|r| format!("pref{letter}{r:02} sharedalpha seg{seg}tok{r}"))
+            .collect();
+        let batch = arrow_array::record_batch!(("id", Int32, ids), ("text", Utf8, texts)).unwrap();
+        let schema = batch.schema();
+        RecordBatchIterator::new(vec![Ok(batch)], schema)
+    };
+
+    let mut ds = Dataset::write(make_segment(0), test_dir.as_str(), None)
+        .await
+        .unwrap();
+    ds.create_index(&["text"], IndexType::Inverted, None, &params, false)
+        .await
+        .unwrap();
+    for seg in 1..num_segments {
+        ds.append(make_segment(seg), None).await.unwrap();
+        ds.optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+    }
+    assert_eq!(ds.load_indices().await.unwrap().len(), num_segments);
+    drop(ds);
+
+    let query: FtsQuery = BooleanQuery::new([
+        (
+            Occur::Must,
+            MatchQuery::new("sharedalpha".into())
+                .with_column(Some("text".into()))
+                .into(),
+        ),
+        (
+            Occur::Should,
+            MatchQuery::new("pref".into())
+                .with_column(Some("text".into()))
+                .with_last_as_prefix(true)
+                .with_max_expansions(10)
+                .into(),
+        ),
+    ])
+    .into();
+
+    let mut baseline_bytes: Option<Vec<u8>> = None;
+    // Test store I/O parallelism caps (1, 2), a tight byte budget (1.5 MiB ->
+    // at most 2-3 ~512 KiB segments open concurrently out of 16), and the
+    // default 32 MiB budget (all 16 tiny segments in a single parallel wave).
+    for (label, io_parallelism, budget_bytes, expected_cap) in [
+        ("io_1", 1usize, FTS_STATS_OPEN_MEMORY_BUDGET_BYTES, 1usize),
+        ("io_2", 2usize, FTS_STATS_OPEN_MEMORY_BUDGET_BYTES, 2usize),
+        ("tight_budget_1_5mib", 64usize, 1536 * 1024, 3usize),
+        (
+            "default_budget_32mib",
+            64usize,
+            FTS_STATS_OPEN_MEMORY_BUDGET_BYTES,
+            MAX_CONCURRENT_FTS_STATS_OPENS,
+        ),
+    ] {
+        let io = Arc::new(IOTracker::default());
+        let store_params = ObjectStoreParams {
+            object_store_wrapper: Some(io.clone()),
+            io_parallelism: Some(io_parallelism),
+            ..Default::default()
+        };
+        let cold_ds = DatasetBuilder::from_uri(test_dir.as_str())
+            .with_index_cache_size_bytes(0)
+            .with_metadata_cache_size_bytes(0)
+            .with_store_params(store_params)
+            .load()
+            .await
+            .unwrap();
+        io.incremental_stats();
+
+        let tracker = FtsStatsHandleTracker::new();
+        let encoded = FTS_STATS_OPEN_MEMORY_BUDGET_OVERRIDE
+            .scope(
+                budget_bytes,
+                FTS_STATS_LIVE_HANDLE_TRACKER.scope(tracker.clone(), async {
+                    fn assert_send<T: Send>(fut: T) -> T {
+                        fut
+                    }
+                    let mut scanner = cold_ds.scan();
+                    scanner
+                        .full_text_search(FullTextSearchQuery::new_query(query.clone()))
+                        .unwrap();
+                    assert_send(scanner.fts_global_statistics()).await.unwrap()
+                }),
+            )
+            .await;
+
+        assert_eq!(tracker.opened(), num_segments);
+        assert!(
+            tracker.peak() <= expected_cap,
+            "{label} (io_parallelism={io_parallelism}, budget={budget_bytes}): \
+             peak live handles {} exceeded cap {expected_cap}",
+            tracker.peak()
+        );
+        assert_eq!(
+            tracker.live(),
+            0,
+            "all segment handles must be dropped before fts_global_statistics returns"
+        );
+
+        // Single-pass verification: each segment's tokens.lance should be read
+        // at most once (no multi-pass re-open).
+        let stats = io.incremental_stats();
+        let mut tokens_reads_by_path: HashMap<String, usize> = HashMap::new();
+        for req in &stats.requests {
+            if matches!(req.method, "get" | "get_opts" | "get_range" | "get_ranges")
+                && req.path.as_ref().ends_with("tokens.lance")
+            {
+                *tokens_reads_by_path
+                    .entry(req.path.as_ref().to_owned())
+                    .or_default() += 1;
+            }
+        }
+        assert_eq!(
+            tokens_reads_by_path.len(),
+            num_segments,
+            "expected every segment's tokens.lance to be read once"
+        );
+        for (path, count) in &tokens_reads_by_path {
+            assert!(
+                *count <= 4,
+                "unexpectedly high read count ({count}) for {path}, possible segment re-open"
+            );
+        }
+
+        if let Some(prev) = &baseline_bytes {
+            assert_eq!(
+                &encoded, prev,
+                "encoded statistics must be byte-identical regardless of open concurrency"
+            );
+        } else {
+            baseline_bytes = Some(encoded);
+        }
+    }
+}
+
+#[test]
+fn test_fts_stats_byte_budget_planner_handles_large_and_legacy_segments() {
+    use lance_table::format::{IndexFile, IndexMetadata};
+    use uuid::Uuid;
+
+    use crate::io::exec::fts::segments::{
+        FTS_STATS_OPEN_MEMORY_BUDGET_BYTES, estimated_fts_stats_segment_bytes,
+        fts_stats_budget_permits, fts_stats_first_wave_len,
+        fts_stats_open_memory_budget_for_cgroup,
+    };
+
+    const MIB: u64 = 1024 * 1024;
+    // Uncapped or >= 2 GiB uses the full 256 MiB budget; constrained (< 2 GiB)
+    // scales down to limit / 4 clamped to [16 MiB, 256 MiB].
+    assert_eq!(
+        fts_stats_open_memory_budget_for_cgroup(None),
+        FTS_STATS_OPEN_MEMORY_BUDGET_BYTES
+    );
+    assert_eq!(
+        fts_stats_open_memory_budget_for_cgroup(Some(4096 * MIB)),
+        256 * 1024 * 1024
+    );
+    assert_eq!(
+        fts_stats_open_memory_budget_for_cgroup(Some(512 * MIB)),
+        128 * 1024 * 1024
+    );
+    assert_eq!(
+        fts_stats_open_memory_budget_for_cgroup(Some(128 * MIB)),
+        32 * 1024 * 1024
+    );
+    assert_eq!(
+        fts_stats_open_memory_budget_for_cgroup(Some(32 * MIB)),
+        16 * 1024 * 1024
+    );
+
+    let tight_budget = fts_stats_open_memory_budget_for_cgroup(Some(128 * MIB)); // 32 MiB
+
+    let make_file = |path: &str, size_bytes: u64| IndexFile {
+        path: path.to_string(),
+        size_bytes,
+        file_metadata_size_bytes: None,
+    };
+    let make_meta = |files: Option<Vec<IndexFile>>| IndexMetadata {
+        uuid: Uuid::new_v4(),
+        name: "text_idx".to_string(),
+        fields: vec![0],
+        covering_fields: vec![],
+        dataset_version: 1,
+        fragment_bitmap: None,
+        index_details: None,
+        index_version: 3,
+        created_at: None,
+        base_id: None,
+        files,
+        clustering_id: None,
+        metadata: HashMap::new(),
+        local_fragment_aliases: std::collections::BTreeMap::new(),
+        minor_version: 0,
+    };
+
+    // Legacy segment without manifest file list falls back to conservative 4 MiB.
+    let legacy = make_meta(None);
+    assert_eq!(estimated_fts_stats_segment_bytes(&legacy), 4 * 1024 * 1024);
+    let legacy_segs: Vec<_> = (0..16).map(|_| legacy.clone()).collect();
+    assert_eq!(fts_stats_first_wave_len(&legacy_segs, 64, tight_budget), 8);
+
+    // Manifest with zero-byte token size falls back to conservative 4 MiB.
+    let zero_sized = make_meta(Some(vec![make_file("part_0_tokens.lance", 0)]));
+    assert_eq!(
+        estimated_fts_stats_segment_bytes(&zero_sized),
+        4 * 1024 * 1024
+    );
+
+    // Multi-partition large FST segment sums across partitions (2x token bytes + 512 KiB/part).
+    let large = make_meta(Some(vec![
+        make_file("part_0_tokens.lance", 4 * 1024 * 1024),
+        make_file("part_1_tokens.lance", 2 * 1024 * 1024),
+        make_file("part_0_invert.lance", 20 * 1024 * 1024),
+    ]));
+    assert_eq!(
+        estimated_fts_stats_segment_bytes(&large),
+        12 * 1024 * 1024 + 2 * 512 * 1024
+    );
+    let large_segs: Vec<_> = (0..32).map(|_| large.clone()).collect();
+    // 13 MiB/seg -> 2 segments fit in 32 MiB tight budget; 19 fit in 256 MiB ample budget.
+    assert_eq!(fts_stats_first_wave_len(&large_segs, 64, tight_budget), 2);
+    assert_eq!(
+        fts_stats_first_wave_len(&large_segs, 64, FTS_STATS_OPEN_MEMORY_BUDGET_BYTES),
+        19
+    );
+
+    // Single oversized segment (> budget) still admits wave0_len = 1 and clamps permits.
+    let huge = make_meta(Some(vec![make_file("tokens.lance", 40 * 1024 * 1024)]));
+    let huge_segs = vec![huge.clone(), huge];
+    assert_eq!(fts_stats_first_wave_len(&huge_segs, 64, tight_budget), 1);
+    let total_permits = fts_stats_budget_permits(tight_budget);
+    assert!(
+        fts_stats_budget_permits(estimated_fts_stats_segment_bytes(&huge_segs[0]))
+            .min(total_permits)
+            == total_permits
+    );
+}
+
+#[tokio::test]
+async fn test_fts_global_statistics_parity_and_ranking_equivalence() {
+    use lance_index::metrics::NoOpMetricsCollector;
+    use lance_index::optimize::OptimizeOptions;
+    use lance_index::prefilter::NoFilter;
+    use lance_index::scalar::inverted::query::{BoostQuery, MultiMatchQuery, Operator, Tokens};
+    use lance_index::scalar::inverted::{
+        DocumentGranularity, MemBM25Scorer, PreparedBm25Query, PreparedFtsQueryLeaf,
+        compound_search_prepared_leaves, prepare_fts_global_statistics,
+    };
+    use lance_select::MaskDomain;
+
+    use crate::dataset::builder::DatasetBuilder;
+    use crate::dataset::retrieval::CheckedIndexedBm25;
+    use crate::io::exec::fts::segments::open_fts_segments;
+
+    fn decode_prepared_leaves_from_proto(
+        proto: &crate::pb::FtsGlobalStatisticsProto,
+    ) -> Vec<(crate::pb::FtsQueryLeafKind, Arc<PreparedBm25Query>)> {
+        let corpus = &proto.corpora[0];
+        let mut token_docs = HashMap::with_capacity(corpus.terms.len());
+        for stat in &corpus.terms {
+            let term = proto.terms[stat.term_index.unwrap() as usize].clone();
+            token_docs.insert(term, stat.document_frequency.unwrap() as usize);
+        }
+        let scorer = Arc::new(MemBM25Scorer::new(
+            corpus.total_tokens.unwrap(),
+            corpus.num_docs.unwrap() as usize,
+            token_docs,
+        ));
+        proto
+            .query_leaves
+            .iter()
+            .map(|leaf| {
+                let kind = crate::pb::FtsQueryLeafKind::try_from(leaf.kind).unwrap();
+                let mut terms = Vec::with_capacity(leaf.tokens.len());
+                let mut positions = Vec::with_capacity(leaf.tokens.len());
+                let mut groups = Vec::with_capacity(leaf.tokens.len());
+                for tok in &leaf.tokens {
+                    terms.push(proto.terms[tok.term_index.unwrap() as usize].clone());
+                    let pos = tok.query_position.unwrap();
+                    positions.push(pos);
+                    groups.push(pos);
+                }
+                let tokens = Tokens::try_from_parts(
+                    terms,
+                    positions,
+                    groups,
+                    lance_index::scalar::inverted::document_tokenizer::DocType::Text,
+                )
+                .unwrap();
+                let prepared = Arc::new(PreparedBm25Query::from_parts(
+                    Arc::new(tokens),
+                    Arc::clone(&scorer),
+                    leaf.has_all_query_positions.unwrap(),
+                ));
+                (kind, prepared)
+            })
+            .collect()
+    }
+
+    async fn reference_proto_bytes(
+        ds: &Dataset,
+        column: &str,
+        granularity: DocumentGranularity,
+        query: &FtsQuery,
+        params: &lance_index::scalar::inverted::query::FtsSearchParams,
+    ) -> (
+        Vec<u8>,
+        Vec<Arc<lance_index::scalar::inverted::InvertedIndex>>,
+        lance_index::scalar::inverted::PreparedFtsGlobalStatistics,
+    ) {
+        let segments = crate::index::scalar::inverted::load_segments(ds, column, granularity)
+            .await
+            .unwrap()
+            .unwrap();
+        let indices = open_fts_segments(ds, column, &segments, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        let prepared = prepare_fts_global_statistics(&indices, query, params, None)
+            .await
+            .unwrap();
+        let scorer = prepared.scorer();
+        let mut term_statistics = scorer
+            .token_docs
+            .iter()
+            .map(|(t, df)| (t.clone(), *df))
+            .collect::<Vec<_>>();
+        term_statistics.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut term_indices = HashMap::new();
+        let mut terms = Vec::new();
+        let mut corpus_terms = Vec::new();
+        for (idx, (term, df)) in term_statistics.iter().enumerate() {
+            term_indices.insert(term.as_str(), idx as u32);
+            terms.push(term.clone());
+            corpus_terms.push(crate::pb::FtsCorpusTermStatisticsProto {
+                term_index: Some(idx as u32),
+                document_frequency: Some(*df as u64),
+            });
+        }
+        let query_leaves = prepared
+            .query_leaves()
+            .iter()
+            .enumerate()
+            .map(|(leaf_ordinal, leaf)| {
+                let is_phrase = matches!(leaf, PreparedFtsQueryLeaf::Phrase(_));
+                let (kind, q) = match leaf {
+                    PreparedFtsQueryLeaf::Match(q) => (crate::pb::FtsQueryLeafKind::Match, q),
+                    PreparedFtsQueryLeaf::Phrase(q) => (crate::pb::FtsQueryLeafKind::Phrase, q),
+                };
+                let mut tokens = Vec::new();
+                for i in 0..q.tokens().len() {
+                    let term = q.tokens().get_token(i);
+                    let pos = if is_phrase {
+                        q.tokens().position(i)
+                    } else {
+                        q.tokens().term_group(i)
+                    };
+                    tokens.push((pos, term_indices[term]));
+                }
+                tokens.sort_unstable();
+                tokens.dedup();
+                crate::pb::FtsPreparedQueryLeafProto {
+                    leaf_ordinal: Some(leaf_ordinal as u32),
+                    kind: kind as i32,
+                    corpus_indices: vec![0],
+                    tokens: tokens
+                        .into_iter()
+                        .map(
+                            |(query_position, term_index)| crate::pb::FtsPreparedTokenProto {
+                                term_index: Some(term_index),
+                                query_position: Some(query_position),
+                            },
+                        )
+                        .collect(),
+                    has_all_query_positions: Some(q.has_all_query_positions()),
+                }
+            })
+            .collect();
+        let mut segment_uuids = segments
+            .iter()
+            .map(|s| s.uuid.as_bytes().to_vec())
+            .collect::<Vec<_>>();
+        segment_uuids.sort_unstable();
+        let proto = crate::pb::FtsGlobalStatisticsProto {
+            schema_version: crate::pb::FtsGlobalStatisticsSchemaVersion::V1 as i32,
+            dataset_version: ds.version_id(),
+            terms,
+            corpora: vec![crate::pb::FtsCorpusStatisticsProto {
+                index_name: segments[0].name.clone(),
+                column: column.to_owned(),
+                document_granularity: match granularity {
+                    DocumentGranularity::Row => crate::pb::FtsDocumentGranularity::Row as i32,
+                    DocumentGranularity::ListElement => {
+                        crate::pb::FtsDocumentGranularity::ListElement as i32
+                    }
+                },
+                count_unit: crate::pb::FtsCorpusCountUnit::Document as i32,
+                segment_uuids,
+                num_docs: Some(scorer.num_docs as u64),
+                total_tokens: Some(scorer.total_tokens),
+                terms: corpus_terms,
+            }],
+            query_leaves,
+        };
+        (proto.encode_to_vec(), indices, prepared)
+    }
+
+    // 1. Multi-segment Row dataset (12 segments in reverse lexical order 'l'..'a')
+    //    with deletions (row deletes + deleted fragment) and an unindexed fragment.
+    let dir = TempStrDir::default();
+    let params = InvertedIndexParams::default()
+        .lower_case(true)
+        .stem(false)
+        .with_position(true);
+    let make_batch = |seg: usize| {
+        let letter = (b'l' - (seg % 12) as u8) as char;
+        let ids: Vec<i32> = (0..12).map(|r| (seg * 12 + r) as i32).collect();
+        let texts: Vec<String> = (0usize..12)
+            .map(|r| {
+                let mut s = format!("pref{letter}{r:02} alpha phrase one two");
+                if r.is_multiple_of(2) {
+                    s.push_str(" beta");
+                }
+                if seg == 11 && r == 1 {
+                    s.push_str(" zzzexact");
+                }
+                if seg.is_multiple_of(3) {
+                    s.push_str(" gamma");
+                }
+                s
+            })
+            .collect();
+        let batch = arrow_array::record_batch!(("id", Int32, ids), ("text", Utf8, texts)).unwrap();
+        let schema = batch.schema();
+        RecordBatchIterator::new(vec![Ok(batch)], schema)
+    };
+    let mut ds = Dataset::write(make_batch(0), dir.as_str(), None)
+        .await
+        .unwrap();
+    ds.create_index(
+        &["text"],
+        IndexType::Inverted,
+        Some("text_idx".into()),
+        &params,
+        false,
+    )
+    .await
+    .unwrap();
+    for seg in 1..12 {
+        ds.append(make_batch(seg), None).await.unwrap();
+        ds.optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+    }
+    // Delete individual rows and a whole fragment, plus append an unindexed fragment.
+    ds.delete("id IN (1, 13, 25)").await.unwrap();
+    ds.delete("id >= 24 AND id < 36").await.unwrap();
+    ds.append(make_batch(12), None).await.unwrap();
+    drop(ds);
+
+    let ds = Arc::new(
+        DatasetBuilder::from_uri(dir.as_str())
+            .with_index_cache_size_bytes(0)
+            .with_store_params(lance_io::object_store::ObjectStoreParams {
+                io_parallelism: Some(2),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap(),
+    );
+
+    // 1a. Exact Match OR & AND: verify byte-for-byte proto AND CheckedIndexedBm25 ranking.
+    for exact_query in [
+        MatchQuery::new("alpha missingterm beta".into())
+            .with_column(Some("text".into()))
+            .with_operator(Operator::Or),
+        MatchQuery::new("alpha beta".into())
+            .with_column(Some("text".into()))
+            .with_operator(Operator::And),
+    ] {
+        let fts_query: FtsQuery = exact_query.clone().into();
+        let mut scanner = ds.scan();
+        scanner
+            .full_text_search(FullTextSearchQuery::new_query(fts_query.clone()))
+            .unwrap();
+        let actual_bytes = scanner.fts_global_statistics().await.unwrap();
+        let (ref_bytes, _, _) = reference_proto_bytes(
+            &ds,
+            "text",
+            DocumentGranularity::Row,
+            &fts_query,
+            &lance_index::scalar::inverted::query::FtsSearchParams::new(),
+        )
+        .await;
+        assert_eq!(actual_bytes, ref_bytes);
+
+        let full_text_query = FullTextSearchQuery::new_query(fts_query.clone());
+        let checked = CheckedIndexedBm25::try_from_bytes(
+            Arc::clone(&ds),
+            "text_idx",
+            &full_text_query,
+            &actual_bytes,
+            1024 * 1024,
+        )
+        .await
+        .unwrap();
+        let ref_checked = CheckedIndexedBm25::try_from_bytes(
+            Arc::clone(&ds),
+            "text_idx",
+            &full_text_query,
+            &ref_bytes,
+            1024 * 1024,
+        )
+        .await
+        .unwrap();
+        let actual_hits = checked
+            .search_indexed_segments(
+                checked.corpus_segment_uuids(),
+                Some(20),
+                None,
+                MaskDomain::RowId,
+                Arc::new(NoOpMetricsCollector),
+            )
+            .await
+            .unwrap();
+        let ref_hits = ref_checked
+            .search_indexed_segments(
+                ref_checked.corpus_segment_uuids(),
+                Some(20),
+                None,
+                MaskDomain::RowId,
+                Arc::new(NoOpMetricsCollector),
+            )
+            .await
+            .unwrap();
+        assert_eq!(actual_hits.row_ids, ref_hits.row_ids);
+        assert_eq!(actual_hits.scores, ref_hits.scores);
+    }
+
+    // 1b. Non-CheckedIndexedBm25 shapes: Phrase, Fuzzy OR, Fuzzy fair-AND,
+    //     max_expansions = 0 & 1, last_as_prefix, Compound (Boolean/Boost/MultiMatch).
+    let complex_queries: Vec<(&str, FtsQuery)> = vec![
+        (
+            "phrase_slop",
+            PhraseQuery::new("phrase one two".into())
+                .with_column(Some("text".into()))
+                .with_slop(1)
+                .into(),
+        ),
+        (
+            "fuzzy_or_reverse_cap",
+            MatchQuery::new("pref".into())
+                .with_column(Some("text".into()))
+                .with_last_as_prefix(true)
+                .with_max_expansions(10)
+                .into(),
+        ),
+        (
+            "fuzzy_fair_and",
+            MatchQuery::new("zzzexact pref".into())
+                .with_column(Some("text".into()))
+                .with_operator(Operator::And)
+                .with_fuzziness(Some(1))
+                .with_last_as_prefix(true)
+                .with_max_expansions(6)
+                .into(),
+        ),
+        (
+            "fuzzy_fair_and_two_fuzzy_groups",
+            MatchQuery::new("alphx betx".into())
+                .with_column(Some("text".into()))
+                .with_operator(Operator::And)
+                .with_fuzziness(Some(1))
+                .with_max_expansions(6)
+                .into(),
+        ),
+        (
+            "fuzzy_max_expansions_zero",
+            MatchQuery::new("pref".into())
+                .with_column(Some("text".into()))
+                .with_last_as_prefix(true)
+                .with_max_expansions(0)
+                .into(),
+        ),
+        (
+            "fuzzy_max_expansions_one",
+            MatchQuery::new("pref".into())
+                .with_column(Some("text".into()))
+                .with_last_as_prefix(true)
+                .with_max_expansions(1)
+                .into(),
+        ),
+        (
+            "compound_boolean_boost_multimatch",
+            BooleanQuery::new([
+                (
+                    Occur::Must,
+                    BoostQuery::new(
+                        MatchQuery::new("alpha".into())
+                            .with_column(Some("text".into()))
+                            .into(),
+                        MatchQuery::new("gamma".into())
+                            .with_column(Some("text".into()))
+                            .into(),
+                        Some(0.4),
+                    )
+                    .into(),
+                ),
+                (
+                    Occur::Should,
+                    MatchQuery::new("pref".into())
+                        .with_column(Some("text".into()))
+                        .with_last_as_prefix(true)
+                        .with_max_expansions(8)
+                        .into(),
+                ),
+                (
+                    Occur::Should,
+                    MultiMatchQuery::try_new("beta".into(), vec!["text".into()])
+                        .unwrap()
+                        .into(),
+                ),
+            ])
+            .into(),
+        ),
+    ];
+
+    for (name, query) in complex_queries {
+        let mut scanner = ds.scan();
+        scanner
+            .full_text_search(FullTextSearchQuery::new_query(query.clone()))
+            .unwrap();
+        let actual_bytes = scanner.fts_global_statistics().await.unwrap();
+        let search_params = lance_index::scalar::inverted::query::FtsSearchParams::new();
+        let (ref_bytes, indices, ref_prepared) = reference_proto_bytes(
+            &ds,
+            "text",
+            DocumentGranularity::Row,
+            &query,
+            &search_params,
+        )
+        .await;
+        assert_eq!(actual_bytes, ref_bytes, "proto mismatch for {name}");
+
+        let proto = crate::pb::FtsGlobalStatisticsProto::decode(actual_bytes.as_slice()).unwrap();
+        let decoded_leaves = decode_prepared_leaves_from_proto(&proto);
+        if decoded_leaves.len() == 1 {
+            let (kind, actual_leaf) = &decoded_leaves[0];
+            let ref_leaf = match &ref_prepared.query_leaves()[0] {
+                PreparedFtsQueryLeaf::Match(q) | PreparedFtsQueryLeaf::Phrase(q) => {
+                    Arc::new(q.clone())
+                }
+            };
+            let (leaf_params, op) = match &query {
+                FtsQuery::Match(m) => (
+                    Arc::new(
+                        search_params
+                            .clone()
+                            .with_limit(Some(25))
+                            .with_fuzziness(m.fuzziness)
+                            .with_max_expansions(m.max_expansions)
+                            .with_prefix_length(m.prefix_length)
+                            .with_last_as_prefix(m.last_as_prefix),
+                    ),
+                    m.operator,
+                ),
+                FtsQuery::Phrase(p) => (
+                    Arc::new(
+                        search_params
+                            .clone()
+                            .with_limit(Some(25))
+                            .with_phrase_slop(Some(p.slop)),
+                    ),
+                    Operator::And,
+                ),
+                _ => unreachable!(),
+            };
+            assert!(matches!(
+                kind,
+                crate::pb::FtsQueryLeafKind::Match | crate::pb::FtsQueryLeafKind::Phrase
+            ));
+            let mut total_hits = 0usize;
+            for index in &indices {
+                let actual_res = index
+                    .bm25_search_prepared(
+                        Arc::clone(actual_leaf),
+                        Arc::clone(&leaf_params),
+                        op,
+                        Arc::new(NoFilter),
+                        Arc::new(NoOpMetricsCollector),
+                    )
+                    .await
+                    .unwrap();
+                let ref_res = index
+                    .bm25_search_prepared(
+                        Arc::clone(&ref_leaf),
+                        Arc::clone(&leaf_params),
+                        op,
+                        Arc::new(NoFilter),
+                        Arc::new(NoOpMetricsCollector),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(actual_res, ref_res, "ranking mismatch for {name}");
+                total_hits += actual_res.0.len();
+            }
+            if name != "fuzzy_max_expansions_zero" {
+                assert!(
+                    total_hits > 0,
+                    "expected non-empty ranked hits across segments for {name}"
+                );
+            }
+        } else {
+            let actual_prepared_leaves = decoded_leaves
+                .into_iter()
+                .map(|(_, q)| q)
+                .collect::<Vec<_>>();
+            let ref_prepared_leaves = ref_prepared
+                .query_leaves()
+                .iter()
+                .map(|l| match l {
+                    PreparedFtsQueryLeaf::Match(q) | PreparedFtsQueryLeaf::Phrase(q) => {
+                        Arc::new(q.clone())
+                    }
+                })
+                .collect::<Vec<_>>();
+            let limited_params = search_params.clone().with_limit(Some(25));
+            let actual_res = compound_search_prepared_leaves(
+                &indices,
+                &query,
+                &limited_params,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                &actual_prepared_leaves,
+            )
+            .await
+            .unwrap();
+            let ref_res = compound_search_prepared_leaves(
+                &indices,
+                &query,
+                &limited_params,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                &ref_prepared_leaves,
+            )
+            .await
+            .unwrap();
+            assert_eq!(actual_res, ref_res, "compound ranking mismatch for {name}");
+            assert!(
+                !actual_res.0.is_empty(),
+                "expected non-empty ranked hits for compound query {name}"
+            );
+        }
+    }
+
+    // 2. ListElement granularity: byte-for-byte proto + bm25_search_prepared_documents
+    //    comparing (row_id, doc_index, score).
+    let list_dir = TempStrDir::default();
+    let list_schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+        "tags",
+        arrow_schema::DataType::List(Arc::new(arrow_schema::Field::new(
+            "item",
+            arrow_schema::DataType::Utf8,
+            true,
+        ))),
+        false,
+    )]));
+    let make_list_batch = |seg: usize| {
+        let mut builder =
+            arrow_array::builder::ListBuilder::new(arrow_array::builder::StringBuilder::new());
+        for row in 0..8 {
+            builder
+                .values()
+                .append_value(format!("alpha seg{seg}_a{row}"));
+            builder
+                .values()
+                .append_value(format!("beta elem_{seg}_{row}"));
+            builder.append(true);
+        }
+        let batch =
+            RecordBatch::try_new(list_schema.clone(), vec![Arc::new(builder.finish())]).unwrap();
+        RecordBatchIterator::new(vec![Ok(batch)], list_schema.clone())
+    };
+    let list_params = InvertedIndexParams::default()
+        .lower_case(true)
+        .stem(false)
+        .document_granularity(DocumentGranularity::ListElement);
+    let mut list_ds = Dataset::write(make_list_batch(0), list_dir.as_str(), None)
+        .await
+        .unwrap();
+    list_ds
+        .create_index(&["tags"], IndexType::Inverted, None, &list_params, false)
+        .await
+        .unwrap();
+    for seg in 1..6 {
+        list_ds.append(make_list_batch(seg), None).await.unwrap();
+        list_ds
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+    }
+    drop(list_ds);
+
+    let list_ds = DatasetBuilder::from_uri(list_dir.as_str())
+        .with_index_cache_size_bytes(0)
+        .with_store_params(lance_io::object_store::ObjectStoreParams {
+            io_parallelism: Some(2),
+            ..Default::default()
+        })
+        .load()
+        .await
+        .unwrap();
+    let list_query: FtsQuery = MatchQuery::new("alpha beta".into())
+        .with_column(Some("tags".into()))
+        .with_document_granularity(DocumentGranularity::ListElement)
+        .into();
+    let mut list_scanner = list_ds.scan();
+    list_scanner
+        .full_text_search(FullTextSearchQuery::new_query(list_query.clone()))
+        .unwrap();
+    let actual_list_bytes = list_scanner.fts_global_statistics().await.unwrap();
+    let (ref_list_bytes, list_indices, ref_list_prepared) = reference_proto_bytes(
+        &list_ds,
+        "tags",
+        DocumentGranularity::ListElement,
+        &list_query,
+        &lance_index::scalar::inverted::query::FtsSearchParams::new(),
+    )
+    .await;
+    assert_eq!(actual_list_bytes, ref_list_bytes);
+
+    let list_proto =
+        crate::pb::FtsGlobalStatisticsProto::decode(actual_list_bytes.as_slice()).unwrap();
+    let (_, actual_list_leaf) = &decode_prepared_leaves_from_proto(&list_proto)[0];
+    let ref_list_leaf = match &ref_list_prepared.query_leaves()[0] {
+        PreparedFtsQueryLeaf::Match(q) | PreparedFtsQueryLeaf::Phrase(q) => Arc::new(q.clone()),
+    };
+    let list_search_params =
+        Arc::new(lance_index::scalar::inverted::query::FtsSearchParams::new().with_limit(Some(20)));
+    for index in &list_indices {
+        let actual_docs = index
+            .bm25_search_prepared_documents(
+                Arc::clone(actual_list_leaf),
+                Arc::clone(&list_search_params),
+                Operator::Or,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+            )
+            .await
+            .unwrap();
+        let ref_docs = index
+            .bm25_search_prepared_documents(
+                Arc::clone(&ref_list_leaf),
+                Arc::clone(&list_search_params),
+                Operator::Or,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+            )
+            .await
+            .unwrap();
+        let actual_coords: Vec<_> = actual_docs
+            .iter()
+            .map(|d| (d.row_id, d.doc_index.clone(), d.score.0.to_bits()))
+            .collect();
+        let ref_coords: Vec<_> = ref_docs
+            .iter()
+            .map(|d| (d.row_id, d.doc_index.clone(), d.score.0.to_bits()))
+            .collect();
+        assert_eq!(
+            actual_coords, ref_coords,
+            "ListElement document coordinates/scores mismatch"
+        );
+        assert!(
+            actual_docs.iter().any(|d| !d.doc_index.is_empty()),
+            "expected non-empty ListElement doc_index coordinates"
+        );
+    }
+
+    // 3. Custom stop words + JSON tokenizer parity.
+    let stop_dir = TempStrDir::default();
+    let stop_params = InvertedIndexParams::default()
+        .lower_case(true)
+        .stem(false)
+        .remove_stop_words(true)
+        .custom_stop_words(Some(vec!["customstop".into()]));
+    let stop_batch = |seg: usize| {
+        let batch = arrow_array::record_batch!((
+            "text",
+            Utf8,
+            vec![format!("customstop keepword seg{seg}")]
+        ))
+        .unwrap();
+        let schema = batch.schema();
+        RecordBatchIterator::new(vec![Ok(batch)], schema)
+    };
+    let mut stop_ds = Dataset::write(stop_batch(0), stop_dir.as_str(), None)
+        .await
+        .unwrap();
+    stop_ds
+        .create_index(&["text"], IndexType::Inverted, None, &stop_params, false)
+        .await
+        .unwrap();
+    for seg in 1..4 {
+        stop_ds.append(stop_batch(seg), None).await.unwrap();
+        stop_ds
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+    }
+    let stop_query: FtsQuery = MatchQuery::new("customstop keepword".into())
+        .with_column(Some("text".into()))
+        .into();
+    let mut stop_scanner = stop_ds.scan();
+    stop_scanner
+        .full_text_search(FullTextSearchQuery::new_query(stop_query.clone()))
+        .unwrap();
+    let actual_stop = stop_scanner.fts_global_statistics().await.unwrap();
+    let (ref_stop, _, _) = reference_proto_bytes(
+        &stop_ds,
+        "text",
+        DocumentGranularity::Row,
+        &stop_query,
+        &lance_index::scalar::inverted::query::FtsSearchParams::new(),
+    )
+    .await;
+    assert_eq!(actual_stop, ref_stop);
+    let stop_proto = crate::pb::FtsGlobalStatisticsProto::decode(actual_stop.as_slice()).unwrap();
+    assert_eq!(stop_proto.terms, vec!["keepword"]);
+
+    let json_dir = TempStrDir::default();
+    let json_params = InvertedIndexParams::default()
+        .lance_tokenizer("json".into())
+        .lower_case(true)
+        .stem(false);
+    let json_batch = |seg: usize| {
+        let batch = arrow_array::record_batch!((
+            "doc",
+            Utf8,
+            vec![format!(r#"{{"title":"alpha seg{seg}","count":1}}"#)]
+        ))
+        .unwrap();
+        let schema = batch.schema();
+        RecordBatchIterator::new(vec![Ok(batch)], schema)
+    };
+    let mut json_ds = Dataset::write(json_batch(0), json_dir.as_str(), None)
+        .await
+        .unwrap();
+    json_ds
+        .create_index(&["doc"], IndexType::Inverted, None, &json_params, false)
+        .await
+        .unwrap();
+    for seg in 1..4 {
+        json_ds.append(json_batch(seg), None).await.unwrap();
+        json_ds
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+    }
+    let json_query: FtsQuery = MatchQuery::new("title,str,alpha".into())
+        .with_column(Some("doc".into()))
+        .into();
+    let mut json_scanner = json_ds.scan();
+    json_scanner
+        .full_text_search(FullTextSearchQuery::new_query(json_query.clone()))
+        .unwrap();
+    let actual_json = json_scanner.fts_global_statistics().await.unwrap();
+    let (ref_json, _, _) = reference_proto_bytes(
+        &json_ds,
+        "doc",
+        DocumentGranularity::Row,
+        &json_query,
+        &lance_index::scalar::inverted::query::FtsSearchParams::new(),
+    )
+    .await;
+    assert_eq!(actual_json, ref_json);
+
+    // 4. Legacy 0.27.0 fixture parity.
+    let legacy_dir = copy_test_data_to_tmp("0.27.0/legacy_fts_index").unwrap();
+    let legacy_ds = Dataset::open(&legacy_dir.path_str()).await.unwrap();
+    let legacy_query: FtsQuery = MatchQuery::new("hello world".into())
+        .with_column(Some("text".into()))
+        .into();
+    let mut legacy_scanner = legacy_ds.scan();
+    legacy_scanner
+        .full_text_search(FullTextSearchQuery::new_query(legacy_query.clone()))
+        .unwrap();
+    let actual_legacy = legacy_scanner.fts_global_statistics().await.unwrap();
+    let (ref_legacy, _, _) = reference_proto_bytes(
+        &legacy_ds,
+        "text",
+        DocumentGranularity::Row,
+        &legacy_query,
+        &lance_index::scalar::inverted::query::FtsSearchParams::new(),
+    )
+    .await;
+    assert_eq!(actual_legacy, ref_legacy);
 }

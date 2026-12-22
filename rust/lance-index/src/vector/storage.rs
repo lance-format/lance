@@ -8,7 +8,9 @@ mod prewarm;
 use crate::vector::bq::builder::RabitQuantizer;
 use crate::vector::bq::ex_dot::blocked_ex_code_bytes;
 use crate::vector::bq::partition_codes::{PartitionCodes, PartitionCodesKey};
-use crate::vector::bq::planes::{EntryColumns, PlaneBatch, PlaneKey, plane_columns};
+use crate::vector::bq::planes::{
+    EntryColumns, PlaneBatch, PlaneKey, plane_columns, plane_entry_columns,
+};
 use crate::vector::bq::resident::{ResidentLoadTrigger, ResidentRows, is_resident};
 use crate::vector::bq::row_addresses::{SignTombstonesKey, TranslatedRowAddressesKey};
 use crate::vector::bq::scan_stats;
@@ -2725,15 +2727,11 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
         self.estimate_file_columns(part_id, &columns).await
     }
 
-    /// The bytes reading plane `plane` of partition `part_id` from the file
-    /// loads and decodes; its resident columns are in memory already.
+    /// Estimate the encoded and decoded bytes for the columns
+    /// [`Self::read_plane_entry`] reads under [`Self::entry_columns`].
     pub async fn estimate_plane(&self, part_id: usize, plane: u8) -> Result<u64> {
-        let columns: Vec<_> = self
-            .rabit_plane_columns(plane)?
-            .iter()
-            .copied()
-            .filter(|name| super::bq::resident::is_file_column(name))
-            .collect();
+        self.rabit_plane_columns(plane)?;
+        let columns = plane_entry_columns(plane, self.entry_columns());
         self.estimate_file_columns(part_id, &columns).await
     }
 
@@ -3062,6 +3060,47 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
             futures::future::try_join_all(RABIT_PARTITION_PLANES.iter().copied().map(load_plane))
                 .await?
         };
+        self.partition_from_plane_batches(planes).await
+    }
+
+    /// Assemble a RaBitQ partition from entries in [`RABIT_PARTITION_PLANES`] order.
+    ///
+    /// Retaining the entries across admission lets the caller reuse them even
+    /// after eviction. Code-only entries get their missing columns from the
+    /// resident store.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance_index::vector::{bq::planes::PlaneBatch, quantizer::Quantization, storage::IvfQuantizationStorage};
+    /// # async fn assemble<Q: Quantization>(storage: &IvfQuantizationStorage<Q>, part_id: usize,
+    /// #     sign: Arc<PlaneBatch>, extra: Arc<PlaneBatch>) -> lance_core::Result<Q::Storage> {
+    /// storage.rabit_partition_from_planes(part_id, &[sign, extra], None).await
+    /// # }
+    /// ```
+    pub async fn rabit_partition_from_planes(
+        &self,
+        part_id: usize,
+        entries: &[Arc<PlaneBatch>],
+        io_stats: Option<&IoStats>,
+    ) -> Result<Q::Storage> {
+        if entries.len() != RABIT_PARTITION_PLANES.len() {
+            return Err(Error::internal(format!(
+                "partition {part_id} needs {} planes, got {}",
+                RABIT_PARTITION_PLANES.len(),
+                entries.len()
+            )));
+        }
+        let mut planes = Vec::with_capacity(entries.len());
+        for (plane, entry) in RABIT_PARTITION_PLANES.into_iter().zip(entries) {
+            planes.push(
+                self.attach_resident(part_id, plane, &entry.0, None, io_stats)
+                    .await?,
+            );
+        }
+        self.partition_from_plane_batches(planes).await
+    }
+
+    async fn partition_from_plane_batches(&self, planes: Vec<RecordBatch>) -> Result<Q::Storage> {
         let mut fields = Vec::new();
         let mut columns = Vec::new();
         for batch in planes {
@@ -4391,5 +4430,292 @@ mod tests {
             assert_eq!(scratch.u32.len(), 3);
             assert_eq!(scratch.u32.capacity(), 3);
         });
+    }
+
+    /// Each quantizer storage applies the row-id remapper itself while it
+    /// loads, so each must keep a surviving row's codes aligned with its new id.
+    mod load_time_row_id_remapping {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        use arrow::compute::concat_batches;
+        use arrow_array::types::Float32Type;
+        use arrow_array::{
+            ArrayRef, FixedSizeListArray, Float32Array, RecordBatch, UInt8Array, UInt32Array,
+            UInt64Array,
+        };
+        use lance_arrow::{FixedSizeListArrayExt, RecordBatchExt};
+        use lance_core::utils::address::RowAddress;
+        use lance_core::{ROW_ID, Result};
+        use lance_index_core::remapping::{
+            BatchRowIdRemapper, remap_row_ids_preserving_layout_async,
+        };
+        use lance_linalg::distance::DistanceType;
+        use rstest::rstest;
+
+        use crate::frag_reuse::{FragReuseIndex, FragReuseIndexDetails, FragReuseIndexHandle};
+        use crate::scalar::RowIdRemapper;
+        use crate::vector::bq::RQRotationType;
+        use crate::vector::bq::builder::RabitQuantizer;
+        use crate::vector::bq::storage::{RABIT_CODE_COLUMN, RabitQuantizationStorage};
+        use crate::vector::bq::transform::{
+            ADD_FACTORS_COLUMN, ERROR_FACTORS_COLUMN, SCALE_FACTORS_COLUMN,
+        };
+        use crate::vector::flat::index::FlatMetadata;
+        use crate::vector::flat::storage::{FLAT_COLUMN, FlatBinStorage, FlatFloatStorage};
+        use crate::vector::pq::ProductQuantizer;
+        use crate::vector::pq::storage::ProductQuantizationStorage;
+        use crate::vector::quantizer::{Quantization, QuantizerStorage};
+        use crate::vector::sq::storage::{ScalarQuantizationMetadata, ScalarQuantizationStorage};
+        use crate::vector::{PQ_CODE_COLUMN, SQ_CODE_COLUMN};
+
+        /// Rows per fragment. Two fragments make 40 rows, more than one
+        /// 32-row RabitQ block.
+        const FRAGMENT_ROWS: u32 = 20;
+        const NUM_ROWS: usize = 2 * FRAGMENT_ROWS as usize;
+
+        fn row_addr(fragment_id: u32, offset: u32) -> u64 {
+            u64::from(RowAddress::new_from_parts(fragment_id, offset))
+        }
+
+        fn stored_row_ids() -> Vec<u64> {
+            [1, 2]
+                .into_iter()
+                .flat_map(|fragment_id| {
+                    (0..FRAGMENT_ROWS).map(move |offset| row_addr(fragment_id, offset))
+                })
+                .collect()
+        }
+
+        /// Fragment 1 was compacted into fragment 5, reversing its row order and
+        /// deleting every third row. Fragment 2 is untouched.
+        fn compaction() -> HashMap<u64, Option<u64>> {
+            (0..FRAGMENT_ROWS)
+                .map(|offset| {
+                    let moved_to =
+                        (offset % 3 != 0).then(|| row_addr(5, FRAGMENT_ROWS - 1 - offset));
+                    (row_addr(1, offset), moved_to)
+                })
+                .collect()
+        }
+
+        #[derive(Debug)]
+        struct Compaction(HashMap<u64, Option<u64>>);
+
+        #[lance_derive::async_trait]
+        impl BatchRowIdRemapper for Compaction {
+            async fn remap_row_ids(&self, ids: &[u64]) -> Result<Vec<Option<u64>>> {
+                Ok(ids
+                    .iter()
+                    .map(|id| self.0.get(id).copied().unwrap_or(Some(*id)))
+                    .collect())
+            }
+        }
+
+        #[derive(Debug, Clone, Copy)]
+        enum Remapping {
+            None,
+            /// The synchronous remapper of a loaded fragment reuse index.
+            FragReuseIndex,
+            /// An async batch remapper, which rewrites only the row-id column and
+            /// leaves the storage to drop the tombstoned rows.
+            Batch,
+        }
+
+        #[derive(Debug, Clone, Copy)]
+        enum Storage {
+            FlatFloat,
+            FlatBin,
+            Sq,
+            Pq,
+            Rq,
+        }
+
+        /// A storage batch with the stored row ids first, then `columns`, whose
+        /// values differ from row to row.
+        fn storage_batch(columns: Vec<(&str, ArrayRef)>) -> RecordBatch {
+            let row_ids: ArrayRef = Arc::new(UInt64Array::from(stored_row_ids()));
+            RecordBatch::try_from_iter(std::iter::once((ROW_ID, row_ids)).chain(columns)).unwrap()
+        }
+
+        fn codes(width: usize) -> ArrayRef {
+            // 251 is prime, so no two of the 40 rows get the same codes at any width.
+            let values = (0..NUM_ROWS * width).map(|i| (i % 251) as u8);
+            Arc::new(
+                FixedSizeListArray::try_new_from_values(
+                    UInt8Array::from_iter_values(values),
+                    width as i32,
+                )
+                .unwrap(),
+            )
+        }
+
+        fn per_row_floats(start: f32) -> ArrayRef {
+            Arc::new(Float32Array::from_iter_values(
+                (0..NUM_ROWS).map(|i| i as f32 + start),
+            ))
+        }
+
+        /// Loads `batch` with `remapping` applied, and checks it against a
+        /// storage loaded without remapping from the rows compaction keeps.
+        async fn check_remap<S: QuantizerStorage>(
+            batch: RecordBatch,
+            metadata: &S::Metadata,
+            distance_type: DistanceType,
+            remapping: Remapping,
+        ) {
+            let mapping = match remapping {
+                Remapping::None => HashMap::new(),
+                Remapping::FragReuseIndex | Remapping::Batch => compaction(),
+            };
+            let (positions, expected_row_ids): (Vec<u32>, Vec<u64>) = stored_row_ids()
+                .into_iter()
+                .enumerate()
+                .filter_map(|(position, id)| {
+                    let new_id = mapping.get(&id).copied().unwrap_or(Some(id))?;
+                    Some((position as u32, new_id))
+                })
+                .unzip();
+            let expected_batch =
+                arrow_select::take::take_record_batch(&batch, &UInt32Array::from(positions))
+                    .unwrap()
+                    .replace_column_by_name(
+                        ROW_ID,
+                        Arc::new(UInt64Array::from(expected_row_ids.clone())),
+                    )
+                    .unwrap();
+            let expected =
+                S::try_from_batch_with_remapper(expected_batch, metadata, distance_type, None)
+                    .unwrap();
+
+            let (batch, remapper): (_, Option<Arc<dyn RowIdRemapper>>) = match remapping {
+                Remapping::None => (batch, None),
+                Remapping::FragReuseIndex => {
+                    let index = FragReuseIndex::new(
+                        uuid::Uuid::new_v4(),
+                        vec![mapping],
+                        FragReuseIndexDetails { versions: vec![] },
+                    );
+                    (batch, Some(Arc::new(FragReuseIndexHandle(Arc::new(index)))))
+                }
+                Remapping::Batch => {
+                    let row_id_idx = batch.schema().index_of(ROW_ID).unwrap();
+                    let (batch, remapper) = remap_row_ids_preserving_layout_async(
+                        &Compaction(mapping),
+                        batch,
+                        row_id_idx,
+                    )
+                    .await
+                    .unwrap();
+                    (batch, Some(remapper))
+                }
+            };
+            let actual =
+                S::try_from_batch_with_remapper(batch, metadata, distance_type, remapper).unwrap();
+
+            assert_eq!(
+                actual.row_ids().copied().collect::<Vec<_>>(),
+                expected_row_ids
+            );
+            let to_batch = |storage: &S| {
+                let batches = storage.to_batches().unwrap().collect::<Vec<_>>();
+                concat_batches(storage.schema(), &batches).unwrap()
+            };
+            assert_eq!(to_batch(&actual), to_batch(&expected));
+        }
+
+        #[rstest]
+        #[tokio::test]
+        async fn test_load_time_remap_keeps_codes_aligned(
+            #[values(
+                Storage::FlatFloat,
+                Storage::FlatBin,
+                Storage::Sq,
+                Storage::Pq,
+                Storage::Rq
+            )]
+            storage: Storage,
+            #[values(Remapping::None, Remapping::FragReuseIndex, Remapping::Batch)]
+            remapping: Remapping,
+        ) {
+            match storage {
+                Storage::FlatFloat => {
+                    let dim = 4;
+                    let vectors = Float32Array::from_iter_values(
+                        (0..NUM_ROWS * dim).map(|i| i as f32 * 0.25),
+                    );
+                    let vectors: ArrayRef = Arc::new(
+                        FixedSizeListArray::try_new_from_values(vectors, dim as i32).unwrap(),
+                    );
+                    check_remap::<FlatFloatStorage>(
+                        storage_batch(vec![(FLAT_COLUMN, vectors)]),
+                        &FlatMetadata { dim },
+                        DistanceType::L2,
+                        remapping,
+                    )
+                    .await
+                }
+                Storage::FlatBin => {
+                    check_remap::<FlatBinStorage>(
+                        storage_batch(vec![(FLAT_COLUMN, codes(4))]),
+                        &FlatMetadata { dim: 32 },
+                        DistanceType::Hamming,
+                        remapping,
+                    )
+                    .await
+                }
+                Storage::Sq => {
+                    let metadata = ScalarQuantizationMetadata {
+                        dim: 4,
+                        num_bits: 8,
+                        bounds: 0.0..1.0,
+                    };
+                    check_remap::<ScalarQuantizationStorage>(
+                        storage_batch(vec![(SQ_CODE_COLUMN, codes(4))]),
+                        &metadata,
+                        DistanceType::L2,
+                        remapping,
+                    )
+                    .await
+                }
+                Storage::Pq => {
+                    let (dim, num_sub_vectors) = (8, 4);
+                    let codebook =
+                        Float32Array::from_iter_values((0..256 * dim).map(|i| (i % 17) as f32));
+                    let codebook =
+                        FixedSizeListArray::try_new_from_values(codebook, dim as i32).unwrap();
+                    let quantizer =
+                        ProductQuantizer::new(num_sub_vectors, 8, dim, codebook, DistanceType::L2);
+                    check_remap::<ProductQuantizationStorage>(
+                        storage_batch(vec![(PQ_CODE_COLUMN, codes(num_sub_vectors))]),
+                        &quantizer.metadata(None),
+                        DistanceType::L2,
+                        remapping,
+                    )
+                    .await
+                }
+                Storage::Rq => {
+                    let dim = 64;
+                    let quantizer = RabitQuantizer::new_with_rotation::<Float32Type>(
+                        1,
+                        dim,
+                        RQRotationType::Fast,
+                    );
+                    let batch = storage_batch(vec![
+                        (RABIT_CODE_COLUMN, codes(dim as usize / 8)),
+                        (ADD_FACTORS_COLUMN, per_row_floats(0.0)),
+                        (SCALE_FACTORS_COLUMN, per_row_floats(0.5)),
+                        (ERROR_FACTORS_COLUMN, per_row_floats(0.25)),
+                    ]);
+                    check_remap::<RabitQuantizationStorage>(
+                        batch,
+                        &quantizer.metadata(None),
+                        DistanceType::L2,
+                        remapping,
+                    )
+                    .await
+                }
+            }
+        }
     }
 }

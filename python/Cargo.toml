@@ -1,6 +1,6 @@
 [package]
 name = "pylance"
-version = "17.0.0-beta.2"
+version = "17.0.0-beta.4"
 edition = "2024"
 authors = ["Lance Devs <dev@lance.org>"]
 license = "Apache-2.0"
@@ -25,6 +25,7 @@ arrow-cast = "59.2.0"
 arrow-data = "59.2.0"
 arrow-schema = "59.2.0"
 object_store = "0.14.3"
+percent-encoding = "2.3"
 url = "2.5.7"
 datafusion = { version = "55.0.0", default-features = false }
 datafusion-ffi = { version = "55.0.0", default-features = false }
@@ -58,6 +59,7 @@ lance-linalg = { path = "../rust/lance-linalg" }
 lance-namespace = { path = "../rust/lance-namespace" }
 lance-namespace-impls = { path = "../rust/lance-namespace-impls", features = ["rest", "rest-adapter", "dir-goosefs"] }
 lance-table = { path = "../rust/lance-table" }
+lance-select = { path = "../rust/lance-select" }
 lance-datafusion = { path = "../rust/lance-datafusion" }
 libc = "0.2.176"
 log = "0.4"

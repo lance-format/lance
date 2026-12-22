@@ -345,6 +345,47 @@ fn maxscore_skips_a_dead_essential_block() {
     );
 }
 
+#[rstest]
+#[case::block_128(128)]
+#[case::block_256(256)]
+fn merge_optional_freqs_resumes_across_full_blocks_and_tail(#[case] block_size: usize) {
+    let len = 2 * block_size + 3;
+    let docs = (0..len as u32).map(|i| 2 * i).collect_vec();
+    let freqs = (0..len as u32).map(|i| 1 + i % 7).collect_vec();
+    let list = generate_impact_posting_list_with_freqs_and_block_size(
+        docs.clone(),
+        freqs.clone(),
+        vec![8; len],
+        block_size,
+    );
+    let mut posting = PostingIterator::new("term".to_owned(), 0, 0, list, 2 * len);
+    let mut check = |targets: &[u64], next: Option<usize>, decoded: usize| {
+        let mut actual = vec![u32::MAX; targets.len()];
+        posting.merge_optional_freqs(targets, &mut actual);
+        for (&doc, freq) in targets.iter().zip(actual) {
+            let expected = docs
+                .binary_search(&(doc as u32))
+                .map(|index| freqs[index])
+                .unwrap_or(0);
+            assert_eq!(freq, expected, "doc {doc}");
+        }
+        assert_eq!(posting.frequency_blocks_decoded(), decoded);
+        assert_eq!(posting.current_doc_id(), next.map(|i| u64::from(docs[i])));
+    };
+
+    // End on the last match of a full block, then inside a partial block.
+    let second = 2 * block_size as u64;
+    let tail = 2 * second;
+    check(&[1, 2], Some(2), 1);
+    check(&[second - 3, second - 2], Some(block_size), 1);
+    check(
+        &[second, second + 1, tail - 2, tail, tail + 1],
+        Some(len - 2),
+        3,
+    );
+    check(&[tail + 2, tail + 4, tail + 5], None, 3);
+}
+
 #[test]
 fn maxscore_top2_gap_completes_with_an_optional_clause() {
     // The top2-gap shortcut argues that no other essential contributes

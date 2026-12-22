@@ -48,7 +48,7 @@ use lance_index::vector::canonical::{
 };
 use lance_index::vector::{DIST_COL, Query, VectorIndex};
 use lance_linalg::distance::MetricType;
-use lance_select::RowAddrMask;
+use lance_select::{MaskDomain, RowAddrMask};
 use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 
@@ -62,7 +62,7 @@ use crate::index::vector::utils::{
     default_distance_type_for, get_vector_type, validate_distance_type_for,
 };
 use crate::index::visibility::IndexVisibility;
-use crate::io::exec::utils::{IndexMetrics, prefilter_mask_future};
+use crate::io::exec::utils::{IndexMetrics, source_mask_in_domain};
 use crate::io::exec::{
     AddRowOffsetExec, FilterPlan as ExprFilterPlan, LanceFilterExec, Planner, RowAddrMaskFilterExec,
 };
@@ -1735,7 +1735,7 @@ impl Scanner {
         }
 
         // 2. Plan scalar filter once via Lance's internal `prefilter_source` +
-        //    `prefilter_mask_future` (direct `ScalarIndexExec` fast path, no 100k row-ID scan).
+        //    `source_mask_in_domain` (direct `ScalarIndexExec` fast path, no 100k row-ID scan).
         let filter_plan = base_scanner
             .create_filter_plan(base_scanner.use_scalar_index, None, None)
             .await?;
@@ -1759,13 +1759,14 @@ impl Scanner {
             let prefilter_src = base_scanner
                 .prefilter_source(&filter_plan.expr_filter_plan, all_indexed_frags)
                 .await?;
-            let shared_filter_mask: Option<Arc<RowAddrMask>> = match prefilter_mask_future(
+            // Every accepted segment is in the row-id domain.
+            let shared_filter_mask: Option<Arc<RowAddrMask>> = match source_mask_in_domain(
                 context.clone(),
                 0,
                 &prefilter_src,
-                None,
                 &metrics_set,
                 self.dataset.clone(),
+                MaskDomain::RowId,
             )? {
                 Some(fut) => Some(fut.await?),
                 None => None,
@@ -2713,8 +2714,10 @@ mod tests {
         assert_eq!(uniq.len(), 1100);
 
         // 2. Steward Constraint 2 hard regression test:
-        //    `page_size = 600` crosses the 512-row band boundary, while `max_page_bytes = 4096`
-        //    MUST NEVER admit a row from Band 1 that pushes total bytes > 4096!
+        //    `page_size = 600` crosses the 512-row band boundary, while `max_page_bytes`
+        //    MUST NEVER admit a row from Band 1 that pushes total bytes over the cap!
+        //    The cap fits 64 rows (~656 B each), and 64 divides `W_band = 512`, so every
+        //    band's last page is full when the next band's first row is tried.
         let (byte_capped, byte_pages, _) = drain_vector_pages(
             &ds,
             &query,
@@ -2723,12 +2726,12 @@ mod tests {
             Some(8),
             VectorPaginationMode::ProgressiveRelaxed,
             None,
-            Some(4096),
+            Some(42_240),
             true,
             None,
         )
         .await;
-        assert!(byte_pages > 100);
+        assert_eq!(byte_pages, 1100_usize.div_ceil(64));
         assert_eq!(byte_capped, banded_small);
 
         // 3. Mode 1 (`StrictDistanceOrder`) with quantized `refine_factor` MUST be rejected.

@@ -667,8 +667,14 @@ impl FragmentScanner {
                         }
                     };
 
-                    let values = Interval::try_new(min_value, max_value).unwrap();
                     let batch_size = batch_sizes[batch_id];
+                    let has_some_nulls = null_count > 0 && null_count < batch_size as i64;
+                    if has_some_nulls && min_value == max_value {
+                        // DataFusion replaces a column whose bounds are equal with that
+                        // value, although the interval says that some rows are null.
+                        continue;
+                    }
+                    let values = Interval::try_new(min_value, max_value).unwrap();
                     let interval = match (null_count, batch_size) {
                         (0, _) => NullableInterval::NotNull { values },
                         (null_count, batch_size) if null_count == batch_size as i64 => NullableInterval::Null { datatype: field.data_type() },
@@ -1123,6 +1129,53 @@ mod test {
         assert_eq!(results.schema(), exec.schema());
         let results = results.try_collect::<Vec<_>>().await.unwrap();
         assert!(results.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_filter_page_with_one_value_and_nulls() {
+        // In the first page of `s` every value that is not null is the same.
+        let batch = arrow_array::record_batch!(
+            ("id", Int32, [0, 1, 2, 3, 4, 5]),
+            (
+                "s",
+                Utf8,
+                [Some("b"), None, Some("b"), Some("a"), None, Some("c")]
+            )
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_group: 3,
+                data_storage_version: Some(LanceFileVersion::Legacy),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let mut failures = Vec::new();
+        for (filter, expected) in [
+            ("s IS NULL", vec![1, 4]),
+            ("s IS NOT NULL", vec![0, 2, 3, 5]),
+            ("s = 'b'", vec![0, 2]),
+            ("s != 'z'", vec![0, 2, 3, 5]),
+            ("s NOT IN ('y', 'z')", vec![0, 2, 3, 5]),
+        ] {
+            let mut scan = dataset.scan();
+            scan.filter(filter).unwrap();
+            let result = scan.try_into_batch().await.unwrap();
+            let ids = result["id"].as_primitive::<Int32Type>().values().to_vec();
+            if ids != expected {
+                failures.push((filter, ids, expected));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+
+        dataset.delete("s IS NOT NULL").await.unwrap();
+        let kept = dataset.scan().try_into_batch().await.unwrap();
+        assert_eq!(kept["id"].as_primitive::<Int32Type>().values(), &[1, 4]);
     }
 
     #[tokio::test]
