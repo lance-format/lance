@@ -2335,14 +2335,28 @@ class LanceScanner(pa.dataset.Scanner):
         -------
         Table
         """
-        ordered_range = (
+        ordered_unique = (
             isinstance(indices, range) and indices.step > 0 and indices.start >= 0
         )
         if isinstance(indices, int):
             indices = [indices]
         elif isinstance(indices, (pa.Array, pa.ChunkedArray)):
-            # Iterating over Arrow indices yields Scalar objects.
-            indices = indices.to_pylist()
+            if (
+                pa.types.is_integer(indices.type)
+                and not indices.null_count
+                and getattr(sys.modules.get("numpy"), "ndarray", None) is not None
+            ):
+                # Arrow masks yield increasing positions. Check before boxing
+                # them so they can skip the Python set and sort, like a range.
+                indices = indices.to_numpy(zero_copy_only=False)
+                ordered_unique = (
+                    len(indices) > 0
+                    and indices[0] >= 0
+                    and (indices[1:] > indices[:-1]).all()
+                )
+                indices = indices.tolist()
+            else:
+                indices = indices.to_pylist()
         elif (
             type(indices) is getattr(sys.modules.get("numpy"), "ndarray", None)
             and indices.ndim == 1
@@ -2356,7 +2370,7 @@ class LanceScanner(pa.dataset.Scanner):
             indices = list(indices)
         if not indices:
             raise ValueError("take requires at least one index")
-        if not ordered_range and any(
+        if not ordered_unique and any(
             not (
                 isinstance(i, int)
                 or (_check_for_numpy(i) and isinstance(i, np.integer))
@@ -2370,7 +2384,7 @@ class LanceScanner(pa.dataset.Scanner):
         # are gathered in scan order first and re-ordered to the caller's
         # index order at the end, so repeated and unsorted indices work.
         sorted_unique = (
-            indices if ordered_range else sorted({operator.index(i) for i in indices})
+            indices if ordered_unique else sorted({operator.index(i) for i in indices})
         )
         max_index = sorted_unique[-1]
         # An index beyond the native integer range still needs the scan's row
