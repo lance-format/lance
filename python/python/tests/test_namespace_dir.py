@@ -1625,6 +1625,63 @@ def test_dataset_namespace_open_does_not_pass_version_to_describe_table():
         assert all(version is None for version in ns_client.describe_versions)
 
 
+def test_dataset_namespace_requests_vended_credentials(tmp_path):
+    """Opening and writing a namespace table ask the namespace for credentials.
+
+    The spec lets a namespace skip vended credentials when ``vend_credentials``
+    is unset, so a server that vends only when asked must still hand them to
+    ``lance.dataset`` and ``lance.write_dataset``.
+    """
+
+    class VendOnRequestNamespace(CustomNamespace):
+        def __init__(self, inner: lance.namespace.DirectoryNamespace):
+            super().__init__(inner)
+            self.requests = []
+
+        def _vend(self, operation, request, response):
+            self.requests.append((operation, request.vend_credentials))
+            response.storage_options = (
+                {"test_credential": "vended"} if request.vend_credentials else None
+            )
+            return response
+
+        def declare_table(self, request: DeclareTableRequest) -> DeclareTableResponse:
+            return self._vend("declare_table", request, super().declare_table(request))
+
+        def describe_table(
+            self, request: DescribeTableRequest
+        ) -> DescribeTableResponse:
+            return self._vend(
+                "describe_table", request, super().describe_table(request)
+            )
+
+    ns_client = VendOnRequestNamespace(
+        lance.namespace.DirectoryNamespace(root=str(tmp_path))
+    )
+    table_id = ["test_table"]
+
+    def assert_vended(ds):
+        accessor = ds.storage_options_accessor
+        assert accessor is not None and accessor.has_provider()
+        assert accessor.get_storage_options()["test_credential"] == "vended"
+
+    for mode in ["create", "append", "overwrite"]:
+        ds = lance.write_dataset(
+            pa.table({"a": [1, 2]}),
+            namespace_client=ns_client,
+            table_id=table_id,
+            mode=mode,
+        )
+        assert_vended(ds)
+
+    ds = lance.dataset(namespace_client=ns_client, table_id=table_id)
+    assert_vended(ds)
+    assert ds.to_table() == pa.table({"a": [1, 2]})
+
+    assert ns_client.requests[0] == ("declare_table", True)
+    assert all(vend is True for _, vend in ns_client.requests), ns_client.requests
+
+
 @pytest.mark.skipif(
     sys.platform == "win32",
     reason="Windows file locking prevents reliable concurrent filesystem operations",
