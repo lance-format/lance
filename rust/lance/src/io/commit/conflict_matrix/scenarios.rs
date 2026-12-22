@@ -861,6 +861,8 @@ pub(super) fn as_action_set(dataset: &Dataset, staged: Staged) -> Result<Staged>
                 row_id_meta: fragment.row_id_meta,
                 last_updated_at_version_meta: fragment.last_updated_at_version_meta,
                 created_at_version_meta: fragment.created_at_version_meta,
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: true,
             },
         )));

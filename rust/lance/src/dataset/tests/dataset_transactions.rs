@@ -4425,12 +4425,15 @@ mod composite {
     /// `SetDeletionFile` carries an absolute post-image -- the whole deletion
     /// file, computed against the read version -- and apply writes it in
     /// blindly. That is only safe because two sets touching the same fragment's
-    /// deletions collide on `Part::Deletions` unless each says which rows it
-    /// deletes (`with_affected_rows`), in which case they merge row by row.
-    /// These two don't say, so the loser conflicts rather than silently
-    /// dropping its deletions.
+    /// deletions merge row by row, taking the rows each deletes from its file
+    /// when it doesn't say (`with_affected_rows`). These two delete the same
+    /// row, so the loser conflicts.
     #[tokio::test]
-    async fn test_two_action_sets_setting_the_same_deletion_file_conflict() {
+    async fn test_two_action_sets_deleting_the_same_row_conflict() {
+        let mut row_0 = Vec::new();
+        roaring::RoaringBitmap::from_iter([0u32])
+            .serialize_into(&mut row_0)
+            .unwrap();
         let dataset = Arc::new(test_dataset(false).await);
         let read_version = dataset.version().version;
         let fragment_id = dataset.fragments()[0].id;
@@ -4444,11 +4447,11 @@ mod composite {
                         DeletionFile {
                             read_version,
                             id,
-                            file_type: DeletionFileType::Array,
+                            file_type: DeletionFileType::Bitmap,
                             num_deleted_rows: Some(1),
                             base_id: None,
                             path: None,
-                            inline: None,
+                            inline: Some(row_0.clone().into()),
                         },
                         None,
                         true,

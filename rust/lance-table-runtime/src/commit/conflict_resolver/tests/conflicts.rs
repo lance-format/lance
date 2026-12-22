@@ -2808,9 +2808,13 @@ async fn test_conflicts_data_replacement() {
 /// A deletion file a rebase merged on one attempt is what the next attempt
 /// merges onto: a retry meeting another concurrent deletion of the same
 /// fragment merges that one too, rather than finding its file adds rows it
-/// did not delete.
+/// did not delete. That holds whether the set says which rows it deletes or
+/// leaves them to be taken from its file.
 #[tokio::test]
-async fn test_an_action_delete_merges_deletions_again_on_a_retry() {
+#[rstest::rstest]
+async fn test_an_action_delete_merges_deletions_again_on_a_retry(
+    #[values(false, true)] passes_affected_rows: bool,
+) {
     use lance_table::transaction::action::{
         Action as TxnAction, CompositeOperation, SetDeletionFile, UserStep,
     };
@@ -2848,7 +2852,7 @@ async fn test_an_action_delete_merges_deletions_again_on_a_retry() {
             )],
         )])),
     );
-    let affected = RowAddrTreeMap::from_iter([0u64]);
+    let affected = passes_affected_rows.then(|| RowAddrTreeMap::from_iter([0u64]));
 
     let mut checked_since = read.clone();
     for row in [1, 2] {
@@ -2859,7 +2863,7 @@ async fn test_an_action_delete_merges_deletions_again_on_a_retry() {
         )
         .await
         .unwrap();
-        let mut rebase = TransactionRebase::try_new(&read, ours, Some(&affected))
+        let mut rebase = TransactionRebase::try_new(&read, ours, affected.as_ref())
             .await
             .unwrap()
             .with_read_version_dataset(&read);
@@ -2870,8 +2874,7 @@ async fn test_an_action_delete_merges_deletions_again_on_a_retry() {
         rebase
             .check_txns(&checked_since.manifest, &latest.manifest, &committed)
             .unwrap();
-        ours = rebase
-            .finish(&latest)
+        ours = Box::pin(rebase.finish(&latest))
             .await
             .unwrap_or_else(|error| panic!("attempt merging row {row}'s deletion: {error}"));
         checked_since = latest;

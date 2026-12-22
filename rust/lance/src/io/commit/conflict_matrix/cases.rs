@@ -57,7 +57,7 @@ use crate::{Dataset, Error};
 const MATRIX: &str = "\
                              | ap dl df ur uc ov dr pj pa mg ma ci rw ow rs cf va vc v+ vn vr vm vi vj vd vf vu
 append                       | L  L  L  L  L  L  L  L  R  R  R  L  L  X  X  L  L  L  L  L  L  L  L  L  L  L  L
-delete                       | L  L  R  L  R  L  R  L  L  R  R  L  R  X  X  L  L  L  L  R  R  L  L  L  R  R  L
+delete                       | L  L  R  L  R  L  R  L  L  R  R  L  R  X  X  L  L  L  L  R  R  L  L  L  R* R  L
 delete_whole_fragment        | L  R  R  R  R  R  R  L  L  R  R  L  R  X  X  L  L  L  L  R  R  L  L  L  R  R  R
 update_rewrite_rows          | L  L  R  R  R  R  R  L  R  R  R  L  R  X  X  L  L  L  L  R  R  L  L  L  L  R  R
 update_rewrite_columns       | L  R  R  R  R  R  R  R  R  R  R  L  R  X  X  L  L  L  L  R  R  L  L  L  R  R  R
@@ -80,7 +80,7 @@ action_replace_column        | L  L  R  R  R  R* R  R  R  R  R  L  R  R  R  L  L
 action_rename_column         | L  L  L  L  L  L  L  R  R  R  R  L  L  R  R  L  L  L  L  L  L  R  L  L  L  L  L
 action_create_index          | L  L  L  L  L  L  L  L  L  L  L  R  R  R  R  L  L  L  L  L  L  L  R  R  L  L  L
 action_append_and_index      | L  L  L  L  L  L  L  L  L  L  L  R  R  R  R  L  L  L  L  L  L  L  R  R  L  L  L
-action_delete                | L  R  R  R* L  L  L  L  L  L  L  L  R  R  R  L  L  L  L  L  L  L  L  L  R  R  R*
+action_delete                | L  R* R  R* L  L  L  L  L  L  L  L  R  R  R  L  L  L  L  L  L  L  L  L  R* R  R*
 action_delete_whole_fragment | L  R  R  R  R  L  R  L  L  L  L  L  R  R  R  L  L  L  L  R  R  L  L  L  R  R  R
 action_update                | L  L  R  R  R  R  R  L  L  L  L  L  R  R  R  L  L  L  L  R  R  L  L  L  L  R  R
 ";
@@ -212,16 +212,17 @@ pub(super) fn known_bug(ours: Scenario, theirs: Scenario) -> Option<&'static str
 /// the last `*` cell involving a scenario is closed, its entry goes too.
 const PARITY_GAPS: &[(Scenario, &str)] = &[
     (Scenario::ActionReplaceColumn, REWRITE_DROPS_NEWER_OVERLAY),
-    (Scenario::ActionDelete, READ_FORBIDS_ANY_RELOCATION),
+    (Scenario::ActionDelete, FOOTPRINT_OMITS_MOVED_ROWS),
 ];
 
 const REWRITE_DROPS_NEWER_OVERLAY: &str = "an action column replacement's AddDataFile tombstones \
      every overlay on the column, including one committed after it read, so it is kept from \
      commuting with an overlay; legacy DataReplacement keeps the newer overlay and lands";
 
-const READ_FORBIDS_ANY_RELOCATION: &str = "an action delete asserts the predicate column it read, \
-     and that assertion forbids rows moving out of the fragment at all, since the footprint does \
-     not record which rows moved; legacy compares the moved rows with the deleted ones and lands";
+const FOOTPRINT_OMITS_MOVED_ROWS: &str = "an action set's footprint does not record which rows \
+     moved, so an action delete, which asserts the predicate column it read, conflicts with any \
+     rows moving out of the fragment, and a delete of a row an action set also deleted conflicts \
+     in case the row moved; legacy compares the moved rows with the deleted ones and lands";
 
 fn parity_gap_reason(ours: Scenario, theirs: Scenario) -> Option<&'static str> {
     [ours, theirs].into_iter().find_map(|scenario| {
@@ -1105,7 +1106,7 @@ async fn a_delete_retries_over_an_overlay_of_its_predicate_column(
 /// each side is a legacy operation or an action set, and the fragment's
 /// deletion vector ends up holding both sides' rows. The one exception, an
 /// action delete over a row-moving update, is the parity gap
-/// [`READ_FORBIDS_ANY_RELOCATION`].
+/// [`FOOTPRINT_OMITS_MOVED_ROWS`].
 #[rstest]
 #[tokio::test]
 async fn deletions_of_different_rows_merge(
@@ -1170,7 +1171,9 @@ async fn deletions_of_different_rows_merge(
     assert_eq!(a_and_b, wanted);
 }
 
-/// Two changes that delete the same row conflict, whatever form each takes.
+/// Two changes that delete the same row conflict, whatever form each takes,
+/// except two legacy deletes, whose deletions union. A delete in either form
+/// against an action delete is the parity gap [`FOOTPRINT_OMITS_MOVED_ROWS`].
 #[rstest]
 #[tokio::test]
 async fn deletions_of_the_same_row_conflict(
@@ -1194,6 +1197,13 @@ async fn deletions_of_the_same_row_conflict(
         .unwrap();
 
     let result = staged.commit(&base).await;
+    if !ours_as_actions
+        && !theirs_as_actions
+        && matches!((ours, theirs), (RowChange::Delete(_), RowChange::Delete(_)))
+    {
+        assert_eq!(result.unwrap().count_rows(None).await.unwrap(), 5);
+        return;
+    }
     assert!(
         matches!(result, Err(Error::RetryableCommitConflict { .. })),
         "{result:?}"
