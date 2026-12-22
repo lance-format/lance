@@ -384,6 +384,11 @@ class ColumnOrdering:
     nulls_first: bool = False
 
 
+# Lance decodes the user-defined types PyArrow 16 and later use for these
+# Arrow types, including inside lists, structs and maps.
+_PYARROW_WRITES_ACERO_TYPES = int(pa.__version__.split(".")[0]) >= 16
+
+
 def _needs_substrait_placeholder(t: pa.DataType, nested: bool = False) -> bool:
     """Return True if *t* contains a type that PyArrow's substrait serializer
     or Lance's substrait decoder cannot handle.
@@ -401,10 +406,10 @@ def _needs_substrait_placeholder(t: pa.DataType, nested: bool = False) -> bool:
     * ``time64("us")`` — PyArrow writes it as substrait ``time``, which Lance
       cannot decode.
 
-    Unsigned integers, ``large_string``, ``large_binary``, ``date64``,
-    ``time32`` and ``time64`` need one only inside a list, struct or map.
-    PyArrow 16 and later write them as user-defined types; Lance drops those
-    from the top level of the schema but cannot decode them when nested.  It
+    PyArrow 16 and later write unsigned integers, ``large_string``,
+    ``large_binary``, ``date64``, ``time32`` and ``time64("ns")`` as Arrow's
+    user-defined types, which Lance decodes at any depth. With older PyArrow,
+    these types and ``time64`` need one inside a list, struct or map. PyArrow
     writes a dictionary as its value type, so the value type decides.
     """
     if (
@@ -417,13 +422,17 @@ def _needs_substrait_placeholder(t: pa.DataType, nested: bool = False) -> bool:
         return True
     if isinstance(t, pa.lib.BaseExtensionType):
         return True
-    if nested and (
-        pa.types.is_unsigned_integer(t)
-        or pa.types.is_large_string(t)
-        or pa.types.is_large_binary(t)
-        or pa.types.is_date64(t)
-        or pa.types.is_time32(t)
-        or pa.types.is_time64(t)
+    if (
+        nested
+        and not _PYARROW_WRITES_ACERO_TYPES
+        and (
+            pa.types.is_unsigned_integer(t)
+            or pa.types.is_large_string(t)
+            or pa.types.is_large_binary(t)
+            or pa.types.is_date64(t)
+            or pa.types.is_time32(t)
+            or pa.types.is_time64(t)
+        )
     ):
         return True
     if pa.types.is_dictionary(t):
@@ -533,6 +542,26 @@ def _protobuf_bytes_fields(message: bytes) -> Iterator[tuple[int, bytes]]:
             position += 8 if wire_type == 1 else 4
 
 
+def _substrait_bindable_field(field: pa.Field, index: int) -> pa.Field:
+    """Return *field*, or a placeholder in its position, for binding a filter.
+
+    Inside a struct, only the fields that need a placeholder are replaced, so
+    filters can still name the other fields of the struct.
+    """
+    if not _needs_substrait_placeholder(field.type):
+        return field
+    if pa.types.is_struct(field.type):
+        # Field metadata does not affect a filter, and Substrait rejects it.
+        children = [
+            _substrait_bindable_field(field.type.field(i).remove_metadata(), i)
+            for i in range(field.type.num_fields)
+        ]
+        struct_type = pa.struct(children)
+        if not _needs_substrait_placeholder(struct_type):
+            return field.with_type(struct_type)
+    return pa.field(f"__unlikely_name_placeholder_{index}", pa.int8())
+
+
 def _serialize_expression(
     expression: pa.compute.Expression, schema: pa.Schema
 ) -> bytes:
@@ -541,14 +570,7 @@ def _serialize_expression(
     # Keep each field's position so Substrait references still resolve against
     # the stored schema when PyArrow cannot serialize an unrelated field's type.
     scalar_schema = pa.schema(
-        [
-            (
-                pa.field(f"__unlikely_name_placeholder_{i}", pa.int8())
-                if _needs_substrait_placeholder(field.type)
-                else field
-            )
-            for i, field in enumerate(schema)
-        ]
+        [_substrait_bindable_field(field, i) for i, field in enumerate(schema)]
     )
     try:
         serialized = serialize_expressions([expression], ["my_filter"], scalar_schema)
