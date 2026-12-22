@@ -15,6 +15,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
 use futures::future::{BoxFuture, try_join_all};
@@ -765,6 +766,50 @@ fn merge_segment_hits<D>(
 pub(super) type SegmentSearch<D = ScoredDoc> =
     BoxFuture<'static, Result<(usize, FtsSearchResults<D>)>>;
 
+/// Monotonic exclusive raw-score floor shared across segment searches.
+///
+/// Backed by IEEE-754 float bits with a CAS loop rather than `AtomicU32::fetch_max`
+/// because negative floats invert unsigned integer ordering.
+pub(super) struct SharedScoreFloor(AtomicU32);
+
+impl SharedScoreFloor {
+    fn new(initial: Option<f32>) -> Self {
+        let bits = initial
+            .filter(|v| v.is_finite())
+            .unwrap_or(f32::NEG_INFINITY)
+            .to_bits();
+        Self(AtomicU32::new(bits))
+    }
+
+    fn load(&self) -> Option<f32> {
+        let value = f32::from_bits(self.0.load(Ordering::Acquire));
+        value.is_finite().then_some(value)
+    }
+
+    fn raise(&self, floor: f32) {
+        if !floor.is_finite() {
+            return;
+        }
+        let new_bits = floor.to_bits();
+        let mut cur_bits = self.0.load(Ordering::Acquire);
+        loop {
+            let cur = f32::from_bits(cur_bits);
+            if cur >= floor {
+                break;
+            }
+            match self.0.compare_exchange_weak(
+                cur_bits,
+                new_bits,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur_bits = actual,
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn search_prepared_segments(
     indices: &[Arc<InvertedIndex>],
@@ -776,6 +821,7 @@ pub async fn search_prepared_segments(
     memory: Option<Arc<FtsSearchMemory>>,
 ) -> Result<FtsSearchResults<ScoredDoc>> {
     let limit = prepared.params.limit.unwrap_or(usize::MAX);
+    let shared_floor = Arc::new(SharedScoreFloor::new(initial_score_floor));
     let searches = indices
         .iter()
         .cloned()
@@ -785,7 +831,14 @@ pub async fn search_prepared_segments(
             let pre_filter = pre_filter.clone();
             let metrics = metrics.clone();
             let memory = memory.clone();
+            let shared_floor = shared_floor.clone();
             async move {
+                let score_floor =
+                    if index.is_legacy() || initial_score_floor.is_some_and(|v| !v.is_finite()) {
+                        initial_score_floor
+                    } else {
+                        shared_floor.load()
+                    };
                 let documents = index
                     .bm25_search_prepared_documents_with_memory(
                         prepared.query.clone(),
@@ -793,7 +846,7 @@ pub async fn search_prepared_segments(
                         prepared.operator,
                         pre_filter,
                         metrics,
-                        initial_score_floor,
+                        score_floor,
                         memory,
                     )
                     .await?;
@@ -802,11 +855,15 @@ pub async fn search_prepared_segments(
             .boxed()
         })
         .collect::<Vec<_>>();
+    // `Wand` multiplies `shared_threshold` by `params.wand_factor`, so only
+    // propagate the dynamic top-k floor when `wand_factor == 1.0`.
+    let dynamic_floor = (prepared.params.wand_factor == 1.0).then_some(shared_floor.as_ref());
     merge_segment_results(
         searches.into_iter(),
         limit,
         unordered_results,
         memory.as_deref(),
+        dynamic_floor,
         |doc| doc,
     )
     .await
@@ -896,6 +953,7 @@ pub(super) async fn search_segments(
     memory: Option<Arc<FtsSearchMemory>>,
 ) -> Result<FtsSearchResults<ScoredDoc>> {
     let limit = params.limit.unwrap_or(usize::MAX);
+    let shared_floor = Arc::new(SharedScoreFloor::new(initial_score_floor));
     let searches = indices
         .iter()
         .cloned()
@@ -907,7 +965,14 @@ pub(super) async fn search_segments(
             let metrics = metrics.clone();
             let base_scorer = base_scorer.clone();
             let memory = memory.clone();
+            let shared_floor = shared_floor.clone();
             async move {
+                let score_floor =
+                    if index.is_legacy() || initial_score_floor.is_some_and(|v| !v.is_finite()) {
+                        initial_score_floor
+                    } else {
+                        shared_floor.load()
+                    };
                 let documents = index
                     .bm25_search_documents_with_memory(
                         tokens,
@@ -916,7 +981,7 @@ pub(super) async fn search_segments(
                         pre_filter,
                         metrics,
                         Some(&base_scorer),
-                        initial_score_floor,
+                        score_floor,
                         memory,
                     )
                     .await?;
@@ -925,11 +990,15 @@ pub(super) async fn search_segments(
             .boxed()
         })
         .collect::<Vec<_>>();
+    // `Wand` multiplies `shared_threshold` by `params.wand_factor`, so only
+    // propagate the dynamic top-k floor when `wand_factor == 1.0`.
+    let dynamic_floor = (params.wand_factor == 1.0).then_some(shared_floor.as_ref());
     merge_segment_results(
         searches.into_iter(),
         limit,
         false,
         memory.as_deref(),
+        dynamic_floor,
         |doc| doc,
     )
     .await
@@ -951,6 +1020,7 @@ pub(super) async fn merge_segment_results<D: Send + 'static>(
     limit: usize,
     unordered_results: bool,
     memory: Option<&FtsSearchMemory>,
+    score_floor: Option<&SharedScoreFloor>,
     scored: impl Fn(&D) -> &ScoredDoc + Send + Sync,
 ) -> Result<FtsSearchResults<D>> {
     if searches.len() == 1
@@ -972,6 +1042,19 @@ pub(super) async fn merge_segment_results<D: Send + 'static>(
             heap_memory.as_ref(),
             &scored,
         )?;
+        // Propagate one ULP below the worst retained score so equal-score ties
+        // from lower segment ordinals remain strictly above the exclusive floor.
+        if let Some(floor) = score_floor
+            && limit > 0
+            && limit < usize::MAX
+            && candidates.len() == limit
+            && let Some(worst) = candidates.peek()
+        {
+            let score = worst.0.score.0;
+            if score.is_finite() {
+                floor.raise(score.next_down());
+            }
+        }
     }
     let documents = if unordered_results {
         candidates.into_vec()
@@ -1031,7 +1114,7 @@ mod tests {
             }
             .boxed()
         });
-        let hits = merge_segment_results(searches, LIMIT, false, Some(&memory), |doc| doc)
+        let hits = merge_segment_results(searches, LIMIT, false, Some(&memory), None, |doc| doc)
             .await
             .unwrap();
         assert_eq!(
@@ -1092,10 +1175,16 @@ mod tests {
             make_segment(1, [(10, 3, 4.0), (10, 4, 2.0)]),
         ];
         let expected = [(40, 7, 4.0_f32), (10, 3, 4.0), (40, 8, 2.0), (10, 4, 2.0)];
-        let results =
-            merge_segment_results(segments.into_iter(), limit, false, Some(&memory), |doc| doc)
-                .await
-                .unwrap();
+        let results = merge_segment_results(
+            segments.into_iter(),
+            limit,
+            false,
+            Some(&memory),
+            None,
+            |doc| doc,
+        )
+        .await
+        .unwrap();
         assert_eq!(results.len(), limit);
         let physical_rows = results.rows.capacity() * size_of::<ScoredDoc>();
         for (hit, &(row_id, coordinate, score)) in results.iter().zip(&expected[..limit]) {
@@ -1250,5 +1339,321 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn shared_score_floor_monotonic_across_signs_and_ignores_non_finite() {
+        let floor = SharedScoreFloor::new(None);
+        assert_eq!(floor.load(), None);
+
+        // Non-finite inputs are ignored when unset.
+        floor.raise(f32::NAN);
+        floor.raise(f32::INFINITY);
+        floor.raise(f32::NEG_INFINITY);
+        floor.raise(f32::MIN.next_down());
+        assert_eq!(floor.load(), None);
+
+        // Negative -> less negative -> zero -> positive (must not use u32::fetch_max).
+        floor.raise(-10.0);
+        assert_eq!(floor.load(), Some(-10.0));
+        floor.raise(-20.0);
+        assert_eq!(floor.load(), Some(-10.0));
+        floor.raise(-2.5);
+        assert_eq!(floor.load(), Some(-2.5));
+        floor.raise(0.0);
+        assert_eq!(floor.load(), Some(0.0));
+        floor.raise(-0.5);
+        assert_eq!(floor.load(), Some(0.0));
+        floor.raise(3.25);
+        assert_eq!(floor.load(), Some(3.25));
+        floor.raise(3.0);
+        assert_eq!(floor.load(), Some(3.25));
+        floor.raise(f32::NAN);
+        floor.raise(f32::INFINITY);
+        floor.raise(f32::NEG_INFINITY);
+        assert_eq!(floor.load(), Some(3.25));
+
+        let initialized = SharedScoreFloor::new(Some(-4.0));
+        assert_eq!(initialized.load(), Some(-4.0));
+        initialized.raise(-5.0);
+        assert_eq!(initialized.load(), Some(-4.0));
+        initialized.raise(-1.0);
+        assert_eq!(initialized.load(), Some(-1.0));
+    }
+
+    #[tokio::test]
+    async fn merge_segment_results_raises_floor_with_next_down_for_ties() {
+        let floor = Arc::new(SharedScoreFloor::new(None));
+        let floor_reader = floor.clone();
+        // Segment 1 is enqueued first so it completes and fills the top-2 heap
+        // with score 5.0 even when `segment_parallelism == 1`. Segment 0 runs
+        // afterwards with an equal-score tie (5.0), which must stay strictly
+        // above the propagated exclusive floor and win the tiebreak.
+        let searches: Vec<SegmentSearch> = vec![
+            std::future::ready(Ok((
+                1,
+                FtsSearchResults::unaccounted(vec![ScoredDoc::new(1, 5.0), ScoredDoc::new(2, 5.0)]),
+            )))
+            .boxed(),
+            async move {
+                let seen = floor_reader.load();
+                if let Some(seen) = seen {
+                    assert!(
+                        5.0 > seen,
+                        "equal-score tie from lower ordinal must be strictly above floor {seen:?}"
+                    );
+                }
+                Ok((
+                    0,
+                    FtsSearchResults::unaccounted(vec![ScoredDoc::new(100, 5.0)]),
+                ))
+            }
+            .boxed(),
+        ];
+
+        let hits =
+            merge_segment_results(searches.into_iter(), 2, false, None, Some(&floor), |doc| {
+                doc
+            })
+            .await
+            .unwrap();
+        assert_eq!(floor.load(), Some(5.0_f32.next_down()));
+        assert_eq!(
+            hits.iter()
+                .map(|doc| (doc.row_id, doc.score.0))
+                .collect::<Vec<_>>(),
+            [(100, 5.0), (1, 5.0)]
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_segment_results_skips_floor_raise_when_unbounded_or_underfilled() {
+        for (limit, expected) in [
+            (0, None),
+            (usize::MAX, None),
+            (5, None),
+            (2, Some(2.0_f32.next_down())),
+        ] {
+            let floor = SharedScoreFloor::new(None);
+            let searches: Vec<SegmentSearch> = vec![
+                std::future::ready(Ok((
+                    0,
+                    FtsSearchResults::unaccounted(vec![ScoredDoc::new(1, 4.0)]),
+                )))
+                .boxed(),
+                std::future::ready(Ok((
+                    1,
+                    FtsSearchResults::unaccounted(vec![ScoredDoc::new(2, 2.0)]),
+                )))
+                .boxed(),
+            ];
+            let _ = merge_segment_results(
+                searches.into_iter(),
+                limit,
+                false,
+                None,
+                Some(&floor),
+                |doc| doc,
+            )
+            .await
+            .unwrap();
+            assert_eq!(floor.load(), expected, "limit={limit}");
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_segment_results_preserves_caller_initial_floor() {
+        let floor = SharedScoreFloor::new(Some(10.0));
+        let searches: Vec<SegmentSearch> = vec![
+            std::future::ready(Ok((
+                0,
+                FtsSearchResults::unaccounted(vec![ScoredDoc::new(1, 4.0)]),
+            )))
+            .boxed(),
+            std::future::ready(Ok((
+                1,
+                FtsSearchResults::unaccounted(vec![ScoredDoc::new(2, 3.0)]),
+            )))
+            .boxed(),
+        ];
+        let _ = merge_segment_results(searches.into_iter(), 2, false, None, Some(&floor), |doc| {
+            doc
+        })
+        .await
+        .unwrap();
+        assert_eq!(floor.load(), Some(10.0));
+    }
+
+    #[tokio::test]
+    async fn search_prepared_segments_dynamic_floor_parity_across_modes_and_queries() {
+        use arrow_array::{RecordBatch, RecordBatchIterator, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+        use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
+        use lance_index::IndexType;
+        use lance_index::prefilter::NoFilter;
+        use lance_index::scalar::InvertedIndexParams;
+        use lance_index::scalar::inverted::{DocumentGranularity, prepare_bm25_query};
+
+        use crate::dataset::WriteParams;
+        use crate::index::DatasetIndexExt;
+        use crate::io::exec::fts::matches::PreparedMatch;
+        use crate::io::exec::utils::IndexMetrics;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("text", DataType::Utf8, false)]));
+        let mut batches = Vec::new();
+        // Segment 0: low-scoring docs with common terms.
+        // Segment 1: high-scoring docs with repeated query terms (skewed scores).
+        // Segment 2: equal-score ties matching segment 0/1 scores.
+        for seg in 0..4usize {
+            let mut texts = Vec::new();
+            for doc in 0..64usize {
+                let text = match seg {
+                    1 if doc < 12 => "alpha beta alpha beta alpha beta alpha beta",
+                    2 if doc < 8 => "alpha beta",
+                    3 if doc < 8 => "alpha beta",
+                    _ => {
+                        "alpha beta common filler words repeated many times in a long document to reduce bm25 score"
+                    }
+                };
+                texts.push(text.to_string());
+            }
+            batches.push(Ok(RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(StringArray::from(texts))],
+            )
+            .unwrap()));
+        }
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new(batches, schema),
+            "memory://fts_score_floor_parity",
+            Some(WriteParams {
+                max_rows_per_file: 64,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let frag_ids: Vec<u32> = ds.get_fragments().iter().map(|f| f.id() as u32).collect();
+        let index_params = InvertedIndexParams::default()
+            .stem(false)
+            .with_position(true);
+        let mut metas = Vec::new();
+        for fid in frag_ids {
+            let mut builder = ds
+                .create_index_builder(&["text"], IndexType::Inverted, &index_params)
+                .name("text_idx".to_string())
+                .fragments(vec![fid]);
+            metas.push(builder.execute_uncommitted().await.unwrap());
+        }
+        ds.commit_existing_index_segments("text_idx", "text", metas)
+            .await
+            .unwrap();
+        let ds = Arc::new(ds);
+        let segments =
+            crate::index::scalar::inverted::load_segments(&ds, "text", DocumentGranularity::Row)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(segments.len(), 4);
+        let metrics_set = ExecutionPlanMetricsSet::new();
+        let index_metrics = Arc::new(IndexMetrics::new(&metrics_set, 0));
+        let indices = open_fts_segments(&ds, "text", &segments, index_metrics.as_ref())
+            .await
+            .unwrap();
+        // Put high-scoring segment 1 first so it raises the floor before segments 0/2/3.
+        let ordered = vec![
+            indices[1].clone(),
+            indices[0].clone(),
+            indices[2].clone(),
+            indices[3].clone(),
+        ];
+        let pre_filter: Arc<dyn PreFilter> = Arc::new(NoFilter);
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+
+        for (operator, phrase_slop) in [
+            (Operator::Or, None),
+            (Operator::And, None),
+            (Operator::And, Some(0)),
+        ] {
+            let mut params = FtsSearchParams::new().with_limit(Some(10));
+            params.phrase_slop = phrase_slop;
+            let tokens = Tokens::new(
+                vec!["alpha".to_string(), "beta".to_string()],
+                ordered[0].tokenizer().doc_type(),
+            );
+            let query = Arc::new(
+                prepare_bm25_query(&ordered, tokens, &params, None, None)
+                    .await
+                    .unwrap(),
+            );
+            let prepared = Arc::new(PreparedMatch {
+                query,
+                params: Arc::new(params.clone()),
+                operator,
+            });
+            for use_memory in [false, true] {
+                let memory = use_memory.then(|| FtsSearchMemory::for_pool(&pool).unwrap());
+                let dynamic = search_prepared_segments(
+                    &ordered,
+                    prepared.clone(),
+                    pre_filter.clone(),
+                    index_metrics.clone(),
+                    None,
+                    false,
+                    memory.clone(),
+                )
+                .await
+                .unwrap();
+
+                // Oracle: search each segment independently with no floor and merge.
+                let mut oracle_searches = Vec::new();
+                for (ordinal, idx) in ordered.iter().enumerate() {
+                    let prepared = prepared.clone();
+                    let pre_filter = pre_filter.clone();
+                    let index_metrics = index_metrics.clone();
+                    let memory = memory.clone();
+                    let idx = idx.clone();
+                    oracle_searches.push(
+                        async move {
+                            let docs = idx
+                                .bm25_search_prepared_documents_with_memory(
+                                    prepared.query.clone(),
+                                    prepared.params.clone(),
+                                    prepared.operator,
+                                    pre_filter,
+                                    index_metrics,
+                                    None,
+                                    memory,
+                                )
+                                .await?;
+                            Ok((ordinal, docs))
+                        }
+                        .boxed(),
+                    );
+                }
+                let oracle = merge_segment_results(
+                    oracle_searches.into_iter(),
+                    10,
+                    false,
+                    memory.as_deref(),
+                    None,
+                    |doc| doc,
+                )
+                .await
+                .unwrap();
+
+                assert_eq!(
+                    dynamic
+                        .iter()
+                        .map(|d| (d.row_id, d.score.0.to_bits()))
+                        .collect::<Vec<_>>(),
+                    oracle
+                        .iter()
+                        .map(|d| (d.row_id, d.score.0.to_bits()))
+                        .collect::<Vec<_>>(),
+                    "operator={operator:?} phrase_slop={phrase_slop:?} use_memory={use_memory}"
+                );
+            }
+        }
     }
 }
