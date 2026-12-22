@@ -359,8 +359,11 @@ impl LanceNamespace for DirectoryNamespace {
             if !status.exists || status.is_deregistered {
                 return Err(not_found);
             }
+            // Pass the escaped ID the catalog stores, so a `$` in the name cannot
+            // match the row of a child table such as `team$people`.
+            let object_id = super::manifest::ManifestNamespace::build_object_id(&[], &table_name);
             manifest_ns
-                .validate_drop_location(&table_name, &format!("{}.lance", table_name))
+                .validate_drop_location(&object_id, &format!("{}.lance", table_name))
                 .await?;
         }
 
