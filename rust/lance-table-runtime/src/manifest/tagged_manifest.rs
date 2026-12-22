@@ -8,7 +8,7 @@ use bytes::{Bytes, BytesMut};
 use futures::TryStreamExt;
 use lance_core::cache::LanceCache;
 use lance_core::{Error, Result};
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Storage;
 use lance_io::storage::{Error as StorageError, GetOptions, Result as StorageResult};
 use lance_io::traits::Reader;
 use lance_io::utils::{
@@ -87,7 +87,7 @@ pub(super) async fn read_version_record(
 ) -> Result<VersionTransaction> {
     view.ensure_branch_exists().await?;
     let state = view.state;
-    let store = &state.object_store;
+    let store = &state.storage;
     let location = state
         .commit_handler
         .resolve_version_location(&state.base, version, store)
@@ -174,7 +174,7 @@ pub(super) async fn read_version_record(
 }
 
 pub(super) async fn read_range(
-    store: &ObjectStore,
+    store: &Storage,
     location: &ManifestLocation,
     range: Range<u64>,
     etag: Option<&str>,
@@ -201,7 +201,7 @@ pub(super) async fn read_range(
 impl Frame {
     async fn read<M: Message + Default>(&self, state: &TableState) -> Result<M> {
         let location = &state.manifest_location;
-        let store = &state.object_store;
+        let store = &state.storage;
         let read_error = |error| match error {
             StorageError::Precondition { .. } => changed(location),
             other => Error::from(other),
@@ -335,7 +335,7 @@ impl TaggedManifest {
     }
 
     pub(super) async fn capture(
-        store: &ObjectStore,
+        store: &Storage,
         location: &ManifestLocation,
         manifest: &mut Manifest,
         size: usize,
@@ -438,7 +438,7 @@ impl TaggedManifest {
 
     pub fn index_cache(
         parent: &LanceCache,
-        store: &ObjectStore,
+        store: &Storage,
         location: &ManifestLocation,
         etag: &str,
     ) -> LanceCache {
@@ -452,7 +452,7 @@ impl TaggedManifest {
     pub fn transaction_cache(
         &self,
         parent: &LanceCache,
-        store: &ObjectStore,
+        store: &Storage,
         location: &ManifestLocation,
     ) -> LanceCache {
         let cache = parent
@@ -491,7 +491,7 @@ impl TaggedManifest {
     ) -> Result<Option<Transaction>> {
         let cache = self.transaction_cache(
             &state.metadata_cache,
-            &state.object_store,
+            &state.storage,
             &state.manifest_location,
         );
         let key = TransactionKey { version };

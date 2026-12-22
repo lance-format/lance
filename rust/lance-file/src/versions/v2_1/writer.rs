@@ -12,7 +12,7 @@ use lance_encoding::{
     encoder::{BatchEncoder, EncodeTask, EncodedBatch},
 };
 use lance_io::storage::Path;
-use lance_io::{object_store::ObjectStore, traits::Writer as ObjectWriter};
+use lance_io::{storage::Storage, traits::Writer as ObjectWriter};
 
 use crate::{
     format::{MAGIC, pbfile},
@@ -102,8 +102,8 @@ impl Writer {
     }
 
     /// Spill page metadata to a sidecar file instead of retaining it in memory.
-    pub fn with_page_metadata_spill(mut self, object_store: Arc<ObjectStore>, path: Path) -> Self {
-        self.sink.with_page_metadata_spill(object_store, path);
+    pub fn with_page_metadata_spill(mut self, storage: Arc<Storage>, path: Path) -> Self {
+        self.sink.with_page_metadata_spill(storage, path);
         self
     }
 

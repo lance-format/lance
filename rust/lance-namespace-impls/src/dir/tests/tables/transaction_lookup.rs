@@ -3,7 +3,7 @@
 
 use super::*;
 use futures::stream::BoxStream;
-use lance_io::object_store::ObjectStoreProvider;
+use lance_io::storage::StorageProvider;
 use lance_io::storage::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
     PaginatedListOptions, PaginatedListResult, PutMultipartOptions, PutPayload, PutResult,
@@ -85,7 +85,7 @@ impl StorageBackend for ProbeStore {
             .peak_in_flight
             .fetch_max(in_flight, Ordering::SeqCst);
         if self.probe.failing_manifest.lock().unwrap().as_deref() == path.filename() {
-            return Err(ObjectStoreError::Generic {
+            return Err(StorageError::Generic {
                 store: "ProbeStore",
                 source: "injected lookup failure".into(),
             });
@@ -147,13 +147,9 @@ impl StorageBackend for ProbeStore {
 struct ProbeProvider(Arc<LookupProbe>);
 
 #[async_trait]
-impl ObjectStoreProvider for ProbeProvider {
-    async fn new_backend(
-        &self,
-        base_path: Url,
-        params: &ObjectStoreParams,
-    ) -> Result<BackendConfig> {
-        let params = ObjectStoreParams {
+impl StorageProvider for ProbeProvider {
+    async fn new_backend(&self, base_path: Url, params: &StorageParams) -> Result<BackendConfig> {
+        let params = StorageParams {
             io_parallelism: Some(IO_PARALLELISM),
             ..params.clone()
         };
@@ -170,12 +166,12 @@ impl ObjectStoreProvider for ProbeProvider {
         FileStoreProvider.extract_path(url)
     }
 
-    fn calculate_object_store_prefix(
+    fn calculate_storage_prefix(
         &self,
         url: &Url,
         storage_options: Option<&HashMap<String, String>>,
     ) -> Result<String> {
-        FileStoreProvider.calculate_object_store_prefix(url, storage_options)
+        FileStoreProvider.calculate_storage_prefix(url, storage_options)
     }
 }
 
@@ -200,7 +196,7 @@ async fn test_describe_transaction_reads_older_versions_concurrently() {
     assert_eq!(dataset.version().version, NUM_VERSIONS);
 
     let probe = Arc::new(LookupProbe::default());
-    let registry = Arc::new(ObjectStoreRegistry::default());
+    let registry = Arc::new(StorageRegistry::default());
     registry.insert("file", Arc::new(ProbeProvider(probe.clone())));
     let reader = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
         .session(Arc::new(Session::new(0, 0, registry)))

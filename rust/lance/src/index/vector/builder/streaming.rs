@@ -32,8 +32,8 @@ use lance_index::vector::shared::partition_writer::{
 use lance_index::vector::v3::shuffler::ShuffleReader;
 use lance_index::vector::v3::subindex::IvfSubIndex;
 use lance_index::vector::{LOSS_METADATA_KEY, PART_ID_COLUMN, VectorIndex};
-use lance_io::object_store::ObjectStore;
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use roaring::RoaringBitmap;
 
 use super::super::v2::IVFIndex;
@@ -134,7 +134,7 @@ fn apply_row_addr_remap_to_batch(
 /// singleton partition directly into `merge_partitions`.
 #[derive(Clone)]
 pub(super) struct FreshFlatStreamConfig<Q: Quantization> {
-    pub store: ObjectStore,
+    pub store: Storage,
     pub storage_path: Path,
     pub format_version: ConcreteFileVersion,
     pub transpose_codes: bool,
@@ -742,7 +742,7 @@ mod tests {
         #[values(false, true)] row_addr_identity: bool,
     ) {
         let dir = TempStrDir::default();
-        let store = ObjectStore::local();
+        let store = Storage::local();
         let index_dir = Path::from(dir.as_ref());
 
         let dim = 4usize;
@@ -1342,7 +1342,7 @@ mod tests {
         // Read the raw remapped auxiliary.idx file directly (ZERO V1Translate / FRI layer)
         // to prove persisted row IDs are already translated to post-compaction addresses and
         // deleted row 8 was dropped on write.
-        let store = dataset.object_store(None).await.unwrap();
+        let store = dataset.storage(None).await.unwrap();
         let sched = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
         let aux_path = out_dir.join(INDEX_AUXILIARY_FILE_NAME);
         let aux_reader = FileReader::try_open(
@@ -1559,7 +1559,7 @@ mod tests {
             ("streamed_above_threshold", 64usize, true),
         ] {
             let dir = TempStrDir::default();
-            let store = ObjectStore::local();
+            let store = Storage::local();
             let index_dir = Path::from(dir.as_ref()).join(format!("idx_{label}"));
             let shuffler = create_owned_ivf_shuffler(1, ConcreteFileVersion::V2_1, None).unwrap();
             let reader: Arc<dyn ShuffleReader> = Arc::from(
@@ -1698,7 +1698,7 @@ mod tests {
             ("dim12_streamed_above_threshold", 64usize, true),
         ] {
             let dir = TempStrDir::default();
-            let store = ObjectStore::local();
+            let store = Storage::local();
             let index_dir = Path::from(dir.as_ref()).join(format!("idx_{label}"));
             let shuffler = create_owned_ivf_shuffler(1, ConcreteFileVersion::V2_1, None).unwrap();
             let reader: Arc<dyn ShuffleReader> = Arc::from(
@@ -1793,7 +1793,7 @@ mod tests {
         use lance_index::vector::storage::IvfQuantizationStorage;
 
         let dir = TempStrDir::default();
-        let store = Arc::new(ObjectStore::local());
+        let store = Arc::new(Storage::local());
         let dim = 64usize;
         let quantizer = RabitQuantizer::new::<arrow_array::types::Float32Type>(1, dim as i32);
         let mut rq_meta = quantizer.metadata(None);
@@ -2059,7 +2059,7 @@ mod tests {
         }
 
         let dir = TempStrDir::default();
-        let store = ObjectStore::local();
+        let store = Storage::local();
         let store_arc = Arc::new(store.clone());
         let dim = 32usize;
         let quantizer = FlatQuantizer::new(dim, DistanceType::L2);
@@ -2455,7 +2455,7 @@ mod tests {
         // its exact schema, metadata, global buffers, and quantized code columns.
         let aux_path = src_dir.clone().join(INDEX_AUXILIARY_FILE_NAME);
         let idx_path = src_dir.join(lance_index::INDEX_FILE_NAME);
-        let store = dataset.object_store(None).await.unwrap();
+        let store = dataset.storage(None).await.unwrap();
         let sched = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
         let orig_reader = FileReader::try_open(
             sched
@@ -2733,7 +2733,7 @@ mod tests {
             ("unpacked_streamed", false, 16usize, true),
         ] {
             let dir = TempStrDir::default();
-            let store = ObjectStore::local();
+            let store = Storage::local();
             let store_arc = Arc::new(store.clone());
             let index_dir = Path::from(dir.as_ref()).join(format!("idx_{label}"));
             let shuffler = create_owned_ivf_shuffler(1, ConcreteFileVersion::V2_1, None).unwrap();
@@ -2915,7 +2915,7 @@ mod tests {
             label: &str,
         ) -> RecordBatch {
             let dir = TempStrDir::default();
-            let store = ObjectStore::local();
+            let store = Storage::local();
             let store_arc = Arc::new(store.clone());
             let index_dir = Path::from(dir.as_ref()).join(format!("idx_{label}"));
             let shuffler = create_owned_ivf_shuffler(1, ConcreteFileVersion::V2_1, None).unwrap();
@@ -3264,7 +3264,7 @@ mod tests {
             use lance_index::vector::storage::IvfQuantizationStorage;
 
             let dir = TempStrDir::default();
-            let store = ObjectStore::local();
+            let store = Storage::local();
             let store_arc = Arc::new(store.clone());
             let index_dir = Path::from(dir.as_ref()).join("sq_positions_parity");
             let mut n3 = NullBufferBuilder::new(3);

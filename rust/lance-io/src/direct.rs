@@ -51,7 +51,7 @@ use tokio::sync::OnceCell;
 use tracing::instrument;
 
 use crate::local::{LocalObjectReader, join_local_io, to_local_path};
-use crate::object_store::DIRECT_IO_MIN_IOP_SIZE;
+use crate::storage::DIRECT_IO_MIN_IOP_SIZE;
 use crate::traits::{ByteStream, Reader, buffer_length, checked_usize, range_length};
 use crate::utils::tracking_store::IOTracker;
 
@@ -622,8 +622,8 @@ impl Reader for DirectObjectReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::object_store::providers::local::FileStoreProvider;
-    use crate::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
+    use crate::storage::providers::local::FileStoreProvider;
+    use crate::storage::{Storage, StorageParams, StorageRegistry};
     use futures::TryStreamExt;
     use rstest::rstest;
     use std::io::Write;
@@ -717,11 +717,11 @@ mod tests {
         let (_dir, path, data) = create_test_file(size);
         let uri = format!("file+direct://{}", path.canonicalize().unwrap().display());
         // `file+direct` is opt-in: it is not in the default registry.
-        assert!(ObjectStore::from_uri(&uri).await.is_err());
-        let registry = Arc::new(ObjectStoreRegistry::default());
+        assert!(Storage::from_uri(&uri).await.is_err());
+        let registry = Arc::new(StorageRegistry::default());
         registry.insert("file+direct", Arc::new(FileStoreProvider));
         let (store, object_path) =
-            ObjectStore::from_uri_and_params(registry, &uri, &ObjectStoreParams::default())
+            Storage::from_uri_and_params(registry, &uri, &StorageParams::default())
                 .await
                 .unwrap();
         assert!(store.is_local());
@@ -794,10 +794,10 @@ mod tests {
             return;
         }
         let uri = format!("file+direct://{}", path.canonicalize().unwrap().display());
-        let registry = Arc::new(ObjectStoreRegistry::default());
+        let registry = Arc::new(StorageRegistry::default());
         registry.insert("file+direct", Arc::new(FileStoreProvider));
         let (store, object_path) =
-            ObjectStore::from_uri_and_params(registry, &uri, &ObjectStoreParams::default())
+            Storage::from_uri_and_params(registry, &uri, &StorageParams::default())
                 .await
                 .unwrap();
         let reader = store.open(&object_path).await.unwrap();
@@ -868,13 +868,13 @@ mod tests {
             return;
         }
         let uri = format!("file+direct://{}", path.canonicalize().unwrap().display());
-        let registry = Arc::new(ObjectStoreRegistry::default());
+        let registry = Arc::new(StorageRegistry::default());
         registry.insert("file+direct", Arc::new(FileStoreProvider));
-        let params = ObjectStoreParams {
+        let params = StorageParams {
             block_size: Some(usize::MAX),
             ..Default::default()
         };
-        let (store, object_path) = ObjectStore::from_uri_and_params(registry, &uri, &params)
+        let (store, object_path) = Storage::from_uri_and_params(registry, &uri, &params)
             .await
             .unwrap();
         let reader = store.open(&object_path).await.unwrap();

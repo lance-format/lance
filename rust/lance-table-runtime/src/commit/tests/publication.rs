@@ -47,7 +47,7 @@ impl CommitLifecycleHook for PauseNewHistory {
     async fn copy_managed_blobs(
         &self,
         _source: Table,
-        _destination_store: &ObjectStore,
+        _destination_store: &Storage,
         _destination_base: &Path,
         _destination_uri: &str,
         _manifest: &mut Manifest,
@@ -161,7 +161,7 @@ impl CommitHandler for SlowCommitHandler {
         _manifest: &mut Manifest,
         _indices: Option<Vec<IndexMetadata>>,
         _base_path: &Path,
-        _object_store: &ObjectStore,
+        _storage: &Storage,
         _manifest_writer: ManifestWriter,
         _naming_scheme: ManifestNamingScheme,
         _transaction: Option<lance_table::format::Transaction>,
@@ -196,7 +196,7 @@ impl CommitLifecycleHook for FailManagedBlobCopy {
     async fn copy_managed_blobs(
         &self,
         _source: Table,
-        destination_store: &ObjectStore,
+        destination_store: &Storage,
         destination_base: &Path,
         _destination_uri: &str,
         _manifest: &mut Manifest,
@@ -216,20 +216,17 @@ impl CommitLifecycleHook for FailManagedBlobCopy {
 #[tokio::test]
 async fn failed_managed_blob_copy_reclaims_clone_transaction() {
     let session = Arc::new(crate::TableSession::default());
-    let (store, base) = ObjectStore::from_uri_and_params(
-        session.store_registry(),
-        "memory:///",
-        &Default::default(),
-    )
-    .await
-    .unwrap();
+    let (store, base) =
+        Storage::from_uri_and_params(session.store_registry(), "memory:///", &Default::default())
+            .await
+            .unwrap();
     let arrow_schema = ArrowSchema::new_with_metadata(
         vec![ArrowField::new("a", DataType::Int32, false)],
         HashMap::from([(MANAGED_BLOBS_META_KEY.to_owned(), "true".to_owned())]),
     );
     let source = CommitBuilder::new("memory:///source")
         .with_session(session.clone())
-        .with_object_store(store.clone())
+        .with_storage(store.clone())
         .execute(Transaction::new_from_version(
             0,
             Operation::Overwrite {
@@ -256,7 +253,7 @@ async fn failed_managed_blob_copy_reclaims_clone_transaction() {
     let mut publication = ManifestPublication::NotPublished;
     let error = CommitBuilder::new("memory:///target")
         .with_session(session)
-        .with_object_store(store.clone())
+        .with_storage(store.clone())
         .with_source_store(store.clone())
         .with_deep_clone_files_copied()
         .execute_with_publication(clone, Some(&FailManagedBlobCopy), Some(&mut publication))
@@ -300,7 +297,7 @@ impl CommitHandler for AmbiguousMissingHandler {
         _manifest: &mut Manifest,
         _indices: Option<Vec<IndexMetadata>>,
         _base_path: &Path,
-        _object_store: &ObjectStore,
+        _storage: &Storage,
         _manifest_writer: ManifestWriter,
         _naming_scheme: ManifestNamingScheme,
         _transaction: Option<lance_table::format::Transaction>,
@@ -316,7 +313,7 @@ async fn commit_artifacts_reclaimed_only_on_confirmed_not_published() {
     use crate::commit::CommitArtifacts;
 
     let table = test_commit_table(2, 1).await;
-    let store = table.state.object_store.clone();
+    let store = table.state.storage.clone();
     let base = table.state.base.clone();
 
     // 1. Confirmed NotPublished (e.g. CompositeOperation without opt-in): reclaims data, patch, deletion & index dir.
@@ -461,7 +458,7 @@ async fn retry_pinned_decision_on_conflict_and_handle_noop() {
     assert!(
         !table
             .state
-            .object_store
+            .storage
             .exists(&table.state.base.join("data").join("pinned.lance"))
             .await
             .unwrap(),

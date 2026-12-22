@@ -161,7 +161,7 @@ async fn test_null_filter_on_wide_nested_column_reads_narrow_leaf() {
 
     // Baseline: materializing the column costs at least its payload.
     let dataset = Dataset::open(&test_dir).await.unwrap();
-    dataset.table_state.object_store.io_stats_incremental();
+    dataset.table_state.storage.io_stats_incremental();
     let full = dataset
         .scan()
         .project(&["cells"])
@@ -172,7 +172,7 @@ async fn test_null_filter_on_wide_nested_column_reads_narrow_leaf() {
     assert_eq!(full.num_rows(), num_rows);
     let full_bytes = dataset
         .table_state
-        .object_store
+        .storage
         .io_stats_incremental()
         .read_bytes;
     assert!(full_bytes >= data_bytes, "{full_bytes} < {data_bytes}");
@@ -183,11 +183,11 @@ async fn test_null_filter_on_wide_nested_column_reads_narrow_leaf() {
         scan.project(&["id"]).unwrap().filter(filter).unwrap();
         let plan = scan.explain_plan(true).await.unwrap();
         assert!(plan.contains("projection=[id, cells.item.idx]"), "{plan}");
-        dataset.table_state.object_store.io_stats_incremental();
+        dataset.table_state.storage.io_stats_incremental();
         let batch = scan.try_into_batch().await.unwrap();
         let read_bytes = dataset
             .table_state
-            .object_store
+            .storage
             .io_stats_incremental()
             .read_bytes;
         assert_eq!(batch.schema().fields().len(), 1, "{:?}", batch.schema());
@@ -682,17 +682,9 @@ async fn test_late_materialization(
         .unwrap();
 
     // First run a full scan to get a baseline
-    let _ = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental(); // reset
+    let _ = dataset.table_state.storage.as_ref().io_stats_incremental(); // reset
     dataset.scan().try_into_batch().await.unwrap();
-    let io_stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     let full_scan_bytes = io_stats.read_bytes;
 
     // Next do a scan without pushdown, we should still see a benefit from late materialization
@@ -704,11 +696,7 @@ async fn test_late_materialization(
         .try_into_batch()
         .await
         .unwrap();
-    let io_stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_lt!(io_stats, read_bytes, full_scan_bytes);
     let filtered_scan_bytes = io_stats.read_bytes;
 
@@ -722,11 +710,7 @@ async fn test_late_materialization(
             .try_into_batch()
             .await
             .unwrap();
-        let io_stats = dataset
-            .table_state
-            .object_store
-            .as_ref()
-            .io_stats_incremental();
+        let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
         assert_io_lt!(io_stats, read_bytes, filtered_scan_bytes);
     }
 
@@ -740,11 +724,7 @@ async fn test_late_materialization(
         .try_into_batch()
         .await
         .unwrap();
-    let io_stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_lt!(io_stats, read_bytes, full_scan_bytes);
     let index_scan_bytes = io_stats.read_bytes;
 
@@ -757,11 +737,7 @@ async fn test_late_materialization(
         .try_into_batch()
         .await
         .unwrap();
-    let io_stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_lt!(io_stats, read_bytes, index_scan_bytes);
 }
 
@@ -797,11 +773,7 @@ async fn test_blob_all_binary_late_materialization() {
     .unwrap();
 
     // Baseline: read the blob column as binary for the whole table.
-    let _ = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental(); // reset
+    let _ = dataset.table_state.storage.as_ref().io_stats_incremental(); // reset
     dataset
         .scan()
         .project(&["blobs"])
@@ -812,7 +784,7 @@ async fn test_blob_all_binary_late_materialization() {
         .unwrap();
     let full_scan_bytes = dataset
         .table_state
-        .object_store
+        .storage
         .as_ref()
         .io_stats_incremental()
         .read_bytes;
@@ -829,11 +801,7 @@ async fn test_blob_all_binary_late_materialization() {
         .try_into_batch()
         .await
         .unwrap();
-    let io_stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_lt!(io_stats, read_bytes, full_scan_bytes);
 }
 
@@ -892,11 +860,7 @@ async fn test_nested_blob_all_binary_late_materialization() {
     .await
     .unwrap();
 
-    let _ = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental(); // reset
+    let _ = dataset.table_state.storage.as_ref().io_stats_incremental(); // reset
     dataset
         .scan()
         .project(&["s"])
@@ -907,7 +871,7 @@ async fn test_nested_blob_all_binary_late_materialization() {
         .unwrap();
     let full_scan_bytes = dataset
         .table_state
-        .object_store
+        .storage
         .as_ref()
         .io_stats_incremental()
         .read_bytes;
@@ -922,11 +886,7 @@ async fn test_nested_blob_all_binary_late_materialization() {
         .try_into_batch()
         .await
         .unwrap();
-    let io_stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_lt!(io_stats, read_bytes, full_scan_bytes);
 }
 
@@ -2764,11 +2724,7 @@ pub async fn test_scan_planning_io(
         .unwrap();
 
     // First pass will need to perform some IOPs to determine what scalar indices are available
-    let io_stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_gt!(io_stats, read_iops, 0);
 
     // Second planning cycle should not perform any I/O
@@ -2781,11 +2737,7 @@ pub async fn test_scan_planning_io(
         .await
         .unwrap();
 
-    let io_stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_eq!(io_stats, read_iops, 0);
 
     dataset
@@ -2797,11 +2749,7 @@ pub async fn test_scan_planning_io(
         .await
         .unwrap();
 
-    let io_stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_eq!(io_stats, read_iops, 0);
 
     dataset
@@ -2814,11 +2762,7 @@ pub async fn test_scan_planning_io(
         .await
         .unwrap();
 
-    let io_stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_eq!(io_stats, read_iops, 0);
 
     dataset
@@ -2831,11 +2775,7 @@ pub async fn test_scan_planning_io(
         .await
         .unwrap();
 
-    let io_stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_eq!(io_stats, read_iops, 0);
 }
 

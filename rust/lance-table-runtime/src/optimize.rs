@@ -270,7 +270,7 @@ async fn execute_tasks_with_stages(
             let cleanup_bases = target_bases.values().cloned().collect::<Vec<_>>();
             for result in results {
                 cleanup_data_fragments(
-                    &snapshot.state.object_store,
+                    &snapshot.state.storage,
                     &snapshot.state.base,
                     Some(&cleanup_bases),
                     &result.new_fragments,

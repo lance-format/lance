@@ -17,8 +17,8 @@ use lance_core::{
     datatypes::{Projection, Schema},
 };
 use lance_file::version::ConcreteFileVersion;
-use lance_io::object_store::ObjectStore;
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_table::format::{DataStorageFormat, Fragment, Manifest, RowIdMeta};
 use lance_table::io::deletion::{deletion_file_path, write_deletion_file};
 use lance_table::rowids::{RowIdSequence, write_row_ids};
@@ -40,7 +40,7 @@ async fn number_table(
     const ROWS_PER_FRAGMENT: usize = 4;
     let dir = tempfile::tempdir().unwrap();
     let base = Path::from_absolute_path(dir.path()).unwrap();
-    let store = ObjectStore::local();
+    let store = Storage::local();
     let version = ConcreteFileVersion::V2_1;
     let mut fragments = Vec::with_capacity(fragment_deletions.len());
     for slot in 0..fragment_deletions.len() {
@@ -102,7 +102,7 @@ async fn number_table(
 fn deletion_reads(table: &Table) -> Vec<Path> {
     table
         .state
-        .object_store
+        .storage
         .io_stats_incremental()
         .requests
         .into_iter()
@@ -128,7 +128,7 @@ fn values(batch: &RecordBatch) -> &[i32] {
 async fn test_offset_mapping_skips_wholly_deleted_fragment() {
     // Dataset deletion normally removes wholly deleted fragments from the manifest.
     let (_dir, table) = number_table(None, &[&[], &[0, 1, 2, 3], &[]]).await;
-    table.state.object_store.io_stats_incremental();
+    table.state.storage.io_stats_incremental();
     let addresses = row_offsets_to_row_addresses(&table.get_fragments(), &[4, 3, 4, 8])
         .await
         .unwrap();
@@ -187,7 +187,7 @@ async fn test_take_selected_deletion_reads(
         .iter()
         .map(|&slot| deletion_path(&table, slot))
         .collect();
-    table.state.object_store.io_stats_incremental();
+    table.state.storage.io_stats_incremental();
 
     let columns: &[&str] = if with_row_offset {
         &["i", ROW_OFFSET]
@@ -207,7 +207,7 @@ async fn test_take_selected_deletion_reads(
         );
     }
     if offsets.is_empty() {
-        assert_eq!(table.state.object_store.io_stats_snapshot().read_iops, 0);
+        assert_eq!(table.state.storage.io_stats_snapshot().read_iops, 0);
     }
     let mut actual_paths = deletion_reads(&table);
     actual_paths.sort_unstable();
@@ -221,7 +221,7 @@ async fn test_stable_point_take_reads_candidate_deletions() {
     let (_dir, table) = number_table(Some(&starts), &[&[0][..]; 8]).await;
     let expected_path = deletion_path(&table, 7);
     let schema = table.schema();
-    table.state.object_store.io_stats_incremental();
+    table.state.storage.io_stats_incremental();
 
     assert_eq!(values(&table.take_rows(&[31], schema).await.unwrap()), [31]);
     assert_eq!(deletion_reads(&table), [expected_path]);
@@ -281,7 +281,7 @@ async fn test_stable_point_take_checks_each_candidate_copy() {
     table.state.manifest_location.e_tag = None;
     let mut expected = [deletion_path(&table, 0), deletion_path(&table, 1)];
     expected.sort();
-    table.state.object_store.io_stats_incremental();
+    table.state.storage.io_stats_incremental();
     let projection = TakeProjection::try_new(Arc::new(table.clone()), table.schema()).unwrap();
     let ignore = TakeOptions {
         ignore_deletions: true,
@@ -351,7 +351,7 @@ async fn test_take_duplicates_with_system_and_empty_projections() {
     assert_eq!(system(ROW_LAST_UPDATED_AT_VERSION), [1, 1, 1, 1]);
 
     let empty = Schema::default();
-    table.state.object_store.io_stats_incremental();
+    table.state.storage.io_stats_incremental();
     let batch = table.take_rows(&[21, 11, 10, 21], &empty).await.unwrap();
     assert_eq!((batch.num_rows(), batch.num_columns()), (3, 0));
     let batch = table.take(&[4, 0, 4, 2], &empty).await.unwrap();
@@ -359,7 +359,7 @@ async fn test_take_duplicates_with_system_and_empty_projections() {
     assert!(
         table
             .state
-            .object_store
+            .storage
             .io_stats_incremental()
             .requests
             .iter()
@@ -404,7 +404,7 @@ async fn test_take_physical_unsorted_addresses_do_not_leak_row_addr() {
 #[tokio::test]
 async fn test_legacy_untrusted_physical_rows_and_clean_offsets_io() {
     let (_dir, clean_table) = number_table(None, &[&[], &[]]).await;
-    clean_table.state.object_store.io_stats_incremental();
+    clean_table.state.storage.io_stats_incremental();
     let clean_offsets = clean_table.fragment_row_offsets().await.unwrap();
     assert_eq!(clean_offsets[&0].row_offset, 0);
     assert!(clean_offsets[&0].deletion_vector.is_none());
@@ -413,7 +413,7 @@ async fn test_legacy_untrusted_physical_rows_and_clean_offsets_io() {
     assert!(
         clean_table
             .state
-            .object_store
+            .storage
             .io_stats_incremental()
             .requests
             .is_empty()
@@ -468,8 +468,7 @@ async fn test_take_shares_scheduler_across_fragments_without_deadlock() {
     // Exercise `take_fragment_groups` directly with a tiny 1-byte `io_buffer_size`
     // to verify reader_priority ordering prevents head-of-line deadlock under
     // extreme backpressure.
-    let tiny_scheduler =
-        ScanScheduler::new(table.state.object_store.clone(), SchedulerConfig::new(1));
+    let tiny_scheduler = ScanScheduler::new(table.state.storage.clone(), SchedulerConfig::new(1));
     let read_config = FragReadConfig::default().with_scan_scheduler(tiny_scheduler);
     let row_addrs: Vec<u64> = (0..16u32)
         .map(|frag| u64::from(RowAddress::new_from_parts(frag, frag % 4)))
@@ -523,14 +522,12 @@ async fn run_cloud_take_concurrency_test(
     use arrow_array::FixedSizeBinaryArray;
     use bytes::Bytes;
     use futures::stream::BoxStream;
-    use lance_io::object_store::{
-        DEFAULT_CLOUD_IO_PARALLELISM, ObjectStoreParams, ObjectStoreRegistry,
-    };
     use lance_io::storage::{
         CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
         PaginatedListOptions, PaginatedListResult, PutMultipartOptions, PutOptions, PutPayload,
         PutResult, RenameOptions, Result as StorageResult, StorageBackend,
     };
+    use lance_io::storage::{DEFAULT_CLOUD_IO_PARALLELISM, StorageParams, StorageRegistry};
     use lance_io::utils::testing::TestBackendWrapper;
 
     #[derive(Debug, Default)]
@@ -674,7 +671,7 @@ async fn run_cloud_take_concurrency_test(
 
     let dir = tempfile::tempdir().unwrap();
     let base = Path::from_absolute_path(dir.path()).unwrap();
-    let write_store = ObjectStore::local();
+    let write_store = Storage::local();
     let version = ConcreteFileVersion::V2_1;
     let mut fragments = Vec::with_capacity(NUM_FRAGS);
     for slot in 0..NUM_FRAGS {
@@ -734,7 +731,7 @@ async fn run_cloud_take_concurrency_test(
     publish_manifest(&write_store, &base, &mut manifest).await;
     let local_table = Table::open(dir.path().to_str().unwrap()).await.unwrap();
 
-    // Wrap the underlying store as a delayed `s3://` cloud ObjectStore whose
+    // Wrap the underlying store as a delayed `s3://` cloud Storage whose
     // provider default is `DEFAULT_CLOUD_IO_PARALLELISM` (64). Explicit
     // `block_size = Some(4096)` keeps strided 4 KiB rows as independent GETs
     // without requiring huge temp files.
@@ -758,10 +755,10 @@ async fn run_cloud_take_concurrency_test(
         })
     }));
     let cloud_uri = format!("file-object-store://{}", dir.path().display());
-    let (tracked_store, _) = ObjectStore::from_uri_and_params(
-        Arc::new(ObjectStoreRegistry::default()),
+    let (tracked_store, _) = Storage::from_uri_and_params(
+        Arc::new(StorageRegistry::default()),
         &cloud_uri,
-        &ObjectStoreParams {
+        &StorageParams {
             block_size: Some(4096),
             io_parallelism: explicit_io_limit,
             backend_wrappers: vec![wrapper],
@@ -778,7 +775,7 @@ async fn run_cloud_take_concurrency_test(
     assert_eq!(tracked_store.io_parallelism(), expected_store_io);
 
     let mut state = local_table.state.clone();
-    state.object_store = tracked_store;
+    state.storage = tracked_store;
     let table = Table::from_parts(
         state,
         local_table.manifest.clone(),

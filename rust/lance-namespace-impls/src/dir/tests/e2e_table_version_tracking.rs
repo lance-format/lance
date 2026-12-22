@@ -14,7 +14,7 @@ use lance::dataset::expire::{
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance_index::scalar::ScalarIndexParams;
 use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Storage;
 use lance_io::storage::{BackendWrapper, ObjectMeta, Path, StorageBackend};
 use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy, TestBackendWrapper};
 use lance_namespace::models::{
@@ -343,7 +343,7 @@ async fn test_external_manifest_store_invokes_namespace_apis() {
     );
 
     // A storage-only handler would publish v2 without registering it in the catalog.
-    let store = dataset.object_store(None).await.unwrap();
+    let store = dataset.storage(None).await.unwrap();
     let root = dataset.branch_location().path;
     let files = || {
         store
@@ -657,7 +657,7 @@ async fn test_registered_manifest_missing_before_append() {
     );
 
     written
-        .object_store(None)
+        .storage(None)
         .await
         .unwrap()
         .copy(&canonical.path, &registered)
@@ -697,7 +697,7 @@ async fn test_registered_manifest_size_when_both_canonical_paths_are_missing() {
     };
     // A registered destination still prevents a clone from starting here.
     let latest = handler
-        .resolve_latest_location(&base, &ObjectStore::memory())
+        .resolve_latest_location(&base, &Storage::memory())
         .await
         .unwrap();
     assert_eq!(
@@ -743,7 +743,7 @@ async fn test_registered_manifest_size_on_refreshed_external_path(
             base.clone(),
         )),
     };
-    let mut objects = ObjectStore::memory();
+    let mut objects = Storage::memory();
     let mut policy = ProxyBackendPolicy::new();
     policy.set_obj_meta_policy(
         "key-scoped-etag",
@@ -874,7 +874,7 @@ async fn test_dataset_commit_with_external_manifest_store() {
     // Verify version 2 was created using the dataset's object_store
     // List manifests in the versions directory to find the V2 named manifest
     let manifest_metas: Vec<_> = dataset
-        .object_store(None)
+        .storage(None)
         .await
         .unwrap()
         .list(Some(dataset.versions_dir()))
@@ -911,7 +911,7 @@ impl CommitHandler for ForwardCommit {
         manifest: &mut lance_table::format::Manifest,
         indices: Option<Vec<lance_table::format::IndexMetadata>>,
         base_path: &Path,
-        store: &ObjectStore,
+        store: &Storage,
         writer: lance_table::io::commit::ManifestWriter,
         scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
@@ -1049,7 +1049,7 @@ async fn managed_append_after_read(#[case] version: u64, #[case] deny_transactio
     let mut manifest = writer.manifest().clone();
     let transaction = manifest.transaction_file.clone().unwrap();
     Arc::make_mut(&mut manifest.fragments)[0].files[0].file_size_bytes = Default::default();
-    let store = writer.object_store(None).await.unwrap();
+    let store = writer.storage(None).await.unwrap();
     lance_table::io::commit::write_manifest_file_to_path(
         &store,
         &mut manifest,
@@ -1078,7 +1078,7 @@ async fn managed_append_after_read(#[case] version: u64, #[case] deny_transactio
     );
     let mut reader = DatasetBuilder::from_uri(writer.uri())
         .with_commit_handler(writer.commit_handler())
-        .with_store_params(lance_io::object_store::ObjectStoreParams {
+        .with_store_params(lance_io::storage::StorageParams {
             backend_wrappers: vec![Arc::new(CommitStore(Arc::new(Mutex::new(policy))))],
             ..Default::default()
         })
@@ -1289,7 +1289,7 @@ async fn managed_commit_uses_registered_history(
         .path
         .join("registered")
         .join(original.filename().unwrap());
-    let store = writer.object_store(None).await.unwrap();
+    let store = writer.storage(None).await.unwrap();
     store.rename(&original, &registered).await.unwrap();
     record.version.manifest_path = registered.to_string();
     if !matches!(history, CommitHistory::Republished) {
@@ -1488,7 +1488,7 @@ async fn managed_commit_uses_registered_history(
             let open = || {
                 DatasetBuilder::from_uri(writer.uri())
                     .with_commit_handler(writer.commit_handler())
-                    .with_store_params(lance_io::object_store::ObjectStoreParams {
+                    .with_store_params(lance_io::storage::StorageParams {
                         backend_wrappers: vec![wrapper.clone()],
                         ..Default::default()
                     })
@@ -1818,7 +1818,7 @@ async fn managed_cleanup_reads_tags_before_cascading(
         .load()
         .await
         .unwrap();
-    assert_eq!(main.object_store(None).await.unwrap().block_size(), 8192);
+    assert_eq!(main.storage(None).await.unwrap().block_size(), 8192);
 
     let mut tag = TagContents::new(2, 0);
     tag.branch = Some("dev".into());
@@ -1886,7 +1886,7 @@ async fn managed_cleanup_reads_tags_before_cascading(
         .indices_dir()
         .join("tagged-snapshots")
         .join(original.filename().unwrap());
-    main.object_store(None)
+    main.storage(None)
         .await
         .unwrap()
         .rename(&original, &registered)
@@ -1978,7 +1978,7 @@ async fn test_cleanup_staging_manifest_without_version_record(
         let dataset = dataset.clone();
         async move {
             dataset
-                .object_store(None)
+                .storage(None)
                 .await
                 .unwrap()
                 .list(Some(dataset.versions_dir()))

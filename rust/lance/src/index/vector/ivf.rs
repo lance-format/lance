@@ -111,7 +111,7 @@ use lance_io::utils::CachedFileSize;
 use lance_io::{
     ReadBatchParams,
     local::to_local_path,
-    object_store::ObjectStore,
+    storage::Storage,
     stream::RecordBatchStream,
     traits::{Reader, WriteExt, Writer},
 };
@@ -841,12 +841,12 @@ pub(crate) async fn optimize_vector_indices(
     }
 
     let new_uuid = Uuid::new_v4();
-    let object_store = dataset.table_state.object_store.as_ref();
+    let storage = dataset.table_state.storage.as_ref();
     let index_file = dataset
         .indices_dir()
         .join(new_uuid.to_string())
         .join(INDEX_FILE_NAME);
-    let writer = object_store.create(&index_file).await?;
+    let writer = storage.create(&index_file).await?;
 
     let pq_index = first_idx
         .sub_index
@@ -2202,7 +2202,7 @@ pub async fn build_ivf_pq_index(
     let precomputed_partitions = load_precomputed_partitions_if_available(ivf_params).await?;
 
     let file = write_ivf_pq_file(
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         dataset.indices_dir(),
         column,
         index_name,
@@ -2513,7 +2513,7 @@ pub(crate) async fn remap_index_file(
     column: String,
     transforms: Vec<pb::Transform>,
 ) -> Result<IndexFile> {
-    let object_store = dataset.table_state.object_store.as_ref();
+    let storage = dataset.table_state.storage.as_ref();
     let old_path = dataset
         .indices_dir()
         .join(old_uuid.to_string())
@@ -2528,18 +2528,17 @@ pub(crate) async fn remap_index_file(
         .await?
         .map(|index| index.file_size_map())
         .unwrap_or_default();
-    let reader: Arc<dyn Reader> =
-        open_index_file(object_store, &old_path, INDEX_FILE_NAME, &file_sizes)
-            .await?
-            .into();
-    let mut writer = object_store.create(&new_path).await?;
+    let reader: Arc<dyn Reader> = open_index_file(storage, &old_path, INDEX_FILE_NAME, &file_sizes)
+        .await?
+        .into();
+    let mut writer = storage.create(&new_path).await?;
 
     let tasks = generate_remap_tasks(&index.ivf.offsets, &index.ivf.lengths)?;
     let mapping = Arc::new(mapping.clone());
 
     let mut task_stream = stream::iter(tasks)
         .map(|task| task.load_and_remap(reader.clone(), index, mapping.clone()))
-        .buffered(object_store.io_parallelism());
+        .buffered(storage.io_parallelism());
 
     let mut ivf = IvfModel {
         centroids: index.ivf.centroids.clone(),
@@ -2587,7 +2586,7 @@ pub(crate) async fn remap_index_file(
 ///
 #[allow(clippy::too_many_arguments)]
 async fn write_ivf_pq_file(
-    object_store: &ObjectStore,
+    storage: &Storage,
     index_dir: Path,
     column: &str,
     index_name: &str,
@@ -2606,7 +2605,7 @@ async fn write_ivf_pq_file(
         .clone()
         .join(uuid.to_string())
         .join(INDEX_FILE_NAME);
-    let mut writer = object_store.create(&path).await?;
+    let mut writer = storage.create(&path).await?;
 
     let start = std::time::Instant::now();
     let num_partitions = ivf.num_partitions() as u32;
@@ -2663,7 +2662,7 @@ pub async fn write_ivf_pq_file_from_existing_index(
 ) -> Result<()> {
     super::reject_hamming_metric(IndexType::IvfPq, pq.distance_type)?;
 
-    let obj_store = dataset.table_state.object_store.as_ref();
+    let obj_store = dataset.table_state.storage.as_ref();
     let path = dataset
         .indices_dir()
         .join(index_id.to_string())
@@ -2717,7 +2716,7 @@ pub(crate) async fn merge_segments(
         );
     }
     merge_segments_inner(
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         &dataset.indices_dir(),
         segments,
         Some(row_filters),
@@ -2733,7 +2732,7 @@ pub(crate) async fn merge_remapped_segments(
     segments: Vec<TableIndexMetadata>,
 ) -> Result<TableIndexMetadata> {
     merge_segments_inner(
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         &dataset.indices_dir(),
         segments,
         None,
@@ -2746,7 +2745,7 @@ pub(crate) async fn merge_remapped_segments(
 /// report progress through the provided callback.
 #[cfg(test)]
 pub(crate) async fn merge_segments_with_progress(
-    object_store: &ObjectStore,
+    storage: &Storage,
     indices_dir: &Path,
     segments: Vec<TableIndexMetadata>,
     progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
@@ -2766,18 +2765,11 @@ pub(crate) async fn merge_segments_with_progress(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    merge_segments_inner(
-        object_store,
-        indices_dir,
-        segments,
-        Some(row_filters),
-        progress,
-    )
-    .await
+    merge_segments_inner(storage, indices_dir, segments, Some(row_filters), progress).await
 }
 
 async fn merge_segments_inner(
-    object_store: &ObjectStore,
+    storage: &Storage,
     indices_dir: &Path,
     segments: Vec<TableIndexMetadata>,
     row_filters: Option<Vec<lance_index::scalar::OldIndexDataFilter>>,
@@ -2825,7 +2817,7 @@ async fn merge_segments_inner(
     let segment_uuid = Uuid::new_v4();
     let final_dir = indices_dir.clone().join(segment_uuid.to_string());
     let files = merge_segments_to_dir(
-        object_store,
+        storage,
         indices_dir,
         &final_dir,
         &segments,
@@ -2855,7 +2847,7 @@ async fn merge_segments_inner(
 /// those input segments directly from `indices/<segment_uuid>/` and writes the
 /// merged auxiliary/index files into `final_dir`.
 async fn merge_segments_to_dir(
-    object_store: &ObjectStore,
+    storage: &Storage,
     indices_dir: &Path,
     final_dir: &Path,
     segments: &[TableIndexMetadata],
@@ -2863,7 +2855,7 @@ async fn merge_segments_to_dir(
     _requested_index_type: Option<IndexType>,
     progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
 ) -> Result<Vec<IndexFile>> {
-    reset_final_segment_dir(object_store, final_dir).await?;
+    reset_final_segment_dir(storage, final_dir).await?;
 
     debug_assert!(
         segments.len() > 1,
@@ -2890,7 +2882,7 @@ async fn merge_segments_to_dir(
         .collect::<Vec<_>>();
     let auxiliary_file = if let Some(row_filters) = row_filters {
         lance_index::vector::distributed::index_merger::merge_partial_vector_auxiliary_files_with_row_filters(
-            object_store,
+            storage,
             &aux_paths,
             final_dir,
             row_filters,
@@ -2899,7 +2891,7 @@ async fn merge_segments_to_dir(
         .await?
     } else {
         lance_index::vector::distributed::index_merger::merge_partial_vector_auxiliary_files(
-            object_store,
+            storage,
             &aux_paths,
             final_dir,
             progress.clone(),
@@ -2907,7 +2899,7 @@ async fn merge_segments_to_dir(
         .await?
     };
     let index_file = write_root_vector_index_from_auxiliary(
-        object_store,
+        storage,
         final_dir,
         None,
         &source_index_paths,
@@ -2930,17 +2922,17 @@ fn infer_source_index_version(group: &[TableIndexMetadata]) -> Result<i32> {
 }
 
 /// Best-effort reset of one target directory before rewriting it.
-async fn reset_final_segment_dir(object_store: &ObjectStore, final_dir: &Path) -> Result<()> {
-    match object_store.remove_dir_all(final_dir.clone()).await {
+async fn reset_final_segment_dir(storage: &Storage, final_dir: &Path) -> Result<()> {
+    match storage.remove_dir_all(final_dir.clone()).await {
         Ok(()) => {}
-        Err(Error::NotFound { .. }) => {}
-        Err(err) => return Err(err),
+        Err(lance_io::storage::Error::NotFound { .. }) => {}
+        Err(err) => return Err(err.into()),
     }
     Ok(())
 }
 
 async fn write_root_vector_index_from_auxiliary(
-    object_store: &ObjectStore,
+    storage: &Storage,
     index_dir: &Path,
     requested_index_type: Option<IndexType>,
     centroid_source_index_paths: &[Path],
@@ -2948,8 +2940,8 @@ async fn write_root_vector_index_from_auxiliary(
 ) -> Result<IndexFile> {
     let aux_path = index_dir.clone().join(INDEX_AUXILIARY_FILE_NAME);
     let scheduler = ScanScheduler::new(
-        Arc::new(object_store.clone()),
-        SchedulerConfig::max_bandwidth(object_store),
+        Arc::new(storage.clone()),
+        SchedulerConfig::max_bandwidth(storage),
     );
     let fh = scheduler
         .open_file(&aux_path, &CachedFileSize::unknown())
@@ -2981,7 +2973,7 @@ async fn write_root_vector_index_from_auxiliary(
     // from one of the shard index files that fed this merge.
     if pb_ivf.centroids_tensor.is_none() {
         for partial_index_path in centroid_source_index_paths {
-            if !object_store.exists(partial_index_path).await? {
+            if !storage.exists(partial_index_path).await? {
                 continue;
             }
             let fh = scheduler
@@ -3036,7 +3028,7 @@ async fn write_root_vector_index_from_auxiliary(
             }
         };
     if let Some(source_hnsw_index_metadata) =
-        read_hnsw_index_metadata_from_sources(object_store, &scheduler, centroid_source_index_paths)
+        read_hnsw_index_metadata_from_sources(storage, &scheduler, centroid_source_index_paths)
             .await?
     {
         if idx_meta.index_type.starts_with("IVF_HNSW")
@@ -3052,7 +3044,7 @@ async fn write_root_vector_index_from_auxiliary(
 
     // Write root index.idx via V2 writer so downstream opens through v2 path.
     let index_path = index_dir.clone().join(INDEX_FILE_NAME);
-    let obj_writer = object_store.create(&index_path).await?;
+    let obj_writer = storage.create(&index_path).await?;
     progress
         .stage_start("write_root_index", Some(1), "files")
         .await?;
@@ -3076,12 +3068,9 @@ async fn write_root_vector_index_from_auxiliary(
     );
 
     if is_hnsw {
-        let hnsw_params = read_hnsw_build_params_from_sources(
-            object_store,
-            &scheduler,
-            centroid_source_index_paths,
-        )
-        .await?;
+        let hnsw_params =
+            read_hnsw_build_params_from_sources(storage, &scheduler, centroid_source_index_paths)
+                .await?;
         write_hnsw_root_index_from_auxiliary(
             &mut v2_writer,
             &aux_reader,
@@ -3122,14 +3111,14 @@ async fn write_root_vector_index_from_auxiliary(
 }
 
 async fn read_hnsw_index_metadata_from_sources(
-    object_store: &ObjectStore,
+    storage: &Storage,
     scheduler: &Arc<ScanScheduler>,
     source_index_paths: &[Path],
 ) -> Result<Option<IndexMetadata>> {
     let mut index_metadata: Option<IndexMetadata> = None;
 
     for source_index_path in source_index_paths {
-        if !object_store.exists(source_index_path).await? {
+        if !storage.exists(source_index_path).await? {
             continue;
         }
 
@@ -3178,14 +3167,14 @@ fn index_metadata_eq(left: &IndexMetadata, right: &IndexMetadata) -> bool {
 }
 
 async fn read_hnsw_build_params_from_sources(
-    object_store: &ObjectStore,
+    storage: &Storage,
     scheduler: &Arc<ScanScheduler>,
     source_index_paths: &[Path],
 ) -> Result<HnswBuildParams> {
     let mut build_params: Option<HnswBuildParams> = None;
 
     for source_index_path in source_index_paths {
-        if !object_store.exists(source_index_path).await? {
+        if !storage.exists(source_index_path).await? {
             continue;
         }
 
@@ -5641,7 +5630,7 @@ async fn train_streaming_coreset_ivf_model_with_algorithm<A: StreamingCoresetAlg
         generate_fixed_training_ranges(
             selection_rows,
             selection_rows.min(requested_rows),
-            dataset.table_state.object_store.as_ref().block_size(),
+            dataset.table_state.storage.as_ref().block_size(),
             sampler.byte_width,
         )
     });
@@ -10653,19 +10642,11 @@ mod tests {
             .unwrap();
 
         // Reset IO stats after index creation
-        dataset
-            .table_state
-            .object_store
-            .as_ref()
-            .io_stats_incremental();
+        dataset.table_state.storage.as_ref().io_stats_incremental();
 
         // Prewarm should perform IO to load all partitions into cache
         dataset.prewarm_index("my_idx").await.unwrap();
-        let stats = dataset
-            .table_state
-            .object_store
-            .as_ref()
-            .io_stats_incremental();
+        let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
         assert!(
             stats.read_iops > 0,
             "prewarm should have read from disk, but read_iops was 0"
@@ -10682,11 +10663,7 @@ mod tests {
             .try_into_batch()
             .await
             .unwrap();
-        let stats = dataset
-            .table_state
-            .object_store
-            .as_ref()
-            .io_stats_incremental();
+        let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
         assert_io_eq!(
             stats,
             read_iops,
@@ -10696,11 +10673,7 @@ mod tests {
 
         // Second prewarm should not need IO (already cached)
         dataset.prewarm_index("my_idx").await.unwrap();
-        let stats = dataset
-            .table_state
-            .object_store
-            .as_ref()
-            .io_stats_incremental();
+        let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
         assert_io_eq!(stats, read_iops, 0, "second prewarm should not perform IO");
     }
 
@@ -10822,19 +10795,11 @@ mod tests {
             .clone();
 
         // Reset IO stats after migration and sampling.
-        dataset
-            .table_state
-            .object_store
-            .as_ref()
-            .io_stats_incremental();
+        dataset.table_state.storage.as_ref().io_stats_incremental();
 
         // Prewarm should perform IO to load all index deltas into cache.
         dataset.prewarm_index("vector_idx").await.unwrap();
-        let stats = dataset
-            .table_state
-            .object_store
-            .as_ref()
-            .io_stats_incremental();
+        let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
         assert!(
             stats.read_iops > 0,
             "prewarm should have read from disk, but read_iops was 0"
@@ -10850,11 +10815,7 @@ mod tests {
             .try_into_batch()
             .await
             .unwrap();
-        let stats = dataset
-            .table_state
-            .object_store
-            .as_ref()
-            .io_stats_incremental();
+        let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
         assert_io_eq!(
             stats,
             read_iops,
@@ -10864,11 +10825,7 @@ mod tests {
 
         // Second prewarm should not need IO (already cached).
         dataset.prewarm_index("vector_idx").await.unwrap();
-        let stats = dataset
-            .table_state
-            .object_store
-            .as_ref()
-            .io_stats_incremental();
+        let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
         assert_io_eq!(stats, read_iops, 0, "second prewarm should not perform IO");
     }
 }

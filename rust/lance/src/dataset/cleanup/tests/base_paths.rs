@@ -109,10 +109,10 @@ async fn cleanup_keeps_parent_objects_of_branch_recorded_under_another_uri_spell
 ) {
     let uri = TempStrDir::default();
     let respelled = respell(uri.as_str());
-    let registry = Arc::new(ObjectStoreRegistry::default());
+    let registry = Arc::new(StorageRegistry::default());
     assert_eq!(
-        ObjectStore::extract_path_from_uri(registry.clone(), &respelled).unwrap(),
-        ObjectStore::extract_path_from_uri(registry, uri.as_str()).unwrap()
+        Storage::extract_path_from_uri(registry.clone(), &respelled).unwrap(),
+        Storage::extract_path_from_uri(registry, uri.as_str()).unwrap()
     );
     assert_cleanup_keeps_branch_parent_objects(uri.as_str(), &respelled).await;
 }
@@ -154,7 +154,7 @@ async fn data_objects(dataset: &Dataset) -> Vec<Path> {
         .map(|dir| dataset.table_state.base.clone().join(dir));
     dataset
         .table_state
-        .object_store
+        .storage
         .read_dir_all(&dataset.table_state.base, None)
         .map_ok(|meta| meta.location)
         .try_filter(|path| future::ready(dirs.iter().any(|dir| path.prefix_matches(dir))))
@@ -727,7 +727,7 @@ pub(super) async fn patch_legacy_blob_page(
     use lance_io::utils::CachedFileSize;
 
     assert!(dataset.manifest.has_managed_blobs());
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     let mut bytes = store.read_one_all(path).await.unwrap().to_vec();
     let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::default_for_testing());
     let file = scheduler
@@ -803,7 +803,7 @@ async fn cleanup_rejects_nested_managed_base_before_deletion(
     .unwrap();
     dataset.update_config([("revision", "2")]).await.unwrap();
     simulate_legacy_managed_reference(&dataset).await;
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     let orphan = dataset
         .table_state
         .base
@@ -972,11 +972,11 @@ async fn cleanup_keeps_nested_root_added_on_child(
     #[case] blob_scheme: &str,
 ) {
     // `file+direct` is opt-in, so the sessions must register it explicitly.
-    let registry = Arc::new(ObjectStoreRegistry::default());
+    let registry = Arc::new(StorageRegistry::default());
     #[cfg(target_os = "linux")]
     registry.insert(
         "file+direct",
-        Arc::new(lance_io::object_store::providers::local::FileStoreProvider),
+        Arc::new(lance_io::storage::providers::local::FileStoreProvider),
     );
     let session = Arc::new(Session::new(0, 0, registry));
     let uri = TempStrDir::default();
@@ -1083,12 +1083,7 @@ async fn cleanup_keeps_nested_root_added_on_child(
         .join("_blobs")
         .join("receipt.blob");
     assert!(
-        parent
-            .table_state
-            .object_store
-            .exists(&receipt)
-            .await
-            .unwrap(),
+        parent.table_state.storage.exists(&receipt).await.unwrap(),
         "parent cleanup deleted a live blob registered only on its child"
     );
     let child = Arc::new(parent.checkout_branch("child").await.unwrap());
@@ -1101,12 +1096,7 @@ async fn cleanup_keeps_nested_root_added_on_child(
     parent.delete_branch("child").await.unwrap();
     clean_every_old_version_in(&parent).await;
     assert!(
-        !parent
-            .table_state
-            .object_store
-            .exists(&receipt)
-            .await
-            .unwrap(),
+        !parent.table_state.storage.exists(&receipt).await.unwrap(),
         "cleanup retained {receipt}"
     );
 }
@@ -1167,7 +1157,7 @@ async fn cleanup_reclaims_a_parent_blob_named_only_by_a_foreign_root() {
         .with_branch("child", Some(child.version_id()))
         .with_base_store_params(
             "s3://bucket-b/orders",
-            ObjectStoreParams {
+            StorageParams {
                 storage_options_accessor: Some(Arc::new(
                     StorageOptionsAccessor::with_static_options(storage_options.clone()),
                 )),
@@ -1194,7 +1184,7 @@ async fn cleanup_reclaims_a_parent_blob_named_only_by_a_foreign_root() {
     let parent = DatasetBuilder::from_uri(uri.as_str())
         .with_base_store_params(
             "s3://bucket-b/orders",
-            ObjectStoreParams {
+            StorageParams {
                 storage_options_accessor: Some(Arc::new(
                     StorageOptionsAccessor::with_static_options(storage_options),
                 )),
@@ -1205,11 +1195,11 @@ async fn cleanup_reclaims_a_parent_blob_named_only_by_a_foreign_root() {
         .await
         .unwrap();
     let child = parent.checkout_branch("child").await.unwrap();
-    let foreign = child.object_store(Some(7)).await.unwrap();
+    let foreign = child.storage(Some(7)).await.unwrap();
     assert_eq!(foreign.store_prefix, "s3$bucket-b");
     assert!(!crate::dataset::blob::may_be_same_store(
         child.session.store_registry().as_ref(),
-        &parent.table_state.object_store,
+        &parent.table_state.storage,
         foreign.scheme(),
         &foreign.store_prefix,
     ));
@@ -1220,14 +1210,7 @@ async fn cleanup_reclaims_a_parent_blob_named_only_by_a_foreign_root() {
         .clone()
         .join("_blobs")
         .join("receipt.blob");
-    assert!(
-        parent
-            .table_state
-            .object_store
-            .exists(&receipt)
-            .await
-            .unwrap()
-    );
+    assert!(parent.table_state.storage.exists(&receipt).await.unwrap());
     cleanup_old_versions(
         &parent,
         CleanupPolicy {
@@ -1239,12 +1222,7 @@ async fn cleanup_reclaims_a_parent_blob_named_only_by_a_foreign_root() {
     .await
     .unwrap();
     assert!(
-        !parent
-            .table_state
-            .object_store
-            .exists(&receipt)
-            .await
-            .unwrap(),
+        !parent.table_state.storage.exists(&receipt).await.unwrap(),
         "parent cleanup kept {receipt} for a root on {prefix}",
         prefix = foreign.store_prefix
     );
@@ -1438,8 +1416,8 @@ async fn parent_base_ids_follow_branch_lineage_then_location(
 #[cfg(feature = "aws")]
 #[tokio::test]
 async fn different_buckets_are_not_the_same_location() {
-    let registry = Arc::new(ObjectStoreRegistry::default());
-    let params = ObjectStoreParams {
+    let registry = Arc::new(StorageRegistry::default());
+    let params = StorageParams {
         storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
             HashMap::from([
                 ("region".to_string(), "us-east-1".to_string()),
@@ -1450,7 +1428,7 @@ async fn different_buckets_are_not_the_same_location() {
         ..Default::default()
     };
     let (owner, base) =
-        ObjectStore::from_uri_and_params(registry.clone(), "s3://bucket-a/orders", &params)
+        Storage::from_uri_and_params(registry.clone(), "s3://bucket-a/orders", &params)
             .await
             .unwrap();
     assert!(may_be_same_location(
@@ -1490,7 +1468,7 @@ async fn same_path_on_another_azure_account_is_not_a_parent_base() {
     .unwrap();
 
     async fn parent_base(dataset: &Dataset, base_account: &str) -> (String, bool) {
-        let params = ObjectStoreParams {
+        let params = StorageParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 HashMap::from([
                     ("account_name".to_string(), "account-a".to_string()),
@@ -1503,10 +1481,10 @@ async fn same_path_on_another_azure_account_is_not_a_parent_base() {
         let registry = dataset.session.store_registry();
         let owner_uri = "az://container@account-a.dfs.core.windows.net/orders";
         let (owner, owner_base) =
-            ObjectStore::from_uri_and_params(registry, owner_uri, &params.scoped_to_base(None))
+            Storage::from_uri_and_params(registry, owner_uri, &params.scoped_to_base(None))
                 .await
                 .unwrap();
-        let mut dataset = dataset.with_object_store(owner.clone(), Some(params.clone()));
+        let mut dataset = dataset.with_storage(owner.clone(), Some(params.clone()));
         dataset.table_state.base = owner_base.clone();
         dataset.table_state.uri = owner_uri.to_string();
         dataset.refs = crate::dataset::refs::Refs::new(
@@ -1527,7 +1505,7 @@ async fn same_path_on_another_azure_account_is_not_a_parent_base() {
         Arc::make_mut(&mut dataset.manifest)
             .base_paths
             .insert(7, base);
-        let opened = dataset.object_store(Some(7)).await.unwrap();
+        let opened = dataset.storage(Some(7)).await.unwrap();
         let mut manifest = dataset.manifest.as_ref().clone();
         manifest.branch = Some("branch".to_string());
         let task = CleanupTask::new(
@@ -1561,7 +1539,7 @@ async fn unnamed_root_keeps_a_relative_uri_recorded_elsewhere() {
         let registry = parent.session.store_registry();
         assert!(!may_be_same_location(
             registry.as_ref(),
-            &parent.table_state.object_store,
+            &parent.table_state.storage,
             parent.initial_storage_options(),
             "../dataset",
             &parent.table_state.base,

@@ -1056,7 +1056,7 @@ async fn materialize_blob_v2_descriptors(
 
     let blobs = execute_blob_entries_with_execution(
         entries,
-        dataset.state.object_store.io_parallelism(),
+        dataset.state.storage.io_parallelism(),
         context.execution.clone(),
     )
     .await?;

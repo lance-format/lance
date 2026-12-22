@@ -17,7 +17,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field};
 use lance_core::datatypes::BLOB_V2_LOGICAL_FIELDS;
 use lance_index::mem_wal::ShardManifest;
-use lance_io::object_store::ObjectStoreRegistry;
+use lance_io::storage::StorageRegistry;
 
 mod nested_btree;
 mod stale_owner;
@@ -149,7 +149,7 @@ struct Fixture {
     _temp: tempfile::TempDir,
     uri: String,
     base: Path,
-    store: Arc<ObjectStore>,
+    store: Arc<Storage>,
     dataset: Dataset,
     config: ShardWriterConfig,
     controls: Arc<FailControls>,
@@ -159,13 +159,10 @@ impl Fixture {
     async fn new(batch: RecordBatch) -> Self {
         let (_, _, uri, temp) = create_local_store().await;
         let (params, controls) = observable_store_params();
-        let (store, base) = ObjectStore::from_uri_and_params(
-            Arc::new(ObjectStoreRegistry::default()),
-            &uri,
-            &params,
-        )
-        .await
-        .unwrap();
+        let (store, base) =
+            Storage::from_uri_and_params(Arc::new(StorageRegistry::default()), &uri, &params)
+                .await
+                .unwrap();
         let schema = batch.schema();
         let dataset = Dataset::write(
             RecordBatchIterator::new([Ok(batch)].into_iter(), schema),

@@ -96,9 +96,7 @@ use lance_io::read_budget::Reservation;
 use lance_io::scheduler::{FileScheduler, IoStats, ScanStats, SchedulerConfig};
 use lance_io::storage::Path;
 use lance_io::utils::CachedFileSize;
-use lance_io::{
-    ReadBatchParams, object_store::ObjectStore, scheduler::ScanScheduler, traits::Reader,
-};
+use lance_io::{ReadBatchParams, scheduler::ScanScheduler, storage::Storage, traits::Reader};
 use lance_linalg::distance::DistanceType;
 use lance_select::{RowAddrMask, RowAddrTreeMap};
 use prost::Message;
@@ -1280,7 +1278,7 @@ pub(crate) trait IvfStateEntry: DeepSizeOf + Send + Sync + 'static {
 
     fn reconstruct<'a>(
         &'a self,
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         file_metadata_cache: &'a LanceCache,
         index_cache: LanceCache,
         frag_reuse_index: Option<ResolvedRemapping>,
@@ -1555,7 +1553,7 @@ impl<Q: Quantization + 'static> IvfStateEntry for IvfIndexState<Q> {
 
     fn reconstruct<'a>(
         &'a self,
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         file_metadata_cache: &'a LanceCache,
         index_cache: LanceCache,
         frag_reuse_index: Option<ResolvedRemapping>,
@@ -1566,7 +1564,7 @@ impl<Q: Quantization + 'static> IvfStateEntry for IvfIndexState<Q> {
                 SubIndexType::Flat => {
                     reconstruct_typed::<FlatIndex, Q>(
                         self,
-                        object_store,
+                        storage,
                         file_metadata_cache,
                         index_cache,
                         frag_reuse_index,
@@ -1577,7 +1575,7 @@ impl<Q: Quantization + 'static> IvfStateEntry for IvfIndexState<Q> {
                 SubIndexType::Hnsw => {
                     reconstruct_typed::<HNSW, Q>(
                         self,
-                        object_store,
+                        storage,
                         file_metadata_cache,
                         index_cache,
                         frag_reuse_index,
@@ -1914,19 +1912,15 @@ impl IvfOpenContext {
 }
 
 /// The key of the auxiliary (storage) file of index `uuid` in `index_dir`
-/// on `object_store`, which IVF_RQ runtime handles, the resident store and
+/// on `storage`, which IVF_RQ runtime handles, the resident store and
 /// the lazy scan's far gather pools, are shared by.
-pub(crate) fn aux_file_key(
-    object_store: &ObjectStore,
-    index_dir: &Path,
-    uuid: &Uuid,
-) -> IndexFileKey {
+pub(crate) fn aux_file_key(storage: &Storage, index_dir: &Path, uuid: &Uuid) -> IndexFileKey {
     let uuid = uuid.to_string();
     let aux_path = index_dir
         .clone()
         .join(uuid.as_str())
         .join(INDEX_AUXILIARY_FILE_NAME);
-    IndexFileKey::new(&uuid, &object_store.store_prefix, aux_path.as_ref())
+    IndexFileKey::new(&uuid, &storage.store_prefix, aux_path.as_ref())
 }
 
 /// Warn, once per process, that `LANCE_RQ_RESIDENT_COLUMNS=on` keeps a
@@ -2388,7 +2382,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn try_new(
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         index_dir: Path,
         uuid: Uuid,
         frag_reuse_index: Option<ResolvedRemapping>,
@@ -2406,8 +2400,8 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             .clone()
             .join(uuid_str.as_str())
             .join(INDEX_AUXILIARY_FILE_NAME);
-        let scheduler_config = SchedulerConfig::max_bandwidth(&object_store);
-        let scheduler = ScanScheduler::new(object_store.clone(), scheduler_config);
+        let scheduler_config = SchedulerConfig::max_bandwidth(&storage);
+        let scheduler = ScanScheduler::new(storage.clone(), scheduler_config);
 
         let cached_size = file_sizes
             .get(INDEX_FILE_NAME)
@@ -2440,7 +2434,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             }
         )?;
         Self::try_new_with_readers(
-            object_store,
+            storage,
             index_dir,
             uuid,
             frag_reuse_index,
@@ -2466,7 +2460,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
     )]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn try_new_with_readers(
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         index_dir: Path,
         uuid: Uuid,
         frag_reuse_index: Option<ResolvedRemapping>,
@@ -2497,9 +2491,8 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
                 *last = now;
             }
         };
-        let io_parallelism = object_store.io_parallelism();
-        let origin_latency =
-            Self::origin_latency_at_open(&object_store, context.origin_latency_hint)?;
+        let io_parallelism = storage.io_parallelism();
+        let origin_latency = Self::origin_latency_at_open(&storage, context.origin_latency_hint)?;
         let request_planner = request_planning::request_planner_at_open(
             io_parallelism,
             context.request_planner.as_ref(),
@@ -2509,12 +2502,12 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             .clone()
             .join(uuid_str.as_str())
             .join(INDEX_AUXILIARY_FILE_NAME);
-        let index_file = aux_file_key(&object_store, &index_dir, &uuid);
+        let index_file = aux_file_key(&storage, &index_dir, &uuid);
         let raw_cache =
-            context.bind_file_cache::<Q>(&index_cache, &object_store.store_prefix, &aux_path);
+            context.bind_file_cache::<Q>(&index_cache, &storage.store_prefix, &aux_path);
         let row_address_cache = WeakLanceCache::from(
             &index_cache
-                .with_key_prefix(&object_store.store_prefix)
+                .with_key_prefix(&storage.store_prefix)
                 .with_key_prefix(aux_path.as_ref()),
         );
         let uri = index_dir
@@ -2723,7 +2716,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
     /// sequentially to Tier 2.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn probe_query_compatibility_from_readers(
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         index_dir: &Path,
         uuid: &Uuid,
         index_file_scheduler: &FileScheduler,
@@ -2733,14 +2726,13 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
     ) -> Result<Option<super::compatibility::VectorQueryCompatibility>> {
         const MAX_CONCURRENT_AUX_META_BYTES: u64 = 16 * 1024 * 1024;
 
-        let io_parallelism = object_store.io_parallelism();
-        let origin_latency =
-            Self::origin_latency_at_open(&object_store, context.origin_latency_hint)?;
+        let io_parallelism = storage.io_parallelism();
+        let origin_latency = Self::origin_latency_at_open(&storage, context.origin_latency_hint)?;
         let _ = request_planning::request_planner_at_open(
             io_parallelism,
             context.request_planner.as_ref(),
         )?;
-        let index_file = aux_file_key(&object_store, index_dir, uuid);
+        let index_file = aux_file_key(&storage, index_dir, uuid);
 
         let index_metadata: IndexMetadata = serde_json::from_str(
             index_reader
@@ -2915,22 +2907,22 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         })
     }
 
-    /// The origin latency class of an index opened on `object_store` by a
+    /// The origin latency class of an index opened on `storage` by a
     /// session that declares `hint`. Only IVF_RQ indexes read (and validate)
     /// `LANCE_RQ_ORIGIN_LATENCY` and take the hint, the setting first (see
     /// [`OriginLatencyClass::resolve_with_hint`]); any other index takes the
     /// class of its store, since no reader policy of theirs depends on it.
     fn origin_latency_at_open(
-        object_store: &ObjectStore,
+        storage: &Storage,
         hint: Option<OriginLatencyClass>,
     ) -> Result<OriginLatencyClass> {
         if Q::quantization_type() != QuantizationType::Rabit {
-            return Ok(OriginLatencyClass::of_store(object_store));
+            return Ok(OriginLatencyClass::of_store(storage));
         }
         Ok(OriginLatencyClass::resolve_with_hint(
             origin_latency_setting()?,
             hint,
-            object_store,
+            storage,
         ))
     }
 
@@ -6069,15 +6061,15 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> PartitionSearchSource 
 
 async fn reconstruct_typed<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
     state: &IvfIndexState<Q>,
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
     file_metadata_cache: &LanceCache,
     index_cache: LanceCache,
     frag_reuse_index: Option<ResolvedRemapping>,
     mut context: IvfOpenContext,
 ) -> Result<Arc<dyn VectorIndex>> {
-    let io_parallelism = object_store.io_parallelism();
+    let io_parallelism = storage.io_parallelism();
     let origin_latency =
-        IVFIndex::<S, Q>::origin_latency_at_open(&object_store, context.origin_latency_hint)?;
+        IVFIndex::<S, Q>::origin_latency_at_open(&storage, context.origin_latency_hint)?;
     let request_planner = request_planning::request_planner_at_open(
         io_parallelism,
         context.request_planner.as_ref(),
@@ -6091,21 +6083,20 @@ async fn reconstruct_typed<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
     parts.pop();
     let dir: Path = parts.into_iter().collect();
     let aux_path = dir.clone().join(INDEX_AUXILIARY_FILE_NAME);
-    let index_file = IndexFileKey::new(&state.uuid, &object_store.store_prefix, aux_path.as_ref());
-    let raw_cache =
-        context.bind_file_cache::<Q>(&index_cache, &object_store.store_prefix, &aux_path);
+    let index_file = IndexFileKey::new(&state.uuid, &storage.store_prefix, aux_path.as_ref());
+    let raw_cache = context.bind_file_cache::<Q>(&index_cache, &storage.store_prefix, &aux_path);
 
     let row_address_cache = WeakLanceCache::from(
         &index_cache
-            .with_key_prefix(&object_store.store_prefix)
+            .with_key_prefix(&storage.store_prefix)
             .with_key_prefix(aux_path.as_ref()),
     );
 
     // Readers carry a scheduler bound to an object store, so they cannot be
     // shared across dataset opens. Reuse only portable file metadata and bind
     // fresh readers to the object store supplied for this reconstruction.
-    let scheduler_config = SchedulerConfig::max_bandwidth(&object_store);
-    let scheduler = ScanScheduler::new(object_store, scheduler_config);
+    let scheduler_config = SchedulerConfig::max_bandwidth(&storage);
+    let scheduler = ScanScheduler::new(storage, scheduler_config);
     let index_reader = open_reader_cached(
         &scheduler,
         &index_path,

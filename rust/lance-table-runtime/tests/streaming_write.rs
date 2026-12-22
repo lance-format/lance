@@ -25,13 +25,12 @@ use lance_derive::async_trait;
 use lance_file::blob_ref_summary::{FieldIdBlobRefSummary, ManagedBlobObject};
 use lance_file::reader::{FileReader, FileReaderOptions};
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
-use lance_io::object_store::providers::shared_memory::SharedMemoryStoreProvider;
-use lance_io::object_store::{
-    CommitHandlerType, ObjectStoreParams, ObjectStoreProvider, ObjectStoreRegistry,
-    StorageOptionsAccessor,
-};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::storage::BackendConfig;
+use lance_io::storage::providers::shared_memory::SharedMemoryStoreProvider;
+use lance_io::storage::{
+    CommitHandlerType, StorageOptionsAccessor, StorageParams, StorageProvider, StorageRegistry,
+};
 use lance_io::stream::{RecordBatchStreamAdapter, SendableRecordBatchStream};
 use lance_io::utils::CachedFileSize;
 use lance_table::feature_flags::FLAG_ZONE_WRITE_SEEDS;
@@ -186,7 +185,7 @@ async fn open_and_append_report_only_unsupported_feature_flags() -> Result<()> {
 }
 
 async fn check_blob_summaries(table: &Table, created: bool) -> Vec<FieldIdBlobRefSummary> {
-    let store = table.object_store(None).await.unwrap();
+    let store = table.storage(None).await.unwrap();
     let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
     let mut names = table
         .schema()
@@ -376,7 +375,7 @@ async fn managed_blob_summary_reordered_update(#[case] batches: usize) -> Result
         writer.write(&[swapped.slice(i, 1)]).await?;
     }
     let (_, mut data_file) = writer.finish().await?;
-    let store = table.object_store(None).await?;
+    let store = table.storage(None).await?;
     let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
     let path = table.data_dir().join(data_file.path.as_str());
     let reader = FileReader::try_open(
@@ -484,7 +483,7 @@ async fn managed_blob_summary_omits_only_overflowing_fields() {
         writer.write(&[batch.slice(start, len)]).await.unwrap();
     }
     let (_, data_file) = writer.finish().await.unwrap();
-    let store = table.object_store(None).await.unwrap();
+    let store = table.storage(None).await.unwrap();
     let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
     let path = table.data_dir().join(data_file.path.as_str());
     let metadata_size = data_file.file_metadata_size_bytes.unwrap().get();
@@ -880,7 +879,7 @@ async fn append_seeds_record_actual_buffer_ids_and_reset_between_fragments() {
         .await
         .unwrap();
     assert_eq!(hook.0.load(Ordering::Relaxed), 1);
-    let store = table.object_store(None).await.unwrap();
+    let store = table.storage(None).await.unwrap();
     let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
     assert_eq!(table.count_fragments(), 3);
     for (fragment, expected) in table.fragments()[1..].iter().zip([3i32, 4]) {
@@ -1201,7 +1200,7 @@ async fn fragment_create_builder_write_resolves_existing_external_blob_bases() {
         mode: WriteMode::Append,
         ..Default::default()
     }
-    .with_base_store_params(base_uri.clone(), ObjectStoreParams::default());
+    .with_base_store_params(base_uri.clone(), StorageParams::default());
     let fragment = FragmentCreateBuilder::new(uri)
         .write_params(&append_params)
         .write(batch_stream(append_batch), None)
@@ -1219,7 +1218,7 @@ async fn fragment_create_builder_write_resolves_existing_external_blob_bases() {
         .await
         .unwrap();
     let reopened = TableBuilder::from_uri(uri)
-        .with_base_store_params(base_uri, ObjectStoreParams::default())
+        .with_base_store_params(base_uri, StorageParams::default())
         .load()
         .await
         .unwrap();
@@ -1253,7 +1252,7 @@ impl TenantProvider {
     async fn base_files(&self, tenant: &str) -> usize {
         let config = self
             .0
-            .new_backend(Self::tenant_url(tenant, "/"), &ObjectStoreParams::default())
+            .new_backend(Self::tenant_url(tenant, "/"), &StorageParams::default())
             .await
             .unwrap();
         let prefix = "cold/base1".into();
@@ -1263,8 +1262,8 @@ impl TenantProvider {
 }
 
 #[async_trait]
-impl ObjectStoreProvider for TenantProvider {
-    async fn new_backend(&self, url: Url, params: &ObjectStoreParams) -> Result<BackendConfig> {
+impl StorageProvider for TenantProvider {
+    async fn new_backend(&self, url: Url, params: &StorageParams) -> Result<BackendConfig> {
         let tenant = Self::tenant(params.storage_options());
         let mut config = self
             .0
@@ -1276,7 +1275,7 @@ impl ObjectStoreProvider for TenantProvider {
         Ok(config)
     }
 
-    fn calculate_object_store_prefix(
+    fn calculate_storage_prefix(
         &self,
         url: &Url,
         options: Option<&HashMap<String, String>>,
@@ -1295,19 +1294,19 @@ impl ObjectStoreProvider for TenantProvider {
 
 fn tenant_session() -> (Arc<TenantProvider>, Arc<TableSession>) {
     let provider = Arc::new(TenantProvider::default());
-    let registry = Arc::new(ObjectStoreRegistry::default());
+    let registry = Arc::new(StorageRegistry::default());
     registry.insert("tenant", provider.clone());
     let session =
         TableSession::with_caches(LanceCache::no_cache(), LanceCache::no_cache(), registry);
     (provider, Arc::new(session))
 }
 
-fn tenant_params(options: &[(&str, &str)]) -> ObjectStoreParams {
+fn tenant_params(options: &[(&str, &str)]) -> StorageParams {
     let options = options
         .iter()
         .map(|(key, value)| (key.to_string(), value.to_string()))
         .collect();
-    ObjectStoreParams {
+    StorageParams {
         storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
             options,
         ))),

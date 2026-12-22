@@ -23,7 +23,7 @@ impl CommitHandler for RegisteredLatest {
     async fn resolve_latest_location(
         &self,
         base: &Path,
-        _store: &ObjectStore,
+        _store: &Storage,
     ) -> Result<ManifestLocation> {
         self.0.clone().ok_or_else(|| {
             Error::dataset_not_found(
@@ -38,7 +38,7 @@ impl CommitHandler for RegisteredLatest {
         _manifest: &mut Manifest,
         _indices: Option<Vec<IndexMetadata>>,
         _base: &Path,
-        _store: &ObjectStore,
+        _store: &Storage,
         _writer: ManifestWriter,
         _scheme: ManifestNamingScheme,
         _transaction: Option<Transaction>,

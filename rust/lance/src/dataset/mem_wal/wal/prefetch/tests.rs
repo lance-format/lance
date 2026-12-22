@@ -21,11 +21,11 @@ mod s3 {
 
     use arrow_array::{ArrayRef, Int32Array, RecordBatch, StringArray};
     use futures::TryStreamExt;
-    use lance_io::object_store::{
-        ObjectStore, ObjectStoreParams, ObjectStoreProvider, ObjectStoreRegistry,
-        StorageOptionsAccessor, providers::aws::AwsStoreProvider,
-    };
     use lance_io::storage::BackendConfig;
+    use lance_io::storage::{
+        Storage, StorageOptionsAccessor, StorageParams, StorageProvider, StorageRegistry,
+        providers::aws::AwsStoreProvider,
+    };
     use lance_io::utils::testing::memory_backend;
     use rstest::rstest;
     use serial_test::serial;
@@ -222,14 +222,14 @@ mod s3 {
             ("download_retry_count".into(), download_retries.to_string()),
             ("lance_aimd_max_retries".into(), "0".into()),
         ]);
-        let params = ObjectStoreParams {
+        let params = StorageParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 options,
             ))),
             ..Default::default()
         };
-        let (store, base) = ObjectStore::from_uri_and_params_for_authorized_read(
-            Arc::new(ObjectStoreRegistry::default()),
+        let (store, base) = Storage::from_uri_and_params_for_authorized_read(
+            Arc::new(StorageRegistry::default()),
             "s3://wal-prefetch-test/table",
             &params,
         )
@@ -274,13 +274,13 @@ mod s3 {
     struct MemoryS3Provider(Option<String>);
 
     #[lance_derive::async_trait]
-    impl ObjectStoreProvider for MemoryS3Provider {
-        async fn new_backend(&self, location: Url, _: &ObjectStoreParams) -> Result<BackendConfig> {
+    impl StorageProvider for MemoryS3Provider {
+        async fn new_backend(&self, location: Url, _: &StorageParams) -> Result<BackendConfig> {
             let memory = memory_backend();
             if let Some(endpoint) = &self.0 {
                 // Build a real native S3 BackendConfig and replace the backend.
                 // Registry instrumentation must not restore the native proof.
-                let native_params = ObjectStoreParams {
+                let native_params = StorageParams {
                     storage_options_accessor: Some(Arc::new(
                         StorageOptionsAccessor::with_static_options(HashMap::from([
                             ("aws_region".to_string(), "us-east-1".to_string()),
@@ -562,17 +562,17 @@ mod s3 {
         } else {
             None
         };
-        let registry = Arc::new(ObjectStoreRegistry::default());
+        let registry = Arc::new(StorageRegistry::default());
         registry.insert(
             "s3",
             Arc::new(MemoryS3Provider(
                 native.as_ref().map(|wal| wal.server.uri()),
             )),
         );
-        let (store, base) = ObjectStore::from_uri_and_params_for_authorized_read(
+        let (store, base) = Storage::from_uri_and_params_for_authorized_read(
             registry,
             "s3://wal-prefetch-test/table",
-            &ObjectStoreParams::default(),
+            &StorageParams::default(),
         )
         .await
         .unwrap();
@@ -673,7 +673,7 @@ mod s3 {
 
         let listed: Vec<_> = wal
             .tailer
-            .object_store
+            .storage
             .try_read_dir_all_with_first_page_limit(dir.clone(), NonZeroUsize::MIN)
             .unwrap()
             .map_ok(|meta| meta.location)

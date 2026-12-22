@@ -16570,14 +16570,14 @@ def test_shallow_clone_cross_store_returns_readable_dataset():
     source data to a handle that kept the source bindings.
     """
     from lance.lance import (
-        _ObjectStoreProvider,
-        _ObjectStoreRegistry,
         _Session,
+        _StorageProvider,
+        _StorageRegistry,
     )
 
-    registry = _ObjectStoreRegistry()
+    registry = _StorageRegistry()
     for scheme in ["test-clone-src", "test-clone-dst", "test-clone-chain"]:
-        registry.register_provider(scheme, _ObjectStoreProvider.memory())
+        registry.register_provider(scheme, _StorageProvider.memory())
     session = _Session(store_registry=registry)
 
     source_uri = "test-clone-src://bucket/source.lance"

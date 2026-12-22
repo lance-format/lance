@@ -241,7 +241,7 @@ async fn load_counted_v2_index_with_counter(
 ) -> (Arc<InvertedIndex>, Arc<PostingMetadataCounter>, TempObjDir) {
     let tmpdir = TempObjDir::default();
     let inner_store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -342,7 +342,7 @@ async fn load_counted_v3_index(
 ) -> (Arc<InvertedIndex>, Arc<PostingMetadataCounter>, TempObjDir) {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -1375,7 +1375,7 @@ async fn load_v2_index_with_grouped_postings(
 ) -> (Arc<InvertedIndex>, Arc<LanceCache>) {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -1558,7 +1558,7 @@ async fn test_packed_group_multi_block_charges_warmed_keyed_bounds_independently
 
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -1879,7 +1879,7 @@ async fn test_scan_term_statistics_read_only_target_lengths(#[case] num_tokens: 
 async fn test_scan_corpus_statistics_stream_partition_union(#[case] is_empty: bool) {
     let directory = TempObjDir::default();
     let store = LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         directory.clone(),
         Arc::new(LanceCache::no_cache()),
     );
@@ -2024,7 +2024,7 @@ impl MetricsCollector for IoMetricsCollector {
 async fn test_posting_list_reader_concurrent_queries_and_prewarm_isolate_io_stats() {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -2254,9 +2254,9 @@ async fn test_bm25_and_tokens_contains_attribute_cold_document_and_posting_io() 
     use crate::scalar::{ScalarIndex, TokenQuery};
 
     let tempdir = lance_core::utils::tempfile::TempDir::default();
-    let (object_store, base_path) = ObjectStore::from_uri(&tempdir.path_str()).await.unwrap();
+    let (storage, base_path) = Storage::from_uri(&tempdir.path_str()).await.unwrap();
     let store = Arc::new(LanceIndexStore::new(
-        object_store.clone(),
+        storage.clone(),
         base_path,
         Arc::new(LanceCache::no_cache()),
     ));
@@ -2334,7 +2334,7 @@ async fn test_bm25_and_tokens_contains_attribute_cold_document_and_posting_io() 
     );
 
     let sched_before_addrs = store.scheduler_stats();
-    let _ = object_store.io_stats_incremental();
+    let _ = storage.io_stats_incremental();
     let rec_cold_addrs = Arc::new(LifecycleRecorder::default());
     let metrics_cold_addrs = Arc::new(IoMetricsCollector::with_recorder(rec_cold_addrs.clone()));
     let (doc_ids, _) = addr_index
@@ -2350,7 +2350,7 @@ async fn test_bm25_and_tokens_contains_attribute_cold_document_and_posting_io() 
         .unwrap();
     let sched_after_addrs = store.scheduler_stats();
     let sched_delta_addrs = sched_after_addrs.bytes_read - sched_before_addrs.bytes_read;
-    let store_delta_addrs = object_store.io_stats_incremental();
+    let store_delta_addrs = storage.io_stats_incremental();
     assert_eq!(doc_ids.len(), 16);
     assert!(
         sched_delta_addrs > 0,

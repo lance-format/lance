@@ -16,9 +16,9 @@ use lance_index::{
         inverted::{InvertedIndex, InvertedIndexPlugin},
     },
 };
-use lance_io::object_store::ObjectStoreParams;
 use lance_io::storage::BackendConfig;
-use lance_io::utils::testing::{DelayedBackend, TestObjectStoreProvider, memory_backend};
+use lance_io::storage::StorageParams;
+use lance_io::utils::testing::{DelayedBackend, TestStorageProvider, memory_backend};
 use std::time::Duration;
 
 use crate::io::exec::fts::{FTS_DOC_LOCATION, MatchQueryExec};
@@ -37,9 +37,9 @@ async fn fixture_with_columns(
     let uri = "s3://example-bucket/remote-covering-test";
     let backing = Arc::new(DelayedBackend::new(memory_backend(), Default::default()));
     let registry =
-        TestObjectStoreProvider(BackendConfig::new(backing.clone(), "s3").with_block_size(64))
+        TestStorageProvider(BackendConfig::new(backing.clone(), "s3").with_block_size(64))
             .registry();
-    let store = ObjectStoreParams {
+    let store = StorageParams {
         block_size: Some(64),
         ..Default::default()
     };

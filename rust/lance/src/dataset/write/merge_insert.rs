@@ -662,7 +662,7 @@ async fn resolve_target_bases(
     validate_and_resolve_target_bases_with_primary(
         &mut write_params,
         Some(&dataset.manifest.base_paths),
-        &dataset.table_state.object_store,
+        &dataset.table_state.storage,
         &dataset.table_state.base,
         dataset.uri(),
     )

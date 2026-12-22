@@ -125,7 +125,7 @@ pub(super) async fn validate_folded_deletions(
                     .extract_path(dataset.state.session.store_registry())?,
             };
             let directory = base.join(FRAG_REUSE_DIR).join(reference.map_id.as_str());
-            let store = dataset.object_store(reference.base_id).await?;
+            let store = dataset.storage(reference.base_id).await?;
             let metadata_cache = dataset.state.metadata_cache.file_metadata_cache(&directory);
             Arc::new(StablePartitionMapping::try_from_file(
                 store,

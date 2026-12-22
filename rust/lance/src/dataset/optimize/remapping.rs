@@ -2057,7 +2057,7 @@ mod tests {
         use lance_index::IndexType;
         use lance_index::optimize::OptimizeOptions;
         use lance_index::scalar::ScalarIndexParams;
-        use lance_io::object_store::ObjectStoreParams;
+        use lance_io::storage::StorageParams;
         use lance_table::transaction::RewriteGroup;
 
         /// `i` indexed by `i_idx` over every fragment; `w`, an unindexed copy
@@ -2300,7 +2300,7 @@ mod tests {
 
         async fn stored_index(dataset: &Dataset, name: &str) -> IndexMetadata {
             read_manifest_indexes(
-                &dataset.table_state.object_store,
+                &dataset.table_state.storage,
                 &dataset.table_state.manifest_location,
                 &dataset.manifest,
             )
@@ -2471,7 +2471,7 @@ mod tests {
             // history away.
             cleanup_frag_reuse_index(&mut dataset).await.unwrap();
             let remaining = read_manifest_indexes(
-                &dataset.table_state.object_store,
+                &dataset.table_state.storage,
                 &dataset.table_state.manifest_location,
                 &dataset.manifest,
             )
@@ -2825,7 +2825,7 @@ mod tests {
             // are: the withdrawn sources' addresses are gone from them, the
             // compaction's rows were translated.
             let entries = read_manifest_indexes(
-                &dataset.table_state.object_store,
+                &dataset.table_state.storage,
                 &dataset.table_state.manifest_location,
                 &dataset.manifest,
             )
@@ -2895,7 +2895,7 @@ mod tests {
                 .unwrap();
             assert_eq!(dataset.manifest.version, version, "nothing committed");
             let stored = read_manifest_indexes(
-                &dataset.table_state.object_store,
+                &dataset.table_state.storage,
                 &dataset.table_state.manifest_location,
                 &dataset.manifest,
             )
@@ -3213,7 +3213,7 @@ mod tests {
             // The remapped segment claims only the destination it still
             // serves; the ceded one belongs to the sibling.
             let remapped: Vec<IndexMetadata> = read_manifest_indexes(
-                &dataset.table_state.object_store,
+                &dataset.table_state.storage,
                 &dataset.table_state.manifest_location,
                 &dataset.manifest,
             )
@@ -3235,7 +3235,7 @@ mod tests {
                 .await
                 .unwrap();
             let segments = read_manifest_indexes(
-                &dataset.table_state.object_store,
+                &dataset.table_state.storage,
                 &dataset.table_state.manifest_location,
                 &dataset.manifest,
             )
@@ -3651,7 +3651,7 @@ mod tests {
             dataset: &Dataset,
         ) -> Vec<lance_table::format::pb::fragment_reuse_index_details::Version> {
             let Some(entry) = read_manifest_indexes(
-                &dataset.table_state.object_store,
+                &dataset.table_state.storage,
                 &dataset.table_state.manifest_location,
                 &dataset.manifest,
             )
@@ -3693,7 +3693,7 @@ mod tests {
         /// Every stored segment of `name`, in manifest order.
         async fn segments_named(dataset: &Dataset, name: &str) -> Vec<IndexMetadata> {
             read_manifest_indexes(
-                &dataset.table_state.object_store,
+                &dataset.table_state.storage,
                 &dataset.table_state.manifest_location,
                 &dataset.manifest,
             )
@@ -4911,7 +4911,7 @@ mod tests {
             let routed = format!("file-object-store://{prefix}{slashed}");
             let mut faulted = DatasetBuilder::from_uri(&routed)
                 .with_read_params(ReadParams {
-                    store_options: Some(ObjectStoreParams {
+                    store_params: Some(StorageParams {
                         backend_wrappers: vec![failing],
                         ..Default::default()
                     }),

@@ -4,8 +4,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use lance_io::object_store::{ObjectStore, is_local_storage_uri};
 use lance_io::storage::Path;
+use lance_io::storage::{Storage, is_local_storage_uri};
 use lance_table::format::Manifest;
 use lance_table::io::commit::InitialHistoryLock;
 use roaring::RoaringBitmap;
@@ -16,7 +16,7 @@ use crate::{Dataset, Result};
 
 pub async fn copy_blob_columns(
     source: Arc<Dataset>,
-    store: Arc<ObjectStore>,
+    store: Arc<Storage>,
     base: Path,
     uri: &str,
     manifest: &mut Manifest,
@@ -42,7 +42,7 @@ pub async fn copy_blob_columns(
     let base_ids: HashSet<Option<u32>> = requirements.keys().map(|(id, _)| *id).collect();
     let mut copy_parallelism = usize::MAX;
     for id in base_ids {
-        let source_store = source_table.object_store(id).await?;
+        let source_store = source_table.storage(id).await?;
         copy_parallelism = copy_parallelism.min(
             crate::dataset::deep_clone_copy_parallelism_for_stores(&source_store, &store)?,
         );

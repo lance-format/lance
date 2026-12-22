@@ -239,8 +239,8 @@ impl MemTableFlusher {
         }
         self.manifest_store.check_fenced(epoch).await?;
         let scheduler = ScanScheduler::new(
-            self.object_store.clone(),
-            SchedulerConfig::max_bandwidth(&self.object_store),
+            self.storage.clone(),
+            SchedulerConfig::max_bandwidth(&self.storage),
         );
         let file = scheduler
             .open_file(&destination, &CachedFileSize::unknown())
@@ -336,7 +336,7 @@ impl MemTableFlusher {
         visible_schema: SchemaRef,
     ) -> impl Stream<Item = Result<RecordBatch>> + use<> {
         let tailer = Arc::new(WalTailer::new(
-            self.object_store.clone(),
+            self.storage.clone(),
             self.base_path.clone(),
             &self.dir_id,
             self.shard_id,

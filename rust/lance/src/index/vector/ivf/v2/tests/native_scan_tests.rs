@@ -1822,7 +1822,7 @@ async fn portable_state_survives_remapping(#[case] tagged: bool, #[case] seriali
         .find(|meta| meta.uuid == uuid)
         .unwrap()
         .clone();
-    let store = dataset.object_store_for_index(&index_meta).await.unwrap();
+    let store = dataset.storage_for_index(&index_meta).await.unwrap();
     let index_dir = dataset
         .indice_files_dir(&index_meta)
         .unwrap()

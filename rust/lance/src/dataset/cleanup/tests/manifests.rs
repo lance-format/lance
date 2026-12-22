@@ -73,11 +73,7 @@ async fn vanished_blob_representative(#[values(true, false)] retained: bool) -> 
         retained,
         None,
     )?;
-    dataset
-        .table_state
-        .object_store
-        .delete(&location.path)
-        .await?;
+    dataset.table_state.storage.delete(&location.path).await?;
     let result = task.scan_column_plan(&Mutex::new(state)).await;
     if retained {
         assert!(result.unwrap_err().is_not_found());
@@ -119,14 +115,14 @@ async fn failed_parent_preflight_preserves_child_records_and_empty_directories()
     let mut locations =
         state
             .commit_handler
-            .list_manifest_locations(&state.base, &state.object_store, false);
+            .list_manifest_locations(&state.base, &state.storage, false);
     while let Some(loc) = locations.try_next().await? {
         store
             .put_if_not_exists(
                 state.base.as_ref(),
                 loc.version,
                 loc.path.as_ref(),
-                state.object_store.size(&loc.path).await?,
+                state.storage.size(&loc.path).await?,
                 None,
             )
             .await?;
@@ -170,7 +166,7 @@ async fn cleanup_ignores_old_manifest_removed_after_listing() {
         .commit_handler
         .list_manifest_locations(
             &dataset.table_state.base,
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             false,
         )
         .try_filter(|location| future::ready(location.version == 1))
@@ -180,7 +176,7 @@ async fn cleanup_ignores_old_manifest_removed_after_listing() {
         .unwrap();
     dataset
         .table_state
-        .object_store
+        .storage
         .delete(&old_manifest.path)
         .await
         .unwrap();
@@ -250,13 +246,10 @@ async fn large_manifests_record_every_reference() {
             .unwrap();
     }
     let location = &dataset.table_state.manifest_location;
-    let encoded = read_encoded_manifest(
-        &dataset.table_state.object_store,
-        &location.path,
-        location.size,
-    )
-    .await
-    .unwrap();
+    let encoded =
+        read_encoded_manifest(&dataset.table_state.storage, &location.path, location.size)
+            .await
+            .unwrap();
     assert!(encoded.message_len() >= MIN_MANIFEST_BYTES_ON_CPU);
     assert!(dataset.manifest.fragments.len() >= MIN_FRAGMENTS_ON_CPU);
 
@@ -293,11 +286,11 @@ async fn large_manifests_record_every_reference() {
 #[case::wrapped(true)]
 #[tokio::test]
 async fn expired_manifest_size_tolerates_a_vanished_manifest(#[case] is_wrapped: bool) {
-    let wrapper = Arc::new(MockObjectStore::new());
-    let (store, _) = ObjectStore::from_uri_and_params(
-        Arc::new(ObjectStoreRegistry::default()),
+    let wrapper = Arc::new(MockStorage::new());
+    let (store, _) = Storage::from_uri_and_params(
+        Arc::new(StorageRegistry::default()),
         "memory://",
-        &ObjectStoreParams {
+        &StorageParams {
             backend_wrappers: vec![wrapper.clone()],
             ..Default::default()
         },
@@ -519,19 +512,19 @@ async fn test_cleanup_forgets_removed_versions_in_the_external_store() {
         Path::parse(format!("{}-{}", canonical_current_manifest, Uuid::new_v4())).unwrap();
     dataset
         .table_state
-        .object_store
+        .storage
         .copy(&canonical_current_manifest, &current_manifest)
         .await
         .unwrap();
     dataset
         .table_state
-        .object_store
+        .storage
         .delete(&canonical_current_manifest)
         .await
         .unwrap();
     let current_manifest_size = dataset
         .table_state
-        .object_store
+        .storage
         .size(&current_manifest)
         .await
         .unwrap();
@@ -554,7 +547,7 @@ async fn test_cleanup_forgets_removed_versions_in_the_external_store() {
         .join(format!("999.manifest-{}", Uuid::new_v4()));
     dataset
         .table_state
-        .object_store
+        .storage
         .put(&orphan_manifest, b"orphan")
         .await
         .unwrap();
@@ -562,7 +555,7 @@ async fn test_cleanup_forgets_removed_versions_in_the_external_store() {
     // Version 1's object is already gone, as after a cleanup that stopped
     // before retiring records.
     let v1 = Path::parse(store.get("", 1).await.unwrap()).unwrap();
-    dataset.table_state.object_store.delete(&v1).await.unwrap();
+    dataset.table_state.storage.delete(&v1).await.unwrap();
 
     cleanup_old_versions(
         &dataset,
@@ -577,7 +570,7 @@ async fn test_cleanup_forgets_removed_versions_in_the_external_store() {
     assert!(
         dataset
             .table_state
-            .object_store
+            .storage
             .exists(&current_manifest)
             .await
             .unwrap()
@@ -585,7 +578,7 @@ async fn test_cleanup_forgets_removed_versions_in_the_external_store() {
     assert!(
         !dataset
             .table_state
-            .object_store
+            .storage
             .exists(&orphan_manifest)
             .await
             .unwrap()
@@ -611,8 +604,8 @@ async fn test_a_manifest_that_fails_to_delete_keeps_its_record() {
     let handler: Arc<dyn CommitHandler> = Arc::new(ExternalManifestCommitHandler {
         external_manifest_store: store.clone(),
     });
-    let mock_store = Arc::new(MockObjectStore::new());
-    let os_params = ObjectStoreParams {
+    let mock_store = Arc::new(MockStorage::new());
+    let os_params = StorageParams {
         backend_wrappers: vec![mock_store.clone()],
         ..Default::default()
     };

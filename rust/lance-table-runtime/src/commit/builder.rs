@@ -8,8 +8,8 @@ use std::time::Duration;
 use lance_core::utils::tracing::{DATASET_COMMITTED_EVENT, TRACE_DATASET_EVENTS};
 use lance_core::{Error, Result};
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
-use lance_io::object_store::{ObjectStore, ObjectStoreParams};
 use lance_io::storage::Path;
+use lance_io::storage::{Storage, StorageParams};
 use lance_select::RowAddrTreeMap;
 use lance_table::format::{
     ClusteringDefinition, DataStorageFormat, ManifestBuildConfig, is_detached_version,
@@ -149,10 +149,10 @@ pub struct CommitBuilder<'a> {
     manifest_config: ManifestBuildConfig,
     commit_handler: Option<Arc<dyn CommitHandler>>,
     initial_insert_mode: Option<WriteMode>,
-    store_params: Option<ObjectStoreParams>,
-    base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
-    object_store: Option<Arc<ObjectStore>>,
-    source_store: Option<Arc<ObjectStore>>,
+    store_params: Option<StorageParams>,
+    base_store_params: Option<Arc<HashMap<String, StorageParams>>>,
+    storage: Option<Arc<Storage>>,
+    source_store: Option<Arc<Storage>>,
     session: Option<Arc<TableSession>>,
     detached: bool,
     commit_config: CommitConfig,
@@ -192,7 +192,7 @@ impl<'a> CommitBuilder<'a> {
             initial_insert_mode: None,
             store_params: None,
             base_store_params: None,
-            object_store: None,
+            storage: None,
             source_store: None,
             session: None,
             detached: false,
@@ -292,8 +292,8 @@ impl<'a> CommitBuilder<'a> {
     }
 
     /// Pass an object store to use.
-    pub fn with_object_store(mut self, object_store: Arc<ObjectStore>) -> Self {
-        self.object_store = Some(object_store);
+    pub fn with_storage(mut self, storage: Arc<Storage>) -> Self {
+        self.storage = Some(storage);
         self
     }
 
@@ -306,7 +306,7 @@ impl<'a> CommitBuilder<'a> {
     /// store, the source URI is opened with its own provider defaults. Supply
     /// the source store whenever it needs custom configuration, even when both
     /// URIs share an authority.
-    pub fn with_source_store(mut self, source_store: Arc<ObjectStore>) -> Self {
+    pub fn with_source_store(mut self, source_store: Arc<Storage>) -> Self {
         self.source_store = Some(source_store);
         self
     }
@@ -362,7 +362,7 @@ impl<'a> CommitBuilder<'a> {
     /// Pass store parameters to use for the dataset.
     ///
     /// If an object store is passed, these parameters will be ignored.
-    pub fn with_store_params(mut self, store_params: ObjectStoreParams) -> Self {
+    pub fn with_store_params(mut self, store_params: StorageParams) -> Self {
         self.store_params = Some(store_params);
         self
     }
@@ -371,7 +371,7 @@ impl<'a> CommitBuilder<'a> {
     /// and retain them on the committed handle.
     pub fn with_base_store_params(
         mut self,
-        base_store_params: Option<HashMap<String, ObjectStoreParams>>,
+        base_store_params: Option<HashMap<String, StorageParams>>,
     ) -> Self {
         self.base_store_params = base_store_params
             .filter(|params| !params.is_empty())
@@ -718,7 +718,7 @@ impl<'a> CommitBuilder<'a> {
             table.state.clear_loaded_index_metadata();
             table
                 .refs
-                .rebind(table.state.object_store.clone(), handler.clone());
+                .rebind(table.state.storage.clone(), handler.clone());
         }
         Ok(table)
     }
@@ -873,13 +873,13 @@ impl<'a> CommitBuilder<'a> {
         }
     }
 
-    async fn resolve_early_cleanup_target(&self) -> Option<(Arc<ObjectStore>, Path)> {
+    async fn resolve_early_cleanup_target(&self) -> Option<(Arc<Storage>, Path)> {
         if let Some(table) = self.dest.table() {
-            return Some((table.state.object_store.clone(), table.state.base.clone()));
+            return Some((table.state.storage.clone(), table.state.base.clone()));
         }
-        if let (CommitDestination::Uri(uri), Some(store)) = (&self.dest, &self.object_store) {
+        if let (CommitDestination::Uri(uri), Some(store)) = (&self.dest, &self.storage) {
             let session = self.session.clone().unwrap_or_default();
-            if let Ok(base) = ObjectStore::extract_path_from_uri(session.store_registry(), uri) {
+            if let Ok(base) = Storage::extract_path_from_uri(session.store_registry(), uri) {
                 return Some((store.clone(), base));
             }
         }
@@ -907,7 +907,7 @@ impl<'a> CommitBuilder<'a> {
             None
         };
         let pending_for_cleanup = self.pending_data_uploads.clone();
-        let mut resolved_target: Option<(Arc<ObjectStore>, Path)> = None;
+        let mut resolved_target: Option<(Arc<Storage>, Path)> = None;
         let result = self
             .execute_attempt(
                 transaction,
@@ -936,7 +936,7 @@ impl<'a> CommitBuilder<'a> {
         lifecycle: Option<&dyn CommitLifecycleHook>,
         publication: &mut ManifestPublication,
         source_table: Option<&Table>,
-        resolved_target: &mut Option<(Arc<ObjectStore>, Path)>,
+        resolved_target: &mut Option<(Arc<Storage>, Path)>,
     ) -> Result<Table> {
         if matches!(transaction.operation, Operation::CompositeOperation(_))
             && !self.allow_composite_operations
@@ -1028,16 +1028,16 @@ impl<'a> CommitBuilder<'a> {
         // Store used to read the source manifest for a clone (see with_source_store).
         let source_store = self.source_store.clone();
 
-        let (object_store, base_path, commit_handler) = match &self.dest {
+        let (storage, base_path, commit_handler) = match &self.dest {
             CommitDestination::Table(dataset) => (
-                dataset.state.object_store.clone(),
+                dataset.state.storage.clone(),
                 dataset.state.base.clone(),
                 dataset
                     .state
                     .resolve_commit_handler(self.commit_handler.as_ref())?,
             ),
             CommitDestination::Uri(uri) => {
-                let commit_handler = match (&self.object_store, &self.commit_handler) {
+                let commit_handler = match (&self.storage, &self.commit_handler) {
                     // Insert supplies a store and its already resolved handler.
                     (Some(_), Some(handler)) => Some(handler.clone()),
                     (_, handler) => {
@@ -1057,13 +1057,13 @@ impl<'a> CommitBuilder<'a> {
                         }
                     }
                 };
-                let (object_store, base_path) = if let Some(passed_store) = self.object_store {
+                let (storage, base_path) = if let Some(passed_store) = self.storage {
                     (
                         passed_store,
-                        ObjectStore::extract_path_from_uri(session.store_registry(), uri)?,
+                        Storage::extract_path_from_uri(session.store_registry(), uri)?,
                     )
                 } else {
-                    ObjectStore::from_uri_and_params(
+                    Storage::from_uri_and_params(
                         session.store_registry(),
                         uri,
                         &self.store_params.clone().unwrap_or_default(),
@@ -1073,14 +1073,13 @@ impl<'a> CommitBuilder<'a> {
                 let commit_handler = match commit_handler {
                     Some(handler) => handler,
                     None => {
-                        commit_handler_from_url_and_store(uri, &self.store_params, &object_store)
-                            .await?
+                        commit_handler_from_url_and_store(uri, &self.store_params, &storage).await?
                     }
                 };
-                (object_store, base_path, commit_handler)
+                (storage, base_path, commit_handler)
             }
         };
-        *resolved_target = Some((object_store.clone(), base_path.clone()));
+        *resolved_target = Some((storage.clone(), base_path.clone()));
 
         // Validation must see the same per-base bindings as the returned table.
         if let CommitDestination::Table(dataset) = &mut self.dest
@@ -1089,7 +1088,7 @@ impl<'a> CommitBuilder<'a> {
             let state = &mut Arc::make_mut(dataset).state;
             let params = state.base_store_params.get_or_insert_with(Default::default);
             Arc::make_mut(params).extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
-            state.clear_base_object_stores();
+            state.clear_base_stores();
         }
         let dest = match &self.dest {
             CommitDestination::Table(dataset) => {
@@ -1231,7 +1230,7 @@ impl<'a> CommitBuilder<'a> {
                 options.publication = Some(publication);
                 commit_detached_transaction(
                     dataset,
-                    object_store.as_ref(),
+                    storage.as_ref(),
                     commit_handler.as_ref(),
                     &transaction,
                     options,
@@ -1257,7 +1256,7 @@ impl<'a> CommitBuilder<'a> {
                 }
                 commit_transaction(
                     dataset,
-                    object_store.as_ref(),
+                    storage.as_ref(),
                     commit_handler.as_ref(),
                     &transaction,
                     options,
@@ -1275,7 +1274,7 @@ impl<'a> CommitBuilder<'a> {
                 pending.wait_all().await?;
             }
             commit_new_dataset_with_publication(
-                object_store.as_ref(),
+                storage.as_ref(),
                 source_store.as_deref(),
                 &commit_handler,
                 &base_path,
@@ -1317,7 +1316,7 @@ impl<'a> CommitBuilder<'a> {
             }
             CommitDestination::Uri(uri) => {
                 let refs = Refs::new(
-                    object_store.clone(),
+                    storage.clone(),
                     commit_handler.clone(),
                     BranchLocation {
                         path: base_path.clone(),
@@ -1336,7 +1335,7 @@ impl<'a> CommitBuilder<'a> {
                     )
                 };
                 let table_state = TableState::new(
-                    object_store,
+                    storage,
                     base_path,
                     uri.to_string(),
                     &manifest,
@@ -1546,18 +1545,18 @@ where
 pub async fn resolve_commit_handler(
     uri: &str,
     commit_handler: Option<Arc<dyn CommitHandler>>,
-    store_options: &Option<ObjectStoreParams>,
+    store_params: &Option<StorageParams>,
 ) -> Result<Arc<dyn CommitHandler>> {
-    match validate_commit_handler_override(uri, commit_handler, store_options)? {
+    match validate_commit_handler_override(uri, commit_handler, store_params)? {
         Some(handler) => Ok(handler),
-        None => commit_handler_from_url(uri, store_options).await,
+        None => commit_handler_from_url(uri, store_params).await,
     }
 }
 
 pub fn validate_commit_handler_override(
     uri: &str,
     commit_handler: Option<Arc<dyn CommitHandler>>,
-    _store_options: &Option<ObjectStoreParams>,
+    _store_params: &Option<StorageParams>,
 ) -> Result<Option<Arc<dyn CommitHandler>>> {
     match commit_handler {
         None => Ok(None),

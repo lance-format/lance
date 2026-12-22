@@ -883,7 +883,7 @@ impl OrderedCoverageVerifier {
                 });
             }
         }
-        let io_parallelism = current.table_state.object_store.io_parallelism();
+        let io_parallelism = current.table_state.storage.io_parallelism();
         let loaded: Vec<_> = stream::iter(loads)
             .buffer_unordered(io_parallelism)
             .try_collect()

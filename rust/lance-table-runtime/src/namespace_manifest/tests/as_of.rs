@@ -218,7 +218,7 @@ async fn managed_as_of(
     let root = table.branch_location();
     let target = root.find_branch(branch).unwrap();
     let mut state = table.state;
-    let store = &state.object_store;
+    let store = &state.storage;
     store.delete(&state.manifest_location.path).await.unwrap();
     state.uri = target.uri;
     state.base = target.path;

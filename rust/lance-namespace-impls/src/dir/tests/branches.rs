@@ -304,7 +304,7 @@ async fn test_describe_table_snapshot_selectors_discovered_branch() {
     // be present when an open observes that the branch has disappeared.
     let (store, base, _) = ns
         .configured_builder(main.uri())
-        .build_object_store()
+        .build_storage()
         .await
         .unwrap();
     store
@@ -353,7 +353,7 @@ async fn test_describe_table_snapshot_selectors_in_tree_named_directory() {
         .unwrap();
     let (store, _, _) = ns
         .configured_builder(table.uri())
-        .build_object_store()
+        .build_storage()
         .await
         .unwrap();
     store
@@ -614,11 +614,11 @@ struct OpendalMemoryProvider(lance_io::storage::BackendConfig);
 
 #[cfg(feature = "dir-aws")]
 #[lance_derive::async_trait]
-impl lance_io::object_store::ObjectStoreProvider for OpendalMemoryProvider {
+impl lance_io::storage::StorageProvider for OpendalMemoryProvider {
     async fn new_backend(
         &self,
         _base_path: url::Url,
-        _params: &ObjectStoreParams,
+        _params: &StorageParams,
     ) -> lance_core::Result<lance_io::storage::BackendConfig> {
         Ok(self.0.clone())
     }
@@ -626,11 +626,11 @@ impl lance_io::object_store::ObjectStoreProvider for OpendalMemoryProvider {
 
 #[cfg(feature = "dir-aws")]
 async fn opendal_memory_namespace() -> DirectoryNamespace {
-    let registry = Arc::new(ObjectStoreRegistry::default());
+    let registry = Arc::new(StorageRegistry::default());
     registry.insert(
         "memory",
         Arc::new(OpendalMemoryProvider(
-            lance_io::object_store::ObjectStore::opendal_memory_backend_for_test(),
+            lance_io::storage::Storage::opendal_memory_backend_for_test(),
         )),
     );
     DirectoryNamespaceBuilder::new("memory:///catalog")
@@ -658,10 +658,10 @@ async fn opendal_resumes_after_native_branch_key() -> Result<()> {
     let dataset = namespace.configured_builder(&uri).load().await?;
     let _ = dataset.reserve_branch("z", 1).await?;
     // A flat key written by a native store includes a literal escaped slash.
-    let base = namespace.object_store_path_from_uri(&uri)?;
+    let base = namespace.storage_path_from_uri(&uri)?;
     let path = lance::dataset::refs::base_branches_contents_path(&base).join("a%2Fb.json");
     namespace
-        .object_store
+        .storage
         .put(
             &path,
             br#"{"parentVersion":2,"createAt":1,"manifestSize":12}"#,
@@ -689,9 +689,9 @@ async fn opendal_resumes_after_native_branch_key() -> Result<()> {
 async fn opendal_version_lookup_preserves_reopenable_path() {
     let namespace = opendal_memory_namespace().await;
     let uri = "memory:///catalog/hash%2523";
-    let table = namespace.object_store_path_from_uri(uri).unwrap();
+    let table = namespace.storage_path_from_uri(uri).unwrap();
     let path = ManifestNamingScheme::V2.manifest_path(&table, 1);
-    namespace.object_store.put(&path, b"first").await.unwrap();
+    namespace.storage.put(&path, b"first").await.unwrap();
 
     let listed = namespace
         .list_table_versions_from_storage(uri, false, None)
@@ -706,11 +706,7 @@ async fn opendal_version_lookup_preserves_reopenable_path() {
     assert_eq!(listed[0].manifest_path, record.manifest_path);
     assert_eq!(record.manifest_path, path.as_ref());
     let reopened = lance_io::storage::Path::parse(&record.manifest_path).unwrap();
-    let bytes = namespace
-        .object_store
-        .read_one_all(&reopened)
-        .await
-        .unwrap();
+    let bytes = namespace.storage.read_one_all(&reopened).await.unwrap();
     assert_eq!(bytes.as_ref(), b"first");
 }
 
@@ -742,7 +738,7 @@ async fn check_create_table_version_on_branch(namespace: &DirectoryNamespace, br
 
     // Stage a manifest by copying one of the branch's existing manifests.
     let versions_dir = branch_ds.versions_dir();
-    let store = branch_ds.object_store(None).await.unwrap();
+    let store = branch_ds.storage(None).await.unwrap();
     let existing = store
         .list_objects(Some(&versions_dir))
         .try_collect::<Vec<_>>()
@@ -866,7 +862,7 @@ async fn test_external_manifest_store_resolves_branch_from_base_path() {
     // Commit (put) with the branch base: the new version must land on the
     // branch chain. Stage a manifest by copying an existing branch manifest.
     let versions_dir = branch_ds.versions_dir();
-    let obj = branch_ds.object_store(None).await.unwrap();
+    let obj = branch_ds.storage(None).await.unwrap();
     let existing = obj
         .list(Some(versions_dir.clone()))
         .try_collect::<Vec<_>>()
@@ -1101,7 +1097,7 @@ async fn test_branch_ops_reject_zombie_branch() {
     create_scalar_table(&namespace, "users").await;
 
     let dataset = open_dataset(&namespace, "users").await;
-    let store = dataset.object_store(None).await.unwrap();
+    let store = dataset.storage(None).await.unwrap();
     let manifest = store
         .list_objects(Some(&dataset.versions_dir()))
         .try_collect::<Vec<_>>()
@@ -1745,7 +1741,7 @@ async fn test_managed_branch_open_and_commit() {
     // The committed data files live under the branch chain, not main's data
     // dir, so unmanaged readers of the branch and main's cleanup see a
     // consistent layout.
-    let store = branch_ds.object_store(None).await.unwrap();
+    let store = branch_ds.storage(None).await.unwrap();
     let branch_data = branch_base.clone().join("data");
     let branch_files = store
         .list_objects(Some(&branch_data))
@@ -2339,7 +2335,7 @@ async fn test_reference_page_reads() -> Result<()> {
         .session(Arc::new(Session::new(
             0,
             0,
-            Arc::new(ObjectStoreRegistry::default()),
+            Arc::new(StorageRegistry::default()),
         )))
         .manifest_enabled(false)
         .build()
@@ -2368,7 +2364,7 @@ async fn test_reference_page_reads() -> Result<()> {
             ..Default::default()
         })
     };
-    let store = dataset.object_store(None).await?;
+    let store = dataset.storage(None).await?;
     let check_reads = |expected_lists, expected_gets| {
         let requests = store.io_stats_incremental().requests;
         let count = |method| {
@@ -3016,7 +3012,7 @@ async fn test_tag_mutation_conflict() {
     namespace.create_table_tag(create).await.unwrap();
 
     let location = namespace.resolve_table_location(&id).await.unwrap();
-    let (store, base) = lance_io::object_store::ObjectStore::from_uri(&location)
+    let (store, base) = lance_io::storage::Storage::from_uri(&location)
         .await
         .unwrap();
     let tag_path = base.join("_refs").join("tags").join("rolling.json");

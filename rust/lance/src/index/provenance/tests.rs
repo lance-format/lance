@@ -2197,12 +2197,7 @@ async fn test_restamped_staged_btree_rejects_stale_coverage_after_overlay(
             .clone()
             .join("data")
             .join(filename.as_str());
-        let obj_writer = dataset
-            .table_state
-            .object_store
-            .create(&path)
-            .await
-            .unwrap();
+        let obj_writer = dataset.table_state.storage.create(&path).await.unwrap();
         let file_version = dataset.manifest.data_storage_format.lance_file_format();
         let mut writer = lance_file::versions::create_writer(
             file_version,
@@ -2378,12 +2373,7 @@ async fn commit_single_int32_overlay(
     let read_version = dataset.version().version;
     let overlay_schema = dataset.schema().project_by_ids(&[field_id], true);
     let path = dataset.table_state.base.clone().join("data").join(filename);
-    let obj_writer = dataset
-        .table_state
-        .object_store
-        .create(&path)
-        .await
-        .unwrap();
+    let obj_writer = dataset.table_state.storage.create(&path).await.unwrap();
     let file_version = dataset.manifest.data_storage_format.lance_file_format();
     let mut writer = lance_file::versions::create_writer(
         file_version,
@@ -3138,7 +3128,7 @@ async fn test_a_merge_at_its_build_version_commits_without_reading_history() {
     let latest = Dataset::open(&test_dir).await.unwrap();
     assert_eq!(latest.manifest.version, read.manifest.version + 3);
 
-    latest.table_state.object_store.io_stats_incremental();
+    latest.table_state.storage.io_stats_incremental();
     let unverified = unverified_coverage_at_commit(
         &latest,
         &merged,
@@ -3151,7 +3141,7 @@ async fn test_a_merge_at_its_build_version_commits_without_reading_history() {
     assert!(unverified.is_empty(), "{unverified:?}");
     let history_reads = latest
         .table_state
-        .object_store
+        .storage
         .io_stats_incremental()
         .requests
         .into_iter()
@@ -3400,7 +3390,7 @@ async fn test_coverage_record_file_checks_are_bounded() {
     let mut dataset = Dataset::write(reader, &test_dir, None)
         .await
         .unwrap()
-        .with_object_store_wrappers([Arc::new(IndexHeadProbeWrapper(probe.clone()))
+        .with_backend_wrappers([Arc::new(IndexHeadProbeWrapper(probe.clone()))
             as Arc<dyn lance_io::storage::BackendWrapper>]);
     let params = InvertedIndexParams::default()
         .num_workers(1)
@@ -3450,7 +3440,7 @@ async fn test_coverage_record_file_checks_are_bounded() {
         .join(files[0].path.as_str());
     dataset
         .table_state
-        .object_store
+        .storage
         .put(&changed, b"changed".as_slice())
         .await
         .unwrap();

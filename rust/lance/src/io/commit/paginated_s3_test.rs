@@ -8,12 +8,12 @@ use std::time::Duration;
 use arrow_array::{Int32Array, record_batch};
 use futures::TryStreamExt;
 use lance_core::Error;
-use lance_io::object_store::{ObjectStoreParams, StorageOptionsAccessor};
 use lance_io::storage::{
     BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
     PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions, PutPayload,
     PutResult, RenameOptions, Result as StorageResult, StorageBackend,
 };
+use lance_io::storage::{StorageOptionsAccessor, StorageParams};
 use lance_io::utils::testing::{CountingBackend, memory_backend};
 use lance_table::io::commit::ManifestNamingScheme;
 use tokio::sync::Notify;
@@ -204,7 +204,7 @@ impl StorageBackend for PaginatedS3 {
 }
 
 impl PaginatedS3 {
-    fn params(&self) -> ObjectStoreParams {
+    fn params(&self) -> StorageParams {
         let options = [
             ("aws_region", "us-east-1"),
             ("aws_endpoint", "http://127.0.0.1:1"),
@@ -213,7 +213,7 @@ impl PaginatedS3 {
             ("aws_secret_access_key", "test"),
             ("use_opendal", "false"),
         ];
-        ObjectStoreParams {
+        StorageParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 options
                     .into_iter()
@@ -321,7 +321,7 @@ async fn test_ordered_manifest_probes_continue_past_filtered_keys_and_check_hist
         assert_eq!(append_requests, [FIRST_PAGE]);
         assert_eq!(open_requests, [FIRST_PAGE]);
     }
-    let io = head.object_store(None).await.unwrap();
+    let io = head.storage(None).await.unwrap();
     for marker in ["0000-staging", "0001-filtered"] {
         io.put(&head.versions_dir().join(marker), b"ignored".as_slice())
             .await

@@ -26,13 +26,13 @@ use lance::index::DatasetIndexExt;
 use lance_core::Error as LanceError;
 use lance_derive::async_trait;
 use lance_index::{IndexType, scalar::ScalarIndexParams};
-use lance_io::object_store::{ObjectStore as LanceObjectStore, ObjectStoreParams};
 use lance_io::storage::{
-    BackendWrapper, CopyOptions, Error as ObjectStoreError, GetOptions, GetResult, ListResult,
+    BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
     MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path as ObjPath,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
     StorageBackend,
 };
+use lance_io::storage::{Storage, StorageParams};
 use lance_table::format::{BasePath, IndexMetadata, Manifest, Transaction};
 use lance_table::io::commit::{
     CommitError, CommitHandler, ConditionalPutCommitHandler, ManifestLocation,
@@ -63,7 +63,7 @@ impl StorageBackend for CountingStore {
     ) -> OSResult<PutResult> {
         let idx = self.puts.fetch_add(1, Ordering::SeqCst);
         if self.fail_put_at == Some(idx) {
-            return Err(ObjectStoreError::Generic {
+            return Err(StorageError::Generic {
                 store: "CountingStore",
                 source: "injected mid-write put failure".into(),
             });
@@ -82,7 +82,7 @@ impl StorageBackend for CountingStore {
     ) -> OSResult<Box<dyn MultipartUpload>> {
         let idx = self.puts.fetch_add(1, Ordering::SeqCst);
         if self.fail_put_at == Some(idx) {
-            return Err(ObjectStoreError::Generic {
+            return Err(StorageError::Generic {
                 store: "CountingStore",
                 source: "injected mid-write multipart failure".into(),
             });
@@ -228,7 +228,7 @@ impl CommitHandler for AmbiguousTimeoutCommitHandler {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &ObjPath,
-        object_store: &LanceObjectStore,
+        storage: &Storage,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<Transaction>,
@@ -243,7 +243,7 @@ impl CommitHandler for AmbiguousTimeoutCommitHandler {
                 manifest,
                 indices,
                 base_path,
-                object_store,
+                storage,
                 manifest_writer,
                 naming_scheme,
                 transaction,
@@ -541,7 +541,7 @@ async fn repack_columns_splits_hot_cold_bases_with_zero_cold_reads_on_hot_projec
 
     // Reopen fresh handle with a read-counting wrapper on the cold base.
     let cold_reads = Arc::new(AtomicUsize::new(0));
-    let cold_params = ObjectStoreParams {
+    let cold_params = StorageParams {
         backend_wrappers: vec![Arc::new(CountingWrapper::read_counter(cold_reads.clone()))],
         ..Default::default()
     };
@@ -819,7 +819,7 @@ async fn repack_columns_cleanup_on_mid_write_failure_not_published_and_unknown_o
         let mut failing_ds = DatasetBuilder::from_uri(&root_uri)
             .with_base_store_params(
                 cold_uri,
-                ObjectStoreParams {
+                StorageParams {
                     // 0th cold put (fragment 0) succeeds; 1st cold put (fragment 1) fails.
                     backend_wrappers: vec![Arc::new(CountingWrapper::fail_on_put(1))],
                     ..Default::default()

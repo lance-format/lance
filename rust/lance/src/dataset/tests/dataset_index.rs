@@ -3442,7 +3442,7 @@ async fn test_partial_compound_hybrid_prunes_same_path_different_base_rewrite() 
         .unwrap()
         .join(relative_path.as_str());
     let object_writer = dataset
-        .object_store(Some(2))
+        .storage(Some(2))
         .await
         .unwrap()
         .create(&replacement_path)
@@ -7717,7 +7717,7 @@ async fn test_fts_best_effort_prewarm_result_reports_dataset_partial_residency()
     let session = Arc::new(Session::with_index_cache_backend(
         Arc::new(QuickCacheBackend::with_capacity(8 * 1024)),
         8 * 1024,
-        Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
+        Arc::new(lance_io::storage::StorageRegistry::default()),
     ));
     let dataset = DatasetBuilder::from_uri(&uri)
         .with_session(session)
@@ -7907,7 +7907,7 @@ async fn open_with_single_scalar_container_cache(uri: &str) -> Dataset {
     let session = Arc::new(Session::with_index_cache_backend(
         Arc::new(SingleScalarContainerCacheBackend::new(128 * 1024 * 1024)),
         128 * 1024 * 1024,
-        Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
+        Arc::new(lance_io::storage::StorageRegistry::default()),
     ));
     DatasetBuilder::from_uri(uri)
         .with_session(session)
@@ -8022,7 +8022,7 @@ async fn test_fts_prewarm_with_serializing_backend_serves_query_with_no_io() {
     let session = Arc::new(Session::with_index_cache_backend(
         backend.clone(),
         128 * 1024 * 1024,
-        Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
+        Arc::new(lance_io::storage::StorageRegistry::default()),
     ));
     let dataset = DatasetBuilder::from_uri(&uri)
         .with_session(session)
@@ -8031,11 +8031,7 @@ async fn test_fts_prewarm_with_serializing_backend_serves_query_with_no_io() {
         .unwrap();
 
     // Reset IO counters to isolate prewarm + query traffic from open/load.
-    dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    dataset.table_state.storage.as_ref().io_stats_incremental();
 
     dataset
         .prewarm_index_with_options(
@@ -8059,11 +8055,7 @@ async fn test_fts_prewarm_with_serializing_backend_serves_query_with_no_io() {
     // After prewarm, a phrase query (which exercises both posting lists and
     // positions, deserializing them from bytes via the codec) must not hit
     // disk.
-    dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    dataset.table_state.storage.as_ref().io_stats_incremental();
 
     // Project `_rowid` so the scan does not need to read a data column from
     // the dataset's parquet/lance files; the index path alone determines
@@ -8085,11 +8077,7 @@ async fn test_fts_prewarm_with_serializing_backend_serves_query_with_no_io() {
         "phrase query should still return correct results after deserialization"
     );
 
-    let stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_eq!(
         stats,
         read_iops,
@@ -8149,7 +8137,7 @@ async fn test_btree_prewarm_with_serializing_backend_serves_query_with_no_io() {
     let session = Arc::new(Session::with_index_cache_backend(
         backend.clone(),
         128 * 1024 * 1024,
-        Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
+        Arc::new(lance_io::storage::StorageRegistry::default()),
     ));
     let dataset = DatasetBuilder::from_uri(&uri)
         .with_session(session)
@@ -8158,11 +8146,7 @@ async fn test_btree_prewarm_with_serializing_backend_serves_query_with_no_io() {
         .unwrap();
 
     // Reset IO counters to isolate prewarm + query traffic from open/load.
-    dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    dataset.table_state.storage.as_ref().io_stats_incremental();
 
     dataset.prewarm_index("value_idx").await.unwrap();
 
@@ -8191,7 +8175,7 @@ async fn test_btree_prewarm_with_serializing_backend_serves_query_with_no_io() {
     let session = Arc::new(Session::with_index_cache_backend(
         backend,
         128 * 1024 * 1024,
-        Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
+        Arc::new(lance_io::storage::StorageRegistry::default()),
     ));
     let dataset = DatasetBuilder::from_uri(&uri)
         .with_session(session)
@@ -8202,11 +8186,7 @@ async fn test_btree_prewarm_with_serializing_backend_serves_query_with_no_io() {
     // After recreating the backend, an indexed-filter query must reconstruct
     // the index and every page it touches from serialized bytes, with no disk
     // IO. Project only `_rowid` so the scan does not read a data column.
-    dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    dataset.table_state.storage.as_ref().io_stats_incremental();
 
     let result = dataset
         .scan()
@@ -8223,11 +8203,7 @@ async fn test_btree_prewarm_with_serializing_backend_serves_query_with_no_io() {
         "indexed filter should still return correct results after deserialization"
     );
 
-    let stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_eq!(
         stats,
         read_iops,
@@ -8285,7 +8261,7 @@ async fn test_bitmap_prewarm_with_serializing_backend_serves_query_with_no_io() 
     let session = Arc::new(Session::with_index_cache_backend(
         backend.clone(),
         128 * 1024 * 1024,
-        Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
+        Arc::new(lance_io::storage::StorageRegistry::default()),
     ));
     let dataset = DatasetBuilder::from_uri(&uri)
         .with_session(session)
@@ -8293,11 +8269,7 @@ async fn test_bitmap_prewarm_with_serializing_backend_serves_query_with_no_io() 
         .await
         .unwrap();
 
-    dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    dataset.table_state.storage.as_ref().io_stats_incremental();
     dataset.prewarm_index("value_idx").await.unwrap();
 
     let serialized_after_prewarm = backend.serialized_entry_count().await;
@@ -8307,11 +8279,7 @@ async fn test_bitmap_prewarm_with_serializing_backend_serves_query_with_no_io() 
          CacheCodec, but the serializing store was empty"
     );
 
-    dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    dataset.table_state.storage.as_ref().io_stats_incremental();
     let result = dataset
         .scan()
         .project(&[ROW_ID])
@@ -8328,11 +8296,7 @@ async fn test_bitmap_prewarm_with_serializing_backend_serves_query_with_no_io() 
         "indexed bitmap filter should return correct results after deserialization"
     );
 
-    let stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_eq!(
         stats,
         read_iops,
@@ -8708,7 +8672,7 @@ async fn test_label_list_prewarm_with_serializing_backend_serves_query_with_no_i
     let session = Arc::new(Session::with_index_cache_backend(
         backend.clone(),
         128 * 1024 * 1024,
-        Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
+        Arc::new(lance_io::storage::StorageRegistry::default()),
     ));
     let dataset = DatasetBuilder::from_uri(&uri)
         .with_session(session)
@@ -8716,11 +8680,7 @@ async fn test_label_list_prewarm_with_serializing_backend_serves_query_with_no_i
         .await
         .unwrap();
 
-    dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    dataset.table_state.storage.as_ref().io_stats_incremental();
     dataset.prewarm_index("labels_idx").await.unwrap();
 
     let serialized_after_prewarm = backend.serialized_entry_count().await;
@@ -8730,11 +8690,7 @@ async fn test_label_list_prewarm_with_serializing_backend_serves_query_with_no_i
          CacheCodec, but the serializing store was empty"
     );
 
-    dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    dataset.table_state.storage.as_ref().io_stats_incremental();
     let result = dataset
         .scan()
         .project(&[ROW_ID])
@@ -8750,11 +8706,7 @@ async fn test_label_list_prewarm_with_serializing_backend_serves_query_with_no_i
         "indexed label-list filter should return correct results after deserialization"
     );
 
-    let stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_eq!(
         stats,
         read_iops,
@@ -11167,8 +11119,8 @@ async fn test_index_inherits_dataset_file_version() {
     // Open the index file and check its version
     let index_path = index_dir.clone().join("index.idx");
     let scheduler = ScanScheduler::new(
-        dataset.table_state.object_store.clone(),
-        SchedulerConfig::max_bandwidth(&dataset.table_state.object_store),
+        dataset.table_state.storage.clone(),
+        SchedulerConfig::max_bandwidth(&dataset.table_state.storage),
     );
 
     let file_handle = scheduler
@@ -11197,7 +11149,7 @@ async fn test_index_inherits_dataset_file_version() {
     let aux_path = index_dir.clone().join("auxiliary.idx");
     if dataset
         .table_state
-        .object_store
+        .storage
         .exists(&aux_path)
         .await
         .unwrap_or(false)
@@ -11276,8 +11228,8 @@ async fn test_legacy_dataset_uses_v2_0_for_indexes() {
     // Open the index file and check its version
     let index_path = index_dir.clone().join("index.idx");
     let scheduler = ScanScheduler::new(
-        dataset.table_state.object_store.clone(),
-        SchedulerConfig::max_bandwidth(&dataset.table_state.object_store),
+        dataset.table_state.storage.clone(),
+        SchedulerConfig::max_bandwidth(&dataset.table_state.storage),
     );
 
     let file_handle = scheduler
@@ -11352,7 +11304,7 @@ async fn test_manifest_read_recovers_from_stale_size() {
 
     let session = Session::default();
     let manifest = Dataset::load_manifest(
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         &stale_location,
         test_uri.as_ref(),
         &session,
@@ -11362,7 +11314,7 @@ async fn test_manifest_read_recovers_from_stale_size() {
     assert_eq!(manifest.version, real_location.version);
 
     let indices = read_manifest_indexes(
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         &stale_location,
         &manifest,
     )
@@ -11377,7 +11329,7 @@ async fn test_manifest_read_recovers_from_stale_size() {
         ..real_location.clone()
     };
     let manifest = Dataset::load_manifest(
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         &short_location,
         test_uri.as_ref(),
         &session,

@@ -18,7 +18,7 @@ async fn publish_branch(table: &crate::Table, name: &str) {
     let dev = table.branch_location().find_branch(Some(name)).unwrap();
     let mut manifest = table.manifest.as_ref().clone();
     manifest.branch = Some(name.into());
-    crate::test_util::publish_manifest(&table.state.object_store, &dev.path, &mut manifest).await;
+    crate::test_util::publish_manifest(&table.state.storage, &dev.path, &mut manifest).await;
 }
 
 #[tokio::test]
@@ -51,7 +51,7 @@ async fn a_late_tagged_branch_survives_the_cleanup_snapshot(
     let mut intent = BranchIntent::acquire(refs, deleted, Operation::Delete)
         .await
         .unwrap();
-    refs.object_store
+    refs.storage
         .delete(&branch_contents_path(refs.base(), deleted))
         .await
         .unwrap();
@@ -67,7 +67,7 @@ async fn a_late_tagged_branch_survives_the_cleanup_snapshot(
         .path
         .join("data")
         .join("part.lance");
-    refs.object_store.put(&data, b"retained").await.unwrap();
+    refs.storage.put(&data, b"retained").await.unwrap();
     table.tags().create("release", (late, 1)).await.unwrap();
     let result = table
         .branches()
@@ -75,11 +75,7 @@ async fn a_late_tagged_branch_survives_the_cleanup_snapshot(
         .await;
     intent.finish(result).await.unwrap();
     assert_eq!(
-        refs.object_store
-            .read_one_all(&data)
-            .await
-            .unwrap()
-            .as_ref(),
+        refs.storage.read_one_all(&data).await.unwrap().as_ref(),
         b"retained"
     );
     assert_eq!(
@@ -135,7 +131,7 @@ async fn interrupted_delete_blocks_only_its_branch_until_reconciled() {
         .await
         .unwrap();
     let directory = refs.base().clone().join(REFS_DIR).join("intents");
-    let mut files = refs.object_store.list(Some(directory));
+    let mut files = refs.storage.list(Some(directory));
     let marker = files.try_next().await.unwrap().unwrap().location;
     assert!(files.try_next().await.unwrap().is_none());
     assert!(futures::poll!(Box::pin(intent.write(std::future::pending()))).is_pending());
@@ -164,7 +160,7 @@ async fn interrupted_delete_blocks_only_its_branch_until_reconciled() {
     }
 
     // Only after quiescing all writers and confirming the outcome.
-    refs.object_store.delete(&marker).await.unwrap();
+    refs.storage.delete(&marker).await.unwrap();
     refs.tags().create("release", ("dev", 1)).await.unwrap();
     refs.tags().create("alias", "release").await.unwrap();
     refs.tags().delete("release").await.unwrap();
@@ -191,8 +187,7 @@ async fn publication_rechecks_the_stored_manifest() {
     // Replace the object without changing its path, branch or version.
     let mut changed = table.manifest.as_ref().clone();
     changed.timestamp_nanos += 1;
-    crate::test_util::publish_manifest(&table.state.object_store, table.refs.base(), &mut changed)
-        .await;
+    crate::test_util::publish_manifest(&table.state.storage, table.refs.base(), &mut changed).await;
     let qa = HashMap::from([("qa".into(), "passed".into())]);
     assert!(matches!(
         release.publish(&table, qa).await,
@@ -205,7 +200,7 @@ async fn publication_rechecks_the_stored_manifest() {
 async fn leftover_manifest_is_not_a_tag_target() {
     let table = branch_table().await;
     let refs = &table.refs;
-    refs.object_store
+    refs.storage
         .delete(&branch_contents_path(refs.base(), "dev"))
         .await
         .unwrap();
@@ -236,7 +231,7 @@ fn pause_request(
             Ok(())
         }),
     );
-    let mut store = refs.object_store.as_ref().clone();
+    let mut store = refs.storage.as_ref().clone();
     let policy = Arc::new(Mutex::new(policy));
     store.apply_wrapper(&TestBackendWrapper::new(move |backend| {
         Arc::new(ProxyBackend::new(backend, policy.clone()))

@@ -13,8 +13,8 @@ use lance_core::{Result, datatypes::Schema};
 use lance_datafusion::utils::{StreamingWriteSource, from_datafusion_stream};
 use lance_derive::async_trait;
 use lance_file::{version::ConcreteFileVersion, writer::FileWriterOptions};
-use lance_io::object_store::ObjectStore;
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_io::stream::{SendableRecordBatchStream, StreamingWriteSource as RuntimeWriteSource};
 use lance_table::format::{BasePath, DataFile, Fragment};
 use lance_table_runtime::WriteSeedHook;
@@ -374,7 +374,7 @@ pub async fn validate_and_resolve_target_bases(
 pub async fn write_fragments_internal(
     storage_version: ConcreteFileVersion,
     dataset: Option<&Dataset>,
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
     base_dir: &Path,
     schema: Schema,
     data: DataFusionRecordBatchStream,
@@ -384,7 +384,7 @@ pub async fn write_fragments_internal(
     write_fragments_internal_with_file_row_counts(
         storage_version,
         dataset,
-        object_store,
+        storage,
         base_dir,
         schema,
         from_datafusion_stream(data),
@@ -400,7 +400,7 @@ pub async fn write_fragments_internal(
 pub(crate) async fn write_fragments_internal_with_file_row_counts(
     storage_version: ConcreteFileVersion,
     dataset: Option<&Dataset>,
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
     base_dir: &Path,
     schema: Schema,
     data: SendableRecordBatchStream,
@@ -411,7 +411,7 @@ pub(crate) async fn write_fragments_internal_with_file_row_counts(
     write_fragments_internal_impl(
         storage_version,
         dataset,
-        object_store,
+        storage,
         base_dir,
         schema,
         data,
@@ -432,7 +432,7 @@ pub(crate) async fn write_fragments_internal_with_file_row_counts(
 pub(in crate::dataset) async fn write_fragments_internal_impl(
     storage_version: ConcreteFileVersion,
     dataset: Option<&Dataset>,
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
     base_dir: &Path,
     schema: Schema,
     data: SendableRecordBatchStream,
@@ -451,7 +451,7 @@ pub(in crate::dataset) async fn write_fragments_internal_impl(
     Box::pin(lance_table_runtime::write::write_fragments(
         storage_version,
         table.as_ref(),
-        object_store,
+        storage,
         base_dir,
         schema,
         data,
@@ -506,8 +506,8 @@ mod tests {
     use lance_index::IndexType;
     use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
     #[cfg(feature = "aws")]
-    use lance_io::object_store::ObjectStoreRegistry;
-    use lance_io::object_store::{ObjectStoreParams, StorageOptionsAccessor};
+    use lance_io::storage::StorageRegistry;
+    use lance_io::storage::{StorageOptionsAccessor, StorageParams};
     use lance_io::stream::RecordBatchStreamAdapter as LanceRecordBatchStreamAdapter;
     use lance_io::traits::Reader;
     use lance_table::format::BasePath;
@@ -522,7 +522,7 @@ mod tests {
     async fn mock_s3_data_put(
         status: u16,
         disable_conditional_put: bool,
-    ) -> (MockServer, Arc<ObjectStore>, Path) {
+    ) -> (MockServer, Arc<Storage>, Path) {
         let server = MockServer::start().await;
         let response = match status {
             200 => ResponseTemplate::new(200).insert_header("etag", "\"data-file\""),
@@ -546,20 +546,20 @@ mod tests {
         if disable_conditional_put {
             storage_options.insert("aws_conditional_put".into(), "disabled".into());
         }
-        let store_params = ObjectStoreParams {
+        let store_params = StorageParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 storage_options,
             ))),
             ..Default::default()
         };
-        let (object_store, base_dir) = ObjectStore::from_uri_and_params(
-            Arc::new(ObjectStoreRegistry::default()),
+        let (storage, base_dir) = Storage::from_uri_and_params(
+            Arc::new(StorageRegistry::default()),
             "s3://bucket/table",
             &store_params,
         )
         .await
         .unwrap();
-        (server, object_store, base_dir)
+        (server, storage, base_dir)
     }
 
     #[cfg(feature = "aws")]
@@ -620,8 +620,7 @@ mod tests {
         #[case] expected_header: Option<&str>,
         #[case] max_rows_per_file: usize,
     ) {
-        let (server, object_store, base_dir) =
-            mock_s3_data_put(status, disable_conditional_put).await;
+        let (server, storage, base_dir) = mock_s3_data_put(status, disable_conditional_put).await;
         let batch = arrow_array::record_batch!(("id", Int32, [1, 2, 3])).unwrap();
         let schema = Schema::try_from(batch.schema().as_ref()).unwrap();
         let stream = Box::pin(RecordBatchStreamAdapter::new(
@@ -632,7 +631,7 @@ mod tests {
         let result = write_fragments_internal(
             ConcreteFileVersion::V2_2,
             None,
-            object_store,
+            storage,
             &base_dir,
             schema,
             stream,
@@ -672,7 +671,7 @@ mod tests {
         #[case] s3_data_dir: &str,
     ) {
         let (server, s3_store, s3_base) = mock_s3_data_put(412, false).await;
-        let completed_store = Arc::new(ObjectStore::memory());
+        let completed_store = Arc::new(Storage::memory());
         let completed_base = Path::from("completed");
         let completed_data_dir = if is_dataset_root {
             completed_base.clone().join(DATA_DIR)
@@ -682,13 +681,13 @@ mod tests {
         let target_bases = vec![
             TargetBaseInfo {
                 base_id: 1,
-                object_store: completed_store.clone(),
+                storage: completed_store.clone(),
                 base_dir: completed_base,
                 is_dataset_root,
             },
             TargetBaseInfo {
                 base_id: 2,
-                object_store: s3_store.clone(),
+                storage: s3_store.clone(),
                 base_dir: s3_base,
                 is_dataset_root,
             },
@@ -1144,11 +1143,11 @@ mod tests {
             async move {
                 let schema = Schema::try_from(schema.as_ref()).unwrap();
 
-                let object_store = Arc::new(ObjectStore::memory());
+                let storage = Arc::new(Storage::memory());
                 write_fragments_internal(
                     write_params.storage_version_or_default(),
                     None,
-                    object_store,
+                    storage,
                     &Path::from("test"),
                     schema,
                     data_stream,
@@ -1224,12 +1223,12 @@ mod tests {
             futures::stream::iter(batches),
         );
         let schema = Schema::try_from(arrow_schema.as_ref()).unwrap();
-        let object_store = Arc::new(ObjectStore::memory());
+        let storage = Arc::new(Storage::memory());
 
         let (fragments, _) = write_fragments_internal_with_file_row_counts(
             ConcreteFileVersion::V2_0,
             None,
-            object_store,
+            storage,
             &Path::from("planned_byte_boundary"),
             schema,
             Box::pin(stream),
@@ -1282,12 +1281,12 @@ mod tests {
             futures::stream::iter(batches),
         );
         let schema = Schema::try_from(arrow_schema.as_ref()).unwrap();
-        let object_store = Arc::new(ObjectStore::memory());
+        let storage = Arc::new(Storage::memory());
 
         let (fragments, _) = write_fragments_internal_with_file_row_counts(
             ConcreteFileVersion::V2_0,
             None,
-            object_store,
+            storage,
             &Path::from("repeated_planned_byte_boundaries"),
             schema,
             Box::pin(stream),
@@ -1426,11 +1425,11 @@ mod tests {
             async move {
                 let schema = Schema::try_from(schema.as_ref()).unwrap();
 
-                let object_store = Arc::new(ObjectStore::memory());
+                let storage = Arc::new(Storage::memory());
                 write_fragments_internal(
                     write_params.storage_version_or_default(),
                     None,
-                    object_store,
+                    storage,
                     &Path::from("test"),
                     schema,
                     data_stream,
@@ -1525,11 +1524,11 @@ mod tests {
             async move {
                 let schema = Schema::try_from(schema.as_ref()).unwrap();
 
-                let object_store = Arc::new(ObjectStore::memory());
+                let storage = Arc::new(Storage::memory());
                 write_fragments_internal(
                     write_params.storage_version_or_default(),
                     None,
-                    object_store,
+                    storage,
                     &Path::from("test"),
                     schema,
                     data_stream,
@@ -1640,11 +1639,11 @@ mod tests {
 
             let schema = Schema::try_from(schema.as_ref()).unwrap();
 
-            let object_store = Arc::new(ObjectStore::memory());
+            let storage = Arc::new(Storage::memory());
             let (fragments, _) = write_fragments_internal(
                 version.resolve(),
                 None,
-                object_store,
+                storage,
                 &Path::from("test"),
                 schema,
                 data_stream,
@@ -1715,12 +1714,12 @@ mod tests {
             futures::stream::iter(std::iter::once(Ok(data.clone()))),
         ));
 
-        let object_store = Arc::new(ObjectStore::memory());
+        let storage = Arc::new(Storage::memory());
         let base_path = Path::from("test");
         let (fragments, written_schema) = write_fragments_internal(
             ConcreteFileVersion::V1,
             None,
-            object_store.clone(),
+            storage.clone(),
             &base_path,
             schema.clone(),
             data_stream,
@@ -1747,7 +1746,7 @@ mod tests {
             .clone()
             .join(DATA_DIR)
             .join(fragment.files[0].path.as_str());
-        let file_reader: Arc<dyn Reader> = object_store.open(&path).await.unwrap().into();
+        let file_reader: Arc<dyn Reader> = storage.open(&path).await.unwrap().into();
         let reader = V1FileReader::try_new_from_reader(
             &path,
             file_reader,
@@ -1766,8 +1765,8 @@ mod tests {
     }
 
     #[cfg(feature = "azure")]
-    fn azure_store_params(account_name: &str) -> ObjectStoreParams {
-        ObjectStoreParams {
+    fn azure_store_params(account_name: &str) -> StorageParams {
+        StorageParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 HashMap::from([
                     ("account_name".to_string(), account_name.to_string()),
@@ -1796,11 +1795,11 @@ mod tests {
 
         assert_eq!(target_bases.len(), 2);
         assert_eq!(
-            target_bases[0].object_store.store_prefix,
+            target_bases[0].storage.store_prefix,
             "az$container@account-a"
         );
         assert_eq!(
-            target_bases[1].object_store.store_prefix,
+            target_bases[1].storage.store_prefix,
             "az$container@account-b"
         );
     }
@@ -1834,7 +1833,7 @@ mod tests {
     async fn test_validate_and_resolve_target_bases_uses_base_scoped_storage_options() {
         // A single flat storage options map carries per-base credentials via
         // the `base_<id>.<key>` convention; unscoped keys are shared defaults.
-        let store_params = ObjectStoreParams {
+        let store_params = StorageParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 HashMap::from([
                     ("account_name".to_string(), "account-shared".to_string()),
@@ -1861,11 +1860,11 @@ mod tests {
 
         assert_eq!(target_bases.len(), 2);
         assert_eq!(
-            target_bases[0].object_store.store_prefix,
+            target_bases[0].storage.store_prefix,
             "az$container@account-a"
         );
         assert_eq!(
-            target_bases[1].object_store.store_prefix,
+            target_bases[1].storage.store_prefix,
             "az$container@account-b"
         );
     }
@@ -1873,7 +1872,7 @@ mod tests {
     #[cfg(feature = "azure")]
     #[tokio::test]
     async fn test_base_store_params_take_precedence_over_base_scoped_options() {
-        let store_params = ObjectStoreParams {
+        let store_params = StorageParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 HashMap::from([
                     ("account_key".to_string(), "dGVzdA==".to_string()),
@@ -1902,7 +1901,7 @@ mod tests {
 
         assert_eq!(target_bases.len(), 1);
         assert_eq!(
-            target_bases[0].object_store.store_prefix,
+            target_bases[0].storage.store_prefix,
             "az$container@account-exact"
         );
     }
@@ -2407,7 +2406,7 @@ mod tests {
                 "base1-value".to_string(),
             ),
         ]);
-        let store_params = ObjectStoreParams {
+        let store_params = StorageParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 scoped_options.clone(),
             ))),
@@ -2981,7 +2980,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_empty_stream_write() {
-        use lance_io::object_store::ObjectStore;
+        use lance_io::storage::Storage;
 
         // Test writing an empty stream
         let arrow_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
@@ -2999,7 +2998,7 @@ mod tests {
             >()),
         ));
 
-        let object_store = Arc::new(ObjectStore::memory());
+        let storage = Arc::new(Storage::memory());
         let write_params = WriteParams {
             mode: WriteMode::Create,
             ..Default::default()
@@ -3008,7 +3007,7 @@ mod tests {
         let result = write_fragments_internal(
             write_params.storage_version_or_default(),
             None,
-            object_store,
+            storage,
             &Path::from("test_empty"),
             schema,
             data_stream,
@@ -3104,20 +3103,20 @@ mod tests {
             PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
             Result as StorageResult, StorageBackend,
         };
-        use lance_io::utils::testing::TestObjectStoreProvider;
+        use lance_io::utils::testing::TestStorageProvider;
 
         // Create a custom StorageBackend that simulates disk full error
         #[derive(Debug)]
-        struct DiskFullObjectStore;
+        struct DiskFullStorage;
 
-        impl std::fmt::Display for DiskFullObjectStore {
+        impl std::fmt::Display for DiskFullStorage {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, "DiskFullObjectStore")
+                write!(f, "DiskFullStorage")
             }
         }
 
         #[async_trait]
-        impl StorageBackend for DiskFullObjectStore {
+        impl StorageBackend for DiskFullStorage {
             async fn put_opts(
                 &self,
                 _location: &lance_io::storage::Path,
@@ -3228,13 +3227,13 @@ mod tests {
         }
 
         // Use a non-"file" scheme so writes go through ObjectWriter (which
-        // uses the DiskFullObjectStore) instead of the optimized LocalWriter.
-        let mut config = BackendConfig::new(Arc::new(DiskFullObjectStore), "mock");
+        // uses the DiskFullStorage) instead of the optimized LocalWriter.
+        let mut config = BackendConfig::new(Arc::new(DiskFullStorage), "mock");
         config.list_is_lexically_ordered = true;
-        config.io_parallelism = lance_io::object_store::DEFAULT_LOCAL_IO_PARALLELISM;
-        let object_store = Arc::new(TestObjectStoreProvider(config).build(
+        config.io_parallelism = lance_io::storage::DEFAULT_LOCAL_IO_PARALLELISM;
+        let storage = Arc::new(TestStorageProvider(config).build(
             url::Url::parse("mock:///test").unwrap(),
-            &lance_io::object_store::ObjectStoreParams::default(),
+            &lance_io::storage::StorageParams::default(),
         ));
 
         // Create test data
@@ -3271,7 +3270,7 @@ mod tests {
         let result = write_fragments_internal(
             write_params.storage_version_or_default(),
             None,
-            object_store,
+            storage,
             &Path::from("test_disk_full"),
             schema,
             data_stream,
@@ -3430,8 +3429,8 @@ mod tests {
         )]));
         let schema = Schema::try_from(arrow_schema.as_ref()).unwrap();
 
-        let (object_store, base_dir) =
-            ObjectStore::from_uri_and_params(Default::default(), test_uri, &Default::default())
+        let (storage, base_dir) =
+            Storage::from_uri_and_params(Default::default(), test_uri, &Default::default())
                 .await
                 .unwrap();
 
@@ -3456,7 +3455,7 @@ mod tests {
         let result = lance_table_runtime::write::write_fragments(
             ConcreteFileVersion::V2_1,
             None,
-            object_store.clone(),
+            storage.clone(),
             &base_dir,
             schema,
             stream,
@@ -3488,8 +3487,8 @@ mod tests {
         )]));
         let schema = Schema::try_from(arrow_schema.as_ref()).unwrap();
 
-        let (object_store, base_dir) =
-            ObjectStore::from_uri_and_params(Default::default(), test_uri, &Default::default())
+        let (storage, base_dir) =
+            Storage::from_uri_and_params(Default::default(), test_uri, &Default::default())
                 .await
                 .unwrap();
 
@@ -3515,7 +3514,7 @@ mod tests {
         let result = lance_table_runtime::write::write_fragments(
             ConcreteFileVersion::V2_1,
             None,
-            object_store.clone(),
+            storage.clone(),
             &base_dir,
             schema,
             stream,
@@ -3608,8 +3607,8 @@ mod tests {
     ) -> Result<Vec<Fragment>> {
         let arrow_schema = id_batch(0).schema();
         let schema = Schema::try_from(arrow_schema.as_ref()).unwrap();
-        let (object_store, base_dir) =
-            ObjectStore::from_uri_and_params(Default::default(), test_uri, &Default::default())
+        let (storage, base_dir) =
+            Storage::from_uri_and_params(Default::default(), test_uri, &Default::default())
                 .await
                 .unwrap();
         let stream = Box::pin(LanceRecordBatchStreamAdapter::new(
@@ -3620,7 +3619,7 @@ mod tests {
         lance_table_runtime::write::write_fragments(
             ConcreteFileVersion::V2_1,
             None,
-            object_store,
+            storage,
             &base_dir,
             schema,
             stream,
@@ -3742,8 +3741,8 @@ mod tests {
         let test_dir = TempStrDir::default();
         let test_uri = test_dir.as_str();
 
-        let (object_store, base_dir) =
-            ObjectStore::from_uri_and_params(Default::default(), test_uri, &Default::default())
+        let (storage, base_dir) =
+            Storage::from_uri_and_params(Default::default(), test_uri, &Default::default())
                 .await
                 .unwrap();
 
@@ -3751,7 +3750,7 @@ mod tests {
         let data_dir = base_dir.clone().join(DATA_DIR);
         let local_filename = "local.lance";
         let local_path = data_dir.clone().join(local_filename);
-        object_store.put(&local_path, b"x").await.unwrap();
+        storage.put(&local_path, b"x").await.unwrap();
         // Sanity check: file is on disk.
         assert_eq!(count_data_files(test_uri), 1);
 
@@ -3772,7 +3771,7 @@ mod tests {
             metadata: Default::default(),
         }];
 
-        cleanup_data_fragments(&object_store, &base_dir, None, &fragments).await;
+        cleanup_data_fragments(&storage, &base_dir, None, &fragments).await;
 
         // The local file should be removed; the external file is skipped without
         // erroring (its base store isn't known here).
@@ -3795,21 +3794,21 @@ mod tests {
         let base1_dir = TempStrDir::default();
         let base2_dir = TempStrDir::default();
 
-        let (object_store, base_dir) = ObjectStore::from_uri_and_params(
+        let (storage, base_dir) = Storage::from_uri_and_params(
             Default::default(),
             primary_dir.as_str(),
             &Default::default(),
         )
         .await
         .unwrap();
-        let (base1_store, base1_path) = ObjectStore::from_uri_and_params(
+        let (base1_store, base1_path) = Storage::from_uri_and_params(
             Default::default(),
             base1_dir.as_str(),
             &Default::default(),
         )
         .await
         .unwrap();
-        let (base2_store, base2_path) = ObjectStore::from_uri_and_params(
+        let (base2_store, base2_path) = Storage::from_uri_and_params(
             Default::default(),
             base2_dir.as_str(),
             &Default::default(),
@@ -3858,19 +3857,19 @@ mod tests {
         let target_bases = vec![
             TargetBaseInfo {
                 base_id: 1,
-                object_store: base1_store,
+                storage: base1_store,
                 base_dir: base1_path,
                 is_dataset_root: true,
             },
             TargetBaseInfo {
                 base_id: 2,
-                object_store: base2_store,
+                storage: base2_store,
                 base_dir: base2_path,
                 is_dataset_root: false,
             },
         ];
 
-        cleanup_data_fragments(&object_store, &base_dir, Some(&target_bases), &fragments).await;
+        cleanup_data_fragments(&storage, &base_dir, Some(&target_bases), &fragments).await;
 
         assert_eq!(
             count_data_files(base1_dir.as_str()),
@@ -3904,14 +3903,14 @@ mod tests {
         )]));
         let schema = Schema::try_from(arrow_schema.as_ref()).unwrap();
 
-        let (object_store, base_dir) = ObjectStore::from_uri_and_params(
+        let (storage, base_dir) = Storage::from_uri_and_params(
             Default::default(),
             primary_dir.as_str(),
             &Default::default(),
         )
         .await
         .unwrap();
-        let (base1_store, base1_path) = ObjectStore::from_uri_and_params(
+        let (base1_store, base1_path) = Storage::from_uri_and_params(
             Default::default(),
             base1_dir.as_str(),
             &Default::default(),
@@ -3943,7 +3942,7 @@ mod tests {
 
         let target_bases = vec![TargetBaseInfo {
             base_id: 1,
-            object_store: base1_store,
+            storage: base1_store,
             base_dir: base1_path,
             is_dataset_root: true,
         }];
@@ -3955,7 +3954,7 @@ mod tests {
         let result = lance_table_runtime::write::write_fragments(
             ConcreteFileVersion::V2_1,
             None,
-            object_store.clone(),
+            storage.clone(),
             &base_dir,
             schema,
             stream,
@@ -4360,8 +4359,8 @@ mod tests {
             .unwrap();
 
         let scheduler = ScanScheduler::new(
-            dataset.table_state.object_store.clone(),
-            SchedulerConfig::max_bandwidth(&dataset.table_state.object_store),
+            dataset.table_state.storage.clone(),
+            SchedulerConfig::max_bandwidth(&dataset.table_state.storage),
         );
         let fragments = dataset.get_fragments();
         assert_eq!(fragments.len(), 3);
@@ -4446,8 +4445,8 @@ mod tests {
         let data_file = new_fragment.files.first().unwrap();
 
         let scheduler = ScanScheduler::new(
-            dataset.table_state.object_store.clone(),
-            SchedulerConfig::max_bandwidth(&dataset.table_state.object_store),
+            dataset.table_state.storage.clone(),
+            SchedulerConfig::max_bandwidth(&dataset.table_state.storage),
         );
         let path = dataset
             .table_state

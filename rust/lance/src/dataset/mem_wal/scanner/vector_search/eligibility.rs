@@ -816,7 +816,7 @@ mod tests {
         use arrow_array::Float32Array;
         use arrow_schema::{DataType, Field, Schema};
         use futures::TryStreamExt;
-        use lance_io::object_store::{ObjectStore, ObjectStoreParams};
+        use lance_io::storage::{Storage, StorageParams};
         use uuid::Uuid;
 
         use crate::dataset::mem_wal::index::{IndexStore, MemIndexSpec};
@@ -873,13 +873,10 @@ mod tests {
             .unwrap(),
         );
 
-        let (store, base_path) = ObjectStore::from_uri_and_params(
-            Default::default(),
-            &base_uri,
-            &ObjectStoreParams::default(),
-        )
-        .await
-        .unwrap();
+        let (store, base_path) =
+            Storage::from_uri_and_params(Default::default(), &base_uri, &StorageParams::default())
+                .await
+                .unwrap();
         let shard_id = Uuid::new_v4();
         let manifest_store = Arc::new(ShardManifestStore::new(
             store.clone(),

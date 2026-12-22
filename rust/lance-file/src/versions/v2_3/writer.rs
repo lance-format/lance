@@ -12,7 +12,7 @@ use lance_encoding::{
     encoder::{BatchEncoder, EncodeTask, EncodedBatch},
 };
 use lance_io::storage::Path;
-use lance_io::{object_store::ObjectStore, traits::Writer as ObjectWriter};
+use lance_io::{storage::Storage, traits::Writer as ObjectWriter};
 
 use crate::{
     format::{MAGIC, pbfile},
@@ -121,8 +121,8 @@ impl Writer {
     }
 
     /// Spill page metadata to a sidecar file instead of retaining it in memory.
-    pub fn with_page_metadata_spill(mut self, object_store: Arc<ObjectStore>, path: Path) -> Self {
-        self.sink.with_page_metadata_spill(object_store, path);
+    pub fn with_page_metadata_spill(mut self, storage: Arc<Storage>, path: Path) -> Self {
+        self.sink.with_page_metadata_spill(storage, path);
         self
     }
 
@@ -544,7 +544,7 @@ mod tests {
         })
         .collect::<Vec<_>>();
         let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), arrays).unwrap();
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let path = Path::from("clustered.lance");
         let mut writer = Writer::new_lazy(
             store.create(&path).await.unwrap(),
@@ -732,7 +732,7 @@ mod tests {
             let result = concat_files(
                 &FileConcatTarget::new(ConcreteFileVersion::V2_3, metadata.file_schema.clone()),
                 &[input.clone(), input],
-                || store.create(&concat_path),
+                || async { Ok(store.create(&concat_path).await?) },
                 FileConcatOptions {
                     read_batch_bytes: 1,
                     ..Default::default()
@@ -806,7 +806,7 @@ mod tests {
             .unwrap()
         };
 
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let path = Path::from("colocated_tail.lance");
         let mut writer = Writer::new_lazy(
             store.create(&path).await.unwrap(),
@@ -921,7 +921,7 @@ mod tests {
         .unwrap();
 
         let lance_schema = Schema::try_from(schema.as_ref()).unwrap();
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let path = Path::from("seeded_rollover.lance");
         let mut writer = Writer::try_new(
             store.create(&path).await.unwrap(),
@@ -1036,7 +1036,7 @@ mod tests {
             }
         }
 
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let inner = store
             .create(&Path::from("deferred_tail_fail.lance"))
             .await

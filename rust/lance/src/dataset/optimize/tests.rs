@@ -77,8 +77,8 @@ use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::pq::PQBuildParams;
 use lance_index::vector::sq::builder::SQBuildParams;
 use lance_index::{Index, IndexType};
-use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::Storage;
 use lance_linalg::distance::{DistanceType, MetricType};
 use lance_table::feature_flags::{FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS, FLAG_SPILLED_ROW_LINEAGE};
 use lance_table::format::Manifest;
@@ -475,7 +475,7 @@ async fn frag_reuse_watermarks(dataset: &Dataset) -> Vec<u64> {
 async fn index_dir_names(dataset: &Dataset) -> HashSet<String> {
     dataset
         .table_state
-        .object_store
+        .storage
         .read_dir(dataset.indices_dir())
         .await
         .unwrap()
@@ -485,7 +485,7 @@ async fn index_dir_names(dataset: &Dataset) -> HashSet<String> {
 
 async fn stored_index(dataset: &Dataset, name: &str) -> IndexMetadata {
     read_manifest_indexes(
-        &dataset.table_state.object_store,
+        &dataset.table_state.storage,
         &dataset.table_state.manifest_location,
         &dataset.manifest,
     )
@@ -553,7 +553,7 @@ impl CommitHandler for RaceBeforeRewrite {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &lance_io::storage::Path,
-        object_store: &ObjectStore,
+        storage: &Storage,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
@@ -627,7 +627,7 @@ impl CommitHandler for RaceBeforeRewrite {
                 manifest,
                 indices,
                 base_path,
-                object_store,
+                storage,
                 manifest_writer,
                 naming_scheme,
                 transaction,
@@ -1223,7 +1223,7 @@ async fn listed_manifest(rebasing: &Dataset, version: u64) -> ManifestLocation {
         .commit_handler
         .list_manifest_locations_since(
             &rebasing.table_state.base,
-            rebasing.table_state.object_store.as_ref(),
+            rebasing.table_state.storage.as_ref(),
             rebasing.manifest.version,
         )
         .try_filter(|location| std::future::ready(location.version == version))
@@ -1889,12 +1889,7 @@ async fn commit_overlay(
         .clone()
         .join(DATA_DIR)
         .join(filename.as_str());
-    let obj_writer = dataset
-        .table_state
-        .object_store
-        .create(&path)
-        .await
-        .unwrap();
+    let obj_writer = dataset.table_state.storage.create(&path).await.unwrap();
     let file_version = LanceFileVersion::Stable.resolve();
     let mut writer = lance_file::versions::create_writer(
         file_version,

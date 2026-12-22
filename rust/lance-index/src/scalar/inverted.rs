@@ -1528,7 +1528,7 @@ mod tests {
     };
     use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
     use lance_core::{ROW_ID, utils::tempfile::TempDir};
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
     use rstest::rstest;
 
     #[test]
@@ -1655,7 +1655,7 @@ mod tests {
             let cache = Arc::new(LanceCache::no_cache());
             let directory = TempDir::default();
             let store = Arc::new(LanceIndexStore::new(
-                ObjectStore::local().into(),
+                Storage::local().into(),
                 directory.obj_path(),
                 cache.clone(),
             ));

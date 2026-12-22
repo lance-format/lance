@@ -47,7 +47,7 @@ use lance_index_core::remapping::{
     BatchRowIdRemapper, remap_record_batch_async, remap_row_addrs_tree_map_async,
 };
 use lance_index_core::remapping::{RowAddrTranslator, RowAddrTranslatorRef};
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Storage;
 use lance_select::{NullableRowAddrSet, RowAddrTreeMap, RowSetOps};
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
@@ -850,7 +850,7 @@ impl RTreeIndex {
         ));
         let tmpdir = Arc::new(TempDir::default());
         let spill_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -959,7 +959,7 @@ impl RTreeIndex {
         // read back as the owned stream the tree builder consumes.
         let tmpdir = Arc::new(TempDir::default());
         let spill_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -1667,7 +1667,7 @@ impl BasicTrainer for RTreeIndexPlugin {
         let bbox_data = Self::convert_bbox_stream(data)?;
         let tmpdir = Arc::new(TempDir::default());
         let spill_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -1987,7 +1987,7 @@ mod tests {
     ) {
         let tmpdir = TempObjDir::default();
         let store = LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         );
@@ -2047,7 +2047,7 @@ mod tests {
 
         let tmpdir = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -2267,7 +2267,7 @@ mod tests {
 
         let tmpdir = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -2377,7 +2377,7 @@ mod tests {
             .collect();
         let first_tmpdir = TempObjDir::default();
         let first_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             first_tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -2450,7 +2450,7 @@ mod tests {
             train_index(&second_builder.finish(), Some(8)).await;
         let merged_tmpdir = TempObjDir::default();
         let merged_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             merged_tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -2511,7 +2511,7 @@ mod tests {
 
         let old_tmpdir = TempObjDir::default();
         let old_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             old_tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -2546,7 +2546,7 @@ mod tests {
 
         let new_tmpdir = TempObjDir::default();
         let new_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             new_tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -2621,7 +2621,7 @@ mod tests {
         };
         let remapped_tmpdir = TempObjDir::default();
         let remapped_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             remapped_tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -2785,7 +2785,7 @@ mod tests {
         let moved_null = u64::from(RowAddress::new_from_parts(3, 1));
         let remapped_tmpdir = TempObjDir::default();
         let remapped_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             remapped_tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -2915,7 +2915,7 @@ mod tests {
         );
         let dest_tmpdir = TempObjDir::default();
         let dest_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             dest_tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3025,7 +3025,7 @@ mod tests {
 
         let tmpdir = TempObjDir::default();
         let new_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3332,7 +3332,7 @@ mod tests {
         let merge = |sources: Vec<Arc<RTreeIndex>>| async move {
             let tmpdir = TempObjDir::default();
             let dest_store = Arc::new(LanceIndexStore::new(
-                Arc::new(ObjectStore::local()),
+                Arc::new(Storage::local()),
                 tmpdir.clone(),
                 Arc::new(LanceCache::no_cache()),
             ));

@@ -8,12 +8,11 @@ use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
-use lance_io::object_store::{
-    EXPIRES_AT_MILLIS_KEY, OBJECT_STORE_CACHE_PRUNE_THRESHOLD_OPTION, ObjectStore,
-    ObjectStoreParams, ObjectStoreRegistry, REFRESH_OFFSET_MILLIS_KEY, parse_base_scoped_key,
-    uri_to_url,
-};
 use lance_io::storage::Path;
+use lance_io::storage::{
+    EXPIRES_AT_MILLIS_KEY, REFRESH_OFFSET_MILLIS_KEY, STORAGE_CACHE_PRUNE_THRESHOLD_OPTION,
+    Storage, StorageParams, StorageRegistry, parse_base_scoped_key, uri_to_url,
+};
 use lance_namespace::LanceNamespace;
 use lance_namespace::models::{
     CreateTableVersionRequest, DescribeTableRequest, DescribeTableVersionRequest,
@@ -95,8 +94,8 @@ impl LanceNamespaceExternalManifestStore {
         table_id: Vec<String>,
         table_uri: &str,
     ) -> Result<Self> {
-        let table_root = lance_io::object_store::ObjectStore::extract_path_from_uri(
-            Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
+        let table_root = lance_io::storage::Storage::extract_path_from_uri(
+            Arc::new(lance_io::storage::StorageRegistry::default()),
             table_uri,
         )?;
         Ok(Self::new(namespace_client, table_id, table_root))
@@ -216,9 +215,9 @@ impl LanceNamespaceExternalManifestStore {
     async fn check_table_location(
         &self,
         table_uri: &str,
-        object_store: &ObjectStore,
-        registry: &ObjectStoreRegistry,
-        store_params: Option<&ObjectStoreParams>,
+        storage: &Storage,
+        registry: &StorageRegistry,
+        store_params: Option<&StorageParams>,
         caller_keys: Option<&HashSet<String>>,
     ) -> Result<()> {
         let table = self
@@ -242,11 +241,11 @@ impl LanceNamespaceExternalManifestStore {
                 url.scheme()
             ))
         })?;
-        let opened_options = store_params.and_then(ObjectStoreParams::storage_options);
+        let opened_options = store_params.and_then(StorageParams::storage_options);
         let mut storage_options = table.storage_options;
         if let (Some(keys), Some(opened)) = (caller_keys, opened_options) {
             for (key, value) in opened {
-                if keys.contains(key) || is_client_tuning(key, object_store) {
+                if keys.contains(key) || is_client_tuning(key, storage) {
                     storage_options
                         .get_or_insert_with(HashMap::new)
                         .entry(key.clone())
@@ -263,7 +262,7 @@ impl LanceNamespaceExternalManifestStore {
                 opened_options.unwrap_or(&empty),
                 current.unwrap_or(&empty),
             )
-            || provider.calculate_object_store_prefix(&url, current)? != object_store.store_prefix
+            || provider.calculate_storage_prefix(&url, current)? != storage.store_prefix
         {
             return Err(Error::invalid_input(format!(
                 "Namespace table {:?} no longer refers to the opened location",
@@ -277,7 +276,7 @@ impl LanceNamespaceExternalManifestStore {
         &self,
         base: &Path,
         branch: Option<&str>,
-        store: &ObjectStore,
+        store: &Storage,
         record: TableVersion,
     ) -> Result<DateTime<Utc>> {
         let version = record.version as u64;
@@ -336,7 +335,7 @@ impl LanceNamespaceExternalManifestStore {
         branch: Option<&str>,
         version: i64,
         catalog_tag: bool,
-        store: &ObjectStore,
+        store: &Storage,
     ) -> Result<Option<ManifestLocation>> {
         if matches!(version, -1 | 0) {
             return Err(Error::invalid_input(format!(
@@ -405,7 +404,7 @@ fn retention_location(url: &Url) -> (&str, &str, &str) {
 // Explicit handlers can receive an already merged map from a binding. Without
 // provenance, only restore tuning that cannot select a different store. In
 // particular, a missing endpoint, proxy or provider option may be a withdrawal.
-fn is_client_tuning(key: &str, store: &ObjectStore) -> bool {
+fn is_client_tuning(key: &str, store: &Storage) -> bool {
     let key = key.to_ascii_lowercase();
     if matches!(
         key.as_str(),
@@ -422,7 +421,7 @@ fn is_client_tuning(key: &str, store: &ObjectStore) -> bool {
             | "client_backoff_init_ms"
             | "client_backoff_max_ms"
             | "client_backoff_base"
-            | OBJECT_STORE_CACHE_PRUNE_THRESHOLD_OPTION
+            | STORAGE_CACHE_PRUNE_THRESHOLD_OPTION
             | REFRESH_OFFSET_MILLIS_KEY
             | "block_size"
             | "default_content_type"
@@ -501,9 +500,9 @@ impl VersionTagResolver for LanceNamespaceExternalManifestStore {
         &'a self,
         base: &'a Path,
         uri: &'a str,
-        store: &'a ObjectStore,
-        registry: Arc<ObjectStoreRegistry>,
-        params: Option<&'a ObjectStoreParams>,
+        store: &'a Storage,
+        registry: Arc<StorageRegistry>,
+        params: Option<&'a StorageParams>,
     ) -> Option<VersionTimestamps<'a>> {
         if self.versions_derived_from_storage() {
             return None;
@@ -591,12 +590,12 @@ impl VersionTagResolver for LanceNamespaceExternalManifestStore {
     async fn resolve_version_tags(
         &self,
         table_uri: &str,
-        object_store: &ObjectStore,
-        registry: &ObjectStoreRegistry,
-        store_params: Option<&ObjectStoreParams>,
+        storage: &Storage,
+        registry: &StorageRegistry,
+        store_params: Option<&StorageParams>,
         tags: &mut VersionTags,
     ) -> Result<Vec<(String, ManifestLocation)>> {
-        self.check_table_location(table_uri, object_store, registry, store_params, None)
+        self.check_table_location(table_uri, storage, registry, store_params, None)
             .await?;
 
         // A storage tag may predate catalog registration. Only a catalog pin
@@ -669,12 +668,12 @@ impl VersionTagResolver for LanceNamespaceExternalManifestStore {
                 async move {
                     let name = (branch != MAIN_BRANCH).then_some(branch.as_str());
                     let manifest = self
-                        .tagged_manifest(root, name, version as i64, in_catalog, object_store)
+                        .tagged_manifest(root, name, version as i64, in_catalog, storage)
                         .await?;
                     Ok(manifest.map(|location| (branch, location)))
                 }
             })
-            .buffer_unordered(object_store.io_parallelism())
+            .buffer_unordered(storage.io_parallelism())
             .try_filter_map(|manifest| std::future::ready(Ok(manifest)))
             .try_collect()
             .await
@@ -815,7 +814,7 @@ impl ExternalManifestStore for LanceNamespaceExternalManifestStore {
         staging_path: &Path,
         size: u64,
         e_tag: Option<String>,
-        _object_store: &ObjectStore,
+        _storage: &Storage,
         naming_scheme: ManifestNamingScheme,
     ) -> Result<ManifestLocation> {
         // create_table_version reads staging manifest and writes to final location

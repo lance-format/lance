@@ -1257,7 +1257,7 @@ async fn test_target_scan_reads_only_needed_columns(
     .await
     .unwrap();
     let ds = Arc::new(ds);
-    ds.table_state.object_store.io_stats_incremental();
+    ds.table_state.storage.io_stats_incremental();
 
     let mut source = target.slice(0, 4);
     if !full_schema {
@@ -1279,11 +1279,7 @@ async fn test_target_scan_reads_only_needed_columns(
     let reader = RecordBatchIterator::new([Ok(source.clone())], source.schema());
     let (_, stats) = job.execute_reader(reader).await.unwrap();
     assert_eq!(stats.num_updated_rows, if insert_only { 0 } else { 4 });
-    let read_bytes = ds
-        .table_state
-        .object_store
-        .io_stats_incremental()
-        .read_bytes;
+    let read_bytes = ds.table_state.storage.io_stats_incremental().read_bytes;
     // Stored pages come out a little smaller than the generated payloads.
     let all_payloads = ROWS * PAYLOAD_BYTES;
     assert_eq!(

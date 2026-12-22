@@ -80,7 +80,7 @@ use lance_io::local::to_local_path;
 use lance_io::spill::SpillStore;
 use lance_io::storage::Path;
 use lance_io::stream::{BatchStream, RecordBatchStream};
-use lance_io::{object_store::ObjectStore, stream::RecordBatchStreamAdapter};
+use lance_io::{storage::Storage, stream::RecordBatchStreamAdapter};
 use lance_linalg::distance::{DistanceType, Dot, L2, Normalize};
 use lance_linalg::kernels::normalize_fsl;
 use lance_table::format::IndexFile;
@@ -648,7 +648,7 @@ impl ExistingIndex {
 // To build the index for given IVF, quantizer, data stream,
 // call `with_ivf`, `with_quantizer`, `shuffle_data_input`, and `build` in order.
 pub struct IvfIndexBuilder<S: IvfSubIndex, Q: Quantization> {
-    store: ObjectStore,
+    store: Storage,
     column: String,
     index_dir: Path,
     distance_type: DistanceType,
@@ -914,7 +914,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         }
         let format_version = dataset_format_version(&dataset);
         Ok(Self {
-            store: dataset.table_state.object_store.as_ref().clone(),
+            store: dataset.table_state.storage.as_ref().clone(),
             column,
             index_dir,
             distance_type,
@@ -980,7 +980,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
 
         let format_version = dataset_format_version(&dataset);
         Ok(Self {
-            store: dataset.table_state.object_store.as_ref().clone(),
+            store: dataset.table_state.storage.as_ref().clone(),
             column,
             index_dir,
             distance_type: ivf_index.metric_type(),
@@ -1882,7 +1882,7 @@ async fn take_partition_batches(
 
 /// Where and how `merge_partitions` writes the index files.
 struct MergeTarget<'a> {
-    store: &'a ObjectStore,
+    store: &'a Storage,
     index_dir: &'a Path,
     format_version: ConcreteFileVersion,
     distance_type: DistanceType,
@@ -3038,7 +3038,7 @@ mod tests {
                 assert!(
                     !dataset
                         .table_state
-                        .object_store
+                        .storage
                         .exists(&index_dir.join(INDEX_FILE_NAME))
                         .await?
                 );
@@ -3096,7 +3096,7 @@ mod tests {
         }
 
         let index = IVFIndex::<FlatIndex, FlatQuantizer>::try_new(
-            dataset.table_state.object_store.clone(),
+            dataset.table_state.storage.clone(),
             dataset.indices_dir(),
             uuid,
             None,
@@ -5631,7 +5631,7 @@ mod tests {
         )
         .unwrap();
         let ivf = IvfModel::new(centroids, None);
-        let store = ObjectStore::local();
+        let store = Storage::local();
         let quantizer_field = arrow_schema::Field::new(
             PQ_CODE_COLUMN,
             DataType::FixedSizeList(

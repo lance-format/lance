@@ -10,7 +10,7 @@ use lance_core::{
     deepsize::{Context, DeepSizeOf},
 };
 use lance_io::storage::Path;
-use lance_io::{object_store::ObjectStore, spill::SpillStore, traits::Reader};
+use lance_io::{spill::SpillStore, storage::Storage, traits::Reader};
 use lance_table::io::commit::ManifestLocation;
 use tokio::io::AsyncWriteExt;
 
@@ -19,9 +19,9 @@ use super::tagged_manifest::read_range;
 #[derive(Debug, Clone)]
 enum Source {
     Tail(Bytes),
-    Conditional(Arc<ObjectStore>, String),
+    Conditional(Arc<Storage>, String),
     ConditionalWithTail {
-        store: Arc<ObjectStore>,
+        store: Arc<Storage>,
         etag: String,
         tail_start: usize,
         tail: Bytes,
@@ -38,7 +38,7 @@ pub(super) struct TaggedReader {
 
 impl TaggedReader {
     pub(super) fn conditional(
-        store: &ObjectStore,
+        store: &Storage,
         location: &ManifestLocation,
         size: usize,
         etag: &str,
@@ -52,7 +52,7 @@ impl TaggedReader {
     }
 
     pub(super) fn conditional_with_tail(
-        store: &ObjectStore,
+        store: &Storage,
         location: &ManifestLocation,
         size: usize,
         etag: &str,
@@ -179,7 +179,7 @@ impl Reader for TaggedReader {
 /// V1 can put dictionary values before the inline transaction. Without a
 /// validator a single response must cover the values and their descriptors.
 pub(super) async fn dictionary_snapshot_with_meta(
-    store: &ObjectStore,
+    store: &Storage,
     location: &ManifestLocation,
     spills: &dyn SpillStore,
 ) -> Result<(lance_io::storage::ObjectMeta, Box<dyn Reader>)> {
@@ -202,7 +202,7 @@ pub(super) async fn spill_snapshot(
 }
 
 pub(super) async fn dictionary_snapshot(
-    store: &ObjectStore,
+    store: &Storage,
     location: &ManifestLocation,
     spills: &dyn SpillStore,
 ) -> Result<Box<dyn Reader>> {

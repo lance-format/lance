@@ -107,7 +107,7 @@ async fn test_inherited_invalid_auto_cleanup_interval_can_be_repaired(
     // Persist a configuration an older writer could publish.
     let mut manifest = dataset.manifest().clone();
     manifest.config.insert(key.into(), "invalid".into());
-    let store = dataset.object_store(None).await.unwrap();
+    let store = dataset.storage(None).await.unwrap();
     write_manifest_file_to_path(
         &store,
         &mut manifest,
@@ -893,7 +893,7 @@ async fn test_rename_commit_handler_reports_published_e_tag() {
         .resolve_version_location(
             &dataset.table_state.base,
             dataset.manifest.version,
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
         )
         .await
         .unwrap();
@@ -982,7 +982,7 @@ impl CommitHandler for InjectForeignCommitHandler {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &Path,
-        object_store: &ObjectStore,
+        storage: &Storage,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
@@ -995,7 +995,7 @@ impl CommitHandler for InjectForeignCommitHandler {
                     &mut foreign_manifest,
                     None,
                     base_path,
-                    object_store,
+                    storage,
                     manifest_writer,
                     naming_scheme,
                     Some(foreign_transaction),
@@ -1009,7 +1009,7 @@ impl CommitHandler for InjectForeignCommitHandler {
                 manifest,
                 indices,
                 base_path,
-                object_store,
+                storage,
                 manifest_writer,
                 naming_scheme,
                 transaction,
@@ -1161,7 +1161,7 @@ async fn test_unsafe_commit_handler() {
 
 #[tokio::test]
 async fn test_roundtrip_transaction_file() {
-    let object_store = ObjectStore::memory();
+    let storage = Storage::memory();
     let base_path = Path::from("test");
     let transaction = Transaction::new(
         42,
@@ -1170,13 +1170,13 @@ async fn test_roundtrip_transaction_file() {
     );
 
     let file_name = write_transaction_file(
-        &object_store,
+        &storage,
         &base_path,
         &pb::Transaction::try_from(&transaction).unwrap(),
     )
     .await
     .unwrap();
-    let read_transaction = read_transaction_file(&object_store, &base_path, &file_name)
+    let read_transaction = read_transaction_file(&storage, &base_path, &file_name)
         .await
         .unwrap();
 
@@ -1314,7 +1314,7 @@ async fn test_commit_survives_an_index_it_cannot_open() {
     let broken = dataset.load_index_by_name("id_idx").await.unwrap().unwrap();
     dataset
         .table_state
-        .object_store
+        .storage
         .remove_dir_all(dataset.indices_dir().join(broken.uuid.to_string()))
         .await
         .unwrap();
@@ -1334,7 +1334,7 @@ async fn test_commit_survives_an_index_it_cannot_open() {
     // emits one - untrained indices get an empty bitmap, not none at all - so
     // the state an old manifest arrives in is set here by hand.
     let indices = read_manifest_indexes(
-        &dataset.table_state.object_store,
+        &dataset.table_state.storage,
         &dataset.table_state.manifest_location,
         &dataset.manifest,
     )
@@ -1365,7 +1365,7 @@ async fn test_commit_survives_an_index_it_cannot_open() {
     dataset.delete("false").await.unwrap();
 
     let migrated = read_manifest_indexes(
-        &dataset.table_state.object_store,
+        &dataset.table_state.storage,
         &dataset.table_state.manifest_location,
         &dataset.manifest,
     )
@@ -1450,7 +1450,7 @@ async fn test_catch_up_reuses_transaction_after_large_local_manifest_read() {
         .load()
         .await
         .unwrap();
-    let store = &base.table_state.object_store;
+    let store = &base.table_state.storage;
     assert!(store.has_direct_local_paths());
     assert!(!Arc::ptr_eq(&writer.session, &base.session));
 
@@ -1735,7 +1735,7 @@ impl CommitHandler for FailingCommitHandler {
         _manifest: &mut Manifest,
         _indices: Option<Vec<IndexMetadata>>,
         _base_path: &Path,
-        _object_store: &ObjectStore,
+        _storage: &Storage,
         _manifest_writer: ManifestWriter,
         _naming_scheme: ManifestNamingScheme,
         _transaction: Option<lance_table::format::Transaction>,
@@ -1916,7 +1916,7 @@ impl CommitHandler for ConcurrentCommitHandler {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &Path,
-        object_store: &ObjectStore,
+        storage: &Storage,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
@@ -1929,7 +1929,7 @@ impl CommitHandler for ConcurrentCommitHandler {
                 manifest,
                 indices,
                 base_path,
-                object_store,
+                storage,
                 manifest_writer,
                 naming_scheme,
                 transaction,
@@ -2141,7 +2141,7 @@ async fn test_append_idempotency_after_recreate_at_same_uri(
     // Even a conflicting entry under the current generation's key must not
     // affect idempotency, which makes its decision from the recorded history.
     let cache_key =
-        ManifestTransactionKey::new(&latest.table_state.object_store, latest.manifest_location())
+        ManifestTransactionKey::new(&latest.table_state.storage, latest.manifest_location())
             .unwrap();
     latest
         .table_state
@@ -2206,7 +2206,7 @@ async fn test_append_idempotency_refuses_missing_history() {
     assert_eq!(builder.execute(other).await.unwrap().version().version, 3);
     dataset
         .table_state
-        .object_store
+        .storage
         .delete(&winner.table_state.manifest_location.path)
         .await
         .unwrap();
@@ -2306,7 +2306,7 @@ async fn test_batch_append_idempotency_refuses_missing_history() {
     assert_eq!(builder.execute(other).await.unwrap().version().version, 3);
     dataset
         .table_state
-        .object_store
+        .storage
         .delete(&winner.dataset.table_state.manifest_location.path)
         .await
         .unwrap();
@@ -2490,7 +2490,7 @@ async fn test_commit_verifies_inline_transaction_without_transaction_file() {
     handler.fail_next(AmbiguousFailure::LandAndConflict);
     let (manifest, _) = commit_transaction(
         &dataset,
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         handler.as_ref(),
         &transaction,
         CommitTransactionOptions::new(
@@ -2561,7 +2561,7 @@ async fn foreign_create_keeps_files_when_a_delayed_write_can_still_land(#[case] 
             manifest: &mut Manifest,
             indices: Option<Vec<IndexMetadata>>,
             base_path: &Path,
-            object_store: &ObjectStore,
+            storage: &Storage,
             manifest_writer: ManifestWriter,
             naming_scheme: ManifestNamingScheme,
             transaction: Option<lance_table::format::Transaction>,
@@ -2573,7 +2573,7 @@ async fn foreign_create_keeps_files_when_a_delayed_write_can_still_land(#[case] 
                     manifest,
                     indices,
                     base_path,
-                    object_store,
+                    storage,
                     manifest_writer,
                     naming_scheme,
                     transaction,
@@ -2643,7 +2643,7 @@ async fn foreign_create_keeps_files_when_a_delayed_write_can_still_land(#[case] 
         let target = &competitor.table_state.manifest_location.path;
         competitor
             .table_state
-            .object_store
+            .storage
             .copy(&delayed_manifest_path(target), target)
             .await
             .unwrap();
@@ -2764,7 +2764,7 @@ impl CommitHandler for TransactionIdRecordingCommitHandler {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &Path,
-        object_store: &ObjectStore,
+        storage: &Storage,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
@@ -2774,7 +2774,7 @@ impl CommitHandler for TransactionIdRecordingCommitHandler {
                 manifest,
                 indices,
                 base_path,
-                object_store,
+                storage,
                 manifest_writer,
                 naming_scheme,
                 transaction,
@@ -2787,7 +2787,7 @@ impl CommitHandler for TransactionIdRecordingCommitHandler {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &Path,
-        object_store: &ObjectStore,
+        storage: &Storage,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
@@ -2811,7 +2811,7 @@ impl CommitHandler for TransactionIdRecordingCommitHandler {
                 manifest,
                 indices,
                 base_path,
-                object_store,
+                storage,
                 manifest_writer,
                 naming_scheme,
                 transaction,
@@ -2833,7 +2833,7 @@ impl CommitHandler for ForwardingCommitHandler {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &Path,
-        object_store: &ObjectStore,
+        storage: &Storage,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
@@ -2843,7 +2843,7 @@ impl CommitHandler for ForwardingCommitHandler {
                 manifest,
                 indices,
                 base_path,
-                object_store,
+                storage,
                 manifest_writer,
                 naming_scheme,
                 transaction,
@@ -2856,7 +2856,7 @@ impl CommitHandler for ForwardingCommitHandler {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &Path,
-        object_store: &ObjectStore,
+        storage: &Storage,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
@@ -2868,7 +2868,7 @@ impl CommitHandler for ForwardingCommitHandler {
                 manifest,
                 indices,
                 base_path,
-                object_store,
+                storage,
                 manifest_writer,
                 naming_scheme,
                 transaction,
@@ -3025,7 +3025,7 @@ impl CommitHandler for InlineRecordingCommitHandler {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &Path,
-        object_store: &ObjectStore,
+        storage: &Storage,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
@@ -3036,7 +3036,7 @@ impl CommitHandler for InlineRecordingCommitHandler {
                 manifest,
                 indices,
                 base_path,
-                object_store,
+                storage,
                 manifest_writer,
                 naming_scheme,
                 transaction,
@@ -3403,7 +3403,7 @@ async fn committed_manifest_message(dataset: &Dataset) -> Vec<u8> {
     let location = dataset.manifest_location();
     let file = dataset
         .table_state
-        .object_store
+        .storage
         .read_one_all(&location.path)
         .await
         .unwrap();
@@ -3530,7 +3530,7 @@ async fn test_cleanup_keeps_index_dir_referenced_by_latest_manifest() {
     assert!(
         !dataset
             .table_state
-            .object_store
+            .storage
             .read_dir(index_dir.clone())
             .await
             .unwrap()
@@ -3547,7 +3547,7 @@ async fn test_cleanup_keeps_index_dir_referenced_by_latest_manifest() {
     );
     let error = commit_transaction(
         &dataset,
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         dataset.table_state.commit_handler.as_ref(),
         &transaction,
         CommitTransactionOptions::new(
@@ -3569,7 +3569,7 @@ async fn test_cleanup_keeps_index_dir_referenced_by_latest_manifest() {
     assert!(
         !dataset
             .table_state
-            .object_store
+            .storage
             .read_dir(index_dir)
             .await
             .unwrap()
@@ -3619,13 +3619,13 @@ impl CommitHandler for LockWithDelayedManifestWrite {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &Path,
-        object_store: &ObjectStore,
+        storage: &Storage,
         _: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
     ) -> std::result::Result<ManifestLocation, CommitError> {
         fn time_out_manifest_write<'a>(
-            store: &'a ObjectStore,
+            store: &'a Storage,
             manifest: &'a mut Manifest,
             indices: Option<Vec<IndexMetadata>>,
             path: &'a Path,
@@ -3650,7 +3650,7 @@ impl CommitHandler for LockWithDelayedManifestWrite {
                 manifest,
                 indices,
                 base_path,
-                object_store,
+                storage,
                 time_out_manifest_write,
                 naming_scheme,
                 transaction,
@@ -3684,7 +3684,7 @@ async fn test_minted_index_dir_after_commit_conflict(#[case] late_write: bool) {
     assert!(
         !dataset
             .table_state
-            .object_store
+            .storage
             .read_dir(index_dir.clone())
             .await
             .unwrap()
@@ -3724,7 +3724,7 @@ async fn test_minted_index_dir_after_commit_conflict(#[case] late_write: bool) {
     };
     let error = commit_transaction(
         &dataset,
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         handler.as_ref(),
         &transaction,
         CommitTransactionOptions::new(
@@ -3747,7 +3747,7 @@ async fn test_minted_index_dir_after_commit_conflict(#[case] late_write: bool) {
         assert!(
             !dataset
                 .table_state
-                .object_store
+                .storage
                 .read_dir(index_dir)
                 .await
                 .unwrap()
@@ -3756,7 +3756,7 @@ async fn test_minted_index_dir_after_commit_conflict(#[case] late_write: bool) {
         );
         dataset
             .table_state
-            .object_store
+            .storage
             .rename_if_not_exists(&delayed_manifest_path(&target), &target)
             .await
             .unwrap();
@@ -3771,7 +3771,7 @@ async fn test_minted_index_dir_after_commit_conflict(#[case] late_write: bool) {
         assert!(
             dataset
                 .table_state
-                .object_store
+                .storage
                 .read_dir(index_dir)
                 .await
                 .unwrap()
@@ -3878,7 +3878,7 @@ async fn test_pinned_decision_does_not_rerun_on_delayed_manifest_write(#[case] v
     assert!(
         dataset
             .table_state
-            .object_store
+            .storage
             .exists(&data_path)
             .await
             .unwrap(),
@@ -3887,7 +3887,7 @@ async fn test_pinned_decision_does_not_rerun_on_delayed_manifest_write(#[case] v
 
     dataset
         .table_state
-        .object_store
+        .storage
         .rename_if_not_exists(&delayed_manifest_path(&target), &target)
         .await
         .unwrap();

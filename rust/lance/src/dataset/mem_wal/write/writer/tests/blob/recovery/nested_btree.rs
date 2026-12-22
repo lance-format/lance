@@ -14,7 +14,7 @@ use datafusion::physical_plan::{ExecutionPlan, collect, displayable};
 use datafusion::prelude::SessionContext;
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::StorageParams;
 use lance_table::format::{IndexMetadata, Manifest};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -180,7 +180,7 @@ impl DatasetCache for ScalarDisabled {
         &self,
         path: &str,
         _session: Option<Arc<Session>>,
-        store_params: Option<ObjectStoreParams>,
+        store_params: Option<StorageParams>,
     ) -> Result<Arc<Dataset>> {
         let session = Arc::new(Session::default().with_cache_identity(None));
         let mut builder = DatasetBuilder::from_uri(path).with_session(session);

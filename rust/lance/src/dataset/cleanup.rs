@@ -80,8 +80,8 @@ use lance_core::{
         tracing::{DATASET_CLEANING_EVENT, TRACE_DATASET_EVENTS},
     },
 };
-use lance_io::object_store::ObjectStore;
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_table::{
     format::{IndexMetadata, Manifest, is_detached_version},
     io::commit::{ManifestLocation, ManifestNamingScheme},
@@ -112,14 +112,14 @@ struct ReferencedFiles {
 #[derive(Default)]
 struct BaseDataReferences {
     directories: HashMap<u32, Path>,
-    bases_with_different_path_encoding: HashMap<u32, Arc<ObjectStore>>,
+    bases_with_different_path_encoding: HashMap<u32, Arc<Storage>>,
     local_external_data: Vec<((String, u32), LocalExternalData)>,
     skip_local_data_gc: bool,
 }
 
 #[derive(Clone, Debug)]
 struct LocalExternalData {
-    store: Arc<ObjectStore>,
+    store: Arc<Storage>,
     paths: HashSet<Path>,
     sidecar_dirs: HashSet<Path>,
 }
@@ -906,7 +906,7 @@ impl<'a> CleanupTask<'a> {
         } else if delete_execution.is_none() {
             let concurrency = operation
                 .delete_concurrency
-                .unwrap_or_else(|| operation.dataset.table_state.object_store.io_parallelism());
+                .unwrap_or_else(|| operation.dataset.table_state.storage.io_parallelism());
             validate_delete_concurrency(concurrency)?;
             delete_execution = Some(Arc::new(DeleteExecution {
                 concurrency,
@@ -921,7 +921,7 @@ impl<'a> CleanupTask<'a> {
         }
         let managed_scan_permits = managed_scan_permits.unwrap_or_else(|| {
             Arc::new(Semaphore::new(
-                operation.dataset.table_state.object_store.io_parallelism(),
+                operation.dataset.table_state.storage.io_parallelism(),
             ))
         });
         Ok(Self {

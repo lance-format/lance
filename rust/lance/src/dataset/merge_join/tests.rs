@@ -3022,7 +3022,7 @@ async fn test_merge_list_boolean_reproducer_flushes_bounded_encoder_pages(
         .last()
         .expect("merged column data file");
     let data_path = ds.data_dir().join(new_data_file.path.as_str());
-    let store = ds.object_store(None).await.unwrap();
+    let store = ds.storage(None).await.unwrap();
     let scheduler = lance_io::scheduler::ScanScheduler::new(
         store.clone(),
         lance_io::scheduler::SchedulerConfig::max_bandwidth(store.as_ref()),

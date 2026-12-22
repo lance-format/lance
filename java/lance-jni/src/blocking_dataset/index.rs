@@ -446,7 +446,7 @@ async fn stored_index_bitmaps(dataset: &Dataset) -> Result<HashMap<Uuid, IndexMe
     {
         return Ok(HashMap::new());
     }
-    let store = dataset.object_store(None).await?;
+    let store = dataset.storage(None).await?;
     let stored =
         read_manifest_indexes(&store, dataset.manifest_location(), dataset.manifest()).await?;
     Ok(stored

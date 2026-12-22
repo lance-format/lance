@@ -12,12 +12,12 @@ use futures::stream::BoxStream;
 use lance_core::utils::tempfile::TempStdDir;
 use lance_derive::async_trait;
 use lance_file::version::LanceFileVersion;
-use lance_io::object_store::{ObjectStoreParams, ObjectStoreProvider, ObjectStoreRegistry};
 use lance_io::storage::{
     BackendConfig, BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload,
     ObjectMeta, PaginatedListOptions, PaginatedListResult, PutMultipartOptions, PutOptions,
     PutPayload, PutResult, RenameOptions, Result as StorageResult, StorageBackend,
 };
+use lance_io::storage::{StorageParams, StorageProvider, StorageRegistry};
 use lance_io::utils::testing::memory_backend;
 use lance_io::utils::tracking_store::IOTracker;
 #[cfg(feature = "huggingface")]
@@ -37,7 +37,7 @@ struct BlobProvider {
     origin: Arc<dyn StorageBackend>,
     tracker: IOTracker,
     calls: AtomicUsize,
-    params: Mutex<Vec<ObjectStoreParams>>,
+    params: Mutex<Vec<StorageParams>>,
 }
 
 impl Default for BlobProvider {
@@ -52,8 +52,8 @@ impl Default for BlobProvider {
 }
 
 #[async_trait]
-impl ObjectStoreProvider for BlobProvider {
-    async fn new_backend(&self, _uri: Url, params: &ObjectStoreParams) -> Result<BackendConfig> {
+impl StorageProvider for BlobProvider {
+    async fn new_backend(&self, _uri: Url, params: &StorageParams) -> Result<BackendConfig> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         self.params.lock().unwrap().push(params.clone());
         let mut config = BackendConfig::new(self.tracker.wrap("", self.origin.clone()), "memory");
@@ -75,7 +75,7 @@ impl ObjectStoreProvider for BlobProvider {
             .map_err(|error| Error::invalid_input(format!("Invalid source path: {error}")))
     }
 
-    fn calculate_object_store_prefix(
+    fn calculate_storage_prefix(
         &self,
         _uri: &Url,
         _options: Option<&HashMap<String, String>>,
@@ -226,7 +226,7 @@ async fn test_external_write_policy_and_error(
 ) {
     let dir = TempStdDir::default();
     let provider = Arc::new(BlobProvider::default());
-    let registry = Arc::new(ObjectStoreRegistry::default());
+    let registry = Arc::new(StorageRegistry::default());
     registry.insert("probe", provider.clone());
     let policy = if is_controlled {
         UnregisteredExternalBlobPolicy::Deny
@@ -339,7 +339,7 @@ async fn test_external_write_policy_and_error(
 
 #[rstest]
 #[case::file("file:///etc/passwd")]
-#[case::object_store("file-object-store:///etc/passwd")]
+#[case::storage("file-object-store:///etc/passwd")]
 #[case::uring("file+uring:///etc/passwd")]
 #[case::bare("/etc/passwd")]
 #[case::relative("relative/payload")]
@@ -348,7 +348,7 @@ async fn test_external_write_denies_filtered_providers(
     #[case] uri: &str,
     #[values(false, true)] allow_outside: bool,
 ) {
-    let registry = ObjectStoreRegistry::default();
+    let registry = StorageRegistry::default();
     let source = Arc::new(BlobProvider::default());
     for scheme in ["file", "file-object-store", "file+uring"] {
         registry.insert(scheme, source.clone());
@@ -439,7 +439,7 @@ async fn test_explicit_ingest_keeps_its_source_access_under_deny() {
 async fn test_unregistered_external_blob_policy(#[case] size: u64, #[case] prefetch: bool) {
     let fixture = create_multi_base_blob_v2_fixture(vec![1], None, false).await;
     let provider = Arc::new(BlobProvider::default());
-    let registry = Arc::new(ObjectStoreRegistry::default());
+    let registry = Arc::new(StorageRegistry::default());
     registry.insert("probe", provider.clone());
     let session = Session::new(0, 0, registry)
         .with_unregistered_external_blob_policy(UnregisteredExternalBlobPolicy::Deny);
@@ -509,7 +509,7 @@ async fn test_unregistered_external_blob_denied_by_default_and_opt_in_works(
         .put(&Path::from("payload"), b"old".as_slice().into())
         .await
         .unwrap();
-    let registry = Arc::new(ObjectStoreRegistry::default());
+    let registry = Arc::new(StorageRegistry::default());
     registry.insert("probe", provider.clone());
     let session = Arc::new(Session::new(0, 0, registry));
     assert_eq!(
@@ -517,13 +517,13 @@ async fn test_unregistered_external_blob_denied_by_default_and_opt_in_works(
         UnregisteredExternalBlobPolicy::Allow
     );
     let cache = Arc::new(ImmutableCache::default());
-    let params = ObjectStoreParams {
+    let params = StorageParams {
         backend_wrappers: is_wrapped
             .then(|| cache.clone() as Arc<dyn BackendWrapper>)
             .into_iter()
             .collect(),
         storage_options_accessor: Some(Arc::new(
-            lance_io::object_store::StorageOptionsAccessor::with_static_options(HashMap::from([(
+            lance_io::storage::StorageOptionsAccessor::with_static_options(HashMap::from([(
                 "primary_secret".to_string(),
                 "must-not-leak".to_string(),
             )])),
@@ -639,7 +639,7 @@ async fn test_external_preserves_runtime_base_store(#[values(false, true)] is_wr
         )
         .await
         .unwrap();
-    let base_params = ObjectStoreParams {
+    let base_params = StorageParams {
         backend_wrappers: is_wrapped
             .then(|| Arc::new(IOTracker::default()) as Arc<dyn BackendWrapper>)
             .into_iter()
@@ -651,7 +651,7 @@ async fn test_external_preserves_runtime_base_store(#[values(false, true)] is_wr
         .load()
         .await
         .unwrap();
-    let store = dataset.object_store(Some(2)).await.unwrap();
+    let store = dataset.storage(Some(2)).await.unwrap();
     let root = dataset.table_view().blob_base_path(Some(2)).unwrap();
     store
         .put(&root.clone().join("payload"), b"old")
@@ -672,7 +672,7 @@ async fn test_external_preserves_runtime_base_store(#[values(false, true)] is_wr
         .await
         .unwrap();
     if !is_wrapped {
-        assert!(Arc::ptr_eq(file.object_store(), &store));
+        assert!(Arc::ptr_eq(file.storage(), &store));
     }
     assert_eq!(file.read().await.unwrap().as_ref(), b"old");
     store.put(&root.join("payload"), b"new").await.unwrap();
@@ -702,7 +702,7 @@ async fn test_external_bypasses_cache_and_managed_keeps_cache(
         .put(&payload_path, b"old".as_slice().into())
         .await
         .unwrap();
-    let registry = Arc::new(ObjectStoreRegistry::default());
+    let registry = Arc::new(StorageRegistry::default());
     registry.insert("probe", provider.clone());
     let session = Arc::new(
         Session::new(0, 0, registry).with_unregistered_external_blob_policy(if is_registered {
@@ -717,11 +717,11 @@ async fn test_external_bypasses_cache_and_managed_keeps_cache(
         ("credential".to_string(), "base-secret".to_string()),
         ("endpoint".to_string(), "base-endpoint".to_string()),
     ]);
-    let base_params = ObjectStoreParams {
+    let base_params = StorageParams {
         backend_wrappers: vec![cache.clone(), observer.clone()],
         block_size: Some(4096),
         storage_options_accessor: Some(Arc::new(
-            lance_io::object_store::StorageOptionsAccessor::with_static_options(options.clone()),
+            lance_io::storage::StorageOptionsAccessor::with_static_options(options.clone()),
         )),
         ..Default::default()
     };
@@ -777,8 +777,8 @@ async fn test_external_bypasses_cache_and_managed_keeps_cache(
     }
     let external_file = locator.locate(&external, 0).await.unwrap();
     assert!(!Arc::ptr_eq(
-        managed_file.object_store(),
-        external_file.object_store()
+        managed_file.storage(),
+        external_file.storage()
     ));
     observer.incremental_stats();
     assert_eq!(external_file.read().await.unwrap().as_ref(), b"old");
@@ -820,8 +820,8 @@ async fn test_external_bypasses_cache_and_managed_keeps_cache(
     assert_eq!(provider.params.lock().unwrap().len(), expected_bindings);
     // A scan shares this execution across batches, but creates a new locator per batch.
     let execution = Arc::new(ReadBlobsExecution::new(None));
-    let external_store = external_file.object_store();
-    let managed_store = managed_file.object_store();
+    let external_store = external_file.storage();
+    let managed_store = managed_file.storage();
     for batch in 0..4 {
         let payload: &[u8] = if batch % 2 == 0 { b"new" } else { b"now" };
         provider
@@ -845,7 +845,7 @@ async fn test_external_bypasses_cache_and_managed_keeps_cache(
                 )
                 .await
                 .unwrap();
-            assert!(Arc::ptr_eq(file.object_store(), external_store));
+            assert!(Arc::ptr_eq(file.storage(), external_store));
             entries.push(BlobEntry {
                 selection_index,
                 file,
@@ -866,7 +866,7 @@ async fn test_external_bypasses_cache_and_managed_keeps_cache(
         assert_eq!(stats.requests[0].range, Some(0..3));
 
         let managed_file = locator.locate(&managed, 0).await.unwrap();
-        assert!(Arc::ptr_eq(managed_file.object_store(), managed_store));
+        assert!(Arc::ptr_eq(managed_file.storage(), managed_store));
         let blobs = execute_blob_entries_with_execution(
             vec![BlobEntry {
                 selection_index: 0,
@@ -894,7 +894,7 @@ async fn test_external_bypasses_cache_and_managed_keeps_cache(
 #[tokio::test]
 async fn test_remote_dataset_rejects_local_base_and_external_blob_unconditionally() {
     let provider = Arc::new(BlobProvider::default());
-    let registry = Arc::new(ObjectStoreRegistry::default());
+    let registry = Arc::new(StorageRegistry::default());
     registry.insert("probe", provider);
     let session = Arc::new(Session::new(0, 0, registry));
 
@@ -926,7 +926,7 @@ async fn test_remote_dataset_rejects_local_base_and_external_blob_unconditionall
     // an explicit base_store_params grant.
     let opted_in = DatasetBuilder::from_uri(dataset.uri())
         .with_session(session.clone())
-        .with_base_store_params(&local_dir_uri, ObjectStoreParams::default())
+        .with_base_store_params(&local_dir_uri, StorageParams::default())
         .with_allow_external_blob_outside_bases(true)
         .load()
         .await
@@ -964,7 +964,7 @@ async fn test_remote_dataset_rejects_local_base_and_external_blob_unconditionall
         .unwrap();
     let err = DatasetBuilder::from_uri(dataset.uri())
         .with_session(session)
-        .with_base_store_params(&local_dir_uri, ObjectStoreParams::default())
+        .with_base_store_params(&local_dir_uri, StorageParams::default())
         .with_allow_external_blob_outside_bases(true)
         .load()
         .await
@@ -976,7 +976,7 @@ async fn test_remote_dataset_rejects_local_base_and_external_blob_unconditionall
 #[tokio::test]
 async fn test_same_store_shallow_clone_chained_clone_and_branch_work_without_grants() {
     let provider = Arc::new(BlobProvider::default());
-    let registry = Arc::new(ObjectStoreRegistry::default());
+    let registry = Arc::new(StorageRegistry::default());
     registry.insert("probe", provider);
     let session = Arc::new(Session::new(0, 0, registry));
 
@@ -1022,10 +1022,10 @@ async fn test_same_store_shallow_clone_chained_clone_and_branch_work_without_gra
         .unwrap();
     assert_eq!(reopened_chained.count_rows(None).await.unwrap(), 4);
     for &base_id in reopened_chained.manifest.base_paths.keys() {
-        let base_store = reopened_chained.object_store(Some(base_id)).await.unwrap();
+        let base_store = reopened_chained.storage(Some(base_id)).await.unwrap();
         assert!(Arc::ptr_eq(
             &base_store,
-            &reopened_chained.table_state.object_store
+            &reopened_chained.table_state.storage
         ));
     }
 
@@ -1045,15 +1045,15 @@ async fn test_same_store_shallow_clone_chained_clone_and_branch_work_without_gra
 #[tokio::test]
 async fn test_cross_store_base_denied_by_default_and_never_inherits_primary_credentials() {
     let provider = Arc::new(BlobProvider::default());
-    let registry = Arc::new(ObjectStoreRegistry::default());
+    let registry = Arc::new(StorageRegistry::default());
     registry.insert("probe", provider.clone());
     let session = Arc::new(Session::new(0, 0, registry));
 
     let batch = arrow_array::record_batch!(("id", Int32, [1, 2])).unwrap();
     let primary_options = HashMap::from([("secret_key".to_string(), "primary-secret".to_string())]);
-    let primary_params = ObjectStoreParams {
+    let primary_params = StorageParams {
         storage_options_accessor: Some(Arc::new(
-            lance_io::object_store::StorageOptionsAccessor::with_static_options(primary_options),
+            lance_io::storage::StorageOptionsAccessor::with_static_options(primary_options),
         )),
         ..Default::default()
     };
@@ -1115,11 +1115,9 @@ async fn test_cross_store_base_denied_by_default_and_never_inherits_primary_cred
 
     // Explicit prefix grant uses only its independent options (never primary credentials).
     let base_options = HashMap::from([("secret_key".to_string(), "base-b-secret".to_string())]);
-    let base_params = ObjectStoreParams {
+    let base_params = StorageParams {
         storage_options_accessor: Some(Arc::new(
-            lance_io::object_store::StorageOptionsAccessor::with_static_options(
-                base_options.clone(),
-            ),
+            lance_io::storage::StorageOptionsAccessor::with_static_options(base_options.clone()),
         )),
         ..Default::default()
     };
@@ -1131,7 +1129,7 @@ async fn test_cross_store_base_denied_by_default_and_never_inherits_primary_cred
         .load()
         .await
         .unwrap();
-    let _ = granted.object_store(Some(1)).await.unwrap();
+    let _ = granted.storage(Some(1)).await.unwrap();
     let recorded = provider.params.lock().unwrap().clone();
     assert!(
         recorded
@@ -1158,7 +1156,7 @@ async fn test_cross_store_base_denied_by_default_and_never_inherits_primary_cred
         .load()
         .await
         .unwrap();
-    let _ = legacy.object_store(Some(1)).await.unwrap();
+    let _ = legacy.storage(Some(1)).await.unwrap();
     let recorded = provider.params.lock().unwrap().clone();
     assert!(
         recorded.iter().any(|p| p.storage_options().is_none()),
@@ -1177,18 +1175,18 @@ async fn test_cross_store_base_denied_by_default_and_never_inherits_primary_cred
 #[cfg(feature = "huggingface")]
 #[tokio::test]
 async fn test_loaded_hf_base_inherits_primary_revision() {
-    use lance_io::object_store::providers::huggingface::HuggingfaceStoreProvider;
+    use lance_io::storage::providers::huggingface::HuggingfaceStoreProvider;
 
     #[derive(Debug)]
     struct FakeHfProvider(Arc<dyn StorageBackend>);
 
     #[async_trait]
-    impl ObjectStoreProvider for FakeHfProvider {
-        async fn new_backend(&self, uri: Url, params: &ObjectStoreParams) -> Result<BackendConfig> {
+    impl StorageProvider for FakeHfProvider {
+        async fn new_backend(&self, uri: Url, params: &StorageParams) -> Result<BackendConfig> {
             let mut config = BackendConfig::new(self.0.clone(), "hf");
             config.store_prefix = Some(
                 HuggingfaceStoreProvider
-                    .calculate_object_store_prefix(&uri, params.storage_options())?,
+                    .calculate_storage_prefix(&uri, params.storage_options())?,
             );
             config.list_is_lexically_ordered = true;
             config.is_local = false;
@@ -1200,25 +1198,25 @@ async fn test_loaded_hf_base_inherits_primary_revision() {
             HuggingfaceStoreProvider.extract_path(uri)
         }
 
-        fn calculate_object_store_prefix(
+        fn calculate_storage_prefix(
             &self,
             uri: &Url,
             storage_options: Option<&HashMap<String, String>>,
         ) -> Result<String> {
-            HuggingfaceStoreProvider.calculate_object_store_prefix(uri, storage_options)
+            HuggingfaceStoreProvider.calculate_storage_prefix(uri, storage_options)
         }
     }
 
     let backing = memory_backend();
-    let registry = Arc::new(ObjectStoreRegistry::default());
+    let registry = Arc::new(StorageRegistry::default());
     registry.insert("hf", Arc::new(FakeHfProvider(backing.clone())));
     let session = Arc::new(Session::new(0, 0, registry));
     let primary_uri = "hf://datasets/fixture/repo/table";
     let base_uri = "hf://datasets/fixture/repo/external";
     let options = HashMap::from([("hf_revision".to_owned(), "pinned".to_owned())]);
-    let params = ObjectStoreParams {
+    let params = StorageParams {
         storage_options_accessor: Some(Arc::new(
-            lance_io::object_store::StorageOptionsAccessor::with_static_options(options),
+            lance_io::storage::StorageOptionsAccessor::with_static_options(options),
         )),
         ..Default::default()
     };
@@ -1263,7 +1261,7 @@ async fn test_loaded_hf_base_inherits_primary_revision() {
         .load()
         .await
         .unwrap();
-    let store = opened.object_store(Some(1)).await.unwrap();
+    let store = opened.storage(Some(1)).await.unwrap();
     assert!(
         store.store_prefix.ends_with("@pinned"),
         "{}",
@@ -1278,7 +1276,7 @@ async fn test_loaded_hf_base_inherits_primary_revision() {
 #[tokio::test]
 async fn test_explicit_base_store_params_override_same_store_and_pick_longest_prefix() {
     let provider = Arc::new(BlobProvider::default());
-    let registry = Arc::new(ObjectStoreRegistry::default());
+    let registry = Arc::new(StorageRegistry::default());
     registry.insert("probe", provider.clone());
     let session = Arc::new(Session::new(0, 0, registry));
 
@@ -1320,18 +1318,18 @@ async fn test_explicit_base_store_params_override_same_store_and_pick_longest_pr
         .with_session(session)
         .with_base_store_params(
             "probe://container/dir",
-            ObjectStoreParams {
+            StorageParams {
                 storage_options_accessor: Some(Arc::new(
-                    lance_io::object_store::StorageOptionsAccessor::with_static_options(broad_opts),
+                    lance_io::storage::StorageOptionsAccessor::with_static_options(broad_opts),
                 )),
                 ..Default::default()
             },
         )
         .with_base_store_params(
             "probe://container/dir/sub",
-            ObjectStoreParams {
+            StorageParams {
                 storage_options_accessor: Some(Arc::new(
-                    lance_io::object_store::StorageOptionsAccessor::with_static_options(
+                    lance_io::storage::StorageOptionsAccessor::with_static_options(
                         specific_opts.clone(),
                     ),
                 )),
@@ -1341,8 +1339,8 @@ async fn test_explicit_base_store_params_override_same_store_and_pick_longest_pr
         .load()
         .await
         .unwrap();
-    let base_store = opened.object_store(Some(1)).await.unwrap();
-    assert!(!Arc::ptr_eq(&base_store, &opened.table_state.object_store));
+    let base_store = opened.storage(Some(1)).await.unwrap();
+    assert!(!Arc::ptr_eq(&base_store, &opened.table_state.storage));
     let recorded = provider.params.lock().unwrap().clone();
     assert!(
         recorded

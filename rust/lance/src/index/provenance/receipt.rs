@@ -183,7 +183,7 @@ fn staged_snapshot_digest(dataset: &Dataset, ids: &[u32]) -> Result<Option<Strin
 pub(super) const FILE_IDENTITY_CONCURRENCY: usize = 8;
 
 async fn staged_index_file_identities(
-    store: &lance_io::object_store::ObjectStore,
+    store: &lance_io::storage::Storage,
     directory: &lance_io::storage::Path,
     index_files: &[lance_table::format::IndexFile],
 ) -> Result<Vec<StagedIndexFile>> {
@@ -267,7 +267,7 @@ pub(in crate::index) async fn record_built_coverage(
     let Some(bitmap) = &segment.fragment_bitmap else {
         return Ok(());
     };
-    let store = dataset.object_store_for_index(segment).await?;
+    let store = dataset.storage_for_index(segment).await?;
     let directory = dataset
         .indice_files_dir(segment)?
         .join(segment.uuid.to_string());
@@ -292,7 +292,7 @@ pub(in crate::index) async fn record_built_segment_coverage(
     dataset: &Dataset,
     segment: &crate::index::IndexSegment,
 ) -> Result<()> {
-    let store = dataset.table_state.object_store.clone();
+    let store = dataset.table_state.storage.clone();
     let directory = dataset.indices_dir().join(segment.uuid().to_string());
     record_built_coverage_parts(
         dataset,
@@ -313,7 +313,7 @@ pub(in crate::index) async fn record_built_segment_coverage(
 #[allow(clippy::too_many_arguments)]
 async fn record_built_coverage_parts(
     dataset: &Dataset,
-    store: &lance_io::object_store::ObjectStore,
+    store: &lance_io::storage::Storage,
     directory: &lance_io::storage::Path,
     uuid: Uuid,
     fields: &[i32],
@@ -400,7 +400,7 @@ pub(super) async fn read_staged_coverage_record(
     {
         return Ok(Some((local.record, Some(local.snapshot))));
     }
-    let store = dataset.object_store_for_index(segment).await?;
+    let store = dataset.storage_for_index(segment).await?;
     let location = dataset
         .indice_files_dir(segment)?
         .join(segment.uuid.to_string())
@@ -469,7 +469,7 @@ pub(super) async fn validate_staged_coverage_record(
     if !record.matches_segment(segment) || record.snapshot_version > dataset.manifest.version {
         return Ok(None);
     }
-    let store = dataset.object_store_for_index(segment).await?;
+    let store = dataset.storage_for_index(segment).await?;
     let directory = dataset
         .indice_files_dir(segment)?
         .join(segment.uuid.to_string());

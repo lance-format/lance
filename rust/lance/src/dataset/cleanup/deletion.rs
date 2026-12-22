@@ -19,8 +19,8 @@ use lance_core::utils::tracing::{
     AUDIT_TYPE_INDEX, AUDIT_TYPE_MANIFEST, TRACE_FILE_AUDIT,
 };
 use lance_core::{Error, Result};
-use lance_io::object_store::ObjectStore;
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_table::system_index::mem_wal::is_mem_wal_dir_name;
 use std::collections::{HashMap, HashSet};
 use std::future;
@@ -48,16 +48,16 @@ pub(super) const BULK_DELETE_MIN_FILES: usize = 100;
 /// the outcome this sweep wanted. Propagating `NotFound` here would abandon an entire
 /// sweep over a single file that is already in the desired state.
 pub(super) async fn expired_manifest_size(
-    object_store: &ObjectStore,
+    storage: &Storage,
     path: &Path,
     known: Option<u64>,
 ) -> Result<u64> {
     match known {
         Some(size_bytes) => Ok(size_bytes),
-        None => match object_store.size(path).await {
+        None => match storage.size(path).await {
             Ok(size_bytes) => Ok(size_bytes),
-            Err(error) if error.is_not_found() => Ok(0),
-            Err(error) => Err(error),
+            Err(lance_io::storage::Error::NotFound { .. }) => Ok(0),
+            Err(error) => Err(Error::from(error)),
         },
     }
 }
@@ -161,7 +161,7 @@ impl<'a> CleanupTask<'a> {
         let deletes_files = self.action.deletes_files();
         let removes_empty_dirs = !inspection.skip_empty_dir_prune
             && matches!(
-                self.dataset.table_state.object_store.scheme(),
+                self.dataset.table_state.storage.scheme(),
                 "file" | "file+uring" | "file+direct" | "file-object-store"
             );
         let indices_dir = self.dataset.indices_dir();
@@ -247,13 +247,13 @@ impl<'a> CleanupTask<'a> {
         // Avoid listing every dataset root on remote stores that cannot expose
         // hidden local staging files.
         if !self.fast_path
-            && (self.dataset.table_state.object_store.is_local()
-                || self.dataset.table_state.object_store.scheme() == "file-object-store")
+            && (self.dataset.table_state.storage.is_local()
+                || self.dataset.table_state.storage.scheme() == "file-object-store")
         {
             for name in self
                 .dataset
                 .table_state
-                .object_store
+                .storage
                 .read_dir(self.dataset.table_state.base.clone())
                 .await?
             {
@@ -270,7 +270,7 @@ impl<'a> CleanupTask<'a> {
                 let is_blobs = dir == blobs_dir;
                 self.dataset
                     .table_state
-                    .object_store
+                    .storage
                     .read_local_staging_files(&dir)
                     .try_filter_map(move |meta| {
                         let protected = is_blobs
@@ -290,6 +290,7 @@ impl<'a> CleanupTask<'a> {
                         })))
                     })
             })
+            .map_err(Error::from)
             .boxed();
 
         Ok(local_staging_files)
@@ -305,7 +306,7 @@ impl<'a> CleanupTask<'a> {
         if !path.prefix_matches(data_dir) && !path.prefix_matches(blobs_dir) {
             return Ok(false);
         }
-        let store = &self.dataset.table_state.object_store;
+        let store = &self.dataset.table_state.storage;
         if is_local_scheme(store.scheme())
             && !super::inventory::is_local_table_entry(store, base, path).await?
         {
@@ -322,7 +323,7 @@ impl<'a> CleanupTask<'a> {
         file: &CleanupFile,
         local_root: &OnceCell<Option<PathBuf>>,
     ) -> Result<Option<String>> {
-        let store = &self.dataset.table_state.object_store;
+        let store = &self.dataset.table_state.storage;
         let Some(key) = super::managed_blobs::payload_key(store, &file.path).await? else {
             return Ok(None);
         };
@@ -371,7 +372,7 @@ impl<'a> CleanupTask<'a> {
     }
     fn relative_listing_path(&self, path: &Path) -> Path {
         let relative_path = remove_prefix(path, &self.dataset.table_state.base);
-        let store = &self.dataset.table_state.object_store;
+        let store = &self.dataset.table_state.storage;
         if (self.fast_path || self.inventory.is_some())
             && store.uses_opendal_path_encoding()
             && relative_path.prefix_matches(&Path::from("data"))
@@ -412,7 +413,7 @@ impl<'a> CleanupTask<'a> {
             let is_blobs = dir == blobs_dir;
             self.dataset
                 .table_state
-                .object_store
+                .storage
                 .read_dir_all(&dir, unmodified_since)
                 // A directory that does not exist contributes no candidates.
                 // Collapse that into a `None` item instead of rebuilding the
@@ -420,8 +421,8 @@ impl<'a> CleanupTask<'a> {
                 // listing.
                 .map(|result| match result {
                     Ok(obj_meta) => Ok(Some(obj_meta)),
-                    Err(error) if error.is_not_found() => Ok(None),
-                    Err(error) => Err(error),
+                    Err(lance_io::storage::Error::NotFound { .. }) => Ok(None),
+                    Err(error) => Err(Error::from(error)),
                 })
                 // No per-object `stream::once(..).boxed()`: that boxes and
                 // heap-allocates once per listed object, which on a table with
@@ -629,7 +630,7 @@ impl<'a> CleanupTask<'a> {
                     expired.size_bytes.unwrap_or_default()
                 } else {
                     expired_manifest_size(
-                        &self.dataset.table_state.object_store,
+                        &self.dataset.table_state.storage,
                         &path,
                         expired.size_bytes,
                     )
@@ -642,7 +643,7 @@ impl<'a> CleanupTask<'a> {
                     size_bytes,
                 })
             })
-            .buffer_unordered(self.dataset.table_state.object_store.io_parallelism())
+            .buffer_unordered(self.dataset.table_state.storage.io_parallelism())
             .boxed();
 
         let auxiliary = descriptors
@@ -693,7 +694,7 @@ impl<'a> CleanupTask<'a> {
         let removes_empty_dirs = *removes_empty_dirs;
         let deletes_files = self.action.deletes_files();
         let candidate_file_limit = self.action.candidate_file_limit();
-        let store = &self.dataset.table_state.object_store;
+        let store = &self.dataset.table_state.storage;
         if let Some(execution) = &self.delete_execution {
             execution.check().await?;
         }
@@ -798,7 +799,7 @@ impl<'a> CleanupTask<'a> {
             // actually removed instead of what was merely attempted. Candidates are
             // processed in batches sized so each concurrent slot hands the store one
             // bulk request's worth of paths.
-            let store = self.dataset.table_state.object_store.as_ref();
+            let store = self.dataset.table_state.storage.as_ref();
             let concurrency = execution.concurrency.max(1);
             let batch_size = concurrency.min(64) * BULK_DELETE_BATCH_FILES;
             // Grow on demand for small sweeps.
@@ -909,7 +910,7 @@ impl<'a> CleanupTask<'a> {
             ..
         } = state;
         let deletes_files = self.action.deletes_files();
-        let store = &self.dataset.table_state.object_store;
+        let store = &self.dataset.table_state.storage;
         if deletes_files
             && removes_empty_dirs
             && let Some(execution) = &self.delete_execution
@@ -936,7 +937,7 @@ impl<'a> CleanupTask<'a> {
                 if let Err(error) = self
                     .dataset
                     .table_state
-                    .object_store
+                    .storage
                     .remove_empty_dirs(
                         root.clone(),
                         retained_dirs,
@@ -992,7 +993,7 @@ impl<'a> CleanupTask<'a> {
     #[allow(clippy::too_many_arguments)]
     async fn delete_chunk(
         chunk: Vec<CleanupFile>,
-        store: &ObjectStore,
+        store: &Storage,
         execution: Arc<DeleteExecution>,
         concurrency: usize,
         old_manifests: &HashMap<Path, ExpiredManifest>,
@@ -1094,7 +1095,7 @@ impl<'a> CleanupTask<'a> {
     #[allow(clippy::too_many_arguments)]
     async fn delete_single_file(
         file: CleanupFile,
-        store: &ObjectStore,
+        store: &Storage,
         execution: &DeleteExecution,
         old_manifests: &HashMap<Path, ExpiredManifest>,
         cleanup_result: &Mutex<CleanupRunResult>,
@@ -1118,7 +1119,7 @@ impl<'a> CleanupTask<'a> {
             // Cleanup lists first and deletes after, so a concurrent writer or a
             // second cleanup can remove a path in between. Already gone is the
             // outcome we wanted.
-            Err(error) if error.is_not_found() => Ok(()),
+            Err(lance_io::storage::Error::NotFound { .. }) => Ok(()),
             Err(error) => Err(error),
         };
         let mut result = cleanup_result.lock().unwrap();
@@ -1151,7 +1152,7 @@ impl<'a> CleanupTask<'a> {
     /// Deletes one sub-batch through the store's bulk delete and records each outcome.
     async fn delete_bulk_batch(
         files: Vec<CleanupFile>,
-        store: &ObjectStore,
+        store: &Storage,
         execution: Arc<DeleteExecution>,
         cleanup_result: &Mutex<CleanupRunResult>,
         candidate_file_limit: Option<usize>,
@@ -1218,7 +1219,7 @@ impl<'a> CleanupTask<'a> {
                         (Path::parse(path)?, false)
                     }
                     Err(lance_io::storage::Error::PermissionDenied { path, source })
-                        if source.is::<lance_io::object_store::DeletePermissionDenied>()
+                        if source.is::<lance_io::storage::DeletePermissionDenied>()
                             || source.downcast_ref::<std::io::Error>().is_some_and(|e| {
                                 e.kind() == std::io::ErrorKind::PermissionDenied
                                     && e.get_ref().is_none()
@@ -1350,7 +1351,7 @@ impl<'a> CleanupTask<'a> {
                         &self.dataset.table_state.base,
                         version,
                         &path,
-                        self.dataset.table_state.object_store.as_ref(),
+                        self.dataset.table_state.storage.as_ref(),
                     )
                     .await?
             }
@@ -1368,7 +1369,7 @@ impl<'a> CleanupTask<'a> {
         ) else {
             return Ok(None);
         };
-        let store = &self.dataset.table_state.object_store;
+        let store = &self.dataset.table_state.storage;
         if is_local_scheme(store.scheme())
             && matches!(
                 file.reference,

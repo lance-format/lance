@@ -10,7 +10,6 @@ pub mod tests {
     use lance_core::ROW_ID;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_datagen::{array, gen_batch};
-    use lance_io::object_store::ObjectStore;
     use lance_table::format::BasePath;
     use lance_table::format::pb::fragment_reuse_index_details::{Content, InlineContent};
     use lance_table::format::pb::{ExternalFile, FragmentReuseIndexDetails};
@@ -176,7 +175,7 @@ pub mod tests {
                 &mut manifest,
                 Some(indices),
                 &dataset.table_state.base,
-                &dataset.table_state.object_store,
+                &dataset.table_state.storage,
                 write_manifest_file_to_path,
                 dataset.table_state.manifest_location.naming_scheme,
                 None,
@@ -1124,7 +1123,7 @@ pub mod tests {
                 let path = dataset.indices_dir().join(uuid.to_string()).join(file_name);
                 dataset
                     .table_state
-                    .object_store
+                    .storage
                     .put(&path, &bytes)
                     .await
                     .unwrap();
@@ -1462,7 +1461,7 @@ pub mod tests {
         dataset: &Dataset,
         location: &ManifestLocation,
     ) -> Option<bool> {
-        let key = ManifestTransactionKey::new(&dataset.table_state.object_store, location)?;
+        let key = ManifestTransactionKey::new(&dataset.table_state.storage, location)?;
         let transaction = dataset
             .table_state
             .metadata_cache
@@ -2487,7 +2486,7 @@ pub mod tests {
         manifest.reader_feature_flags &= !FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS;
         manifest.writer_feature_flags &= !FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS;
         crate::dataset::write_manifest_file(
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             dataset.table_state.commit_handler.as_ref(),
             &dataset.table_state.base,
             &mut manifest,
@@ -2597,7 +2596,7 @@ pub mod tests {
                     &mut manifest,
                     Some(indices),
                     &dataset.table_state.base,
-                    &dataset.table_state.object_store,
+                    &dataset.table_state.storage,
                     write_manifest_file_to_path,
                     dataset.manifest_location().naming_scheme,
                     None,
@@ -2906,7 +2905,7 @@ pub mod tests {
         };
         if let Some(bytes) = bytes {
             assert_eq!(bytes.len() as u64, file.size);
-            let (store, root) = ObjectStore::from_uri_and_params(
+            let (store, root) = lance_io::storage::Storage::from_uri_and_params(
                 clone.session().store_registry(),
                 &elsewhere,
                 &Default::default(),

@@ -3560,7 +3560,7 @@ mod tests {
             .clone()
             .join("data")
             .join(filename.as_str());
-        let obj_writer = ds.table_state.object_store.create(&path).await.unwrap();
+        let obj_writer = ds.table_state.storage.create(&path).await.unwrap();
         let file_version = ds.manifest.data_storage_format.lance_file_format();
         let mut writer = lance_file::versions::create_writer(
             file_version,

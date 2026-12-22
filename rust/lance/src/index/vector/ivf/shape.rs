@@ -57,7 +57,7 @@ impl Dataset {
             .iter()
             .find(|index| index.uuid == *uuid)
             .ok_or_else(|| Error::index_not_found(format!("uuid={uuid}")))?;
-        let store = self.object_store_for_index(segment).await?;
+        let store = self.storage_for_index(segment).await?;
         let path = self
             .indice_files_dir(segment)?
             .join(uuid.to_string())
@@ -318,12 +318,12 @@ async fn read_shape(file: &FileScheduler, buffer: &BufferDescriptor) -> Result<(
 mod tests {
     use super::*;
     use lance_io::storage::Path;
-    use lance_io::{object_store::ObjectStore, scheduler::IoStats};
+    use lance_io::{scheduler::IoStats, storage::Storage};
     use rstest::rstest;
     use std::sync::Arc;
 
     async fn shape_from_bytes(bytes: &[u8]) -> (Result<(usize, usize)>, u64) {
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let path = Path::from("shape.idx");
         // A global buffer is not necessarily at offset zero or at EOF.
         let mut file_bytes = vec![42; 17];
@@ -434,7 +434,7 @@ mod tests {
         prost::encoding::encode_varint(declared_prefix as u64, &mut fake_buf);
         fake_buf.resize(declared_prefix + 4096, 0);
 
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let path = Path::from("oversized_prefix.idx");
         store.put(&path, &fake_buf).await.unwrap();
         let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
@@ -463,7 +463,7 @@ mod tests {
 
     #[tokio::test]
     async fn probe_ivf_header_shape_returns_none_for_zero_dim_bfloat16_and_reordered() {
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
 
         let probe_bytes = |name: &'static str, bytes: Vec<u8>| {

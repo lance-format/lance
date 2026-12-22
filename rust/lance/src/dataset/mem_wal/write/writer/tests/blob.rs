@@ -477,17 +477,14 @@ async fn test_blob_v2_target_is_reused_across_replay_and_flush(
     #[case] has_manifest: bool,
 ) {
     use crate::dataset::mem_wal::test_util::observable_store_params;
-    use lance_io::object_store::ObjectStoreRegistry;
+    use lance_io::storage::StorageRegistry;
 
     let (_, _, base_uri, _temp_dir) = create_local_store().await;
     let (params, controls) = observable_store_params();
-    let (store, base_path) = ObjectStore::from_uri_and_params(
-        Arc::new(ObjectStoreRegistry::default()),
-        &base_uri,
-        &params,
-    )
-    .await
-    .unwrap();
+    let (store, base_path) =
+        Storage::from_uri_and_params(Arc::new(StorageRegistry::default()), &base_uri, &params)
+            .await
+            .unwrap();
     let external_dir = tempfile::tempdir().unwrap();
     let external_path = external_dir.path().join("external.bin");
     std::fs::write(&external_path, b"external").unwrap();
@@ -801,17 +798,14 @@ async fn test_blob_v2_target_is_reused_across_replay_and_flush(
 #[tokio::test]
 async fn test_replay_refuses_changed_reserved_data_before_manifest() {
     use crate::dataset::mem_wal::test_util::observable_store_params;
-    use lance_io::object_store::ObjectStoreRegistry;
+    use lance_io::storage::StorageRegistry;
 
     let (_, _, base_uri, _temp_dir) = create_local_store().await;
     let (params, controls) = observable_store_params();
-    let (store, base_path) = ObjectStore::from_uri_and_params(
-        Arc::new(ObjectStoreRegistry::default()),
-        &base_uri,
-        &params,
-    )
-    .await
-    .unwrap();
+    let (store, base_path) =
+        Storage::from_uri_and_params(Arc::new(StorageRegistry::default()), &base_uri, &params)
+            .await
+            .unwrap();
     let batch = create_blob_v2_batch(
         0,
         &[
@@ -912,26 +906,20 @@ async fn test_recovered_blob_generation_fences_late_finalizer(
     use arrow_array::RecordBatchIterator;
     use datafusion::common::ScalarValue;
     use lance_core::utils::bloomfilter::sbbf::Sbbf;
-    use lance_io::object_store::ObjectStoreRegistry;
+    use lance_io::storage::StorageRegistry;
     use lance_table::io::commit::ManifestNamingScheme;
 
     let (_, _, uri, _temp) = create_local_store().await;
     let (first_params, first_controls) = observable_store_params();
     let (next_params, next_controls) = observable_store_params();
-    let (first_store, base) = ObjectStore::from_uri_and_params(
-        Arc::new(ObjectStoreRegistry::default()),
-        &uri,
-        &first_params,
-    )
-    .await
-    .unwrap();
-    let (next_store, _) = ObjectStore::from_uri_and_params(
-        Arc::new(ObjectStoreRegistry::default()),
-        &uri,
-        &next_params,
-    )
-    .await
-    .unwrap();
+    let (first_store, base) =
+        Storage::from_uri_and_params(Arc::new(StorageRegistry::default()), &uri, &first_params)
+            .await
+            .unwrap();
+    let (next_store, _) =
+        Storage::from_uri_and_params(Arc::new(StorageRegistry::default()), &uri, &next_params)
+            .await
+            .unwrap();
     let shard_id = Uuid::new_v4();
     let original = create_blob_v2_batch(
         0,

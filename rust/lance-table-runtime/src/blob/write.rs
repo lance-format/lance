@@ -20,8 +20,8 @@ use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use lance_arrow::{FieldExt, list::ListArrayExt, r#struct::StructArrayExt};
-use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
 use lance_io::storage::Path;
+use lance_io::storage::{Storage, StorageParams, StorageRegistry};
 
 use super::BlobWriteSources;
 use super::external::{
@@ -53,7 +53,7 @@ const BLOB_SOURCE_MAX_REQUEST_SIZE: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Default)]
 struct BlobPayloadInventoryState {
-    payloads: Mutex<Vec<(ObjectStore, Path)>>,
+    payloads: Mutex<Vec<(Storage, Path)>>,
     cleanup_on_write_error: bool,
 }
 
@@ -80,12 +80,12 @@ impl BlobPayloadInventory {
         self.0.cleanup_on_write_error
     }
 
-    pub(super) fn record(&self, object_store: &ObjectStore, path: &Path) {
+    pub(super) fn record(&self, storage: &Storage, path: &Path) {
         self.0
             .payloads
             .lock()
             .unwrap()
-            .push((object_store.clone(), path.clone()));
+            .push((storage.clone(), path.clone()));
     }
 
     /// Returns `true` when no payloads have been recorded yet.
@@ -118,10 +118,10 @@ impl BlobPayloadInventory {
         };
         Box::pin(futures::stream::iter(payloads).for_each_concurrent(
             parallelism,
-            |(object_store, path)| async move {
-                match object_store.delete(&path).await {
+            |(storage, path)| async move {
+                match storage.delete(&path).await {
                     // A writer that failed to open may have left nothing behind.
-                    Ok(()) | Err(Error::NotFound { .. }) => {}
+                    Ok(()) | Err(lance_io::storage::Error::NotFound { .. }) => {}
                     Err(e) => {
                         log::warn!("Failed to clean up orphaned blob payload '{}': {}", path, e);
                     }
@@ -176,7 +176,7 @@ enum DedicatedTarget {
 /// A reserved dedicated blob object whose upload borrows nothing from the
 /// preprocessor.
 struct DedicatedUpload {
-    object_store: ObjectStore,
+    storage: Storage,
     path: Path,
     target: DedicatedTarget,
     created_payloads: Option<BlobPayloadInventory>,
@@ -186,9 +186,9 @@ impl DedicatedUpload {
     async fn write(self, source: BlobWriteSource<'_>) -> Result<BlobDescriptor> {
         // Record on first poll so cleanup only visits paths whose writes were attempted.
         if let Some(payloads) = self.created_payloads {
-            payloads.record(&self.object_store, &self.path);
+            payloads.record(&self.storage, &self.path);
         }
-        let mut writer = BlobObjectWriter::try_new(self.object_store, self.path).await?;
+        let mut writer = BlobObjectWriter::try_new(self.storage, self.path).await?;
         let range = match source {
             BlobWriteSource::Bytes(data) => writer.write_blob(data).await?,
             BlobWriteSource::Reader(source) => {
@@ -260,7 +260,7 @@ pub struct BlobPreprocessor {
     copied_dedicated: HashMap<u32, BlobDescriptor>,
     managed_base: Option<(Option<u32>, Path)>,
     created_payloads: Option<BlobPayloadInventory>,
-    object_store: ObjectStore,
+    storage: Storage,
     data_dir: Path,
     data_file_key: String,
     blob_id_allocator: BlobIdAllocator,
@@ -277,8 +277,8 @@ pub struct BlobPreprocessor {
     unregistered_external_blob_policy: crate::session::UnregisteredExternalBlobPolicy,
     allow_external_blob_outside_bases: bool,
     external_blob_mode: ExternalBlobMode,
-    source_store_registry: Arc<ObjectStoreRegistry>,
-    source_store_params: ObjectStoreParams,
+    source_store_registry: Arc<StorageRegistry>,
+    source_store_params: StorageParams,
 }
 
 /// A resolved payload range that can be inlined or streamed into destination storage.
@@ -451,15 +451,15 @@ impl BlobWriteSource<'_> {
 impl BlobPreprocessor {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        object_store: ObjectStore,
+        storage: Storage,
         data_dir: Path,
         data_file_key: String,
         schema: &lance_core::datatypes::Schema,
         external_base_resolver: Option<Arc<ExternalBaseResolver>>,
         allow_external_blob_outside_bases: bool,
         external_blob_mode: ExternalBlobMode,
-        source_store_registry: Arc<ObjectStoreRegistry>,
-        source_store_params: ObjectStoreParams,
+        source_store_registry: Arc<StorageRegistry>,
+        source_store_params: StorageParams,
         pack_file_size_override: Option<usize>,
     ) -> Result<Self> {
         schema.check_blob_nesting(lance_core::datatypes::Field::is_blob_v2)?;
@@ -481,7 +481,7 @@ impl BlobPreprocessor {
             copied_dedicated: HashMap::new(),
             managed_base: None,
             created_payloads: None,
-            object_store,
+            storage,
             data_dir,
             data_file_key,
             blob_id_allocator: BlobIdAllocator::new(1),
@@ -567,16 +567,16 @@ impl BlobPreprocessor {
     /// Create a preprocessor using a MemWAL generation's shared blob IDs.
     #[doc(hidden)]
     pub fn for_mem_wal(
-        object_store: ObjectStore,
+        storage: Storage,
         data_dir: Path,
         data_file_key: String,
         schema: &lance_core::datatypes::Schema,
-        source_store_registry: Arc<ObjectStoreRegistry>,
-        source_store_params: ObjectStoreParams,
+        source_store_registry: Arc<StorageRegistry>,
+        source_store_params: StorageParams,
         blob_id_allocator: BlobIdAllocator,
     ) -> Result<Self> {
         let mut preprocessor = Self::new(
-            object_store,
+            storage,
             data_dir,
             data_file_key,
             schema,
@@ -627,7 +627,7 @@ impl BlobPreprocessor {
             )
         };
         Ok(DedicatedUpload {
-            object_store: self.object_store.clone(),
+            storage: self.storage.clone(),
             path,
             target,
             created_payloads,
@@ -664,7 +664,7 @@ impl BlobPreprocessor {
                 let location = ManagedBlobLocation::new(*base_id);
                 let path = location.path(root);
                 if let Some(payloads) = &self.created_payloads {
-                    payloads.record(&self.object_store, &path);
+                    payloads.record(&self.storage, &path);
                 }
                 (BlobPackAddress::Managed(location), path)
             } else {
@@ -679,7 +679,7 @@ impl BlobPreprocessor {
                 )
             };
             self.current_pack = Some(BlobPack {
-                writer: BlobObjectWriter::try_new(self.object_store.clone(), path).await?,
+                writer: BlobObjectWriter::try_new(self.storage.clone(), path).await?,
                 address,
                 max_size: max_pack_size,
             });
@@ -841,7 +841,7 @@ impl BlobPreprocessor {
         // length checked by the GET. Keep the metadata check for adoption,
         // empty blobs, and copies that need a bounded range reader.
         let check_length_with_get = self.managed_base.is_none()
-            && self.object_store.is_cloud()
+            && self.storage.is_cloud()
             && matches!(source, BlobWriteObject::Upload { size, .. }
                 if (1..=BLOB_SOURCE_MAX_REQUEST_SIZE as u64).contains(size));
         let (store, path, start, size) = match source {
@@ -854,7 +854,7 @@ impl BlobPreprocessor {
                 }
                 let path = root.parts().chain(relative_path.parts()).collect();
                 if !check_length_with_get {
-                    let actual_size = self.object_store.size(&path).await?;
+                    let actual_size = self.storage.size(&path).await?;
                     if actual_size != *size {
                         return Err(Error::invalid_input(format!(
                             "Blob upload '{relative_path}' has size {actual_size}, expected {size}"
@@ -869,10 +869,10 @@ impl BlobPreprocessor {
                         size: *size,
                     });
                 }
-                (&self.object_store, path, 0, *size)
+                (&self.storage, path, 0, *size)
             }
             BlobWriteObject::Stored(file) => (
-                file.object_store().as_ref(),
+                file.storage().as_ref(),
                 file.data_path().clone(),
                 file.position(),
                 file.size(),
@@ -988,7 +988,7 @@ impl BlobPreprocessor {
                         );
                         source
                             .store
-                            .copy_bulk(&source.path, &self.object_store, &destination)
+                            .copy_bulk(&source.path, &self.storage, &destination)
                             .await?;
                         BlobDescriptor::Dedicated {
                             blob_id: id,
@@ -1122,13 +1122,13 @@ impl BlobPreprocessor {
         position: Option<u64>,
         size: Option<u64>,
     ) -> Result<BlobReaderSource> {
-        let (object_store, path) = ObjectStore::from_uri_and_params(
+        let (storage, path) = Storage::from_uri_and_params(
             self.source_store_registry.clone(),
             uri,
             &self.source_store_params,
         )
         .await?;
-        let reader = object_store.open(&path).await?;
+        let reader = storage.open(&path).await?;
         match (position, size) {
             (Some(position), Some(size)) => {
                 position.checked_add(size).ok_or_else(|| {
@@ -1768,7 +1768,7 @@ impl BlobPreprocessor {
             }
         }
 
-        let parallelism = self.object_store.io_parallelism().max(1);
+        let parallelism = self.storage.io_parallelism().max(1);
         let descriptors = collect_dedicated_uploads(
             dedicated_uploads,
             parallelism,
@@ -1801,7 +1801,7 @@ impl BlobPreprocessor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blob::test_util::{RecordingRangeObjectStore, reject_empty_range_store};
+    use crate::blob::test_util::{RecordingRangeStorage, reject_empty_range_store};
     use crate::blob::{BlobArrayBuilder, blob_field};
     use arrow_schema::{Field, Schema};
     use lance_arrow::{
@@ -1818,16 +1818,13 @@ mod tests {
     #[tokio::test]
     async fn write_failure_cleanup_bounds_concurrent_payload_deletions() {
         let gate = Arc::new(Semaphore::new(0));
-        let backend = Arc::new(RecordingRangeObjectStore::with_gate(
-            Bytes::new(),
-            gate.clone(),
-        ));
+        let backend = Arc::new(RecordingRangeStorage::with_gate(Bytes::new(), gate.clone()));
         let mut config = lance_io::storage::BackendConfig::new(backend.clone(), "memory");
         config.io_parallelism = 2;
         config.is_remote = true;
-        let store = lance_io::utils::testing::TestObjectStoreProvider(config).build(
+        let store = lance_io::utils::testing::TestStorageProvider(config).build(
             url::Url::parse("memory://").unwrap(),
-            &ObjectStoreParams {
+            &StorageParams {
                 io_parallelism: Some(2),
                 ..Default::default()
             },
@@ -1906,15 +1903,15 @@ mod tests {
         let schema = lance_core::datatypes::Schema::try_from(&Schema::new(vec![field])).unwrap();
         let inventory = BlobPayloadInventory::default();
         let mut preprocessor = BlobPreprocessor::new(
-            ObjectStore::memory(),
+            Storage::memory(),
             Path::from("table/data"),
             "output".into(),
             &schema,
             None,
             false,
             ExternalBlobMode::Reference,
-            Arc::new(ObjectStoreRegistry::default()),
-            ObjectStoreParams::default(),
+            Arc::new(StorageRegistry::default()),
+            StorageParams::default(),
             None,
         )
         .unwrap()
@@ -2008,13 +2005,13 @@ mod tests {
         let body = Bytes::from(vec![7; actual_size]);
         let root = Path::from("table");
         let relative_path = Path::from("_blobs/ingest/attempt/value.payload");
-        let cloud = Arc::new(RecordingRangeObjectStore::new(body.clone()));
+        let cloud = Arc::new(RecordingRangeStorage::new(body.clone()));
         let mut config = lance_io::storage::BackendConfig::new(cloud.clone(), "s3");
         config.io_parallelism = 1;
         config.is_remote = true;
-        let store = lance_io::utils::testing::TestObjectStoreProvider(config).build(
+        let store = lance_io::utils::testing::TestStorageProvider(config).build(
             url::Url::parse(concat!("s3", "://", "fixture")).unwrap(),
-            &ObjectStoreParams {
+            &StorageParams {
                 block_size: Some(1024),
                 ..Default::default()
             },
@@ -2030,8 +2027,8 @@ mod tests {
             None,
             false,
             ExternalBlobMode::Reference,
-            Arc::new(ObjectStoreRegistry::default()),
-            ObjectStoreParams::default(),
+            Arc::new(StorageRegistry::default()),
+            StorageParams::default(),
             None,
         )
         .unwrap();
@@ -2066,15 +2063,15 @@ mod tests {
             lance_core::datatypes::Schema::try_from(&arrow_schema::Schema::new(vec![field]))
                 .unwrap();
         let mut preprocessor = BlobPreprocessor::new(
-            ObjectStore::memory(),
+            Storage::memory(),
             Path::from("data"),
             "output".into(),
             &schema,
             None,
             false,
             ExternalBlobMode::Reference,
-            Arc::new(ObjectStoreRegistry::default()),
-            ObjectStoreParams::default(),
+            Arc::new(StorageRegistry::default()),
+            StorageParams::default(),
             None,
         )
         .unwrap()
@@ -2120,7 +2117,7 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         file.as_file().write_all_at(b"head", 0).unwrap();
         file.as_file().write_all_at(b"tail", offset).unwrap();
-        let (store, path) = ObjectStore::from_uri(file.path().to_str().unwrap())
+        let (store, path) = Storage::from_uri(file.path().to_str().unwrap())
             .await
             .unwrap();
         let source = BlobReaderSource {
@@ -2131,7 +2128,7 @@ mod tests {
         };
         assert_eq!(source.read_all().await.unwrap().as_ref(), b"tail");
 
-        let dest = ObjectStore::memory();
+        let dest = Storage::memory();
         let path = Path::from("payload");
         let mut writer = BlobObjectWriter::try_new(dest.clone(), path.clone())
             .await
@@ -2186,14 +2183,14 @@ mod tests {
             field.with_metadata(metadata),
         ]))?;
         let mut preprocessor = BlobPreprocessor::new(
-            ObjectStore::memory(),
+            Storage::memory(),
             Path::from("data"),
             "file".into(),
             &schema,
             None,
             false,
             ExternalBlobMode::Reference,
-            Arc::new(ObjectStoreRegistry::default()),
+            Arc::new(StorageRegistry::default()),
             Default::default(),
             None,
         )?
@@ -2230,14 +2227,14 @@ mod tests {
         blob_len: usize,
         num_blobs: usize,
     ) -> Result<arrow_array::StructArray> {
-        let (object_store, base_path) = ObjectStore::from_uri_and_params(
-            Arc::new(ObjectStoreRegistry::default()),
+        let (storage, base_path) = Storage::from_uri_and_params(
+            Arc::new(StorageRegistry::default()),
             "memory://blob_preprocessor",
-            &ObjectStoreParams::default(),
+            &StorageParams::default(),
         )
         .await
         .unwrap();
-        let object_store = object_store.as_ref().clone();
+        let storage = storage.as_ref().clone();
         let data_dir = base_path.clone().join("data");
 
         let mut field = blob_field("blob", true);
@@ -2251,15 +2248,15 @@ mod tests {
         let writer_schema = lance_core::datatypes::Schema::try_from(&writer_arrow_schema).unwrap();
 
         let mut preprocessor = BlobPreprocessor::new(
-            object_store.clone(),
+            storage.clone(),
             data_dir,
             "data_file_key".to_string(),
             &writer_schema,
             None,
             false,
             ExternalBlobMode::Reference,
-            Arc::new(ObjectStoreRegistry::default()),
-            ObjectStoreParams::default(),
+            Arc::new(StorageRegistry::default()),
+            StorageParams::default(),
             pack_file_size_override,
         )?;
 
@@ -2381,28 +2378,28 @@ mod tests {
     async fn dedicated_blobs_in_one_batch_keep_row_order() {
         // Dedicated uploads run concurrently; descriptors must still follow row
         // order, with interleaved inline and null rows left in place.
-        let (object_store, base_path) = ObjectStore::from_uri_and_params(
-            Arc::new(ObjectStoreRegistry::default()),
+        let (storage, base_path) = Storage::from_uri_and_params(
+            Arc::new(StorageRegistry::default()),
             "memory://blob_dedicated_order",
-            &ObjectStoreParams::default(),
+            &StorageParams::default(),
         )
         .await
         .unwrap();
-        let object_store = object_store.as_ref().clone();
+        let storage = storage.as_ref().clone();
         let data_dir = base_path.clone().join("data");
         let field = blob_field("blob", true);
         let writer_schema =
             lance_core::datatypes::Schema::try_from(&Schema::new(vec![field.clone()])).unwrap();
         let mut preprocessor = BlobPreprocessor::new(
-            object_store.clone(),
+            storage.clone(),
             data_dir.clone(),
             "data_file_key".to_string(),
             &writer_schema,
             None,
             false,
             ExternalBlobMode::Reference,
-            Arc::new(ObjectStoreRegistry::default()),
-            ObjectStoreParams::default(),
+            Arc::new(StorageRegistry::default()),
+            StorageParams::default(),
             None,
         )
         .unwrap();
@@ -2454,7 +2451,7 @@ mod tests {
                     assert!(blob_id > previous_blob_id, "row {row} blob id {blob_id}");
                     previous_blob_id = blob_id;
                     let path = sidecar_path_for_data_file(&data_file_path, blob_id).unwrap();
-                    let written = object_store.read_one_all(&path).await.unwrap();
+                    let written = storage.read_one_all(&path).await.unwrap();
                     assert_eq!(written.as_ref(), bytes.as_slice(), "row {row}");
                 }
                 Some(_) => assert_eq!(kinds.value(row), BlobKind::Inline as u8, "row {row}"),
@@ -2599,14 +2596,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_blob_v2_inline_threshold_is_per_column() {
-        let (object_store, base_path) = ObjectStore::from_uri_and_params(
-            Arc::new(ObjectStoreRegistry::default()),
+        let (storage, base_path) = Storage::from_uri_and_params(
+            Arc::new(StorageRegistry::default()),
             "memory://blob_preprocessor",
-            &ObjectStoreParams::default(),
+            &StorageParams::default(),
         )
         .await
         .unwrap();
-        let object_store = object_store.as_ref().clone();
+        let storage = storage.as_ref().clone();
         let data_dir = base_path.clone().join("data");
 
         let mut inline_field = blob_field("inline_blob", true);
@@ -2629,15 +2626,15 @@ mod tests {
         let writer_schema = lance_core::datatypes::Schema::try_from(&writer_arrow_schema).unwrap();
 
         let mut preprocessor = BlobPreprocessor::new(
-            object_store.clone(),
+            storage.clone(),
             data_dir,
             "data_file_key".to_string(),
             &writer_schema,
             None,
             false,
             ExternalBlobMode::Reference,
-            Arc::new(ObjectStoreRegistry::default()),
-            ObjectStoreParams::default(),
+            Arc::new(StorageRegistry::default()),
+            StorageParams::default(),
             None,
         )
         .unwrap();
@@ -2690,14 +2687,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_blob_v2_pack_file_threshold_starts_new_packed_blob() {
-        let (object_store, base_path) = ObjectStore::from_uri_and_params(
-            Arc::new(ObjectStoreRegistry::default()),
+        let (storage, base_path) = Storage::from_uri_and_params(
+            Arc::new(StorageRegistry::default()),
             "memory://blob_preprocessor",
-            &ObjectStoreParams::default(),
+            &StorageParams::default(),
         )
         .await
         .unwrap();
-        let object_store = object_store.as_ref().clone();
+        let storage = storage.as_ref().clone();
         let data_dir = base_path.clone().join("data");
 
         let mut field = blob_field("blob", true);
@@ -2716,15 +2713,15 @@ mod tests {
         let writer_schema = lance_core::datatypes::Schema::try_from(&writer_arrow_schema).unwrap();
 
         let mut preprocessor = BlobPreprocessor::new(
-            object_store.clone(),
+            storage.clone(),
             data_dir,
             "data_file_key".to_string(),
             &writer_schema,
             None,
             false,
             ExternalBlobMode::Reference,
-            Arc::new(ObjectStoreRegistry::default()),
-            ObjectStoreParams::default(),
+            Arc::new(StorageRegistry::default()),
+            StorageParams::default(),
             Some(3),
         )
         .unwrap();

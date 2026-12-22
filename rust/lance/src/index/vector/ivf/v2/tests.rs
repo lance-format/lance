@@ -102,8 +102,8 @@ use lance_index::{
     metrics::{LocalMetricsCollector, NoOpMetricsCollector},
 };
 use lance_io::{
-    object_store::{ObjectStore, ObjectStoreParams},
     scheduler::{ScanScheduler, SchedulerConfig},
+    storage::{Storage, StorageParams},
     utils::CachedFileSize,
 };
 use lance_linalg::distance::DistanceType;
@@ -697,7 +697,7 @@ async fn test_state_entry_carries_quantizer_before_admission() {
         entry
             .state
             .reconstruct(
-                dataset.table_state.object_store.clone(),
+                dataset.table_state.storage.clone(),
                 dataset.table_state.metadata_cache.as_ref(),
                 LanceCache::no_cache(),
                 None,
@@ -763,7 +763,7 @@ async fn test_state_entry_accounts_for_retained_query_scratch() {
         let index = index.as_any().downcast_ref::<IvfFlatIndex>().unwrap();
         (Arc::new(index.to_state_entry()), index.index_path.clone())
     };
-    let object_store = dataset.table_state.object_store.clone();
+    let storage = dataset.table_state.storage.clone();
     let metadata_cache = dataset.table_state.metadata_cache.clone();
     dataset.index_cache.clear().await;
     drop(dataset);
@@ -783,7 +783,7 @@ async fn test_state_entry_accounts_for_retained_query_scratch() {
         .downcast::<IvfStateEntryBox>()
         .unwrap();
 
-    let key = IvfIndexStateCacheKey::new(&uuid, &object_store.store_prefix, &index_path);
+    let key = IvfIndexStateCacheKey::new(&uuid, &storage.store_prefix, &index_path);
     for entry in [exported, decoded] {
         let cache = LanceCache::with_capacity(64 * 1024 * 1024);
         cache.insert_with_key(&key, entry).await;
@@ -792,7 +792,7 @@ async fn test_state_entry_accounts_for_retained_query_scratch() {
         let index = entry
             .state
             .reconstruct(
-                object_store.clone(),
+                storage.clone(),
                 metadata_cache.as_ref(),
                 LanceCache::no_cache(),
                 None,
@@ -1324,7 +1324,7 @@ async fn open_rq_aux_reader(
 /// The names of the columns a segment's auxiliary file was written with.
 async fn aux_file_columns(dataset: &Dataset, index_uuid: &str) -> Vec<String> {
     let scheduler = ScanScheduler::new(
-        dataset.table_state.object_store.clone(),
+        dataset.table_state.storage.clone(),
         SchedulerConfig::default_for_testing(),
     );
     let reader = open_rq_aux_reader(dataset, scheduler, index_uuid).await;
@@ -1379,7 +1379,7 @@ async fn get_sq_metadata(
 }
 
 async fn assert_rq_rotation_type(dataset: &Dataset, expected: RQRotationType) {
-    let obj_store = Arc::new(ObjectStore::local());
+    let obj_store = Arc::new(Storage::local());
     let scheduler = ScanScheduler::new(obj_store, SchedulerConfig::default_for_testing());
     let indices = dataset.load_indices().await.unwrap();
     assert!(!indices.is_empty(), "Expected at least one vector index");
@@ -1785,7 +1785,7 @@ async fn test_pairwise_partition_replay_has_no_source_io(#[case] bits: Option<us
         Some(WriteParams {
             // Keep this tiny fixture out of the whole-file read cache so
             // the source-I/O assertion also exercises PQ4 preparation.
-            store_params: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 block_size: Some(64),
                 ..Default::default()
             }),
@@ -1833,18 +1833,14 @@ async fn test_pairwise_partition_replay_has_no_source_io(#[case] bits: Option<us
         .unwrap();
     let session = dataset.session();
     let store = session.spill_store();
-    dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    dataset.table_state.storage.as_ref().io_stats_incremental();
     let memory = index
         .prepare_pairwise_partition(0, BATCH_SIZE, 16 * 1024 * 1024, store)
         .await
         .unwrap();
     let memory_bytes = dataset
         .table_state
-        .object_store
+        .storage
         .as_ref()
         .io_stats_incremental()
         .read_bytes;
@@ -1854,7 +1850,7 @@ async fn test_pairwise_partition_replay_has_no_source_io(#[case] bits: Option<us
         .unwrap();
     let spilled_bytes = dataset
         .table_state
-        .object_store
+        .storage
         .as_ref()
         .io_stats_incremental()
         .read_bytes;
@@ -1866,11 +1862,7 @@ async fn test_pairwise_partition_replay_has_no_source_io(#[case] bits: Option<us
         spilled_bytes < 2 * memory_bytes,
         "spilled preparation read {spilled_bytes} bytes, in-memory {memory_bytes}"
     );
-    dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    dataset.table_state.storage.as_ref().io_stats_incremental();
     let mut seen = HashSet::new();
     for _ in 0..3 {
         for batch_id in 0..NUM_ROWS.div_ceil(BATCH_SIZE) {
@@ -1886,11 +1878,7 @@ async fn test_pairwise_partition_replay_has_no_source_io(#[case] bits: Option<us
         }
     }
     assert_eq!(seen, (0..NUM_ROWS as u64).collect::<HashSet<u64>>());
-    let stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_eq!(
         stats.read_iops, 0,
         "replay must not reread the source index"
@@ -3092,7 +3080,7 @@ async fn test_distributed_vector_build_commits_multiple_segments_and_preserves_q
         assert!(
             ds_split
                 .table_state
-                .object_store
+                .storage
                 .as_ref()
                 .exists(&segment_index)
                 .await
@@ -4354,7 +4342,7 @@ async fn test_raw_index_commit_reads_each_segment_of_a_mixed_index(
     if matches!(commit, MixedIndexCommit::AddAfterACommit) {
         dataset.delete("false").await.unwrap();
         let saved = lance_table::io::manifest::read_manifest_indexes(
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             &dataset.table_state.manifest_location,
             &dataset.manifest,
         )
@@ -4479,13 +4467,13 @@ async fn test_raw_index_commit_reads_cloned_segment_through_its_base() {
     let base_tracker = Arc::new(lance_io::utils::tracking_store::IOTracker::default());
     let own_tracker = Arc::new(lance_io::utils::tracking_store::IOTracker::default());
     let mut cloned = crate::DatasetBuilder::from_uri(&clone_uri)
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             backend_wrappers: vec![own_tracker.clone()],
             ..Default::default()
         })
         .with_base_store_params(
             &base.path,
-            ObjectStoreParams {
+            StorageParams {
                 backend_wrappers: vec![base_tracker.clone()],
                 ..Default::default()
             },
@@ -4776,14 +4764,14 @@ async fn test_vector_index_types_use_physical_files_and_cache_only_types() {
     .await
     .unwrap();
     dataset.load_indices().await.unwrap();
-    let _ = dataset.table_state.object_store.io_stats_incremental();
+    let _ = dataset.table_state.storage.io_stats_incremental();
     let uuids = [flat_uuid, rq_uuid, flat_uuid];
     let expected = vec![IndexType::IvfFlat, IndexType::IvfRq, IndexType::IvfFlat];
     assert_eq!(
         dataset.vector_index_types("vector", &uuids).await.unwrap(),
         expected
     );
-    let cold = dataset.table_state.object_store.io_stats_incremental();
+    let cold = dataset.table_state.storage.io_stats_incremental();
     assert!(!cold.requests.is_empty());
     for uuid in [flat_uuid, rq_uuid] {
         let path = format!("/{uuid}/{}", lance_index::INDEX_FILE_NAME);
@@ -4803,11 +4791,7 @@ async fn test_vector_index_types_use_physical_files_and_cache_only_types() {
         expected
     );
     assert_eq!(
-        dataset
-            .table_state
-            .object_store
-            .io_stats_incremental()
-            .read_iops,
+        dataset.table_state.storage.io_stats_incremental().read_iops,
         0
     );
     assert!(dataset.vector_index_types("vector2", &uuids).await.is_err());
@@ -4964,10 +4948,10 @@ async fn test_ivf_partition_shape_per_segment_only_reads_index_file() {
         .await
         .unwrap();
     dataset.load_indices().await.unwrap();
-    let _ = dataset.table_state.object_store.io_stats_incremental();
+    let _ = dataset.table_state.storage.io_stats_incremental();
     for (uuid, shape) in &expected {
         assert_eq!(dataset.ivf_partition_shape(uuid).await.unwrap(), *shape);
-        let cold = dataset.table_state.object_store.io_stats_incremental();
+        let cold = dataset.table_state.storage.io_stats_incremental();
         let filename = format!("/{uuid}/{}", lance_index::INDEX_FILE_NAME);
         assert!(!cold.requests.is_empty());
         assert!(
@@ -4977,11 +4961,7 @@ async fn test_ivf_partition_shape_per_segment_only_reads_index_file() {
         );
         assert_eq!(dataset.ivf_partition_shape(uuid).await.unwrap(), *shape);
         assert_eq!(
-            dataset
-                .table_state
-                .object_store
-                .io_stats_incremental()
-                .read_iops,
+            dataset.table_state.storage.io_stats_incremental().read_iops,
             0
         );
     }
@@ -5036,7 +5016,7 @@ async fn index_file_version(dataset: &Dataset, segment: &IndexMetadata) -> (u16,
         .unwrap()
         .join(segment.uuid.to_string())
         .join(lance_index::INDEX_FILE_NAME);
-    let reader = dataset.table_state.object_store.open(&path).await.unwrap();
+    let reader = dataset.table_state.storage.open(&path).await.unwrap();
     let footer = lance_io::utils::read_last_block(reader.as_ref())
         .await
         .unwrap();
@@ -5504,7 +5484,7 @@ async fn test_merge_segments_reports_progress() {
 
     let progress = Arc::new(RecordingProgress::default());
     let merged_segment = crate::index::vector::ivf::merge_segments_with_progress(
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         &dataset.indices_dir(),
         segments,
         progress.clone(),
@@ -5638,7 +5618,7 @@ async fn test_distributed_ivf_sq_worker_training_respects_fragment_filter() {
         .unwrap();
 
     let scheduler = ScanScheduler::new(
-        Arc::new(dataset.table_state.object_store.as_ref().clone()),
+        Arc::new(dataset.table_state.storage.as_ref().clone()),
         SchedulerConfig::default_for_testing(),
     );
     let sq_meta = get_sq_metadata(&dataset, scheduler, &segment.uuid.to_string()).await;
@@ -6893,7 +6873,7 @@ async fn test_build_ivf_rq_multi_bit_persists_split_codes_and_searches(
 
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1);
-    let obj_store = Arc::new(ObjectStore::local());
+    let obj_store = Arc::new(Storage::local());
     let scheduler = ScanScheduler::new(obj_store, SchedulerConfig::default_for_testing());
     let index_uuid = indices[0].uuid.to_string();
     let rq_meta = get_rq_metadata(&dataset, scheduler.clone(), &index_uuid).await;
@@ -7494,7 +7474,7 @@ async fn test_storage_open_fetches_ivf_and_quantizer_buffers_together() {
 
     let in_flight = Arc::new(AtomicUsize::new(0));
     let max_in_flight = Arc::new(AtomicUsize::new(0));
-    let mut probed = dataset.table_state.object_store.as_ref().clone();
+    let mut probed = dataset.table_state.storage.as_ref().clone();
     let in_flight_clone = in_flight.clone();
     let max_in_flight_clone = max_in_flight.clone();
     probed.apply_wrapper(&lance_io::utils::testing::TestBackendWrapper::new(
@@ -7704,7 +7684,7 @@ async fn test_hnsw_read_projection_moves_fewer_bytes() {
 
     let row_range = hnsw.ivf.row_range(0);
     assert!(!row_range.is_empty(), "partition 0 should hold rows");
-    let store = dataset.table_state.object_store.as_ref();
+    let store = dataset.table_state.storage.as_ref();
 
     let read_bytes_for = async |projection: lance_file::reader::ReaderProjection| {
         let _ = store.io_stats_incremental();
@@ -8639,7 +8619,7 @@ async fn test_recall<T: ArrowPrimitiveType>(
 async fn rewrite_pq_storage(dataset: &mut Dataset, old_meta: &IndexMetadata) -> Result<()> {
     use crate::dataset::transaction::{Operation, Transaction};
 
-    let obj_store = Arc::new(ObjectStore::local());
+    let obj_store = Arc::new(Storage::local());
     let old_dir = dataset.indices_dir().join(old_meta.uuid.to_string());
     let new_uuid = uuid::Uuid::new_v4();
     let new_dir = dataset.indices_dir().join(new_uuid.to_string());
@@ -8790,7 +8770,7 @@ async fn test_pq_storage_backwards_compat() {
         .unwrap();
     assert_eq!(search_result.num_rows(), 5);
 
-    let obj_store = Arc::new(ObjectStore::local());
+    let obj_store = Arc::new(Storage::local());
     let scheduler = ScanScheduler::new(obj_store.clone(), SchedulerConfig::default_for_testing());
 
     async fn get_pq_metadata(
@@ -10008,11 +9988,7 @@ async fn test_prewarm_vector_index(
     let before_prewarm = dataset.session().cache_diagnostics();
 
     // Reset IO stats after index creation.
-    dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    dataset.table_state.storage.as_ref().io_stats_incremental();
 
     // Concurrent requests must leave a complete warm cache for both callers.
     let (first, second) = Box::pin(tokio::time::timeout(
@@ -10023,11 +9999,7 @@ async fn test_prewarm_vector_index(
     .expect("concurrent prewarms deadlocked");
     first.unwrap();
     second.unwrap();
-    let stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert!(
         stats.read_iops > 0,
         "prewarm should have read from disk, but read_iops was 0"
@@ -10056,11 +10028,7 @@ async fn test_prewarm_vector_index(
         .try_into_batch()
         .await
         .unwrap();
-    let stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_eq!(
         stats,
         read_iops,
@@ -10086,11 +10054,7 @@ async fn test_prewarm_vector_index(
         "prewarm need not reload resident partitions"
     );
     if !scoped {
-        let stats = dataset
-            .table_state
-            .object_store
-            .as_ref()
-            .io_stats_incremental();
+        let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
         assert_io_eq!(stats, read_iops, 0, "second prewarm should not perform IO");
     }
 }
@@ -10136,7 +10100,7 @@ async fn test_prewarm_selected_vector_partitions(#[case] params: VectorIndexPara
         .await
         .unwrap();
     assert_eq!(index.total_partitions(), 4);
-    let store = dataset.object_store(None).await.unwrap();
+    let store = dataset.storage(None).await.unwrap();
     store.io_stats_incremental();
     let before = dataset.session().cache_diagnostics();
 
@@ -10526,7 +10490,7 @@ async fn test_prewarm_and_query_with_serializing_backend(
     let session = Arc::new(crate::session::Session::with_index_cache_backend(
         backend.clone(),
         128 * 1024 * 1024,
-        Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
+        Arc::new(lance_io::storage::StorageRegistry::default()),
     ));
     let dataset = crate::DatasetBuilder::from_uri(test_uri)
         .with_session(session)
@@ -10551,7 +10515,7 @@ async fn test_prewarm_and_query_with_serializing_backend(
     );
     let query_key = QueryIndexListingKey(DerivedIndexListingKey {
         version: dataset.manifest.version,
-        store_identity: &dataset.table_state.object_store.store_prefix,
+        store_identity: &dataset.table_state.storage.store_prefix,
         e_tag: dataset.table_state.manifest_location.e_tag.as_deref(),
     });
     assert!(
@@ -10574,7 +10538,7 @@ async fn test_prewarm_and_query_with_serializing_backend(
     let session = Arc::new(crate::session::Session::with_index_cache_backend(
         backend.clone(),
         128 * 1024 * 1024,
-        Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
+        Arc::new(lance_io::storage::StorageRegistry::default()),
     ));
     let dataset = crate::DatasetBuilder::from_uri(test_uri)
         .with_session(session)
@@ -10633,11 +10597,7 @@ async fn test_prewarm_and_query_with_serializing_backend(
         "serialized IVF query recall is below threshold: {recall}"
     );
 
-    dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    dataset.table_state.storage.as_ref().io_stats_incremental();
     dataset
         .scan()
         .nearest("vector", &q, 10)
@@ -10649,11 +10609,7 @@ async fn test_prewarm_and_query_with_serializing_backend(
         .try_into_batch()
         .await
         .unwrap();
-    let stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_eq!(
         stats,
         read_iops,

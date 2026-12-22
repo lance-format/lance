@@ -20,7 +20,7 @@ use lance_core::utils::tempfile::TempObjDir;
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_derive::async_trait;
 use lance_index_core::remapping::BatchRowIdRemapper;
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Storage;
 use lance_select::{RowAddrTreeMap, RowSetOps};
 use roaring::{RoaringBitmap, RoaringTreemap};
 use tokio::sync::Notify;
@@ -221,7 +221,7 @@ impl IndexStore for TrackingStore {
 
 fn new_local_store(dir: &TempObjDir) -> Arc<LanceIndexStore> {
     Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         dir.as_ref().clone(),
         Arc::new(LanceCache::no_cache()),
     ))
@@ -330,7 +330,7 @@ async fn test_lazy_null_bitmap_skips_global_buffer_on_non_is_null_and_releases_r
         let inner = new_local_store(&dir);
         let (rows_per_zone, fragments, expected_nulls, expected_frags) = if large_file {
             // 160 fragments x 4 rows (rows_per_zone = 1) produces > 8 KiB zonemap.lance
-            // so ObjectStore::local() takes the persistent-FD reader path (> 4 KiB block_size).
+            // so Storage::local() takes the persistent-FD reader path (> 4 KiB block_size).
             let mut frags = Vec::with_capacity(160);
             let mut nulls = RowAddrTreeMap::new();
             let mut frag_ids = RoaringBitmap::new();

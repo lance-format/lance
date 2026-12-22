@@ -158,7 +158,7 @@ impl<'a> TransactionRebase<'a> {
                         };
                         Ok::<_, Error>((fragment_id, dv))
                     })
-                    .buffered(dataset.state.object_store.as_ref().io_parallelism())
+                    .buffered(dataset.state.storage.as_ref().io_parallelism())
                     .try_collect::<Vec<_>>()
                     .await?;
 
@@ -220,7 +220,7 @@ impl<'a> TransactionRebase<'a> {
                         *fragment_id,
                         dataset.manifest.version,
                         &dv,
-                        dataset.state.object_store.as_ref(),
+                        dataset.state.storage.as_ref(),
                         inline_deletions_max_bytes(&dataset.manifest)?,
                     )
                     .await?;

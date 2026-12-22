@@ -61,7 +61,7 @@ from .lance import (
     simd_info,
     tokenize,
 )
-from .lance import _ObjectStoreRegistry as ObjectStoreRegistry
+from .lance import _StorageRegistry as StorageRegistry
 from .mem_wal import (
     CompactedSsTable,
     ExecutionPlan,
@@ -130,7 +130,7 @@ __all__ = [
     "LanceOperation",
     "LanceScanner",
     "MergeInsertBuilder",
-    "ObjectStoreRegistry",
+    "StorageRegistry",
     "ScanStatistics",
     "Transaction",
     "__version__",
@@ -263,7 +263,7 @@ def dataset(
     session : optional, lance.Session
         A session to use for this dataset. It holds the caches and optional
         ``read_memory_limit`` shared by the datasets opened with it, and its
-        ``store_registry`` (a :class:`lance.ObjectStoreRegistry`) resolves the
+        ``store_registry`` (a :class:`lance.StorageRegistry`) resolves the
         dataset URI to an object store, so a URI whose scheme is registered
         there opens through the registered provider.
     namespace_client : optional, LanceNamespace

@@ -40,7 +40,7 @@ impl TableState {
         } else if let Some(snapshot) = self.catch_up_snapshot(manifest) {
             Ok(snapshot.indices.as_deref().cloned().unwrap_or_default())
         } else {
-            read_manifest_indexes(&self.object_store, &self.manifest_location, manifest).await
+            read_manifest_indexes(&self.storage, &self.manifest_location, manifest).await
         }
     }
 
@@ -52,7 +52,7 @@ impl TableState {
             return Ok((vec![], true));
         };
         if let Some(section) = crate::manifest::read_index_section_conditional(
-            &self.object_store,
+            &self.storage,
             &self.manifest_location,
             pos,
         )
@@ -83,7 +83,7 @@ impl TableState {
             Some(_) => self.manifest_location.e_tag.as_ref().map(|etag| {
                 Cow::Owned(crate::manifest::TaggedManifest::index_cache(
                     parent,
-                    &self.object_store,
+                    &self.storage,
                     &self.manifest_location,
                     etag,
                 ))
@@ -156,7 +156,7 @@ impl Table {
         let is_same_manifest = self.state.is_same_manifest(&self.manifest);
         let current_backend_epoch = self.index_cache().backend_clear_epoch();
         let current_wrapper_epoch = self.index_cache().wrapper_clear_epoch();
-        let current_store_ptr = Arc::as_ptr(&self.state.object_store) as usize;
+        let current_store_ptr = Arc::as_ptr(&self.state.storage) as usize;
         let can_retain_snapshot =
             is_same_manifest && !self.state.is_manifest_view() && current_backend_epoch.is_some();
         let retained = if let (true, Some(backend_epoch)) = (
@@ -241,7 +241,7 @@ impl Table {
     pub(crate) fn index_metadata_key(&self) -> IndexMetadataKey<'_> {
         IndexMetadataKey {
             version: self.manifest.version,
-            store_identity: &self.state.object_store.store_prefix,
+            store_identity: &self.state.storage.store_prefix,
             e_tag: self.state.manifest_location.e_tag.as_deref(),
         }
     }
@@ -928,7 +928,7 @@ mod tests {
         let raw = Arc::new(vec![fri.clone(), mem_wal.clone(), user_index]);
         let key = DerivedIndexListingKey {
             version: table.version_id(),
-            store_identity: &table.state.object_store.store_prefix,
+            store_identity: &table.state.storage.store_prefix,
             e_tag: table.state.manifest_location.e_tag.as_deref(),
         };
         let mut mock = subscriber::mock().with_filter(|metadata| {
@@ -999,7 +999,7 @@ mod tests {
         let actual = if is_derived {
             let key = DerivedIndexListingKey {
                 version: table.version_id(),
-                store_identity: &table.state.object_store.store_prefix,
+                store_identity: &table.state.storage.store_prefix,
                 e_tag: None,
             };
             table

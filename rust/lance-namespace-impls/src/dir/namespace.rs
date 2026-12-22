@@ -14,7 +14,7 @@ use lance::index::DatasetIndexExt;
 use lance_core::{Error, Result, box_error};
 use lance_derive::async_trait;
 use lance_index::is_system_index;
-use lance_io::storage::{Error as ObjectStoreError, Path, PathPart};
+use lance_io::storage::{Error as StorageError, Path, PathPart};
 use lance_namespace::LanceNamespace;
 use lance_namespace::error::NamespaceError;
 use lance_namespace::models::{
@@ -349,22 +349,17 @@ impl LanceNamespace for DirectoryNamespace {
         let table_uri = self.table_full_uri(&table_name);
         let table_path = self.table_path(&table_name);
 
-        let drop_error = |e: lance_core::Error| {
+        let drop_error = |e: StorageError| {
             lance_core::Error::from(NamespaceError::Internal {
                 message: format!("Failed to drop table {}: {:?}", table_name, e),
             })
         };
         let legacy = self.legacy_marker_dir(&table_name);
-        let missing = match self.object_store.remove_dir_all(table_path).await {
+        let missing = match self.storage.remove_dir_all(table_path).await {
             Ok(()) => None,
             // A table declared by an earlier release may have only the markers
             // under the legacy name below, and no directory here.
-            Err(e)
-                if legacy.is_some()
-                    && super::manifest::ManifestNamespace::is_not_found_load_error(&e) =>
-            {
-                Some(e)
-            }
+            Err(e) if legacy.is_some() && matches!(e, StorageError::NotFound { .. }) => Some(e),
             Err(e) => return Err(drop_error(e)),
         };
         // Remove the markers an earlier release wrote under the legacy name, but
@@ -373,18 +368,10 @@ impl LanceNamespace for DirectoryNamespace {
         if let Some(legacy) = legacy {
             for marker in [".lance-reserved", ".lance-deregistered"] {
                 let marker = legacy.clone().join(marker);
-                if !self
-                    .object_store
-                    .exists(&marker)
-                    .await
-                    .map_err(drop_error)?
-                {
+                if !self.storage.exists(&marker).await.map_err(drop_error)? {
                     continue;
                 }
-                self.object_store
-                    .delete(&marker)
-                    .await
-                    .map_err(drop_error)?;
+                self.storage.delete(&marker).await.map_err(drop_error)?;
                 removed_marker = true;
             }
         }
@@ -649,7 +636,7 @@ impl LanceNamespace for DirectoryNamespace {
         let reserved_file_path = self.table_reserved_file_path(&table_name);
 
         put_marker_file_atomic(
-            &self.object_store,
+            &self.storage,
             &reserved_file_path,
             &format!("table {}", table_name),
         )
@@ -741,7 +728,7 @@ impl LanceNamespace for DirectoryNamespace {
         // we'll get an AlreadyExists error which we convert to a proper message.
         let deregistered_path = self.table_deregistered_file_path(&table_name);
         put_marker_file_atomic(
-            &self.object_store,
+            &self.storage,
             &deregistered_path,
             &format!("deregistration marker for table {}", table_name),
         )
@@ -946,7 +933,7 @@ impl LanceNamespace for DirectoryNamespace {
         let (table_uri, table_path, branch_parent_version) = match branch {
             Some(b) => self.resolve_branch_for_commit(&table_uri, b).await?,
             None => {
-                let table_path = self.object_store_path_from_uri(&table_uri)?;
+                let table_path = self.storage_path_from_uri(&table_uri)?;
                 (table_uri, table_path, None)
             }
         };
@@ -967,7 +954,7 @@ impl LanceNamespace for DirectoryNamespace {
         })?;
 
         // Idempotent retry: version path already published with the same content.
-        match self.object_store.stat(&final_path).await {
+        match self.storage.stat(&final_path).await {
             Ok(existing_meta) => {
                 return self
                     .resolve_existing_table_version(ExistingTableVersionResolve {
@@ -980,7 +967,7 @@ impl LanceNamespace for DirectoryNamespace {
                     })
                     .await;
             }
-            Err(ObjectStoreError::NotFound { .. }) => {}
+            Err(StorageError::NotFound { .. }) => {}
             Err(e) => {
                 return Err(lance_core::Error::from(NamespaceError::Internal {
                     message: format!(
@@ -1010,10 +997,9 @@ impl LanceNamespace for DirectoryNamespace {
 
         match copy_result {
             Ok(()) => {}
-            Err(ObjectStoreError::AlreadyExists { .. })
-            | Err(ObjectStoreError::Precondition { .. }) => {
+            Err(StorageError::AlreadyExists { .. }) | Err(StorageError::Precondition { .. }) => {
                 // Lost a Create race: succeed only if the winner published identical bytes.
-                let existing_meta = self.object_store.stat(&final_path).await.map_err(|e| {
+                let existing_meta = self.storage.stat(&final_path).await.map_err(|e| {
                     lance_core::Error::from(NamespaceError::Internal {
                         message: format!(
                             "Version {} conflict for table at '{}' but failed to stat winner: {}",
@@ -1032,7 +1018,7 @@ impl LanceNamespace for DirectoryNamespace {
                     })
                     .await;
             }
-            Err(ObjectStoreError::NotFound { .. }) => {
+            Err(StorageError::NotFound { .. }) => {
                 return Err(lance_core::Error::from(NamespaceError::InvalidInput {
                     message: format!(
                         "Staging manifest not found at '{}' for version {} of table at '{}'",
@@ -1050,7 +1036,7 @@ impl LanceNamespace for DirectoryNamespace {
             }
         }
 
-        let final_meta = self.object_store.stat(&final_path).await.map_err(|e| {
+        let final_meta = self.storage.stat(&final_path).await.map_err(|e| {
             lance_core::Error::from(NamespaceError::Internal {
                 message: format!(
                     "Failed to stat created version {} for table at '{}': {}",
@@ -1060,7 +1046,7 @@ impl LanceNamespace for DirectoryNamespace {
         })?;
 
         // Delete the staging manifest after successful copy
-        if let Err(e) = self.object_store.delete(&staging_path).await {
+        if let Err(e) = self.storage.delete(&staging_path).await {
             log::warn!(
                 "Failed to delete staging manifest at '{}': {:?}",
                 staging_path,

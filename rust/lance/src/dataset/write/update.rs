@@ -1067,7 +1067,7 @@ impl UpdateJob {
         let (mut new_fragments, _) = write_fragments_internal_impl(
             self.write_version,
             Some(&self.dataset),
-            self.dataset.table_state.object_store.clone(),
+            self.dataset.table_state.storage.clone(),
             &self.dataset.table_state.base,
             self.dataset.schema().clone(),
             Box::pin(stream),
@@ -1486,7 +1486,7 @@ async fn cleanup_uncommitted_update_artifacts(
     blob_payloads: &Option<BlobPayloadInventory>,
 ) {
     cleanup_data_fragments(
-        &dataset.table_state.object_store,
+        &dataset.table_state.storage,
         &dataset.table_state.base,
         None,
         new_fragments,
@@ -1886,7 +1886,7 @@ mod tests {
     use lance_file::version::LanceFileVersion;
     use lance_index::IndexType;
     use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
-    use lance_io::object_store::ObjectStoreParams;
+    use lance_io::storage::StorageParams;
     use lance_io::utils::testing::DelayConfig;
     use lance_linalg::distance::MetricType;
     use lance_table::feature_flags::FLAG_MIXED_DATA_FILE_VERSIONS;
@@ -2514,7 +2514,7 @@ mod tests {
 
         let mut dataset = InsertBuilder::new("memory://")
             .with_params(&WriteParams {
-                store_params: Some(ObjectStoreParams {
+                store_params: Some(StorageParams {
                     backend_wrappers: vec![throttled.clone()],
                     ..Default::default()
                 }),
@@ -2535,7 +2535,7 @@ mod tests {
             let handle = tokio::task::spawn(async move {
                 let dataset = DatasetBuilder::from_uri("memory://")
                     .with_read_params(ReadParams {
-                        store_options: Some(ObjectStoreParams {
+                        store_params: Some(StorageParams {
                             backend_wrappers: vec![throttled_ref.clone()],
                             ..Default::default()
                         }),
@@ -2608,7 +2608,7 @@ mod tests {
 
         let mut dataset = InsertBuilder::new("memory://")
             .with_params(&WriteParams {
-                store_params: Some(ObjectStoreParams {
+                store_params: Some(StorageParams {
                     backend_wrappers: vec![throttled.clone()],
                     ..Default::default()
                 }),
@@ -2629,7 +2629,7 @@ mod tests {
             let handle = tokio::task::spawn(async move {
                 let dataset = DatasetBuilder::from_uri("memory://")
                     .with_read_params(ReadParams {
-                        store_options: Some(ObjectStoreParams {
+                        store_params: Some(StorageParams {
                             backend_wrappers: vec![throttled_ref.clone()],
                             ..Default::default()
                         }),
@@ -3464,7 +3464,7 @@ mod tests {
     #[tokio::test]
     async fn test_update_cleans_up_data_on_apply_deletions_failure() {
         use crate::utils::test::FailingProxyStore;
-        use lance_io::object_store::ObjectStoreParams;
+        use lance_io::storage::StorageParams;
 
         let schema = Arc::new(ArrowSchema::new(vec![
             Field::new("id", DataType::Int64, false),
@@ -3510,7 +3510,7 @@ mod tests {
 
         let dataset = DatasetBuilder::from_uri(&routed_uri)
             .with_read_params(ReadParams {
-                store_options: Some(ObjectStoreParams {
+                store_params: Some(StorageParams {
                     backend_wrappers: vec![failing.clone()],
                     ..Default::default()
                 }),
@@ -3616,7 +3616,7 @@ mod tests {
         failing.fail_when("put_multipart", "/data/", "injected data write failure");
         let dataset = DatasetBuilder::from_uri(&routed_uri)
             .with_read_params(ReadParams {
-                store_options: Some(ObjectStoreParams {
+                store_params: Some(StorageParams {
                     backend_wrappers: vec![failing],
                     ..Default::default()
                 }),
@@ -5323,7 +5323,7 @@ mod tests {
         )
         .await
         .unwrap();
-        ds.table_state.object_store.io_stats_incremental();
+        ds.table_state.storage.io_stats_incremental();
         Arc::new(ds)
     }
 
@@ -5349,11 +5349,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.rows_updated, 32);
-        let read_bytes = ds
-            .table_state
-            .object_store
-            .io_stats_incremental()
-            .read_bytes;
+        let read_bytes = ds.table_state.storage.io_stats_incremental().read_bytes;
         assert_eq!(
             read_bytes >= MATCHED_PAYLOAD_BYTES,
             reads_payload,

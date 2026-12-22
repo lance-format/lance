@@ -210,7 +210,7 @@ pub async fn build_old_data_filter(
                         Ok::<_, Error>((fragment_id, deleted))
                     }
                 })
-                .buffer_unordered(dataset.table_state.object_store.io_parallelism());
+                .buffer_unordered(dataset.table_state.storage.io_parallelism());
             let mut deleted_rows = RowAddrTreeMap::new();
             while let Some((fragment_id, deleted)) = deletions.try_next().await? {
                 if let Some(deleted) = deleted
@@ -642,7 +642,7 @@ impl<'a> SeedHarvester<'a> {
         if let Some(scheduler) = self.schedulers.lock().unwrap().get(&base_id) {
             return Ok(scheduler.clone());
         }
-        let store = self.dataset.object_store(base_id).await?;
+        let store = self.dataset.storage(base_id).await?;
         let config = SchedulerConfig::max_bandwidth(&store);
         let scheduler = ScanScheduler::new(store, config);
         Ok(self
@@ -1767,8 +1767,8 @@ async fn metadata_is_vector_index(dataset: &Dataset, index: &IndexMetadata) -> R
         .clone()
         .join(index.uuid.to_string())
         .join(INDEX_FILE_NAME);
-    let object_store = dataset.object_store_for_index(index).await?;
-    object_store.exists(&index_file).await
+    let storage = dataset.storage_for_index(index).await?;
+    storage.exists(&index_file).await.map_err(Into::into)
 }
 
 /// Whether a rebuild of `params` should expect the definition alone, because
@@ -4058,8 +4058,8 @@ mod tests {
 
         let version_before = dataset.version().version;
         let segments_before = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
-        let object_store = dataset.table_state.object_store.clone();
-        let directories_before = object_store
+        let storage = dataset.table_state.storage.clone();
+        let directories_before = storage
             .read_dir(dataset.indices_dir())
             .await
             .unwrap()
@@ -4093,7 +4093,7 @@ mod tests {
             segments_after, segments_before,
             "incompatible logical segments must remain unchanged"
         );
-        let directories_after = object_store
+        let directories_after = storage
             .read_dir(latest.indices_dir())
             .await
             .unwrap()
@@ -4277,8 +4277,8 @@ mod tests {
         );
 
         // There should be two indices directories existed.
-        let object_store = dataset.table_state.object_store.as_ref();
-        let index_dirs = object_store.read_dir(dataset.indices_dir()).await.unwrap();
+        let storage = dataset.table_state.storage.as_ref();
+        let index_dirs = storage.read_dir(dataset.indices_dir()).await.unwrap();
         assert_eq!(index_dirs.len(), 2);
 
         let mut scanner = dataset.scan();
@@ -4486,8 +4486,8 @@ mod tests {
             .unwrap();
         let dataset = DatasetBuilder::from_uri(test_uri).load().await.unwrap();
         let version_before = dataset.version().version;
-        let object_store = dataset.table_state.object_store.as_ref();
-        let dirs_before = object_store
+        let storage = dataset.table_state.storage.as_ref();
+        let dirs_before = storage
             .read_dir(dataset.indices_dir())
             .await
             .unwrap()
@@ -4502,7 +4502,7 @@ mod tests {
             .await
             .unwrap();
         let dataset = DatasetBuilder::from_uri(test_uri).load().await.unwrap();
-        let dirs_after = object_store
+        let dirs_after = storage
             .read_dir(dataset.indices_dir())
             .await
             .unwrap()
@@ -6459,7 +6459,7 @@ mod tests {
             dataset.optimize_indices(&options).await.unwrap();
             let reads = dataset
                 .table_state
-                .object_store
+                .storage
                 .io_stats_incremental()
                 .requests
                 .into_iter()
@@ -6581,11 +6581,7 @@ mod tests {
                 .optimize_indices(&OptimizeOptions::append())
                 .await
                 .unwrap();
-            let requests = dataset
-                .table_state
-                .object_store
-                .io_stats_incremental()
-                .requests;
+            let requests = dataset.table_state.storage.io_stats_incremental().requests;
             assert!(
                 requests.iter().all(|request| old_files
                     .iter()
@@ -6620,11 +6616,7 @@ mod tests {
             .optimize_indices(&OptimizeOptions::append())
             .await
             .unwrap();
-        let requests = dataset
-            .table_state
-            .object_store
-            .io_stats_incremental()
-            .requests;
+        let requests = dataset.table_state.storage.io_stats_incremental().requests;
         let reads_history = requests.iter().any(|request| {
             old_files
                 .iter()
@@ -8216,12 +8208,7 @@ mod tests {
                     fragment.metadata().id,
                     &deletion_file,
                 );
-                dataset
-                    .table_state
-                    .object_store
-                    .delete(&path)
-                    .await
-                    .unwrap();
+                dataset.table_state.storage.delete(&path).await.unwrap();
                 removed += 1;
             }
         }
@@ -8810,11 +8797,7 @@ mod tests {
             !files.is_empty(),
             "the index must cover at least one fragment with data"
         );
-        dataset
-            .table_state
-            .object_store
-            .as_ref()
-            .io_stats_incremental(); // Reset
+        dataset.table_state.storage.as_ref().io_stats_incremental(); // Reset
         files
     }
 
@@ -8829,7 +8812,7 @@ mod tests {
     ) {
         let rescanned = dataset
             .table_state
-            .object_store
+            .storage
             .as_ref()
             .io_stats_incremental()
             .requests

@@ -182,7 +182,7 @@ async fn parity(
     no_lists: Option<&MockDatasetFixture>,
 ) -> Result<CleanupReport> {
     let dataset = op.dataset;
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     let files = || {
         store
             .read_dir_all(&dataset.table_state.base, None)
@@ -226,7 +226,7 @@ async fn multi_fragment_and_auxiliary_files() -> Result<()> {
     f.delete_data("_rowid < 20").await?;
     f.overwrite_some_data().await?;
     let ds = f.load().await?;
-    let store = &ds.table_state.object_store;
+    let store = &ds.table_state.storage;
     for path in [
         ds.data_dir().join("orphan.lance"),
         ds.indices_dir().join("expired").join("index.idx"),
@@ -272,7 +272,7 @@ async fn cascade_retention_uses_captured_versions_branches_and_time() -> Result<
     let mut captured = ds
         .table_state
         .commit_handler
-        .list_manifest_locations(&ds.table_state.base, &ds.table_state.object_store, false)
+        .list_manifest_locations(&ds.table_state.base, &ds.table_state.storage, false)
         .try_collect::<Vec<_>>()
         .await?;
     captured.sort_by_key(|loc| std::cmp::Reverse(loc.version));
@@ -362,7 +362,7 @@ async fn managed_summary_and_fallback(#[values(false, true)] corrupt: bool) -> R
     let path = ds
         .data_dir()
         .join(ds.manifest.fragments[0].files[0].path.as_str());
-    let store = &ds.table_state.object_store;
+    let store = &ds.table_state.storage;
     if corrupt {
         let mut bytes = store.read_one_all(&path).await?.to_vec();
         invalidate_summary(&mut bytes);
@@ -373,10 +373,10 @@ async fn managed_summary_and_fallback(#[values(false, true)] corrupt: bool) -> R
     let op = ds
         .cleanup(expire_below(ds.version_id(), false))
         .fast_path(true);
-    let pages = page_ranges(&ds.table_state.object_store, &path).await;
-    ds.table_state.object_store.io_stats_incremental();
+    let pages = page_ranges(&ds.table_state.storage, &path).await;
+    ds.table_state.storage.io_stats_incremental();
     prepare(&op, None).await?;
-    let reads = ds.table_state.object_store.io_stats_incremental();
+    let reads = ds.table_state.storage.io_stats_incremental();
     let ranges = reads
         .requests
         .iter()
@@ -438,7 +438,7 @@ async fn producer_and_managed_references_cross_workers(
     let base = ds.table_state.base.clone();
     let path = |uri: &str| Path::parse(format!("{base}/{uri}")).unwrap();
     for uri in [shared, exclusive, &sidecar] {
-        ds.table_state.object_store.put(&path(uri), b"abc").await?;
+        ds.table_state.storage.put(&path(uri), b"abc").await?;
     }
     ds.append(managed(1, &[shared, exclusive, &sidecar])?, None)
         .await?;
@@ -449,7 +449,7 @@ async fn producer_and_managed_references_cross_workers(
         .with_payload_merge_config(tight())?;
     let report = parity(op, None, fast.then_some(&f)).await?;
     assert_eq!(report.stats.data_files_removed, 2);
-    let store = &ds.table_state.object_store;
+    let store = &ds.table_state.storage;
     assert!(store.exists(&path(shared)).await? && store.exists(&path(&sidecar)).await?);
     assert!(!store.exists(&path(exclusive)).await?);
     Ok(())
@@ -471,7 +471,7 @@ async fn sharded_inventory(#[values(false, true)] fail: bool) -> Result<()> {
         ("future", Some(-1)),
     ] {
         let path = ds.data_dir().join(format!("{name}.lance"));
-        ds.table_state.object_store.put(&path, b"old").await?;
+        ds.table_state.storage.put(&path, b"old").await?;
         entries.push(InventoryEntry {
             path,
             size: 3,
@@ -497,7 +497,7 @@ async fn sharded_inventory(#[values(false, true)] fail: bool) -> Result<()> {
         assert_eq!(report.stats.data_files_removed, 1);
         assert!(
             !ds.table_state
-                .object_store
+                .storage
                 .exists(&ds.data_dir().join("old.lance"))
                 .await?
         );
@@ -568,7 +568,7 @@ async fn changed_protection_aborts_before_dispatch(#[case] change: u8) -> Result
         }
         _ => {
             ds.table_state
-                .object_store
+                .storage
                 .put(
                     &ds.versions_dir()
                         .join(format!("1.manifest-{}", Uuid::new_v4())),
@@ -624,7 +624,7 @@ async fn fence_error_is_never_a_payload_outcome(
         .clone()
         .join("_blobs")
         .join("unused.blob");
-    ds.table_state.object_store.put(&payload, b"abc").await?;
+    ds.table_state.storage.put(&payload, b"abc").await?;
     let ready = prepare(&ds.cleanup(expire_below(2, true)), None).await?;
     assert_eq!(ready.deletes.payloads.len(), 1);
     let deletes = base_paths::count_deletes(&f);
@@ -632,10 +632,7 @@ async fn fence_error_is_never_a_payload_outcome(
     assert!(matches!(error, Error::InvalidInput { .. }));
     assert_contains!(error.to_string(), "authority revoked");
     assert_eq!(deletes.load(Ordering::Relaxed), removed);
-    assert_eq!(
-        ds.table_state.object_store.exists(&payload).await?,
-        removed == 0
-    );
+    assert_eq!(ds.table_state.storage.exists(&payload).await?, removed == 0);
     assert_eq!(ds.count_versions().await?, 2);
     Ok(())
 }
@@ -650,7 +647,7 @@ async fn fatal_payload_error_preserves_every_owner() -> Result<()> {
         &ds.checkout_branch("first").await?,
         &ds.checkout_branch("second").await?,
     ] {
-        let store = &owner.table_state.object_store;
+        let store = &owner.table_state.storage;
         let descriptor = owner.data_dir().join("dead.lance");
         let payload = owner.data_dir().join("dead").join("x.blob");
         store.put(&descriptor, b"data").await?;
@@ -693,7 +690,7 @@ async fn fatal_payload_error_preserves_every_owner() -> Result<()> {
     assert!(matches!(error, Error::Cleanup { .. }));
     assert_contains!(error.to_string(), "payload request failed");
     for path in protected {
-        assert!(ds.table_state.object_store.exists(&path).await?);
+        assert!(ds.table_state.storage.exists(&path).await?);
     }
     Ok(())
 }
@@ -732,7 +729,7 @@ async fn retirement_is_fenced_after_manifest_removal(
     } else {
         assert_eq!(result?.stats.old_versions, 1);
     }
-    assert!(!ds.table_state.object_store.exists(&path).await?);
+    assert!(!ds.table_state.storage.exists(&path).await?);
     assert_eq!(
         store.rows.lock().unwrap().contains_key(&1),
         revoke_before_forget
@@ -774,7 +771,7 @@ async fn unlisted_attached_staging_manifest_keeps_older_data(#[case] keep_one: b
         Some(params(WriteMode::Overwrite)),
     )
     .await?;
-    let objects = &ds.table_state.object_store;
+    let objects = &ds.table_state.storage;
     let canonical = Path::parse(store.get("", 2).await?)?;
     let staging = Path::parse(format!("{canonical}-{}", Uuid::new_v4()))?;
     objects.copy(&canonical, &staging).await?;
@@ -937,7 +934,7 @@ async fn invalid_reducer_output_precedes_every_delete(
     f.overwrite_some_data().await?;
     let ds = f.load().await?;
     let payload = ds.table_state.base.clone().join("_blobs").join("dead.blob");
-    ds.table_state.object_store.put(&payload, b"dead").await?;
+    ds.table_state.storage.put(&payload, b"dead").await?;
     for n in 0..PARTITIONS {
         let extra = ds
             .table_state
@@ -945,7 +942,7 @@ async fn invalid_reducer_output_precedes_every_delete(
             .clone()
             .join("_blobs")
             .join(format!("{n}.blob"));
-        ds.table_state.object_store.put(&extra, b"dead").await?;
+        ds.table_state.storage.put(&extra, b"dead").await?;
     }
     let mut ready = prepare(&ds.cleanup(expire_below(2, true)), None).await?;
     assert!(
@@ -959,7 +956,7 @@ async fn invalid_reducer_output_precedes_every_delete(
     assert!(matches!(error, Error::InvalidInput { .. }));
     assert_contains!(error.to_string(), expected);
     assert_eq!(deletes.load(Ordering::Relaxed), 0);
-    assert!(ds.table_state.object_store.exists(&payload).await?);
+    assert!(ds.table_state.storage.exists(&payload).await?);
     Ok(())
 }
 
@@ -971,7 +968,7 @@ async fn delete_timing_counts_stages_including_empty_and_multi_batch() -> Result
     let ds = f.load().await?;
     for i in 0..=BULK_DELETE_BATCH_FILES {
         ds.table_state
-            .object_store
+            .storage
             .put(&ds.data_dir().join(format!("{i}.lance")), b"dead")
             .await?;
     }
@@ -1079,7 +1076,7 @@ async fn recheck_after_waiting_for_rate_limit() -> Result<()> {
     let ds = f.load().await?;
     for name in ["one.blob", "two.blob"] {
         ds.table_state
-            .object_store
+            .storage
             .put(
                 &ds.table_state.base.clone().join("_blobs").join(name),
                 b"abc",
@@ -1196,7 +1193,7 @@ async fn row_map_and_scalar_index_survive_cross_worker_join() -> Result<()> {
     let (ds, map) = frag_reuse_map_gc::make_tagged(&fixture).await;
     let root = ds.table_state.base.clone().join("_fri");
     let orphan = root.clone().join("unused").join("part.lance");
-    let store = &ds.table_state.object_store;
+    let store = &ds.table_state.storage;
     store.put(&orphan, b"old").await?;
     let report = parity(ds.cleanup(expire_below(ds.version_id(), true)), None, None).await?;
     assert!(report.stats.index_files_removed > 0);
@@ -1236,13 +1233,13 @@ async fn managed_namespace_allows_only_an_empty_sweep() -> Result<()> {
         .await?;
     assert_eq!(report.stats, RemovalStats::default());
     let orphan = ds.data_dir().join("unused.lance");
-    ds.table_state.object_store.put(&orphan, b"old").await?;
+    ds.table_state.storage.put(&orphan, b"old").await?;
     let error = prepare(&op, None)
         .await?
         .execute(&ds, Arc::new(Fence))
         .await
         .unwrap_err();
     assert_contains!(error.to_string(), "namespace-managed maintenance");
-    assert!(ds.table_state.object_store.exists(&orphan).await?);
+    assert!(ds.table_state.storage.exists(&orphan).await?);
     Ok(())
 }

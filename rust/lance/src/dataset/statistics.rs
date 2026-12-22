@@ -24,8 +24,8 @@ use lance_core::{Error, Result};
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::scalar::bitmap::BitmapIndex;
 use lance_index::scalar::{ScalarIndex, zonemap::ZoneMapIndex};
-use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::Storage;
 use lance_io::utils::tracking_store::IoStats;
 use lance_select::{RowAddrSelection, RowAddrTreeMap};
 use lance_table::format::{Fragment, IndexMetadata};
@@ -53,7 +53,7 @@ impl Dataset {
     /// # }
     /// ```
     pub fn io_stats_snapshot(&self) -> IoStats {
-        self.io_stats(ObjectStore::io_stats_snapshot)
+        self.io_stats(Storage::io_stats_snapshot)
     }
 
     /// Read and reset each distinct tracker counted by [Self::io_stats_snapshot].
@@ -65,19 +65,19 @@ impl Dataset {
     /// # }
     /// ```
     pub fn io_stats_incremental(&self) -> IoStats {
-        self.io_stats(ObjectStore::io_stats_incremental)
+        self.io_stats(Storage::io_stats_incremental)
     }
 
-    fn io_stats(&self, collect: fn(&ObjectStore) -> IoStats) -> IoStats {
-        let primary = &self.table_state.object_store;
+    fn io_stats(&self, collect: fn(&Storage) -> IoStats) -> IoStats {
+        let primary = &self.table_state.storage;
         let mut total = collect(primary);
         if self.manifest.base_paths.is_empty() {
             return total;
         }
-        let storage = self.table_view().storage();
+        let storage = self.table_view().table_storage();
         let mut seen = HashSet::from([primary.io_tracker().counter_id()]);
         for &id in self.manifest.base_paths.keys() {
-            if let Some(store) = storage.resolved_object_store(Some(id), &self.manifest.base_paths)
+            if let Some(store) = storage.resolved_storage(Some(id), &self.manifest.base_paths)
                 && seen.insert(store.io_tracker().counter_id())
             {
                 total += collect(&store);
@@ -144,8 +144,8 @@ pub(super) async fn collect_current_data_stats(
     field_stats: &mut HashMap<u32, FieldStatistics>,
 ) -> Result<()> {
     let scan_scheduler = ScanScheduler::new(
-        dataset.table_state.object_store.clone(),
-        SchedulerConfig::max_bandwidth(dataset.table_state.object_store.as_ref()),
+        dataset.table_state.storage.clone(),
+        SchedulerConfig::max_bandwidth(dataset.table_state.storage.as_ref()),
     );
     let schema = dataset.schema().clone();
     let fragments = dataset.fragments().as_ref().clone();
@@ -160,7 +160,7 @@ pub(super) async fn collect_current_data_stats(
                     .await
             }
         })
-        .buffer_unordered(dataset.table_state.object_store.io_parallelism())
+        .buffer_unordered(dataset.table_state.storage.io_parallelism())
         .try_for_each(|fragment_stats| {
             for (field_id, bytes) in fragment_stats {
                 if let Some(stats) = field_stats.get_mut(&field_id) {
@@ -860,7 +860,7 @@ async fn zonemap_open_concurrency(dataset: &Dataset, segments: &[&IndexMetadata]
     for idx in segments {
         if !seen_bases.contains(&idx.base_id) {
             seen_bases.push(idx.base_id);
-            let store = dataset.object_store_for_index(idx).await?;
+            let store = dataset.storage_for_index(idx).await?;
             min_parallelism = min_parallelism.min(store.io_parallelism().max(1));
         }
     }

@@ -93,20 +93,20 @@ async fn write_shard_manifest(
     let path =
         shard_manifest_path(&ds.table_state.base, dir_id, &shard_id).join(manifest_filename(1));
     let bytes = pb::ShardManifest::from(&manifest).encode_to_vec();
-    ds.table_state.object_store.put(&path, &bytes).await?;
+    ds.table_state.storage.put(&path, &bytes).await?;
     Ok(())
 }
 
 async fn write_wal_entry(ds: &Dataset, dir_id: &str, shard_id: Uuid, pos: u64) -> Result<()> {
     let path =
         shard_wal_path(&ds.table_state.base, dir_id, &shard_id).join(wal_entry_filename(pos));
-    ds.table_state.object_store.put(&path, b"wal").await?;
+    ds.table_state.storage.put(&path, b"wal").await?;
     Ok(())
 }
 
 async fn put_object(ds: &Dataset, rel: &str) -> Result<Path> {
     let path = Path::parse(format!("{}/{rel}", ds.table_state.base))?;
-    ds.table_state.object_store.put(&path, b"payload").await?;
+    ds.table_state.storage.put(&path, b"payload").await?;
     Ok(path)
 }
 
@@ -120,13 +120,17 @@ fn freeze_recorded_times(fixture: &MockDatasetFixture) {
 }
 
 async fn exists(ds: &Dataset, path: &Path) -> Result<bool> {
-    ds.table_state.object_store.exists(path).await
+    ds.table_state
+        .storage
+        .exists(path)
+        .await
+        .map_err(Into::into)
 }
 
 async fn inventory_of(ds: &Dataset, watermark: DateTime<Utc>) -> Result<distributed::Inventory> {
     let entries = ds
         .table_state
-        .object_store
+        .storage
         .read_dir_all(&ds.table_state.base, None)
         .map_ok(|meta| InventoryEntry {
             path: meta.location,
@@ -292,7 +296,7 @@ async fn fail_closed_skips_unverified_blobs_but_collects_verified_and_data(
     ds.delete("id >= 0").await?;
     let v1_blobs: Vec<Path> = ds
         .table_state
-        .object_store
+        .storage
         .read_dir_all(&ds.table_state.base.clone().join("_blobs"), None)
         .try_filter_map(|m| future::ready(Ok((m.location != expired_blob).then_some(m.location))))
         .try_collect()
@@ -303,7 +307,7 @@ async fn fail_closed_skips_unverified_blobs_but_collects_verified_and_data(
         let path =
             shard_manifest_path(&ds.table_state.base, dir_id, &shard_id).join(manifest_filename(1));
         ds.table_state
-            .object_store
+            .storage
             .put(&path, b"not-valid-protobuf")
             .await?;
     } else {

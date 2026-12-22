@@ -2008,7 +2008,7 @@ mod tests {
             expression::{ScalarIndexExpr, ScalarIndexSearch},
         },
     };
-    use lance_io::{object_store::ObjectStoreParams, utils::tracking_store::IOTracker};
+    use lance_io::{storage::StorageParams, utils::tracking_store::IOTracker};
     use lance_select::result::IndexExprResultWireFormat;
     use lance_select::{RowAddrMask, RowAddrTreeMap, RowSetOps, result::IndexExprResult};
     use lance_table::io::deletion::relative_deletion_file_path;
@@ -2122,7 +2122,7 @@ mod tests {
         let dataset = Arc::new(
             DatasetBuilder::from_uri(&uri)
                 .with_read_params(ReadParams {
-                    store_options: Some(ObjectStoreParams {
+                    store_params: Some(StorageParams {
                         backend_wrappers: vec![io.clone()],
                         ..Default::default()
                     }),

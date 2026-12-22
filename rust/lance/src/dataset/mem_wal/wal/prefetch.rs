@@ -16,7 +16,7 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use futures::stream::StreamExt;
 use lance_core::{Error, Result};
-use lance_io::object_store::strong_etag;
+use lance_io::storage::strong_etag;
 use lance_io::storage::{GetOptions, Path};
 use lance_io::traits::ByteStream;
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -370,7 +370,7 @@ where
 }
 
 fn can_prefetch(tailer: &WalTailer) -> bool {
-    let store = &tailer.object_store;
+    let store = &tailer.storage;
     // The lazy listing is only available for a current native S3 Standard
     // backend. Check that capability without polling the stream. A wrapper
     // can preserve native pagination while implementing its own HEAD/GET.
@@ -386,7 +386,7 @@ async fn prefetch_entry(
     max_entry_bytes: u64,
     used_prefetch: &AtomicBool,
 ) -> PrefetchedEntry {
-    let store = &tailer.object_store;
+    let store = &tailer.storage;
     let path = tailer.wal_dir.clone().join(wal_entry_filename(position));
     let options = GetOptions {
         range: Some(0..max_entry_bytes),
@@ -442,7 +442,7 @@ async fn read_oversized_tail(
         return TailOutcome::Defer;
     }
 
-    let store = &tailer.object_store;
+    let store = &tailer.storage;
     let path = tailer.wal_dir.clone().join(wal_entry_filename(position));
     let options = GetOptions {
         if_match: Some(etag.to_string()),

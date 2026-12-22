@@ -53,8 +53,8 @@ use lance_core::utils::tokio::{get_global_num_compute_intensive_cpus, limit_comp
 use lance_core::utils::tracing::{IO_TYPE_LOAD_SCALAR_PART, TRACE_IO_EVENTS};
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_derive::async_trait;
-use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::SchedulerConfig;
+use lance_io::storage::Storage;
 use lance_io::stream::RecordBatchStream;
 use lance_select::{RowAddrTreeMap, RowSetOps};
 use lance_tokenizer::{
@@ -1384,7 +1384,7 @@ impl NGramIndexBuilder {
         let tmpdir = Arc::new(TempDir::default());
         let spill_store = Arc::new(
             LanceIndexStore::new(
-                Arc::new(ObjectStore::local()),
+                Arc::new(Storage::local()),
                 tmpdir.obj_path(),
                 Arc::new(LanceCache::no_cache()),
             )
@@ -2467,7 +2467,7 @@ mod tests {
     use lance_datagen::{BatchCount, ByteCount, RowCount};
     use lance_derive::async_trait;
     use lance_file::version::ConcreteFileVersion;
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
     use lance_io::stream::{
         RecordBatchStream, RecordBatchStreamAdapter as LanceRecordBatchStreamAdapter,
     };
@@ -2663,7 +2663,7 @@ mod tests {
 
         let tmpdir = Arc::new(TempDir::default());
         let test_store = LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         );
@@ -2857,7 +2857,7 @@ mod tests {
         let builder = NGramIndexBuilder::try_new(NGramIndexBuilderOptions::default()).unwrap();
         let (_index, _merges, tmpdir) = do_train(builder, data).await;
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -2914,9 +2914,9 @@ mod tests {
         let mut builder = NGramIndexBuilder::try_new(NGramIndexBuilderOptions::default()).unwrap();
         let spill_files = builder.train(data).await.unwrap();
         let tmpdir = TempDir::default();
-        let object_store = Arc::new(ObjectStore::local());
+        let storage = Arc::new(Storage::local());
         let store = Arc::new(LanceIndexStore::new(
-            object_store.clone(),
+            storage.clone(),
             tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -2930,9 +2930,9 @@ mod tests {
         let num_lists = index.tokens.len();
         assert_eq!(num_lists, values.len());
 
-        object_store.io_stats_incremental();
+        storage.io_stats_incremental();
         index.prewarm().await.unwrap();
-        let prewarm_iops = object_store.io_stats_incremental().read_iops;
+        let prewarm_iops = storage.io_stats_incremental().read_iops;
         assert!(
             prewarm_iops < num_lists as u64 / 4,
             "prewarm issued {prewarm_iops} requests for {num_lists} posting lists"
@@ -3130,7 +3130,7 @@ mod tests {
 
         let tmpdir = TempDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3197,7 +3197,7 @@ mod tests {
 
         let new_tmpdir = Arc::new(TempDir::default());
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             new_tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3234,7 +3234,7 @@ mod tests {
 
         let new_tmpdir = Arc::new(TempDir::default());
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             new_tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3296,7 +3296,7 @@ mod tests {
 
         let new_tmpdir = Arc::new(TempDir::default());
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             new_tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3362,7 +3362,7 @@ mod tests {
 
         let new_tmpdir = Arc::new(TempDir::default());
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             new_tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3516,7 +3516,7 @@ mod tests {
 
         let new_tmpdir = Arc::new(TempDir::default());
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             new_tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3801,7 +3801,7 @@ mod tests {
 
         let tmpdir = Arc::new(TempDir::default());
         let store = LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         );
@@ -3864,7 +3864,7 @@ mod tests {
 
         let tmpdir = Arc::new(TempDir::default());
         let store = LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         );
@@ -3929,7 +3929,7 @@ mod tests {
 
         let tmpdir = Arc::new(TempDir::default());
         let store = LanceIndexStore::with_format_version(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.obj_path(),
             Arc::new(LanceCache::no_cache()),
             ConcreteFileVersion::V2_2,

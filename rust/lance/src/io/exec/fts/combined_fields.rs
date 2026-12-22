@@ -574,7 +574,7 @@ pub(super) async fn open_combined_fields_scan(
 
     // Phase 1: resolve per-column segment metadata in slot order and compute
     // the tightest store io_parallelism across the primary and registered bases.
-    let primary_cap = dataset.table_state.object_store.io_parallelism().max(1);
+    let primary_cap = dataset.table_state.storage.io_parallelism().max(1);
     let mut column_plan_futs = Vec::with_capacity(num_columns);
     for (slot, ((column, weight), selection)) in
         weighted_columns.into_iter().zip(selections).enumerate()
@@ -598,14 +598,14 @@ pub(super) async fn open_combined_fields_scan(
         .try_collect()
         .await?;
 
-    let mut cap = dataset.table_state.object_store.io_parallelism();
+    let mut cap = dataset.table_state.storage.io_parallelism();
     let mut seen_bases = HashSet::new();
     for plan in &column_plans {
         for meta in plan.selected.iter().chain(plan.omitted.iter()) {
             if let Some(base_id) = meta.base_id
                 && seen_bases.insert(base_id)
             {
-                let store = dataset.object_store_for_index(meta).await?;
+                let store = dataset.storage_for_index(meta).await?;
                 cap = cap.min(store.io_parallelism());
             }
         }

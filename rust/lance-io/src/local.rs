@@ -31,8 +31,8 @@ use tokio::sync::OnceCell;
 use tracing::instrument;
 
 use crate::object_reader::stream_local_range;
-use crate::object_store::DEFAULT_LOCAL_IO_PARALLELISM;
 use crate::object_writer::WriteResult;
+use crate::storage::DEFAULT_LOCAL_IO_PARALLELISM;
 use crate::traits::{ByteStream, Reader, Writer, buffer_length, checked_usize, range_length};
 use crate::utils::tracking_store::IOTracker;
 
@@ -160,7 +160,7 @@ pub(crate) fn remove_empty_dirs(
                     next = Some((nested?.path(), parent.clone()));
                     continue;
                 }
-                let (_, local_dir, object_store_dir, is_old_enough) = stack.pop().unwrap();
+                let (_, local_dir, storage_dir, is_old_enough) = stack.pop().unwrap();
                 if !prune {
                     continue;
                 }
@@ -173,7 +173,7 @@ pub(crate) fn remove_empty_dirs(
                         continue;
                     }
                 }
-                let is_verified = verified_dirs.contains(&object_store_dir);
+                let is_verified = verified_dirs.contains(&storage_dir);
                 if !is_verified && !is_old_enough {
                     continue;
                 }
@@ -344,8 +344,8 @@ impl LocalObjectReader {
         known_size: Option<usize>,
     ) -> Result<Box<dyn Reader>> {
         let path = path.as_ref().to_owned();
-        let object_store_path = Path::from_filesystem_path(&path)?;
-        Self::open(&object_store_path, block_size, known_size).await
+        let storage_path = Path::from_filesystem_path(&path)?;
+        Self::open(&storage_path, block_size, known_size).await
     }
 
     /// Open a local object reader, with default prefetch size.
@@ -664,7 +664,7 @@ impl Writer for tokio::fs::File {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::object_store::ObjectStore;
+    use crate::storage::Storage;
 
     #[tokio::test]
     async fn test_get_range_cached_and_eof() {
@@ -672,7 +672,7 @@ mod tests {
         let file_path = dir.path().join("data.bin");
         let mut data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
         std::fs::write(&file_path, &data).unwrap();
-        let (store, path) = ObjectStore::from_uri(file_path.to_str().unwrap())
+        let (store, path) = Storage::from_uri(file_path.to_str().unwrap())
             .await
             .unwrap();
         let reader = store.open(&path).await.unwrap();
@@ -705,7 +705,7 @@ mod tests {
         let file_path = dir.path().join("data.bin");
         let data: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
         std::fs::write(&file_path, &data).unwrap();
-        let (store, path) = ObjectStore::from_uri(file_path.to_str().unwrap())
+        let (store, path) = Storage::from_uri(file_path.to_str().unwrap())
             .await
             .unwrap();
         let reader = store.open(&path).await.unwrap();
@@ -726,7 +726,7 @@ mod tests {
         let offset = (1u64 << 32) + 17;
         file.as_file().write_all_at(b"low", 17).unwrap();
         file.as_file().write_all_at(b"high", offset).unwrap();
-        let (store, path) = ObjectStore::from_uri(file.path().to_str().unwrap())
+        let (store, path) = Storage::from_uri(file.path().to_str().unwrap())
             .await
             .unwrap();
         let reader = store.open(&path).await.unwrap();

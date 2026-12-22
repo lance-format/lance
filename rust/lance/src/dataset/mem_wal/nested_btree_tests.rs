@@ -361,7 +361,7 @@ async fn test_nested_btree_replay_reuses_unpublished_generation_after_rename() {
     // former writer persisted the data and stopped before publishing it.
     let target = MemTableDataTarget::new(before.current_generation, epoch, 8);
     let appender = WalAppender::with_claimed_epoch(
-        dataset.object_store(None).await.unwrap(),
+        dataset.storage(None).await.unwrap(),
         dataset.branch_location().path,
         &dir_id,
         shard,

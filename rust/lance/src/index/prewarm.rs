@@ -123,7 +123,7 @@ impl Dataset {
         let state = &self.table_state;
         let latest = match state
             .commit_handler
-            .resolve_latest_location(&state.base, &state.object_store)
+            .resolve_latest_location(&state.base, &state.storage)
             .await
         {
             Ok(latest) => latest,
