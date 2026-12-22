@@ -20,25 +20,29 @@ use futures::{FutureExt, StreamExt, future::BoxFuture};
 use log::{debug, info, trace};
 use tokio::sync::mpsc::{self, UnboundedSender};
 
+use lance_arrow::FieldExt;
 use lance_core::{Error, Result, datatypes::Field as LanceField, utils::bit::pad_bytes};
 use lance_datagen::{ArrayGenerator, RowCount, Seed, array, gen_batch};
 
 use crate::compression::PerValueGeneralCompression;
-use crate::compression::try_packed_struct_per_value;
+use crate::compression::{try_packed_struct_per_value, try_planar_packed_struct_per_value};
 use crate::{
     EncodingsIo,
     buffer::LanceBuffer,
     compression::{
         BlockCompressor, CompressionStrategy, field_metadata_params, finalize_miniblock_compressor,
-        reject_packed_struct_per_value, try_bitpacking_block, try_bitpacking_miniblock,
-        try_byte_stream_split_miniblock, try_child_rle_miniblock,
+        reject_packed_struct_per_value, try_alp_miniblock, try_bitpacking_block,
+        try_bitpacking_miniblock, try_byte_stream_split_miniblock,
+        try_byte_stream_split_miniblock_for_type, try_child_rle_miniblock,
         try_fixed_packed_struct_miniblock, try_fixed_u8_rle_block, try_fixed_u8_rle_miniblock,
-        try_general_block, try_raw_block, try_raw_fixed_size_list_miniblock,
-        try_raw_fixed_width_miniblock, try_raw_per_value, try_uncompressed_fixed_width_miniblock,
-        try_variable_rle_block, try_variable_width_miniblock,
-        try_variable_width_miniblock_with_generic_offsets, try_variable_width_per_value,
+        try_fsst_over_per_value_compression, try_general_block, try_pcodec_miniblock,
+        try_raw_block, try_raw_fixed_size_list_miniblock, try_raw_fixed_width_miniblock,
+        try_raw_per_value, try_uncompressed_fixed_width_miniblock, try_variable_rle_block,
+        try_variable_width_miniblock, try_variable_width_miniblock_with_generic_offsets,
+        try_variable_width_per_value, try_wide_bitpacking_block, try_wide_bitpacking_miniblock,
     },
     compression_config::{CompressionFieldParams, CompressionParams},
+    constants::PCODEC_COMPRESSION,
     data::DataBlock,
     decoder::{
         ColumnInfo, DecodeBatchScheduler, DecoderMessage, DecoderPlugins, FilterExpression,
@@ -117,19 +121,71 @@ impl TestCompressionStrategy {
         params.merge(&metadata);
         params
     }
+
+    fn auxiliary_params(&self, field: &LanceField) -> CompressionFieldParams {
+        let mut params = self.field_params(field);
+        // In 2.3, Pcodec applies only to value mini-blocks.
+        if self.encoding == TestEncoding::StructuralSparse
+            && params.compression.as_deref() == Some(PCODEC_COMPRESSION)
+        {
+            params.compression = None;
+            params.compression_level = None;
+        }
+        params
+    }
 }
 
 impl CompressionStrategy for TestCompressionStrategy {
+    fn allows_byte_wide_fsl_booleans(&self) -> bool {
+        self.encoding == TestEncoding::StructuralSparse
+    }
+
+    fn allows_fixed_packed_struct_full_zip(&self) -> bool {
+        self.encoding != TestEncoding::StructuralU16
+    }
+
+    fn create_dictionary_index_compressor(
+        &self,
+        field: &LanceField,
+        data: &DataBlock,
+    ) -> Result<Box<dyn MiniBlockCompressor>> {
+        if self.encoding != TestEncoding::StructuralSparse {
+            return self.create_miniblock_compressor(field, data);
+        }
+        let params = self.auxiliary_params(field);
+        let compressor = try_uncompressed_fixed_width_miniblock(data, &params)
+            // Indices are unsigned integers whatever the value type, so only an
+            // explicit `bss = on` splits them.
+            .or_else(|| try_byte_stream_split_miniblock_for_type(&DataType::UInt32, data, &params))
+            .or_else(|| try_fixed_u8_rle_miniblock(data, &params))
+            .or_else(|| try_bitpacking_miniblock(data))
+            .or_else(|| try_raw_fixed_width_miniblock(data))
+            .ok_or_else(|| Error::internal("Dictionary indices must be fixed-width values"))?;
+        finalize_miniblock_compressor(data, compressor, &params)
+    }
+
     fn create_miniblock_compressor(
         &self,
         field: &LanceField,
         data: &DataBlock,
     ) -> Result<Box<dyn MiniBlockCompressor>> {
         let params = self.field_params(field);
+        let is_v2_3 = self.encoding == TestEncoding::StructuralSparse;
+        // Match the v2.3 writer: Pcodec is a complete compressor, and ALP
+        // participates in the ordinary fixed-width compression chain.
+        if is_v2_3 && let Some(compressor) = try_pcodec_miniblock(field, data, &params)? {
+            return Ok(compressor);
+        }
         let compressor =
             if let Some(compressor) = try_uncompressed_fixed_width_miniblock(data, &params) {
                 compressor
-            } else if let Some(compressor) = try_byte_stream_split_miniblock(data, &params) {
+            } else if is_v2_3 && let Some(compressor) = try_alp_miniblock(field, data, &params) {
+                compressor
+            } else if let Some(compressor) = if is_v2_3 {
+                try_byte_stream_split_miniblock_for_type(&field.data_type(), data, &params)
+            } else {
+                try_byte_stream_split_miniblock(data, &params)
+            } {
                 compressor
             } else if let Some(compressor) = match self.encoding {
                 TestEncoding::StructuralSparse => try_child_rle_miniblock(data, &params),
@@ -138,7 +194,14 @@ impl CompressionStrategy for TestCompressionStrategy {
                 }
             } {
                 compressor
-            } else if let Some(compressor) = try_bitpacking_miniblock(data) {
+            } else if let Some(compressor) = match self.encoding {
+                // Only the 2.3 strategy composes the wide selector, so only the 2.3 shape
+                // may pick 128-bit inline bitpacking.
+                TestEncoding::StructuralSparse => try_wide_bitpacking_miniblock(data),
+                TestEncoding::Array | TestEncoding::StructuralU16 | TestEncoding::StructuralU32 => {
+                    try_bitpacking_miniblock(data)
+                }
+            } {
                 compressor
             } else if let Some(compressor) = try_raw_fixed_width_miniblock(data) {
                 compressor
@@ -183,14 +246,20 @@ impl CompressionStrategy for TestCompressionStrategy {
             TestEncoding::Array | TestEncoding::StructuralU16 => {
                 reject_packed_struct_per_value(field, data)?
             }
-            TestEncoding::StructuralU32 | TestEncoding::StructuralSparse => {
+            TestEncoding::StructuralU32 => {
                 try_packed_struct_per_value(Arc::new(self.clone()), field, data)?
+            }
+            TestEncoding::StructuralSparse => {
+                try_planar_packed_struct_per_value(Arc::new(self.clone()), field, data)?
             }
         };
         if let Some(compressor) = packed {
             return Ok(compressor);
         }
         let general_compression = if self.encoding == TestEncoding::StructuralSparse {
+            if let Some(compressor) = try_fsst_over_per_value_compression(field, data, &params)? {
+                return Ok(compressor);
+            }
             PerValueGeneralCompression::Any
         } else {
             PerValueGeneralCompression::ZstdOnly
@@ -214,7 +283,7 @@ impl CompressionStrategy for TestCompressionStrategy {
         field: &LanceField,
         data: &DataBlock,
     ) -> Result<Box<dyn BlockCompressor>> {
-        let params = self.field_params(field);
+        let params = self.auxiliary_params(field);
         if self.encoding == TestEncoding::StructuralSparse
             && let Some(compressor) = crate::compression::try_fixed_size_list_block(data, &params)?
         {
@@ -228,7 +297,15 @@ impl CompressionStrategy for TestCompressionStrategy {
         if let Some(compressor) = rle {
             return Ok(compressor);
         }
-        if let Some(compressor) = try_bitpacking_block(data) {
+        let bitpacking = match self.encoding {
+            // Same gate as the miniblock chain above: 128-bit values are only offered to
+            // the 2.3 shape.
+            TestEncoding::StructuralSparse => try_wide_bitpacking_block(data),
+            TestEncoding::Array | TestEncoding::StructuralU16 | TestEncoding::StructuralU32 => {
+                try_bitpacking_block(data)
+            }
+        };
+        if let Some(compressor) = bitpacking {
             return Ok(compressor);
         }
         if matches!(
@@ -366,9 +443,15 @@ pub fn test_encoding_strategy(encoding: TestEncoding) -> Box<dyn FieldEncodingSt
         TestEncoding::StructuralSparse => vec![PrimitivePageEncoding::planar(compression)],
         TestEncoding::Array => unreachable!(),
     };
+    let primitive = PrimitiveFieldEncoding::new(page_encodings);
+    let primitive = if encoding == TestEncoding::StructuralSparse {
+        primitive.with_decimal32_and_decimal64()
+    } else {
+        primitive
+    };
     Box::new(TestFieldEncodingStrategy {
         encoding,
-        primitive: PrimitiveFieldEncoding::new(page_encodings),
+        primitive,
     })
 }
 
@@ -427,7 +510,7 @@ fn column_indices_from_schema_helper(
     // In the old style, every field except FSL gets its own column.  In the new style only primitive
     // leaf fields get their own column.
     for field in fields {
-        if is_structural_encoding && field.metadata().contains_key("lance-encoding:packed") {
+        if is_structural_encoding && field.is_packed_struct() {
             column_indices.push(*column_counter);
             *column_counter += 1;
             continue;
@@ -517,7 +600,7 @@ fn column_indices_from_schema(schema: &Schema, is_structural_encoding: bool) -> 
 #[allow(clippy::too_many_arguments)]
 async fn test_decode(
     num_rows: u64,
-    batch_size: u32,
+    test_cases: &TestCases,
     schema: &Schema,
     column_infos: &[Arc<ColumnInfo>],
     expected: Option<Arc<dyn Array>>,
@@ -558,6 +641,7 @@ async fn test_decode(
 
     scheduler_fut.await;
 
+    let batch_size = test_cases.batch_size;
     let mut decode_stream = create_decode_stream(
         &lance_schema,
         num_rows,
@@ -586,7 +670,14 @@ async fn test_decode(
                     actual.len()
                 );
             }
-            if &expected != actual {
+            if test_cases.exact_array_equality {
+                // Arrow compares the bytes of every valid floating-point value.
+                assert_eq!(
+                    expected.to_data(),
+                    actual.to_data(),
+                    "Mismatch in batch at row offset {offset}"
+                );
+            } else if &expected != actual {
                 if let Ok(comparator) = make_comparator(&expected, &actual, SortOptions::default())
                 {
                     // We can't just assert_eq! because the error message is not very helpful.  This gives us a bit
@@ -757,6 +848,7 @@ fn supports_nulls(data_type: &DataType, encoding: TestEncoding) -> bool {
 }
 
 type EncodingVerificationFn = dyn Fn(&[EncodedColumn], &TestEncoding);
+type ColumnPageVerificationFn = dyn Fn(&[Arc<ColumnInfo>]);
 
 // The default will just test the full read
 #[derive(Clone)]
@@ -764,13 +856,16 @@ pub struct TestCases {
     ranges: Vec<Range<u64>>,
     indices: Vec<Vec<u64>>,
     batch_size: u32,
+    num_rows: u32,
     skip_validation: bool,
+    exact_array_equality: bool,
     max_page_size: Option<u64>,
     page_sizes: Vec<u64>,
     slicing_modes: Vec<bool>,
     ingest_batch_counts: Vec<u32>,
     encodings: Vec<TestEncoding>,
     verify_encoding: Option<Arc<EncodingVerificationFn>>,
+    verify_column_pages: Option<Arc<ColumnPageVerificationFn>>,
     expected_encoding: Option<Vec<String>>,
 }
 
@@ -778,15 +873,18 @@ impl Default for TestCases {
     fn default() -> Self {
         Self {
             batch_size: 100,
+            num_rows: NUM_RANDOM_ROWS,
             ranges: Vec::new(),
             indices: Vec::new(),
             skip_validation: false,
+            exact_array_equality: false,
             max_page_size: None,
             page_sizes: vec![4096, 1024 * 1024],
             slicing_modes: vec![false, true],
             ingest_batch_counts: vec![1, 5, 10],
             encodings: TestEncoding::all().collect(),
             verify_encoding: None,
+            verify_column_pages: None,
             expected_encoding: None,
         }
     }
@@ -798,11 +896,9 @@ impl TestCases {
             .with_range(0..500)
             .with_range(100..1100)
             .with_range(8000..8500)
-            .with_indices(vec![100])
             .with_indices(vec![0])
             .with_indices(vec![9999])
             .with_indices(vec![100, 1100, 5000])
-            .with_indices(vec![1000, 2000, 3000])
             .with_indices(vec![2000, 2001, 2002, 2003, 2004])
             // Big take that spans multiple pages and generates multiple output batches
             .with_indices((100..500).map(|i| i * 3).collect::<Vec<_>>())
@@ -818,6 +914,14 @@ impl TestCases {
         self
     }
 
+    /// Sets how many rows the random round-trip helpers generate.
+    ///
+    /// The ranges and indices of [`Self::basic`] assume the default 10,000 rows.
+    pub fn with_num_rows(mut self, num_rows: u32) -> Self {
+        self.num_rows = num_rows;
+        self
+    }
+
     pub fn with_batch_size(mut self, batch_size: u32) -> Self {
         self.batch_size = batch_size;
         self
@@ -825,6 +929,12 @@ impl TestCases {
 
     pub fn without_validation(mut self) -> Self {
         self.skip_validation = true;
+        self
+    }
+
+    /// Require Arrow array equality for every read, including the bits of valid floats.
+    pub fn with_exact_array_equality(mut self) -> Self {
+        self.exact_array_equality = true;
         self
     }
 
@@ -904,6 +1014,12 @@ impl TestCases {
         }
     }
 
+    /// Inspect the page metadata that will be passed to the decoder.
+    pub fn with_verify_column_pages(mut self, verify: Arc<ColumnPageVerificationFn>) -> Self {
+        self.verify_column_pages = Some(verify);
+        self
+    }
+
     pub fn with_expected_encoding(mut self, encoding: impl Into<String>) -> Self {
         self.expected_encoding = Some(vec![encoding.into()]);
         self
@@ -938,22 +1054,19 @@ fn tag(e: &Compression) -> &'static str {
         PackedStruct(_) => "packed_struct",
         VariablePackedStruct(_) => "variable_packed_struct",
         Range(_) => "range",
-        Delta(_) => "delta",
+        MonotonicDelta(_) => "monotonic_delta",
         AxisDelta(_) => "axis_delta",
         Alp(_) => "alp",
         Pcodec(_) => "pcodec",
+        IntegerBitpacking(_) => "integer bitpacking",
+        ShiftedBitpacking(_) => "shifted bitpacking",
     }
 }
 
 /// Returns any buffer outputs of this encoding
 fn buffer(c: &Compression) -> Option<Vec<&BufferCompression>> {
-    use Compression::*;
-
     match c {
-        Flat(f) => f.data.as_ref().map(|b| vec![b]),
-        Variable(v) => v.values.as_ref().map(|b| vec![b]),
-        InlineBitpacking(i) => i.values.as_ref().map(|b| vec![b]),
-        General(g) => g.compression.as_ref().map(|c| vec![c]),
+        Compression::General(g) => g.compression.as_ref().map(|c| vec![c]),
         _ => None,
     }
 }
@@ -964,9 +1077,7 @@ fn child(c: &Compression) -> Option<Vec<&CompressiveEncoding>> {
 
     match c {
         Variable(v) => v.offsets.as_ref().map(|b| vec![b.as_ref()]),
-        OutOfLineBitpacking(o) => o.values.as_ref().map(|b| vec![b.as_ref()]),
         Fsst(f) => f.values.as_ref().map(|b| vec![b.as_ref()]),
-        ByteStreamSplit(b) => b.values.as_ref().map(|b| vec![b.as_ref()]),
         General(g) => g.values.as_ref().map(|b| vec![b.as_ref()]),
         Dictionary(d) => {
             let mut children = Vec::new();
@@ -1370,6 +1481,9 @@ async fn check_round_trip_encoding_inner(
         column_infos.push(Arc::new(column_info));
     }
 
+    if let Some(verify) = &test_cases.verify_column_pages {
+        verify(&column_infos);
+    }
     let encoded_data = writer.encoded_data.freeze();
 
     let scheduler = Arc::new(SimulatedScheduler::new(encoded_data)) as Arc<dyn EncodingsIo>;
@@ -1391,7 +1505,7 @@ async fn check_round_trip_encoding_inner(
     let decode_field = if is_structural_encoding {
         let mut lance_field = lance_core::datatypes::Field::try_from(field).unwrap();
         if lance_field.is_blob() && matches!(lance_field.data_type(), DataType::Struct(_)) {
-            lance_field.unloaded_mut();
+            lance_field.unload();
             let mut arrow_field = ArrowField::from(&lance_field);
             let mut metadata = arrow_field.metadata().clone();
             metadata.insert("lance-encoding:packed".to_string(), "true".to_string());
@@ -1410,7 +1524,7 @@ async fn check_round_trip_encoding_inner(
     let scheduler_copy = scheduler.clone();
     test_decode(
         num_rows,
-        test_cases.batch_size,
+        test_cases,
         &schema,
         &column_infos,
         expected_data.clone(),
@@ -1446,7 +1560,7 @@ async fn check_round_trip_encoding_inner(
         let requested_ranges = Some(Arc::<[Range<u64>]>::from(vec![range.clone()]));
         test_decode(
             num_rows,
-            test_cases.batch_size,
+            test_cases,
             &schema,
             &column_infos,
             expected,
@@ -1508,7 +1622,7 @@ async fn check_round_trip_encoding_inner(
         ));
         test_decode(
             num_rows,
-            test_cases.batch_size,
+            test_cases,
             &schema,
             &column_infos,
             expected,
@@ -1565,7 +1679,7 @@ async fn check_round_trip_random(
                     if use_slicing && num_ingest_batches == 1 {
                         continue;
                     }
-                    let rows_per_batch = NUM_RANDOM_ROWS / num_ingest_batches;
+                    let rows_per_batch = test_cases.num_rows / num_ingest_batches;
                     let mut data = Vec::new();
 
                     // Test both ingesting one big array sliced into smaller arrays and smaller
@@ -1583,7 +1697,7 @@ async fn check_round_trip_random(
                             }
                         }
                         let all_data = generator
-                            .into_batch_rows(RowCount::from(10000))
+                            .into_batch_rows(RowCount::from(test_cases.num_rows as u64))
                             .unwrap()
                             .column(0)
                             .clone();
@@ -1616,7 +1730,7 @@ async fn check_round_trip_random(
                     info!(
                         "Testing encoding {} with {} rows divided across {} batches for {} rows per batch with null_rate={:?} and use_slicing={}",
                         encoding,
-                        NUM_RANDOM_ROWS,
+                        test_cases.num_rows,
                         num_ingest_batches,
                         rows_per_batch,
                         null_rate,

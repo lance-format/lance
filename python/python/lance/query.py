@@ -3,11 +3,145 @@
 
 
 import abc
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import Optional
+from typing import Literal, NoReturn, Optional
+from uuid import UUID
 
-from .lance import PyFullTextQuery
+import pyarrow as pa
+
+from .lance import PyFullTextQuery, _CheckedIndexedBm25
+
+
+@dataclass(frozen=True)
+class TotalHits:
+    """Visible matches before offset and limit; ``gte`` denotes a lower bound."""
+
+    value: int
+    relation: Literal["eq", "gte"]
+
+
+class CheckedIndexedBm25:
+    """Immutable, process-local indexed BM25 execution context.
+
+    Create with :meth:`lance.LanceDataset.checked_indexed_bm25`. The context
+    owns its pinned snapshot and prepared query independently of the original
+    Dataset, query and statistics objects. It cannot be pickled.
+
+    Examples
+    --------
+    >>> import lance
+    >>> import pyarrow as pa
+    >>> import tempfile
+    >>> from lance.query import MatchQuery
+    >>> with tempfile.TemporaryDirectory() as tmp:
+    ...     ds = lance.write_dataset(pa.table({"text": ["banana"]}), tmp)
+    ...     ds.create_scalar_index("text", "INVERTED", name="text_idx")
+    ...     query = MatchQuery("banana", "text")
+    ...     identity = ds.snapshot_identity
+    ...     assert identity is not None
+    ...     context = ds.checked_indexed_bm25(
+    ...         query, index_name="text_idx",
+    ...         statistics=ds.fts_global_statistics(query, index_name="text_idx"),
+    ...         expected_snapshot_identity=identity,
+    ...     )
+    ...     assert context.snapshot_identity == ds.snapshot_identity
+    ...     assert isinstance(context.segment_order, tuple)
+    ...     assert context.search_indexed_segments(context.segment_order).num_rows == 1
+    """
+
+    __slots__ = ("_inner",)
+    _inner: _CheckedIndexedBm25
+
+    def __new__(cls) -> "CheckedIndexedBm25":
+        raise TypeError("use LanceDataset.checked_indexed_bm25")
+
+    @classmethod
+    def _from_native(cls, inner: _CheckedIndexedBm25) -> "CheckedIndexedBm25":
+        context = object.__new__(cls)
+        object.__setattr__(context, "_inner", inner)
+        return context
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError("CheckedIndexedBm25 is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("CheckedIndexedBm25 is immutable")
+
+    def __reduce__(self) -> NoReturn:
+        raise TypeError("CheckedIndexedBm25 is process-local and cannot be pickled")
+
+    @property
+    def snapshot_identity(self) -> str:
+        """Verified immutable identity of the pinned execution snapshot."""
+        return self._inner.snapshot_identity
+
+    @property
+    def segment_order(self) -> tuple[str, ...]:
+        """Canonical committed UUIDs in native corpus order, not UUID order."""
+        return tuple(self._inner.segment_order)
+
+    def search_indexed_segments(
+        self,
+        segment_uuids: Sequence[str | UUID],
+        *,
+        segment_limit: int | None = None,
+    ) -> pa.RecordBatch:
+        """Search explicitly assigned segments with shared global statistics.
+
+        Parameters
+        ----------
+        segment_uuids : Sequence[str | UUID]
+            Unique committed UUIDs from ``segment_order``. The complete list
+            is validated before any segment search, including for zero limits.
+        segment_limit : int, optional
+            Native candidate budget for EACH segment; ``None`` is uncapped and
+            zero returns a validated empty batch. Bool, negative and overflowing
+            values are rejected. There is no worker-wide truncation.
+
+        Returns
+        -------
+        pyarrow.RecordBatch
+            Non-null ``row_id: uint64``, ``score: float32``,
+            ``segment_uuid: utf8``, ``segment_ordinal: uint64`` and
+            ``segment_rank: uint64``, ordered by ordinal then returned local rank.
+            Empty results have the same schema and context metadata.
+
+        Notes
+        -----
+        Native scoring, deletion visibility and local ordering are retained.
+        Unassigned segments and unindexed rows are not searched. Results are
+        candidates, without global sorting, DISTINCT or completion guarantees.
+        For merging, consult ``lance.fts.rank_policy`` in schema metadata:
+        ``segment_ordinal_rank`` means score descending, ordinal then rank;
+        ``score_rowaddr`` means score descending then physical address, resolved
+        with the pinned Dataset's ``get_row_addresses``. Logical IDs are not
+        address tie keys. Missing addresses are consistency errors.
+
+        Finite prefixes require runtime qualification for the index layout.
+        Global top-k additionally requires identical trusted query/statistics
+        and snapshot, complete unique assignment, a compatible comparator,
+        segment_limit >= k, no post-selection filtering and no global DISTINCT.
+        The import byte budget does not bound candidate or tie-replay memory.
+
+        Examples
+        --------
+        The Dataset factory example searches its full ``segment_order``;
+        workers may instead pass noncontiguous slices of that tuple.
+        """
+        if isinstance(segment_uuids, (str, bytes)) or not isinstance(
+            segment_uuids, Sequence
+        ):
+            raise TypeError("segment_uuids must be a sequence of str or UUID")
+        normalized = []
+        for value in segment_uuids:
+            if not isinstance(value, (str, UUID)):
+                raise TypeError("segment_uuids must contain only str or UUID")
+            normalized.append(str(value))
+        return self._inner.search_indexed_segments(
+            normalized, segment_limit=segment_limit
+        )
 
 
 class FullTextQueryType(Enum):
@@ -103,11 +237,13 @@ class MatchQuery(FullTextQuery):
         column: str,
         *,
         boost: float = 1.0,
-        fuzziness: int = 0,
+        fuzziness: Optional[int] = 0,
         max_expansions: int = 50,
         operator: FullTextOperator = FullTextOperator.OR,
         prefix_length: int = 0,
         document_granularity: Optional[DocumentGranularity] = None,
+        json_path: Optional[str] = None,
+        last_as_prefix: bool = False,
     ):
         """
         Match query for full-text search.
@@ -123,11 +259,10 @@ class MatchQuery(FullTextQuery):
             The score of each matching document is multiplied by this value.
         fuzziness : int, optional
             The maximum edit distance for each term in the match query.
-            Defaults to 0 (exact match).
-            If None, fuzziness is applied automatically by the rules:
-                - 0 for terms with length <= 2
-                - 1 for terms with length <= 5
-                - 2 for terms with length > 5
+            Omit this argument or pass ``0`` for exact term matching.
+            With ``None``, an analyzed term of up to two characters allows zero
+            edits. Terms of three to five characters allow one edit, and longer
+            terms allow two.
         max_expansions : int, optional
             The maximum number of terms to consider for fuzzy matching.
             Defaults to 50.
@@ -142,7 +277,29 @@ class MatchQuery(FullTextQuery):
         document_granularity : DocumentGranularity, optional
             Explicitly select row or deepest-list-element documents. If omitted,
             the indexed granularity is inferred. When both granularities are indexed
-            for the field, this must be specified. With no index, ``ROW`` is used.
+            for the field, specify this or select a logical index with the scanner's
+            ``index_name`` option. With no index, ``ROW`` is used.
+        json_path : str, optional
+            JSON field path to search. When set, ``query`` is literal string
+            content, so commas and semicolons do not need triplet escaping.
+            Use an empty path for a root JSON string. Requires a whole-column
+            JSON ``INVERTED`` index, ``fuzziness=0``, and ``prefix_length=0``.
+            Without that index, the current flat-search fallback does not enforce
+            the JSON path.
+        last_as_prefix : bool, default False
+            Match the last query term as a prefix, for search-as-you-type.
+            ``"lazy wal"`` then matches ``lazy`` exactly, or as ``fuzziness``
+            says, and every term that starts with ``wal``. Each matching term is
+            scored with BM25. The prefix is the analyzed form of the term, so
+            with stemming ``running`` matches terms starting with ``run``. The
+            expansions share ``max_expansions``, which keeps the
+            lexicographically smallest terms.
+
+        Examples
+        --------
+        Search a JSON key containing a comma for code containing a semicolon:
+
+        >>> query = MatchQuery("return x;", "document", json_path="a,b")
         """
         self._inner = PyFullTextQuery.match_query(
             query,
@@ -155,6 +312,8 @@ class MatchQuery(FullTextQuery):
             document_granularity=(
                 document_granularity.value if document_granularity is not None else None
             ),
+            json_path=json_path,
+            last_as_prefix=last_as_prefix,
         )
 
     def query_type(self) -> FullTextQueryType:
@@ -184,7 +343,8 @@ class PhraseQuery(FullTextQuery):
         document_granularity : DocumentGranularity, optional
             Explicitly select row or deepest-list-element documents. If omitted,
             the indexed granularity is inferred. When both granularities are indexed
-            for the field, this must be specified. With no index, ``ROW`` is used.
+            for the field, specify this or select a logical index with the scanner's
+            ``index_name`` option. With no index, ``ROW`` is used.
         """
         self._inner = PyFullTextQuery.phrase_query(
             query,

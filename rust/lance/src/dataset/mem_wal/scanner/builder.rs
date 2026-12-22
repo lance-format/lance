@@ -7,11 +7,8 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow_array::builder::{FixedSizeListBuilder, Float32Builder};
-use arrow_array::cast::AsArray;
-use arrow_array::types::Float32Type;
 use arrow_array::{Array, FixedSizeListArray, RecordBatch};
-use arrow_schema::{DataType, SchemaRef};
+use arrow_schema::{DataType, Field, SchemaRef};
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_plan::limit::GlobalLimitExec;
@@ -22,18 +19,23 @@ use lance_core::{Error, Result, is_system_column};
 use lance_datafusion::expr::safe_coerce_scalar;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_linalg::distance::DistanceType;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::collector::{InMemoryMemTableRef, InMemoryMemTables, LsmDataSourceCollector};
 use super::data_source::{FreshTierWatermark, ShardSnapshot};
-use super::planner::LsmScanPlanner;
+use super::planner::{LsmScanPlanner, sort_top_k};
 use super::point_lookup::LsmPointLookupPlanner;
-use super::projection::validate_projection_names;
+use super::projection::{SystemColumns, validate_projection_names};
 use super::sstable_cache::{DatasetCache, SsTableWarmer};
 use super::vector_search::ProbeBounds;
+use super::{SearchQuery, SearchState, validate_nearest_query};
 use crate::dataset::Dataset;
+use crate::dataset::mem_wal::DatasetMemWalExt;
+use crate::dataset::mem_wal::nested_btree::NestedBTree;
 use crate::dataset::mem_wal::util::derived_store_params;
-use crate::dataset::utils::SchemaAdapter;
+use crate::dataset::scanner::ColumnOrdering;
+use crate::dataset::utils::to_logical_stream;
 use crate::session::Session;
 use lance_io::object_store::ObjectStoreParams;
 
@@ -110,14 +112,14 @@ enum BaseSource {
     PathOnly(String),
 }
 
-/// The fixed-size-list dimension of `column` in `schema`. Errors if the column
+/// The fixed-size-list element type and dimension of `column` in `schema`. Errors if the column
 /// is missing or is not a fixed-size-list vector column.
-fn vector_dim(schema: &arrow_schema::Schema, column: &str) -> Result<i32> {
+fn vector_shape<'a>(schema: &'a arrow_schema::Schema, column: &str) -> Result<(&'a DataType, i32)> {
     let field = schema
         .field_with_name(column)
         .map_err(|_| Error::invalid_input(format!("vector column '{}' not found", column)))?;
     match field.data_type() {
-        DataType::FixedSizeList(_, dim) => Ok(*dim),
+        DataType::FixedSizeList(item, dim) => Ok((item.data_type(), *dim)),
         other => Err(Error::invalid_input(format!(
             "column '{}' is not a fixed-size-list vector (got {:?})",
             column, other
@@ -125,10 +127,11 @@ fn vector_dim(schema: &arrow_schema::Schema, column: &str) -> Result<i32> {
     }
 }
 
-/// Wrap a flat `Float32` query vector into a single-row `FixedSizeListArray` of
+/// Wrap a flat Float32 or compatible Float16 query vector into a single-row `FixedSizeListArray` of
 /// `dim`, as the vector planner expects. A pre-built single-row FSL passes
 /// through unchanged. The query length must match the column dimension.
-fn key_to_fsl(key: &dyn Array, dim: i32) -> Result<FixedSizeListArray> {
+fn key_to_fsl(key: &dyn Array, dim: i32, element: &DataType) -> Result<FixedSizeListArray> {
+    super::validate_query_non_null(key)?;
     if let Some(fsl) = key.as_any().downcast_ref::<FixedSizeListArray>() {
         // The LSM cross-source merge assumes a single query vector; a multi-row
         // FSL would otherwise flow through and silently produce wrong results.
@@ -147,21 +150,28 @@ fn key_to_fsl(key: &dyn Array, dim: i32) -> Result<FixedSizeListArray> {
         }
         return Ok(fsl.clone());
     }
-    let values = key
-        .as_primitive_opt::<Float32Type>()
-        .ok_or_else(|| Error::invalid_input("query vector must be Float32".to_string()))?;
-    if values.len() != dim as usize {
+    if !(key.data_type() == &DataType::Float32
+        || (element == &DataType::Float16 && key.data_type() == &DataType::Float16))
+    {
+        return Err(Error::invalid_input(if element == &DataType::Float16 {
+            "query vector must be Float16 or Float32"
+        } else {
+            "query vector must be Float32"
+        }));
+    }
+    if key.len() != dim as usize {
         return Err(Error::invalid_input(format!(
             "query vector dimension {} does not match column dimension {}",
-            values.len(),
+            key.len(),
             dim
         )));
     }
-    let mut builder =
-        FixedSizeListBuilder::with_capacity(Float32Builder::with_capacity(dim as usize), dim, 1);
-    builder.values().append_slice(values.values());
-    builder.append(true);
-    Ok(builder.finish())
+    Ok(FixedSizeListArray::try_new(
+        Arc::new(Field::new("item", key.data_type().clone(), true)),
+        dim,
+        key.slice(0, key.len()),
+        None,
+    )?)
 }
 
 /// Scanner for LSM tree data spanning base table, SSTables, and active MemTable.
@@ -206,6 +216,7 @@ pub struct LsmScanner {
     /// In-memory memtables by shard (active + frozen-awaiting-flush), so
     /// the scanner path carries frozen-undrained generations too.
     in_memory_memtables: HashMap<Uuid, InMemoryMemTables>,
+    watermarks: HashMap<Uuid, FreshTierWatermark>,
     /// The MemWAL's `dir_id`, handed to the collector.
     mem_wal_dir_id: String,
 
@@ -214,14 +225,15 @@ pub struct LsmScanner {
     filter: Option<Expr>,
     limit: Option<usize>,
     offset: Option<usize>,
-    /// Vector (KNN) search; when set, `create_plan` routes to the vector planner.
-    nearest: Option<LsmVectorQuery>,
-    /// Full-text search; when set, `create_plan` routes to the FTS planner.
-    full_text_query: Option<FullTextSearchQuery>,
+    /// Sort keys for a plain scan, applied above the union so the top-k is
+    /// taken over live rows. Only the scan path honors it; the vector and FTS
+    /// planners rank by `_distance` / `_score` instead.
+    ordering: Option<Vec<ColumnOrdering>>,
+    /// Vector KNN and full-text search; mutually exclusive at plan time.
+    search: SearchState<LsmVectorQuery, FullTextSearchQuery>,
 
     // Internal columns
-    with_row_address: bool,
-    with_memtable_gen: bool,
+    system_columns: SystemColumns,
 
     // Primary key columns (required for deduplication)
     pk_columns: Vec<String>,
@@ -229,6 +241,7 @@ pub struct LsmScanner {
     /// Session for opening SSTables (shares the base's caches).
     /// Defaults to the base table's session.
     session: Option<Arc<Session>>,
+    bounded_count_caller: Option<watch::Receiver<()>>,
     /// Store params for opening SSTables, reusing the base dataset's
     /// store. Defaults to the base table's params.
     store_params: Option<ObjectStoreParams>,
@@ -275,23 +288,52 @@ impl LsmScanner {
             schema: Arc::new(arrow_schema),
             shard_snapshots,
             in_memory_memtables: HashMap::new(),
+            watermarks: HashMap::new(),
             mem_wal_dir_id: String::new(),
             projection: None,
             filter: None,
             limit: None,
             offset: None,
-            nearest: None,
-            full_text_query: None,
-            with_row_address: false,
-            with_memtable_gen: false,
+            ordering: None,
+            search: SearchState::new(),
+            system_columns: SystemColumns::default(),
             pk_columns,
             session,
+            bounded_count_caller: None,
             store_params,
             sstable_cache: None,
             warmer: None,
             overfetch_factor: None,
             memtable_filter_indexes: false,
         }
+    }
+
+    /// A scanner over `base_table` and every row the MemWAL shards of that
+    /// table have flushed, as listed by
+    /// [`DatasetMemWalExt::mem_wal_shard_snapshots`].
+    ///
+    /// The primary key is the table's unenforced primary key. Rows still in a
+    /// writer's MemTable or WAL are not read; a writer's own
+    /// read-your-writes view covers those.
+    pub async fn latest(base_table: Arc<Dataset>) -> Result<Self> {
+        let pk_columns: Vec<String> = base_table
+            .schema()
+            .unenforced_primary_key()
+            .iter()
+            .map(|field| field.name.clone())
+            .collect();
+        if pk_columns.is_empty() {
+            return Err(Error::invalid_input(
+                "LsmScanner::latest requires an unenforced primary key on the base table",
+            ));
+        }
+        let dir_id = base_table
+            .mem_wal_index_details()
+            .await?
+            .map(|details| details.dir_id)
+            .unwrap_or_default();
+        let snapshots = base_table.mem_wal_shard_snapshots().await?;
+        Ok(Self::new(base_table, snapshots, pk_columns).with_mem_wal_dir_id(dir_id))
     }
 
     /// Create a scanner that reads only the fresh tier (active memtable and
@@ -323,17 +365,18 @@ impl LsmScanner {
             schema,
             shard_snapshots,
             in_memory_memtables: HashMap::new(),
+            watermarks: HashMap::new(),
             mem_wal_dir_id: String::new(),
             projection: None,
             filter: None,
             limit: None,
             offset: None,
-            nearest: None,
-            full_text_query: None,
-            with_row_address: false,
-            with_memtable_gen: false,
+            ordering: None,
+            search: SearchState::new(),
+            system_columns: SystemColumns::default(),
             pk_columns,
             session: None,
+            bounded_count_caller: None,
             store_params: None,
             sstable_cache: None,
             warmer: None,
@@ -383,6 +426,19 @@ impl LsmScanner {
         self
     }
 
+    /// Pin one shard to a previously captured published prefix for scan,
+    /// point lookup and ranked search. For example,
+    /// `scanner.with_fresh_tier_watermark(shard_id, watermark)` leaves other
+    /// shards live.
+    pub fn with_fresh_tier_watermark(
+        mut self,
+        shard_id: Uuid,
+        watermark: FreshTierWatermark,
+    ) -> Self {
+        self.watermarks.insert(shard_id, watermark);
+        self
+    }
+
     /// Set the MemWAL `dir_id` the snapshots' SSTables live under. See
     /// [`LsmDataSourceCollector::with_mem_wal_dir_id`].
     pub fn with_mem_wal_dir_id(mut self, dir_id: impl Into<String>) -> Self {
@@ -395,6 +451,20 @@ impl LsmScanner {
     pub fn with_session(mut self, session: Arc<Session>) -> Self {
         self.session = Some(session);
         self
+    }
+
+    /// Enable budgeted count and membership on a pinned fresh-tier view.
+    ///
+    /// Set the session read budget and the watermark for each shard first.
+    /// The caller closes the channel when the operation can no longer return
+    /// a result. Existing scan plans and explicit membership cuts are unchanged.
+    /// Count predicates must have bounded intermediates. Expanding functions
+    /// and unsupported expression forms return a resource error before planning.
+    #[doc(hidden)]
+    pub fn with_bounded_wal_count(mut self, caller: watch::Receiver<()>) -> Result<Self> {
+        self.bounded_count_caller = Some(caller);
+        self.strict_count_session()?;
+        Ok(self)
     }
 
     /// Set the store params used to open SSTables. Defaults to the
@@ -437,10 +507,10 @@ impl LsmScanner {
         self
     }
 
-    /// Set the over-fetch multiple block-listed sources use in search plans
-    /// so they still yield `k` live rows after cross-generation dedup.
-    /// Threaded into the LSM search planners; values below `1.0` are rejected
-    /// when the plan is created.
+    /// Bound candidate fetches from sources shadowed by newer generations.
+    /// A finite multiple may underfill the requested limit after stale hits are
+    /// removed. By default searches refill live hits when stale candidates
+    /// exhaust a source's budget. Values below 1.0 are rejected when planning.
     pub fn with_overfetch_factor(mut self, factor: f64) -> Self {
         self.overfetch_factor = Some(factor);
         self
@@ -493,23 +563,41 @@ impl LsmScanner {
         Ok(self)
     }
 
+    /// Sort the scan by `ordering`, mirroring
+    /// [`crate::dataset::scanner::Scanner::order_by`]. Every key must be a
+    /// top-level column in the scan's projection. An empty list clears it.
+    ///
+    /// Ordering applies to the plain scan only; it is rejected alongside a
+    /// vector or full-text query, which rank by `_distance` / `_score`.
+    pub fn order_by(mut self, ordering: Option<Vec<ColumnOrdering>>) -> Result<Self> {
+        let ordering = ordering.filter(|o| !o.is_empty());
+        if let Some(ordering) = &ordering {
+            for column in ordering {
+                self.schema
+                    .field_with_name(&column.column_name)
+                    .map_err(|_| {
+                        Error::invalid_input(format!(
+                            "order_by column '{}' not found",
+                            column.column_name
+                        ))
+                    })?;
+            }
+        }
+        self.ordering = ordering;
+        Ok(self)
+    }
+
     /// Find the `k` nearest neighbors of `key` in `column`. Routes `create_plan`
     /// through the LSM vector planner (base ∪ SSTables ∪ in-memory). Mirrors
     /// [`crate::dataset::scanner::Scanner::nearest`]; the LSM path supports a
-    /// single Float32 query vector. When combined with an offset, the LSM path
+    /// single Float32 query vector, or a Float16 query for a Float16 column.
+    /// When combined with an offset, the LSM path
     /// fetches `k + offset` per source before applying the final page. Tune with
     /// [`Self::nprobes`], [`Self::minimum_nprobes`], [`Self::maximum_nprobes`],
     /// [`Self::refine`], and [`Self::distance_metric`].
     pub fn nearest(mut self, column: &str, key: &dyn Array, k: usize) -> Result<Self> {
-        if k == 0 {
-            return Err(Error::invalid_input("k must be positive".to_string()));
-        }
-        if key.is_empty() {
-            return Err(Error::invalid_input(
-                "query vector must have non-zero length".to_string(),
-            ));
-        }
-        self.nearest = Some(LsmVectorQuery {
+        validate_nearest_query(key, k)?;
+        self.search.set_vector(LsmVectorQuery {
             column: column.to_string(),
             key: key.slice(0, key.len()),
             k,
@@ -523,7 +611,7 @@ impl LsmScanner {
     /// Search exactly `nprobes` IVF partitions on indexed arms by setting both
     /// probe bounds. No-op unless [`Self::nearest`] was called.
     pub fn nprobes(mut self, nprobes: usize) -> Self {
-        if let Some(q) = self.nearest.as_mut() {
+        if let Some(q) = self.search.vector_mut() {
             q.probe_bounds.minimum_nprobes = Some(nprobes);
             q.probe_bounds.maximum_nprobes = Some(nprobes);
         }
@@ -535,7 +623,7 @@ impl LsmScanner {
     /// When unset, the underlying Lance scanner supplies its default. No-op
     /// unless [`Self::nearest`] was called.
     pub fn minimum_nprobes(mut self, minimum_nprobes: usize) -> Self {
-        if let Some(q) = self.nearest.as_mut() {
+        if let Some(q) = self.search.vector_mut() {
             q.probe_bounds.minimum_nprobes = Some(minimum_nprobes);
         }
         self
@@ -546,7 +634,7 @@ impl LsmScanner {
     /// When unset, all partitions may be searched if needed. No-op unless
     /// [`Self::nearest`] was called.
     pub fn maximum_nprobes(mut self, maximum_nprobes: usize) -> Self {
-        if let Some(q) = self.nearest.as_mut() {
+        if let Some(q) = self.search.vector_mut() {
             q.probe_bounds.maximum_nprobes = Some(maximum_nprobes);
         }
         self
@@ -555,7 +643,7 @@ impl LsmScanner {
     /// Re-rank base and SSTable candidates by exact distance over `refine_factor`
     /// times as many. `0` clears it; no-op unless `nearest` was set.
     pub fn refine(mut self, refine_factor: u32) -> Self {
-        if let Some(q) = self.nearest.as_mut() {
+        if let Some(q) = self.search.vector_mut() {
             q.refine_factor = (refine_factor > 0).then_some(refine_factor);
         }
         self
@@ -564,7 +652,7 @@ impl LsmScanner {
     /// Distance metric for the vector search. Defaults to L2. No-op unless
     /// [`Self::nearest`] was called.
     pub fn distance_metric(mut self, metric: DistanceType) -> Self {
-        if let Some(q) = self.nearest.as_mut() {
+        if let Some(q) = self.search.vector_mut() {
             q.metric_type = Some(metric);
         }
         self
@@ -572,9 +660,10 @@ impl LsmScanner {
 
     /// Include `_rowaddr` column in output.
     ///
-    /// The row address is used for ordering within a generation.
+    /// Base rows carry their physical address in the scanned version.
+    /// Rows from SSTables and in-memory generations have no base address.
     pub fn with_row_address(mut self) -> Self {
-        self.with_row_address = true;
+        self.system_columns.row_address = true;
         self
     }
 
@@ -584,7 +673,7 @@ impl LsmScanner {
     /// - 0: Base table
     /// - 1, 2, ...: MemTable generations (higher = newer)
     pub fn with_memtable_gen(mut self) -> Self {
-        self.with_memtable_gen = true;
+        self.system_columns.memtable_gen = true;
         self
     }
 
@@ -608,21 +697,25 @@ impl LsmScanner {
     pub async fn create_plan(&self) -> Result<Arc<dyn ExecutionPlan>> {
         // Dispatch by builder state, mirroring `Scanner::create_plan` and
         // `MemTableScanner::create_plan`: vector search, then full-text search,
-        // then the (point-lookup or union) plain scan.
-        // The LSM path has no hybrid mode, so reject combined search rather than
+        // then the (point-lookup or union) plain scan. The LSM path has no
+        // hybrid mode, so `SearchState` rejects a combined search rather than
         // silently dropping the full-text query under the vector dispatch.
-        if self.nearest.is_some() && self.full_text_query.is_some() {
+        if self.ordering.is_some() && self.search.has_search() {
             return Err(Error::invalid_input(
-                "LSM scanner does not support combined vector and full-text search".to_string(),
+                "LSM scanner does not support order_by with vector or full-text search".to_string(),
             ));
         }
-        if self.nearest.is_some() {
-            return self.plan_vector().await;
+        match self
+            .search
+            .resolve("LSM scanner does not support combined vector and full-text search")?
+        {
+            SearchQuery::Vector(query) => self.plan_vector(query).await,
+            SearchQuery::FullText(query) => self.plan_fts(query).await,
+            SearchQuery::Scan => {
+                self.plan_scan(self.projection.as_deref(), self.ordering.as_deref(), false)
+                    .await
+            }
         }
-        if self.full_text_query.is_some() {
-            return self.plan_fts().await;
-        }
-        self.plan_scan(self.projection.as_deref()).await
     }
 
     /// Apply the builder's `limit`/`offset` on top of a search plan. The plain
@@ -637,14 +730,10 @@ impl LsmScanner {
 
     /// Vector (KNN) search across base ∪ SSTables ∪ in-memory, via the LSM vector
     /// planner. Honors the builder filter as a prefilter.
-    async fn plan_vector(&self) -> Result<Arc<dyn ExecutionPlan>> {
-        let nearest = self
-            .nearest
-            .as_ref()
-            .expect("plan_vector requires a nearest query");
+    async fn plan_vector(&self, nearest: &LsmVectorQuery) -> Result<Arc<dyn ExecutionPlan>> {
         let base_schema = self.schema();
-        let dim = vector_dim(base_schema.as_ref(), &nearest.column)?;
-        let query_fsl = key_to_fsl(nearest.key.as_ref(), dim)?;
+        let (element, dim) = vector_shape(base_schema.as_ref(), &nearest.column)?;
+        let query_fsl = key_to_fsl(nearest.key.as_ref(), dim, element)?;
         let distance_type = nearest.metric_type.unwrap_or(DistanceType::L2);
 
         let collector = self.build_collector();
@@ -657,6 +746,7 @@ impl LsmScanner {
         )
         .with_identity_schema(Arc::clone(&self.identity_schema))
         .with_filter(self.filter.clone())
+        .with_system_columns(self.system_columns)
         .with_refine_factor(nearest.refine_factor);
         if let BaseSource::Table(dataset) = &self.base {
             planner = planner.with_dataset(dataset.clone());
@@ -677,7 +767,6 @@ impl LsmScanner {
         // rows after `apply_limit_offset` skips the first `offset` (mirrors the
         // FTS arm, which folds `offset` into its `k`).
         let per_source_k = nearest.k.saturating_add(self.offset.unwrap_or(0));
-        let overfetch_factor = self.overfetch_factor.unwrap_or(1.0);
         let plan = planner
             .plan_search_with_probe_bounds(
                 &query_fsl,
@@ -685,7 +774,7 @@ impl LsmScanner {
                 nearest.probe_bounds,
                 self.projection.as_deref(),
                 false,
-                overfetch_factor,
+                self.overfetch_factor,
             )
             .await?;
         Ok(self.apply_limit_offset(plan))
@@ -694,11 +783,7 @@ impl LsmScanner {
     /// Full-text search across base ∪ SSTables ∪ in-memory, via the LSM FTS
     /// planner. Query/scanner limits bound per-source fetches when present;
     /// otherwise the search remains unbounded and any offset is applied above.
-    async fn plan_fts(&self) -> Result<Arc<dyn ExecutionPlan>> {
-        let query = self
-            .full_text_query
-            .as_ref()
-            .expect("plan_fts requires a full-text query");
+    async fn plan_fts(&self, query: &FullTextSearchQuery) -> Result<Arc<dyn ExecutionPlan>> {
         let base_schema = self.schema();
         let query_limit = query
             .limit
@@ -725,7 +810,8 @@ impl LsmScanner {
         let mut planner =
             super::LsmFtsSearchPlanner::new(collector, self.pk_columns.clone(), base_schema)
                 .with_identity_schema(Arc::clone(&self.identity_schema))
-                .with_filter(self.filter.clone());
+                .with_filter(self.filter.clone())
+                .with_system_columns(self.system_columns);
         if let Some(session) = &self.session {
             planner = planner.with_session(session.clone());
         }
@@ -751,8 +837,14 @@ impl LsmScanner {
     ///
     /// `projection` is what the plan returns: the caller's projection, or an
     /// empty one for `count_rows`. Validation and routing follow the caller's
-    /// projection either way.
-    async fn plan_scan(&self, projection: Option<&[String]>) -> Result<Arc<dyn ExecutionPlan>> {
+    /// projection either way. `ordering` is the builder's sort keys, or `None`
+    /// for `count_rows`, which needs no ranking and projects no sort column.
+    async fn plan_scan(
+        &self,
+        projection: Option<&[String]>,
+        ordering: Option<&[ColumnOrdering]>,
+        is_prefix_count: bool,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
         let collector = self.build_collector();
         let base_schema = self.schema();
         validate_projection_names(self.projection.as_deref(), &base_schema, &[])?;
@@ -763,19 +855,23 @@ impl LsmScanner {
         // (`LsmPointLookupPlanner`), composed as a normal `ExecutionPlan` so a
         // `limit` still applies on top. Any other shape falls through to the
         // general scan, so this never changes results for unmatched queries.
-        if self.pk_columns.len() == 1
+        if !is_prefix_count
+            && self.pk_columns.len() == 1
             && self.offset.is_none()
-            && !self.with_memtable_gen
-            && !self.with_row_address
+            && !self.system_columns.memtable_gen
+            && !self.system_columns.row_address
             && !self.projection_has_system_columns()
             && let Some(filter) = &self.filter
             && let Ok(pk_field) = base_schema.field_with_name(&self.pk_columns[0])
             && let Some(keys) =
                 extract_pk_point_keys(filter, &self.pk_columns[0], pk_field.data_type())
         {
-            let mut planner =
-                LsmPointLookupPlanner::new(collector, self.pk_columns.clone(), base_schema)?
-                    .with_identity_schema(Arc::clone(&self.identity_schema));
+            let mut planner = LsmPointLookupPlanner::new(
+                collector,
+                self.pk_columns.clone(),
+                base_schema.clone(),
+            )?
+            .with_identity_schema(Arc::clone(&self.identity_schema));
             if let Some(session) = &self.session {
                 planner = planner.with_session(session.clone());
             }
@@ -788,7 +884,12 @@ impl LsmScanner {
             if let Some(warmer) = &self.warmer {
                 planner = planner.with_warmer(warmer.clone());
             }
-            let plan = planner.plan_point_lookup(&keys, projection).await?;
+            let mut plan = planner.plan_point_lookup(&keys, projection).await?;
+            // `pk IN (..)` can return many rows, so an ordering still has to be
+            // applied — and above the lookup, before the limit trims it.
+            if let Some(ordering) = ordering {
+                plan = sort_top_k(plan, ordering, &base_schema, self.limit, 0)?;
+            }
             return Ok(match self.limit {
                 Some(n) => Arc::new(GlobalLimitExec::new(plan, 0, Some(n))),
                 None => plan,
@@ -802,6 +903,10 @@ impl LsmScanner {
             Arc::clone(&self.identity_schema),
         );
         planner = planner.with_memtable_filter_indexes(self.memtable_filter_indexes);
+        planner = planner.with_prefix_count(is_prefix_count);
+        if let (BaseSource::Table(dataset), Some(filter)) = (&self.base, &self.filter) {
+            planner = planner.with_nested_btree(NestedBTree::for_scan(dataset, filter).await?);
+        }
         if let Some(session) = &self.session {
             planner = planner.with_session(session.clone());
         }
@@ -811,7 +916,9 @@ impl LsmScanner {
         if let Some(cache) = &self.sstable_cache {
             planner = planner.with_sstable_cache(cache.clone());
         }
-        if let Some(warmer) = &self.warmer {
+        if let Some(warmer) = &self.warmer
+            && !is_prefix_count
+        {
             planner = planner.with_warmer(warmer.clone());
         }
 
@@ -821,8 +928,9 @@ impl LsmScanner {
                 self.filter.as_ref(),
                 self.limit,
                 self.offset,
-                self.with_memtable_gen,
-                self.with_row_address,
+                ordering,
+                self.system_columns.memtable_gen,
+                self.system_columns.row_address,
             )
             .await
     }
@@ -832,11 +940,10 @@ impl LsmScanner {
     /// merged by `_score` DESC. Mirrors
     /// [`crate::dataset::scanner::Scanner::full_text_search`]: the searched
     /// column(s) come from the query (set via `FullTextSearchQuery::with_column`);
-    /// the query limit, when present, controls the FTS source/merge top-k;
-    /// scanner limit/offset still apply to the final merged result. The LSM
-    /// path supports a single FTS-indexed column.
+    /// the query limit caps the merged hits, and scanner limit/offset page
+    /// through them. In-memory sources do not support combined-fields queries.
     pub fn full_text_search(mut self, query: FullTextSearchQuery) -> Result<Self> {
-        self.full_text_query = Some(query);
+        self.search.set_full_text(query);
         Ok(self)
     }
 
@@ -846,7 +953,7 @@ impl LsmScanner {
     /// [`crate::dataset::scanner::Scanner::try_into_stream`] does.
     pub async fn try_into_stream(&self) -> Result<SendableRecordBatchStream> {
         let stream = self.execute_plan().await?;
-        Ok(SchemaAdapter::new(stream.schema()).to_logical_stream(stream))
+        Ok(to_logical_stream(stream))
     }
 
     /// Execute the scan without converting Lance JSON columns to Arrow JSON.
@@ -883,14 +990,39 @@ impl LsmScanner {
 
     /// Count the number of rows that match the query.
     pub async fn count_rows(&self) -> Result<u64> {
+        if let Some((session, caller)) = self.strict_count_session()? {
+            let collector = self.build_collector();
+            let schema = self.schema();
+            validate_projection_names(self.projection.as_deref(), &schema, &[])?;
+            let read = super::count::CountRead::new(
+                session,
+                caller.clone(),
+                self.store_params.as_ref(),
+                collector.collect_uncompacted().await?,
+                &self.pk_columns,
+            )
+            .expect("strict count has an explicit read budget");
+            let planner = LsmScanPlanner::new(
+                collector,
+                self.pk_columns.clone(),
+                schema,
+                self.identity_schema.clone(),
+            )
+            .with_count_caller(caller.clone());
+            return read
+                .count_rows(&planner, &self.identity_schema, self.filter.as_ref())
+                .await;
+        }
         // Counting needs no JSON conversion, so skip decoding the values. A
         // plain scan needs none of the projected columns either, so it reads
         // only the key and filter columns instead of a possibly wide
         // projection. Searches keep their own plan.
-        let plan = if self.nearest.is_some() || self.full_text_query.is_some() {
+        let plan = if self.search.has_search() {
             self.create_plan().await?
         } else {
-            self.plan_scan(Some(&[])).await?
+            let is_prefix_count =
+                matches!(&self.base, BaseSource::PathOnly(_)) && !self.watermarks.is_empty();
+            self.plan_scan(Some(&[]), None, is_prefix_count).await?
         };
         Self::execute_created_plan(plan)?
             .try_fold(0u64, |count, batch| async move {
@@ -921,7 +1053,20 @@ impl LsmScanner {
         pks: &RecordBatch,
         watermarks: Option<&HashMap<Uuid, FreshTierWatermark>>,
     ) -> Result<Vec<bool>> {
-        let sources = self.build_collector().collect()?;
+        let sources = self.build_collector().collect_uncompacted().await?;
+        if watermarks.is_none()
+            && let Some((session, caller)) = self.strict_count_session()?
+        {
+            let read = super::count::CountRead::new(
+                session,
+                caller.clone(),
+                self.store_params.as_ref(),
+                sources,
+                &self.pk_columns,
+            )
+            .expect("strict count has an explicit read budget");
+            return read.contains_pks(pks).await;
+        }
         let memberships = super::block_list::fresh_tier_block_list(
             &sources,
             self.session.as_ref(),
@@ -945,27 +1090,42 @@ impl LsmScanner {
             })
             .collect::<Result<_>>()?;
 
-        // A row is contained if any generation contains its key. Probe each
-        // generation once (batched), narrowing to still-unfound rows.
-        let mut contained = vec![false; keys.len()];
-        let mut live: Vec<usize> = (0..keys.len()).collect();
-        for membership in &memberships {
-            if live.is_empty() {
-                break;
-            }
-            let live_keys: Vec<ScalarValue> = live.iter().map(|&i| keys[i].clone()).collect();
-            let mask = membership.contains_keys(&live_keys).await?;
-            let mut next_live = Vec::with_capacity(live.len());
-            for (pos, &row) in live.iter().enumerate() {
-                if mask[pos] {
-                    contained[row] = true;
-                } else {
-                    next_live.push(row);
-                }
-            }
-            live = next_live;
+        super::exec::probe_blocked_keys(&keys, &memberships).await
+    }
+
+    fn strict_count_session(&self) -> Result<Option<(&Session, &watch::Receiver<()>)>> {
+        let Some(caller) = &self.bounded_count_caller else {
+            return Ok(None);
+        };
+        let Some(session) = self
+            .session
+            .as_deref()
+            .filter(|session| session.read_budget().is_some())
+        else {
+            return Err(Error::invalid_input(
+                "bounded WAL count requires a session read budget",
+            ));
+        };
+        if !matches!(&self.base, BaseSource::PathOnly(_))
+            || self.watermarks.is_empty()
+            || self
+                .shard_snapshots
+                .iter()
+                .any(|shard| !self.watermarks.contains_key(&shard.shard_id))
+            || self
+                .in_memory_memtables
+                .keys()
+                .any(|shard| !self.watermarks.contains_key(shard))
+            || self.pk_columns.is_empty()
+            || self.search.has_search()
+            || self.limit.is_some()
+            || self.offset.is_some()
+        {
+            return Err(Error::invalid_input(
+                "bounded WAL count requires a pinned keyed fresh-tier scan without search, limit or offset",
+            ));
         }
-        Ok(contained)
+        Ok(Some((session, caller)))
     }
 
     /// Build the data source collector.
@@ -983,6 +1143,9 @@ impl LsmScanner {
 
         for (shard_id, mems) in &self.in_memory_memtables {
             collector = collector.with_in_memory_memtables(*shard_id, mems.clone());
+        }
+        for (shard_id, watermark) in &self.watermarks {
+            collector = collector.with_fresh_tier_watermark(*shard_id, *watermark);
         }
 
         collector
@@ -1120,6 +1283,93 @@ mod tests {
             schema: pk_schema(),
             generation,
         }
+    }
+
+    #[rstest::rstest]
+    #[case::drop_matching_count(None)]
+    #[case::close_nonmatching_count(Some("id < 0"))]
+    #[tokio::test]
+    async fn cancelling_count_stops_before_probing_the_next_batch(#[case] filter: Option<&str>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Poll;
+
+        use crate::dataset::mem_wal::index::MemIndexSpec;
+        use crate::dataset::mem_wal::index::test_plugin::wrapped_with_key_probes;
+
+        let schema = pk_schema();
+        let probes = Arc::new(AtomicUsize::new(0));
+        let spec = wrapped_with_key_probes(MemIndexSpec::btree("id", 0, "id"), probes.clone());
+        let mut index = IndexStore::from_specs(
+            &[spec],
+            &lance_core::datatypes::Schema::try_from(schema.as_ref()).unwrap(),
+            8,
+            1,
+        )
+        .unwrap();
+        index.enable_pk_index(&[("id".into(), 0)]);
+        let store = BatchStore::with_capacity(8);
+        for id in 0..3 {
+            let batch = id_pk_batch(&[id]);
+            let (position, offset, _) = store.append(batch.clone()).unwrap();
+            index
+                .insert_with_batch_position(&batch, offset, Some(position))
+                .unwrap();
+        }
+        let store = Arc::new(store);
+        let index = Arc::new(index);
+        let batch_ref = Arc::downgrade(&store);
+        let index_ref = Arc::downgrade(&index);
+        let shard = Uuid::new_v4();
+        let scanner =
+            LsmScanner::without_base_table(schema.clone(), "memory://t", vec![], vec!["id".into()])
+                .with_in_memory_memtables(
+                    shard,
+                    InMemoryMemTables {
+                        active: InMemoryMemTableRef {
+                            batch_store: store,
+                            index_store: index,
+                            schema,
+                            generation: 1,
+                        },
+                        frozen: vec![],
+                    },
+                )
+                .with_fresh_tier_watermark(
+                    shard,
+                    FreshTierWatermark {
+                        active_generation: 1,
+                        active_batch_count: 3,
+                    },
+                );
+
+        let (caller, cancellation) = watch::channel(());
+        let scanner = if let Some(filter) = filter {
+            scanner
+                .with_session(Arc::new(Session::default().with_read_memory_limit(1 << 20)))
+                .with_bounded_wal_count(cancellation)
+                .unwrap()
+                .filter(filter)
+                .unwrap()
+        } else {
+            scanner
+        };
+
+        probes.store(0, Ordering::Relaxed);
+        {
+            let mut count = Box::pin(scanner.count_rows());
+            assert!(matches!(futures::poll!(count.as_mut()), Poll::Pending));
+            assert_eq!(probes.load(Ordering::Relaxed), 1);
+            drop(caller);
+            if filter.is_some() {
+                let error = count.await.unwrap_err();
+                assert!(error.to_string().contains("WAL count stream closed"));
+            }
+        }
+        drop(scanner);
+        tokio::task::yield_now().await;
+        assert_eq!(probes.load(Ordering::Relaxed), 1);
+        assert!(batch_ref.upgrade().is_none());
+        assert!(index_ref.upgrade().is_none());
     }
 
     #[tokio::test]
@@ -1292,9 +1542,9 @@ mod tests {
         let scanner = LsmScanner::new(base.clone(), vec![], vec!["id".to_string()])
             .project(&["vector"])
             .unwrap();
-        let _ = base.object_store.io_stats_incremental(); // reset
+        let _ = base.table_state.object_store.io_stats_incremental(); // reset
         let count = scanner.count_rows().await.unwrap();
-        let stats = base.object_store.io_stats_incremental();
+        let stats = base.table_state.object_store.io_stats_incremental();
 
         assert_eq!(count, ROWS as u64, "count must match the base row count");
         assert!(
@@ -1475,6 +1725,144 @@ mod tests {
         assert_eq!(bounded, vec![true, false, false, true, false, false]);
     }
 
+    #[tokio::test]
+    async fn published_watermark_pins_scan_and_point_lookups_before_planning() {
+        use crate::dataset::mem_wal::index::IndexStore;
+        use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
+        use arrow_array::{Int32Array, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+        let mut index = IndexStore::new();
+        index.enable_pk_index(&[("id".to_string(), 0)]);
+        let active = InMemoryMemTableRef {
+            batch_store: Arc::new(BatchStore::with_capacity(2)),
+            index_store: Arc::new(index),
+            schema: schema.clone(),
+            generation: 1,
+        };
+        let append = |ids: Vec<i32>, names: Vec<&str>| {
+            let rows = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(ids)),
+                    Arc::new(StringArray::from(names)),
+                ],
+            )
+            .unwrap();
+            let (batch, offset, _) = active.batch_store.append(rows.clone()).unwrap();
+            active
+                .index_store
+                .insert_with_batch_position(&rows, offset, Some(batch))
+                .unwrap();
+        };
+        append(vec![1, 2], vec!["match", "old"]);
+        let shard = Uuid::new_v4();
+        let scanner = || {
+            LsmScanner::without_base_table(
+                schema.clone(),
+                "memory://",
+                vec![],
+                vec!["id".to_string()],
+            )
+            .with_in_memory_memtables(
+                shard,
+                InMemoryMemTables {
+                    active: active.clone(),
+                    frozen: vec![],
+                },
+            )
+        };
+        let watermark = FreshTierWatermark {
+            active_generation: active.generation,
+            active_batch_count: 1,
+        };
+        let pinned = scanner().with_fresh_tier_watermark(shard, watermark);
+        append(vec![1, 2, 3], vec!["new", "match", "inserted"]);
+
+        let lookup = LsmPointLookupPlanner::new(
+            pinned.build_collector(),
+            vec!["id".to_string()],
+            schema.clone(),
+        )
+        .unwrap();
+        let first = ScalarValue::Int32(Some(1));
+        let inserted = ScalarValue::Int32(Some(3));
+        let assert_name = |batch: &RecordBatch, expected: &str| {
+            let names = batch["name"]
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            assert_eq!(names.iter().collect::<Vec<_>>(), [Some(expected)]);
+        };
+        assert_name(
+            &lookup
+                .lookup(std::slice::from_ref(&first), None)
+                .await
+                .unwrap()
+                .unwrap(),
+            "match",
+        );
+        assert_name(
+            &lookup
+                .lookup_many(&[first.clone(), inserted], None)
+                .await
+                .unwrap(),
+            "match",
+        );
+        assert_name(
+            &lookup
+                .lookup_keep_tombstone(&[first], None)
+                .await
+                .unwrap()
+                .unwrap(),
+            "match",
+        );
+
+        let mask = scanner()
+            .contains_pks_at(
+                &id_pk_batch(&[1, 2, 3]),
+                Some(&HashMap::from([(shard, watermark)])),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mask, [true, true, false]);
+
+        for (predicate, count) in [("id = 1", 1), ("id IN (1, 2, 3)", 2), ("name = 'match'", 1)] {
+            let scan = scanner()
+                .with_fresh_tier_watermark(shard, watermark)
+                .with_memtable_filter_indexes(true)
+                .filter(predicate)
+                .unwrap();
+            assert_eq!(scan.count_rows().await.unwrap(), count, "{predicate}");
+
+            let plan = scan.plan_scan(Some(&[]), None, true).await.unwrap();
+            let explain = datafusion::physical_plan::displayable(plan.as_ref())
+                .indent(false)
+                .to_string();
+            assert!(explain.contains("indexed_count=true"), "{explain}");
+            let plan = scan.create_plan().await.unwrap();
+            let explain = datafusion::physical_plan::displayable(plan.as_ref())
+                .indent(false)
+                .to_string();
+            assert!(!explain.contains("indexed_count=true"), "{explain}");
+        }
+
+        for (scan, expected) in [(pinned, 1), (scanner(), 2)] {
+            let batch = scan
+                .filter("name = 'match'")
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap();
+            let ids = batch["id"].as_any().downcast_ref::<Int32Array>().unwrap();
+            assert_eq!(ids.values(), &[expected]);
+        }
+    }
+
     fn pk_schema_with(extra: arrow_schema::Field) -> SchemaRef {
         use arrow_schema::{DataType, Field, Schema};
         let mut id_meta = HashMap::new();
@@ -1514,22 +1902,22 @@ mod tests {
         };
 
         let scanner = new_scanner();
-        let query = scanner.nearest.as_ref().unwrap();
+        let query = scanner.search.vector().unwrap();
         assert_eq!(query.probe_bounds.minimum_nprobes, None);
         assert_eq!(query.probe_bounds.maximum_nprobes, None);
 
         let scanner = new_scanner().nprobes(20);
-        let query = scanner.nearest.as_ref().unwrap();
+        let query = scanner.search.vector().unwrap();
         assert_eq!(query.probe_bounds.minimum_nprobes, Some(20));
         assert_eq!(query.probe_bounds.maximum_nprobes, Some(20));
 
         let scanner = new_scanner().minimum_nprobes(20);
-        let query = scanner.nearest.as_ref().unwrap();
+        let query = scanner.search.vector().unwrap();
         assert_eq!(query.probe_bounds.minimum_nprobes, Some(20));
         assert_eq!(query.probe_bounds.maximum_nprobes, None);
 
         let scanner = new_scanner().maximum_nprobes(20);
-        let query = scanner.nearest.as_ref().unwrap();
+        let query = scanner.search.vector().unwrap();
         assert_eq!(query.probe_bounds.minimum_nprobes, None);
         assert_eq!(query.probe_bounds.maximum_nprobes, Some(20));
     }
@@ -1537,8 +1925,14 @@ mod tests {
     /// `LsmScanner::nearest(..).create_plan()` must route through the vector
     /// planner (exercising the Scanner-aligned facade, `key_to_fsl`, and
     /// `vector_dim`) and surface the in-memory match.
+    #[rstest::rstest]
+    #[case::live(None, 0)]
+    #[case::pinned(Some(FreshTierWatermark { active_generation: 1, active_batch_count: 1 }), 1)]
     #[tokio::test]
-    async fn nearest_dispatches_through_facade() {
+    async fn nearest_dispatches_through_facade(
+        #[case] watermark: Option<FreshTierWatermark>,
+        #[case] expected: i32,
+    ) {
         use crate::dataset::mem_wal::index::IndexStore;
         use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
         use crate::dataset::{Dataset, WriteParams};
@@ -1597,25 +1991,36 @@ mod tests {
             .insert_with_batch_position(&batch, 0, Some(0))
             .unwrap();
 
+        let shard = Uuid::new_v4();
+        let index = Arc::new(index);
         let scanner = LsmScanner::new(base, vec![], vec!["id".to_string()])
             .with_in_memory_memtables(
-                Uuid::new_v4(),
+                shard,
                 InMemoryMemTables {
                     active: InMemoryMemTableRef {
-                        batch_store: store,
-                        index_store: Arc::new(index),
+                        batch_store: store.clone(),
+                        index_store: index.clone(),
                         schema: schema.clone(),
                         generation: 1,
                     },
                     frozen: vec![],
                 },
             )
-            // A flat query vector (closest to id=1); the facade wraps it into an FSL.
+            // The facade wraps the flat query vector into an FSL.
             .nearest(
                 "vector",
-                &Float32Array::from(vec![0.1f32, 0.2, 0.3, 0.4]),
+                &Float32Array::from(vec![0.0f32, 0.1, 0.2, 0.3]),
                 3,
             )
+            .unwrap();
+        let scanner = match watermark {
+            Some(watermark) => scanner.with_fresh_tier_watermark(shard, watermark),
+            None => scanner,
+        };
+        let closest = make_batch(&[0]);
+        let (batch, offset, _) = store.append(closest.clone()).unwrap();
+        index
+            .insert_with_batch_position(&closest, offset, Some(batch))
             .unwrap();
 
         let batches: Vec<RecordBatch> = scanner
@@ -1639,8 +2044,8 @@ mod tests {
             .collect();
         assert_eq!(
             ids.first().copied(),
-            Some(1),
-            "nearest neighbor via the facade should be id=1; got {ids:?}"
+            Some(expected),
+            "nearest neighbor via the facade should be id={expected}; got {ids:?}"
         );
     }
 
@@ -1845,6 +2250,51 @@ mod tests {
             vec![2],
             "query-level FTS limit=2 plus offset=1 must page within the top 2; got {out:?}"
         );
+
+        // A zero inner candidate budget stays empty even with a positive outer
+        // limit, and keeps the projected schema of the same scanner.
+        let positive = LsmScanner::new(base.clone(), vec![], vec!["id".to_string()])
+            .full_text_search(
+                FullTextSearchQuery::new("lance".to_string())
+                    .with_column("text".to_string())
+                    .unwrap()
+                    .limit(Some(1)),
+            )
+            .unwrap()
+            .limit(Some(2), None)
+            .unwrap();
+        let expected_schema = positive.create_plan().await.unwrap().schema();
+
+        let zero = LsmScanner::new(base.clone(), vec![], vec!["id".to_string()])
+            .full_text_search(
+                FullTextSearchQuery::new("lance".to_string())
+                    .with_column("text".to_string())
+                    .unwrap()
+                    .limit(Some(0)),
+            )
+            .unwrap()
+            .limit(Some(2), None)
+            .unwrap();
+        let plan = zero.create_plan().await.unwrap();
+        assert_eq!(plan.schema(), expected_schema);
+        assert_eq!(
+            plan.properties().output_partitioning().partition_count(),
+            1,
+            "the zero-candidate plan must keep the sort's single-partition contract"
+        );
+        let batches: Vec<RecordBatch> = plan
+            .execute(0, datafusion::prelude::SessionContext::new().task_ctx())
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+            0
+        );
+        for batch in &batches {
+            assert_eq!(batch.schema(), expected_schema);
+        }
 
         let scanner = LsmScanner::new(base, vec![], vec!["id".to_string()])
             .full_text_search(

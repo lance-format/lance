@@ -19,6 +19,13 @@ use arrayref::{array_mut_ref, array_ref};
 use core::mem::{MaybeUninit, size_of};
 
 mod bitpacker_internal;
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon",
+    any(test, not(debug_assertions))
+))]
+mod simd_aarch64;
 #[cfg(target_arch = "x86_64")]
 mod simd_x86;
 
@@ -38,11 +45,9 @@ impl FastLanes for u32 {}
 impl FastLanes for u64 {}
 
 macro_rules! pack {
-    ($T:ty, $W:expr, $packed:expr, $lane:expr, | $_1:tt $idx:ident | $($body:tt)*) => {
+    ($T:tt, $W:expr, $packed:expr, $lane:expr, | $_1:tt $idx:ident | $($body:tt)*) => {
         macro_rules! __kernel__ {( $_1 $idx:ident ) => ( $($body)* )}
         {
-            use paste::paste;
-
             // The number of bits of T.
             const T: usize = <$T>::T;
 
@@ -57,10 +62,10 @@ macro_rules! pack {
                 // Nothing to do if W is 0, since the packed array is zero bytes.
             } else if $W == T {
                 // Special case for W=T, we can just copy the input value directly to the packed value.
-                paste!(seq_t!(row in $T {
+                seq_t!(row in $T {
                     let idx = index(row, $lane);
                     $packed[<$T>::LANES * row + $lane].write(__kernel__!(idx));
-                }));
+                });
             } else {
                 // A mask of W bits.
                 let mask: $T = (1 << $W) - 1;
@@ -71,7 +76,7 @@ macro_rules! pack {
                 // Loop over each of the rows of the lane.
                 // Inlining this loop means all branches are known at compile time and
                 // the code is auto-vectorized for SIMD execution.
-                paste!(seq_t!(row in $T {
+                seq_t!(row in $T {
                     let idx = index(row, $lane);
                     let src = __kernel__!(idx);
                     let src = src & mask;
@@ -95,18 +100,16 @@ macro_rules! pack {
                         // Keep the remaining bits for the next packed value.
                         tmp = src >> $W - remaining_bits;
                     }
-                }));
+                });
             }
         }
     };
 }
 
 macro_rules! unpack {
-    ($T:ty, $W:expr, $packed:expr, $lane:expr, | $_1:tt $idx:ident, $_2:tt $elem:ident | $($body:tt)*) => {
+    ($T:tt, $W:expr, $packed:expr, $lane:expr, | $_1:tt $idx:ident, $_2:tt $elem:ident | $($body:tt)*) => {
         macro_rules! __kernel__ {( $_1 $idx:ident, $_2 $elem:ident ) => ( $($body)* )}
         {
-            use paste::paste;
-
             // The number of bits of T.
             const T: usize = <$T>::T;
 
@@ -120,18 +123,18 @@ macro_rules! unpack {
             if $W == 0 {
                 // Special case for W=0, we just need to zero the output.
                 // We'll still respect the iteration order in case the kernel has side effects.
-                paste!(seq_t!(row in $T {
+                seq_t!(row in $T {
                     let idx = index(row, $lane);
                     let zero: $T = 0;
                     __kernel__!(idx, zero);
-                }));
+                });
             } else if $W == T {
                 // Special case for W=T, we can just copy the packed value directly to the output.
-                paste!(seq_t!(row in $T {
+                seq_t!(row in $T {
                     let idx = index(row, $lane);
                     let src = $packed[<$T>::LANES * row + $lane];
                     __kernel__!(idx, src);
-                }));
+                });
             } else {
                 #[inline]
                 fn mask(width: usize) -> $T {
@@ -141,7 +144,7 @@ macro_rules! unpack {
                 let mut src: $T = $packed[$lane];
                 let mut tmp: $T;
 
-                paste!(seq_t!(row in $T {
+                seq_t!(row in $T {
                     // Figure out the packed positions
                     let curr_word: usize = (row * $W) / T;
                     let next_word = ((row + 1) * $W) / T;
@@ -169,7 +172,7 @@ macro_rules! unpack {
                     // Write out the unpacked value
                     let idx = index(row, $lane);
                     __kernel__!(idx, tmp);
-                }));
+                });
             }
         }
     };
@@ -512,6 +515,17 @@ impl BitPackingUninit for u16 {
             simd_x86::SimdLevel::Scalar => {}
         }
 
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon",
+            not(debug_assertions)
+        ))]
+        // SAFETY: Caller upholds the slice length and width invariants checked above.
+        if unsafe { simd_aarch64::try_pack_u16(width, input, output) } {
+            return;
+        }
+
         match width {
             0 => {
                 // Nothing to write when width is zero.
@@ -618,6 +632,17 @@ impl BitPackingUninit for u16 {
                 return;
             }
             simd_x86::SimdLevel::Scalar => {}
+        }
+
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon",
+            not(debug_assertions)
+        ))]
+        // SAFETY: Caller upholds the slice length and width invariants checked above.
+        if unsafe { simd_aarch64::try_unpack_u16(width, input, output) } {
+            return;
         }
 
         match width {
@@ -728,6 +753,17 @@ impl BitPackingUninit for u32 {
                 return;
             }
             simd_x86::SimdLevel::Scalar => {}
+        }
+
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon",
+            not(debug_assertions)
+        ))]
+        // SAFETY: Caller upholds the slice length and width invariants checked above.
+        if unsafe { simd_aarch64::try_pack_u32(width, input, output) } {
+            return;
         }
 
         match width {
@@ -904,6 +940,17 @@ impl BitPackingUninit for u32 {
             simd_x86::SimdLevel::Scalar => {}
         }
 
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon",
+            not(debug_assertions)
+        ))]
+        // SAFETY: Caller upholds the slice length and width invariants checked above.
+        if unsafe { simd_aarch64::try_unpack_u32(width, input, output) } {
+            return;
+        }
+
         match width {
             0 => {
                 output.fill(MaybeUninit::new(0));
@@ -1078,6 +1125,17 @@ impl BitPackingUninit for u64 {
                 return;
             }
             simd_x86::SimdLevel::Scalar => {}
+        }
+
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon",
+            not(debug_assertions)
+        ))]
+        // SAFETY: Caller upholds the slice length and width invariants checked above.
+        if unsafe { simd_aarch64::try_pack_u64(width, input, output) } {
+            return;
         }
 
         match width {
@@ -1383,6 +1441,17 @@ impl BitPackingUninit for u64 {
                 return;
             }
             simd_x86::SimdLevel::Scalar => {}
+        }
+
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon",
+            not(debug_assertions)
+        ))]
+        // SAFETY: Caller upholds the slice length and width invariants checked above.
+        if unsafe { simd_aarch64::try_unpack_u64(width, input, output) } {
+            return;
         }
 
         match width {
@@ -3035,5 +3104,192 @@ mod test {
                 );
             }
         }
+    }
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    #[test]
+    #[allow(clippy::identity_op)]
+    fn test_aarch64_neon_matches_scalar_unaligned_and_dirty_upper_bits() {
+        let mut rng = XorShift::new(0xDEAD_BEEF_CAFE_BABEu64);
+
+        macro_rules! verify_ty {
+            ($ty:ty, $bits:literal, $max_pack_w:literal, $pack_prefix:ident, $try_pack:ident, $try_unpack:ident, $pack_sentinel:expr, $unpack_sentinel:expr, $label:literal) => {{
+                for w in 0..=$bits {
+                    let mask: $ty = if w == 0 {
+                        0
+                    } else if w == $bits {
+                        <$ty>::MAX
+                    } else {
+                        ((1 as $ty) << w) - 1
+                    };
+                    let mut dirty_in = vec![0 as $ty; 1025];
+                    let mut expected_clean = [0 as $ty; 1024];
+                    for i in 0..1024 {
+                        let r = rng.next() as $ty;
+                        dirty_in[i + 1] = r;
+                        expected_clean[i] = r & mask;
+                    }
+                    let packed_len = 128 * w / core::mem::size_of::<$ty>();
+                    let mut scalar_packed = vec![MaybeUninit::<$ty>::uninit(); packed_len];
+                    seq_macro::seq!(BW in 1..=$bits {
+                        match w {
+                            0 => {}
+                            #(BW => super::$pack_prefix~BW(
+                                array_ref![dirty_in, 1, 1024],
+                                array_mut_ref![scalar_packed, 0, 1024 * BW / $bits],
+                            ),)*
+                            _ => unreachable!(),
+                        }
+                    });
+                    // SAFETY: every element of `scalar_packed` was initialized above.
+                    let expected_packed = unsafe {
+                        core::slice::from_raw_parts(
+                            scalar_packed.as_ptr().cast::<$ty>(),
+                            packed_len,
+                        )
+                    };
+
+                    let mut packed_buf = vec![MaybeUninit::<$ty>::new($pack_sentinel); packed_len + 1];
+                    // SAFETY: slice lengths match `w`.
+                    let neon_packed = unsafe {
+                        simd_aarch64::$try_pack(w, &dirty_in[1..], &mut packed_buf[1..])
+                    };
+                    let expect_pack_neon = (1..=$max_pack_w).contains(&w);
+                    assert_eq!(
+                        neon_packed, expect_pack_neon,
+                        "neon {} pack coverage mismatch at w={w}",
+                        $label
+                    );
+                    if neon_packed {
+                        // SAFETY: `packed_buf[1..]` was initialized by NEON kernel.
+                        let got_packed = unsafe {
+                            core::slice::from_raw_parts(
+                                packed_buf[1..].as_ptr().cast::<$ty>(),
+                                packed_len,
+                            )
+                        };
+                        assert_eq!(
+                            got_packed, expected_packed,
+                            "neon {} pack mismatch at w={w}",
+                            $label
+                        );
+                        // Ensure preceding sentinel slot was not overwritten.
+                        // SAFETY: sentinel element was initialized to `$pack_sentinel`.
+                        assert_eq!(unsafe { packed_buf[0].assume_init() }, $pack_sentinel);
+                    }
+
+                    let mut out_buf = vec![MaybeUninit::<$ty>::new($unpack_sentinel); 1025];
+                    // SAFETY: slice lengths match `w`.
+                    let neon_unpacked = unsafe {
+                        simd_aarch64::$try_unpack(w, expected_packed, &mut out_buf[1..])
+                    };
+                    let expect_unpack_neon = (1..=$bits).contains(&w);
+                    assert_eq!(
+                        neon_unpacked, expect_unpack_neon,
+                        "neon {} unpack coverage mismatch at w={w}",
+                        $label
+                    );
+                    if neon_unpacked {
+                        // SAFETY: `out_buf[1..]` was initialized by NEON kernel.
+                        let got_unpacked = unsafe {
+                            core::slice::from_raw_parts(
+                                out_buf[1..].as_ptr().cast::<$ty>(),
+                                1024,
+                            )
+                        };
+                        assert_eq!(
+                            got_unpacked, &expected_clean,
+                            "neon {} unpack mismatch at w={w}",
+                            $label
+                        );
+                        // Ensure preceding sentinel slot was not overwritten.
+                        // SAFETY: sentinel element was initialized to `$unpack_sentinel`.
+                        assert_eq!(unsafe { out_buf[0].assume_init() }, $unpack_sentinel);
+                    }
+
+                    // Also verify public dispatch path matches scalar for every width.
+                    let mut disp_packed = vec![MaybeUninit::<$ty>::new($pack_sentinel); packed_len + 1];
+                    // SAFETY: slice lengths match `w`.
+                    unsafe {
+                        <$ty as BitPackingUninit>::unchecked_pack_uninit(
+                            w,
+                            &dirty_in[1..],
+                            &mut disp_packed[1..],
+                        );
+                    }
+                    // SAFETY: `disp_packed[1..]` was initialized.
+                    let got_disp_packed = unsafe {
+                        core::slice::from_raw_parts(
+                            disp_packed[1..].as_ptr().cast::<$ty>(),
+                            packed_len,
+                        )
+                    };
+                    assert_eq!(
+                        got_disp_packed, expected_packed,
+                        "dispatch {} pack mismatch at w={w}",
+                        $label
+                    );
+                    let mut disp_out = vec![MaybeUninit::<$ty>::new($unpack_sentinel); 1025];
+                    // SAFETY: slice lengths match `w`.
+                    unsafe {
+                        <$ty as BitPackingUninit>::unchecked_unpack_uninit(
+                            w,
+                            got_disp_packed,
+                            &mut disp_out[1..],
+                        );
+                    }
+                    // SAFETY: `disp_out[1..]` was initialized.
+                    let got_disp_out = unsafe {
+                        core::slice::from_raw_parts(
+                            disp_out[1..].as_ptr().cast::<$ty>(),
+                            1024,
+                        )
+                    };
+                    assert_eq!(
+                        got_disp_out, &expected_clean,
+                        "dispatch {} unpack mismatch at w={w}",
+                        $label
+                    );
+                }
+            }};
+        }
+
+        verify_ty!(
+            u16,
+            16,
+            15,
+            pack_16_,
+            try_pack_u16,
+            try_unpack_u16,
+            0xAAAAu16,
+            0x5555u16,
+            "u16"
+        );
+        verify_ty!(
+            u32,
+            32,
+            31,
+            pack_32_,
+            try_pack_u32,
+            try_unpack_u32,
+            0xAAAA_AAAAu32,
+            0x5555_5555u32,
+            "u32"
+        );
+        verify_ty!(
+            u64,
+            64,
+            48,
+            pack_64_,
+            try_pack_u64,
+            try_unpack_u64,
+            0xAAAA_AAAA_AAAA_AAAAu64,
+            0x5555_5555_5555_5555u64,
+            "u64"
+        );
     }
 }

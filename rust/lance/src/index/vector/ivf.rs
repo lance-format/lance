@@ -3,13 +3,14 @@
 
 //! IVF - Inverted File index.
 
+use super::builder::pipeline::{BuildInput, BuildOptions, VectorInput, build_ivf_index};
 use super::details::target_partition_size_from_details;
 use super::{
-    LogicalIvfView, derive_hnsw_params,
+    LogicalIvfView, VectorIndexParams, build_vector_index, derive_hnsw_params,
     pq::{PQIndex, build_pq_model},
     utils::{
-        filter_finite_training_data, infer_vector_dim, maybe_sample_training_data,
-        sample_unseen_training_data,
+        copy_valid_fsl_rows, field_path_is_nullable, filter_finite_training_data,
+        get_column_from_batch, maybe_sample_ivf_training_data, sample_unseen_training_data,
     },
 };
 use super::{
@@ -17,9 +18,7 @@ use super::{
     utils::PartitionLoadLock,
 };
 use crate::dataset::index::dataset_format_version;
-use crate::dataset::transaction::Operation;
 use crate::index::DatasetIndexExt;
-use crate::index::frag_reuse::{OpenPurpose, SegmentRemappingPlan};
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::vector::open_index_file;
 use crate::index::vector::utils::{get_vector_dim, get_vector_type};
@@ -42,31 +41,28 @@ use arrow_array::{
     types::{ArrowPrimitiveType, Float16Type, Float32Type, Float64Type},
 };
 use arrow_buffer::MutableBuffer;
-use arrow_schema::{DataType, Schema};
-use async_trait::async_trait;
+use arrow_schema::DataType;
 use datafusion::execution::SendableRecordBatchStream;
-use futures::{FutureExt, TryFutureExt};
+use futures::TryFutureExt;
 use futures::{
     Stream, TryStreamExt,
     stream::{self, StreamExt},
 };
-use io::write_hnsw_quantization_index_partitions;
 use lance_arrow::*;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::{
-    Error, ROW_ID_FIELD, Result,
+    Error, Result,
     cache::{CacheKeySchema, KeyBuilder, LanceCache, UnsizedCacheKey, WeakLanceCache},
-    traits::DatasetTakeRows,
     utils::parse::parse_env_as_bool,
     utils::tracing::{IO_TYPE_LOAD_VECTOR_PART, TRACE_IO_EVENTS},
 };
+use lance_derive::async_trait;
 use lance_encoding::decoder::FilterExpression;
 use lance_file::{
     format::MAGIC,
     reader::{FileReader as V2Reader, FileReaderOptions as V2ReaderOptions},
     versions as file_versions,
-    versions::v1::writer::{FileWriter as V1FileWriter, FileWriterOptions as V1FileWriterOptions},
     writer::{FileWriter as V2Writer, FileWriterOptions as V2WriterOptions},
 };
 use lance_index::metrics::MetricsCollector;
@@ -100,12 +96,9 @@ use lance_index::{
     vector::{
         Query, VectorIndex,
         hnsw::{HNSW, HNSWIndex, builder::HnswBuildParams},
-        ivf::{
-            IvfBuildParams, builder::load_precomputed_partitions, shuffler::shuffle_dataset,
-            storage::IVF_PARTITION_KEY,
-        },
+        ivf::{IvfBuildParams, builder::load_precomputed_partitions, shuffler::shuffle_dataset},
         pq::{PQBuildParams, ProductQuantizer},
-        quantizer::{Quantization, QuantizationMetadata, Quantizer, QuantizerStorage},
+        quantizer::{Quantization, Quantizer, QuantizerStorage},
         sq::{
             ScalarQuantizer,
             storage::{SQ_METADATA_KEY, ScalarQuantizationMetadata, ScalarQuantizationStorage},
@@ -113,7 +106,7 @@ use lance_index::{
     },
 };
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
-use lance_io::utils::{CachedFileSize, read_last_block, read_version};
+use lance_io::utils::CachedFileSize;
 use lance_io::{
     ReadBatchParams,
     local::to_local_path,
@@ -121,6 +114,7 @@ use lance_io::{
     stream::RecordBatchStream,
     traits::{Reader, WriteExt, Writer},
 };
+use lance_linalg::distance::l2::F32L2Kernel;
 use lance_linalg::distance::{DistanceType, Dot, L2, MetricType};
 use lance_linalg::{distance::Normalize, kernels::normalize_fsl_owned};
 use lance_select::RowAddrTreeMap;
@@ -133,10 +127,9 @@ use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use roaring::{RoaringBitmap, RoaringTreemap};
 use serde::Serialize;
-use serde_json::json;
 use std::{
     any::Any,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     future::Future,
     ops::Range,
     pin::Pin,
@@ -147,12 +140,17 @@ use tracing::instrument;
 use uuid::Uuid;
 
 pub mod builder;
+pub(crate) mod compatibility;
 mod coreset_algo;
 pub mod io;
 mod partition_serde;
+pub(crate) mod search_memory;
+mod shape;
 mod streaming_hamming;
 pub mod v2;
 
+pub use compatibility::VectorQueryContract;
+pub(crate) use compatibility::{PrevalidatedVectorContracts, validate_committed_vector_segments};
 use coreset_algo::{FloatCoresetAlgorithm, HammingCoresetAlgorithm, StreamingCoresetAlgorithm};
 
 // Cache wrapper for vector index trait objects
@@ -207,6 +205,21 @@ pub struct IVFIndex {
 
     index_cache: WeakLanceCache,
     partition_rows: Vec<OnceLock<Arc<RowAddrTreeMap>>>,
+}
+
+impl IVFIndex {
+    /// Legacy HNSW stores graph offsets in the main IVF model and vector
+    /// lengths in the auxiliary storage. Keep graph offsets for traversal.
+    fn auxiliary_vector_partition_lengths(&self) -> Option<&[u32]> {
+        let sub_index = self.sub_index.as_any();
+        if let Some(index) = sub_index.downcast_ref::<HNSWIndex<ScalarQuantizer>>() {
+            Some(index.vector_partition_lengths())
+        } else {
+            sub_index
+                .downcast_ref::<HNSWIndex<ProductQuantizer>>()
+                .map(HNSWIndex::vector_partition_lengths)
+        }
+    }
 }
 
 impl DeepSizeOf for IVFIndex {
@@ -429,6 +442,14 @@ pub(crate) fn select_steady_state_rebalance(
     let mut join_threshold = None;
 
     for (metadata, index) in logical_index.segments() {
+        // The legacy writer keeps the partitions it is given, so rebalancing a
+        // legacy segment would rewrite the same file on every optimize.
+        // An index with a legacy segment never joins either: its segments do
+        // not share a storage format, or all are legacy and leave no join
+        // threshold.
+        if index.as_any().is::<IVFIndex>() {
+            continue;
+        }
         let index_type = index_type_for_segmented_optimize(index.as_ref())?;
         let target_partition_size = metadata
             .index_details
@@ -500,7 +521,7 @@ enum VectorModelMismatch {
     QuantizerMetadata,
 }
 
-fn vector_index_dimension(index: &dyn VectorIndex) -> usize {
+pub(super) fn vector_index_dimension(index: &dyn VectorIndex) -> usize {
     let ivf_dimension = index.ivf_model().dimension();
     if ivf_dimension != 0 {
         return ivf_dimension;
@@ -523,296 +544,13 @@ pub(crate) fn validate_vector_query_compatibility(
         return Ok(());
     };
 
-    let first_metric = first.metric_type();
-    let first_dimension = vector_index_dimension(first.as_ref());
-    let first_index_type = first.sub_index_type();
-    let first_quantizer = first.quantizer();
-    let first_quantizer_type = first_quantizer.quantization_type();
-
+    let reference = compatibility::VectorQueryCompatibility::from_index(first.as_ref());
     for (idx, index) in indices.iter().enumerate().skip(1) {
-        if index.metric_type() != first_metric {
-            return Err(Error::index(format!(
-                "{operation}: vector index segment {idx} has metric {:?}, expected {:?}",
-                index.metric_type(),
-                first_metric
-            )));
-        }
-        let dimension = vector_index_dimension(index.as_ref());
-        if dimension != first_dimension {
-            return Err(Error::index(format!(
-                "{operation}: vector index segment {idx} has dimension {dimension}, expected {first_dimension}"
-            )));
-        }
-        let index_type = index.sub_index_type();
-        if std::mem::discriminant(&index_type.0) != std::mem::discriminant(&first_index_type.0)
-            || index_type.1 != first_index_type.1
-        {
-            return Err(Error::index(format!(
-                "{operation}: vector index segment {idx} has type {:?}, expected {:?}",
-                index_type, first_index_type
-            )));
-        }
-
-        let quantizer = index.quantizer();
-        if quantizer.quantization_type() != first_quantizer_type {
-            return Err(Error::index(format!(
-                "{operation}: vector index segment {idx} has quantizer {:?}, expected {:?}",
-                quantizer.quantization_type(),
-                first_quantizer_type
-            )));
-        }
+        let actual = compatibility::VectorQueryCompatibility::from_index(index.as_ref());
+        reference.validate_segment(idx, &actual, operation)?;
     }
 
     Ok(())
-}
-
-/// What a search ranks a vector segment by: its metric and its index type.
-/// Merging the distances of segments that differ in either ranks part of the
-/// data by the wrong one.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct VectorQueryContract {
-    metric: DistanceType,
-    /// `IndexType::Vector` for an index extension, which names no type this
-    /// build knows; it matches only another such segment.
-    index_type: IndexType,
-}
-
-impl VectorQueryContract {
-    /// The contract of an opened segment, from the two accessors every
-    /// vector index implements, legacy ones included.
-    pub(crate) fn of_index(index: &dyn VectorIndex) -> Self {
-        Self {
-            metric: index.metric_type(),
-            index_type: index.index_type(),
-        }
-    }
-
-    /// The contract an index file of the current format records in its
-    /// schema: the type the opener dispatches on, and the metric the opened
-    /// index ranks by.
-    fn from_file_metadata(metadata: &IndexMetadata) -> Result<Self> {
-        let index_type = IndexType::try_from(metadata.index_type.as_str())?;
-        // The opener opens these files only as one of the IVF types.
-        if !index_type.is_vector() || index_type == IndexType::Vector {
-            return Err(Error::index(format!(
-                "Unsupported index type: {}",
-                metadata.index_type
-            )));
-        }
-        Ok(Self {
-            metric: DistanceType::try_from(metadata.distance_type.as_str())?,
-            index_type,
-        })
-    }
-}
-
-impl std::fmt::Display for VectorQueryContract {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.index_type {
-            // Its `Display` says IVF_PQ.
-            IndexType::Vector => write!(f, "metric {:?}, an index extension's type", self.metric),
-            index_type => write!(f, "metric {:?}, type {index_type}", self.metric),
-        }
-    }
-}
-
-/// Refuses a `CreateIndex` that would leave the segments of one index name
-/// keyed on different columns, or its vector segments under different query
-/// contracts. The index APIs compare the contracts of opened segments with
-/// [`validate_vector_query_compatibility`]; a raw transaction reaches the
-/// commit without them, so each commit attempt compares every segment the new
-/// manifest keeps under each name the transaction adds to, retained ones
-/// included, whatever their details say: a search merges all of them once it
-/// picks the name, and one this build would leave out as too new, a newer
-/// build merges. The caller of a raw transaction sets every field of the
-/// segment metadata, so each contract is read from the segment's own index
-/// file, and a file that cannot be read refuses the commit.
-///
-/// A search opens every segment of the name it picks as a vector segment, so
-/// when some segments of a name have an index file, all of them need one: a
-/// scalar segment on the same column, or a vector segment whose file is gone,
-/// would fail every search. A name none of whose segments has one, such as a
-/// zone map on a vector-typed column, is not a vector index.
-pub(crate) async fn validate_committed_vector_segments(
-    dataset: &Dataset,
-    operation: &Operation,
-    proposed_indices: &[TableIndexMetadata],
-) -> Result<()> {
-    let Operation::CreateIndex { new_indices, .. } = operation else {
-        return Ok(());
-    };
-    let mut segments_by_name: BTreeMap<&str, Vec<&TableIndexMetadata>> = new_indices
-        .iter()
-        .map(|index| (index.name.as_str(), Vec::new()))
-        .collect();
-    for segment in proposed_indices {
-        if let Some(segments) = segments_by_name.get_mut(segment.name.as_str()) {
-            segments.push(segment);
-        }
-    }
-
-    for (name, segments) in segments_by_name {
-        // A search picks a name by a segment keyed on the queried vector
-        // column, then merges the other segments of that name with it.
-        let keyed_on_a_vector_column = segments.iter().any(|segment| {
-            segment
-                .fields
-                .first()
-                .and_then(|&field_id| dataset.schema().field_by_id(field_id))
-                .is_some_and(|field| infer_vector_dim(&field.data_type()).is_ok())
-        });
-        if segments.len() < 2 || !keyed_on_a_vector_column {
-            continue;
-        }
-        let first = segments[0];
-        if let Some(other) = segments
-            .iter()
-            .find(|segment| segment.keyed_fields() != first.keyed_fields())
-        {
-            let columns = |segment: &TableIndexMetadata| {
-                segment
-                    .keyed_fields()
-                    .iter()
-                    .map(|&field_id| {
-                        dataset
-                            .schema()
-                            .field_path(field_id)
-                            .unwrap_or_else(|_| format!("field {field_id}"))
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            return Err(Error::invalid_input(format!(
-                "CreateIndex: segments {} (on {}) and {} (on {}) would both remain in index \
-                 '{name}'; a search reads every segment of an index as keyed on the queried \
-                 column, so all of them must be keyed on the same columns",
-                first.uuid,
-                columns(first),
-                other.uuid,
-                columns(other),
-            )));
-        }
-        // Boxed and collected first: reading a segment is a large future, and
-        // mapping these references inside the stream makes rustc report the
-        // commit future's `Send` as "not general enough".
-        let contracts = segments
-            .into_iter()
-            .map(|segment| {
-                async move {
-                    let contract =
-                        vector_segment_contract(dataset, segment)
-                            .await
-                            .map_err(|error| {
-                                Error::io(format!(
-                                    "CreateIndex: cannot read vector segment {} to check that \
-                                     index '{}' keeps one metric and index type: {error}",
-                                    segment.uuid, segment.name
-                                ))
-                            })?;
-                    Ok::<_, Error>((segment, contract))
-                }
-                .boxed()
-            })
-            .collect::<Vec<_>>();
-        let mut contracts = stream::iter(contracts).buffered(dataset.object_store.io_parallelism());
-        let mut reference: Option<(&TableIndexMetadata, VectorQueryContract)> = None;
-        let mut without_index_file = None;
-        while let Some((segment, contract)) = contracts.try_next().await? {
-            match contract {
-                None => {
-                    without_index_file.get_or_insert(segment);
-                }
-                Some(contract) => match &reference {
-                    None => reference = Some((segment, contract)),
-                    Some((first, expected)) if *expected != contract => {
-                        return Err(Error::invalid_input(format!(
-                            "CreateIndex: vector segments {} ({expected}) and {} ({contract}) \
-                             would both remain in index '{name}'; a search ranks every segment \
-                             of an index by one metric and index type, so replace all of its \
-                             segments in one commit",
-                            first.uuid, segment.uuid,
-                        )));
-                    }
-                    Some(_) => {}
-                },
-            }
-            if let (Some((first, expected)), Some(other)) = (&reference, without_index_file) {
-                return Err(Error::invalid_input(format!(
-                    "CreateIndex: vector segment {} ({expected}) and segment {}, which has no \
-                     vector index file, would both remain in index '{name}'; a search opens \
-                     every segment of an index as a vector segment",
-                    first.uuid, other.uuid,
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// A vector segment's contract, read from its own index file. A file of the
-/// current format records it in its schema, read the way the opener reads it
-/// before loading any centroid; a file of an older format, or an index
-/// extension's, is opened on the identity plan, since a staged segment is in
-/// no listing a query plan covers, and a plan translates row addresses, never
-/// a metric or a type.
-///
-/// `None` when the segment has no index file: the files it records name
-/// none, or it records no files and the store has none.
-async fn vector_segment_contract(
-    dataset: &Dataset,
-    segment: &TableIndexMetadata,
-) -> Result<Option<VectorQueryContract>> {
-    // Not asked of the store: a missing key costs a request and its retries
-    // per segment, and a store may answer it with a denial instead.
-    if segment
-        .files
-        .as_ref()
-        .is_some_and(|files| !files.iter().any(|file| file.path == INDEX_FILE_NAME))
-    {
-        return Ok(None);
-    }
-    let object_store = dataset.object_store_for_index(segment).await?;
-    let index_file = dataset
-        .indice_files_dir(segment)?
-        .join(segment.uuid.to_string())
-        .join(INDEX_FILE_NAME);
-    let file_sizes = segment.file_size_map();
-    let version = async {
-        let reader = open_index_file(
-            object_store.as_ref(),
-            &index_file,
-            INDEX_FILE_NAME,
-            &file_sizes,
-        )
-        .await?;
-        read_version(&read_last_block(reader.as_ref()).await?)
-    };
-    let version = match version.await {
-        Ok(version) => version,
-        Err(error) if error.is_not_found() => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    if matches!(version, (0, 3) | (2, _)) {
-        let metadata = dataset
-            .read_vector_index_metadata(&object_store, &index_file, &file_sizes)
-            .await?;
-        return VectorQueryContract::from_file_metadata(&metadata).map(Some);
-    }
-    let field_id = segment
-        .fields
-        .first()
-        .ok_or_else(|| Error::invalid_input("the segment names no indexed column".to_string()))?;
-    let column = dataset.schema().field_path(*field_id)?;
-    let index = dataset
-        .open_vector_index_from_metadata_with_plan(
-            &column,
-            segment,
-            Some(&SegmentRemappingPlan::Identity),
-            OpenPurpose::Maintenance,
-            &NoOpMetricsCollector,
-        )
-        .await?;
-    Ok(Some(VectorQueryContract::of_index(index.as_ref())))
 }
 
 fn vector_model_mismatch(indices: &[Arc<dyn VectorIndex>]) -> Option<VectorModelMismatch> {
@@ -853,6 +591,25 @@ fn vector_segments_share_merge_model(
     let indices = [left.1.clone(), right.1.clone()];
     validate_vector_query_compatibility(&indices, "merging vector index segments").is_ok()
         && vector_model_mismatch(&indices).is_none()
+}
+
+/// How many of the newest segments share the newest segment's model: the
+/// segments a rebalancing append sums partition sizes over and merges when a
+/// partition needs adjustment. Zero when the newest segment is in the legacy
+/// format, whose writer keeps the partitions it is given.
+pub(crate) fn trailing_shared_model_segments(logical_index: &LogicalIvfView<'_>) -> usize {
+    let segments = logical_index.segments().collect::<Vec<_>>();
+    let Some(&newest) = segments.last() else {
+        return 0;
+    };
+    if newest.1.as_any().is::<IVFIndex>() {
+        return 0;
+    }
+    segments
+        .iter()
+        .rev()
+        .take_while(|&&segment| vector_segments_share_merge_model(newest, segment))
+        .count()
 }
 
 /// Partition a logical vector index into groups that remain acceptable to the
@@ -984,12 +741,18 @@ fn existing_index_sources(
         .segments()
         .map(|(metadata, index)| {
             let (Some(effective), Some(deleted)) = (
-                metadata.effective_fragment_bitmap(&dataset.fragment_bitmap),
-                metadata.deleted_fragment_bitmap(&dataset.fragment_bitmap),
+                metadata.effective_fragment_bitmap(&dataset.table_state.fragment_bitmap),
+                metadata.deleted_fragment_bitmap(&dataset.table_state.fragment_bitmap),
             ) else {
-                return ExistingIndex::unfiltered(index.clone());
+                return ExistingIndex::unfiltered(index.clone(), metadata.results_are_row_addrs());
             };
-            ExistingIndex::with_coverage(index.clone(), dataset.clone(), effective, deleted)
+            ExistingIndex::from_dataset(
+                index.clone(),
+                dataset.clone(),
+                effective,
+                deleted,
+                metadata.results_are_row_addrs(),
+            )
         })
         .collect()
 }
@@ -1033,66 +796,147 @@ pub(crate) async fn optimize_vector_indices(
         .await;
     }
 
-    let new_uuid = Uuid::new_v4();
-    let object_store = dataset.object_store.as_ref();
-    let index_file = dataset
-        .indices_dir()
-        .join(new_uuid.to_string())
-        .join(INDEX_FILE_NAME);
-    let writer = object_store.create(&index_file).await?;
-
     let first_idx = existing_indices[0]
         .as_any()
         .downcast_ref::<IVFIndex>()
         .ok_or(Error::index(
             "optimizing vector index: the first index isn't IVF".to_string(),
         ))?;
-
-    let (merged, files) =
-        if let Some(pq_index) = first_idx.sub_index.as_any().downcast_ref::<PQIndex>() {
-            let (merged, file) = optimize_ivf_pq_indices(
-                first_idx,
-                pq_index,
-                vector_column,
-                unindexed,
-                &existing_indices,
-                options,
-                writer,
-                dataset.version().version,
-            )
-            .await?;
-            (merged, vec![file])
-        } else if let Some(hnsw_sq) = first_idx
-            .sub_index
-            .as_any()
-            .downcast_ref::<HNSWIndex<ScalarQuantizer>>()
-        {
-            let aux_file = dataset
-                .indices_dir()
-                .join(new_uuid.to_string())
-                .join(INDEX_AUXILIARY_FILE_NAME);
-            let aux_writer = object_store.create(&aux_file).await?;
-            optimize_ivf_hnsw_indices(
-                Arc::new(dataset),
-                first_idx,
-                hnsw_sq,
-                vector_column,
-                unindexed,
-                &existing_indices,
-                options,
-                writer,
-                aux_writer,
-            )
-            .await?
+    // Only the legacy IVF_PQ writer exists. Reject every other legacy
+    // sub-index before creating any output file.
+    if !first_idx.sub_index.as_any().is::<PQIndex>() {
+        let (sub_index_type, quantization_type) = first_idx.sub_index.sub_index_type();
+        // Retraining a released 0.11 HNSW_SQ segment fails while it scans the
+        // vector column: without index details, the planner mistakes the legacy
+        // vector index for a scalar one and looks for page_lookup.lance.
+        let rebuild = if matches!(
+            (sub_index_type, quantization_type),
+            (SubIndexType::Hnsw, QuantizationType::Scalar)
+        ) {
+            "drop it with drop_index and rebuild it from the data with create_index"
         } else {
-            return Err(Error::index(
-                "optimizing vector index: the sub index isn't PQ or HNSW".to_string(),
-            ));
+            "set retrain to rebuild it in the current format"
         };
+        return Err(Error::not_supported(format!(
+            "optimizing vector index: a legacy-format {} index cannot be optimized \
+             incrementally; {rebuild}",
+            index_type_string(sub_index_type, quantization_type)
+        )));
+    }
+    // Refuse to merge a segment search cannot read, before any output file.
+    let num_to_merge = options.num_indices_to_merge.unwrap_or(1);
+    for index in existing_indices.iter().rev().take(num_to_merge) {
+        check_legacy_segment_readable(index.as_ref())?;
+    }
+    // The legacy writers keep every posting of the segments they merge. With
+    // stable row ids an updated row keeps its id in its new fragment, so its
+    // old entry would stay in the index next to the new one.
+    if dataset.manifest.uses_stable_row_ids() && options.num_indices_to_merge != Some(0) {
+        return Err(Error::not_supported(
+            "optimizing vector index: a legacy-format vector index cannot merge segments on a \
+             table with stable row ids; set num_indices_to_merge to 0 to append a segment, or \
+             set retrain to rebuild the index in the current format"
+                .to_string(),
+        ));
+    }
+
+    let new_uuid = Uuid::new_v4();
+    let object_store = dataset.table_state.object_store.as_ref();
+    let index_file = dataset
+        .indices_dir()
+        .join(new_uuid.to_string())
+        .join(INDEX_FILE_NAME);
+    let writer = object_store.create(&index_file).await?;
+
+    let pq_index = first_idx
+        .sub_index
+        .as_any()
+        .downcast_ref::<PQIndex>()
+        .ok_or_else(|| {
+            Error::internal(
+                "optimizing vector index: the legacy sub index was checked above".to_string(),
+            )
+        })?;
+    let (merged, file) = optimize_ivf_pq_indices(
+        first_idx,
+        pq_index,
+        vector_column,
+        unindexed,
+        &existing_indices,
+        options,
+        writer,
+        dataset.version().version,
+    )
+    .await?;
 
     // never change the index version,
     // because we won't update the legacy vector index format
-    Ok((new_uuid, merged, files))
+    Ok((new_uuid, merged, vec![file]))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn optimize_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
+    dataset: &Dataset,
+    column: &str,
+    index_dir: Path,
+    distance_type: DistanceType,
+    shuffler: Option<Box<dyn lance_index::vector::v3::shuffler::Shuffler>>,
+    sub_index_params: S::BuildParams,
+    frag_reuse_index: Option<Arc<lance_index::frag_reuse::CompactFragReuseIndex>>,
+    options: &OptimizeOptions,
+    target_partition_size: Option<usize>,
+    ivf: IvfModel,
+    quantizer: Q,
+    existing_sources: Vec<ExistingIndex>,
+    unindexed: Option<impl RecordBatchStream + Unpin + 'static>,
+) -> Result<super::builder::VectorIndexBuildSummary> {
+    let input = match unindexed {
+        Some(stream) => VectorInput::Stream(stream.boxed()),
+        None => VectorInput::Empty,
+    };
+    // A segment written here joins the index `existing_sources` belong to
+    // and stores what they store, whether it merges them or is appended
+    // beside them, so it takes their domain rather than a fresh build's.
+    // Appending a row-address delta to a row-id-domain index would leave
+    // one index holding both numbering systems, and -- because the delta
+    // inherits that index's `index_version` -- announcing the wrong one.
+    let address_domain = existing_sources
+        .first()
+        .map(|existing| existing.stores_row_addrs())
+        .ok_or_else(|| {
+            Error::internal(format!(
+                "optimizing vector index on column '{column}' found no existing segment to take \
+                 its identity domain from"
+            ))
+        })?;
+    let build_options = BuildOptions::<S, Q> {
+        progress: options.progress.clone(),
+        optimize_options: Some(options.clone()),
+        target_partition_size,
+        address_domain,
+        ..BuildOptions::new(
+            dataset.clone(),
+            column.to_owned(),
+            index_dir,
+            distance_type,
+            shuffler,
+            None,
+            None,
+            sub_index_params,
+            frag_reuse_index,
+        )
+    };
+    build_ivf_index(
+        &build_options,
+        &mut BuildInput {
+            update: None,
+            ivf: Some(ivf),
+            quantizer: Some(quantizer),
+            vectors: input,
+        },
+        existing_sources,
+    )
+    .await
 }
 
 pub(crate) async fn optimize_vector_indices_v2(
@@ -1123,250 +967,266 @@ pub(crate) async fn optimize_vector_indices_v2(
 
     let format_version = dataset_format_version(dataset);
 
-    let shuffler = create_owned_ivf_shuffler(num_partitions, format_version, None)?;
+    let shuffler = if super::builder::pipeline::uses_fixed_partitions(options) {
+        Some(create_owned_ivf_shuffler(
+            num_partitions,
+            format_version,
+            None,
+        )?)
+    } else {
+        None
+    };
 
     let (_, element_type) = get_vector_type(dataset.schema(), vector_column)?;
     let summary = match index_type {
         // IVF_FLAT
         (SubIndexType::Flat, QuantizationType::Flat) => {
             if element_type == DataType::UInt8 {
-                IvfIndexBuilder::<FlatIndex, FlatBinQuantizer>::new_incremental(
-                    dataset.clone(),
-                    vector_column.to_owned(),
+                optimize_partitions::<FlatIndex, FlatBinQuantizer>(
+                    dataset,
+                    vector_column,
                     index_dir,
                     distance_type,
                     shuffler,
                     (),
                     frag_reuse_index,
-                    options.clone(),
-                )?
-                .with_ivf(ivf_model.clone())
-                .with_quantizer(quantizer.try_into()?)
-                .with_existing_index_sources(existing_indices.clone())
-                .with_progress(options.progress.clone())
-                .with_target_partition_size(target_partition_size)
-                .shuffle_data_input(unindexed)
-                .build()
+                    options,
+                    target_partition_size,
+                    ivf_model.clone(),
+                    quantizer.try_into()?,
+                    existing_indices,
+                    unindexed,
+                )
                 .await?
             } else {
-                IvfIndexBuilder::<FlatIndex, FlatQuantizer>::new_incremental(
-                    dataset.clone(),
-                    vector_column.to_owned(),
+                optimize_partitions::<FlatIndex, FlatQuantizer>(
+                    dataset,
+                    vector_column,
                     index_dir,
                     distance_type,
                     shuffler,
                     (),
                     frag_reuse_index,
-                    options.clone(),
-                )?
-                .with_ivf(ivf_model.clone())
-                .with_quantizer(quantizer.try_into()?)
-                .with_existing_index_sources(existing_indices.clone())
-                .with_progress(options.progress.clone())
-                .with_target_partition_size(target_partition_size)
-                .shuffle_data_input(unindexed)
-                .build()
+                    options,
+                    target_partition_size,
+                    ivf_model.clone(),
+                    quantizer.try_into()?,
+                    existing_indices,
+                    unindexed,
+                )
                 .await?
             }
         }
         // IVF_FLAT (binary vectors)
         (SubIndexType::Flat, QuantizationType::FlatBin) => {
-            IvfIndexBuilder::<FlatIndex, FlatBinQuantizer>::new_incremental(
-                dataset.clone(),
-                vector_column.to_owned(),
+            optimize_partitions::<FlatIndex, FlatBinQuantizer>(
+                dataset,
+                vector_column,
                 index_dir,
                 distance_type,
                 shuffler,
                 (),
                 frag_reuse_index,
-                options.clone(),
-            )?
-            .with_ivf(ivf_model.clone())
-            .with_quantizer(quantizer.try_into()?)
-            .with_existing_index_sources(existing_indices.clone())
-            .with_progress(options.progress.clone())
-            .with_target_partition_size(target_partition_size)
-            .shuffle_data_input(unindexed)
-            .build()
+                options,
+                target_partition_size,
+                ivf_model.clone(),
+                quantizer.try_into()?,
+                existing_indices,
+                unindexed,
+            )
             .await?
         }
         // IVF_PQ
         (SubIndexType::Flat, QuantizationType::Product) => {
-            IvfIndexBuilder::<FlatIndex, ProductQuantizer>::new_incremental(
-                dataset.clone(),
-                vector_column.to_owned(),
+            optimize_partitions::<FlatIndex, ProductQuantizer>(
+                dataset,
+                vector_column,
                 index_dir,
                 distance_type,
                 shuffler,
                 (),
                 frag_reuse_index,
-                options.clone(),
-            )?
-            .with_ivf(ivf_model.clone())
-            .with_quantizer(quantizer.try_into()?)
-            .with_existing_index_sources(existing_indices.clone())
-            .with_progress(options.progress.clone())
-            .with_target_partition_size(target_partition_size)
-            .shuffle_data_input(unindexed)
-            .build()
+                options,
+                target_partition_size,
+                ivf_model.clone(),
+                quantizer.try_into()?,
+                existing_indices,
+                unindexed,
+            )
             .await?
         }
         // IVF_SQ
         (SubIndexType::Flat, QuantizationType::Scalar) => {
-            IvfIndexBuilder::<FlatIndex, ScalarQuantizer>::new_incremental(
-                dataset.clone(),
-                vector_column.to_owned(),
+            optimize_partitions::<FlatIndex, ScalarQuantizer>(
+                dataset,
+                vector_column,
                 index_dir,
                 distance_type,
                 shuffler,
                 (),
                 frag_reuse_index,
-                options.clone(),
-            )?
-            .with_ivf(ivf_model.clone())
-            .with_quantizer(quantizer.try_into()?)
-            .with_existing_index_sources(existing_indices.clone())
-            .with_progress(options.progress.clone())
-            .with_target_partition_size(target_partition_size)
-            .shuffle_data_input(unindexed)
-            .build()
+                options,
+                target_partition_size,
+                ivf_model.clone(),
+                quantizer.try_into()?,
+                existing_indices,
+                unindexed,
+            )
             .await?
         }
         (SubIndexType::Flat, QuantizationType::Rabit) => {
-            IvfIndexBuilder::<FlatIndex, RabitQuantizer>::new_incremental(
-                dataset.clone(),
-                vector_column.to_owned(),
+            optimize_partitions::<FlatIndex, RabitQuantizer>(
+                dataset,
+                vector_column,
                 index_dir,
                 distance_type,
                 shuffler,
                 (),
                 frag_reuse_index,
-                options.clone(),
-            )?
-            .with_ivf(ivf_model.clone())
-            .with_quantizer(quantizer.try_into()?)
-            .with_existing_index_sources(existing_indices.clone())
-            .with_progress(options.progress.clone())
-            .with_target_partition_size(target_partition_size)
-            .shuffle_data_input(unindexed)
-            .build()
+                options,
+                target_partition_size,
+                ivf_model.clone(),
+                quantizer.try_into()?,
+                existing_indices,
+                unindexed,
+            )
             .await?
         }
         // IVF_HNSW_FLAT
         (SubIndexType::Hnsw, QuantizationType::Flat) => {
             if element_type == DataType::UInt8 {
-                IvfIndexBuilder::<HNSW, FlatBinQuantizer>::new_incremental(
-                    dataset.clone(),
-                    vector_column.to_owned(),
+                optimize_partitions::<HNSW, FlatBinQuantizer>(
+                    dataset,
+                    vector_column,
                     index_dir,
                     distance_type,
                     shuffler,
                     derive_hnsw_params(reference_index.as_ref()),
                     frag_reuse_index,
-                    options.clone(),
-                )?
-                .with_ivf(ivf_model.clone())
-                .with_quantizer(quantizer.try_into()?)
-                .with_existing_index_sources(existing_indices.clone())
-                .with_progress(options.progress.clone())
-                .with_target_partition_size(target_partition_size)
-                .shuffle_data_input(unindexed)
-                .build()
+                    options,
+                    target_partition_size,
+                    ivf_model.clone(),
+                    quantizer.try_into()?,
+                    existing_indices,
+                    unindexed,
+                )
                 .await?
             } else {
-                IvfIndexBuilder::<HNSW, FlatQuantizer>::new_incremental(
-                    dataset.clone(),
-                    vector_column.to_owned(),
+                optimize_partitions::<HNSW, FlatQuantizer>(
+                    dataset,
+                    vector_column,
                     index_dir,
                     distance_type,
                     shuffler,
                     derive_hnsw_params(reference_index.as_ref()),
                     frag_reuse_index,
-                    options.clone(),
-                )?
-                .with_ivf(ivf_model.clone())
-                .with_quantizer(quantizer.try_into()?)
-                .with_existing_index_sources(existing_indices.clone())
-                .with_progress(options.progress.clone())
-                .with_target_partition_size(target_partition_size)
-                .shuffle_data_input(unindexed)
-                .build()
+                    options,
+                    target_partition_size,
+                    ivf_model.clone(),
+                    quantizer.try_into()?,
+                    existing_indices,
+                    unindexed,
+                )
                 .await?
             }
         }
-        // IVF_HNSW_SQ
-        (SubIndexType::Hnsw, QuantizationType::Scalar) => {
-            IvfIndexBuilder::<HNSW, ScalarQuantizer>::new_incremental(
-                dataset.clone(),
-                vector_column.to_owned(),
+        // IVF_HNSW_FLAT (binary vectors)
+        (SubIndexType::Hnsw, QuantizationType::FlatBin) => {
+            optimize_partitions::<HNSW, FlatBinQuantizer>(
+                dataset,
+                vector_column,
                 index_dir,
                 distance_type,
                 shuffler,
                 derive_hnsw_params(reference_index.as_ref()),
                 frag_reuse_index,
-                options.clone(),
-            )?
-            .with_ivf(ivf_model.clone())
-            .with_quantizer(quantizer.try_into()?)
-            .with_existing_index_sources(existing_indices.clone())
-            .with_progress(options.progress.clone())
-            .with_target_partition_size(target_partition_size)
-            .shuffle_data_input(unindexed)
-            .build()
+                options,
+                target_partition_size,
+                ivf_model.clone(),
+                quantizer.try_into()?,
+                existing_indices,
+                unindexed,
+            )
+            .await?
+        }
+        // IVF_HNSW_SQ
+        (SubIndexType::Hnsw, QuantizationType::Scalar) => {
+            optimize_partitions::<HNSW, ScalarQuantizer>(
+                dataset,
+                vector_column,
+                index_dir,
+                distance_type,
+                shuffler,
+                derive_hnsw_params(reference_index.as_ref()),
+                frag_reuse_index,
+                options,
+                target_partition_size,
+                ivf_model.clone(),
+                quantizer.try_into()?,
+                existing_indices,
+                unindexed,
+            )
             .await?
         }
         // IVF_HNSW_PQ
         (SubIndexType::Hnsw, QuantizationType::Product) => {
-            IvfIndexBuilder::<HNSW, ProductQuantizer>::new_incremental(
-                dataset.clone(),
-                vector_column.to_owned(),
+            optimize_partitions::<HNSW, ProductQuantizer>(
+                dataset,
+                vector_column,
                 index_dir,
                 distance_type,
                 shuffler,
                 derive_hnsw_params(reference_index.as_ref()),
                 frag_reuse_index,
-                options.clone(),
-            )?
-            .with_ivf(ivf_model.clone())
-            .with_quantizer(quantizer.try_into()?)
-            .with_existing_index_sources(existing_indices.clone())
-            .with_progress(options.progress.clone())
-            .with_target_partition_size(target_partition_size)
-            .shuffle_data_input(unindexed)
-            .build()
+                options,
+                target_partition_size,
+                ivf_model.clone(),
+                quantizer.try_into()?,
+                existing_indices,
+                unindexed,
+            )
             .await?
         }
         // IVF_HNSW_RQ
         (SubIndexType::Hnsw, QuantizationType::Rabit) => {
-            IvfIndexBuilder::<HNSW, RabitQuantizer>::new_incremental(
-                dataset.clone(),
-                vector_column.to_owned(),
+            optimize_partitions::<HNSW, RabitQuantizer>(
+                dataset,
+                vector_column,
                 index_dir,
                 distance_type,
                 shuffler,
                 derive_hnsw_params(reference_index.as_ref()),
                 frag_reuse_index,
-                options.clone(),
-            )?
-            .with_ivf(ivf_model.clone())
-            .with_quantizer(quantizer.try_into()?)
-            .with_existing_index_sources(existing_indices.clone())
-            .with_progress(options.progress.clone())
-            .with_target_partition_size(target_partition_size)
-            .shuffle_data_input(unindexed)
-            .build()
-            .await?
-        }
-        (sub_index_type, quantization_type) => {
-            unimplemented!(
-                "unsupported index type: {}, {}",
-                sub_index_type,
-                quantization_type
+                options,
+                target_partition_size,
+                ivf_model.clone(),
+                quantizer.try_into()?,
+                existing_indices,
+                unindexed,
             )
+            .await?
         }
     };
 
     Ok((new_uuid, summary.indices_merged, summary.files))
+}
+
+/// Fails for a legacy IVF_PQ segment whose 4-bit codes search cannot read,
+/// see [`PQIndex::check_codes_readable`].
+pub(crate) fn check_legacy_segment_readable(index: &dyn VectorIndex) -> Result<()> {
+    let Some(segment) = index.as_any().downcast_ref::<IVFIndex>() else {
+        return Ok(());
+    };
+    let Some(pq) = segment.sub_index.as_any().downcast_ref::<PQIndex>() else {
+        return Ok(());
+    };
+    pq.check_codes_readable().map_err(|err| match err {
+        Error::NotSupported { source, .. } => Error::not_supported(format!(
+            "optimizing vector index segment {}: {source}",
+            segment.uuid
+        )),
+        other => other,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1456,172 +1316,6 @@ async fn optimize_ivf_pq_indices(
             size_bytes,
             file_metadata_size_bytes: None,
         },
-    ))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn optimize_ivf_hnsw_indices<Q: Quantization>(
-    dataset: Arc<dyn DatasetTakeRows>,
-    first_idx: &IVFIndex,
-    hnsw_index: &HNSWIndex<Q>,
-    vector_column: &str,
-    unindexed: Option<impl RecordBatchStream + Unpin + 'static>,
-    existing_indices: &[Arc<dyn VectorIndex>],
-    options: &OptimizeOptions,
-    writer: Box<dyn Writer>,
-    aux_writer: Box<dyn Writer>,
-) -> Result<(usize, Vec<IndexFile>)> {
-    let distance_type = first_idx.metric_type;
-    let quantizer = hnsw_index.quantizer().clone();
-    let ivf = lance_index::vector::ivf::new_ivf_transformer_with_quantizer(
-        first_idx.ivf.centroids.clone().unwrap(),
-        distance_type,
-        vector_column,
-        quantizer.clone(),
-        None,
-    )?;
-
-    // Shuffled un-indexed data with partition.
-    let unindexed_data = match unindexed {
-        Some(unindexed) => Some(
-            shuffle_dataset(
-                unindexed,
-                Arc::new(ivf),
-                None,
-                first_idx.ivf.num_partitions() as u32,
-                10000,
-                2,
-                None,
-            )
-            .await?,
-        ),
-        None => None,
-    };
-
-    let mut ivf_mut = IvfModel::new(first_idx.ivf.centroids.clone().unwrap(), first_idx.ivf.loss);
-
-    let num_to_merge = options.num_indices_to_merge.unwrap_or(1);
-    let start_pos = if num_to_merge > existing_indices.len() {
-        0
-    } else {
-        existing_indices.len() - num_to_merge
-    };
-
-    let indices_to_merge = existing_indices[start_pos..]
-        .iter()
-        .map(|idx| {
-            idx.as_any().downcast_ref::<IVFIndex>().ok_or(Error::index(
-                "optimizing vector index: it is not a IVF index".to_string(),
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    // Prepare the HNSW writer
-    let schema = lance_core::datatypes::Schema::try_from(HNSW::schema().as_ref())?;
-    let mut writer =
-        V1FileWriter::with_object_writer(writer, schema, &V1FileWriterOptions::default())?;
-    writer.add_metadata(
-        INDEX_METADATA_SCHEMA_KEY,
-        json!(IndexMetadata {
-            index_type: format!("IVF_HNSW_{}", quantizer.quantization_type()),
-            distance_type: distance_type.to_string(),
-        })
-        .to_string()
-        .as_str(),
-    );
-
-    // Prepare the quantization storage writer
-    let schema = Schema::new(vec![
-        ROW_ID_FIELD.clone(),
-        arrow_schema::Field::new(
-            quantizer.column(),
-            DataType::FixedSizeList(
-                Arc::new(arrow_schema::Field::new("item", DataType::UInt8, true)),
-                quantizer.code_dim() as i32,
-            ),
-            false,
-        ),
-    ]);
-    let schema = lance_core::datatypes::Schema::try_from(&schema)?;
-    let mut aux_writer =
-        V1FileWriter::with_object_writer(aux_writer, schema, &V1FileWriterOptions::default())?;
-    aux_writer.add_metadata(
-        INDEX_METADATA_SCHEMA_KEY,
-        json!(IndexMetadata {
-            index_type: quantizer.quantization_type().to_string(),
-            distance_type: distance_type.to_string(),
-        })
-        .to_string()
-        .as_str(),
-    );
-
-    // Write the metadata of quantizer
-    let quantization_metadata = match &quantizer {
-        Quantizer::Product(pq) => {
-            let codebook_tensor = pb::Tensor::try_from(&pq.codebook)?;
-            let codebook_pos = aux_writer.tell().await?;
-            aux_writer
-                .object_writer
-                .write_protobuf(&codebook_tensor)
-                .await?;
-
-            Some(QuantizationMetadata {
-                codebook_position: Some(codebook_pos),
-                ..Default::default()
-            })
-        }
-        _ => None,
-    };
-
-    aux_writer.add_metadata(
-        quantizer.metadata_key(),
-        quantizer
-            .metadata(quantization_metadata)?
-            .to_string()
-            .as_str(),
-    );
-
-    let hnsw_params = &hnsw_index.metadata().params;
-    let (hnsw_metadata, aux_ivf) = write_hnsw_quantization_index_partitions(
-        dataset,
-        vector_column,
-        distance_type,
-        hnsw_params,
-        &mut writer,
-        Some(&mut aux_writer),
-        &mut ivf_mut,
-        quantizer,
-        unindexed_data,
-        Some(&indices_to_merge),
-    )
-    .await?;
-
-    // Add the metadata of HNSW partitions
-    let hnsw_metadata_json = json!(hnsw_metadata);
-    writer.add_metadata(IVF_PARTITION_KEY, &hnsw_metadata_json.to_string());
-
-    ivf_mut.write(&mut writer).await?;
-    // `finish` writes the footer and returns the authoritative on-disk size.
-    let index_size = writer.finish().await?.size_bytes;
-
-    // Write the aux file
-    aux_ivf.write(&mut aux_writer).await?;
-    let aux_size = aux_writer.finish().await?.size_bytes;
-
-    Ok((
-        existing_indices.len() - start_pos,
-        vec![
-            IndexFile {
-                path: INDEX_FILE_NAME.to_string(),
-                size_bytes: index_size,
-                file_metadata_size_bytes: None,
-            },
-            IndexFile {
-                path: INDEX_AUXILIARY_FILE_NAME.to_string(),
-                size_bytes: aux_size,
-                file_metadata_size_bytes: None,
-            },
-        ],
     ))
 }
 
@@ -1915,16 +1609,32 @@ impl VectorIndex for IVFIndex {
     }
 
     fn quantizer(&self) -> Quantizer {
-        unimplemented!("only for v2 IVFIndex")
+        // A legacy index keeps its quantizer on the sub-index. The shared-model
+        // check in `optimize_vector_indices` reads it before the v1/v2 dispatch.
+        self.sub_index.quantizer()
     }
 
     fn partition_size(&self, part_id: usize) -> usize {
         self.ivf.partition_size(part_id)
     }
 
+    fn ivf_partition_entry_counts(&self) -> Result<Option<Vec<u64>>> {
+        let lengths = self
+            .auxiliary_vector_partition_lengths()
+            .unwrap_or(&self.ivf.lengths);
+        let partitions = self.ivf.num_partitions();
+        if lengths.len() != partitions {
+            return Err(Error::index(format!(
+                "IVF model has {partitions} partitions but vector storage has {}",
+                lengths.len()
+            )));
+        }
+        Ok(Some(lengths.iter().copied().map(u64::from).collect()))
+    }
+
     /// the index type of this vector index.
     fn sub_index_type(&self) -> (SubIndexType, QuantizationType) {
-        unimplemented!("only for v2 IVFIndex")
+        self.sub_index.sub_index_type()
     }
 
     fn metric_type(&self) -> MetricType {
@@ -2084,7 +1794,6 @@ fn sanity_check_params(ivf: &IvfBuildParams, pq: &PQBuildParams) -> Result<()> {
 /// - IVF model.
 ///
 /// Visibility: pub(super) for testing
-#[instrument(level = "debug", skip_all, name = "build_ivf_model")]
 pub async fn build_ivf_model(
     dataset: &Dataset,
     column: &str,
@@ -2094,6 +1803,56 @@ pub async fn build_ivf_model(
     fragment_ids: Option<&[u32]>,
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
 ) -> Result<IvfModel> {
+    build_ivf_model_with_options(
+        dataset,
+        column,
+        dim,
+        metric_type,
+        params,
+        fragment_ids,
+        progress,
+        IvfTraining::Standalone,
+    )
+    .await
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum IvfTraining {
+    /// A caller training a standalone model needs its loss over the sample.
+    Standalone,
+    /// The index shuffle measures loss over every row. Training can skip
+    /// that extra pass and use the build's pairwise f32 L2 reduction.
+    IndexBuild(F32L2Kernel),
+}
+
+impl IvfTraining {
+    fn f32_l2(self) -> F32L2Kernel {
+        match self {
+            Self::Standalone => F32L2Kernel::Standard,
+            Self::IndexBuild(kernel) => kernel,
+        }
+    }
+}
+
+/// [`build_ivf_model`] that measures the training loss only when
+/// the caller requests it. Streaming training always reports its loss.
+#[allow(clippy::too_many_arguments)]
+#[instrument(level = "debug", skip_all, name = "build_ivf_model")]
+pub(crate) async fn build_ivf_model_with_options(
+    dataset: &Dataset,
+    column: &str,
+    dim: usize,
+    metric_type: MetricType,
+    params: &IvfBuildParams,
+    fragment_ids: Option<&[u32]>,
+    progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
+    training: IvfTraining,
+) -> Result<IvfModel> {
+    // Checked before supplied centroids skip training, so the request is
+    // rejected either way.
+    params
+        .kmeans_algorithm
+        .validate_metric(metric_type, "IVF")?;
     let num_partitions = params.num_partitions.unwrap();
     let centroids = params.centroids.clone();
     if let (Some(centroids), false) = (centroids.as_deref(), params.retrain) {
@@ -2143,6 +1902,7 @@ pub async fn build_ivf_model(
                 params,
                 fragment_ids,
                 progress,
+                training.f32_l2(),
             )
             .await?;
             info!(
@@ -2159,12 +1919,13 @@ pub async fn build_ivf_model(
         sample_size_hint
     );
     let training_data =
-        maybe_sample_training_data(dataset, column, sample_size_hint, fragment_ids).await?;
+        maybe_sample_ivf_training_data(dataset, column, sample_size_hint, fragment_ids).await?;
     info!(
         "Finished loading training data in {:02} seconds",
         start.elapsed().as_secs_f32()
     );
-    train_ivf_model_from_sample(training_data, metric_type, params, progress).await
+    train_ivf_model_from_sample_with_options(training_data, metric_type, params, progress, training)
+        .await
 }
 
 /// Train an in-memory IVF model from caller-supplied vector samples.
@@ -2207,6 +1968,23 @@ pub async fn train_ivf_model_from_sample(
     metric_type: MetricType,
     params: &IvfBuildParams,
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
+) -> Result<IvfModel> {
+    train_ivf_model_from_sample_with_options(
+        training_data,
+        metric_type,
+        params,
+        progress,
+        IvfTraining::Standalone,
+    )
+    .await
+}
+
+async fn train_ivf_model_from_sample_with_options(
+    training_data: FixedSizeListArray,
+    metric_type: MetricType,
+    params: &IvfBuildParams,
+    progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
+    training: IvfTraining,
 ) -> Result<IvfModel> {
     let num_partitions = params.num_partitions.filter(|&k| k > 0).ok_or_else(|| {
         Error::invalid_input(format!(
@@ -2256,6 +2034,9 @@ pub async fn train_ivf_model_from_sample(
             metric_type
         )));
     }
+    params
+        .kmeans_algorithm
+        .validate_metric(metric_type, "IVF")?;
     if let Some(centroids) = &params.centroids {
         if !params.retrain {
             return Err(Error::invalid_input(
@@ -2312,6 +2093,7 @@ pub async fn train_ivf_model_from_sample(
         mt,
         params,
         progress,
+        training,
     )
     .await?;
     info!(
@@ -2420,7 +2202,7 @@ pub async fn build_ivf_pq_index(
     let precomputed_partitions = load_precomputed_partitions_if_available(ivf_params).await?;
 
     let file = write_ivf_pq_file(
-        dataset.object_store.as_ref(),
+        dataset.table_state.object_store.as_ref(),
         dataset.indices_dir(),
         column,
         index_name,
@@ -2439,6 +2221,35 @@ pub async fn build_ivf_pq_index(
     Ok(vec![file])
 }
 
+/// Build an `IVF_HNSW_PQ` index under `uuid` without committing it.
+///
+/// This writes the current index format, not the v1 `(0, 2)` files this function
+/// used to produce.
+///
+/// ```
+/// # use lance::{Dataset, Result};
+/// # use lance::index::DatasetIndexExt;
+/// # use lance::index::vector::VectorIndexParams;
+/// # use lance_index::IndexType;
+/// # use lance_index::vector::{hnsw::builder::HnswBuildParams, ivf::IvfBuildParams, pq::PQBuildParams};
+/// # use lance_linalg::distance::MetricType;
+/// # async fn replacement(dataset: &mut Dataset) -> Result<()> {
+/// let params = VectorIndexParams::with_ivf_hnsw_pq_params(
+///     MetricType::L2,
+///     IvfBuildParams::new(16),
+///     HnswBuildParams::default(),
+///     PQBuildParams::new(8, 8),
+/// );
+/// dataset
+///     .create_index(&["vector"], IndexType::Vector, None, &params, false)
+///     .await?;
+/// # Ok(())
+/// # }
+/// ```
+#[deprecated(
+    since = "17.0.0",
+    note = "Use `create_index` with `VectorIndexParams::with_ivf_hnsw_pq_params` instead"
+)]
 #[allow(clippy::too_many_arguments)]
 pub async fn build_ivf_hnsw_pq_index(
     dataset: &Dataset,
@@ -2450,34 +2261,23 @@ pub async fn build_ivf_hnsw_pq_index(
     hnsw_params: &HnswBuildParams,
     pq_params: &PQBuildParams,
 ) -> Result<()> {
-    let (ivf_model, pq) = build_ivf_model_and_pq(
-        dataset,
-        column,
+    let params = VectorIndexParams::with_ivf_hnsw_pq_params(
         metric_type,
-        ivf_params,
-        pq_params,
-        lance_index::progress::noop_progress(),
-    )
-    .await?;
-    let stream = scan_index_field_stream(dataset, column).await?;
-    let precomputed_partitions = load_precomputed_partitions_if_available(ivf_params).await?;
-
-    write_ivf_hnsw_file(
+        ivf_params.clone(),
+        hnsw_params.clone(),
+        pq_params.clone(),
+    );
+    build_vector_index(
         dataset,
         column,
         index_name,
         uuid,
-        ivf_model,
-        Quantizer::Product(pq),
-        metric_type,
-        hnsw_params,
-        stream,
-        precomputed_partitions,
-        ivf_params.shuffle_partition_batches,
-        ivf_params.shuffle_partition_concurrency,
-        ivf_params.precomputed_shuffle_buffers.clone(),
+        &params,
+        None,
+        lance_index::progress::noop_progress(),
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 struct RemapPageTask {
@@ -2523,7 +2323,7 @@ impl RemapPageTask {
             .push(page.row_ids.as_ref().unwrap().len() as u32);
         let original_pq = transpose(
             page.code.as_ref().unwrap(),
-            page.pq.code_dim(),
+            page.code_bytes_per_vector(),
             page.row_ids.as_ref().unwrap().len(),
         );
         write_pq_partition_payload(
@@ -2713,7 +2513,7 @@ pub(crate) async fn remap_index_file(
     column: String,
     transforms: Vec<pb::Transform>,
 ) -> Result<IndexFile> {
-    let object_store = dataset.object_store.as_ref();
+    let object_store = dataset.table_state.object_store.as_ref();
     let old_path = dataset
         .indices_dir()
         .join(old_uuid.to_string())
@@ -2861,7 +2661,9 @@ pub async fn write_ivf_pq_file_from_existing_index(
     pq: ProductQuantizer,
     streams: Vec<impl Stream<Item = Result<RecordBatch>>>,
 ) -> Result<()> {
-    let obj_store = dataset.object_store.as_ref();
+    super::reject_hamming_metric(IndexType::IvfPq, pq.distance_type)?;
+
+    let obj_store = dataset.table_state.object_store.as_ref();
     let path = dataset
         .indices_dir()
         .join(index_id.to_string())
@@ -2884,132 +2686,6 @@ pub async fn write_ivf_pq_file_from_existing_index(
     writer.write_magics(pos, 0, 1, MAGIC).await?;
     Writer::shutdown(writer.as_mut()).await?;
 
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn write_ivf_hnsw_file(
-    dataset: &Dataset,
-    column: &str,
-    _index_name: &str,
-    uuid: Uuid,
-    mut ivf: IvfModel,
-    quantizer: Quantizer,
-    distance_type: DistanceType,
-    hnsw_params: &HnswBuildParams,
-    stream: impl RecordBatchStream + Unpin + 'static,
-    precomputed_partitions: Option<HashMap<u64, u32>>,
-    shuffle_partition_batches: usize,
-    shuffle_partition_concurrency: usize,
-    precomputed_shuffle_buffers: Option<(Path, Vec<String>)>,
-) -> Result<()> {
-    let object_store = dataset.object_store.as_ref();
-    let path = dataset
-        .indices_dir()
-        .join(uuid.to_string())
-        .join(INDEX_FILE_NAME);
-    let writer = object_store.create(&path).await?;
-
-    let schema = lance_core::datatypes::Schema::try_from(HNSW::schema().as_ref())?;
-    let mut writer =
-        V1FileWriter::with_object_writer(writer, schema, &V1FileWriterOptions::default())?;
-    writer.add_metadata(
-        INDEX_METADATA_SCHEMA_KEY,
-        json!(IndexMetadata {
-            index_type: format!("IVF_HNSW_{}", quantizer.quantization_type()),
-            distance_type: distance_type.to_string(),
-        })
-        .to_string()
-        .as_str(),
-    );
-
-    let aux_path = dataset
-        .indices_dir()
-        .join(uuid.to_string())
-        .join(INDEX_AUXILIARY_FILE_NAME);
-    let aux_writer = object_store.create(&aux_path).await?;
-    let schema = Schema::new(vec![
-        ROW_ID_FIELD.clone(),
-        arrow_schema::Field::new(
-            quantizer.column(),
-            DataType::FixedSizeList(
-                Arc::new(arrow_schema::Field::new("item", DataType::UInt8, true)),
-                quantizer.code_dim() as i32,
-            ),
-            false,
-        ),
-    ]);
-    let schema = lance_core::datatypes::Schema::try_from(&schema)?;
-    let mut aux_writer =
-        V1FileWriter::with_object_writer(aux_writer, schema, &V1FileWriterOptions::default())?;
-    aux_writer.add_metadata(
-        INDEX_METADATA_SCHEMA_KEY,
-        json!(IndexMetadata {
-            index_type: quantizer.quantization_type().to_string(),
-            distance_type: distance_type.to_string(),
-        })
-        .to_string()
-        .as_str(),
-    );
-
-    // For PQ, we need to store the codebook
-    let quantization_metadata = match &quantizer {
-        Quantizer::Product(pq) => {
-            let codebook_tensor = pb::Tensor::try_from(&pq.codebook)?;
-            let codebook_pos = aux_writer.tell().await?;
-            aux_writer
-                .object_writer
-                .write_protobuf(&codebook_tensor)
-                .await?;
-
-            Some(QuantizationMetadata {
-                codebook_position: Some(codebook_pos),
-                ..Default::default()
-            })
-        }
-        _ => None,
-    };
-
-    aux_writer.add_metadata(
-        quantizer.metadata_key(),
-        quantizer
-            .metadata(quantization_metadata)?
-            .to_string()
-            .as_str(),
-    );
-
-    let start = std::time::Instant::now();
-    let num_partitions = ivf.num_partitions() as u32;
-
-    let (hnsw_metadata, aux_ivf) = builder::build_hnsw_partitions(
-        Arc::new(dataset.clone()),
-        &mut writer,
-        Some(&mut aux_writer),
-        stream,
-        column,
-        &mut ivf,
-        quantizer,
-        distance_type,
-        hnsw_params,
-        0..num_partitions,
-        precomputed_partitions,
-        shuffle_partition_batches,
-        shuffle_partition_concurrency,
-        precomputed_shuffle_buffers,
-    )
-    .await?;
-    info!("Built IVF partitions: {}s", start.elapsed().as_secs_f32());
-
-    // Add the metadata of HNSW partitions
-    let hnsw_metadata_json = json!(hnsw_metadata);
-    writer.add_metadata(IVF_PARTITION_KEY, &hnsw_metadata_json.to_string());
-
-    ivf.write(&mut writer).await?;
-    writer.finish().await?;
-
-    // Write the aux file
-    aux_ivf.write(&mut aux_writer).await?;
-    aux_writer.finish().await?;
     Ok(())
 }
 
@@ -3041,7 +2717,7 @@ pub(crate) async fn merge_segments(
         );
     }
     merge_segments_inner(
-        dataset.object_store.as_ref(),
+        dataset.table_state.object_store.as_ref(),
         &dataset.indices_dir(),
         segments,
         Some(row_filters),
@@ -3057,7 +2733,7 @@ pub(crate) async fn merge_remapped_segments(
     segments: Vec<TableIndexMetadata>,
 ) -> Result<TableIndexMetadata> {
     merge_segments_inner(
-        dataset.object_store.as_ref(),
+        dataset.table_state.object_store.as_ref(),
         &dataset.indices_dir(),
         segments,
         None,
@@ -3109,6 +2785,15 @@ async fn merge_segments_inner(
 ) -> Result<TableIndexMetadata> {
     if segments.is_empty() {
         return Err(Error::index("No segment metadata was provided".to_string()));
+    }
+    if let Some(aliased) = segments
+        .iter()
+        .find(|segment| !segment.local_fragment_aliases.is_empty())
+    {
+        return Err(Error::not_supported(format!(
+            "Vector index segment '{}' carries local_fragment_aliases, which IVF merge does not support yet",
+            aliased.uuid
+        )));
     }
     if segments.len() == 1 {
         return Ok(segments.into_iter().next().unwrap());
@@ -3425,14 +3110,14 @@ async fn write_root_vector_index_from_auxiliary(
         v2_writer.write_batch(&empty_batch).await?;
     }
 
-    let summary = v2_writer.finish().await?;
+    let result = v2_writer.finish_with_metadata_size().await?;
     progress.stage_progress("write_root_index", 1).await?;
     progress.stage_complete("write_root_index").await?;
 
     Ok(IndexFile {
         path: INDEX_FILE_NAME.to_string(),
-        size_bytes: summary.size_bytes,
-        file_metadata_size_bytes: None,
+        size_bytes: result.summary().size_bytes,
+        file_metadata_size_bytes: Some(result.metadata_size_bytes()),
     })
 }
 
@@ -3668,7 +3353,8 @@ async fn build_hnsw_from_storage_batch(
                 HNSW::index_vectors(&storage, hnsw_params.clone())
             } else {
                 let storage =
-                    FlatFloatStorage::try_from_batch(batch, &metadata, distance_type, None)?;
+                    FlatFloatStorage::try_from_batch(batch, &metadata, distance_type, None)?
+                        .with_f32_l2(F32L2Kernel::FourAccumulators);
                 HNSW::index_vectors(&storage, hnsw_params.clone())
             }
         }
@@ -3782,6 +3468,7 @@ async fn do_train_ivf_model<T: ArrowPrimitiveType>(
     metric_type: MetricType,
     params: &IvfBuildParams,
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
+    training: IvfTraining,
 ) -> Result<IvfModel>
 where
     <T as ArrowPrimitiveType>::Native: Dot + L2 + Normalize,
@@ -3812,25 +3499,32 @@ where
     };
     let kmeans_params = KMeansParams::new(centroids, params.max_iters as u32, REDOS, metric_type)
         .with_balance_factor(1.0)
+        .with_hierarchical_node_algorithm(params.kmeans_algorithm.clone())
         .with_on_progress(on_progress);
-    let kmeans = lance_index::vector::kmeans::train_kmeans::<T>(
+    let kmeans = lance_index::vector::kmeans::train_kmeans_with_l2::<T>(
         data,
         kmeans_params,
         dimension,
         params.num_partitions.unwrap_or(32),
         params.sample_rate,
+        training.f32_l2(),
     );
     drop(progress_tx);
     progress_worker.await??;
     let kmeans = kmeans?;
-    let training_data = FixedSizeListArray::try_new_from_values(
-        Arc::new(data.clone()) as ArrayRef,
-        dimension as i32,
-    )?;
-    let loss = kmeans.compute_loss(&training_data)?;
+    let loss = match training {
+        IvfTraining::Standalone => {
+            let training_data = FixedSizeListArray::try_new_from_values(
+                Arc::new(data.clone()) as ArrayRef,
+                dimension as i32,
+            )?;
+            Some(kmeans.compute_loss(&training_data)?)
+        }
+        IvfTraining::IndexBuild(_) => None,
+    };
     Ok(IvfModel::new(
         FixedSizeListArray::try_new_from_values(kmeans.centroids, dimension as i32)?,
-        Some(loss),
+        loss,
     ))
 }
 
@@ -3856,7 +3550,9 @@ async fn sample_ivf_training_chunk(
             )
             .await?
         }
-        None => maybe_sample_training_data(dataset, column, sample_size_hint, fragment_ids).await?,
+        None => {
+            maybe_sample_ivf_training_data(dataset, column, sample_size_hint, fragment_ids).await?
+        }
     };
     let (training_data, mt) = if metric_type == MetricType::Cosine {
         let training_data = normalize_fsl_owned(training_data)?;
@@ -3931,12 +3627,17 @@ fn streaming_ivf_prefetch_depth() -> usize {
         .unwrap_or(DEFAULT_STREAMING_IVF_PREFETCH_DEPTH)
 }
 
-fn streaming_ivf_take_range_rows() -> usize {
+fn streaming_ivf_take_range_rows(byte_width: usize) -> usize {
     std::env::var(STREAMING_IVF_TAKE_RANGE_ROWS_ENV)
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|rows| *rows > 0)
-        .unwrap_or(DEFAULT_STREAMING_IVF_TAKE_RANGE_ROWS)
+        .unwrap_or_else(|| match super::builder::constrained_vector_batch_bytes() {
+            Some(batch_bytes) => {
+                (batch_bytes / byte_width.max(1)).clamp(1, DEFAULT_STREAMING_IVF_TAKE_RANGE_ROWS)
+            }
+            None => DEFAULT_STREAMING_IVF_TAKE_RANGE_ROWS,
+        })
 }
 
 fn streaming_ivf_progress_interval() -> u64 {
@@ -4075,31 +3776,107 @@ fn streaming_local_coreset_k(
         .min(step_sample_size)
 }
 
-fn get_top_level_vector_column(batch: &RecordBatch, column: &str) -> Result<ArrayRef> {
-    batch.column_by_name(column).cloned().ok_or_else(|| {
-        Error::index(format!(
-            "Fixed streaming IVF sampling only supports top-level vector column '{}'",
-            column
-        ))
-    })
+fn streaming_ivf_supports_input(element_type: &DataType, metric_type: MetricType) -> bool {
+    matches!(
+        (element_type, metric_type),
+        (
+            DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::Int8,
+            MetricType::L2 | MetricType::Cosine | MetricType::Dot
+        ) | (DataType::UInt8, MetricType::Hamming)
+    )
 }
 
-fn append_fsl_values(
-    values_buf: &mut MutableBuffer,
-    total_rows: &mut usize,
-    array: &ArrayRef,
-    byte_width: usize,
-) -> Result<()> {
-    let fsl = array.as_fixed_size_list();
-    let values = fsl.values();
-    let values_data = values.to_data();
-    let elem_size = byte_width / fsl.value_length() as usize;
-    let offset_bytes = values_data.offset() * elem_size;
-    let total_bytes = fsl.len() * byte_width;
-    let buf = &values_data.buffers()[0].as_slice()[offset_bytes..offset_bytes + total_bytes];
-    values_buf.extend_from_slice(buf);
-    *total_rows += fsl.len();
-    Ok(())
+/// Cheap pre-check before counting dataset rows: returns true when the nominal
+/// IVF training sample (`num_partitions * sample_rate`) exceeds the automatic
+/// streaming memory budget (`memory_limit / 8`).
+pub(super) fn needs_auto_streaming_ivf_check(
+    params: &IvfBuildParams,
+    dim: usize,
+    element_type: &DataType,
+    metric_type: MetricType,
+    is_fsl: bool,
+    memory_limit: Option<u64>,
+) -> bool {
+    if params.streaming_sample_rate.is_some()
+        || params.centroids.is_some()
+        || !matches!(
+            params.kmeans_algorithm,
+            lance_index::vector::kmeans::KMeansAlgorithm::Lloyd
+        )
+        || !is_fsl
+        || params.sample_rate <= 1
+        || !streaming_ivf_supports_input(element_type, metric_type)
+    {
+        return false;
+    }
+    let Some(num_partitions) = params.num_partitions.filter(|&k| k > 0) else {
+        return false;
+    };
+    let Some(limit) = memory_limit.filter(|&l| l > 0) else {
+        return false;
+    };
+    let Some(elem_width) = element_type.primitive_width() else {
+        return false;
+    };
+    let vec_byte_width = (dim as u128).saturating_mul(elem_width as u128);
+    if vec_byte_width == 0 {
+        return false;
+    }
+    let ivf_sample_budget = (limit / 8) as u128;
+    let nominal_bytes = (num_partitions as u128)
+        .saturating_mul(params.sample_rate as u128)
+        .saturating_mul(vec_byte_width);
+    nominal_bytes > ivf_sample_budget
+}
+
+/// Derive streaming IVF parameters automatically for fresh CPU IVF_PQ builds
+/// when the effective sample exceeds `memory_limit / 8`.
+pub(super) fn auto_streaming_ivf_params(
+    params: &IvfBuildParams,
+    dataset_rows: usize,
+    dim: usize,
+    element_type: &DataType,
+    metric_type: MetricType,
+    is_fsl: bool,
+    memory_limit: Option<u64>,
+) -> Option<IvfBuildParams> {
+    if !needs_auto_streaming_ivf_check(params, dim, element_type, metric_type, is_fsl, memory_limit)
+    {
+        return None;
+    }
+    let num_partitions = params.num_partitions?;
+    let limit = memory_limit?;
+    let elem_width = element_type.primitive_width()?;
+    let vec_byte_width = (dim as u128).saturating_mul(elem_width as u128);
+    let ivf_sample_budget = (limit / 8) as u128;
+    let effective_rows = (num_partitions as u128)
+        .saturating_mul(params.sample_rate as u128)
+        .min(dataset_rows as u128);
+    if effective_rows.saturating_mul(vec_byte_width) <= ivf_sample_budget {
+        return None;
+    }
+
+    let centroid_set_bytes = (num_partitions as u128)
+        .saturating_mul(vec_byte_width)
+        .max(1);
+    let step_budget = (ivf_sample_budget / 3).max(vec_byte_width);
+    let max_streaming_rate = params.sample_rate.saturating_sub(1).max(1);
+    let auto_rate = usize::try_from(step_budget / centroid_set_bytes)
+        .unwrap_or(usize::MAX)
+        .clamp(1, max_streaming_rate);
+    let auto_coreset_rate = params.streaming_coreset_rate.or_else(|| {
+        let default_coreset = default_streaming_coreset_rate(params.sample_rate, auto_rate);
+        Some(
+            usize::try_from(step_budget / centroid_set_bytes)
+                .unwrap_or(usize::MAX)
+                .clamp(1, default_coreset),
+        )
+    });
+
+    let mut adjusted = params.clone();
+    adjusted.streaming_sample_rate = Some(auto_rate);
+    adjusted.streaming_coreset_rate = auto_coreset_rate;
+    Some(adjusted)
 }
 
 fn fsl_values_to_fixed_array(
@@ -4142,7 +3919,7 @@ impl<'a> FixedIvfTrainingSampler<'a> {
             "Sample training data: column {} does not exist in schema",
             column
         )))?;
-        if vector_field.nullable
+        if field_path_is_nullable(dataset.schema(), column)
             || !matches!(vector_field.data_type(), DataType::FixedSizeList(_, _))
         {
             return Ok(None);
@@ -4168,7 +3945,8 @@ impl<'a> FixedIvfTrainingSampler<'a> {
         let mut values_buf = MutableBuffer::with_capacity(rows * self.byte_width);
         let mut total_rows = 0;
 
-        let read_ranges = split_ranges_by_row_count(ranges, streaming_ivf_take_range_rows());
+        let read_ranges =
+            split_ranges_by_row_count(ranges, streaming_ivf_take_range_rows(self.byte_width));
         let range_stream = stream::iter(read_ranges.into_iter().map(Ok));
         let batch_readahead = streaming_ivf_prefetch_depth();
         let mut batch_stream = self.dataset.take_scan(
@@ -4177,10 +3955,17 @@ impl<'a> FixedIvfTrainingSampler<'a> {
             batch_readahead,
         );
         while let Some(batch) = batch_stream.try_next().await? {
-            let array = get_top_level_vector_column(&batch, self.column)?;
-            append_fsl_values(&mut values_buf, &mut total_rows, &array, self.byte_width)?;
+            let array = get_column_from_batch(&batch, self.column)?;
+            copy_valid_fsl_rows(
+                &mut values_buf,
+                &mut total_rows,
+                &array,
+                self.byte_width,
+                usize::MAX,
+            )?;
         }
 
+        values_buf.truncate(total_rows * self.byte_width);
         let training_data = fsl_values_to_fixed_array(&self.vector_type, values_buf, total_rows)?;
         let (training_data, mt) = if metric_type == MetricType::Cosine {
             let training_data = normalize_fsl_owned(training_data)?;
@@ -4289,6 +4074,10 @@ struct StreamingCoresetTrainingRequest<'a> {
 /// Cosine input is normalized by the sampler and therefore uses the L2 policy.
 #[async_trait]
 trait StreamingKMeansMetricPolicy: Send + Sync {
+    fn f32_l2(&self) -> F32L2Kernel {
+        F32L2Kernel::Standard
+    }
+
     fn metric_type(&self) -> MetricType;
 
     async fn train_coreset_ivf_model(
@@ -4368,10 +4157,14 @@ trait StreamingFloatKMeansMetricPolicy<T: StreamingKMeansArrowType>:
     }
 }
 
-struct L2MetricPolicy;
+struct L2MetricPolicy(F32L2Kernel);
 
 #[async_trait]
 impl StreamingKMeansMetricPolicy for L2MetricPolicy {
+    fn f32_l2(&self) -> F32L2Kernel {
+        self.0
+    }
+
     fn metric_type(&self) -> MetricType {
         DistanceType::L2
     }
@@ -4493,30 +4286,20 @@ impl StreamingKMeansMetricPolicy for HammingMetricPolicy {
     }
 }
 
-static L2_METRIC_POLICY: L2MetricPolicy = L2MetricPolicy;
+static L2_METRIC_POLICY: L2MetricPolicy = L2MetricPolicy(F32L2Kernel::Standard);
+static HNSW_L2_METRIC_POLICY: L2MetricPolicy = L2MetricPolicy(F32L2Kernel::FourAccumulators);
 static DOT_METRIC_POLICY: DotMetricPolicy = DotMetricPolicy;
 static HAMMING_METRIC_POLICY: HammingMetricPolicy = HammingMetricPolicy;
 
 fn streaming_kmeans_metric_policy(
     metric_type: MetricType,
+    f32_l2: F32L2Kernel,
 ) -> Result<&'static dyn StreamingKMeansMetricPolicy> {
     match metric_type {
+        DistanceType::L2 if f32_l2 == F32L2Kernel::FourAccumulators => Ok(&HNSW_L2_METRIC_POLICY),
         DistanceType::L2 | DistanceType::Cosine => Ok(&L2_METRIC_POLICY),
         DistanceType::Dot => Ok(&DOT_METRIC_POLICY),
         DistanceType::Hamming => Ok(&HAMMING_METRIC_POLICY),
-    }
-}
-
-fn streaming_float_kmeans_metric_policy<T: StreamingKMeansArrowType>(
-    metric_type: MetricType,
-) -> Result<&'static dyn StreamingFloatKMeansMetricPolicy<T>> {
-    match metric_type {
-        DistanceType::L2 | DistanceType::Cosine => Ok(&L2_METRIC_POLICY),
-        DistanceType::Dot => Ok(&DOT_METRIC_POLICY),
-        _ => Err(Error::invalid_input(format!(
-            "floating-point streaming coreset IVF supports L2, Cosine, and Dot training, got {}",
-            metric_type
-        ))),
     }
 }
 
@@ -4549,6 +4332,7 @@ fn validate_finite_kmeans_distance(
 }
 
 struct KMeansStepOptions {
+    f32_l2: F32L2Kernel,
     dimension: usize,
     metric_type: MetricType,
     num_partitions: usize,
@@ -4577,12 +4361,13 @@ where
         // metric policy can also require flat local training.
         kmeans_params = kmeans_params.with_hierarchical_k(1);
     }
-    lance_index::vector::kmeans::train_kmeans::<T>(
+    lance_index::vector::kmeans::train_kmeans_with_l2::<T>(
         data,
         kmeans_params,
         options.dimension,
         options.num_partitions,
         options.sample_rate,
+        options.f32_l2,
     )
 }
 
@@ -4646,7 +4431,8 @@ fn accumulate_refine_assignments<T: StreamingKMeansArrowType>(
         metric_policy.metric_type(),
         f64::MAX,
     );
-    let (membership, distances) = kmeans.compute_membership_and_distances(data)?;
+    let (membership, distances) =
+        kmeans.compute_membership_and_distances_with_l2(data, metric_policy.f32_l2())?;
     let data_values = streaming_kmeans_values::<T>(data)?;
     let mut loss = 0.0;
 
@@ -4697,14 +4483,14 @@ fn update_refined_centroids<T: StreamingKMeansArrowType>(
 
 async fn refine_streaming_kmeans_with_sampler<T: StreamingKMeansArrowType>(
     sampler: &FixedIvfTrainingSampler<'_>,
-    metric_type: MetricType,
+    metric_policy: &dyn StreamingFloatKMeansMetricPolicy<T>,
     streaming_sample_size: usize,
     sample_ranges: &FixedIvfTrainingRanges,
     initial_centroids: &FixedSizeListArray,
     passes: usize,
     on_progress: Arc<dyn Fn(u32, u32) + Send + Sync>,
 ) -> Result<FixedSizeListArray> {
-    let metric_policy = streaming_float_kmeans_metric_policy::<T>(metric_type)?;
+    let metric_type = metric_policy.metric_type();
     let dimension = initial_centroids.value_length() as usize;
     let mut centroids = initial_centroids.clone();
     for pass in 1..=passes {
@@ -4743,7 +4529,7 @@ async fn refine_streaming_kmeans_with_sampler<T: StreamingKMeansArrowType>(
 async fn refine_streaming_kmeans_with_resampling<T: StreamingKMeansArrowType>(
     dataset: &Dataset,
     column: &str,
-    metric_type: MetricType,
+    metric_policy: &dyn StreamingFloatKMeansMetricPolicy<T>,
     total_sample_rate: usize,
     streaming_sample_rate: usize,
     num_partitions: usize,
@@ -4752,7 +4538,7 @@ async fn refine_streaming_kmeans_with_resampling<T: StreamingKMeansArrowType>(
     passes: usize,
     on_progress: Arc<dyn Fn(u32, u32) + Send + Sync>,
 ) -> Result<FixedSizeListArray> {
-    let metric_policy = streaming_float_kmeans_metric_policy::<T>(metric_type)?;
+    let metric_type = metric_policy.metric_type();
     let dimension = initial_centroids.value_length() as usize;
     let mut centroids = initial_centroids.clone();
     for pass in 1..=passes {
@@ -5137,7 +4923,8 @@ fn assign_weighted_points<T: StreamingKMeansArrowType>(
     let centroids = Arc::new(T::from_values(centroid_values.to_vec())) as ArrayRef;
     let kmeans =
         KMeans::with_centroids(centroids, dimension, metric_policy.metric_type(), f64::MAX);
-    let (membership, distances) = kmeans.compute_membership_and_distances(data)?;
+    let (membership, distances) =
+        kmeans.compute_membership_and_distances_with_l2(data, metric_policy.f32_l2())?;
     let data_values = streaming_kmeans_values::<T>(data)?;
     let mut centroid_sums = vec![T::Native::default(); k * dimension];
     let mut cluster_weights = vec![0.0; k];
@@ -5297,6 +5084,7 @@ fn append_local_coreset<T: StreamingKMeansArrowType>(
         None,
         data,
         KMeansStepOptions {
+            f32_l2: metric_policy.f32_l2(),
             dimension,
             metric_type: metric_policy.metric_type(),
             num_partitions: local_k,
@@ -5322,7 +5110,8 @@ fn append_local_coreset<T: StreamingKMeansArrowType>(
         metric_policy.metric_type(),
         f64::MAX,
     );
-    let (membership, distances) = kmeans.compute_membership_and_distances(data)?;
+    let (membership, distances) =
+        kmeans.compute_membership_and_distances_with_l2(data, metric_policy.f32_l2())?;
     let mut weights = vec![0.0; centroids.len()];
     let mut losses = vec![0.0; centroids.len()];
     for (row_idx, (member, distance)) in membership.into_iter().zip(distances).enumerate() {
@@ -5763,6 +5552,7 @@ async fn finish_streaming_ivf_training<T>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn train_streaming_coreset_ivf_model(
     dataset: &Dataset,
     column: &str,
@@ -5771,8 +5561,9 @@ async fn train_streaming_coreset_ivf_model(
     params: &IvfBuildParams,
     fragment_ids: Option<&[u32]>,
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
+    f32_l2: F32L2Kernel,
 ) -> Result<IvfModel> {
-    streaming_kmeans_metric_policy(metric_type)?
+    streaming_kmeans_metric_policy(metric_type, f32_l2)?
         .train_coreset_ivf_model(StreamingCoresetTrainingRequest {
             dataset,
             column,
@@ -5850,7 +5641,7 @@ async fn train_streaming_coreset_ivf_model_with_algorithm<A: StreamingCoresetAlg
         generate_fixed_training_ranges(
             selection_rows,
             selection_rows.min(requested_rows),
-            dataset.object_store.as_ref().block_size(),
+            dataset.table_state.object_store.as_ref().block_size(),
             sampler.byte_width,
         )
     });
@@ -6063,6 +5854,7 @@ async fn train_streaming_coreset_ivf_model_with_algorithm<A: StreamingCoresetAlg
     Ok(ivf_model)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn train_streaming_ivf_model(
     dataset: &Dataset,
     column: &str,
@@ -6071,6 +5863,7 @@ async fn train_streaming_ivf_model(
     params: &IvfBuildParams,
     fragment_ids: Option<&[u32]>,
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
+    f32_l2: F32L2Kernel,
 ) -> Result<IvfModel> {
     let num_partitions = params.num_partitions.unwrap_or(32);
     if num_partitions > 256 {
@@ -6082,6 +5875,7 @@ async fn train_streaming_ivf_model(
             params,
             fragment_ids,
             progress,
+            f32_l2,
         )
         .await;
     }
@@ -6091,6 +5885,16 @@ async fn train_streaming_ivf_model(
     let mut centroids = params.centroids.clone();
     let mut max_training_vectors = 0;
     let mut total_training_vectors = 0;
+    let selection_rows = match fragment_ids {
+        Some(fragment_ids) => dataset.count_rows_in_fragments(fragment_ids).await?,
+        None => dataset.count_rows(None).await?,
+    };
+    let requested_rows = num_partitions.saturating_mul(total_sample_rate).max(1);
+    let drawn_offsets = matches!(
+        get_vector_type(dataset.schema(), column)?.0,
+        DataType::FixedSizeList(_, _)
+    )
+    .then(|| Arc::new(Mutex::new(RoaringTreemap::new())));
 
     let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<u64>();
     let progress_worker = {
@@ -6114,34 +5918,76 @@ async fn train_streaming_ivf_model(
 
     let training_result = async {
         let mut step = 0;
+        let mut requested_read = 0usize;
+        let mut has_trained = false;
+        let mut pending_initial: Vec<FixedSizeListArray> = Vec::new();
+        let mut pending_initial_rows = 0usize;
         while remaining_sample_rate > 0 {
-            let step_sample_rate = remaining_sample_rate.min(streaming_sample_rate);
+            // Divide remaining rate evenly across the remaining steps so a small
+            // remainder cannot starve the final step down to 1 row per centroid.
+            let remaining_steps = remaining_sample_rate.div_ceil(streaming_sample_rate);
+            let step_sample_rate = remaining_sample_rate.div_ceil(remaining_steps);
             let step_sample_size = num_partitions * step_sample_rate;
+            remaining_sample_rate -= step_sample_rate;
+            requested_read = requested_read.saturating_add(step_sample_size);
             step += 1;
             info!(
                 "Streaming IVF training: step {}, sample_rate={}, sample_size={}",
                 step, step_sample_rate, step_sample_size
             );
 
+            let max_drawn = (requested_read as u128 * selection_rows as u128
+                / requested_rows as u128) as usize;
             let (training_data, mt) = sample_ivf_training_chunk(
                 dataset,
                 column,
                 step_sample_size,
                 metric_type,
                 fragment_ids,
-                None,
+                drawn_offsets
+                    .as_ref()
+                    .map(|drawn_offsets| (drawn_offsets, max_drawn)),
             )
             .await?;
-            if training_data.len() < num_partitions {
-                return Err(Error::index(format!(
-                    "Not enough training vectors for streaming IVF. Requires at least {} rows but sampled {} rows",
-                    num_partitions,
-                    training_data.len()
-                )));
-            }
+
+            total_training_vectors += training_data.len();
+
+            let (training_data, effective_step_rate) = if !has_trained {
+                if pending_initial_rows + training_data.len() < num_partitions {
+                    if !training_data.is_empty() {
+                        pending_initial_rows += training_data.len();
+                        pending_initial.push(training_data);
+                    }
+                    continue;
+                }
+                let combined = if pending_initial.is_empty() {
+                    training_data
+                } else {
+                    pending_initial.push(training_data);
+                    let refs: Vec<&dyn Array> =
+                        pending_initial.iter().map(|a| a as &dyn Array).collect();
+                    let merged = arrow::compute::concat(&refs)?
+                        .as_fixed_size_list()
+                        .clone();
+                    pending_initial.clear();
+                    pending_initial_rows = 0;
+                    merged
+                };
+                let rate = combined.len().div_ceil(num_partitions).max(1);
+                (combined, rate)
+            } else if training_data.len() < num_partitions {
+                warn!(
+                    "Streaming IVF training step {} sampled {} valid rows (< {} partitions); keeping existing centroids and continuing",
+                    step,
+                    training_data.len(),
+                    num_partitions
+                );
+                continue;
+            } else {
+                (training_data, step_sample_rate)
+            };
 
             max_training_vectors = max_training_vectors.max(training_data.len());
-            total_training_vectors += training_data.len();
             if params.sample_rate >= 1024 && training_data.value_type() == DataType::Float16 {
                 warn!(
                     "Large sample_rate ({} >= 1024) for float16 vectors is possible to result in all zeros cluster centroid",
@@ -6153,24 +5999,30 @@ async fn train_streaming_ivf_model(
                 centroids.clone(),
                 &training_data,
                 KMeansStepOptions {
+                    f32_l2,
                     dimension: training_data.value_length() as usize,
                     metric_type: mt,
-                num_partitions,
-                sample_rate: step_sample_rate,
-                max_iters: params.max_iters,
-                disable_hierarchical: false,
-                on_progress: on_progress.clone(),
-            },
+                    num_partitions,
+                    sample_rate: effective_step_rate,
+                    max_iters: params.max_iters,
+                    disable_hierarchical: false,
+                    on_progress: on_progress.clone(),
+                },
             )?;
             let trained_centroids = Arc::new(FixedSizeListArray::try_new_from_values(
                 kmeans.centroids,
                 dimension as i32,
             )?);
             centroids = Some(trained_centroids);
-
-            remaining_sample_rate -= step_sample_rate;
+            has_trained = true;
         }
 
+        if !has_trained {
+            return Err(Error::index(format!(
+                "Not enough training vectors for streaming IVF. Requires at least {} rows but sampled {} rows",
+                num_partitions, total_training_vectors
+            )));
+        }
         let centroids = centroids.ok_or_else(|| Error::index("No IVF centroids trained"))?;
         Ok(IvfModel::new((*centroids).clone(), None))
     }
@@ -6200,6 +6052,7 @@ async fn train_ivf_model(
     distance_type: DistanceType,
     params: &IvfBuildParams,
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
+    training: IvfTraining,
 ) -> Result<IvfModel> {
     assert!(
         distance_type != DistanceType::Cosine,
@@ -6216,6 +6069,7 @@ async fn train_ivf_model(
                 distance_type,
                 params,
                 progress.clone(),
+                training,
             )
             .await
         }
@@ -6227,6 +6081,7 @@ async fn train_ivf_model(
                 distance_type,
                 params,
                 progress.clone(),
+                training,
             )
             .await
         }
@@ -6238,6 +6093,7 @@ async fn train_ivf_model(
                 distance_type,
                 params,
                 progress.clone(),
+                training,
             )
             .await
         }
@@ -6253,6 +6109,7 @@ async fn train_ivf_model(
                 distance_type,
                 params,
                 progress.clone(),
+                training,
             )
             .await
         }
@@ -6264,6 +6121,7 @@ async fn train_ivf_model(
                 distance_type,
                 params,
                 progress.clone(),
+                training,
             )
             .await
         }
@@ -6279,6 +6137,7 @@ async fn train_ivf_model(
 mod tests {
     use super::*;
     use lance_core::utils::row_addr_remap::RowAddrRemap;
+    use lance_index::vector::kmeans::KMeansAlgorithm;
 
     use std::collections::HashSet;
     use std::f32::consts::TAU;
@@ -6318,11 +6177,13 @@ mod tests {
     use crate::dataset::{InsertBuilder, WriteMode, WriteParams};
     use crate::index::prefilter::DatasetPreFilter;
     use crate::index::vector::IndexFileVersion;
-    use crate::index::vector::details::vector_index_details_default;
-    use crate::index::{
-        DatasetIndexExt, loading::DatasetIndexInternalExt, vector::VectorIndexParams,
-    };
-    use crate::utils::test::copy_test_data_to_tmp;
+    use crate::index::vector::StageParams;
+    use crate::index::vector::details::{vector_index_details, vector_index_details_default};
+    use crate::index::{DatasetIndexExt, IndexSegment, loading::DatasetIndexInternalExt};
+    use crate::utils::test::{copy_test_data_to_tmp, rerun_in_child_process};
+
+    mod optimize;
+    mod streaming_bounds;
 
     const DIM: usize = 32;
 
@@ -6334,7 +6195,7 @@ mod tests {
         release_callback: Arc<Notify>,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl lance_index::progress::IndexBuildProgress for BlockingFailingProgress {
         async fn stage_start(&self, _: &str, _: Option<u64>, _: &str) -> Result<()> {
             Ok(())
@@ -6354,119 +6215,6 @@ mod tests {
         async fn stage_complete(&self, _: &str) -> Result<()> {
             Ok(())
         }
-    }
-
-    /// Building a merge filter loads a row-id sequence per covered fragment under
-    /// stable row ids, and an optimize pass that only appends a delta reads no existing
-    /// row at all. Such a pass must therefore build no filter, and a pass that does
-    /// merge must build one and reuse it across partitions.
-    #[tokio::test]
-    async fn test_optimize_builds_merge_filters_only_when_merging() {
-        let test_dir = TempStrDir::default();
-        let test_uri = test_dir.as_str();
-
-        let make_batch = || {
-            gen_batch()
-                .col(
-                    "vector",
-                    array::rand_vec::<Float32Type>(Dimension::from(DIM as u32)),
-                )
-                .into_batch_rows(RowCount::from(256))
-                .unwrap()
-        };
-        let batch = make_batch();
-        let schema = batch.schema();
-        let mut dataset = Dataset::write(
-            RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
-            test_uri,
-            Some(WriteParams {
-                enable_stable_row_ids: true,
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-        // A single partition keeps `check_partition_adjustment` from selecting a split
-        // or a join, which would legitimately merge every segment.
-        dataset
-            .create_index(
-                &["vector"],
-                IndexType::Vector,
-                None,
-                &VectorIndexParams::ivf_flat(1, MetricType::L2),
-                true,
-            )
-            .await
-            .unwrap();
-        dataset
-            .append(
-                RecordBatchIterator::new(vec![Ok(make_batch())], schema),
-                None,
-            )
-            .await
-            .unwrap();
-
-        let logical_index = dataset
-            .open_logical_vector_index("vector", "vector_idx")
-            .await
-            .unwrap();
-        let ivf_view = logical_index.as_ivf().unwrap();
-        let new_data = |fragments| async {
-            let mut scanner = dataset.scan();
-            scanner
-                .with_fragments(fragments)
-                .with_row_id()
-                .project(&["vector"])
-                .unwrap();
-            scanner.try_into_stream().await.unwrap()
-        };
-        let unindexed = dataset.unindexed_fragments("vector_idx").await.unwrap();
-        assert_eq!(
-            unindexed.len(),
-            1,
-            "the appended fragment must be unindexed"
-        );
-
-        // `ExistingIndex` shares its coverage behind an `Arc`, so the sources handed to
-        // the builder report what the builder actually did with them.
-        let sources = existing_index_sources(&dataset, &ivf_view);
-        optimize_vector_indices_v2(
-            &dataset,
-            Some(new_data(unindexed.clone()).await),
-            "vector",
-            &sources,
-            &OptimizeOptions::new(),
-            None,
-        )
-        .await
-        .unwrap();
-        assert!(
-            sources.iter().all(|source| !source.filter_is_built()),
-            "a delta append reads no existing row, so it must build no filter"
-        );
-
-        let sources = existing_index_sources(&dataset, &ivf_view);
-        optimize_vector_indices_v2(
-            &dataset,
-            Some(new_data(unindexed).await),
-            "vector",
-            &sources,
-            &OptimizeOptions::merge(1),
-            None,
-        )
-        .await
-        .unwrap();
-        assert!(
-            sources.iter().all(|source| source.filter_is_built()),
-            "a merge reads existing rows, so it must build a filter per merged segment"
-        );
-        assert!(
-            matches!(
-                sources[0].old_data_filter().await.unwrap(),
-                Some(OldIndexDataFilter::RowIds(_))
-            ),
-            "a stable-row-id segment must filter on exact row-id membership"
-        );
     }
 
     #[test]
@@ -6526,69 +6274,36 @@ mod tests {
     }
 
     // Verifies LANCE_INCLUDE_VECTOR_CENTROIDS env var is honored by
-    // maybe_centroids_for_stats. The env var is process-global, so this test
-    // is serialized against any other test that touches the same key.
-    #[test]
-    #[serial_test::serial(LANCE_INCLUDE_VECTOR_CENTROIDS)]
-    fn test_maybe_centroids_for_stats_env_var() {
+    // maybe_centroids_for_stats: unset or truthy values include the centroids
+    // (unset also logs a one-time warning), and falsy values omit them.
+    #[rstest]
+    #[case::unset(None, true)]
+    #[case::one(Some("1"), true)]
+    #[case::true_lowercase(Some("true"), true)]
+    #[case::true_uppercase(Some("TRUE"), true)]
+    #[case::on(Some("on"), true)]
+    #[case::yes(Some("yes"), true)]
+    #[case::y(Some("y"), true)]
+    #[case::zero(Some("0"), false)]
+    #[case::false_lowercase(Some("false"), false)]
+    #[case::false_uppercase(Some("FALSE"), false)]
+    #[case::no(Some("no"), false)]
+    #[case::off(Some("off"), false)]
+    fn test_maybe_centroids_for_stats_env_var(#[case] value: Option<&str>, #[case] included: bool) {
+        if rerun_in_child_process(&[(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV, value)]) {
+            return;
+        }
         let centroids = Float32Array::from(vec![1.0_f32, 2.0, 3.0, 4.0]);
         let centroids = FixedSizeListArray::try_new_from_values(centroids, 2).unwrap();
-        let expected = Some(vec![vec![1.0, 2.0], vec![3.0, 4.0]]);
-
-        // Save the original value so we can restore it afterwards.
-        let original = std::env::var(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV).ok();
-
-        // Unset → centroids included (with one-time warning).
-        unsafe {
-            std::env::remove_var(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV);
-        }
+        let expected = included.then(|| vec![vec![1.0, 2.0], vec![3.0, 4.0]]);
         assert_eq!(maybe_centroids_for_stats(&centroids).unwrap(), expected);
-
-        // Truthy values → centroids included.
-        for truthy in ["1", "true", "TRUE", "on", "yes", "y"] {
-            unsafe {
-                std::env::set_var(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV, truthy);
-            }
-            assert_eq!(
-                maybe_centroids_for_stats(&centroids).unwrap(),
-                expected,
-                "expected centroids to be included for {truthy:?}",
-            );
-        }
-
-        // Non-truthy values → centroids omitted.
-        for falsy in ["0", "false", "FALSE", "no", "off"] {
-            unsafe {
-                std::env::set_var(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV, falsy);
-            }
-            assert_eq!(
-                maybe_centroids_for_stats(&centroids).unwrap(),
-                None,
-                "expected centroids to be omitted for {falsy:?}",
-            );
-        }
-
-        // Restore original value.
-        unsafe {
-            match original {
-                Some(v) => std::env::set_var(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV, v),
-                None => std::env::remove_var(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV),
-            }
-        }
     }
 
-    // Verifies that when centroids are omitted via the env var, the
-    // serialized stats JSON does not contain the `centroids` field at all
-    // (instead of an explicit null), since downstream code distinguishes
-    // missing from null.
+    // Verifies that when centroids are omitted, the serialized stats JSON does
+    // not contain the `centroids` field at all (instead of an explicit null),
+    // since downstream code distinguishes missing from null.
     #[test]
-    #[serial_test::serial(LANCE_INCLUDE_VECTOR_CENTROIDS)]
     fn test_stats_centroids_omitted_when_disabled() {
-        let original = std::env::var(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV).ok();
-
-        unsafe {
-            std::env::set_var(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV, "false");
-        }
         let stats = IvfIndexStatistics {
             index_type: "IVF_PQ".to_string(),
             uuid: "uuid".to_string(),
@@ -6603,13 +6318,6 @@ mod tests {
         };
         let json = serde_json::to_value(&stats).unwrap();
         assert!(json.get("centroids").is_none());
-
-        unsafe {
-            match original {
-                Some(v) => std::env::set_var(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV, v),
-                None => std::env::remove_var(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV),
-            }
-        }
     }
 
     /// This goal of this function is to generate data that behaves in a very deterministic way so that
@@ -6797,6 +6505,7 @@ mod tests {
                     query_parallelism: lance_index::vector::DEFAULT_QUERY_PARALLELISM,
                     dist_q_c: 0.0,
                     approx_mode: Default::default(),
+                    segment_ef: Default::default(),
                     rq_graph_scoring: Default::default(),
                 };
                 let (partitions, _) = index.find_partitions(&query).unwrap();
@@ -7124,7 +6833,7 @@ mod tests {
             fields: vec![field.id],
             covering_fields: vec![],
             name: INDEX_NAME.to_string(),
-            fragment_bitmap: Some(dataset.fragment_bitmap.as_ref().clone()),
+            fragment_bitmap: Some(dataset.table_state.fragment_bitmap.as_ref().clone()),
             index_details: Some(Arc::new(vector_index_details_default())),
             index_version: VECTOR_INDEX_VERSION as i32,
             created_at: Some(chrono::Utc::now()),
@@ -7132,6 +6841,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
 
         // We need to commit this index to the dataset so that it can be found
@@ -7174,6 +6885,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
 
         let prefilter = Arc::new(DatasetPreFilter::new(dataset.clone(), &[index_meta], None));
@@ -7228,7 +6941,7 @@ mod tests {
             fields: vec![field.id],
             covering_fields: vec![],
             name: format!("{}_remapped", INDEX_NAME),
-            fragment_bitmap: Some(dataset_mut.fragment_bitmap.as_ref().clone()),
+            fragment_bitmap: Some(dataset_mut.table_state.fragment_bitmap.as_ref().clone()),
             index_details: Some(Arc::new(vector_index_details_default())),
             index_version: VECTOR_INDEX_VERSION as i32,
             created_at: Some(chrono::Utc::now()),
@@ -7236,6 +6949,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
 
         // We need to commit this new index to the dataset so it can be found
@@ -7687,6 +7402,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn train_ivf_from_sample_defaults_to_lloyd_and_rejects_emeans_for_dot() {
+        let sample = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![1.0, 2.0, 3.0, 4.0]),
+            2,
+        )
+        .unwrap();
+        let lloyd = IvfBuildParams::new(1);
+        train_ivf_model_from_sample(sample.clone(), MetricType::Dot, &lloyd, noop_progress())
+            .await
+            .unwrap();
+        let params = IvfBuildParams {
+            kmeans_algorithm: KMeansAlgorithm::EMeans(Default::default()),
+            ..lloyd
+        };
+        let error = train_ivf_model_from_sample(sample, MetricType::Dot, &params, noop_progress())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("e-means supports only the l2 and cosine metrics, got dot"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
     async fn train_ivf_from_sample_retrains_initial_centroids() {
         let sample = FixedSizeListArray::try_new_from_values(
             Float32Array::from(vec![3.0, 4.0, 5.0, 6.0]),
@@ -7715,6 +7457,61 @@ mod tests {
                 .values()
                 .as_ref(),
             &[4.0, 5.0]
+        );
+    }
+
+    #[rstest]
+    #[case::lloyd(KMeansAlgorithm::Lloyd)]
+    #[case::emeans(KMeansAlgorithm::EMeans(Default::default()))]
+    #[tokio::test]
+    async fn train_ivf_from_sample_retrains_many_initial_centroids(
+        #[case] kmeans_algorithm: KMeansAlgorithm,
+    ) {
+        // Above 256 partitions, training without seeds would build a hierarchy;
+        // supplied seeds must still get exactly one Lloyd update.
+        const NUM_PARTITIONS: usize = 257;
+        let seeds = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(
+                (0..NUM_PARTITIONS)
+                    .flat_map(|i| [10.0 * i as f32, 0.0])
+                    .collect::<Vec<_>>(),
+            ),
+            2,
+        )
+        .unwrap();
+        let sample = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(
+                (0..NUM_PARTITIONS)
+                    .flat_map(|i| {
+                        let x = 10.0 * i as f32;
+                        [x - 1.0, 2.0, x + 3.0, 2.0]
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            2,
+        )
+        .unwrap();
+        let mut params =
+            IvfBuildParams::try_with_centroids(NUM_PARTITIONS, Arc::new(seeds)).unwrap();
+        params.retrain = true;
+        params.max_iters = 1;
+        params.kmeans_algorithm = kmeans_algorithm;
+        let model = train_ivf_model_from_sample(sample, MetricType::L2, &params, noop_progress())
+            .await
+            .unwrap();
+        let expected = (0..NUM_PARTITIONS)
+            .flat_map(|i| [10.0 * i as f32 + 1.0, 2.0])
+            .collect::<Vec<_>>();
+        assert_eq!(
+            model
+                .centroids
+                .as_ref()
+                .unwrap()
+                .values()
+                .as_primitive::<Float32Type>()
+                .values()
+                .as_ref(),
+            expected.as_slice()
         );
     }
 
@@ -7821,6 +7618,7 @@ mod tests {
         assert_eq!(2, ivf_model.centroids.as_ref().unwrap().len());
         assert_eq!(32, ivf_model.centroids.as_ref().unwrap().value_length());
         assert_eq!(2, ivf_model.num_partitions());
+        assert!(ivf_model.loss().is_some_and(|loss| loss > 0.0));
 
         // All centroids values should be in the range [1000, 1100]
         ivf_model
@@ -7833,6 +7631,22 @@ mod tests {
             .for_each(|v| {
                 assert!((1000.0..1100.0).contains(v));
             });
+
+        // An index build skips the sample loss its shuffle replaces.
+        let without_loss = build_ivf_model_with_options(
+            &dataset,
+            "vector",
+            DIM,
+            MetricType::L2,
+            &ivf_params,
+            None,
+            lance_index::progress::noop_progress(),
+            IvfTraining::IndexBuild(F32L2Kernel::Standard),
+        )
+        .await
+        .unwrap();
+        assert_eq!(2, without_loss.num_partitions());
+        assert!(without_loss.loss().is_none());
     }
 
     #[tokio::test]
@@ -8002,6 +7816,7 @@ mod tests {
                     &params,
                     None,
                     progress,
+                    F32L2Kernel::Standard,
                 )
                 .await
             }
@@ -8227,7 +8042,7 @@ mod tests {
             progress_calls: AtomicU64,
         }
 
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl IndexBuildProgress for CountingProgress {
             async fn stage_start(&self, _: &str, _: Option<u64>, _: &str) -> Result<()> {
                 Ok(())
@@ -9001,13 +8816,13 @@ mod tests {
     #[test]
     fn test_streaming_metric_policy_maps_cosine_and_sizes_local_coresets() {
         assert_eq!(
-            streaming_kmeans_metric_policy(DistanceType::Cosine)
+            streaming_kmeans_metric_policy(DistanceType::Cosine, F32L2Kernel::Standard)
                 .unwrap()
                 .metric_type(),
             DistanceType::L2
         );
         assert_eq!(
-            streaming_kmeans_metric_policy(DistanceType::Hamming)
+            streaming_kmeans_metric_policy(DistanceType::Hamming, F32L2Kernel::Standard)
                 .unwrap()
                 .metric_type(),
             DistanceType::Hamming
@@ -9163,6 +8978,7 @@ mod tests {
                 None,
                 data,
                 KMeansStepOptions {
+                    f32_l2: F32L2Kernel::Standard,
                     dimension: 1,
                     metric_type: DistanceType::Dot,
                     num_partitions: 2,
@@ -9809,7 +9625,7 @@ mod tests {
         let ranges = FixedIvfTrainingRanges::new(vec![0..2]);
         let fixed = refine_streaming_kmeans_with_sampler::<Float64Type>(
             &sampler,
-            MetricType::L2,
+            &L2_METRIC_POLICY,
             2,
             &ranges,
             &initial,
@@ -9826,7 +9642,7 @@ mod tests {
         let resampled = refine_streaming_kmeans_with_resampling::<Float64Type>(
             &dataset,
             "vector",
-            MetricType::L2,
+            &L2_METRIC_POLICY,
             2,
             2,
             1,
@@ -10166,8 +9982,11 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::unit_scale(1.0)]
+    #[case::large_values(1000.0)]
     #[tokio::test]
-    async fn test_create_ivf_flat_f16() {
+    async fn test_create_ivf_flat_f16(#[case] magnitude: f32) {
         let test_dir = TempStrDir::default();
         let test_uri = test_dir.as_str();
 
@@ -10181,32 +10000,82 @@ mod tests {
             true,
         )]));
 
-        let arr = generate_random_array_with_seed::<Float16Type>(1000 * DIM, [22; 32]);
+        let arr = generate_random_array_with_seed::<Float16Type>(1024 * DIM, [22; 32]);
+        let arr = Float16Array::from_iter_values(
+            arr.values()
+                .iter()
+                .map(|v| f16::from_f32(v.to_f32() * magnitude)),
+        );
         let fsl = FixedSizeListArray::try_new_from_values(arr, DIM as i32).unwrap();
         let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(fsl)]).unwrap();
         let batches = RecordBatchIterator::new(vec![batch].into_iter().map(Ok), schema.clone());
-        let mut dataset = Dataset::write(batches, test_uri, None).await.unwrap();
+        let mut dataset = Dataset::write(
+            batches,
+            test_uri,
+            Some(WriteParams {
+                max_rows_per_file: 512,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.get_fragments().len(), 2);
 
-        let params = VectorIndexParams::ivf_flat(2, MetricType::L2);
+        let mut ivf_params = IvfBuildParams::new(2);
+        ivf_params.max_iters = 2;
+        let params = VectorIndexParams::with_ivf_flat_params(MetricType::L2, ivf_params);
         dataset
             .create_index(&["vector"], IndexType::Vector, None, &params, false)
             .await
             .unwrap();
 
-        let query = Float16Array::from_iter_values(repeat_n(f16::from_f32(0.5), DIM));
-        let results = dataset
-            .scan()
-            .nearest("vector", &query, 5)
-            .unwrap()
-            .try_into_stream()
-            .await
-            .unwrap()
-            .try_collect::<Vec<_>>()
+        let indices = dataset.load_indices().await.unwrap();
+        let index = dataset
+            .open_vector_index("vector", &indices[0].uuid, &NoOpMetricsCollector)
             .await
             .unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].num_rows(), 5);
-        let schema = results[0].schema();
+        let centroids = index.ivf_model().centroids.as_ref().unwrap();
+        assert!(
+            centroids
+                .values()
+                .as_primitive::<Float16Type>()
+                .values()
+                .iter()
+                .all(|v| v.is_finite() && v.to_f32() > 0.0 && v.to_f32() <= magnitude)
+        );
+
+        let query = Float16Array::from_iter_values(repeat_n(f16::from_f32(0.5 * magnitude), DIM));
+        let results = dataset
+            .scan()
+            .with_row_id()
+            .nearest("vector", &query, 5)
+            .unwrap()
+            .minimum_nprobes(2)
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(results.num_rows(), 5);
+        assert!(
+            results["_distance"]
+                .as_primitive::<Float32Type>()
+                .values()
+                .iter()
+                .all(|v| v.is_finite())
+        );
+        let ground_truth = dataset
+            .scan()
+            .with_row_id()
+            .nearest("vector", &query, 5)
+            .unwrap()
+            .use_index(false)
+            .try_into_batch()
+            .await
+            .unwrap();
+        let ids = results[ROW_ID].as_primitive::<UInt64Type>().values();
+        let expected_ids = ground_truth[ROW_ID].as_primitive::<UInt64Type>().values();
+        let recall = ids.iter().filter(|id| expected_ids.contains(id)).count() as f32 / 5.0;
+        assert!(recall >= 0.5, "recall: {recall}");
+        let schema = results.schema();
         let field = schema.field(0);
         let DataType::FixedSizeList(item, _) = field.data_type() else {
             panic!("vector column should remain fixed size list");
@@ -10332,8 +10201,9 @@ mod tests {
         dists
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn test_create_ivf_hnsw_pq() {
+    async fn test_create_ivf_hnsw_pq(#[values(false, true)] deprecated_builder: bool) {
         let test_dir = TempStrDir::default();
         let test_uri = test_dir.as_str();
 
@@ -10403,10 +10273,52 @@ mod tests {
             pq_params,
         );
 
-        dataset
-            .create_index(&["vector"], IndexType::Vector, None, &params, false)
+        if deprecated_builder {
+            let [
+                StageParams::Ivf(ivf),
+                StageParams::Hnsw(hnsw),
+                StageParams::PQ(pq),
+            ] = params.stages.as_slice()
+            else {
+                unreachable!("IVF_HNSW_PQ params have three stages")
+            };
+            let uuid = Uuid::new_v4();
+            #[allow(deprecated)]
+            build_ivf_hnsw_pq_index(
+                &dataset,
+                "vector",
+                "vector_idx",
+                uuid,
+                MetricType::L2,
+                ivf,
+                hnsw,
+                pq,
+            )
             .await
             .unwrap();
+            let segment = IndexSegment::new(
+                uuid,
+                dataset.table_state.fragment_bitmap.as_ref().clone(),
+                [dataset.schema().field("vector").unwrap().id],
+                Arc::new(vector_index_details(&params, None)),
+                crate::index::vector::vector_index_version_for(
+                    &dataset,
+                    params.index_type(),
+                    &params,
+                ) as i32,
+                dataset.version().version,
+                [],
+            );
+            dataset
+                .commit_existing_index_segments("vector_idx", "vector", vec![segment])
+                .await
+                .unwrap();
+        } else {
+            dataset
+                .create_index(&["vector"], IndexType::Vector, None, &params, false)
+                .await
+                .unwrap();
+        }
 
         let query = vector_array.value(0);
         let query = query.as_primitive::<Float32Type>();
@@ -10641,7 +10553,7 @@ mod tests {
             calls: Arc<Mutex<Vec<(String, u64)>>>,
         }
 
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl IndexBuildProgress for RecordingProgress {
             async fn stage_start(&self, _: &str, _: Option<u64>, _: &str) -> Result<()> {
                 Ok(())
@@ -10741,11 +10653,19 @@ mod tests {
             .unwrap();
 
         // Reset IO stats after index creation
-        dataset.object_store.as_ref().io_stats_incremental();
+        dataset
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_incremental();
 
         // Prewarm should perform IO to load all partitions into cache
         dataset.prewarm_index("my_idx").await.unwrap();
-        let stats = dataset.object_store.as_ref().io_stats_incremental();
+        let stats = dataset
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_incremental();
         assert!(
             stats.read_iops > 0,
             "prewarm should have read from disk, but read_iops was 0"
@@ -10762,7 +10682,11 @@ mod tests {
             .try_into_batch()
             .await
             .unwrap();
-        let stats = dataset.object_store.as_ref().io_stats_incremental();
+        let stats = dataset
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_incremental();
         assert_io_eq!(
             stats,
             read_iops,
@@ -10772,7 +10696,11 @@ mod tests {
 
         // Second prewarm should not need IO (already cached)
         dataset.prewarm_index("my_idx").await.unwrap();
-        let stats = dataset.object_store.as_ref().io_stats_incremental();
+        let stats = dataset
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_incremental();
         assert_io_eq!(stats, read_iops, 0, "second prewarm should not perform IO");
     }
 
@@ -10894,11 +10822,19 @@ mod tests {
             .clone();
 
         // Reset IO stats after migration and sampling.
-        dataset.object_store.as_ref().io_stats_incremental();
+        dataset
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_incremental();
 
         // Prewarm should perform IO to load all index deltas into cache.
         dataset.prewarm_index("vector_idx").await.unwrap();
-        let stats = dataset.object_store.as_ref().io_stats_incremental();
+        let stats = dataset
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_incremental();
         assert!(
             stats.read_iops > 0,
             "prewarm should have read from disk, but read_iops was 0"
@@ -10914,7 +10850,11 @@ mod tests {
             .try_into_batch()
             .await
             .unwrap();
-        let stats = dataset.object_store.as_ref().io_stats_incremental();
+        let stats = dataset
+            .table_state
+            .object_store
+            .as_ref()
+            .io_stats_incremental();
         assert_io_eq!(
             stats,
             read_iops,
@@ -10924,131 +10864,11 @@ mod tests {
 
         // Second prewarm should not need IO (already cached).
         dataset.prewarm_index("vector_idx").await.unwrap();
-        let stats = dataset.object_store.as_ref().io_stats_incremental();
-        assert_io_eq!(stats, read_iops, 0, "second prewarm should not perform IO");
-    }
-
-    #[tokio::test]
-    async fn test_optimize_ivf_flat_binary_vectors() {
-        let test_dir = TempStrDir::default();
-        let test_uri = test_dir.as_str();
-
-        const BIN_DIM: usize = 16;
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "bin_vector",
-            DataType::FixedSizeList(
-                Arc::new(Field::new("item", DataType::UInt8, true)),
-                BIN_DIM as i32,
-            ),
-            true,
-        )]));
-
-        let arr = arrow_array::UInt8Array::from_iter_values((0..1000 * BIN_DIM).map(|i| i as u8));
-        let fsl = FixedSizeListArray::try_new_from_values(arr, BIN_DIM as i32).unwrap();
-        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(fsl)]).unwrap();
-        let batches = RecordBatchIterator::new(vec![batch].into_iter().map(Ok), schema.clone());
-        let mut dataset = Dataset::write(batches, test_uri, None).await.unwrap();
-
-        let params = VectorIndexParams::ivf_flat(2, MetricType::Hamming);
-        dataset
-            .create_index(&["bin_vector"], IndexType::Vector, None, &params, false)
-            .await
-            .unwrap();
-
-        // Append more data so optimize_indices has unindexed fragments to merge
-        let arr2 =
-            arrow_array::UInt8Array::from_iter_values((0..500 * BIN_DIM).map(|i| (i + 7) as u8));
-        let fsl2 = FixedSizeListArray::try_new_from_values(arr2, BIN_DIM as i32).unwrap();
-        let batch2 = RecordBatch::try_new(schema.clone(), vec![Arc::new(fsl2)]).unwrap();
-        let mut dataset = InsertBuilder::new(Arc::new(dataset))
-            .with_params(&WriteParams {
-                mode: WriteMode::Append,
-                ..Default::default()
-            })
-            .execute(vec![batch2])
-            .await
-            .unwrap();
-
-        // This used to panic with "unsupported index type: FLAT, FLATBIN"
-        dataset.optimize_indices(&Default::default()).await.unwrap();
-
-        let indices = dataset.load_indices().await.unwrap();
-        assert!(!indices.is_empty(), "should have at least one index");
-    }
-
-    #[tokio::test]
-    async fn test_optimize_ivf_hnsw_records_actual_file_sizes() {
-        // Regression test: `optimize_ivf_hnsw_indices` must record the on-disk
-        // file sizes, which are only known after `finish()` writes the footer.
-        const DIM: usize = 16;
-        let data = gen_batch()
-            .col(
-                "vec",
-                array::rand_vec::<Float32Type>(Dimension::from(DIM as u32)),
-            )
-            .into_batch_rows(RowCount::from(1_000))
-            .unwrap();
-        let schema = data.schema();
-
-        let mut dataset = InsertBuilder::new("memory://")
-            .execute(vec![data])
-            .await
-            .unwrap();
-
-        // Legacy file version keeps the index on the v1 path that goes through
-        // `optimize_ivf_hnsw_indices`.
-        let mut params = VectorIndexParams::with_ivf_hnsw_sq_params(
-            MetricType::L2,
-            IvfBuildParams::new(2),
-            HnswBuildParams::default().num_edges(50),
-            SQBuildParams::default(),
-        );
-        params.version(IndexFileVersion::Legacy);
-        dataset
-            .create_index(&["vec"], IndexType::Vector, None, &params, false)
-            .await
-            .unwrap();
-
-        // Append unindexed data so `optimize_indices` has something to merge.
-        let more = gen_batch()
-            .col(
-                "vec",
-                array::rand_vec::<Float32Type>(Dimension::from(DIM as u32)),
-            )
-            .into_batch_rows(RowCount::from(500))
-            .unwrap();
-        let more = RecordBatch::try_new(schema.clone(), more.columns().to_vec()).unwrap();
-        let mut dataset = InsertBuilder::new(Arc::new(dataset))
-            .with_params(&WriteParams {
-                mode: WriteMode::Append,
-                ..Default::default()
-            })
-            .execute(vec![more])
-            .await
-            .unwrap();
-
-        dataset.optimize_indices(&Default::default()).await.unwrap();
-
-        let indices = dataset.load_indices().await.unwrap();
-        let index = indices.first().expect("should have an index");
-        let files = index
-            .files
+        let stats = dataset
+            .table_state
+            .object_store
             .as_ref()
-            .expect("optimized index should record file sizes");
-        assert!(!files.is_empty(), "index should record at least one file");
-
-        let indices_dir = dataset.indices_dir().join(index.uuid.to_string());
-        for file in files {
-            let actual = dataset
-                .object_store
-                .size(&indices_dir.clone().join(file.path.as_str()))
-                .await
-                .unwrap();
-            assert_eq!(
-                file.size_bytes, actual,
-                "recorded size for {} must match the on-disk size",
-                file.path
-            );
-        }
+            .io_stats_incremental();
+        assert_io_eq!(stats, read_iops, 0, "second prewarm should not perform IO");
     }
 }

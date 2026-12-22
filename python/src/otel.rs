@@ -46,6 +46,7 @@ use pyo3::prelude::*;
 const DEFAULT_BOUNDS: &[f64] = &[
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
 ];
+const MANIFEST_COMMIT_RETRIES: &str = "lance_manifest_commit_retries";
 
 /// The kind of a metric, mirroring the three `metrics` instrument types.
 #[derive(Clone, Copy)]
@@ -264,6 +265,12 @@ fn register_bounds() {
     for (name, values) in lance_core::memory::histogram_bounds() {
         bounds.insert((*name).to_string(), Arc::from(*values));
     }
+    bounds.insert(
+        MANIFEST_COMMIT_RETRIES.to_string(),
+        Arc::from([
+            0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 16.0, 32.0, 64.0,
+        ]),
+    );
 }
 
 /// Describe every metric-emitting subsystem so the catalog is populated. Must
@@ -274,6 +281,11 @@ fn describe_all() {
     lance_core::cache::describe_metrics();
     lance_core::memory::describe_metrics();
     lance_io::spill::describe_metrics();
+    metrics::describe_histogram!(
+        MANIFEST_COMMIT_RETRIES,
+        Unit::Count,
+        "Manifest submissions after the first for each completed attached commit, by outcome"
+    );
 }
 
 enum MetricValue {
@@ -422,15 +434,21 @@ pub fn lance_metrics_catalog() -> Vec<PyMetricDescription> {
 
 /// A point-in-time snapshot of every recorded metric. Empty until the recorder
 /// is installed. The read is lock-free but walks every series and allocates, so
-/// it runs with the GIL released.
+/// it runs with the GIL released. `refresh_heap` controls whether the allocator
+/// statistics are refreshed or only previously recorded points are collected.
 #[pyfunction]
-pub fn snapshot_lance_metrics(py: Python<'_>) -> Vec<PyMetricPoint> {
+#[pyo3(signature = (refresh_heap = true))]
+pub fn snapshot_lance_metrics(py: Python<'_>, refresh_heap: bool) -> Vec<PyMetricPoint> {
     let Some(registry) = REGISTRY.get() else {
         return Vec::new();
     };
     let points = py.detach(|| {
         lance_core::cache::refresh_metrics();
-        lance_core::memory::refresh_metrics();
+        if refresh_heap {
+            lance_core::memory::refresh_metrics_with_heap(lance_core::memory::read_glibc_heap);
+        } else {
+            lance_core::memory::refresh_metrics();
+        }
         collect_points(registry)
     });
     points.into_iter().map(PyMetricPoint::from).collect()
@@ -761,6 +779,8 @@ mod tests {
             memory::METRIC_RSS_PEAK,
             memory::METRIC_CGROUP,
             memory::METRIC_CGROUP_LIMIT,
+            memory::METRIC_HEAP_IN_USE,
+            memory::METRIC_HEAP_FREE,
         ] {
             assert!(matches!(kind(gauge), MetricKind::Gauge), "{gauge}");
         }

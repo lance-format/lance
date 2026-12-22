@@ -7,7 +7,7 @@ use super::index::FlatMetadata;
 use crate::frag_reuse::{FragReuseIndex, FragReuseIndexHandle};
 use crate::scalar::RowIdRemapper;
 use crate::vector::quantizer::QuantizerStorage;
-use crate::vector::storage::{DistCalculator, VectorStore};
+use crate::vector::storage::{DistCalculator, VectorStore, visit_selected_vectors};
 use crate::vector::utils::do_prefetch;
 use arrow::array::AsArray;
 use arrow::compute::concat_batches;
@@ -21,7 +21,8 @@ use arrow_schema::{DataType, SchemaRef};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, ROW_ID, Result};
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
-use lance_linalg::distance::hamming::hamming;
+use lance_linalg::distance::hamming::{hamming, hamming_distance_batch_into};
+use lance_linalg::distance::l2::F32L2Kernel;
 use lance_linalg::distance::{Cosine, DistanceType, Dot, L2, Normalize, norm_l2_fsl};
 
 pub const FLAT_COLUMN: &str = "flat";
@@ -46,6 +47,8 @@ pub struct FlatFloatStorage {
     batch: RecordBatch,
     distance_type: DistanceType,
 
+    f32_l2: F32L2Kernel,
+
     // helper fields
     pub(super) row_ids: Arc<UInt64Array>,
     vectors: Arc<FixedSizeListArray>,
@@ -63,7 +66,7 @@ impl DeepSizeOf for FlatFloatStorage {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl QuantizerStorage for FlatFloatStorage {
     type Metadata = FlatMetadata;
 
@@ -109,6 +112,7 @@ impl QuantizerStorage for FlatFloatStorage {
             metadata: metadata.clone(),
             batch,
             distance_type,
+            f32_l2: F32L2Kernel::Standard,
             row_ids,
             vectors,
             norms,
@@ -149,6 +153,7 @@ impl FlatFloatStorage {
             },
             batch,
             distance_type,
+            f32_l2: F32L2Kernel::Standard,
             row_ids,
             vectors,
             norms,
@@ -162,6 +167,17 @@ impl FlatFloatStorage {
 
 impl VectorStore for FlatFloatStorage {
     type DistanceCalculator<'a> = FlatFloatDistanceCalc<'a>;
+
+    fn canonical_flat_vectors(&self) -> Option<&FixedSizeListArray> {
+        Some(self.vectors.as_ref())
+    }
+
+    fn with_f32_l2(mut self, kernel: F32L2Kernel) -> Self {
+        if self.distance_type == DistanceType::L2 {
+            self.f32_l2 = kernel;
+        }
+        self
+    }
 
     fn to_batches(&self) -> Result<impl Iterator<Item = RecordBatch>> {
         Ok([self.batch.clone()].into_iter())
@@ -214,14 +230,20 @@ impl VectorStore for FlatFloatStorage {
         self.row_ids.values().iter()
     }
 
+    fn row_ids_slice(&self) -> Option<&[u64]> {
+        Some(self.row_ids.values().as_ref())
+    }
+
     fn dist_calculator(&self, query: ArrayRef, _dist_q_c: f32) -> Self::DistanceCalculator<'_> {
         let norms = self.norms.as_ref().map(|n| n.values().as_ref());
         Self::DistanceCalculator::new(self.vectors.as_ref(), query, self.distance_type, norms)
+            .with_f32_l2(self.f32_l2)
     }
 
     fn dist_calculator_from_id(&self, id: u32) -> Self::DistanceCalculator<'_> {
         let norms = self.norms.as_ref().map(|n| n.values().as_ref());
         Self::DistanceCalculator::new_from_id(self.vectors.as_ref(), id, self.distance_type, norms)
+            .with_f32_l2(self.f32_l2)
     }
 }
 
@@ -243,7 +265,7 @@ impl DeepSizeOf for FlatBinStorage {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl QuantizerStorage for FlatBinStorage {
     type Metadata = FlatMetadata;
 
@@ -389,12 +411,36 @@ impl VectorStore for FlatBinStorage {
         self.row_ids.values().iter()
     }
 
+    fn row_ids_slice(&self) -> Option<&[u64]> {
+        Some(self.row_ids.values().as_ref())
+    }
+
     fn dist_calculator(&self, query: ArrayRef, _dist_q_c: f32) -> Self::DistanceCalculator<'_> {
         Self::DistanceCalculator::new_binary(self.vectors.as_ref(), query, self.distance_type)
     }
 
     fn dist_calculator_from_id(&self, id: u32) -> Self::DistanceCalculator<'_> {
         Self::DistanceCalculator::new_binary_from_id(self.vectors.as_ref(), id, self.distance_type)
+    }
+}
+
+type FlatBatchKernel<T> = fn(&[T], &[T], usize, &mut [f32]);
+
+fn flat_batch_kernel<T: L2 + Cosine + Dot>(metric: DistanceType) -> FlatBatchKernel<T> {
+    match metric {
+        DistanceType::L2 => T::l2_pair_batch_into,
+        DistanceType::Dot => |query, values, dim, out| {
+            T::dot_pair_batch_into(query, values, dim, out);
+            for distance in out {
+                *distance = 1.0 - *distance;
+            }
+        },
+        DistanceType::Cosine => |query, values, dim, out| {
+            for (distance, row) in out.iter_mut().zip(values.chunks_exact(dim)) {
+                *distance = T::cosine(query, row);
+            }
+        },
+        DistanceType::Hamming => unreachable!("Hamming uses a binary calculator"),
     }
 }
 
@@ -406,6 +452,7 @@ pub struct FlatDistanceCal<'a, T: ArrowPrimitiveType> {
     vector_norms: Option<&'a [f32]>,
     #[allow(clippy::type_complexity)]
     distance_fn: fn(&[T::Native], &[T::Native]) -> f32,
+    batch_kernel: FlatBatchKernel<T::Native>,
 }
 
 impl<'a, T> FlatDistanceCal<'a, T>
@@ -438,6 +485,7 @@ where
             query_norm,
             vector_norms,
             distance_fn: distance_type.func(),
+            batch_kernel: flat_batch_kernel(distance_type),
         }
     }
 
@@ -470,6 +518,7 @@ where
             query_norm,
             vector_norms,
             distance_fn: distance_type.func(),
+            batch_kernel: flat_batch_kernel(distance_type),
         }
     }
 }
@@ -491,6 +540,7 @@ impl<'a> FlatDistanceCal<'a, UInt8Type> {
             query_norm: None,
             vector_norms: None,
             distance_fn: hamming,
+            batch_kernel: hamming_distance_batch_into,
         }
     }
 
@@ -510,6 +560,7 @@ impl<'a> FlatDistanceCal<'a, UInt8Type> {
             query_norm: None,
             vector_norms: None,
             distance_fn: hamming,
+            batch_kernel: hamming_distance_batch_into,
         }
     }
 }
@@ -537,6 +588,37 @@ where
         }
     }
 
+    fn try_visit_selected_distances(
+        &self,
+        offsets: &[u32],
+        _scratch: &mut Vec<f32>,
+        mut visit: impl FnMut(u32, f32),
+    ) -> bool {
+        if let (Some(query_norm), Some(norms)) = (self.query_norm, self.vector_norms) {
+            for &id in offsets {
+                visit(
+                    id,
+                    T::Native::cosine_with_norms(
+                        &self.query,
+                        query_norm,
+                        norms[id as usize],
+                        self.get_vector(id),
+                    ),
+                );
+            }
+            return true;
+        }
+        visit_selected_vectors(
+            self.vectors,
+            self.dimension,
+            0,
+            offsets,
+            |values, scores| (self.batch_kernel)(&self.query, values, self.dimension, scores),
+            visit,
+        );
+        true
+    }
+
     fn distance_all(&self, _k_hint: usize) -> Vec<f32> {
         let query = self.query.as_ref();
         match (self.query_norm, self.vector_norms) {
@@ -554,18 +636,18 @@ where
                     })
                     .collect()
             }
-            _ => self
-                .vectors
-                .chunks_exact(self.dimension)
-                .map(|vector| (self.distance_fn)(query, vector))
-                .collect(),
+            _ => {
+                let mut scores = vec![0.0; self.vectors.len() / self.dimension];
+                (self.batch_kernel)(query, self.vectors, self.dimension, &mut scores);
+                scores
+            }
         }
     }
 
     #[inline]
     fn prefetch(&self, id: u32) {
         let vector = self.get_vector(id);
-        do_prefetch(vector.as_ptr_range())
+        do_prefetch(vector)
     }
 }
 
@@ -576,6 +658,16 @@ pub enum FlatFloatDistanceCalc<'a> {
 }
 
 impl<'a> FlatFloatDistanceCalc<'a> {
+    fn with_f32_l2(mut self, kernel: F32L2Kernel) -> Self {
+        if kernel == F32L2Kernel::FourAccumulators
+            && let Self::Float32(calc) = &mut self
+        {
+            calc.distance_fn = kernel.pair();
+            calc.batch_kernel = kernel.pair_batch();
+        }
+        self
+    }
+
     fn new(
         vectors: &'a FixedSizeListArray,
         query: ArrayRef,
@@ -652,6 +744,19 @@ impl DistCalculator for FlatFloatDistanceCalc<'_> {
         }
     }
 
+    fn try_visit_selected_distances(
+        &self,
+        offsets: &[u32],
+        scratch: &mut Vec<f32>,
+        visit: impl FnMut(u32, f32),
+    ) -> bool {
+        match self {
+            Self::Float16(calc) => calc.try_visit_selected_distances(offsets, scratch, visit),
+            Self::Float32(calc) => calc.try_visit_selected_distances(offsets, scratch, visit),
+            Self::Float64(calc) => calc.try_visit_selected_distances(offsets, scratch, visit),
+        }
+    }
+
     fn prefetch(&self, id: u32) {
         match self {
             Self::Float16(calc) => calc.prefetch(id),
@@ -669,6 +774,64 @@ mod tests {
     use half::f16;
     use lance_arrow::FixedSizeListArrayExt;
     use rstest::rstest;
+
+    #[test]
+    fn hnsw_build_store_keeps_search_reduction_separate() {
+        let x = [0.0; 128];
+        let mut y = [1.0; 128];
+        y[0] = 4096.0;
+        let values = Float32Array::from_iter_values(x.into_iter().chain(y));
+        let vectors = FixedSizeListArray::try_new_from_values(values, 128).unwrap();
+        let search = FlatFloatStorage::new(vectors, DistanceType::L2);
+        let build = search.clone().with_f32_l2(F32L2Kernel::FourAccumulators);
+        let batch = build.to_batches().unwrap().next().unwrap();
+        let loaded =
+            FlatFloatStorage::try_from_batch(batch, build.metadata(), DistanceType::L2, None)
+                .unwrap();
+        for (store, kernel) in [
+            (&build, F32L2Kernel::FourAccumulators),
+            (&search, F32L2Kernel::Standard),
+            (&loaded, F32L2Kernel::Standard),
+        ] {
+            let expected = kernel.pair()(&x, &y).to_bits();
+            let calc = store.dist_calculator_from_id(0);
+            assert_eq!(calc.distance(1).to_bits(), expected);
+            let query = store.dist_calculator(Arc::new(Float32Array::from(x.to_vec())), 0.0);
+            let mut scores = Vec::new();
+            assert!(
+                query.try_visit_selected_distances(&[1, 0, 1], &mut Vec::new(), |_, score| scores
+                    .push(score.to_bits()))
+            );
+            assert_eq!(scores, [expected, 0, expected]);
+        }
+    }
+
+    #[rstest]
+    fn selected_distances_match_pairs(
+        #[values(DistanceType::L2, DistanceType::Dot, DistanceType::Cosine)] metric: DistanceType,
+    ) {
+        const DIM: usize = 19;
+        let values =
+            Float32Array::from_iter_values((0..300 * DIM).map(|i| (i as f32 * 0.73).cos()));
+        let vectors = FixedSizeListArray::try_new_from_values(values, DIM as i32).unwrap();
+        let storage = FlatFloatStorage::new(vectors, metric);
+        let query = Arc::new(Float32Array::from_iter_values(
+            (0..DIM).map(|i| (i as f32 * 0.37).sin()),
+        ));
+        let calc = storage.dist_calculator(query, 0.0);
+        let mut ids: Vec<_> = (0..160).filter(|id| id % 9 != 0).collect();
+        ids.extend((160..300).rev().step_by(3));
+        let expected: Vec<_> = ids
+            .iter()
+            .map(|&id| (id, calc.distance(id).to_bits()))
+            .collect();
+        let mut actual = Vec::new();
+        assert!(
+            calc.try_visit_selected_distances(&ids, &mut Vec::new(), |id, distance| actual
+                .push((id, distance.to_bits())))
+        );
+        assert_eq!(actual, expected);
+    }
 
     fn make_f16_storage() -> FlatFloatStorage {
         let values = Float16Array::from(vec![

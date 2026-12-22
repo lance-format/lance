@@ -347,3 +347,46 @@ fn test_flat_search_finds_list_row_with_match_at_non_last_position(
         "expected exactly row 100, got {addrs:?}"
     );
 }
+
+/// A sibling partition's floor must not prune a tie that the cross-partition
+/// merge would have ranked ahead on partition ordinal.
+///
+/// Partitions publish into one shared floor and are scored in load-completion
+/// order, which `buffer_unordered` makes a race. If that floor pruned equal
+/// scores, whichever partition finished first would keep its hit and the other
+/// would never produce a candidate for the merge to rank -- so the winner would
+/// follow completion order rather than the tie key, on the same data.
+#[test]
+fn shared_floor_keeps_a_tie_whatever_order_partitions_finish_in() {
+    let survivors = |order: [u32; 2]| {
+        let floor = Arc::new(AtomicU32::new(f32::NEG_INFINITY.to_bits()));
+        let params = FtsSearchParams::default().with_limit(Some(1));
+        let mut retained = Vec::new();
+        for ordinal in order {
+            let mut docs = DocSet::default();
+            docs.append(0, 1);
+            let posting = PostingIterator::with_query_weight(
+                "term".to_owned(),
+                0,
+                0,
+                1.0,
+                generate_impact_posting_list_with_freqs(vec![0], vec![1], vec![1]),
+                docs.len(),
+            );
+            let hits = Wand::new(Operator::Or, std::iter::once(posting), &docs, UnitScorer)
+                .with_shared_threshold(floor.clone())
+                .search(&params, &NoOpMetricsCollector)
+                .unwrap();
+            if !hits.is_empty() {
+                retained.push(ordinal);
+            }
+        }
+        retained
+    };
+    // The merge ranks a tie on the partition ordinal, so partition 0 must reach
+    // it whichever partition finished first. The loser need not survive -- the
+    // merge would drop it anyway -- but the winner must never be pruned.
+    // Before the sibling floor went inclusive, `[1, 0]` kept only partition 1.
+    assert_eq!(survivors([0, 1]).into_iter().min(), Some(0));
+    assert_eq!(survivors([1, 0]).into_iter().min(), Some(0));
+}

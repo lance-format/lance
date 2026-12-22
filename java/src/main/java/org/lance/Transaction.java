@@ -38,6 +38,9 @@ public class Transaction implements AutoCloseable {
   private final Operation operation;
   private final Optional<String> tag;
   private final Optional<Map<String, String>> transactionProperties;
+  // Commit metadata supplied and consumed by JNI for this transaction only.
+  private final byte[] affectedRows;
+  private final long insertedRowCount;
 
   /**
    * Constructor used by JNI when reading transactions from native code.
@@ -47,13 +50,17 @@ public class Transaction implements AutoCloseable {
    * @param operation the operation to perform
    * @param tag optional tag for the transaction
    * @param transactionProperties optional transaction properties
+   * @param affectedRows exclusively owned serialized row addresses, or null if unavailable
+   * @param insertedRowCount the writer's observed insert count, or -1 if unavailable
    */
   private Transaction(
       long readVersion,
       String uuid,
       Operation operation,
       String tag,
-      Map<String, String> transactionProperties) {
+      Map<String, String> transactionProperties,
+      byte[] affectedRows,
+      long insertedRowCount) {
     this.readVersion = readVersion;
     this.uuid = uuid;
     this.operation = operation;
@@ -62,6 +69,8 @@ public class Transaction implements AutoCloseable {
         transactionProperties == null || transactionProperties.isEmpty()
             ? Optional.empty()
             : Optional.of(transactionProperties);
+    this.affectedRows = affectedRows;
+    this.insertedRowCount = insertedRowCount;
   }
 
   /**
@@ -72,7 +81,7 @@ public class Transaction implements AutoCloseable {
    * @param operation the operation to perform
    */
   public Transaction(long readVersion, Operation operation) {
-    this(readVersion, UUID.randomUUID().toString(), operation, null, null);
+    this(readVersion, UUID.randomUUID().toString(), operation, null, null, null, -1);
   }
 
   public long readVersion() {
@@ -185,7 +194,7 @@ public class Transaction implements AutoCloseable {
 
     public Transaction build() {
       Preconditions.checkState(operation != null, "TransactionBuilder has no operations");
-      return new Transaction(readVersion, uuid, operation, tag, transactionProperties);
+      return new Transaction(readVersion, uuid, operation, tag, transactionProperties, null, -1);
     }
   }
 }

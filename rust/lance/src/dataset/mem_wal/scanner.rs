@@ -31,14 +31,17 @@
 //! let stream = scanner.try_into_stream().await?;
 //! ```
 
-use arrow_schema::Schema as ArrowSchema;
+use arrow_array::{Array, ArrayRef, FixedSizeListArray, cast::AsArray, types::Float32Type};
+use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use datafusion::common::ToDFSchema;
 use datafusion::prelude::{Expr, SessionContext};
+use lance_arrow::floats::{FloatType, coerce_float_vector};
 use lance_core::{Error, Result};
 
 mod block_list;
 mod builder;
 mod collector;
+mod count;
 mod data_source;
 pub mod exec;
 mod fts_search;
@@ -48,6 +51,9 @@ mod point_lookup;
 mod projection;
 pub(crate) mod sstable_cache;
 mod vector_search;
+
+#[cfg(test)]
+mod overlay_tests;
 
 pub use block_list::write_pk_sidecar;
 pub use builder::LsmScanner;
@@ -60,6 +66,7 @@ pub use point_lookup::LsmPointLookupPlanner;
 pub use projection::DISTANCE_COLUMN;
 pub use sstable_cache::{DatasetCache, SsTableCache, SsTableWarmer};
 pub use vector_search::LsmVectorSearchPlanner;
+pub(crate) use vector_search::eligible_fsl_mask;
 
 /// Parse a SQL filter expression against a MemWAL source schema.
 pub fn parse_filter_expr(schema: &ArrowSchema, filter_expr: &str) -> Result<Expr> {
@@ -80,4 +87,175 @@ pub(crate) fn validate_overfetch_factor(factor: f64) -> Result<f64> {
         )));
     }
     Ok(factor)
+}
+
+/// The search selected by a MemWAL scanner builder's state setters.
+pub(crate) enum SearchQuery<'a, V, F> {
+    Scan,
+    Vector(&'a V),
+    FullText(&'a F),
+}
+
+/// The vector and full-text queries configured on a MemWAL scanner builder.
+///
+/// The public setters are state setters: a caller may call either one first,
+/// and both may be present before planning. Keeping both slots together
+/// makes the deferred mutual-exclusion rule and its single dispatch point
+/// shared by the LSM and MemTable scanners.
+#[derive(Clone, Debug)]
+pub(crate) struct SearchState<V, F> {
+    vector: Option<V>,
+    full_text: Option<F>,
+}
+
+impl<V, F> Default for SearchState<V, F> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<V, F> SearchState<V, F> {
+    pub(crate) fn new() -> Self {
+        Self {
+            vector: None,
+            full_text: None,
+        }
+    }
+
+    pub(crate) fn set_vector(&mut self, query: V) {
+        self.vector = Some(query);
+    }
+
+    pub(crate) fn set_full_text(&mut self, query: F) {
+        self.full_text = Some(query);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn vector(&self) -> Option<&V> {
+        self.vector.as_ref()
+    }
+
+    pub(crate) fn vector_mut(&mut self) -> Option<&mut V> {
+        self.vector.as_mut()
+    }
+
+    pub(crate) fn full_text_mut(&mut self) -> Option<&mut F> {
+        self.full_text.as_mut()
+    }
+
+    pub(crate) fn has_search(&self) -> bool {
+        self.vector.is_some() || self.full_text.is_some()
+    }
+
+    /// Resolve the configured searches into the one plan they select.
+    ///
+    /// The two queries are rejected together here, at plan time, rather than
+    /// by the second setter, so both setters keep their existing state-setter
+    /// behavior. `combined_error` carries each scanner's existing public error
+    /// text.
+    pub(crate) fn resolve(&self, combined_error: &str) -> Result<SearchQuery<'_, V, F>> {
+        match (self.vector.as_ref(), self.full_text.as_ref()) {
+            (Some(_), Some(_)) => Err(Error::invalid_input(combined_error.to_string())),
+            (Some(vector), None) => Ok(SearchQuery::Vector(vector)),
+            (None, Some(full_text)) => Ok(SearchQuery::FullText(full_text)),
+            (None, None) => Ok(SearchQuery::Scan),
+        }
+    }
+}
+
+/// Validate that a query vector array contains neither outer nulls nor child
+/// element nulls within its active slice.
+pub(crate) fn validate_query_non_null(query: &dyn Array) -> Result<()> {
+    use arrow_array::cast::AsArray;
+    use arrow_schema::DataType;
+
+    if query.null_count() != 0 {
+        return Err(Error::invalid_input(
+            "query vector must be non-null".to_string(),
+        ));
+    }
+    let has_child_nulls = match query.data_type() {
+        DataType::FixedSizeList(_, _) => {
+            let fsl = query.as_fixed_size_list();
+            (0..fsl.len()).any(|i| fsl.value(i).null_count() != 0)
+        }
+        DataType::List(_) => {
+            let list = query.as_list::<i32>();
+            (0..list.len()).any(|i| {
+                let sub = list.value(i);
+                sub.null_count() != 0
+                    || sub
+                        .as_fixed_size_list_opt()
+                        .is_some_and(|fsl| (0..fsl.len()).any(|j| fsl.value(j).null_count() != 0))
+            })
+        }
+        DataType::LargeList(_) => {
+            let list = query.as_list::<i64>();
+            (0..list.len()).any(|i| {
+                let sub = list.value(i);
+                sub.null_count() != 0
+                    || sub
+                        .as_fixed_size_list_opt()
+                        .is_some_and(|fsl| (0..fsl.len()).any(|j| fsl.value(j).null_count() != 0))
+            })
+        }
+        _ => false,
+    };
+    if has_child_nulls {
+        return Err(Error::invalid_input(
+            "query vector values must be non-null".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate the `nearest` setter arguments shared by both MemWAL scanners.
+pub(crate) fn validate_nearest_query(query: &dyn Array, k: usize) -> Result<()> {
+    if k == 0 {
+        return Err(Error::invalid_input("k must be positive".to_string()));
+    }
+    if query.is_empty() {
+        return Err(Error::invalid_input(
+            "query vector must have non-zero length".to_string(),
+        ));
+    }
+    validate_query_non_null(query)
+}
+
+/// Coerce a non-null query for a Float16 column as the dataset scanner does.
+pub(super) fn coerce_f16_query(query: ArrayRef) -> Result<ArrayRef> {
+    match query.data_type() {
+        DataType::Float16 => Ok(query),
+        DataType::Float32 => Ok(coerce_float_vector(
+            query.as_primitive::<Float32Type>(),
+            FloatType::Float16,
+        )?),
+        dtype => Err(Error::invalid_input(format!(
+            "Float16 vector column requires a Float16 or Float32 query, got {dtype}"
+        ))),
+    }
+}
+
+/// Validate a single list query for a Float16 column and coerce its values.
+pub(super) fn coerce_f16_fsl_query(
+    query: &FixedSizeListArray,
+    dim: i32,
+) -> Result<FixedSizeListArray> {
+    validate_query_non_null(query)?;
+    if query.len() != 1 || query.value_length() != dim {
+        return Err(Error::invalid_input(format!(
+            "Float16 vector search expects one query of dimension {dim}, got {} vectors of dimension {}",
+            query.len(),
+            query.value_length()
+        )));
+    }
+    if query.value_type() == DataType::Float16 {
+        return Ok(query.clone());
+    }
+    Ok(FixedSizeListArray::try_new(
+        std::sync::Arc::new(Field::new("item", DataType::Float16, true)),
+        dim,
+        coerce_f16_query(query.value(0))?,
+        None,
+    )?)
 }

@@ -201,7 +201,7 @@ pub fn select_block_codec(
             let candidate =
                 select_analyzed_codec(analysis, data.bits_per_value, field_params, cost, false)?;
             if is_flat(candidate.expected_encoding()) {
-                let encoding = EncodingUtils::flat(data.bits_per_value, None);
+                let encoding = EncodingUtils::flat(data.bits_per_value);
                 return Ok(SequenceBlockCodec {
                     estimated_wire_bytes: wire_bytes(
                         &encoding,
@@ -440,7 +440,7 @@ fn direct_candidates(
         .iter()
         .map(|stats| stats.raw_bytes())
         .collect::<Vec<_>>();
-    let flat_encoding = EncodingUtils::flat(bits_per_value, None);
+    let flat_encoding = EncodingUtils::flat(bits_per_value);
     let mut candidates = vec![Candidate {
         wire_bytes: wire_bytes(&flat_encoding, true, &flat_payloads, cost),
         compressor: Box::new(ValueEncoder::default()),
@@ -456,10 +456,7 @@ fn direct_candidates(
     if combined.len > 0 && combined.required_bits() < bits_per_value {
         let compressed_bits = combined.required_bits();
         let compressor = Box::new(OutOfLineBitpacking::new(compressed_bits, bits_per_value));
-        let encoding = EncodingUtils::out_of_line_bitpacking(
-            bits_per_value,
-            EncodingUtils::flat(compressed_bits, None),
-        );
+        let encoding = EncodingUtils::out_of_line_bitpacking(bits_per_value, compressed_bits);
         let payload_bytes = stats
             .iter()
             .map(|stats| {
@@ -491,7 +488,7 @@ fn direct_candidates(
             .iter()
             .map(|stats| estimate_general_bytes(stats, config))
             .collect::<Result<Vec<_>>>()?;
-        let encoding = EncodingUtils::wrapped(config, EncodingUtils::flat(bits_per_value, None))?;
+        let encoding = EncodingUtils::wrapped(config, EncodingUtils::flat(bits_per_value))?;
         candidates.push(Candidate {
             wire_bytes: wire_bytes(&encoding, true, &payload_bytes, cost),
             compressor: Box::new(GeneralBlockCompressor::new(
@@ -765,7 +762,7 @@ fn flat_candidate(stats: &[&SequenceStats]) -> Result<Candidate> {
         .iter()
         .map(|stats| stats.raw_bytes())
         .collect::<Vec<_>>();
-    let encoding = EncodingUtils::flat(bits_per_value, None);
+    let encoding = EncodingUtils::flat(bits_per_value);
     Ok(Candidate {
         wire_bytes: wire_bytes(&encoding, true, &payload_bytes, BlockCost::default()),
         compressor: Box::new(ValueEncoder::default()),
@@ -1081,7 +1078,7 @@ mod tests {
     }
 
     #[test]
-    fn selects_delta_and_round_trips() {
+    fn selects_monotonic_delta_and_round_trips() {
         let data = fixed_u32(&[0, 2, 5, 9, 14]);
         let codec = select_block_codec(
             &data,
@@ -1096,7 +1093,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             codec.expected_encoding().compression,
-            Some(Compression::Delta(_))
+            Some(Compression::MonotonicDelta(_))
         ));
         assert_eq!(round_trip(&codec, &data, 0..5), vec![0, 2, 5, 9, 14]);
     }

@@ -6,7 +6,7 @@ use super::*;
 #[test]
 fn wand_cursor_cost_uses_materialized_visibility_upper_bound() {
     let total_docs = 10;
-    let selected = DocVisibility::Selected(roaring::RoaringBitmap::from_iter([1, 7]));
+    let selected = DocVisibility::Selected(Arc::new(roaring::RoaringBitmap::from_iter([1, 7])));
     let selected_bound = <&DocVisibility as ModernVisibility>::len(&&selected, total_docs);
 
     let filtered = DocVisibility::Filtered {

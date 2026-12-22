@@ -35,7 +35,13 @@ enum Withdrawal<'a> {
     AllRetired,
     /// An in-place rewrite of the listed fields per live fragment; applies to
     /// the segments indexing one of those fields.
-    Columns(&'a [(u64, Vec<u32>)]),
+    Columns {
+        rewrites: &'a [(u64, Vec<u32>)],
+        /// Whether to also remove live rewritten fragments directly. `false`
+        /// when the caller already pruned live fragments in action order and
+        /// only needs retired provenance withdrawn along the lineage.
+        include_live: bool,
+    },
     /// A compaction whose source fragments the listed segments cannot
     /// translate through the deferred history.
     UndeferrableSegments {
@@ -48,7 +54,7 @@ impl Withdrawal<'_> {
     fn reason(&self) -> &'static str {
         match self {
             Self::AllRetired => "transaction cleanup left retired provenance unverified",
-            Self::Columns(_) => "an in-place rewrite of an indexed column",
+            Self::Columns { .. } => "an in-place rewrite of an indexed column",
             Self::UndeferrableSegments { .. } => {
                 "its type cannot translate stored addresses through the deferred history \
                  of this compaction"
@@ -58,6 +64,40 @@ impl Withdrawal<'_> {
 }
 
 impl Transaction {
+    /// Reject any touched logical index whose segments mix row-ID and
+    /// row-address result domains.
+    ///
+    /// A format migration can change the result domain without changing the
+    /// index type, so both V1 (`Operation::CreateIndex`) and V2
+    /// (`validate_index_segment_sets`) run this check on the final segment set.
+    pub(super) fn validate_index_segment_result_domains(
+        indices: &[IndexMetadata],
+        is_touched: impl Fn(&str) -> bool,
+    ) -> std::result::Result<(), String> {
+        let mut first_segments: HashMap<&str, &IndexMetadata> = HashMap::new();
+        for index in indices {
+            if !is_touched(index.name.as_str()) {
+                continue;
+            }
+            if let Some(first) = first_segments.get(index.name.as_str()) {
+                if first.results_are_row_addrs() != index.results_are_row_addrs() {
+                    return Err(format!(
+                        "Index '{}' mixes row-ID and row-address segments {} (version {}) \
+                         and {} (version {}); rebuild every segment in one commit",
+                        index.name,
+                        first.uuid,
+                        first.index_version,
+                        index.uuid,
+                        index.index_version,
+                    ));
+                }
+            } else {
+                first_segments.insert(index.name.as_str(), index);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn register_pure_rewrite_rows_update_frags_in_indices(
         indices: &mut [IndexMetadata],
         pure_update_frag_ids: &[u64],
@@ -218,6 +258,33 @@ impl Transaction {
         }
     }
 
+    /// Withdraw only retired provenance reaching `rewrites` through `lineage`.
+    ///
+    /// Used by `WorkingManifest`, which already prunes live fragments as each
+    /// action applies so segments added after a rebind keep their live
+    /// coverage while still seeing newly added siblings during retirement.
+    pub(crate) fn withdraw_retired_in_place_rewrites(
+        indices: &mut Vec<IndexMetadata>,
+        rewrites: Vec<(u64, Vec<u32>)>,
+        schema: &Schema,
+        live: &RoaringBitmap,
+        lineage: &TaggedLineage,
+    ) {
+        if rewrites.is_empty() {
+            return;
+        }
+        let rewrites = Self::expand_rewritten_fields(schema, rewrites);
+        Self::withdraw_coverage(
+            indices,
+            Some(lineage),
+            live,
+            Withdrawal::Columns {
+                rewrites: &rewrites,
+                include_live: false,
+            },
+        );
+    }
+
     /// Whether `index` depends on any of `field_ids`: one of its fields, a
     /// field nested under one of them, or a field containing one of them.
     /// Index maintenance must decide dependency on whole subtrees, never by
@@ -315,7 +382,15 @@ impl Transaction {
         live: &RoaringBitmap,
         rewrites: &[(u64, Vec<u32>)],
     ) {
-        Self::withdraw_coverage(indices, lineage, live, Withdrawal::Columns(rewrites));
+        Self::withdraw_coverage(
+            indices,
+            lineage,
+            live,
+            Withdrawal::Columns {
+                rewrites,
+                include_live: true,
+            },
+        );
     }
 
     /// Withdraw, from the listed segments only, their coverage of the
@@ -391,9 +466,12 @@ impl Transaction {
         for index in indices.iter_mut().filter(|index| !is_system_index(index)) {
             // Rewritten fragments this segment must give up, with the fields
             // selection already applied; `None` leaves the segment alone.
-            let rewritten_for_segment: Option<Vec<u32>> = match withdrawal {
-                Withdrawal::AllRetired => None,
-                Withdrawal::Columns(rewrites) => {
+            let (rewritten_for_segment, include_live): (Option<Vec<u32>>, bool) = match withdrawal {
+                Withdrawal::AllRetired => (None, true),
+                Withdrawal::Columns {
+                    rewrites,
+                    include_live,
+                } => {
                     let indexed: HashSet<u32> = index
                         .dependency_fields()
                         .iter()
@@ -409,7 +487,7 @@ impl Transaction {
                         // so no rewrite reached its rows.
                         continue;
                     }
-                    Some(rewritten)
+                    (Some(rewritten), include_live)
                 }
                 Withdrawal::UndeferrableSegments {
                     segments,
@@ -418,7 +496,7 @@ impl Transaction {
                     if !segments.contains(&index.uuid) {
                         continue;
                     }
-                    Some(rewritten.iter().collect())
+                    (Some(rewritten.iter().collect()), true)
                 }
             };
             let Some(bitmap) = index.fragment_bitmap.as_mut() else {
@@ -438,7 +516,11 @@ impl Transaction {
             let mut withdrawn = if let Some(rewritten_for_segment) = rewritten_for_segment {
                 let rewritten_for_segment: RoaringBitmap =
                     rewritten_for_segment.into_iter().collect();
-                let mut withdrawn = &*bitmap & &rewritten_for_segment;
+                let mut withdrawn = if include_live {
+                    &*bitmap & &rewritten_for_segment
+                } else {
+                    RoaringBitmap::new()
+                };
                 // Every retired source whose rows reach any rewritten fragment
                 // goes; the sources of one transition all reach the same
                 // destinations, so the transition is withdrawn whole. Each
@@ -991,6 +1073,7 @@ impl Transaction {
                 .any(|replacement| replacement.old_id != replacement.new_id)
             {
                 replacement.base_id = None;
+                replacement.local_fragment_aliases.clear();
             }
             // Independent remaps preserve the source's historical metadata. Only
             // a physical merge publishes a new segment's details and version,
@@ -1002,6 +1085,15 @@ impl Transaction {
                 replacement.index_version = rewritten_index.new_index_version as i32;
                 replacement.clustering_id = None;
                 replacement.metadata = Default::default();
+            }
+            // A remapped segment has the minor version its writer stated, not
+            // the one it inherited from the segment it was copied from.
+            if rewritten_index.new_id != rewritten_index.old_id || replacements.len() > 1 {
+                replacement.minor_version = replacements
+                    .iter()
+                    .map(|replacement| replacement.new_minor_version.unwrap_or(0))
+                    .min()
+                    .unwrap_or(0);
             }
             replacement.dataset_version = source_indices
                 .iter()
@@ -1077,7 +1169,7 @@ impl Transaction {
                     .all(|(i, old)| final_fragments[start + i].id == old.id);
 
             let new_fragments = Self::fragments_with_ids(group.new_fragments.clone(), fragment_id)
-                .collect::<Vec<_>>();
+                .collect::<Result<Vec<_>>>()?;
             // These are this commit's outputs, whichever path places them.
             for fragment in &new_fragments {
                 changed_clustering_references.fragment(fragment);
@@ -1368,6 +1460,28 @@ mod tests {
 
         assert_eq!(indices.len(), 2 + usize::from(is_retained));
         assert_eq!(indices.iter().any(|idx| idx.name == "idx3"), is_retained);
+    }
+
+    #[rstest]
+    #[case::all_fields(&["s.x", "s.y", "b"], true)]
+    #[case::indexed_child_dropped(&["s.y", "b"], false)]
+    #[case::unindexed_sibling_dropped(&["s.x", "b"], true)]
+    fn test_retain_unknown_plugin_nested_dependencies(
+        #[case] retained_paths: &[&str],
+        #[case] is_retained: bool,
+    ) {
+        let schema = create_nested_test_schema().project(retained_paths).unwrap();
+        let mut index =
+            create_test_index("external", 0, 1, Some(RoaringBitmap::from_iter([1])), false);
+        index.fields = vec![0, 1];
+        index.index_details = Some(Arc::new(prost_types::Any {
+            type_url: "type.googleapis.com/example.ExternalIndexDetails".to_string(),
+            // Generic schema maintenance must not decode plugin-specific bytes.
+            value: vec![0xff],
+        }));
+        let mut indices = vec![index];
+        Transaction::retain_relevant_indices(&mut indices, &schema, &[Fragment::new(1)]);
+        assert_eq!(indices.len(), usize::from(is_retained));
     }
 
     #[test]
@@ -1810,6 +1924,7 @@ mod tests {
             },
             new_index_version: 1,
             new_index_files: None,
+            new_minor_version: None,
         }];
 
         // Should succeed (skip missing index) instead of error
@@ -1845,6 +1960,8 @@ mod tests {
         first.metadata = HashMap::from([("org.example.k".to_string(), "a".to_string())]);
         second.clustering_id = Some(2);
         second.metadata = HashMap::from([("org.example.k".to_string(), "b".to_string())]);
+        first.minor_version = 2;
+        second.minor_version = 1;
         let first_id = first.uuid;
         let second_id = second.uuid;
         let merged_id = Uuid::new_v4();
@@ -1859,6 +1976,7 @@ mod tests {
                 new_index_details: details.clone(),
                 new_index_version: 2,
                 new_index_files: None,
+                new_minor_version: Some(1),
             },
             RewrittenIndex {
                 old_id: second_id,
@@ -1866,6 +1984,7 @@ mod tests {
                 new_index_details: details.clone(),
                 new_index_version: 2,
                 new_index_files: None,
+                new_minor_version: Some(1),
             },
         ];
         let groups = vec![RewriteGroup {
@@ -1909,6 +2028,8 @@ mod tests {
             indices[0].clustering_id, None,
             "a merged segment is a new object"
         );
+        // Its minor version is the one the remapping writer stated.
+        assert_eq!(indices[0].minor_version, 1);
         assert!(indices[0].metadata.is_empty());
     }
 
@@ -1936,6 +2057,7 @@ mod tests {
             },
             new_index_version: 1,
             new_index_files: None,
+            new_minor_version: None,
         }];
         let groups = vec![RewriteGroup {
             old_fragments: vec![Fragment::new(1)],
@@ -1950,6 +2072,48 @@ mod tests {
             indices[0].metadata,
             HashMap::from([("org.example.k".to_string(), "a".to_string())])
         );
+    }
+
+    /// A remapped segment records the minor version its transaction states, and
+    /// 0 when it states none: the remapping writer may not know the layout.
+    #[rstest::rstest]
+    #[case::stated(Some(2), 2)]
+    #[case::unstated(None, 0)]
+    fn test_handle_rewrite_indices_records_the_stated_minor_version(
+        #[case] stated: Option<u32>,
+        #[case] expected: u32,
+    ) {
+        let mut source = create_test_index(
+            "vector_idx",
+            1,
+            3,
+            Some(RoaringBitmap::from_iter([1])),
+            true,
+        );
+        source.minor_version = 3;
+        let rewritten = |new_id| RewrittenIndex {
+            old_id: source.uuid,
+            new_id,
+            new_index_details: prost_types::Any::default(),
+            new_index_version: 1,
+            new_index_files: None,
+            new_minor_version: stated,
+        };
+        let groups = vec![RewriteGroup {
+            old_fragments: vec![Fragment::new(1)],
+            new_fragments: vec![Fragment::new(5)],
+        }];
+
+        let mut indices = vec![source.clone()];
+        let remapped = [rewritten(Uuid::new_v4())];
+        Transaction::handle_rewrite_indices(&mut indices, &remapped, &groups).unwrap();
+        assert_eq!(indices[0].minor_version, expected);
+
+        // A segment kept under its own id keeps what it recorded.
+        let mut indices = vec![source.clone()];
+        let kept = [rewritten(source.uuid)];
+        Transaction::handle_rewrite_indices(&mut indices, &kept, &groups).unwrap();
+        assert_eq!(indices[0].minor_version, 3);
     }
 
     #[rstest::rstest]
@@ -1971,6 +2135,7 @@ mod tests {
         index.index_details = details.map(Arc::new);
         index.index_version = 0;
         index.base_id = Some(7);
+        index.local_fragment_aliases.insert(17, 1);
         let source_details = index.index_details.clone();
         let new_id = Uuid::new_v4();
         let replacement = RewrittenIndex {
@@ -1982,6 +2147,7 @@ mod tests {
             },
             new_index_version: 2,
             new_index_files: Some(vec![]),
+            new_minor_version: None,
         };
         let mut indices = vec![index];
         Transaction::handle_rewrite_indices(
@@ -1997,6 +2163,7 @@ mod tests {
         assert_eq!(indices[0].index_version, 0);
         assert_eq!(indices[0].uuid, new_id);
         assert_eq!(indices[0].base_id, None);
+        assert!(indices[0].local_fragment_aliases.is_empty());
         assert_eq!(indices[0].files, Some(vec![]));
         assert_eq!(
             indices[0].fragment_bitmap,
@@ -2014,16 +2181,19 @@ mod tests {
             true,
         );
         index.base_id = Some(7);
+        index.local_fragment_aliases.insert(17, 1);
         let replacement = RewrittenIndex {
             old_id: index.uuid,
             new_id: index.uuid,
             new_index_details: index.index_details.as_ref().unwrap().as_ref().clone(),
             new_index_version: index.index_version as u32,
             new_index_files: index.files.clone(),
+            new_minor_version: None,
         };
         let mut indices = vec![index];
         Transaction::handle_rewrite_indices(&mut indices, &[replacement], &[]).unwrap();
         assert_eq!(indices[0].base_id, Some(7));
+        assert_eq!(indices[0].local_fragment_aliases.get(&17), Some(&1));
     }
 
     #[test]
@@ -2262,6 +2432,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         }
     }
 
@@ -2328,6 +2500,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         }
     }
 

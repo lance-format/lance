@@ -4,16 +4,26 @@
 //! The ordered-pair matrix, the runner that executes one cell, and the cells
 //! deliberately left out of it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
+use arrow_array::{Int32Array, RecordBatch, UInt64Array};
+use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use futures::future::BoxFuture;
+use lance_core::ROW_ADDR;
+use lance_core::utils::address::RowAddress;
+use lance_select::RowAddrTreeMap;
 use rstest::rstest;
 
 use super::invariants;
 use super::oracle;
-use super::scenarios::{Footprint, OVERLAY_VALUE, Scenario, Staged, fixture};
+use super::scenarios::{OVERLAY_VALUE, Placement, Scenario, Staged, fixture};
 use super::{Isolation, Outcome};
+use crate::dataset::transaction::{Operation, Transaction};
+use crate::dataset::{
+    CommitBuilder, DeleteBuilder, MergeInsertBuilder, WhenMatched, WhenNotMatched,
+    WhenNotMatchedBySource,
+};
 use crate::{Dataset, Error};
 
 /// What each ordered pair does today, observed rather than derived, stated
@@ -24,6 +34,15 @@ use crate::{Dataset, Error};
 /// `L` lands, `R` retryable, `X` incompatible, and `!` excluded because what
 /// the code does today is wrong (see [`KNOWN_BUGS`]).
 ///
+/// The `action_*` rows and `v*` columns hold Transaction V2 action sets to
+/// legacy parity: each cell must be at least as permissive as the strictest
+/// cell among its legacy analogues' pairs (see [`Scenario::analogues`] and
+/// [`legacy_bar`]). A cell suffixed `*` is a known parity gap, stricter than
+/// that bar, and must have a reason in [`PARITY_GAPS`]; the suffix is checked,
+/// so closing a gap means dropping it. A pair involving an action set is
+/// settled by checking what the pending side read and writes against the
+/// manifests either side of the commit, plus the committed side's facts.
+///
 /// This grid is the expectation table, not a rendering of one: it is parsed at
 /// run time, so there is a single place to read and a single place to change.
 /// A row landing here also opts that pair into the invariant battery, so a cell
@@ -33,33 +52,47 @@ use crate::{Dataset, Error};
 /// change; do not hand-edit a cell to make a failing test pass. When isolation
 /// levels become configurable this grows a grid per level.
 const MATRIX: &str = "\
-                          | ap dl df ur uc ov dr pj pa mg ma ci rw ow rs cf
-append                    | L  L  L  L  L  L  L  L  R  R  R  L  L  X  X  L
-delete                    | L  R  R  L  R  L  R  L  L  R  R  L  R  X  X  L
-delete_whole_fragment     | L  R  R  R  R  L  R  L  L  R  R  L  R  X  X  L
-update_rewrite_rows       | L  L  R  R  R  R  R  L  R  R  R  L  R  X  X  L
-update_rewrite_columns    | L  R  R  R  R  R  R  R  R  R  R  L  R  X  X  L
-data_overlay              | L  L  R  R  L  L  L  R  R  R  R  L  R  X  X  L
-data_replacement          | L  L  X  R  R  L  R  X  R  R  R  L  R  X  X  L
-project                   | L  L  L  L  L  L  L  R  R  R  R  L  L  X  X  R
-project_alter_nullability | R  L  L  R  R  R  R  R  R  R  R  L  L  X  X  R
-merge                     | R  R  R  R  R  R  R  X  X  R  R  L  R  X  X  R
-merge_alter_nullability   | R  R  R  R  R  R  R  X  X  R  R  L  R  X  X  R
-create_index              | L  L  L  L  L  L  L  L  L  L  L  R  R  X  X  L
-rewrite                   | L  R  R  R  R  R  R  L  L  R  R  R  R  X  X  L
-overwrite                 | L  L  L  L  L  L  L  L  L  L  L  L  L  R  L  L
-restore                   | L  L  L  L  L  L  L  L  L  L  L  L  L  L  L  X
-update_config             | L  L  L  L  L  L  L  R  R  R  R  L  L  X  X  X
+                          | ap dl df ur uc ov dr pj pa mg ma ci rw ow rs cf va vc v+ vn vr vm
+append                    | L  L  L  L  L  L  L  L  R  R  R  L  L  X  X  L  L  L  L  L  L  L
+delete                    | L  R  R  L  R  L  R  L  L  R  R  L  R  X  X  L  L  L  L  R  R  L
+delete_whole_fragment     | L  R  R  R  R  R  R  L  L  R  R  L  R  X  X  L  L  L  L  R  R  L
+update_rewrite_rows       | L  L  R  R  R  R  R  L  R  R  R  L  R  X  X  L  L  L  L  R  R  L
+update_rewrite_columns    | L  R  R  R  R  R  R  R  R  R  R  L  R  X  X  L  L  L  L  R  R  L
+data_overlay              | L  L  R  R  L  L  L  R  R  R  R  L  R  X  X  L  L  L  L  L  R* L
+data_replacement          | L  L  X  R  R  L  R  X  R  R  R  L  R  X  X  L  L  L  L  L  R  L
+project                   | L  L  L  L  L  L  L  R  R  R  R  L  L  X  X  R  L  R  R  R  L  R
+project_alter_nullability | R  L  L  R  R  R  R  R  R  R  R  L  L  X  X  R  L  R  R  R  L  R
+merge                     | R  R  R  R  R  R  R  X  X  R  R  L  R  X  X  R  R  R  R  R  R  R
+merge_alter_nullability   | R  R  R  R  R  R  R  X  X  R  R  L  R  X  X  R  R  R  R  R  R  R
+create_index              | L  L  L  L  L  L  L  L  L  L  L  R  R  X  X  L  L  L  L  L  L  L
+rewrite                   | L  R  R  R  R  R  R  L  L  R  R  R  R  X  X  L  L  L  L  R  R  L
+overwrite                 | L  L  L  L  L  L  L  L  L  L  L  L  L  R  L  L  L  L  L  L  L  L
+restore                   | L  L  L  L  L  L  L  L  L  L  L  L  L  L  L  X  L  R  R  L  L  L
+update_config             | L  L  L  L  L  L  L  R  R  R  R  L  L  X  X  X  L  R  R  L  L  L
+action_append             | L  L  L  L  L  L  L  L  L  L  L  L  L  R  R  L  L  L  L  L  L  L
+action_update_config      | L  L  L  L  L  L  L  L  L  L  L  L  L  R  R  R  L  R  R  L  L  L
+action_append_and_config  | L  L  L  L  L  L  L  L  L  L  L  L  L  R  R  R  L  R  R  L  L  L
+action_add_column         | L  L  R  R  L  L  L  L  L  L  L  L  R  R  R  L  L  L  L  R  L  L
+action_replace_column     | L  L  R  R  R  R* R  R  R  R  R  L  R  R  R  L  L  L  L  L  R  L
+action_rename_column      | L  L  L  L  L  L  L  R  R  R  R  L  L  R  R  L  L  L  L  L  L  R
 ";
 
 /// The level [`MATRIX`] was observed under.
 const MATRIX_ISOLATION: Isolation = Isolation::Legacy;
 
+/// One asserted cell of [`MATRIX`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Expected {
+    outcome: Outcome,
+    /// Marked `*`: stricter than [`legacy_bar`] allows, as a known gap.
+    parity_gap: bool,
+}
+
 /// Parsed form of [`MATRIX`]. `None` marks a cell excluded as a known bug.
-static MATRIX_CELLS: LazyLock<HashMap<(Scenario, Scenario), Option<Outcome>>> =
+static MATRIX_CELLS: LazyLock<HashMap<(Scenario, Scenario), Option<Expected>>> =
     LazyLock::new(parse_matrix);
 
-fn parse_matrix() -> HashMap<(Scenario, Scenario), Option<Outcome>> {
+fn parse_matrix() -> HashMap<(Scenario, Scenario), Option<Expected>> {
     let scenario_by = |field: fn(Scenario) -> &'static str, value: &str| {
         Scenario::ALL
             .into_iter()
@@ -100,7 +133,16 @@ fn parse_matrix() -> HashMap<(Scenario, Scenario), Option<Outcome>> {
             columns.len(),
         );
         for (theirs, symbol) in columns.iter().zip(symbols) {
-            let cell = (symbol != "!").then(|| Outcome::from_symbol(symbol));
+            let cell = (symbol != "!").then(|| match symbol.strip_suffix('*') {
+                Some(outcome) => Expected {
+                    outcome: Outcome::from_symbol(outcome),
+                    parity_gap: true,
+                },
+                None => Expected {
+                    outcome: Outcome::from_symbol(symbol),
+                    parity_gap: false,
+                },
+            });
             assert!(
                 cells.insert((ours, *theirs), cell).is_none(),
                 "the matrix has two rows for {}",
@@ -112,7 +154,7 @@ fn parse_matrix() -> HashMap<(Scenario, Scenario), Option<Outcome>> {
 }
 
 /// Render a grid in [`MATRIX`]'s format, for the `discover` tool.
-fn render_matrix(symbol: impl Fn(Scenario, Scenario) -> char) -> String {
+fn render_matrix(cell: impl Fn(Scenario, Scenario) -> String) -> String {
     let width = Scenario::ALL
         .into_iter()
         .map(|s| s.name().len())
@@ -129,8 +171,7 @@ fn render_matrix(symbol: impl Fn(Scenario, Scenario) -> char) -> String {
         out.push('\n');
         out.push_str(&format!("{:width$}| ", ours.name()));
         for theirs in Scenario::ALL {
-            out.push(symbol(ours, theirs));
-            out.push_str("  ");
+            out.push_str(&format!("{:<3}", cell(ours, theirs)));
         }
     }
     out.trim_end().to_string()
@@ -155,8 +196,68 @@ pub(super) fn known_bug(ours: Scenario, theirs: Scenario) -> Option<&'static str
         .map(|(_, _, reason)| *reason)
 }
 
+/// Why the `*` cells in [`MATRIX`] fall short of [`legacy_bar`], keyed by a
+/// scenario on either side of the pair.
+///
+/// Keyed by scenario rather than by cell because a gap comes from how the
+/// resolver treats a kind of operation, not from one particular pairing. When
+/// the last `*` cell involving a scenario is closed, its entry goes too.
+const PARITY_GAPS: &[(Scenario, &str)] =
+    &[(Scenario::ActionReplaceColumn, REWRITE_DROPS_NEWER_OVERLAY)];
+
+const REWRITE_DROPS_NEWER_OVERLAY: &str = "an action column replacement's AddDataFile tombstones \
+     every overlay on the column, including one committed after it read, so it is kept from \
+     commuting with an overlay; legacy DataReplacement keeps the newer overlay and lands";
+
+fn parity_gap_reason(ours: Scenario, theirs: Scenario) -> Option<&'static str> {
+    [ours, theirs].into_iter().find_map(|scenario| {
+        PARITY_GAPS
+            .iter()
+            .find(|(gap, _)| *gap == scenario)
+            .map(|(_, reason)| *reason)
+    })
+}
+
 fn expectation(ours: Scenario, theirs: Scenario) -> Option<Outcome> {
-    MATRIX_CELLS.get(&(ours, theirs)).copied().flatten()
+    MATRIX_CELLS
+        .get(&(ours, theirs))
+        .copied()
+        .flatten()
+        .map(|cell| cell.outcome)
+}
+
+/// The least permissive outcome a pair may have and still be at legacy parity:
+/// the strictest outcome among the pairs of its legacy analogues.
+///
+/// For a pair of legacy scenarios this is just its own outcome. `None` when an
+/// analogue pair is excluded as a known bug, since there is then no legacy
+/// behaviour to hold it to.
+fn legacy_bar(
+    ours: Scenario,
+    theirs: Scenario,
+    outcome: impl Fn(Scenario, Scenario) -> Option<Outcome>,
+) -> Option<Outcome> {
+    let mut bar: Option<Outcome> = None;
+    for ours in ours.analogues() {
+        for theirs in theirs.analogues() {
+            let analogue = outcome(ours, theirs)?;
+            if bar.is_none_or(|bar| analogue.permissiveness() < bar.permissiveness()) {
+                bar = Some(analogue);
+            }
+        }
+    }
+    bar
+}
+
+/// Whether `outcome` falls short of `ours` over `theirs`'s [`legacy_bar`].
+fn stricter_than_legacy(
+    ours: Scenario,
+    theirs: Scenario,
+    outcome: Outcome,
+    legacy: impl Fn(Scenario, Scenario) -> Option<Outcome>,
+) -> bool {
+    legacy_bar(ours, theirs, legacy)
+        .is_some_and(|bar| outcome.permissiveness() < bar.permissiveness())
 }
 
 /// What one cell produces: the verdict, and — when `ours` landed — the dataset
@@ -166,8 +267,8 @@ type Landing = (Outcome, Option<(Arc<Dataset>, Dataset)>);
 /// Run one ordered pair: stage `ours` against the fixture, land `theirs`
 /// underneath it, then commit `ours` so it has to rebase over `theirs`.
 ///
-/// `ours` always works on fragment 0; `footprint` says which fragment `theirs`
-/// touches, which is what the `footprint` module varies.
+/// `ours` always works on fragment 0; `placement` says which fragment `theirs`
+/// touches, which is what the `placement` module varies.
 ///
 /// Returns the observed outcome and, when it landed, the dataset `theirs`
 /// produced alongside the one `ours` produced.
@@ -179,7 +280,7 @@ type Landing = (Outcome, Option<(Arc<Dataset>, Dataset)>);
 pub(super) fn run(
     ours: Scenario,
     theirs: Scenario,
-    footprint: Footprint,
+    placement: Placement,
 ) -> BoxFuture<'static, Landing> {
     Box::pin(async move {
         let base = fixture().await;
@@ -190,7 +291,7 @@ pub(super) fn run(
             .unwrap_or_else(|e| panic!("staging {} failed: {e}", ours.name()));
 
         let concurrent = theirs
-            .stage_with(&base, footprint)
+            .stage_with(&base, placement)
             .await
             .unwrap_or_else(|e| panic!("staging {} failed: {e}", theirs.name()));
         let after_theirs = Arc::new(
@@ -230,6 +331,12 @@ pub(super) fn run(
 #[case::overwrite(Scenario::Overwrite)]
 #[case::restore(Scenario::Restore)]
 #[case::update_config(Scenario::UpdateConfig)]
+#[case::action_append(Scenario::ActionAppend)]
+#[case::action_update_config(Scenario::ActionUpdateConfig)]
+#[case::action_append_and_config(Scenario::ActionAppendAndConfig)]
+#[case::action_add_column(Scenario::ActionAddColumn)]
+#[case::action_replace_column(Scenario::ActionReplaceColumn)]
+#[case::action_rename_column(Scenario::ActionRenameColumn)]
 #[tokio::test]
 async fn matrix_row(#[case] ours: Scenario) {
     for theirs in Scenario::ALL {
@@ -244,10 +351,15 @@ async fn matrix_row(#[case] ours: Scenario) {
             )
         });
         let context = format!("({} over {})", ours.name(), theirs.name());
-        let (outcome, landed) = run(ours, theirs, Footprint::Same).await;
+        let (outcome, landed) = run(ours, theirs, Placement::Same).await;
+        let gap = MATRIX_CELLS[&(ours, theirs)]
+            .filter(|cell| cell.parity_gap)
+            .and_then(|_| parity_gap_reason(ours, theirs))
+            .map(|reason| format!(" (a known parity gap: {reason})"))
+            .unwrap_or_default();
         assert_eq!(
             outcome, expected,
-            "{context}: expected {expected:?} but observed {outcome:?}",
+            "{context}: expected {expected:?}{gap} but observed {outcome:?}",
         );
         if let Some((before, after)) = landed {
             invariants::check_all(&before, &after, ours, &context).await;
@@ -257,7 +369,7 @@ async fn matrix_row(#[case] ours: Scenario) {
                 MATRIX_ISOLATION,
                 ours,
                 theirs,
-                Footprint::Same,
+                Placement::Same,
                 &after,
                 &context,
             ))
@@ -288,6 +400,12 @@ async fn matrix_row(#[case] ours: Scenario) {
 #[case::overwrite(Scenario::Overwrite)]
 #[case::restore(Scenario::Restore)]
 #[case::update_config(Scenario::UpdateConfig)]
+#[case::action_append(Scenario::ActionAppend)]
+#[case::action_update_config(Scenario::ActionUpdateConfig)]
+#[case::action_append_and_config(Scenario::ActionAppendAndConfig)]
+#[case::action_add_column(Scenario::ActionAddColumn)]
+#[case::action_replace_column(Scenario::ActionReplaceColumn)]
+#[case::action_rename_column(Scenario::ActionRenameColumn)]
 #[tokio::test]
 async fn scenario_lands_uncontended(#[case] scenario: Scenario) {
     let base = fixture().await;
@@ -343,6 +461,58 @@ fn matrix_is_total() {
     }
 }
 
+/// Every cell must be at least as permissive as its [`legacy_bar`], unless it
+/// is marked `*` as a known gap with a reason in [`PARITY_GAPS`], and every `*`
+/// must still be a gap.
+///
+/// Reads the grid rather than running anything: `matrix_row` already holds each
+/// cell to what the code does.
+#[test]
+fn matrix_is_at_legacy_parity() {
+    let mut explained = HashSet::new();
+    for ours in Scenario::ALL {
+        for theirs in Scenario::ALL {
+            let Some(Some(cell)) = MATRIX_CELLS.get(&(ours, theirs)).copied() else {
+                continue;
+            };
+            if cell.parity_gap {
+                assert!(
+                    parity_gap_reason(ours, theirs).is_some(),
+                    "({} over {}) is marked `*` but neither side has a reason in PARITY_GAPS",
+                    ours.name(),
+                    theirs.name(),
+                );
+                explained.extend([ours, theirs]);
+            }
+            let stricter = stricter_than_legacy(ours, theirs, cell.outcome, expectation);
+            let bar = legacy_bar(ours, theirs, expectation);
+            assert!(
+                !stricter || cell.parity_gap,
+                "({} over {}) is {:?}, stricter than its legacy analogues' {bar:?}. Make it at \
+                 least as permissive, or mark the cell `*` as a known gap",
+                ours.name(),
+                theirs.name(),
+                cell.outcome,
+            );
+            assert!(
+                stricter || !cell.parity_gap,
+                "({} over {}) is marked `*` but {:?} is no stricter than its legacy analogues' \
+                 {bar:?}; drop the marker",
+                ours.name(),
+                theirs.name(),
+                cell.outcome,
+            );
+        }
+    }
+    for (scenario, _) in PARITY_GAPS {
+        assert!(
+            explained.contains(scenario),
+            "PARITY_GAPS explains {} but no `*` cell involves it any more; drop the entry",
+            scenario.name(),
+        );
+    }
+}
+
 /// A `Delete` must not drop an overlay that landed concurrently.
 ///
 /// Regression test for <https://github.com/lance-format/lance/issues/9216>.
@@ -375,6 +545,301 @@ async fn delete_must_not_drop_a_concurrent_overlay() {
          with the overlaid value {OVERLAY_VALUE} gone",
         int_column(&after, "c"),
     );
+}
+
+/// A stale `Delete` must not remove a row a concurrent `DataOverlay` moved out
+/// of its predicate.
+///
+/// Regression test for <https://github.com/lance-format/lance/issues/12291>.
+/// The delete picks its rows by reading values at its read version, and
+/// `check_delete_txn` let it commit over any concurrent overlay, including one
+/// that changed exactly those values. It now conflicts when the overlay covers
+/// a row it deletes, and the retry re-evaluates the predicate.
+#[tokio::test]
+async fn stale_delete_must_not_remove_a_row_an_overlay_moved_out_of_its_predicate() {
+    let stale = fixture().await;
+    // `c` is `a + 100`; the overlay sets it to `OVERLAY_VALUE` on `a = 2`.
+    let overlay = Scenario::DataOverlay.stage(&stale).await.unwrap();
+    overlay.commit(&stale).await.unwrap();
+
+    // At the stale read version this matches every row but `a = 0`.
+    let deleted = DeleteBuilder::new(stale.clone(), "c >= 101")
+        .execute()
+        .await
+        .unwrap();
+
+    let after = deleted.new_dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(
+        int_column(&after, "a"),
+        vec![0, 2],
+        "the stale delete removed `a = 2`, whose `c` the overlay had already moved out of \
+         the predicate",
+    );
+    assert_eq!(int_column(&after, "c"), vec![100, OVERLAY_VALUE]);
+    assert_eq!(deleted.num_deleted_rows, 4);
+}
+
+async fn commit_single_cell_overlay(
+    dataset: &Arc<Dataset>,
+    fragment_id: usize,
+    offset: u32,
+    column: &str,
+    value: i32,
+) -> Dataset {
+    let fragment = dataset.get_fragment(fragment_id).unwrap();
+    let overlay_schema = dataset.schema().project(&[column]).unwrap();
+    let mut writer = fragment.write_overlay(&overlay_schema).await.unwrap();
+    let batch = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![
+            ArrowField::new(ROW_ADDR, DataType::UInt64, false),
+            ArrowField::new(column, DataType::Int32, column != "a"),
+        ])),
+        vec![
+            Arc::new(UInt64Array::from(vec![u64::from(
+                RowAddress::new_from_parts(fragment_id as u32, offset),
+            )])),
+            Arc::new(Int32Array::from(vec![value])),
+        ],
+    )
+    .unwrap();
+    writer.write_batch(&batch).await.unwrap();
+    let group = writer
+        .finish()
+        .await
+        .unwrap()
+        .expect("single-cell overlay must produce a group");
+    let txn = Transaction::new_from_version(
+        dataset.manifest.version,
+        Operation::DataOverlay {
+            groups: vec![group],
+        },
+    );
+    CommitBuilder::new(dataset.clone())
+        .execute(txn)
+        .await
+        .unwrap()
+}
+
+fn key_only_batch(keys: Vec<i32>) -> RecordBatch {
+    RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "a",
+            DataType::Int32,
+            false,
+        )])),
+        vec![Arc::new(Int32Array::from(keys))],
+    )
+    .unwrap()
+}
+
+fn full_fixture_batch(keys: Vec<i32>) -> RecordBatch {
+    let b: Vec<i32> = keys.iter().map(|a| a * 10).collect();
+    let c: Vec<i32> = keys.iter().map(|a| a + 100).collect();
+    let d: Vec<i32> = keys.iter().map(|a| a + 200).collect();
+    RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("a", DataType::Int32, false),
+            ArrowField::new("b", DataType::Int32, true),
+            ArrowField::new("c", DataType::Int32, true),
+            ArrowField::new("d", DataType::Int32, true),
+        ])),
+        vec![
+            Arc::new(Int32Array::from(keys)),
+            Arc::new(Int32Array::from(b)),
+            Arc::new(Int32Array::from(c)),
+            Arc::new(Int32Array::from(d)),
+        ],
+    )
+    .unwrap()
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DeleteOnlyMergeCase {
+    WhenMatchedDelete,
+    WhenNotMatchedBySourceDelete,
+    WhenMatchedDeleteWithZeroInserts,
+    WholeFragmentFullSelection,
+    WholeFragmentNoAffectedRows,
+    ControlOverlayOnKeptRow,
+}
+
+/// A stale delete-only `merge_insert` (`Operation::Update` with empty
+/// `new_fragments`) must retry when a concurrent `DataOverlay` covers a row it
+/// removes, and must stay compatible when the overlay only covers rows it keeps.
+#[rstest]
+#[case::when_matched_delete(DeleteOnlyMergeCase::WhenMatchedDelete)]
+#[case::when_not_matched_by_source_delete(DeleteOnlyMergeCase::WhenNotMatchedBySourceDelete)]
+#[case::when_matched_delete_zero_inserts(DeleteOnlyMergeCase::WhenMatchedDeleteWithZeroInserts)]
+#[case::whole_fragment_full_selection(DeleteOnlyMergeCase::WholeFragmentFullSelection)]
+#[case::whole_fragment_no_affected_rows(DeleteOnlyMergeCase::WholeFragmentNoAffectedRows)]
+#[case::control_overlay_on_kept_row(DeleteOnlyMergeCase::ControlOverlayOnKeptRow)]
+#[tokio::test]
+async fn stale_delete_only_merge_insert_conflicts_with_concurrent_data_overlay(
+    #[case] kind: DeleteOnlyMergeCase,
+) {
+    let stale = fixture().await;
+
+    let build_job = |dataset: Arc<Dataset>| -> (crate::dataset::MergeInsertJob, RecordBatch) {
+        match kind {
+            DeleteOnlyMergeCase::WhenMatchedDelete => {
+                let mut builder = MergeInsertBuilder::try_new(dataset, vec!["a".into()]).unwrap();
+                builder
+                    .when_matched(WhenMatched::Delete)
+                    .when_not_matched(WhenNotMatched::DoNothing);
+                (builder.try_build().unwrap(), key_only_batch(vec![1, 2]))
+            }
+            DeleteOnlyMergeCase::WhenNotMatchedBySourceDelete => {
+                let delete_if =
+                    WhenNotMatchedBySource::delete_if(dataset.as_ref(), "c >= 101").unwrap();
+                let mut builder = MergeInsertBuilder::try_new(dataset, vec!["a".into()]).unwrap();
+                builder
+                    .when_matched(WhenMatched::DoNothing)
+                    .when_not_matched(WhenNotMatched::DoNothing)
+                    .when_not_matched_by_source(delete_if);
+                (builder.try_build().unwrap(), key_only_batch(vec![0]))
+            }
+            DeleteOnlyMergeCase::WhenMatchedDeleteWithZeroInserts => {
+                let mut builder = MergeInsertBuilder::try_new(dataset, vec!["a".into()]).unwrap();
+                builder
+                    .when_matched(WhenMatched::Delete)
+                    .when_not_matched(WhenNotMatched::InsertAll);
+                (builder.try_build().unwrap(), full_fixture_batch(vec![1, 2]))
+            }
+            DeleteOnlyMergeCase::WholeFragmentFullSelection
+            | DeleteOnlyMergeCase::WholeFragmentNoAffectedRows => {
+                let mut builder = MergeInsertBuilder::try_new(dataset, vec!["a".into()]).unwrap();
+                builder
+                    .when_matched(WhenMatched::Delete)
+                    .when_not_matched(WhenNotMatched::DoNothing);
+                (builder.try_build().unwrap(), key_only_batch(vec![0, 1, 2]))
+            }
+            DeleteOnlyMergeCase::ControlOverlayOnKeptRow => {
+                let mut builder = MergeInsertBuilder::try_new(dataset, vec!["a".into()]).unwrap();
+                builder
+                    .when_matched(WhenMatched::Delete)
+                    .when_not_matched(WhenNotMatched::DoNothing);
+                (builder.try_build().unwrap(), key_only_batch(vec![1]))
+            }
+        }
+    };
+
+    // Stage the delete-only merge_insert at the stale read version.
+    let (staged_job, staged_source) = build_job(stale.clone());
+    let staged = staged_job
+        .execute_uncommitted_batches(vec![staged_source])
+        .await
+        .unwrap();
+    let Operation::Update {
+        removed_fragment_ids,
+        updated_fragments,
+        new_fragments,
+        ..
+    } = &staged.transaction.operation
+    else {
+        panic!(
+            "expected delete-only merge_insert to stage Operation::Update, got {:?}",
+            staged.transaction.operation
+        );
+    };
+    assert!(
+        new_fragments.is_empty(),
+        "test requires a delete-only Update with empty new_fragments"
+    );
+    if matches!(
+        kind,
+        DeleteOnlyMergeCase::WholeFragmentFullSelection
+            | DeleteOnlyMergeCase::WholeFragmentNoAffectedRows
+    ) {
+        assert_eq!(removed_fragment_ids, &vec![0]);
+        assert!(updated_fragments.is_empty());
+    }
+
+    // Commit a concurrent DataOverlay on fragment 0, offset 2 (originally a=2, c=102).
+    match kind {
+        DeleteOnlyMergeCase::WhenNotMatchedBySourceDelete
+        | DeleteOnlyMergeCase::ControlOverlayOnKeptRow => {
+            commit_single_cell_overlay(&stale, 0, 2, "c", OVERLAY_VALUE).await;
+        }
+        DeleteOnlyMergeCase::WhenMatchedDelete
+        | DeleteOnlyMergeCase::WhenMatchedDeleteWithZeroInserts
+        | DeleteOnlyMergeCase::WholeFragmentFullSelection
+        | DeleteOnlyMergeCase::WholeFragmentNoAffectedRows => {
+            commit_single_cell_overlay(&stale, 0, 2, "a", 99).await;
+        }
+    }
+
+    // Committing the staged transaction directly must conflict on overlaid
+    // removed rows and land without conflict when the overlay only covers kept rows.
+    let mut commit_builder = CommitBuilder::new(stale.clone()).with_max_retries(0);
+    match kind {
+        DeleteOnlyMergeCase::WholeFragmentFullSelection => {
+            let mut full = RowAddrTreeMap::new();
+            full.insert_fragment(0);
+            commit_builder = commit_builder.with_affected_rows(full);
+        }
+        DeleteOnlyMergeCase::WholeFragmentNoAffectedRows => {}
+        _ => {
+            commit_builder =
+                commit_builder.with_affected_rows(staged.affected_rows.clone().unwrap());
+        }
+    }
+    let staged_commit = commit_builder.execute(staged.transaction).await;
+
+    if matches!(kind, DeleteOnlyMergeCase::ControlOverlayOnKeptRow) {
+        let committed = staged_commit
+            .expect("delete-only merge_insert must land over an overlay on a kept row");
+        let after = committed.scan().try_into_batch().await.unwrap();
+        assert_eq!(int_column(&after, "a"), vec![0, 2, 3, 4, 5]);
+        assert_eq!(
+            int_column(&after, "c"),
+            vec![100, OVERLAY_VALUE, 103, 104, 105]
+        );
+        return;
+    }
+
+    let err = staged_commit.expect_err(
+        "stale delete-only merge_insert must conflict instead of deleting an overlaid row",
+    );
+    assert!(
+        matches!(err, Error::RetryableCommitConflict { .. }),
+        "expected RetryableCommitConflict, got {err:?}"
+    );
+    assert!(err.to_string().contains("DataOverlay"), "{err}");
+
+    // Now run the same merge_insert end to end from the stale handle: it must
+    // retry against the overlaid version and preserve the overlaid row.
+    let (retry_job, retry_source) = build_job(stale.clone());
+    let (merged, stats) = retry_job.execute_batches(vec![retry_source]).await.unwrap();
+    assert!(
+        stats.num_attempts >= 2,
+        "expected merge_insert to retry on conflict, got {} attempt(s)",
+        stats.num_attempts
+    );
+    let after = merged.scan().try_into_batch().await.unwrap();
+    let mut keys = int_column(&after, "a");
+    keys.sort_unstable();
+    match kind {
+        DeleteOnlyMergeCase::WhenMatchedDelete => {
+            assert_eq!(keys, vec![0, 3, 4, 5, 99]);
+            assert_eq!(stats.num_deleted_rows, 1);
+        }
+        DeleteOnlyMergeCase::WhenNotMatchedBySourceDelete => {
+            assert_eq!(int_column(&after, "a"), vec![0, 2]);
+            assert_eq!(int_column(&after, "c"), vec![100, OVERLAY_VALUE]);
+            assert_eq!(stats.num_deleted_rows, 4);
+        }
+        DeleteOnlyMergeCase::WhenMatchedDeleteWithZeroInserts => {
+            assert_eq!(keys, vec![0, 2, 3, 4, 5, 99]);
+            assert_eq!(stats.num_deleted_rows, 1);
+            assert_eq!(stats.num_inserted_rows, 1);
+        }
+        DeleteOnlyMergeCase::WholeFragmentFullSelection
+        | DeleteOnlyMergeCase::WholeFragmentNoAffectedRows => {
+            assert_eq!(keys, vec![3, 4, 5, 99]);
+            assert_eq!(stats.num_deleted_rows, 2);
+        }
+        DeleteOnlyMergeCase::ControlOverlayOnKeptRow => unreachable!(),
+    }
 }
 
 /// A `Delete` must not reinstate a data file a concurrent `Project` pruned.
@@ -577,7 +1042,8 @@ fn int_column(batch: &arrow_array::RecordBatch, name: &str) -> Vec<i32> {
 ///
 /// Cells that are excluded in the current matrix are re-emitted as `!` rather
 /// than as whatever they do, so regenerating never silently turns a known bug
-/// back into an expectation.
+/// back into an expectation. Cells stricter than their [`legacy_bar`] are
+/// emitted with the `*` gap marker.
 #[tokio::test]
 #[ignore = "discovery tool, not an assertion; regenerates the MATRIX grid"]
 // Stdout is the output format here: this test's job is to emit a grid to paste
@@ -587,16 +1053,23 @@ async fn discover() {
     let mut observed = HashMap::new();
     for ours in Scenario::ALL {
         for theirs in Scenario::ALL {
-            let symbol = if known_bug(ours, theirs).is_some() {
-                '!'
+            let outcome = if known_bug(ours, theirs).is_some() {
+                None
             } else {
-                run(ours, theirs, Footprint::Same).await.0.symbol()
+                Some(run(ours, theirs, Placement::Same).await.0)
             };
-            observed.insert((ours, theirs), symbol);
+            observed.insert((ours, theirs), outcome);
         }
     }
+    let observed_outcome = |ours, theirs| observed[&(ours, theirs)];
     println!(
         "{}",
-        render_matrix(|ours, theirs| observed[&(ours, theirs)])
+        render_matrix(|ours, theirs| match observed_outcome(ours, theirs) {
+            None => "!".to_string(),
+            Some(outcome) if stricter_than_legacy(ours, theirs, outcome, observed_outcome) => {
+                format!("{}*", outcome.symbol())
+            }
+            Some(outcome) => outcome.symbol().to_string(),
+        })
     );
 }

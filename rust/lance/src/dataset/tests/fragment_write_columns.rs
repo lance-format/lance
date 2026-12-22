@@ -113,7 +113,7 @@ async fn staged_page_count(dataset: &Dataset, options: FileWriterOptions) -> usi
         .unwrap();
     let path = dataset.data_dir().join(group.1.path.as_str());
     let scheduler = ScanScheduler::new(
-        dataset.object_store.clone(),
+        dataset.table_state.object_store.clone(),
         SchedulerConfig::default_for_testing(),
     );
     let file = scheduler
@@ -124,7 +124,10 @@ async fn staged_page_count(dataset: &Dataset, options: FileWriterOptions) -> usi
         file,
         None,
         Default::default(),
-        &dataset.metadata_cache.file_metadata_cache(&path),
+        &dataset
+            .table_state
+            .metadata_cache
+            .file_metadata_cache(&path),
         FileReaderOptions::default(),
     )
     .await
@@ -359,7 +362,10 @@ fn values(batch: &RecordBatch, name: &str) -> Vec<Option<i32>> {
 fn point_schema(packed: bool) -> Arc<ArrowSchema> {
     let mut point = ArrowField::new("point", DataType::Struct(point_children()), false);
     if packed {
-        point.set_metadata([(PACKED_STRUCT_META_KEY.to_string(), "true".to_string())].into());
+        point.set_metadata(std::collections::HashMap::from([(
+            PACKED_STRUCT_META_KEY.to_string(),
+            "true".to_string(),
+        )]));
     }
     Arc::new(ArrowSchema::new(vec![point]))
 }
@@ -742,7 +748,10 @@ async fn test_stages_map_with_reordered_value_children() {
             DataType::Struct(entry_fields(value_children)),
             false,
         )
-        .with_metadata([("entry-semantic".to_string(), "kept".to_string())].into())
+        .with_metadata(std::collections::HashMap::from([(
+            "entry-semantic".to_string(),
+            "kept".to_string(),
+        )]))
     };
     let map_batch = |value_children: &Fields,
                      a: [i32; 2],
@@ -1203,6 +1212,7 @@ async fn test_physical_slice_read_preserves_deleted_positions() {
 
 async fn count_files(dataset: &Dataset) -> usize {
     dataset
+        .table_state
         .object_store
         .read_dir_all(&dataset.data_dir(), None)
         .try_fold(0usize, |count, _| async move { Ok(count + 1) })

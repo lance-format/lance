@@ -17,6 +17,7 @@ use datafusion::common::{
     tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion},
 };
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PhysicalExpr, PlanProperties,
     apply_expression_roots,
@@ -29,7 +30,7 @@ use lance_core::ROW_ADDR;
 use lance_datafusion::projection::ProjectionPlan;
 
 use crate::Dataset;
-use crate::dataset::TakeBuilder;
+use crate::dataset::take::take_stored_addresses;
 use crate::dataset::write::merge_insert::assign_action::Action;
 use crate::dataset::write::merge_insert::{
     MERGE_ACTION_COLUMN, MERGE_SOURCE_SENTINEL, target_blob_handling,
@@ -150,7 +151,7 @@ impl MergeConditionExec {
                     (qualifier.cloned(), field.clone())
                 })
                 .collect(),
-            Default::default(),
+            std::collections::HashMap::new(),
         )?;
         let eval_df_schema = match &take {
             Some(take) => read.join(&DFSchema::try_from_qualified_schema(
@@ -160,7 +161,19 @@ impl MergeConditionExec {
             None => read,
         };
         let eval_schema: SchemaRef = Arc::new(eval_df_schema.as_arrow().clone());
+        // `create_physical_expr` only coerces, and some functions, such as
+        // `coalesce`, cannot be executed before they are simplified.
+        let simplifier = ExprSimplifier::new(
+            SimplifyContext::builder()
+                .with_schema(Arc::new(eval_df_schema.clone()))
+                .with_config_options(Arc::new(session.config_options().clone()))
+                .with_query_execution_start_time(
+                    session.execution_props().query_execution_start_time,
+                )
+                .build(),
+        );
         let physical = |condition: Expr, clause: &str| -> DFResult<Arc<dyn PhysicalExpr>> {
+            let condition = simplifier.simplify(simplifier.coerce(condition, &eval_df_schema)?)?;
             let condition = session.create_physical_expr(condition, &eval_df_schema)?;
             let data_type = condition.data_type(eval_schema.as_ref())?;
             if data_type != DataType::Boolean {
@@ -310,10 +323,9 @@ impl Evaluator {
             .map(|&i| take(batch.column(i), &indices, None))
             .collect::<Result<Vec<_>, _>>()?;
         if let Some(take) = &self.take {
-            let taken =
-                TakeBuilder::try_new_from_addresses(self.dataset.clone(), addrs, take.clone())?
-                    .execute()
-                    .await?;
+            // The conditions were planned against the stored types, which for
+            // JSON is JSONB rather than the text a public take returns.
+            let taken = take_stored_addresses(&self.dataset, &addrs, take.clone()).await?;
             if taken.num_rows() != candidates.len() {
                 return Err(DataFusionError::Internal(format!(
                     "Took {} of {} rows for the merge insert conditions",

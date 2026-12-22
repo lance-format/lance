@@ -41,6 +41,27 @@ def test_write_no_schema(tmp_path):
     assert reader.read_all().to_table() == pa.table({"a": [1, 2, 3]})
 
 
+def test_write_empty_table_no_schema(tmp_path):
+    table = pa.table({"a": [1, 2, 3], "b": ["x", "y", "z"]})
+    empty = table.filter(pc.field("a") > 10)
+    assert empty.num_rows == 0
+
+    path = tmp_path / "foo.lance"
+    with LanceFileWriter(str(path)) as writer:
+        writer.write_batch(empty)
+
+    reader = LanceFileReader(str(path))
+    assert reader.metadata().schema == table.schema
+    assert reader.read_all().to_table() == empty
+
+    # Writing the empty table first does not stop later batches from being written.
+    path = tmp_path / "bar.lance"
+    with LanceFileWriter(str(path)) as writer:
+        writer.write_batch(empty)
+        writer.write_batch(table)
+    assert LanceFileReader(str(path)).read_all().to_table() == table
+
+
 def test_write_arrow_json_no_schema(tmp_path):
     path = tmp_path / "foo.lance"
     json_type = pa.json_()
@@ -88,7 +109,6 @@ def test_write_with_max_page_bytes(tmp_path):
         ) as writer:
             writer.write_batch(pa.table({"a": [1, 2, 3]}))
         reader = LanceFileReader(str(path))
-        # Only 2.0 splits large pages on write.   In 2.1+ we split on read.
         expected_pages = 3 if version == "2.0" else 1
         assert len(reader.metadata().columns[0].pages) == expected_pages
 
@@ -134,33 +154,34 @@ def test_size_bytes_with_session(tmp_path):
     assert writer.size_bytes == os.path.getsize(tmp_path / "foo.lance")
 
 
-def _metadata_cache_hits(session):
-    return session.cache_diagnostics()["metadata"]["activity"]["hits"]
+def _metadata_cache_misses(session):
+    return session.cache_diagnostics()["metadata"]["activity"]["misses"]
 
 
-def test_file_reader_uses_session_metadata_cache(tmp_path):
+@pytest.mark.parametrize("cache_enabled", [True, False], ids=["cached", "uncached"])
+def test_file_reader_uses_session_metadata_cache(tmp_path, cache_enabled):
     path = tmp_path / "foo.lance"
-    with LanceFileWriter(str(path)) as writer:
+    with LanceFileWriter(str(path), version="2.2") as writer:
         writer.write_batch(pa.table({"a": [1, 2, 3, 4]}))
 
-    session = Session(metadata_cache_size_bytes=1 << 20)
+    session = Session(metadata_cache_size_bytes=(1 << 20) if cache_enabled else 0)
     before = session.size_bytes()
     reader = LanceFileReader(str(path), session=session)
     assert reader.read_all().to_table() == pa.table({"a": [1, 2, 3, 4]})
-    # Reading through the session populates its metadata cache.
-    assert session.size_bytes() > before
+    assert (session.size_bytes() > before) == cache_enabled
 
-    # Reading the same pages again through the same reader serves them from the
-    # session cache instead of reading them from storage again.
-    hits_before = _metadata_cache_hits(session)
+    # A warm read can reuse the initialized scheduler before looking up metadata.
+    # With caching disabled, the same read has to load page metadata again.
+    misses_before = _metadata_cache_misses(session)
+    assert misses_before > 0
     assert reader.read_range(1, 2).to_table() == pa.table({"a": [2, 3]})
     assert reader.take_rows([0, 3]).to_table() == pa.table({"a": [1, 4]})
-    assert _metadata_cache_hits(session) > hits_before
+    assert (_metadata_cache_misses(session) > misses_before) == (not cache_enabled)
 
 
 def test_file_session_uses_session_metadata_cache(tmp_path):
     path = tmp_path / "foo.lance"
-    with LanceFileWriter(str(path)) as writer:
+    with LanceFileWriter(str(path), version="2.2") as writer:
         writer.write_batch(pa.table({"a": [1, 2, 3]}))
 
     session = Session(metadata_cache_size_bytes=1 << 20)
@@ -170,9 +191,10 @@ def test_file_session_uses_session_metadata_cache(tmp_path):
     assert reader.read_all().to_table() == pa.table({"a": [1, 2, 3]})
     assert session.size_bytes() > before
 
-    hits_before = _metadata_cache_hits(session)
+    misses_before = _metadata_cache_misses(session)
+    assert misses_before > 0
     assert reader.read_range(0, 2).to_table() == pa.table({"a": [1, 2]})
-    assert _metadata_cache_hits(session) > hits_before
+    assert _metadata_cache_misses(session) == misses_before
 
 
 def test_file_reader_without_session_does_not_touch_cache(tmp_path):
@@ -258,6 +280,11 @@ def test_take(tmp_path):
     # Can't read out of range
     with pytest.raises(ValueError):
         reader.take_rows([0, 100]).to_table()
+    # Indices beyond u32 must be rejected, not wrapped around to another row.
+    with pytest.raises(ValueError, match="up to 4294967295, got 4294967299"):
+        reader.take_rows([0, 2**32 + 3]).to_table()
+    with pytest.raises(ValueError, match="up to 4294967295, got 4294967373"):
+        reader.take_rows([2**32 + 77]).to_table()
 
     table = reader.take_rows([0, 77, 83]).to_table()
     assert table == pa.table({"a": [0, 77, 83]})
@@ -919,6 +946,60 @@ def test_session_list_with_delimiter(tmp_path):
     empty = session.list_with_delimiter("nonexistent")
     assert empty.common_prefixes == []
     assert empty.objects == []
+
+
+def test_session_list_returns_usable_paths(tmp_path):
+    # Listed paths must name the same files when passed back to the session,
+    # including characters that object store paths percent-encode.
+    session = LanceFileSession(str(tmp_path))
+    schema = pa.schema([pa.field("x", pa.int64())])
+    names = ["a#1.lance", "b%20c.lance", "d[0]/e~f.lance"]
+    for name in names:
+        with session.open_writer(name, schema=schema) as writer:
+            writer.write_batch(pa.table({"x": [1]}))
+
+    listed = sorted(session.list())
+    assert listed == sorted(names)
+    for name in listed:
+        assert session.contains(name)
+        assert session.open_reader(name).read_all().to_table().num_rows == 1
+
+    result = session.list_with_delimiter()
+    assert result.common_prefixes == ["d[0]"]
+    assert sorted(result.objects) == ["a#1.lance", "b%20c.lance"]
+    assert session.list_with_delimiter("d[0]").objects == ["d[0]/e~f.lance"]
+
+
+def test_session_list_rejects_names_without_a_session_path(tmp_path):
+    # A file created outside the session with a literal escape in its name has
+    # no session path. Its decoded name is the nested file `a/b.lance`, and its
+    # stored spelling is the name of the sibling the session writes for
+    # "a%2Fb.lance", so listing it fails instead of returning an aliased name.
+    schema = pa.schema([pa.field("x", pa.int64())])
+    session = LanceFileSession(str(tmp_path))
+    with session.open_writer("a/b.lance", schema=schema) as writer:
+        writer.write_batch(pa.table({"x": [1]}))
+    with session.open_writer("a%2Fb.lance", schema=schema) as writer:
+        writer.write_batch(pa.table({"x": [2]}))
+    assert sorted(session.list()) == ["a%2Fb.lance", "a/b.lance"]
+    assert session.list_with_delimiter().objects == ["a%2Fb.lance"]
+
+    (tmp_path / "a%2Fb.lance").write_bytes(b"literal")
+    with pytest.raises(OSError, match="no session path"):
+        session.list()
+    with pytest.raises(OSError, match="no session path"):
+        session.list_with_delimiter()
+
+    # Each session name still addresses its own file.
+    assert session.open_reader("a/b.lance").read_all().to_table()["x"].to_pylist() == [
+        1
+    ]
+    assert session.open_reader("a%2Fb.lance").read_all().to_table()[
+        "x"
+    ].to_pylist() == [2]
+    session.delete_file("a%2Fb.lance")
+    assert (tmp_path / "a%2Fb.lance").read_bytes() == b"literal"
+    assert (tmp_path / "a" / "b.lance").exists()
 
 
 def test_session_contains(tmp_path):

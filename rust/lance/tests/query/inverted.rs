@@ -264,18 +264,16 @@ async fn test_invalid_json_fts_query_returns_error(#[case] combined_fields: bool
     let schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("id", DataType::Int32, false),
         ArrowField::new("doc", DataType::Utf8, false).with_metadata(
-            [(
+            std::collections::HashMap::from([(
                 ARROW_EXT_NAME_KEY.to_string(),
                 ARROW_JSON_EXT_NAME.to_string(),
-            )]
-            .into(),
+            )]),
         ),
         ArrowField::new("other_doc", DataType::Utf8, false).with_metadata(
-            [(
+            std::collections::HashMap::from([(
                 ARROW_EXT_NAME_KEY.to_string(),
                 ARROW_JSON_EXT_NAME.to_string(),
-            )]
-            .into(),
+            )]),
         ),
     ]));
     let batch = RecordBatch::try_new(

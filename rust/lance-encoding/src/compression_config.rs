@@ -9,6 +9,10 @@
 use std::collections::HashMap;
 
 use arrow_schema::DataType;
+use lance_arrow::DataTypeExt;
+use lance_core::{Error, Result, datatypes::Field};
+
+use crate::constants::MINICHUNK_SIZE_META_KEY;
 
 /// Byte stream split encoding mode
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -125,7 +129,8 @@ pub struct CompressionFieldParams {
     /// General compression and its level are configured independently.
     pub axis_delta: Option<AxisDeltaMode>,
 
-    /// Minichunk size threshold for encoding
+    /// Target uncompressed bytes per mini-block chunk. Unset uses the codec default.
+    /// Fixed-width mini-blocks support this target in Lance 2.2 and later.
     pub minichunk_size: Option<i64>,
 }
 
@@ -138,7 +143,11 @@ impl CompressionParams {
         }
     }
 
-    /// Get effective parameters for a field (merging type params and column params)
+    /// Apply the type defaults and then one matching column rule.
+    ///
+    /// An exact name wins. Among patterns with a single `*`, the one with the
+    /// most literal characters wins, with ties going to the lexicographically
+    /// greatest pattern.
     pub fn get_field_params(
         &self,
         field_name: &str,
@@ -152,22 +161,76 @@ impl CompressionParams {
             params.merge(type_params);
         }
 
-        // Apply column-level parameters (highest priority)
-        // First check exact match
-        if let Some(col_params) = self.columns.get(field_name) {
+        let column_params = self.columns.get(field_name).or_else(|| {
+            self.columns
+                .iter()
+                .filter(|(pattern, _)| matches_pattern(field_name, pattern))
+                .max_by_key(|(pattern, _)| (pattern.chars().count(), pattern.as_str()))
+                .map(|(_, params)| params)
+        });
+        if let Some(col_params) = column_params {
             params.merge(col_params);
-        } else {
-            // Check pattern matching
-            for (pattern, col_params) in &self.columns {
-                if matches_pattern(field_name, pattern) {
-                    params.merge(col_params);
-                    break; // Use first matching pattern
-                }
-            }
         }
 
         params
     }
+
+    /// Validate the effective mini-block byte target, with field metadata taking
+    /// precedence over programmatic column and type settings. Binary-like fields
+    /// keep their historical metadata parsing. `max_binary_metadata_size` sets
+    /// the largest binary metadata hint accepted by the selected file version.
+    /// A nonpositive legacy hint is handled by the binary encoder and returns `None`.
+    pub fn minichunk_size(
+        &self,
+        field: &Field,
+        max_binary_metadata_size: Option<i64>,
+    ) -> Result<Option<u64>> {
+        let metadata = minichunk_size_from_metadata(field);
+        if matches!(&metadata, Ok(None)) && self.columns.is_empty() && self.types.is_empty() {
+            return Ok(None);
+        }
+        let data_type = field.data_type();
+        let metadata_size = if data_type.is_binary_like() {
+            let metadata_size = metadata
+                .ok()
+                .flatten()
+                .filter(|&size| max_binary_metadata_size.is_none_or(|max| size <= max));
+            if let Some(size) = metadata_size {
+                // The binary codec accepts signed metadata hints. In particular,
+                // a nonpositive hint still selects its minimum chunk cardinality.
+                return Ok(u64::try_from(size).ok().filter(|&size| size > 0));
+            }
+            None
+        } else if data_type.is_fixed_stride() || matches!(data_type, DataType::Interval(_)) {
+            metadata?
+        } else {
+            // Dictionary and packed columns do not use the field's value target.
+            return Ok(None);
+        };
+        let size = metadata_size.or_else(|| {
+            self.get_field_params(&field.name, &data_type)
+                .minichunk_size
+        });
+        size.map(|size| {
+            if size <= 0 {
+                return Err(Error::invalid_input(format!(
+                    "Field '{}' has {MINICHUNK_SIZE_META_KEY}={size}; expected a positive byte count",
+                    field.name
+                )));
+            }
+            Ok(size as u64)
+        })
+        .transpose()
+    }
+}
+
+pub(crate) fn minichunk_size_from_metadata(field: &Field) -> Result<Option<i64>> {
+    field.metadata.get(MINICHUNK_SIZE_META_KEY).map(|size| {
+        size.parse().map_err(|_| Error::invalid_input(format!(
+            "Field '{}' has {MINICHUNK_SIZE_META_KEY}='{size}'; expected a positive integer byte count",
+            field.name
+        )))
+    }).transpose()
 }
 
 impl Default for CompressionParams {
@@ -342,30 +405,29 @@ mod tests {
         assert_eq!(field_params.rle_threshold, Some(0.3)); // From column (overrides type)
     }
 
-    #[test]
-    fn test_exact_match_priority() {
+    #[rstest::rstest]
+    #[case::exact("feature_id", "feature_id", "feature*_id")]
+    #[case::catch_all("feature_id", "feature_*", "*")]
+    #[case::suffix("feature_id", "*_id", "f*")]
+    #[case::infix("feature_id", "feat*_id", "feat*")]
+    #[case::tie("feature_id", "fea*", "*_id")]
+    #[case::unicode("🦀id", "*id", "🦀*")]
+    fn test_column_match_priority(#[case] name: &str, #[case] winner: &str, #[case] other: &str) {
         let mut params = CompressionParams::new();
+        let expected = CompressionFieldParams {
+            compression: Some("zstd".into()),
+            minichunk_size: Some(64 * 1024),
+            ..Default::default()
+        };
+        let fallback = CompressionFieldParams {
+            compression: Some("lz4".into()),
+            minichunk_size: Some(4 * 1024),
+            rle_threshold: Some(0.5),
+            ..Default::default()
+        };
+        params.columns.insert(winner.into(), expected.clone());
+        params.columns.insert(other.into(), fallback);
 
-        // Add pattern
-        params.columns.insert(
-            "*_id".to_string(),
-            CompressionFieldParams {
-                compression: Some("lz4".to_string()),
-                ..Default::default()
-            },
-        );
-
-        // Add exact match
-        params.columns.insert(
-            "user_id".to_string(),
-            CompressionFieldParams {
-                compression: Some("zstd".to_string()),
-                ..Default::default()
-            },
-        );
-
-        // Exact match should win
-        let field_params = params.get_field_params("user_id", &DataType::Int32);
-        assert_eq!(field_params.compression, Some("zstd".to_string()));
+        assert_eq!(params.get_field_params(name, &DataType::Int64), expected);
     }
 }

@@ -351,15 +351,17 @@ def benchmark_tpch_encodings(
 
 """
 Data generation (sift)
-    nvecs = 1000000
-    ndims = 128
-    with open("../sift/sift_base.fvecs", mode="rb") as fobj:
-        buf = fobj.read()
-        data = np.array(struct.unpack("<128000000f",
-                        buf[4 : 4 + 4 * nvecs * ndims])).reshape((nvecs, ndims))
-        dd = dict(zip(range(nvecs), data))
+    import numpy as np
+    from lance.vector import vec_to_table
 
-    table = vec_to_table(dd)
+    nvecs, ndims = 1_000_000, 128
+    record = np.dtype([("dimension", "<i4"), ("vector", "<f4", (ndims,))])
+    rows = np.fromfile("../sift/sift_base.fvecs", dtype=record, count=nvecs)
+    if len(rows) != nvecs or not np.all(rows["dimension"] == ndims):
+        raise ValueError("Expected one million complete 128-dimensional SIFT vectors")
+
+    table = vec_to_table(rows["vector"])
+    table = table.add_column(0, "id", pa.array(np.arange(nvecs)))
     parquet_path = "/tmp/sift1m.parquet"
 
 """

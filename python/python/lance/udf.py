@@ -15,7 +15,7 @@ from .dependencies import (
     _check_for_pandas,
 )
 from .dependencies import pandas as pd
-from .types import _coerce_reader
+from .types import _coerce_reader, _rebase_nested_structs
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -64,7 +64,7 @@ class BatchUDF:
             f"Output schema of function does not match the expected schema. "
             f"Expected:\n{self.output_schema}\nGot:\n{result.schema}"
         )
-        return result
+        return _rebase_nested_structs(result)
 
 
 def batch_udf(
@@ -137,6 +137,13 @@ class BatchUDFCheckpoint:
             # One table to store fully written (but not committed) fragments.
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS fragments (fragment_id INT, data BLOB)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS batches_lookup "
+                "ON batches(fragment_id, batch_index)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS fragments_lookup ON fragments(fragment_id)"
             )
             conn.commit()
 

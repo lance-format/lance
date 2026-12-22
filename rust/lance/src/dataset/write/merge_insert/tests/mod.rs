@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+mod adaptive;
 mod basic;
 mod concurrency;
 /// `UpdateIf` / `DeleteIf` conditions over target columns are evaluated by
 /// `MergeConditionExec` on the rows they gate, never through the target scan.
 mod deferred_conditions;
 mod indexed;
+mod overlap_write;
 mod semantics;
 mod subcols;
 mod subcols_indexed;

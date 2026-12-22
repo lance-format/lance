@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 
 use lance_core::{Error, Result};
 use lance_index::scalar::inverted::InvertedIndex;
-use lance_index::scalar::inverted::document_tokenizer::{DocType, JsonTokenizer, LanceTokenizer};
+use lance_index::scalar::inverted::document_tokenizer::LanceTokenizer;
 use lance_index::scalar::inverted::query::{FtsQuery, Tokens, try_collect_query_tokens};
 use lance_index::scalar::inverted::tokenizer::document_tokenizer::TextTokenizer;
 use lance_tokenizer::{SimpleTokenizer, TextAnalyzer};
@@ -124,28 +124,10 @@ pub(super) fn fmt_tokenized_compound_query(
 }
 
 /// Fall back to the default simple tokenizer when no on-disk FTS segment exists.
-pub(super) fn default_text_tokenizer() -> Box<dyn LanceTokenizer> {
+pub fn default_text_tokenizer() -> Box<dyn LanceTokenizer> {
     Box::new(TextTokenizer::new(
         TextAnalyzer::builder(SimpleTokenizer::default()).build(),
     ))
-}
-
-pub(super) fn tokenizer_for_match_query(
-    index: &InvertedIndex,
-    fuzziness: Option<u32>,
-) -> Box<dyn LanceTokenizer> {
-    // Preserve the legacy explicit-fuzzy behavior, while AUTO fuzziness uses
-    // the index analyzer so its source terms share the indexed vocabulary's
-    // normalization and filtering.
-    if !matches!(fuzziness, Some(distance) if distance > 0) {
-        return index.tokenizer();
-    }
-
-    let analyzer = TextAnalyzer::from(SimpleTokenizer::default());
-    match index.tokenizer().doc_type() {
-        DocType::Text => Box::new(TextTokenizer::new(analyzer)),
-        DocType::Json => Box::new(JsonTokenizer::new(analyzer)),
-    }
 }
 
 pub(super) fn tokenize_compound_query(
@@ -159,7 +141,7 @@ pub(super) fn tokenize_compound_query(
     ) -> Result<()> {
         match query {
             FtsQuery::Match(query) => {
-                let mut tokenizer = tokenizer_for_match_query(index, query.fuzziness);
+                let mut tokenizer = index.tokenizer_for_match_query(query.fuzziness);
                 let tokens = try_collect_query_tokens(&query.terms, &mut tokenizer)?;
                 leaves.push(TokenizedQueryLeaf {
                     kind: TokenizedLeafKind::Match,
@@ -182,7 +164,7 @@ pub(super) fn tokenize_compound_query(
             }
             FtsQuery::MultiMatch(query) => {
                 for query in &query.match_queries {
-                    let mut tokenizer = tokenizer_for_match_query(index, query.fuzziness);
+                    let mut tokenizer = index.tokenizer_for_match_query(query.fuzziness);
                     let tokens = try_collect_query_tokens(&query.terms, &mut tokenizer)?;
                     leaves.push(TokenizedQueryLeaf {
                         kind: TokenizedLeafKind::Match,
@@ -244,7 +226,7 @@ pub(super) fn tokenize_cross_column_compound_query(
         match query {
             FtsQuery::Match(query) => {
                 let (index, column) = index_for_leaf(query.column.as_deref(), "Match", indices)?;
-                let mut tokenizer = tokenizer_for_match_query(index, query.fuzziness);
+                let mut tokenizer = index.tokenizer_for_match_query(query.fuzziness);
                 let tokens = try_collect_query_tokens(&query.terms, &mut tokenizer)?;
                 leaves.push(TokenizedQueryLeaf {
                     kind: TokenizedLeafKind::Match,
@@ -270,7 +252,7 @@ pub(super) fn tokenize_cross_column_compound_query(
                 for query in &query.match_queries {
                     let (index, column) =
                         index_for_leaf(query.column.as_deref(), "MultiMatch", indices)?;
-                    let mut tokenizer = tokenizer_for_match_query(index, query.fuzziness);
+                    let mut tokenizer = index.tokenizer_for_match_query(query.fuzziness);
                     let tokens = try_collect_query_tokens(&query.terms, &mut tokenizer)?;
                     leaves.push(TokenizedQueryLeaf {
                         kind: TokenizedLeafKind::Match,

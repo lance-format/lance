@@ -13,6 +13,7 @@ use lance_arrow::json::{ARROW_JSON_EXT_NAME, JsonArray, is_arrow_json_field, jso
 use lance_arrow::{ARROW_EXT_NAME_KEY, FixedSizeListArrayExt, RecordBatchExt};
 
 use crate::index::DatasetIndexExt;
+use crate::index::frag_reuse_with_stable_row_ids::is_hidden_by_frag_reuse;
 use arrow::compute::concat_batches;
 use arrow::datatypes::Int32Type;
 use arrow_array::cast::AsArray;
@@ -30,6 +31,7 @@ use lance_datafusion::exec::{ExecutionSummaryCounts, execute_plan};
 use lance_encoding::decoder::DecoderPlugins;
 use lance_file::reader::{FileReader, FileReaderOptions, describe_encoding};
 use lance_file::version::LanceFileVersion;
+use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::inverted::{
     SCORE_FIELD,
@@ -43,17 +45,93 @@ use lance_io::utils::CachedFileSize;
 use lance_linalg::distance::MetricType;
 use uuid::Uuid;
 
+use crate::dataset::index::frag_reuse::cleanup_frag_reuse_index;
+use crate::dataset::optimize::remapping::remap_column_index;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::scanner::{ColumnOrdering, DatasetRecordBatchStream, QueryFilter};
+use crate::dataset::transaction::{Operation, RewriteGroup, Transaction};
+use crate::dataset::write::CommitBuilder;
 use crate::dataset::write::WriteParams;
 use crate::dataset::{ColumnAlteration, NewColumnTransform};
+use crate::index::frag_reuse::frag_reuse_entry_appending;
+use crate::index::frag_reuse_reader::tests::prepare_partition;
 use crate::{Dataset, Error};
 use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::pq::PQBuildParams;
 use lance_index::vector::{DEFAULT_QUERY_PARALLELISM, Query};
+use lance_table::format::Fragment;
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 use tracing_mock::{expect, subscriber};
+
+/// `_rowaddr` and row counts come back from a scan that a scalar index serves, on the
+/// fragments the index covers and on the one appended after it was built.
+#[rstest]
+#[tokio::test]
+async fn test_scalar_indexed_scan_row_address(
+    #[values(LanceFileVersion::Legacy, LanceFileVersion::Stable)] version: LanceFileVersion,
+    #[values(IndexType::BTree, IndexType::ZoneMap)] index_type: IndexType,
+    #[values(false, true)] enable_stable_row_ids: bool,
+    #[values(false, true)] append: bool,
+) {
+    use arrow::datatypes::UInt64Type;
+    use lance_core::ROW_ADDR;
+    use lance_core::utils::address::RowAddress;
+
+    let batch = record_batch!(("i", Int32, (0..20).collect::<Vec<_>>())).unwrap();
+    let schema = batch.schema();
+    let params = WriteParams {
+        max_rows_per_file: 10,
+        data_storage_version: Some(version),
+        enable_stable_row_ids,
+        ..Default::default()
+    };
+    let reader = RecordBatchIterator::new([Ok(batch)], schema.clone());
+    let mut dataset = Dataset::write(reader, "memory://", Some(params))
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["i"],
+            index_type,
+            None,
+            &ScalarIndexParams::for_builtin(index_type.try_into().unwrap()),
+            true,
+        )
+        .await
+        .unwrap();
+    if append {
+        let batch = record_batch!(("i", Int32, (20..30).collect::<Vec<_>>())).unwrap();
+        let reader = RecordBatchIterator::new([Ok(batch)], schema);
+        dataset.append(reader, None).await.unwrap();
+    }
+
+    let filter = "i >= 5";
+    let end = if append { 30 } else { 20 };
+    assert_eq!(
+        dataset.count_rows(Some(filter.to_string())).await.unwrap(),
+        end as usize - 5
+    );
+
+    let mut scanner = dataset.scan();
+    scanner.with_row_address().filter(filter).unwrap();
+    let batch = scanner.try_into_batch().await.unwrap();
+    let values = batch["i"].as_primitive::<Int32Type>().values();
+    let addrs = batch[ROW_ADDR].as_primitive::<UInt64Type>().values();
+    let mut actual = values
+        .iter()
+        .copied()
+        .zip(addrs.iter().copied())
+        .collect::<Vec<_>>();
+    actual.sort_unstable();
+    let expected = (5..end)
+        .map(|i| {
+            let addr = RowAddress::new_from_parts(i as u32 / 10, i as u32 % 10);
+            (i, u64::from(addr))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+}
 
 #[rstest]
 #[case::struct_null_check(false, "c IS NOT NULL", vec![0, 1, 2])]
@@ -115,6 +193,59 @@ async fn test_partial_projection_with_filter_on_same_column(
     let result = scan.try_into_batch().await.unwrap();
     assert_eq!(result.schema().as_ref(), &expected_schema, "{filter}");
     assert_eq!(result, expected, "{filter}");
+}
+
+#[rstest]
+#[case::disjoint_lists("x NOT IN (1, 2) OR x NOT IN (3, 4)", vec![1, 2, 3])]
+#[case::negated_disjoint_lists("NOT (x IN (1, 2) AND x IN (3, 4))", vec![1, 2, 3])]
+#[case::column_items("x IN (y, 100) AND x IN (z, 200)", vec![1])]
+#[tokio::test]
+async fn test_filter_and_delete_with_two_in_lists(
+    #[case] filter: &str,
+    #[case] matching: Vec<i32>,
+    #[values(false, true)] indexed: bool,
+) {
+    // SQL leaves the row whose `x` is NULL out of every filter.
+    let batch = record_batch!(
+        ("id", Int32, [1, 2, 3, 4]),
+        ("x", Int32, [Some(1), Some(3), Some(5), None]),
+        ("y", Int32, [1, 3, 9, 9]),
+        ("z", Int32, [1, 9, 5, 9])
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    if indexed {
+        dataset
+            .create_index(
+                &["x"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+
+    let mut scan = dataset.scan();
+    scan.filter(filter).unwrap();
+    let result = scan.try_into_batch().await.unwrap();
+    let ids = result["id"].as_primitive::<Int32Type>().values().to_vec();
+    assert_eq!(ids, matching);
+
+    dataset.delete(filter).await.unwrap();
+    let kept = dataset.scan().try_into_batch().await.unwrap();
+    let ids = kept["id"].as_primitive::<Int32Type>().values().to_vec();
+    let expected = (1..=4)
+        .filter(|id| !matching.contains(id))
+        .collect::<Vec<_>>();
+    assert_eq!(ids, expected);
 }
 
 /// A scan reports the most bytes its plan held reserved in DataFusion's memory
@@ -361,10 +492,8 @@ async fn test_scan_wide_fixed_size_list_at_batch_boundary() {
         ),
     ]));
 
-    let batches = vec![
-        make_batch(schema.clone(), SHORT_ROWS, 0),
-        make_batch(schema.clone(), LONG_ROWS, 17),
-    ];
+    let expected = make_batch(schema.clone(), LONG_ROWS, 17);
+    let batches = vec![make_batch(schema.clone(), SHORT_ROWS, 0), expected.clone()];
     let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema.clone());
     let write_params = WriteParams {
         data_storage_version: Some(LanceFileVersion::V2_1),
@@ -378,25 +507,34 @@ async fn test_scan_wide_fixed_size_list_at_batch_boundary() {
     // The first column splits into 9 read chunks. The second column is a
     // higher-priority request that can reserve the remaining buffer while the
     // first column is still awaited.
-    let mut scanner = dataset.scan();
-    scanner.io_buffer_size(70 * 1024 * 1024);
-    scanner
-        .limit(Some(LONG_ROWS as i64), Some(SHORT_ROWS as i64))
-        .unwrap();
-    let mut stream = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        scanner.try_into_stream(),
-    )
-    .await
-    .expect("stream creation timed out")
-    .unwrap();
-    let batch = tokio::time::timeout(std::time::Duration::from_secs(20), stream.try_next())
+    for use_row_target in [true, false] {
+        let mut scanner = dataset.scan();
+        scanner.io_buffer_size(70 * 1024 * 1024);
+        if use_row_target {
+            // Keep the whole output in one batch to exercise the original deadlock.
+            scanner.batch_size(SHORT_ROWS + LONG_ROWS);
+        }
+        scanner
+            .limit(Some(LONG_ROWS as i64), Some(SHORT_ROWS as i64))
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            let mut stream = scanner.try_into_stream().await.unwrap();
+            let mut rows = 0;
+            while let Some(batch) = stream.try_next().await.unwrap() {
+                let count = batch.num_rows();
+                if use_row_target {
+                    assert_eq!(count, LONG_ROWS);
+                } else {
+                    assert!((1..LONG_ROWS).contains(&count));
+                }
+                assert_eq!(batch, expected.slice(rows, count));
+                rows += count;
+            }
+            assert_eq!(rows, LONG_ROWS);
+        })
         .await
-        .expect("first batch timed out")
-        .unwrap()
-        .unwrap();
-
-    assert_eq!(batch.num_rows(), LONG_ROWS);
+        .expect("wide scan timed out");
+    }
 }
 
 #[tokio::test]
@@ -421,6 +559,7 @@ async fn test_vector_filter_fts_search() {
         query_parallelism: DEFAULT_QUERY_PARALLELISM,
         dist_q_c: 0.0,
         approx_mode: Default::default(),
+        segment_ef: Default::default(),
         rq_graph_scoring: Default::default(),
     };
 
@@ -1066,6 +1205,93 @@ async fn test_fts_list_postfilter_vector_search(#[case] is_large_list: bool) {
     );
 }
 
+/// The text of a post-filter can sit in a struct the vector search carries
+/// completely, partly, or not at all.
+#[rstest]
+#[case::without_struct(&["id"])]
+#[case::sibling_only(&["id", "docs.title"])]
+#[case::whole_struct(&["id", "docs"])]
+#[tokio::test]
+async fn test_fts_nested_postfilter_vector_search(#[case] projection: &[&str]) {
+    // Only `body` is searched, so a match in `title` must not count.
+    let titles: ArrayRef = Arc::new(StringArray::from(vec!["a", "target", "c", "target"]));
+    let bodies: ArrayRef = Arc::new(StringArray::from(vec![
+        Some("target"),
+        Some("other"),
+        Some("other target"),
+        None,
+    ]));
+    let docs = StructArray::from(vec![
+        (
+            Arc::new(ArrowField::new("title", DataType::Utf8, true)),
+            titles,
+        ),
+        (
+            Arc::new(ArrowField::new("body", DataType::Utf8, true)),
+            bodies,
+        ),
+    ]);
+    let docs_field = ArrowField::new("docs", docs.data_type().clone(), true);
+    let docs: ArrayRef = Arc::new(docs);
+    let vectors = FixedSizeListArray::try_new_from_values(
+        Float32Array::from_iter_values((0..4).flat_map(|i| [i as f32; 2])),
+        2,
+    )
+    .unwrap();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("vector", vectors.data_type().clone(), false),
+        docs_field,
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..4)),
+            Arc::new(vectors),
+            docs,
+        ],
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["docs.body"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+
+    for prefilter in [true, false] {
+        let query = MatchQuery::new("target".to_owned()).with_column(Some("docs.body".to_owned()));
+        let mut scanner = dataset.scan();
+        scanner
+            .project(projection)
+            .unwrap()
+            .nearest("vector", &Float32Array::from(vec![0.0, 0.0]), 4)
+            .unwrap()
+            .prefilter(prefilter)
+            .filter_query(QueryFilter::Fts(FullTextSearchQuery::new_query(
+                FtsQuery::Match(query),
+            )))
+            .unwrap();
+        let plan = scanner.explain_plan(false).await.unwrap();
+        assert_eq!(plan.contains("FlatMatchFilter:"), !prefilter, "{plan}");
+        let result = scanner.try_into_batch().await.unwrap();
+        let mut ids = result["id"].as_primitive::<Int32Type>().values().to_vec();
+        ids.sort_unstable();
+        assert_eq!(ids, [0, 2], "prefilter={prefilter}\n{plan}");
+    }
+}
+
 #[tokio::test]
 async fn test_scan_limit_offset_preserves_json_extension_metadata() {
     let schema = Arc::new(ArrowSchema::new(vec![
@@ -1227,8 +1453,8 @@ async fn test_scan_miniblock_dictionary_out_of_line_bitpacking_does_not_panic() 
 
     let file_path = dataset.data_dir().join(data_file.path.as_str());
     let scheduler = ScanScheduler::new(
-        dataset.object_store.clone(),
-        SchedulerConfig::max_bandwidth(&dataset.object_store),
+        dataset.table_state.object_store.clone(),
+        SchedulerConfig::max_bandwidth(&dataset.table_state.object_store),
     );
     let file_scheduler = scheduler
         .open_file(&file_path, &CachedFileSize::unknown())
@@ -1593,6 +1819,17 @@ fn detection_batch(ids: std::ops::Range<i32>) -> RecordBatch {
 /// list-element index on `detections`, then a fourth fragment the indices do
 /// not cover.
 async fn detection_dataset(element_index: bool, enable_stable_row_ids: bool) -> Dataset {
+    detection_dataset_with(element_index, enable_stable_row_ids, false).await
+}
+
+/// [`detection_dataset`]; with `tagged`, a stable partition of the three
+/// fragments is committed before the indices exist, which gives the table a
+/// tagged fragment reuse history.
+async fn detection_dataset_with(
+    element_index: bool,
+    enable_stable_row_ids: bool,
+    tagged: bool,
+) -> Dataset {
     let params = WriteParams {
         max_rows_per_file: 500,
         enable_stable_row_ids,
@@ -1607,6 +1844,9 @@ async fn detection_dataset(element_index: bool, enable_stable_row_ids: bool) -> 
     )
     .await
     .unwrap();
+    if tagged {
+        stable_partition(&mut dataset).await;
+    }
     dataset
         .create_index(
             &["width"],
@@ -1637,8 +1877,48 @@ async fn detection_dataset(element_index: bool, enable_stable_row_ids: bool) -> 
         )
         .await
         .unwrap();
-    assert_eq!(dataset.get_fragments().len(), 4);
+    // A partition leaves two fragments for the three it rewrote.
+    assert_eq!(dataset.get_fragments().len(), if tagged { 3 } else { 4 });
     dataset
+}
+
+/// Partitions every live fragment into two destinations through the commit
+/// path, recording a stable-partition transition (a tagged history).
+async fn stable_partition(dataset: &mut Dataset) {
+    let reserve = Transaction::new(
+        dataset.manifest.version,
+        Operation::ReserveFragments { num_fragments: 2 },
+        None,
+    );
+    dataset
+        .apply_commit(reserve, &Default::default(), &Default::default())
+        .await
+        .unwrap();
+    let dest_base_id = dataset.manifest.max_fragment_id().unwrap() - 1;
+    let old_fragments: Vec<Fragment> = dataset.fragments().iter().cloned().collect();
+    let source_ids: Vec<u64> = old_fragments.iter().map(|fragment| fragment.id).collect();
+    let (transition, new_fragments) = prepare_partition(dataset, &source_ids, dest_base_id).await;
+    let read_version = dataset.manifest.version;
+    let frag_reuse_index = Some(
+        frag_reuse_entry_appending(dataset, vec![transition])
+            .await
+            .unwrap(),
+    );
+    *dataset = CommitBuilder::new(Arc::new(dataset.clone()))
+        .execute(Transaction::new(
+            read_version,
+            Operation::Rewrite {
+                groups: vec![RewriteGroup {
+                    old_fragments,
+                    new_fragments,
+                }],
+                rewritten_indices: vec![],
+                frag_reuse_index,
+            },
+            None,
+        ))
+        .await
+        .unwrap();
 }
 
 async fn any_element_ids(dataset: &Dataset, filter: &str, use_scalar_index: bool) -> Vec<i32> {
@@ -1913,6 +2193,188 @@ async fn test_element_index_delete_and_compaction(
     );
 }
 
+/// Compacts with `defer_index_remap`, which on a table with stable row IDs
+/// records the row-address moves in a fragment reuse index instead of
+/// remapping the indices. The list-element index applies that index, so
+/// readers keep using it.
+async fn compact_with_frag_reuse(dataset: &mut Dataset) {
+    let metrics = compact_files(
+        dataset,
+        CompactionOptions {
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(metrics.fragments_removed > 0);
+    assert!(dataset.manifest.uses_stable_row_ids());
+    assert!(
+        dataset
+            .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // `load_indices_by_name` already drops the segments hidden by the fragment
+    // reuse index, so only the unfiltered list can show one. Commit validation
+    // (`validate_frag_reuse_with_stable_row_ids`) makes the hidden assert
+    // defense in depth.
+    let segments = crate::index::loading::load_all_indices_by_name(dataset, "detections_idx")
+        .await
+        .unwrap();
+    assert!(!segments.is_empty(), "the manifest must keep the index");
+    for segment in &segments {
+        assert!(
+            !is_hidden_by_frag_reuse(segment),
+            "segment {} is hidden by the fragment reuse index",
+            segment.uuid
+        );
+    }
+    let uuids = |segments: &[lance_table::format::IndexMetadata]| {
+        let mut uuids = segments
+            .iter()
+            .map(|segment| segment.uuid)
+            .collect::<Vec<_>>();
+        uuids.sort();
+        uuids
+    };
+    let read = dataset
+        .load_indices_by_name("detections_idx")
+        .await
+        .unwrap();
+    assert_eq!(
+        uuids(&read),
+        uuids(&segments),
+        "readers must keep every segment"
+    );
+}
+
+/// Filters asked of a list-element index that applies a fragment reuse
+/// index, with the rows each keeps and whether the index answers it without a
+/// recheck: a match, its negation, which keeps neither the NULL lists nor the
+/// lists with a NULL detection, and one with a condition on a non-key field.
+fn frag_reuse_filters() -> [(String, DetectionCheck, bool); 3] {
+    [
+        (
+            CAR_ABOVE_09.to_string(),
+            |_, d| any_detection(d, is_car_above_09) == Some(true),
+            true,
+        ),
+        (
+            format!("NOT {CAR_ABOVE_09}"),
+            |_, d| any_detection(d, is_car_above_09) == Some(false),
+            true,
+        ),
+        (
+            "any_element(detections, 'label = ''car'' AND confidence > 0.9 AND area > 10000')"
+                .to_string(),
+            |_, d| any_detection(d, |d| is_car_above_09(d) && d.2 > 10000.0) == Some(true),
+            false,
+        ),
+    ]
+}
+
+/// Asserts, for each of [`frag_reuse_filters`], that the list-element index
+/// alone (`fast_search`) keeps the fixture's answer over `indexed`, and
+/// that the index with a scan of the unindexed fragments, and a scan alone,
+/// keep the rows of `live`. The index-only answer excludes the rows it does
+/// not cover, at the append step. `fast_search` skips unindexed fragments only
+/// while the plan uses the index, which the plan assert checks.
+async fn assert_frag_reuse_answers(dataset: &Dataset, live: &[i32], indexed: &[i32], step: &str) {
+    let keeps = |ids: &[i32], keep: DetectionCheck| {
+        ids.iter()
+            .copied()
+            .filter(|id| {
+                let (width, detections) = detection_row(*id);
+                keep(width, &detections)
+            })
+            .collect::<Vec<_>>()
+    };
+    for (filter, keep, exact) in frag_reuse_filters() {
+        let expected_indexed = keeps(indexed, keep);
+        let expected_live = keeps(live, keep);
+        assert!(
+            !expected_indexed.is_empty(),
+            "{step}: `{filter}` should match"
+        );
+        if indexed.len() < live.len() {
+            assert!(
+                expected_live.len() > expected_indexed.len(),
+                "{step}: appended rows must match `{filter}`"
+            );
+        }
+        let plan = explain(dataset, &filter).await;
+        assert!(
+            plan.contains("ListElement(detections"),
+            "{step}: `{filter}`: {plan}"
+        );
+        assert_eq!(
+            !plan.contains("recheck"),
+            exact,
+            "{step}: `{filter}`: {plan}"
+        );
+        assert_eq!(
+            scan_any_element_ids(dataset, &filter, true, true).await,
+            expected_indexed,
+            "{step}: `{filter}`, index only"
+        );
+        for use_scalar_index in [true, false] {
+            assert_eq!(
+                any_element_ids(dataset, &filter, use_scalar_index).await,
+                expected_live,
+                "{step}: `{filter}`, index: {use_scalar_index}"
+            );
+        }
+    }
+}
+
+/// On a table with stable row IDs, a compaction may defer the index remap:
+/// the list-element index then answers through the fragment reuse index,
+/// alone (`fast_search`) for the rewritten fragments, and its answers match a
+/// scan after the compaction, after `optimize_indices`, and after an append.
+#[tokio::test]
+async fn test_element_index_applies_frag_reuse_with_stable_row_ids() {
+    let mut dataset = detection_dataset(true, true).await;
+    dataset
+        .optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
+    dataset.delete("id >= 100 AND id < 600").await.unwrap();
+    let mut live = (0..DETECTION_ROWS)
+        .filter(|id| !(100..600).contains(id))
+        .collect::<Vec<_>>();
+
+    compact_with_frag_reuse(&mut dataset).await;
+    assert_eq!(
+        scan_any_element_ids(&dataset, CAR_ABOVE_09, true, true).await,
+        live.iter()
+            .copied()
+            .filter(|id| any_detection(&detection_row(*id).1, is_car_above_09) == Some(true))
+            .collect::<Vec<_>>()
+    );
+    assert_frag_reuse_answers(&dataset, &live, &live, "deferred compaction").await;
+
+    dataset
+        .optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
+    assert_frag_reuse_answers(&dataset, &live, &live, "optimize_indices").await;
+
+    let appended = DETECTION_ROWS..DETECTION_ROWS + 300;
+    let batch = detection_batch(appended.clone());
+    let schema = batch.schema();
+    dataset
+        .append(RecordBatchIterator::new(vec![Ok(batch)], schema), None)
+        .await
+        .unwrap();
+    // The appended rows are not indexed: only a scan sees them.
+    let indexed = live.clone();
+    live.extend(appended);
+    assert_frag_reuse_answers(&dataset, &live, &indexed, "append").await;
+}
+
 /// The `detections` column of `detection_batch(ids)` with its element fields
 /// named `names` in place, values unmoved.
 fn detections_named(ids: std::ops::Range<i32>, names: [&str; 3]) -> RecordBatch {
@@ -1965,9 +2427,29 @@ async fn explain(dataset: &Dataset, filter: &str) -> String {
 /// (a key) and `area` (not a key), both floats, must not let `confidence`
 /// conditions use the index; `area` conditions now do. An update after the swap,
 /// through an index opened before it, reads the key from its new name.
+///
+/// With `has_frag_reuse`, the table has stable row IDs and a compaction first
+/// records its row-address moves in a fragment reuse index, which the index
+/// applies whenever it is loaded, the reload after the renames included.
+#[rstest]
 #[tokio::test]
-async fn test_element_index_follows_renamed_key_fields() {
-    let mut dataset = detection_dataset(true, false).await;
+async fn test_element_index_follows_renamed_key_fields(
+    #[values(false, true)] has_frag_reuse: bool,
+) {
+    let mut dataset = detection_dataset(true, has_frag_reuse).await;
+    if has_frag_reuse {
+        dataset
+            .optimize_indices(&OptimizeOptions::default())
+            .await
+            .unwrap();
+        compact_with_frag_reuse(&mut dataset).await;
+    }
+    let fields_before = crate::index::loading::load_all_indices_by_name(&dataset, "detections_idx")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|segment| segment.fields)
+        .collect::<Vec<_>>();
     // Open the index before the renames, so it is cached under the old names.
     assert_eq!(
         any_element_ids(&dataset, CAR_ABOVE_09, true).await,
@@ -1985,6 +2467,16 @@ async fn test_element_index_follows_renamed_key_fields() {
             .await
             .unwrap();
     }
+    let fields_after = crate::index::loading::load_all_indices_by_name(&dataset, "detections_idx")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|segment| segment.fields)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        fields_after, fields_before,
+        "renames changed dependency IDs"
+    );
     let batch = detections_named(
         DETECTION_ROWS..DETECTION_ROWS + 400,
         ["label", "area", "confidence"],
@@ -2035,17 +2527,116 @@ async fn test_element_index_follows_renamed_key_fields() {
     assert!(plan.contains("recheck"), "{plan}");
 }
 
-/// Dropping a key field leaves the index in place but unusable: queries scan,
-/// and optimizing skips it.
+/// The history the table carries when its list-element key field is dropped.
+#[derive(Clone, Copy, Debug)]
+enum KeyDropHistory {
+    None,
+    /// A tagged fragment reuse history, recorded before the indices exist.
+    Tagged,
+    /// Stable row IDs with a deferred compaction already recorded.
+    StableRowIds,
+    /// A tagged history whose deferred compaction ran while the key still
+    /// resolved, so the segment kept provenance until the key was dropped.
+    TaggedAfterDefer,
+}
+
+async fn frag_reuse_entry_version(dataset: &Dataset) -> Option<i32> {
+    crate::index::loading::load_all_indices(dataset)
+        .await
+        .unwrap()
+        .iter()
+        .find(|index| index.name == FRAG_REUSE_INDEX_NAME)
+        .map(|index| index.index_version)
+}
+
+/// The number of versions in a v0 (stable row ID) history.
+async fn stable_history_len(dataset: &Dataset) -> usize {
+    let entry = crate::index::loading::load_all_indices(dataset)
+        .await
+        .unwrap()
+        .iter()
+        .find(|index| index.name == FRAG_REUSE_INDEX_NAME)
+        .cloned()
+        .unwrap();
+    assert_eq!(entry.index_version, 0, "the history is not the v0 form");
+    crate::index::frag_reuse::load_frag_reuse_index_details(dataset, &entry)
+        .await
+        .unwrap()
+        .versions
+        .len()
+}
+
+/// Dropping an indexed nested key removes the index through ordinary schema
+/// dependency checks, before or after deferred compaction. Queries scan and
+/// later compaction and cleanup need no remap of the removed index.
+#[rstest]
 #[tokio::test]
-async fn test_element_index_dropped_key_field() {
-    let mut dataset = detection_dataset(true, false).await;
+async fn test_element_index_dropped_key_field(
+    #[values(
+        KeyDropHistory::None,
+        KeyDropHistory::Tagged,
+        KeyDropHistory::StableRowIds,
+        KeyDropHistory::TaggedAfterDefer
+    )]
+    history: KeyDropHistory,
+) {
+    let mut dataset = match history {
+        KeyDropHistory::None => detection_dataset(true, false).await,
+        KeyDropHistory::Tagged => {
+            let mut dataset = detection_dataset_with(true, false, true).await;
+            assert!(frag_reuse_entry_version(&dataset).await.unwrap() >= 1);
+            // Only the list-element index may pin the history.
+            dataset.drop_index("width_idx").await.unwrap();
+            dataset
+        }
+        KeyDropHistory::StableRowIds => {
+            let mut dataset = detection_dataset(true, true).await;
+            // Allowed: the key field still resolves.
+            compact_with_frag_reuse(&mut dataset).await;
+            // Leave the compacted fragment a rewrite candidate after the drop.
+            dataset.delete("id % 4 = 0").await.unwrap();
+            dataset
+        }
+        KeyDropHistory::TaggedAfterDefer => {
+            let mut dataset = detection_dataset_with(true, false, true).await;
+            dataset.drop_index("width_idx").await.unwrap();
+            // Only indexed fragments remain, so every source is covered.
+            dataset.delete("id >= 1500").await.unwrap();
+            // The key still resolves: the segment keeps its provenance.
+            let metrics = compact_files(
+                &mut dataset,
+                CompactionOptions {
+                    defer_index_remap: true,
+                    target_rows_per_fragment: 1000,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(metrics.fragments_removed > 0);
+            assert!(frag_reuse_entry_version(&dataset).await.unwrap() >= 1);
+            dataset
+        }
+    };
     dataset
         .drop_columns(&["detections.item.confidence"])
         .await
         .unwrap();
+    assert!(
+        crate::index::loading::load_all_indices_by_name(&dataset, "detections_idx")
+            .await
+            .unwrap()
+            .is_empty(),
+        "the dropped key's segment remains in the manifest"
+    );
     let filter = "any_element(detections, 'label = ''carrot''')";
-    let expected = detection_ids(|_, d| any_detection(d, |d| d.0 == "carrot") == Some(true));
+    let mut expected = detection_ids(|_, d| any_detection(d, |d| d.0 == "carrot") == Some(true));
+    match history {
+        KeyDropHistory::StableRowIds => expected.retain(|id| id % 4 != 0),
+        KeyDropHistory::TaggedAfterDefer => expected.retain(|id| *id < 1500),
+        KeyDropHistory::None | KeyDropHistory::Tagged => {}
+    }
     assert_eq!(any_element_ids(&dataset, filter, true).await, expected);
     assert!(!explain(&dataset, filter).await.contains("ListElement("));
     dataset
@@ -2053,6 +2644,80 @@ async fn test_element_index_dropped_key_field() {
         .await
         .unwrap();
     assert_eq!(any_element_ids(&dataset, filter, true).await, expected);
+
+    match history {
+        KeyDropHistory::None => {}
+        KeyDropHistory::TaggedAfterDefer => {
+            // The removed index no longer pins its retired provenance.
+            cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+            assert_eq!(frag_reuse_entry_version(&dataset).await, None);
+            // Give the eager compaction something to rewrite.
+            dataset.delete("id % 4 = 0").await.unwrap();
+            expected.retain(|id| id % 4 != 0);
+            let metrics = compact_files(
+                &mut dataset,
+                CompactionOptions {
+                    defer_index_remap: false,
+                    target_rows_per_fragment: 2000,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(metrics.fragments_removed > 0);
+            assert_eq!(any_element_ids(&dataset, filter, true).await, expected);
+        }
+        KeyDropHistory::Tagged => {
+            let metrics = compact_files(
+                &mut dataset,
+                CompactionOptions {
+                    defer_index_remap: true,
+                    target_rows_per_fragment: 1000,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(metrics.fragments_removed > 0);
+            cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+            assert_eq!(frag_reuse_entry_version(&dataset).await, None);
+            compact_files(
+                &mut dataset,
+                CompactionOptions {
+                    defer_index_remap: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(any_element_ids(&dataset, filter, true).await, expected);
+        }
+        KeyDropHistory::StableRowIds => {
+            let metrics = compact_files(
+                &mut dataset,
+                CompactionOptions {
+                    defer_index_remap: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(metrics.fragments_removed > 0);
+            // The independent width index can still pin the stable history.
+            remap_column_index(&mut dataset, &["width"], None)
+                .await
+                .unwrap();
+            assert!(stable_history_len(&dataset).await > 0);
+            cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+            // The entry stays, empty.
+            assert_eq!(stable_history_len(&dataset).await, 0);
+            assert_eq!(any_element_ids(&dataset, filter, true).await, expected);
+        }
+    }
 }
 
 /// label, confidence, area, each possibly NULL.
@@ -2336,7 +3001,7 @@ async fn test_any_element_rejects_invalid_predicates(
     "`width` is outside the element"
 )]
 #[case::other_lambda_function(
-    "cardinality(array_filter(detections, d -> d.confidence > 0.5)) > 0",
+    "cardinality(array_transform(detections, d -> d.confidence > 0.5)) > 0",
     "only accept lambdas as array_any_match"
 )]
 #[tokio::test]
@@ -2352,6 +3017,101 @@ async fn test_lambda_filter_rejects_unsupported_forms(#[case] filter: &str, #[ca
         .await
         .unwrap_err();
     assert!(err.to_string().contains(reason), "{err}");
+}
+
+#[tokio::test]
+async fn test_filter_elements_projection_filter_and_update() {
+    let input = detection_batch(0..32);
+    let directory = tempfile::tempdir().unwrap();
+    let uri = directory.path().to_str().unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(input.clone())], input.schema()),
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: 8,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 4);
+    let cars = "filter_elements(detections, 'label = ''car'' AND confidence > 0.9')";
+    let expected_indices = |id| {
+        detection_row(id).1.map(|detections| {
+            detections
+                .iter()
+                .enumerate()
+                .filter_map(|(i, detection)| {
+                    detection
+                        .filter(|(label, confidence, _)| *label == "car" && *confidence > 0.9)
+                        .map(|_| i as u32)
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let check = |output: &RecordBatch, updated: bool| {
+        let ids = output["id"].as_primitive::<Int32Type>();
+        let lists = output["detections"].as_list::<i32>();
+        let original = input["detections"].as_list::<i32>();
+        assert_eq!(output.num_rows(), 32);
+        for (row, id) in ids.values().iter().enumerate() {
+            let source = original.value(*id as usize);
+            if updated && *id >= 16 {
+                assert_eq!(lists.is_null(row), original.is_null(*id as usize));
+                assert_eq!(lists.value(row).as_ref(), source.as_ref());
+            } else if let Some(indices) = expected_indices(*id) {
+                assert!(lists.is_valid(row));
+                let expected =
+                    arrow_select::take::take(source.as_ref(), &UInt32Array::from(indices), None)
+                        .unwrap();
+                assert_eq!(lists.value(row).as_ref(), expected.as_ref());
+            } else {
+                assert!(lists.is_null(row));
+            }
+        }
+    };
+    let projected = dataset
+        .scan()
+        .project_with_transform(&[("id", "id"), ("detections", cars)])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    check(&projected, false);
+
+    let filtered = dataset
+        .scan()
+        .project(&["id"])
+        .unwrap()
+        .filter("array_length(array_filter(detections, d -> d.label = 'car' AND d.confidence > 0.9)) > 0")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let expected_ids = (0..32)
+        .filter(|id| expected_indices(*id).is_some_and(|indices| !indices.is_empty()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        filtered["id"].as_primitive::<Int32Type>().values().as_ref(),
+        expected_ids
+    );
+
+    let updated = crate::dataset::UpdateBuilder::new(Arc::new(dataset))
+        .update_where("id < 16")
+        .unwrap()
+        .set("detections", cars)
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(
+        reopened.version().version,
+        updated.new_dataset.version().version
+    );
+    check(&reopened.scan().try_into_batch().await.unwrap(), true);
 }
 
 /// A nested struct can be NULL in the scanner's input while one of its children
@@ -2522,7 +3282,10 @@ async fn test_any_element_nested_hidden_values_under_null_struct() {
         .await
         .unwrap();
     assert_eq!(dataset.get_fragments().len(), 2);
-    assert_eq!(dataset.get_fragment(0).unwrap().metadata.overlays.len(), 1);
+    assert_eq!(
+        dataset.get_fragment(0).unwrap().metadata().overlays.len(),
+        1
+    );
 
     // Prove the scanner input carries `tag` below a NULL `details` and a NULL
     // `info`: the filter below can only tell the fix from the bug if it does.
@@ -2577,4 +3340,60 @@ async fn test_any_element_nested_hidden_values_under_null_struct() {
             "count_rows(`{filter}`)"
         );
     }
+}
+
+/// A fragment-scoped flat (unindexed) full-text search with a scoped BTree
+/// scalar-index prefilter combines through `PrefilterUnionExec`, whose output
+/// is row-id domain. The flat FTS node (`FlatMatchQueryExec`) must recognize
+/// that and skip re-converting it, or it misreads stable row ids as physical
+/// offsets and fails a live fragment.
+#[tokio::test]
+async fn test_stable_flat_fts_scoped_scalar_prefilter() {
+    let batch = record_batch!(
+        ("id", Int32, (0..9).collect::<Vec<_>>()),
+        ("text", Utf8, vec!["token"; 9])
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: 3,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+
+    let query = FullTextSearchQuery::new("token".to_owned())
+        .with_column("text".to_owned())
+        .unwrap();
+    let mut baseline = dataset.scan();
+    baseline
+        .with_fragments(vec![dataset.fragments()[1].clone()])
+        .use_scalar_index(false)
+        .filter("id >= 3 AND id < 6")
+        .unwrap();
+    baseline.full_text_search(query.clone()).unwrap();
+    assert_eq!(baseline.try_into_batch().await.unwrap().num_rows(), 3);
+
+    let mut scanner = dataset.scan();
+    scanner
+        .with_fragments(vec![dataset.fragments()[1].clone()])
+        .prefilter(true)
+        .filter("id >= 3 AND id < 6")
+        .unwrap();
+    scanner.full_text_search(query).unwrap();
+    assert_eq!(scanner.try_into_batch().await.unwrap().num_rows(), 3);
 }

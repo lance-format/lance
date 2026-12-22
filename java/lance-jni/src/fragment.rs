@@ -4,12 +4,13 @@
 use arrow::array::{RecordBatch, RecordBatchIterator, StructArray};
 use arrow::ffi::{FFI_ArrowArray, FFI_ArrowSchema, from_ffi_and_data_type};
 use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
+use arrow::record_batch::RecordBatchReader;
 use arrow_schema::{DataType, Schema as ArrowSchema};
 use jni::objects::{JByteArray, JIntArray, JMap, JValue, JValueGen};
 use jni::{
     JNIEnv,
     objects::{JClass, JLongArray, JObject, JString},
-    sys::{jint, jlong, jstring},
+    sys::{JNI_TRUE, jboolean, jint, jlong, jstring},
 };
 use lance::datatypes::Schema;
 use lance::table::format::{
@@ -21,20 +22,27 @@ use std::iter::once;
 
 use roaring::RoaringBitmap;
 
-use lance::dataset::NewColumnTransform;
 use lance::dataset::fragment::write::FragmentCreateBuilder;
+use lance::dataset::{NewColumnTransform, UpdateJoinOptions};
 use lance::io::ObjectStoreParams;
 use lance_datafusion::utils::StreamingWriteSource;
 use lance_io::object_store::{LanceNamespaceStorageOptionsProvider, StorageOptionsProvider};
 use std::collections::HashMap;
+use std::num::NonZero;
 use std::sync::Arc;
 
+use crate::arrow_compat::{
+    narrow_reader_for_lance, prepare_new_columns_reader, reject_java_narrow_decimals,
+    reject_java_narrow_decimals_in_type,
+};
 use crate::blocking_dataset::clone_dataset;
 use crate::blocking_dataset::conversions::extract_namespace_info;
 use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
 use crate::session::session_from_handle;
-use crate::traits::{FromJObjectWithEnv, IntoJava, JLance, export_vec, import_vec};
+use crate::traits::{
+    FromJObjectWithEnv, IntoJava, JLance, export_vec, import_vec, import_vec_from_method,
+};
 use crate::utils::{extract_storage_options, to_java_map, to_rust_map};
 use crate::{
     block_on,
@@ -177,6 +185,7 @@ fn inner_create_with_ffi_array<'local>(
     let c_schema = unsafe { FFI_ArrowSchema::from_raw(c_schema_ptr) };
     let data_type = DataType::try_from(&c_schema)?;
 
+    reject_java_narrow_decimals_in_type(&data_type)?;
     let array_data = unsafe { from_ffi_and_data_type(c_array, data_type) }?;
 
     let record_batch = RecordBatch::from(StructArray::from(array_data));
@@ -284,6 +293,7 @@ fn inner_create_with_ffi_stream<'local>(
 ) -> Result<JObject<'local>> {
     let stream_ptr = arrow_array_stream_addr as *mut FFI_ArrowArrayStream;
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
+    reject_java_narrow_decimals(&arrow::record_batch::RecordBatchReader::schema(&reader))?;
 
     create_fragment(
         env,
@@ -330,7 +340,7 @@ fn create_fragment<'a>(
     file_write_options: JObject,                // FileWriteOptions
     schema_addr: jlong,
     session_handle: jlong, // Session handle, 0 means no session
-    source: impl StreamingWriteSource,
+    source: impl RecordBatchReader + StreamingWriteSource + 'static,
 ) -> Result<JObject<'a>> {
     let path_str = dataset_uri.extract(env)?;
 
@@ -380,19 +390,19 @@ fn create_fragment<'a>(
         });
     }
 
-    let mut builder = FragmentCreateBuilder::new(&path_str).write_params(&write_params);
-    let schema;
-    if schema_addr != 0 {
+    let builder = FragmentCreateBuilder::new(&path_str).write_params(&write_params);
+    let fragments = if schema_addr == 0 {
+        block_on(builder.write_fragments(source))?
+    } else {
         let c_schema_ptr = schema_addr as *mut FFI_ArrowSchema;
         let c_schema = unsafe { FFI_ArrowSchema::from_raw(c_schema_ptr) };
         let arrow_schema = ArrowSchema::try_from(&c_schema)?;
         // Schema::try_from restores Lance field IDs from the LANCE_FIELD_ID_KEY
         // metadata inserted by LanceSchema.asArrowSchemaWithFieldIds().
-        schema = Schema::try_from(&arrow_schema)?;
-        builder = builder.schema(&schema);
-    }
-
-    let fragments = block_on(builder.write_fragments(source))?;
+        let schema = Schema::try_from(&arrow_schema)?;
+        let source = narrow_reader_for_lance(Box::new(source), &arrow_schema)?;
+        block_on(builder.schema(&schema).write_fragments(source))?
+    };
     export_vec(env, &fragments)
 }
 
@@ -459,6 +469,7 @@ pub extern "system" fn Java_org_lance_Fragment_nativeMergeColumns<'a>(
     arrow_array_stream_addr: jlong, // memoryAddress of ArrowStream
     left_on: JString,               // left column name to join on
     right_on: JString,              // right column name to join on
+    target_decimal_schema: JObject,
 ) -> JObject<'a> {
     ok_or_throw_with_return!(
         env,
@@ -468,7 +479,8 @@ pub extern "system" fn Java_org_lance_Fragment_nativeMergeColumns<'a>(
             fragment_id,
             arrow_array_stream_addr,
             left_on,
-            right_on
+            right_on,
+            target_decimal_schema
         ),
         JObject::null()
     )
@@ -482,6 +494,7 @@ fn inner_merge_column<'local>(
     arrow_array_stream_addr: jlong,
     left_on: JString,
     right_on: JString,
+    target_decimal_schema: JObject,
 ) -> Result<JObject<'local>> {
     let fragment_opt = {
         let dataset =
@@ -501,6 +514,8 @@ fn inner_merge_column<'local>(
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
     let left_on_str: String = left_on.extract(env)?;
     let right_on_str: String = right_on.extract(env)?;
+    let reader =
+        prepare_new_columns_reader(env, reader, &target_decimal_schema, Some(&right_on_str))?;
 
     let (new_frag, new_schema) =
         block_on(fragment.merge_columns(reader, &left_on_str, &right_on_str))?;
@@ -520,6 +535,7 @@ pub extern "system" fn Java_org_lance_Fragment_nativeUpdateColumns<'a>(
     arrow_array_stream_addr: jlong, // memoryAddress of ArrowStream
     left_on: JString,               // left column name to join on
     right_on: JString,              // right column name to join on
+    skip_null: jboolean,            // keep old values where the new value is null
 ) -> JObject<'a> {
     ok_or_throw_with_return!(
         env,
@@ -529,7 +545,8 @@ pub extern "system" fn Java_org_lance_Fragment_nativeUpdateColumns<'a>(
             fragment_id,
             arrow_array_stream_addr,
             left_on,
-            right_on
+            right_on,
+            skip_null == JNI_TRUE
         ),
         JObject::null()
     )
@@ -542,6 +559,7 @@ fn inner_update_column<'local>(
     arrow_array_stream_addr: jlong,
     left_on: JString,
     right_on: JString,
+    skip_null: bool,
 ) -> Result<JObject<'local>> {
     let fragment_opt = {
         let dataset =
@@ -560,7 +578,31 @@ fn inner_update_column<'local>(
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
     let left_on_str: String = left_on.extract(env)?;
     let right_on_str: String = right_on.extract(env)?;
-    let r = block_on(fragment.update_columns_with_offsets(reader, &left_on_str, &right_on_str))?;
+    let mut target: ArrowSchema = fragment.schema().into();
+    if left_on_str != right_on_str {
+        // The right key is not a column to update. Match it against the left
+        // key even if its name coincides with an unrelated stored column.
+        let join_key = target
+            .column_with_name(&left_on_str)
+            .map(|(_, field)| Arc::new(field.clone().with_name(&right_on_str)));
+        target = ArrowSchema::new(
+            target
+                .fields()
+                .iter()
+                .filter(|field| field.name() != &right_on_str)
+                .cloned()
+                .chain(join_key)
+                .collect::<Vec<_>>(),
+        );
+    }
+    let reader = narrow_reader_for_lance(Box::new(reader), &target)?;
+    let options = UpdateJoinOptions::default().with_skip_null(skip_null);
+    let r = block_on(fragment.update_columns_with_options(
+        reader,
+        &left_on_str,
+        &right_on_str,
+        options,
+    ))?;
     let updated_row_offset_bytes = serialize_matched_offsets(&r.matched_offsets)?;
     let result = FragmentUpdateResult {
         updated_fragment: r.fragment,
@@ -700,6 +742,7 @@ pub extern "system" fn Java_org_lance_Fragment_nativeAddColumnsByReader<'a>(
     fragment_id: jlong,             // FragmentID
     arrow_array_stream_addr: jlong, // memoryAddress of ArrowStream
     batch_size: JObject,            // Optional<Long>
+    target_decimal_schema: JObject,
 ) -> JObject<'a> {
     ok_or_throw_with_return!(
         env,
@@ -708,7 +751,8 @@ pub extern "system" fn Java_org_lance_Fragment_nativeAddColumnsByReader<'a>(
             jdataset,
             fragment_id,
             arrow_array_stream_addr,
-            batch_size
+            batch_size,
+            target_decimal_schema
         ),
         JObject::null()
     )
@@ -720,6 +764,7 @@ fn inner_add_columns_by_reader<'local>(
     fragment_id: jlong,
     arrow_array_stream_addr: jlong,
     batch_size: JObject,
+    target_decimal_schema: JObject,
 ) -> Result<JObject<'local>> {
     let fragment_opt = {
         let dataset =
@@ -737,6 +782,7 @@ fn inner_add_columns_by_reader<'local>(
 
     let stream_ptr = arrow_array_stream_addr as *mut FFI_ArrowArrayStream;
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
+    let reader = prepare_new_columns_reader(env, reader, &target_decimal_schema, None)?;
     let batch_size = match env.get_long_opt(&batch_size)? {
         Some(value) => Some(
             value
@@ -746,11 +792,8 @@ fn inner_add_columns_by_reader<'local>(
         None => None,
     };
 
-    let (new_frag, new_schema) = block_on(fragment.add_columns(
-        NewColumnTransform::Reader(Box::new(reader)),
-        None,
-        batch_size,
-    ))?;
+    let (new_frag, new_schema) =
+        block_on(fragment.add_columns(NewColumnTransform::Reader(reader), None, batch_size))?;
     let result = FragmentMergeResult {
         fragment: new_frag,
         schema: new_schema,
@@ -760,13 +803,12 @@ fn inner_add_columns_by_reader<'local>(
 
 const DATA_FILE_CLASS: &str = "org/lance/fragment/DataFile";
 const DATA_FILE_CONSTRUCTOR_SIG: &str =
-    "(Ljava/lang/String;[I[IIILjava/lang/Long;Ljava/lang/Integer;)V";
+    "(Ljava/lang/String;[I[IIILjava/lang/Long;Ljava/lang/Integer;Ljava/lang/Long;)V";
 const DELETE_FILE_CLASS: &str = "org/lance/fragment/DeletionFile";
-const DELETE_FILE_CONSTRUCTOR_SIG: &str =
-    "(JJLjava/lang/Long;Lorg/lance/fragment/DeletionFileType;Ljava/lang/Integer;[B)V";
+const DELETE_FILE_CONSTRUCTOR_SIG: &str = "(JJLjava/lang/Long;Lorg/lance/fragment/DeletionFileType;Ljava/lang/Integer;[BLjava/lang/String;)V";
 const DELETE_FILE_TYPE_CLASS: &str = "org/lance/fragment/DeletionFileType";
 const FRAGMENT_METADATA_CLASS: &str = "org/lance/FragmentMetadata";
-const FRAGMENT_METADATA_CONSTRUCTOR_SIG: &str = "(ILjava/util/List;Ljava/lang/Long;Lorg/lance/fragment/DeletionFile;Lorg/lance/fragment/RowIdMeta;Lorg/lance/fragment/VersionMeta;Lorg/lance/fragment/VersionMeta;Ljava/util/List;Ljava/lang/Long;Ljava/util/Map;)V";
+const FRAGMENT_METADATA_CONSTRUCTOR_SIG: &str = "(ILjava/util/List;Ljava/lang/Long;Lorg/lance/fragment/DeletionFile;Lorg/lance/fragment/RowIdMeta;Lorg/lance/fragment/VersionMeta;Lorg/lance/fragment/VersionMeta;Ljava/util/List;Ljava/lang/Long;Ljava/util/Map;Ljava/util/List;)V";
 const ROW_ID_META_CLASS: &str = "org/lance/fragment/RowIdMeta";
 const ROW_ID_META_CONSTRUCTOR_SIG: &str = "(Ljava/lang/String;)V";
 const VERSION_META_CLASS: &str = "org/lance/fragment/VersionMeta";
@@ -820,6 +862,10 @@ impl IntoJava for &DataFile {
             None => JObject::null(),
         };
         let base_id = convert_to_java_integer(env, self.base_id)?;
+        let file_metadata_size_bytes = match self.file_metadata_size_bytes {
+            Some(size) => JLance(size.get() as i64).into_java(env)?,
+            None => JObject::null(),
+        };
         Ok(env.new_object(
             DATA_FILE_CLASS,
             DATA_FILE_CONSTRUCTOR_SIG,
@@ -831,6 +877,7 @@ impl IntoJava for &DataFile {
                 JValueGen::Int(self.file_minor_version as i32),
                 JValueGen::Object(&file_size_bytes),
                 JValueGen::Object(&base_id),
+                JValueGen::Object(&file_metadata_size_bytes),
             ],
         )?)
     }
@@ -866,6 +913,10 @@ impl IntoJava for &DeletionFile {
             Some(bytes) => env.byte_array_from_slice(bytes)?.into(),
             None => JObject::null(),
         };
+        let path = match &self.path {
+            Some(path) => JObject::from(env.new_string(path)?),
+            None => JObject::null(),
+        };
         Ok(env.new_object(
             DELETE_FILE_CLASS,
             DELETE_FILE_CONSTRUCTOR_SIG,
@@ -876,6 +927,7 @@ impl IntoJava for &DeletionFile {
                 JValueGen::Object(&file_type),
                 JValueGen::Object(&base_id),
                 JValueGen::Object(&inline),
+                JValueGen::Object(&path),
             ],
         )?)
     }
@@ -940,6 +992,7 @@ impl IntoJava for &Fragment {
             None => JObject::null(),
         };
         let metadata = to_java_map(env, &self.metadata)?;
+        let overlays = export_vec(env, &self.overlays)?;
 
         env.new_object(
             FRAGMENT_METADATA_CLASS,
@@ -955,6 +1008,7 @@ impl IntoJava for &Fragment {
                 JValueGen::Object(&referenced_data_files),
                 JValueGen::Object(&clustering_id),
                 JValueGen::Object(&metadata),
+                JValueGen::Object(&overlays),
             ],
         )
         .map_err(|e| {
@@ -1008,7 +1062,7 @@ where
 
 impl FromJObjectWithEnv<Fragment> for JObject<'_> {
     fn extract_object(&self, env: &mut JNIEnv<'_>) -> Result<Fragment> {
-        let id = env.call_method(self, "getId", "()I", &[])?.i()? as u64;
+        let id = u64::from(env.call_method(self, "getId", "()I", &[])?.i()? as u32);
         let file_objs = env
             .call_method(self, "getFiles", "()Ljava/util/List;", &[])?
             .l()?;
@@ -1035,13 +1089,43 @@ impl FromJObjectWithEnv<Fragment> for JObject<'_> {
             row_id_meta,
             created_at_version_meta,
             last_updated_at_version_meta,
-            // Overlays are not exposed to Java yet, and the reverse conversion
-            // does not export them, so this round-trip is overlay-free.
-            overlays: vec![],
+            overlays: import_vec_from_method(env, self, "getOverlays", |env, overlay| {
+                overlay.extract_object(env)
+            })?,
             clustering_id: extract_clustering_id(env, self, "getClusteringId")?,
             metadata: extract_metadata_map(env, self, "getMetadata")?,
         })
     }
+}
+
+/// Import a source fragment of a compaction task or result, refusing metadata
+/// that lost its overlays. Native exports list overlay files in
+/// `referencedLanceFiles`, so extra files with no overlays mean the metadata
+/// passed through a client that predates overlay transport. Compacting it
+/// would bring back the values the overlays replaced.
+pub(crate) fn import_source_fragment(
+    env: &mut JNIEnv<'_>,
+    source: JObject<'_>,
+) -> Result<Fragment> {
+    let fragment: Fragment = source.extract_object(env)?;
+    let referenced = env
+        .call_method(
+            &source,
+            "getReferencedLanceFiles",
+            "()Ljava/util/List;",
+            &[],
+        )?
+        .l()?;
+    // `import_vec` reads null, possible in an old stream, as empty.
+    let referenced = import_vec(env, &referenced)?.len();
+    if fragment.overlays.is_empty() && referenced > fragment.files.len() {
+        return Err(Error::input_error(format!(
+            "fragment {} references data overlay files but its metadata carries no overlays; \
+             plan the compaction again with a client that supports overlays",
+            fragment.id
+        )));
+    }
+    Ok(fragment)
 }
 
 /// Read a nullable `java.lang.Long` clustering id and check it fits the
@@ -1106,14 +1190,18 @@ impl FromJObjectWithEnv<DeletionFile> for JObject<'_> {
         } else {
             Some(env.convert_byte_array(JByteArray::from(inline))?.into())
         };
-        Ok(DeletionFile {
+        let path = env.get_optional_string_from_method(self, "getPath")?;
+        let deletion_file = DeletionFile {
             read_version,
             id,
             num_deleted_rows,
             file_type,
             base_id,
+            path,
             inline,
-        })
+        };
+        deletion_file.validate_location()?;
+        Ok(deletion_file)
     }
 }
 
@@ -1157,6 +1245,10 @@ impl FromJObjectWithEnv<DataFile> for JObject<'_> {
         let file_size_bytes =
             file_size_bytes.map_or(Default::default(), |r| CachedFileSize::new(r as u64));
         let base_id = get_base_id(env, self)?;
+        let file_metadata_size_bytes: Option<i64> = env
+            .call_method(self, "getFileMetadataSizeBytes", "()Ljava/lang/Long;", &[])?
+            .l()?
+            .extract_object(env)?;
         Ok(DataFile {
             path,
             fields: fields.into(),
@@ -1164,14 +1256,17 @@ impl FromJObjectWithEnv<DataFile> for JObject<'_> {
             file_major_version,
             file_minor_version,
             file_size_bytes,
-            file_metadata_size_bytes: None,
+            file_metadata_size_bytes: file_metadata_size_bytes
+                .and_then(|size| NonZero::new(size as u64)),
             base_id,
         })
     }
 }
 
 fn get_base_id(env: &mut JNIEnv, obj: &JObject) -> Result<Option<u32>> {
-    env.get_optional_u32_from_method(obj, "getBaseId")
+    env.get_optional_from_method(obj, "getBaseId", |env, base_id| {
+        env.get_u32_bits_from_method(&base_id, "intValue")
+    })
 }
 
 fn convert_to_java_integer<'local>(

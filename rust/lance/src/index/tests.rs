@@ -77,5 +77,7 @@ mod loading_behaviors;
 mod merge;
 mod nested_fields;
 mod optimize;
+mod optimize_deletions;
 mod statistics;
 pub(super) mod support;
+mod vector_compatibility;

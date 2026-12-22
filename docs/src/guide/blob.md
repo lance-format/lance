@@ -183,19 +183,32 @@ to enable new Blob v2 writes.
 
 ### Managed objects and client compatibility
 
-Set schema metadata `lance.blob.managed` to `"true"` to store out-of-line Blob v2
-payloads in independently named `_blobs/<uuid>.blob` objects. Without this
-opt-in, writes and compaction keep Inline/Packed/Dedicated placement, and
-prepared Managed references are rejected. This works with file formats 2.2
-and 2.3; it does not require choosing 2.3.
+Newly created Blob v2 tables in file formats 2.2 and 2.3 enable Managed Blobs
+by default: Lance records schema metadata `lance.blob.managed = "true"`,
+stores out-of-line Blob v2 payloads in independently named
+`_blobs/<uuid>.blob` objects, and preserves them across compaction without
+copying. Set schema metadata `lance.blob.managed` to `"false"` when creating a
+table to opt out and keep Inline/Packed/Dedicated file-relative sidecars
+(prepared Managed references are rejected while `lance.blob.managed` is not
+`"true"`). This works with file formats 2.2 and 2.3; it does not require
+choosing 2.3.
 
-Committing the opt-in immediately publishes the Managed Blob reader and writer
-capability, even without new blob files. Clients that do not understand the
-capability must refuse to open a flagged snapshot. The capability remains set
-across later writes and restores, including after removing the opt-in.
+Existing unflagged Blob v2 tables remain conservative: when
+`lance.blob.managed` is absent, appends, overwrites, and compactions keep
+file-relative Packed and Dedicated sidecars until the table explicitly opts in
+by committing schema metadata `lance.blob.managed = "true"`.
 
-With the opt-in, compaction preserves Managed payload objects and can adopt
-existing Packed or Dedicated sidecars in place. For example, it can replace
+Enabling `lance.blob.managed = "true"` (automatically on new v2.2+ Blob v2
+tables, or explicitly on an existing table) sets the Managed Blob reader and
+writer capability flags (`FLAG_MANAGED_BLOBS`). Clients that do not understand
+the capability (Lance v13.0.0 and earlier) must refuse to open a flagged
+snapshot. Once activated, the capability remains set across later writes and
+restores, including after setting `lance.blob.managed` to `"false"`, removing
+it, or dropping Blob columns.
+
+With Managed storage enabled, compaction preserves Managed payload
+objects and adopts existing Packed or Dedicated sidecars in place. For example,
+it can replace
 `data/A.lance` with `data/B.lance` while B's Managed descriptor records the base and path of
 the existing `data/A/0001.blob`. Cleanup can then delete `data/A.lance` without
 copying or deleting the blob that B still references. The blob's path may retain
@@ -204,6 +217,10 @@ Cleanup retains objects referenced by protected snapshots; a partially live
 packed object is retained as a whole. Blob reads continue to return the same
 bytes. Raw descriptor scans report `kind = 4` for a Managed object relative to
 the data file's table base, or `kind = 5` with an explicit registered base ID.
+Python, Java, and Rust callers that inspect raw descriptor `kind` values
+directly (rather than using `take_blobs`, `read_blobs`, or
+`blob_handling="all_binary"`) should accept kinds `4` and `5` alongside `0`–`3`
+for newly created tables, or opt out with `lance.blob.managed = "false"`.
 The default table base is implicit: moving the complete dataset moves its local
 Managed objects without retaining a URI to the old location. Explicit base IDs
 must already be registered before writing references to them. A shallow clone
@@ -223,6 +240,60 @@ these handles without checking the feature flags of the other manifests they
 inspect. Such cleanup can delete adopted sidecars that newer snapshots still
 reference, because it treats the original data file as their owner. The table
 flag therefore does not protect against these old maintenance paths.
+
+### Reclaiming sparse packs and forced purge
+
+Deleting rows from a Managed Blob table leaves dead payload ranges inside packed
+`_blobs/*.blob` objects until pack evacuation rewrites surviving payloads into
+new objects. Use `evacuate_blob_packs` (Python and Rust) or `evacuateBlobPacks`
+(Java) to repack sparse objects at the current branch head without moving rows.
+
+Routine mode uses Rust defaults (`min_dead_bytes_ratio=0.3`,
+`min_reclaim_to_rewrite_ratio=0.5`, unlimited `max_bytes_to_rewrite`,
+`force=False`) and skips objects pinned by tags, branch heads or fork points,
+detached snapshots, and version hints. Setting `max_bytes_to_rewrite=0` is valid
+and still evacuates 100%-dead objects with no live bytes.
+
+```python
+# Routine evacuation with default thresholds.
+metrics = ds.optimize.evacuate_blob_packs()
+
+# Forced compliance purge at the current branch head.
+metrics = ds.optimize.evacuate_blob_packs(columns=["blob"], force=True)
+```
+
+```java
+import org.lance.compaction.PackEvacuationMetrics;
+import org.lance.compaction.PackEvacuationOptions;
+
+PackEvacuationMetrics metrics = dataset.evacuateBlobPacks();
+PackEvacuationMetrics forced = dataset.evacuateBlobPacks(
+    PackEvacuationOptions.builder()
+        .withColumns(List.of("blob"))
+        .withForce(true)
+        .build());
+```
+
+```rust
+use lance::dataset::optimize::PackEvacuationOptions;
+
+let metrics = dataset.evacuate_blob_packs(PackEvacuationOptions {
+    columns: vec!["blob".into()],
+    force: true,
+    ..Default::default()
+}).await?;
+```
+
+`force=True` moves targeted Managed or Packed payloads and clears deleted slots
+at the **current branch head only**, ignoring cost thresholds, rewrite budgets,
+and snapshot pins. This may temporarily increase storage. Physical deletion of
+the old payload objects still requires removing tags, branches, or other
+references that pin them, expiring old snapshots, and running cleanup.
+
+On Lance file format 2.2, an evacuation that would separate a nested Blob column
+from its siblings is rejected before staging to preserve compatibility with older
+readers (format 2.3 supports nested sibling splits). A concurrent commit rejects
+evacuation so a retry can reassess liveness.
 
 ### Explicit sharing within a table
 
@@ -249,9 +320,7 @@ for _ in range(4):
     builder.append(shared)
 references = pa.Table.from_arrays(
     [builder.finish()],
-    schema=pa.schema(
-        [builder.field], metadata={"lance.blob.managed": "true"}
-    ),
+    schema=pa.schema([builder.field]),
 )
 ds = lance.write_dataset(
     references, uri, data_storage_version="2.2", max_rows_per_file=2
@@ -310,8 +379,11 @@ including unused byte ranges within the same object.
 
 Rust callers use `ManagedBlobWriter::try_new(store, base_path, base_id)`,
 then `write_blob`, `finish`, and `BlobDescriptorArrayBuilder::push` / `extend`.
-Write the resulting record batches through `Dataset::write` with the same
-schema opt-in. The method's Rustdoc includes a complete write, commit, compaction
+Write the resulting record batches through `Dataset::write` (newly created
+v2.2+ Blob v2 tables enable `lance.blob.managed = "true"` automatically unless
+opted out with `"false"`; existing unflagged tables must commit
+`lance.blob.managed = "true"` first). The method's Rustdoc includes a complete
+write, commit, compaction
 and read example. These APIs preserve the existing Packed/Dedicated sidecar
 preparation APIs for callers preparing a specific data file.
 
@@ -429,6 +501,24 @@ wrapper by default. A service's immutable page-cache wrapper should return the
 provided original view to bypass that cache, while retaining authorization and
 observation wrappers in the chain. Inline, Packed, Dedicated, and Managed
 payloads continue through the regular wrapping path.
+
+### Maintenance and cloning with registered external blobs
+
+Keep the table's `.lance` data files, deletion files, and `_indices/` in its
+primary storage (`base_id: None`). Register prefixes outside the directories Lance
+uses for table storage as read-only references to externally owned objects.
+Blob v2 descriptors reference the registered base, the object path, and any byte
+range supplied at write time.
+
+Compaction preserves these references while rewriting the table's data files
+without reading the external payloads. A deep clone copies the table's files
+into its own primary storage and preserves the registered external base mappings.
+The clone still reads the payloads from the same external objects. When reopening
+the clone, grant read access to each registered prefix outside the clone's root.
+
+`cleanup_old_versions` reclaims obsolete table files and leaves external objects
+untouched. Keep each registered prefix and its payloads available as long as a
+retained version or clone references them.
 
 ### Example: packed external blobs (single container file)
 

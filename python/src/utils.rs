@@ -43,6 +43,11 @@ use pyo3::{
     types::PyIterator,
 };
 
+/// Parse a user-supplied distance metric with the shared Rust parser.
+pub(crate) fn parse_distance_type(distance_type: &str) -> PyResult<DistanceType> {
+    DistanceType::try_from(distance_type).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
 /// A wrapper around a JSON string that converts to a Python object
 /// using json.loads when marshalling to Python.
 #[derive(Debug, Clone)]
@@ -188,16 +193,25 @@ impl KMeans {
         let fixed_size_arr = normalize_for_cosine(self.metric_type, fixed_size_arr)?;
         let values = fixed_size_arr.values().as_primitive();
         let centroids = kmeans.centroids.as_primitive();
-        let cluster_ids = UInt32Array::from(
-            compute_partitions::<Float32Type, KMeansAlgoFloat<Float32Type>>(
-                centroids,
-                values,
-                kmeans.dimension,
-                kmeans.distance_type,
-            )
-            .0,
+        let dim = kmeans.dimension;
+        let (mut cluster_ids, _) = compute_partitions::<Float32Type, KMeansAlgoFloat<Float32Type>>(
+            centroids,
+            values,
+            dim,
+            kmeans.distance_type,
         );
-        cluster_ids.into_data().to_pyarrow(py)
+        // The distance kernel sees raw coordinates, including placeholders under nulls.
+        let nulls = values.nulls().filter(|n| n.null_count() > 0);
+        if fixed_size_arr.null_count() > 0 || nulls.is_some() {
+            for (row, id) in cluster_ids.iter_mut().enumerate() {
+                if fixed_size_arr.is_null(row)
+                    || nulls.is_some_and(|n| n.slice(row * dim, dim).null_count() > 0)
+                {
+                    *id = None;
+                }
+            }
+        }
+        UInt32Array::from(cluster_ids).into_data().to_pyarrow(py)
     }
 
     fn centroids<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
@@ -258,8 +272,7 @@ impl Hnsw {
         let vectors = concat(&array_refs).map_err(|e| PyIOError::new_err(e.to_string()))?;
         std::mem::drop(data);
 
-        let dt = DistanceType::try_from(distance_type)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let dt = parse_distance_type(distance_type)?;
 
         let hnsw = rt()
             .runtime

@@ -38,6 +38,7 @@ pub(in crate::object_store) struct DynamicOpenDalStore {
     build_store: BuildStoreFn,
     protected_keys: Vec<&'static str>,
     cache: Arc<RwLock<Option<CachedOpenDalStore>>>,
+    is_directory_view: bool,
 }
 
 impl fmt::Debug for DynamicOpenDalStore {
@@ -65,7 +66,13 @@ impl DynamicOpenDalStore {
             build_store,
             protected_keys: Vec::new(),
             cache: Arc::new(RwLock::new(None)),
+            is_directory_view: false,
         }
+    }
+
+    pub(in crate::object_store) fn with_directory_view(mut self) -> Self {
+        self.is_directory_view = true;
+        self
     }
 
     pub(in crate::object_store) fn with_protected_keys(
@@ -119,6 +126,27 @@ impl DynamicOpenDalStore {
         Ok(store)
     }
 
+    fn list_files(
+        &self,
+        prefix: Option<&Path>,
+        offset: Option<&Path>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        let prefix = prefix.cloned();
+        let offset = offset.cloned();
+        let this = self.clone();
+        stream::once(async move {
+            this.current_store()
+                .await
+                .map_err(|e| this.map_store_error(e))
+        })
+        .map_ok(move |store| match offset.as_ref() {
+            Some(offset) => store.list_with_offset(prefix.as_ref(), offset),
+            None => store.list(prefix.as_ref()),
+        })
+        .try_flatten()
+        .boxed()
+    }
+
     fn map_store_error(&self, error: lance_core::Error) -> object_store::Error {
         object_store::Error::Generic {
             store: "DynamicOpenDalStore",
@@ -133,7 +161,7 @@ impl fmt::Display for DynamicOpenDalStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl OSObjectStore for DynamicOpenDalStore {
     async fn put_opts(
         &self,
@@ -189,6 +217,7 @@ impl OSObjectStore for DynamicOpenDalStore {
         locations: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
         let this = self.clone();
+        let is_directory_view = self.is_directory_view;
         stream::once(async move {
             let store = this
                 .current_store()
@@ -196,22 +225,27 @@ impl OSObjectStore for DynamicOpenDalStore {
                 .map_err(|e| this.map_store_error(e))?;
             Ok::<_, object_store::Error>((store, locations))
         })
-        .map_ok(|(store, locations)| store.delete_stream(locations))
+        .map_ok(move |(store, locations)| {
+            if is_directory_view {
+                store.directory_view().delete_stream(locations)
+            } else {
+                store.delete_stream(locations)
+            }
+        })
         .try_flatten()
         .boxed()
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let prefix = prefix.cloned();
-        let this = self.clone();
-        stream::once(async move {
-            this.current_store()
-                .await
-                .map_err(|e| this.map_store_error(e))
-        })
-        .map_ok(move |store| store.list(prefix.as_ref()))
-        .try_flatten()
-        .boxed()
+        self.list_files(prefix, None)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.list_files(prefix, Some(offset))
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
@@ -251,19 +285,21 @@ impl OSObjectStore for DynamicOpenDalStore {
 
 #[cfg(test)]
 mod tests {
+    use mock_instant::thread_local::MockClock;
     use std::collections::HashMap;
     use std::sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     };
+    use std::time::Duration;
 
-    use async_trait::async_trait;
+    use lance_derive::async_trait;
     use object_store::ObjectStoreExt as _;
     use opendal::{Operator, services::Memory};
 
     use super::*;
     use crate::object_store::ObjectStore;
-    use crate::object_store::providers::opendal::finish_opendal_operator;
+    use crate::object_store::providers::opendal::finish_opendal_store;
     use crate::object_store::test_utils::StaticMockStorageOptionsProvider;
     use crate::object_store::{StorageOptions, StorageOptionsProvider};
 
@@ -272,10 +308,10 @@ mod tests {
         let operator = Operator::new(Memory::default()).map_err(|e| {
             lance_core::Error::invalid_input(format!("Failed to create memory operator: {e:?}"))
         })?;
-        Ok(OpendalStore::new(finish_opendal_operator(
+        Ok(finish_opendal_store(
             operator,
             storage_options.client_max_retries(),
-        )))
+        ))
     }
 
     #[tokio::test]
@@ -400,5 +436,86 @@ mod tests {
         assert_eq!(merged.get("bucket").unwrap(), "url-bucket");
         assert_eq!(merged.get("root").unwrap(), "/");
         assert_eq!(merged.get("token").unwrap(), "provider-token");
+    }
+
+    #[derive(Debug, Default)]
+    struct InitiallyAbsentProvider {
+        calls: AtomicUsize,
+        available: AtomicBool,
+    }
+
+    #[async_trait]
+    impl StorageOptionsProvider for InitiallyAbsentProvider {
+        async fn fetch_storage_options(&self) -> Result<Option<HashMap<String, String>>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.available.load(Ordering::SeqCst).then(|| {
+                HashMap::from([
+                    ("token".into(), "shared".into()),
+                    ("base_7.token".into(), "seven".into()),
+                ])
+            }))
+        }
+
+        fn provider_id(&self) -> String {
+            "initially-absent".into()
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::default_scope(None, "shared")]
+    #[case::numbered_scope(Some(7), "seven")]
+    #[tokio::test]
+    async fn operations_refresh_scoped_absence_without_repeated_provider_calls(
+        #[case] base_id: Option<u32>,
+        #[case] expected_token: &str,
+    ) {
+        MockClock::set_system_time(Duration::from_secs(100_000));
+        let provider = Arc::new(InitiallyAbsentProvider::default());
+        let parent = Arc::new(StorageOptionsAccessor::with_provider(provider.clone()));
+        assert!(parent.get_storage_options().await.unwrap().0.is_empty());
+        provider.available.store(true, Ordering::SeqCst);
+        MockClock::advance(Duration::from_secs(1));
+        MockClock::advance_system_time(Duration::from_secs(1));
+        let store = DynamicOpenDalStore::new(
+            "memory",
+            HashMap::new(),
+            parent.scoped_to_base(base_id),
+            |options| Ok(options.clone()),
+            build_memory_store,
+        );
+        let path = Path::from("file");
+        store
+            .put(&path, Bytes::from_static(b"before").into())
+            .await
+            .unwrap();
+        let before = store.current_store().await.unwrap();
+        for _ in 0..8 {
+            store.head(&path).await.unwrap();
+            assert_eq!(
+                store.get(&path).await.unwrap().bytes().await.unwrap(),
+                Bytes::from_static(b"before")
+            );
+        }
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        MockClock::advance(Duration::from_secs(59));
+        MockClock::advance_system_time(Duration::from_secs(59));
+        store
+            .put(&path, Bytes::from_static(b"after").into())
+            .await
+            .unwrap();
+        let after = store.current_store().await.unwrap();
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert_eq!(
+            store.cache.read().await.as_ref().unwrap().config["token"],
+            expected_token
+        );
+        for _ in 0..8 {
+            store.head(&path).await.unwrap();
+            assert_eq!(
+                store.get(&path).await.unwrap().bytes().await.unwrap(),
+                Bytes::from_static(b"after")
+            );
+        }
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
     }
 }

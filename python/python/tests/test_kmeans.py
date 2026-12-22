@@ -22,6 +22,19 @@ def test_invalid_inputs():
         kmeans.fit(data)
 
 
+def test_low_level_kmeans_invalid_metric_diagnostic():
+    from lance.lance import _KMeans
+
+    with pytest.raises(
+        ValueError,
+        match=(
+            "Invalid metric_type: Invalid argument error: "
+            "Metric type 'manhattan' is not supported"
+        ),
+    ):
+        _KMeans(2, metric_type="manhattan")
+
+
 def test_kmeans_dot():
     kmeans = lance.util.KMeans(32, metric_type="dot")
     data = np.random.randn(1000, 128).astype(np.float32)
@@ -79,6 +92,21 @@ def test_kmeans_cosine_predict_normalizes_queries():
         kmeans.predict(query * np.float32(7.0)).to_numpy(zero_copy_only=False),
         expected,
     )
+
+
+@pytest.mark.parametrize("metric_type", ["l2", "cosine", "dot"])
+def test_kmeans_predict_missing_vectors(metric_type):
+    vector_type = pa.list_(pa.float32(), 2)
+    centroids = pa.array([[1, 0], [0, 1]], type=vector_type)
+    model = lance.util.KMeans(2, metric_type=metric_type, centroids=centroids)
+
+    # A missing vector can have valid coordinates in the child array.
+    valid = pa.array([True, True, False, True, True])
+    values = pa.array([0, 1, 1, 0, 0, 1, None, 1, 0, 1], type=pa.float32())
+    vectors = pa.Array.from_buffers(
+        vector_type, 5, [valid.buffers()[1]], children=[values]
+    ).slice(1)
+    assert model.predict(vectors).to_pylist() == [0, None, None, 1]
 
 
 @pytest.mark.parametrize("metric_type", ["l2", "cosine"])

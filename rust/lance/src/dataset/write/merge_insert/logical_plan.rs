@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use async_trait::async_trait;
 use datafusion::common::Result as DFResult;
 use datafusion::{
     catalog::Session,
@@ -14,6 +13,7 @@ use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::{Expr, LogicalPlan, UserDefinedLogicalNode, UserDefinedLogicalNodeCore};
 use lance_core::{ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID};
 use lance_datafusion::exec::LanceExecutionOptions;
+use lance_derive::async_trait;
 use std::{
     cmp::Ordering,
     sync::{Arc, atomic::AtomicU64},
@@ -101,7 +101,7 @@ impl PartialEq for MergeInsertWriteNode {
             && self.source_blob_columns == other.source_blob_columns
             && self.deferred == other.deferred
             && self.input == other.input
-            && self.dataset.base == other.dataset.base
+            && self.dataset.table_state.base == other.dataset.table_state.base
     }
 }
 
@@ -114,7 +114,7 @@ impl std::hash::Hash for MergeInsertWriteNode {
         self.source_blob_columns.hash(state);
         self.deferred.hash(state);
         self.input.hash(state);
-        self.dataset.base.hash(state);
+        self.dataset.table_state.base.hash(state);
     }
 }
 
@@ -273,7 +273,11 @@ impl UserDefinedLogicalNodeCore for MergeInsertWriteNode {
                         self.params.on.iter().any(|k| k == field.name())
                             || field.name() == MERGE_SOURCE_SENTINEL
                     } else {
-                        self.dataset.schema().field(field.name()).is_some()
+                        self.dataset
+                            .schema()
+                            .fields
+                            .iter()
+                            .any(|f| f.name == *field.name())
                             || field.name() == MERGE_SOURCE_SENTINEL
                     }
                 }
@@ -303,7 +307,15 @@ impl UserDefinedLogicalNodeCore for MergeInsertWriteNode {
                 // values that should be written for non-source columns, so
                 // they must flow through to the write exec alongside
                 // `source.*`.
-                None if self.dataset.schema().field(field.name()).is_some() => true,
+                None if self
+                    .dataset
+                    .schema()
+                    .fields
+                    .iter()
+                    .any(|f| f.name == *field.name()) =>
+                {
+                    true
+                }
 
                 // Skip other target columns (target.value, target.key, target._rowid) - not needed for write
                 _ => false,
@@ -323,22 +335,26 @@ pub struct MergeInsertPlanner {
     /// The job's write parameters for the data files the planned node writes.
     /// They live on the planner because the logical node must stay comparable.
     pub(crate) write_params: Arc<WriteParams>,
+    /// Optional collector for deferred single-PUT uploads on eligible
+    /// committed merge-insert attempts.
+    pub(crate) pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
 }
 
 impl MergeInsertPlanner {
     /// Check if this is a delete-only operation that can use the optimized path.
     ///
-    /// Delete-only operations are when:
+    /// In addition to deleting only unmatched target rows, supports matched deletes when:
     /// - `when_matched` is `Delete`
     /// - `insert_not_matched` is `false` (no inserts)
     /// - `delete_not_matched_by_source` is `Keep` (no additional deletes of unmatched target rows)
     fn is_delete_only(params: &MergeInsertParams) -> bool {
-        matches!(params.when_matched, WhenMatched::Delete)
-            && !params.insert_not_matched
-            && matches!(
-                params.delete_not_matched_by_source,
-                WhenNotMatchedBySource::Keep
-            )
+        params.deletes_only_unmatched_targets()
+            || matches!(params.when_matched, WhenMatched::Delete)
+                && !params.insert_not_matched
+                && matches!(
+                    params.delete_not_matched_by_source,
+                    WhenNotMatchedBySource::Keep
+                )
     }
 }
 
@@ -387,7 +403,8 @@ impl ExtensionPlanner for MergeInsertPlanner {
                         write_node.spill_session_context.clone(),
                         write_node.spill_execution_options.clone(),
                         self.write_params.clone(),
-                    )?;
+                    )?
+                    .with_pending_data_uploads(self.pending_data_uploads.clone());
                     match update_if_deferred {
                         true => Arc::new(exec.with_update_if_deferred()),
                         false => Arc::new(exec),
@@ -400,7 +417,8 @@ impl ExtensionPlanner for MergeInsertPlanner {
                         write_node.source_skipped_duplicates.clone(),
                         write_node.source_blob_columns.clone(),
                         self.write_params.clone(),
-                    )?;
+                    )?
+                    .with_pending_data_uploads(self.pending_data_uploads.clone());
                     match update_if_deferred {
                         true => Arc::new(exec.with_update_if_deferred()),
                         false => Arc::new(exec),

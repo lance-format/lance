@@ -7,6 +7,9 @@ use lance_io::object_store::ObjectStoreParams;
 use object_store::path::Path;
 use uuid::Uuid;
 
+pub(crate) use lance_table::system_index::mem_wal::generate_mem_wal_dir_id;
+pub use lance_table::system_index::mem_wal::mem_wal_dir_name;
+
 // ============================================================================
 // Watchable Cell
 // ============================================================================
@@ -149,40 +152,6 @@ pub(crate) fn derived_store_params(params: &ObjectStoreParams) -> ObjectStorePar
         object_store: None,
         ..params.clone()
     }
-}
-
-/// Name of the legacy MemWAL directory, used when the index carries no `dir_id`.
-const LEGACY_MEM_WAL_DIR: &str = "_mem_wal";
-
-/// Returns whether `name` is a directory owned by a MemWAL index.
-pub(crate) fn is_mem_wal_dir_name(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    name == LEGACY_MEM_WAL_DIR
-        || name
-            .strip_prefix('_')
-            .and_then(|name| name.strip_suffix("_mem_wal"))
-            .is_some_and(|dir_id| !dir_id.is_empty())
-}
-
-/// Name of the MemWAL directory for `dir_id`: `_{dir_id}_mem_wal`, or the
-/// legacy `_mem_wal` when `dir_id` is empty.
-pub fn mem_wal_dir_name(dir_id: &str) -> String {
-    if dir_id.is_empty() {
-        LEGACY_MEM_WAL_DIR.to_string()
-    } else {
-        format!("_{dir_id}_mem_wal")
-    }
-}
-
-/// Mint a random 8-hex-character `dir_id`; callers re-mint on collision.
-pub(crate) fn generate_mem_wal_dir_id(base_uri: &str) -> String {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-
-    let random: u64 = rand::random();
-    let mut hasher = DefaultHasher::new();
-    random.hash(&mut hasher);
-    base_uri.hash(&mut hasher);
-    format!("{:08x}", hasher.finish() as u32)
 }
 
 /// Path to the MemWAL root directory.

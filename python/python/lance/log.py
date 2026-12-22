@@ -3,30 +3,36 @@
 
 import logging
 import os
-from typing import Optional
+from typing import Optional, Union
 
 ENV_NAME_PYLANCE_LOGGING_LEVEL = "LANCE_LOG"
 
 
-# Rust has 'trace' and Python does not so we map it to 'debug'
-def get_python_log_level(rust_log_level: str) -> str:
-    if rust_log_level.lower() == "trace":
-        return "DEBUG"
-    return rust_log_level
+# Rust levels that Python does not know. Python has no 'trace', so it maps to
+# 'DEBUG', and 'off' disables the logger.
+_RUST_ONLY_LOG_LEVELS = {"TRACE": "DEBUG", "OFF": logging.CRITICAL + 1}
 
 
-def get_log_level():
-    lance_log_level = os.environ.get(ENV_NAME_PYLANCE_LOGGING_LEVEL, "INFO").upper()
-    if lance_log_level == "":
-        return "INFO"
+def get_python_log_level(rust_log_level: str) -> Optional[Union[str, int]]:
+    """The Python level for a log level name, or None if it is not a level."""
+    level = rust_log_level.strip().upper()
+    if level in _RUST_ONLY_LOG_LEVELS:
+        return _RUST_ONLY_LOG_LEVELS[level]
+    if isinstance(logging.getLevelName(level), int):
+        return level
+    return None
 
-    lance_log_level = [
-        entry for entry in lance_log_level.split(",") if "=" not in entry
-    ]
-    if len(lance_log_level) > 0:
-        return get_python_log_level(lance_log_level[0])
-    else:
-        return "INFO"
+
+def get_log_level() -> Union[str, int]:
+    lance_log_level = os.environ.get(ENV_NAME_PYLANCE_LOGGING_LEVEL, "INFO")
+    # The value is an env_logger filter: comma separated directives, each a
+    # level, a target or ``target=level``, optionally followed by ``/regex``.
+    # Only a bare level sets the global level; targets are not Python levels.
+    for directive in lance_log_level.split("/", 1)[0].split(","):
+        level = get_python_log_level(directive)
+        if level is not None:
+            return level
+    return "INFO"
 
 
 LOGGER = logging.getLogger("pylance")

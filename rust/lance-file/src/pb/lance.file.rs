@@ -104,9 +104,11 @@ pub struct Dictionary {
 /// Field metadata for a column.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Field {
+    /// Scalar and list fields can also have the proto3 default PARENT (0).
+    /// Use logical_type for the data type and parent_id for nesting.
     #[prost(enumeration = "field::Type", tag = "1")]
     pub r#type: i32,
-    /// Fully qualified name.
+    /// Unqualified field name.
     #[prost(string, tag = "2")]
     pub name: ::prost::alloc::string::String,
     /// Field Id.
@@ -114,22 +116,13 @@ pub struct Field {
     /// See the comment in `DataFile.fields` for how field ids are assigned.
     #[prost(int32, tag = "3")]
     pub id: i32,
-    /// / Parent Field ID. If not set, this is a top-level column.
+    /// ID of the parent field, or -1 for a top-level field.
     #[prost(int32, tag = "4")]
     pub parent_id: i32,
-    /// Logical types, support parameterized Arrow Type.
-    ///
-    /// PARENT types will always have logical type "struct".
-    ///
-    /// REPEATED types may have logical types:
-    /// * "list"
-    /// * "large_list"
-    /// * "list.struct"
-    /// * "large_list.struct"
-    /// The final two are used if the list values are structs, and therefore the
-    /// field is both implicitly REPEATED and PARENT.
-    ///
-    /// LEAF types may have logical types:
+    /// Logical type of the field. Examples include
+    /// * "struct"
+    /// * "list" / "large_list"
+    /// * "list.struct" / "large_list.struct" for lists of structs
     /// * "null"
     /// * "bool"
     /// * "int8" / "uint8"
@@ -142,8 +135,13 @@ pub struct Field {
     /// * "date32:day"
     /// * "date64:ms"
     /// * "decimal:128:{precision}:{scale}" / "decimal:256:{precision}:{scale}"
-    /// * "time:{unit}" / "timestamp:{unit}" / "duration:{unit}", where unit is
-    /// "s", "ms", "us", "ns"
+    /// * "decimal:32:{precision}:{scale}" / "decimal:64:{precision}:{scale}", only in
+    ///    file version 2.3 or later, where 0 <= scale <= precision
+    /// * "time32:s" / "time32:ms"
+    /// * "time64:us" / "time64:ns"
+    /// * "duration:{unit}" / "timestamp:{unit}:{timezone}", where unit is
+    ///    "s", "ms", "us" or "ns". The timezone is the entire suffix after the
+    ///    second colon, e.g. "UTC", "+08:00" or "-" for no timezone.
     /// * "dict:{value_type}:{index_type}:false"
     #[prost(string, tag = "5")]
     pub logical_type: ::prost::alloc::string::String,

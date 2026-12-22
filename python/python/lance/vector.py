@@ -10,7 +10,6 @@ import tempfile
 from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Tuple, Union
 
 import pyarrow as pa
-from tqdm.auto import tqdm
 
 from . import write_dataset
 from .dependencies import (
@@ -30,12 +29,20 @@ if TYPE_CHECKING:
 
 def _normalize_vectors(vectors, ndim):
     if ndim is None:
-        ndim = len(next(iter(vectors)))
-    values = np.array(vectors, dtype="float32").ravel()
+        if isinstance(vectors, np.ndarray) and vectors.ndim == 2 and len(vectors) == 0:
+            ndim = vectors.shape[1]
+        else:
+            ndim = len(next(iter(vectors)))
+    values = np.array(vectors, dtype="float32", order="C").ravel()
     return pa.FixedSizeListArray.from_arrays(values, list_size=ndim)
 
 
 def _validate_ndim(values, ndim):
+    if type(values) is np.ndarray and values.ndim == 2:
+        # All rows of a rectangular matrix have the same width.
+        if ndim is None:
+            return values.shape[1]
+        values = values[:1]
     for v in values:
         if ndim is None:
             ndim = len(v)
@@ -263,7 +270,8 @@ def train_ivf_centroids_on_accelerator(
     k = int(k)
 
     if dataset.schema.field(column).nullable and filter_nan:
-        filt = f"{column} is not null"
+        # Quote the name: it may contain spaces, hyphens or other SQL syntax.
+        filt = f"`{column}` is not null"
     else:
         filt = None
 
@@ -334,6 +342,8 @@ def compute_pq_codes(
     Tuple[Union[str, Path], List[str]]
         The absolute path of the pq codes dataset and shuffle buffers
     """
+    from tqdm.auto import tqdm
+
     from .torch.data import LanceDataset as TorchDataset
 
     torch.backends.cuda.matmul.allow_tf32 = allow_cuda_tf32
@@ -349,6 +359,8 @@ def compute_pq_codes(
         batch_size=batch_size,
         with_row_id=False,
         columns=["row_id", "partition"] + field_names,
+        # Every row needs a code, even when torch.distributed is initialized.
+        auto_detect_rank=False,
     )
     loader = torch.utils.data.DataLoader(
         torch_ds,
@@ -463,6 +475,9 @@ def compute_partitions(
     str
         The absolute path of the partition dataset.
     """
+    from tqdm.auto import tqdm
+
+    from .torch import _to_device
     from .torch.data import LanceDataset as TorchDataset
 
     torch.backends.cuda.matmul.allow_tf32 = allow_cuda_tf32
@@ -470,7 +485,7 @@ def compute_partitions(
     num_rows = dataset.count_rows()
 
     if dataset.schema.field(column).nullable and filter_nan:
-        filt = f"{column} is not null"
+        filt = f"`{column}` is not null"
     else:
         filt = None
 
@@ -481,6 +496,8 @@ def compute_partitions(
         columns=[column],
         samples=sample_size,
         filter=filt,
+        # Every row needs a partition, even when torch.distributed is initialized.
+        auto_detect_rank=False,
     )
     loader = torch.utils.data.DataLoader(
         torch_ds,
@@ -516,19 +533,14 @@ def compute_partitions(
         progress.set_description("Assigning partitions")
 
     def _partition_assignment() -> Iterable[pa.RecordBatch]:
-        id_offset = 0
         with torch.no_grad():
             for batch in loader:
-                if sample_size is None:
-                    vecs = batch[column]
-                    ids = batch["_rowid"].reshape(-1)
-                else:
-                    # No row ids with sampling
-                    vecs = batch
-                    ids = torch.arange(id_offset, id_offset + vecs.size(0))
-                    id_offset += vecs.size(0)
+                vecs = batch[column]
+                ids = batch["_rowid"].reshape(-1)
 
-                vecs = vecs.to(kmeans.device).reshape(-1, kmeans.centroids.shape[1])
+                vecs = _to_device(vecs, kmeans.device).reshape(
+                    -1, kmeans.centroids.shape[1]
+                )
 
                 partitions = kmeans.transform(vecs)
 
@@ -662,6 +674,9 @@ def one_pass_assign_ivf_pq_on_accelerator(
     str
         The absolute path of the ivfpq codes dataset, as precomputed partition buffers.
     """
+    from tqdm.auto import tqdm
+
+    from .torch import _to_device
     from .torch.data import LanceDataset as TorchDataset
 
     torch.backends.cuda.matmul.allow_tf32 = allow_cuda_tf32
@@ -669,7 +684,7 @@ def one_pass_assign_ivf_pq_on_accelerator(
     num_rows = dataset.count_rows()
 
     if dataset.schema.field(column).nullable and filter_nan:
-        filt = f"{column} is not null"
+        filt = f"`{column}` is not null"
     else:
         filt = None
 
@@ -679,6 +694,8 @@ def one_pass_assign_ivf_pq_on_accelerator(
         with_row_id=True,
         columns=[column],
         filter=filt,
+        # Every row needs a partition, even when torch.distributed is initialized.
+        auto_detect_rank=False,
     )
     loader = torch.utils.data.DataLoader(
         torch_ds,
@@ -707,10 +724,8 @@ def one_pass_assign_ivf_pq_on_accelerator(
         with torch.no_grad():
             first_iter = True
             for batch in loader:
-                vecs = (
-                    batch[column]
-                    .to(ivf_kmeans.device)
-                    .reshape(-1, ivf_kmeans.centroids.shape[1])
+                vecs = _to_device(batch[column], ivf_kmeans.device).reshape(
+                    -1, ivf_kmeans.centroids.shape[1]
                 )
 
                 partitions = ivf_kmeans.transform(vecs)
@@ -832,12 +847,13 @@ def find_duplicate_pairs(
     hamming    number of differing bits
     =========  ==========================================================
 
-    Quantized cosine renormalizes the reconstructions, as exact or refined
-    search does. Unrefined ANN search over a quantized cosine index reports the
-    squared L2 of normalized vectors instead, roughly twice this value. A pair
-    qualifies when its finite distance is ``<= distance_threshold``. Distances
-    are bit-identical regardless of ``memory_limit``, ``max_concurrency`` and
-    whether this function or :func:`find_duplicate_pairs_in_partition` is used.
+    Pairwise cosine renormalizes both reconstructed vectors. Dense scanner
+    results for IVF_PQ, IVF_SQ, IVF_RQ, IVF_HNSW_PQ, and IVF_HNSW_SQ use the
+    same cosine distance units. Quantization and reconstruction may lead to
+    different scores. A pair qualifies when its finite distance is
+    ``<= distance_threshold``. Distances are bit-identical regardless of
+    ``memory_limit``, ``max_concurrency`` and whether this function or
+    :func:`find_duplicate_pairs_in_partition` is used.
 
     Returns a reader with non-null ``row_id_a: uint64``, ``row_id_b: uint64``
     and ``distance: float32`` columns, containing every qualifying unordered

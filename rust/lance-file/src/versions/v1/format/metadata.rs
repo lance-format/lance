@@ -117,7 +117,9 @@ impl Metadata {
 
     /// Get the length of the batch.
     pub fn get_batch_length(&self, batch_id: i32) -> Option<i32> {
-        self.get_offset(batch_id + 1)
+        // `batch_id + 1` would overflow for `i32::MAX`; such a batch never exists.
+        let next_batch_id = batch_id.checked_add(1)?;
+        self.get_offset(next_batch_id)
             .map(|o| o - self.get_offset(batch_id).unwrap_or_default())
     }
 
@@ -167,17 +169,26 @@ impl Metadata {
     /// It returns a list of (batch_id, in_batch_range) tuples.
     // TODO: pub(crate)
     pub fn range_to_batches(&self, range: Range<usize>) -> Result<Vec<(i32, Range<usize>)>> {
-        if range.end > *(self.batch_offsets.last().unwrap()) as usize {
+        let Some(&last_offset) = self.batch_offsets.last() else {
+            if range.is_empty() {
+                return Ok(vec![]);
+            }
             return Err(Error::invalid_input(format!(
-                "Range {:?} is out of bounds {}",
-                range,
-                self.batch_offsets.last().unwrap()
+                "Range {range:?} is out of bounds for a metadata with no batches"
+            )));
+        };
+        if range.end > last_offset as usize {
+            return Err(Error::invalid_input(format!(
+                "Range {range:?} is out of bounds {last_offset}"
             )));
         }
+        let start = i32::try_from(range.start).map_err(|_| {
+            Error::invalid_input(format!("Range start {} exceeds i32::MAX", range.start))
+        })?;
         let offsets = self.batch_offsets.as_slice();
         let mut batch_id = offsets
-            .binary_search(&(range.start as i32))
-            .unwrap_or_else(|x| x - 1);
+            .binary_search(&start)
+            .unwrap_or_else(|x| x.saturating_sub(1));
         let mut batches = vec![];
 
         while batch_id < self.num_batches() {
@@ -231,6 +242,12 @@ mod tests {
                 }
             ]
         );
+
+        assert_eq!(metadata.get_batch_length(0), Some(20));
+        assert_eq!(metadata.get_batch_length(1), Some(20));
+        assert_eq!(metadata.get_batch_length(2), None);
+        // Resolving the next offset must not overflow for the largest batch id.
+        assert_eq!(metadata.get_batch_length(i32::MAX), None);
     }
 
     #[test]
@@ -251,5 +268,26 @@ mod tests {
 
         let batches = metadata.range_to_batches(14..33).unwrap();
         assert_eq!(batches, vec![(1, 9..10), (2, 0..15), (3, 0..3)]);
+    }
+
+    #[test]
+    fn test_range_to_batches_empty_and_invalid_inputs() {
+        let empty = Metadata::default();
+        assert_eq!(empty.range_to_batches(0..0).unwrap(), Vec::new());
+        assert!(empty.range_to_batches(0..1).is_err());
+
+        // A start before the first batch offset must not underflow the batch id.
+        let metadata = Metadata {
+            batch_offsets: vec![10, 20],
+            ..Default::default()
+        };
+        assert_eq!(metadata.range_to_batches(0..5).unwrap(), Vec::new());
+
+        // A start that does not fit into the i32 batch offsets is rejected.
+        let metadata = Metadata {
+            batch_offsets: vec![0, 5],
+            ..Default::default()
+        };
+        assert!(metadata.range_to_batches(i32::MAX as usize + 1..0).is_err());
     }
 }

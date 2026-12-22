@@ -157,7 +157,26 @@ You can drop the `--no-inline` to have the program try to identify which functio
 were inlined to get more detail, though this will make the processing take
 considerably longer.
 
-This will only work on Linux.
+This will only work on Linux. You need `perf` installed:
+
+```shell
+sudo apt install linux-tools-common linux-tools-generic linux-tools-$(uname -r)
+```
+
+If `perf` reports a permissions error, you can temporarily lower
+`kernel.perf_event_paranoid`. This setting applies to every user on the host, so
+only change it on a dedicated development machine, and restore it when you are
+done:
+
+```shell
+# Save the current value
+PARANOID=$(cat /proc/sys/kernel/perf_event_paranoid)
+sudo sysctl -w kernel.perf_event_paranoid=1
+
+# ... run flamegraph ...
+
+sudo sysctl -w kernel.perf_event_paranoid=$PARANOID
+```
 
 Note that you'll want to run the benchmarks once prior to profiling, so that
 the setup is complete and not captured as part of profiling.
@@ -266,6 +285,21 @@ sophisticated enough to represent asynchronous parallel work.
 
 As a result, a single instrumented async method may appear as many different
 spans in the UI.
+
+## Debugging with LLDB
+
+To debug the native Rust extension from Python with `lldb`, launch Python through `uv`:
+
+```shell
+lldb -- $(uv run which python) script.py
+```
+
+Optional `~/.lldbinit` settings to show more source context when stopping at breakpoints:
+
+```lldb
+settings set stop-line-count-before 15
+settings set stop-line-count-after 15
+```
 
 ## Running S3 Integration tests
 

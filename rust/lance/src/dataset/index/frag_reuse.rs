@@ -5,25 +5,32 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::Dataset;
-use crate::dataset::transaction::{Operation, Transaction, TransactionBuilder};
+#[cfg(test)]
+use crate::dataset::transaction::Transaction;
+use crate::dataset::transaction::{Operation, TransactionBuilder};
+#[cfg(test)]
+use crate::index::frag_reuse::load_frag_reuse_index_details;
 use crate::index::frag_reuse::{
-    build_frag_reuse_index_metadata, build_tagged_frag_reuse_entry,
-    decode_frag_reuse_ledger_from_content, load_frag_reuse_index_details,
-    load_raw_frag_reuse_content,
+    decode_frag_reuse_ledger_from_content, load_raw_frag_reuse_content,
 };
-use crate::index::frag_reuse_with_stable_row_ids::history::trimmable_versions;
 use crate::index::loading::DatasetIndexInternalExt;
 use lance_core::{Error, Result};
-use lance_index::frag_reuse::{
-    CompactFragReuseIndex, FRAG_REUSE_INDEX_NAME, FragReuseIndexDetails,
-};
+use lance_index::frag_reuse::{CompactFragReuseIndex, FRAG_REUSE_INDEX_NAME};
 use lance_index::is_system_index;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_table::format::IndexMetadata;
+#[cfg(test)]
 use lance_table::io::manifest::read_manifest_indexes;
+use lance_table::system_index::frag_reuse::history::{
+    FragReuseHistory, HistoryFormat, RetentionContext,
+};
+#[cfg(test)]
 use lance_table::system_index::frag_reuse::retention::{
-    TrimRecord, compute_tagged_retention, is_index_remap_caught_up, reuse_chain_frag_bitmap,
-    split_trim_elements,
+    is_index_remap_caught_up, reuse_chain_frag_bitmap,
+};
+use lance_table_runtime::frag_reuse::{
+    SUPERSEDED_PRUNE_PROPERTY, SUPERSEDED_PRUNE_REBASED_TO_NOOP, TAGGED_TRIM_REBASED_TO_NOOP,
+    TaggedTrimOutcome, build_frag_reuse_entry,
 };
 use roaring::RoaringBitmap;
 
@@ -53,8 +60,7 @@ impl Dataset {
     ///   stale, for example after every row of the destination fragment is deleted.
     /// * Not every compaction records an FRI: it requires `defer_index_remap`,
     ///   and fresh index-free tables without stable row ids do not receive one
-    ///   automatically. Release builds reject the option on datasets with stable
-    ///   row ids.
+    ///   automatically.
     /// * Says nothing about deletion files, source-value changes, or whether an
     ///   address belongs to this table or branch.
     ///
@@ -84,20 +90,20 @@ impl Dataset {
 }
 
 /// Cleanup a fragment reuse index based on the current condition of the indices.
-/// If all the indices currently available are already caught up to as a specific reuse version,
-/// all older reuse versions (inclusive) can be cleaned up.
 ///
 /// An index is considered caught up against a specific reuse version if either:
-/// 1. its coverage is disjoint from the fragments the reuse chain touches, so it
-///    holds nothing the FRI would remap (the common multi-index case: a
+/// 1. its coverage is disjoint from that version's reach (its old fragments plus
+///    the forward closure of its new fragments through later rewrites), so it
+///    holds nothing the version remaps (the common multi-index case: a
 ///    compaction rewrote a sibling index's fragments, not this one); or
 /// 2. it is past the reuse version's dataset version and no old fragment in the
 ///    version is still in its bitmap. A missing bitmap counts as caught up, else
 ///    the version could never be cleaned up.
 ///
-/// Note that there could be a race condition that an index is being added during the cleanup,
-/// This will make that specific index not efficient until the next reindex,
-/// but it will not cause any correctness problem.
+/// On a table without stable row ids, any retained v0 version also retains its
+/// downstream producer-to-consumer hops so an index still holding raw
+/// pre-compaction fragment IDs can translate all the way to live fragments,
+/// while disjoint versions are removed.
 ///
 /// Typically run after [`compact_files`] with deferred remap and per-index
 /// [`remap_column_index`] have caught the indexes up.
@@ -113,9 +119,8 @@ impl Dataset {
 /// # Errors
 ///
 /// Returns [`Error::RetryableCommitConflict`] if the fragment reuse index changed
-/// after `dataset`'s version or, on a table with stable row ids, if an index
-/// committed since then still needs a version it removes; reload the latest
-/// version and run it again.
+/// after `dataset`'s version or if an index committed since then still needs a
+/// version it removes; reload the latest version and run it again.
 ///
 /// # Example
 ///
@@ -131,187 +136,64 @@ impl Dataset {
 /// [`compact_files`]: crate::dataset::optimize::compact_files
 /// [`remap_column_index`]: crate::dataset::optimize::remapping::remap_column_index
 pub async fn cleanup_frag_reuse_index(dataset: &mut Dataset) -> lance_core::Result<()> {
+    cleanup_frag_reuse_index_with_transaction_properties(dataset, None).await
+}
+
+pub async fn cleanup_frag_reuse_index_with_transaction_properties(
+    dataset: &mut Dataset,
+    transaction_properties: Option<HashMap<String, String>>,
+) -> lance_core::Result<()> {
     // check against index metadata before auto-remap
-    let indices = read_manifest_indexes(
-        &dataset.object_store,
-        &dataset.manifest_location,
-        &dataset.manifest,
-    )
-    .await?;
+    let indices = dataset
+        .table_state
+        .read_index_metadata(&dataset.manifest)
+        .await?;
     let Some(frag_reuse_index_meta) = indices.iter().find(|idx| idx.name == FRAG_REUSE_INDEX_NAME)
     else {
         return Ok(());
     };
 
-    if dataset.manifest.uses_stable_row_ids() && frag_reuse_index_meta.index_version == 0 {
-        return cleanup_stable_row_id_history(dataset, frag_reuse_index_meta, &indices).await;
+    let format = HistoryFormat::of(
+        frag_reuse_index_meta.index_version,
+        dataset.manifest.uses_stable_row_ids(),
+    )?;
+    // A tagged history is trimmed through its own derivation, which also prunes
+    // superseded segments and rebases onto concurrent commits.
+    if format == HistoryFormat::Tagged {
+        return cleanup_tagged_frag_reuse_index(dataset, transaction_properties).await;
     }
 
-    // Hard fork by index_version: tagged histories trim per transition in
-    // fresh code below, while the v0 path stays exactly as it was.
-    if frag_reuse_index_meta.index_version != 0 {
-        return cleanup_tagged_frag_reuse_index(dataset).await;
-    }
-
-    let frag_reuse_details = load_frag_reuse_index_details(dataset, frag_reuse_index_meta).await?;
-
-    let chain_frag_bitmap = reuse_chain_frag_bitmap(&frag_reuse_details.versions);
-
-    let mut retained_versions = Vec::new();
-    let mut fragment_bitmaps = RoaringBitmap::new();
-    for version in frag_reuse_details.versions.iter() {
-        let check_results = indices
-            .iter()
-            .map(|idx| is_index_remap_caught_up(version, idx, &chain_frag_bitmap))
-            .collect::<Vec<_>>();
-
-        if check_results
-            .iter()
-            .any(|r| matches!(r, Err(Error::InvalidInput { .. })))
-        {
-            // If the check fails, the reuse version is likely corrupted, do not retain it.
-            continue;
-        }
-
-        if !check_results.into_iter().all(|r| r.unwrap()) {
-            fragment_bitmaps.extend(version.new_frag_bitmap());
-            retained_versions.push(version.clone());
-        }
-    }
-
-    // Return early if there is nothing to cleanup
-    if retained_versions.len() == frag_reuse_details.versions.len() {
+    // Raw content, not `FragReuseIndexDetails`: decoding the details drops
+    // records this version cannot interpret, which must refuse the trim.
+    let content = load_raw_frag_reuse_content(dataset, frag_reuse_index_meta).await?;
+    let history = FragReuseHistory::decode(format, content.into())?;
+    let live_fragments = dataset.fragment_bitmap().as_ref();
+    let Some(trimmed) = history.trim(&RetentionContext::new(&indices, live_fragments))? else {
         return Ok(());
-    }
-
-    let frag_reuse_index_details = FragReuseIndexDetails {
-        versions: retained_versions,
     };
-
-    let new_index_meta = build_frag_reuse_index_metadata(
-        dataset,
-        Some(frag_reuse_index_meta),
-        frag_reuse_index_details,
-        fragment_bitmaps,
+    // The entry is kept even when every version is removed; the commit
+    // validates the trim against the manifest it publishes. v0 entries have
+    // always been stamped with only the destination fragments.
+    let new_index_meta = build_frag_reuse_entry(
+        &dataset.table_view().to_table(),
+        format,
+        &trimmed.content(),
+        trimmed.destination_fragments(),
     )
     .await?;
-
-    let transaction = Transaction::new(
+    let transaction = TransactionBuilder::new(
         dataset.manifest.version,
         Operation::CreateIndex {
             new_indices: vec![new_index_meta],
             removed_indices: vec![frag_reuse_index_meta.clone()],
         },
-        None,
-    );
-
-    dataset
-        .apply_commit(transaction, &Default::default(), &Default::default())
-        .await?;
-
-    Ok(())
-}
-
-/// The stable-row-id cleanup: removes the versions [`trimmable_versions`] counts
-/// from the front of the history and keeps the rest, the entry included, as is.
-/// The commit validates the trim against the manifest it publishes.
-async fn cleanup_stable_row_id_history(
-    dataset: &mut Dataset,
-    frag_reuse_index_meta: &IndexMetadata,
-    indices: &[IndexMetadata],
-) -> Result<()> {
-    let details = load_frag_reuse_index_details(dataset, frag_reuse_index_meta).await?;
-    let trimmed = trimmable_versions(&details.versions, indices);
-    if trimmed == 0 {
-        return Ok(());
-    }
-    let retained = FragReuseIndexDetails {
-        versions: details.versions[trimmed..].to_vec(),
-    };
-    let fragment_bitmap = retained.new_frag_bitmap();
-    let new_index_meta = build_frag_reuse_index_metadata(
-        dataset,
-        Some(frag_reuse_index_meta),
-        retained,
-        fragment_bitmap,
     )
-    .await?;
-    let transaction = Transaction::new(
-        dataset.manifest.version,
-        Operation::CreateIndex {
-            new_indices: vec![new_index_meta],
-            removed_indices: vec![frag_reuse_index_meta.clone()],
-        },
-        None,
-    );
+    .transaction_properties(transaction_properties.map(Arc::new))
+    .build();
     dataset
         .apply_commit(transaction, &Default::default(), &Default::default())
         .await?;
     Ok(())
-}
-
-/// Conflict-source marker for a trim whose rebase derived nothing left to
-/// trim: a concurrent commit already satisfied it, so instead of writing an
-/// empty no-op manifest version the commit attempt aborts with a retryable
-/// conflict carrying this message, and [`cleanup_frag_reuse_index`] treats
-/// exactly that conflict as success.
-pub(crate) const TAGGED_TRIM_REBASED_TO_NOOP: &str =
-    "the tagged trim rebased to nothing to trim; a concurrent commit already satisfied it";
-
-/// Conflict-source marker for a superseded-segment prune whose rebase derived
-/// nothing left to remove: a concurrent commit changed the coverage the
-/// original removal set relied on (or already removed the segments), so
-/// instead of writing an empty no-op manifest version the commit attempt
-/// aborts with a retryable conflict carrying this message, and
-/// [`prune_superseded_segments`] treats exactly that conflict as success.
-pub(crate) const SUPERSEDED_PRUNE_REBASED_TO_NOOP: &str = "the superseded-segment prune rebased to nothing to remove; \
-     a concurrent commit changed the coverage it relied on";
-
-/// Transaction property marking a removal-only `CreateIndex` as a
-/// superseded-segment prune.
-///
-/// The shape alone (removals, no creations) is ambiguous: `drop_index`
-/// commits exactly the same operation, and re-deriving a user's drop as a
-/// prune would resurrect indexes they asked to remove. The explicit property
-/// travels with the transaction through the commit loop, so the conflict
-/// resolver's `finish_create_index` can recognize the prune and re-derive its
-/// removal set against the current manifest whenever the attempt builds on a
-/// version newer than the one it read. Without that, a rebase over a
-/// non-conflicting concurrent commit (e.g. a remap swap narrowing a sibling's
-/// coverage) would re-commit the stale removal set and silently drop index
-/// coverage.
-pub(crate) const SUPERSEDED_PRUNE_PROPERTY: &str = "__lance.frag_reuse.superseded_prune";
-
-/// Whether a transaction is a superseded-segment prune: marked with
-/// [`SUPERSEDED_PRUNE_PROPERTY`] and shaped as a pure removal.
-pub(crate) fn is_superseded_prune_transaction(transaction: &Transaction) -> bool {
-    let has_marker = transaction
-        .transaction_properties
-        .as_ref()
-        .is_some_and(|props| props.contains_key(SUPERSEDED_PRUNE_PROPERTY));
-    has_marker
-        && matches!(
-            &transaction.operation,
-            Operation::CreateIndex {
-                new_indices,
-                removed_indices,
-            } if new_indices.is_empty() && !removed_indices.is_empty()
-        )
-}
-
-/// The outcome of deriving a tagged trim against the current manifest.
-#[derive(Debug)]
-pub(crate) enum TaggedTrimOutcome {
-    /// Every record is still needed, or there is no tagged entry to trim.
-    NothingToTrim,
-    /// Replace the current entry with the filtered history.
-    Replace {
-        new_entry: Box<IndexMetadata>,
-        current_entry: Box<IndexMetadata>,
-    },
-    /// Everything trimmed away: delete the entry outright. The manifest
-    /// feature flags stay set (they are sticky).
-    Delete { current_entry: Box<IndexMetadata> },
 }
 
 /// Segments of a logical index whose whole contribution is already served
@@ -343,12 +225,10 @@ pub(crate) enum TaggedTrimOutcome {
 pub(crate) async fn derive_superseded_segments(
     dataset: &Dataset,
 ) -> lance_core::Result<Vec<IndexMetadata>> {
-    let stored = read_manifest_indexes(
-        &dataset.object_store,
-        &dataset.manifest_location,
-        &dataset.manifest,
-    )
-    .await?;
+    let stored = dataset
+        .table_state
+        .read_index_metadata(&dataset.manifest)
+        .await?;
     // The coverage derivation below flows through `load_indices`, the lenient
     // reader path: a segment whose coverage crosses an unsupported transition
     // (or an unknown envelope record) gets an empty translated bitmap, so its
@@ -376,7 +256,7 @@ pub(crate) async fn derive_superseded_segments(
     // from `load_indices`, so its translated coverage would look empty and
     // the subset check below would prune a healthy segment. The prune commits
     // one table-wide decision, so it stays fail-closed on any uncertain group.
-    let listing = dataset.derived_index_listing().await?;
+    let listing = dataset.derived_index_listing(None).await?;
     if !listing.unverifiable.is_empty() {
         let names: Vec<&str> = listing.unverifiable.iter().map(String::as_str).collect();
         return Err(Error::index(format!(
@@ -394,7 +274,7 @@ pub(crate) async fn derive_superseded_segments(
                 .map(|bitmap| (idx.uuid, bitmap))
         })
         .collect();
-    let live = dataset.fragment_bitmap.as_ref();
+    let live = dataset.table_state.fragment_bitmap.as_ref();
 
     let mut groups: HashMap<&str, Vec<&IndexMetadata>> = HashMap::new();
     for index in stored.iter() {
@@ -448,7 +328,10 @@ pub(crate) async fn derive_superseded_segments(
 /// Remove superseded segments, re-deriving on every attempt: a conflicting
 /// concurrent commit (e.g. index maintenance under the same name) refreshes
 /// the dataset and the removal set is recomputed against the new state.
-async fn prune_superseded_segments(dataset: &mut Dataset) -> lance_core::Result<()> {
+async fn prune_superseded_segments(
+    dataset: &mut Dataset,
+    transaction_properties: Option<&HashMap<String, String>>,
+) -> lance_core::Result<()> {
     const MAX_ATTEMPTS: usize = 5;
     let mut last_conflict = None;
     for _ in 0..MAX_ATTEMPTS {
@@ -456,6 +339,8 @@ async fn prune_superseded_segments(dataset: &mut Dataset) -> lance_core::Result<
         if removals.is_empty() {
             return Ok(());
         }
+        let mut props = transaction_properties.cloned().unwrap_or_default();
+        props.insert(SUPERSEDED_PRUNE_PROPERTY.to_string(), "true".to_string());
         let transaction = TransactionBuilder::new(
             dataset.manifest.version,
             Operation::CreateIndex {
@@ -467,10 +352,7 @@ async fn prune_superseded_segments(dataset: &mut Dataset) -> lance_core::Result<
         // is otherwise indistinguishable from `drop_index`) and re-derive
         // the removal set whenever the commit rebases over a concurrent
         // commit; see `SUPERSEDED_PRUNE_PROPERTY`.
-        .transaction_properties(Some(Arc::new(HashMap::from([(
-            SUPERSEDED_PRUNE_PROPERTY.to_string(),
-            "true".to_string(),
-        )]))))
+        .transaction_properties(Some(Arc::new(props)))
         .build();
         match dataset
             .apply_commit(transaction, &Default::default(), &Default::default())
@@ -501,11 +383,14 @@ async fn prune_superseded_segments(dataset: &mut Dataset) -> lance_core::Result<
 /// The derivation runs again inside the commit path on every retry (see the
 /// conflict resolver's `finish_create_index`), so a concurrent append lands in
 /// the re-derived entry instead of being spliced away.
-async fn cleanup_tagged_frag_reuse_index(dataset: &mut Dataset) -> lance_core::Result<()> {
+async fn cleanup_tagged_frag_reuse_index(
+    dataset: &mut Dataset,
+    transaction_properties: Option<HashMap<String, String>>,
+) -> lance_core::Result<()> {
     // Superseded segments go first, so the trim below derives against the
     // pruned world and can release transitions that only those segments
     // needed, in the same maintenance invocation.
-    prune_superseded_segments(dataset).await?;
+    prune_superseded_segments(dataset, transaction_properties.as_ref()).await?;
 
     let operation = match derive_tagged_trim(dataset).await? {
         TaggedTrimOutcome::NothingToTrim => return Ok(()),
@@ -522,15 +407,10 @@ async fn cleanup_tagged_frag_reuse_index(dataset: &mut Dataset) -> lance_core::R
         },
     };
 
-    let transaction = Transaction::new(dataset.manifest.version, operation, None);
-    match dataset
-        .apply_commit(
-            transaction,
-            &crate::dataset::ManifestWriteConfig::default().with_tagged_frag_reuse_trim(),
-            &Default::default(),
-        )
-        .await
-    {
+    let transaction = TransactionBuilder::new(dataset.manifest.version, operation)
+        .transaction_properties(transaction_properties.map(Arc::new))
+        .build();
+    match dataset.apply_tagged_frag_reuse_trim(transaction).await {
         Ok(()) => Ok(()),
         Err(error @ Error::RetryableCommitConflict { .. })
             if error.to_string().contains(TAGGED_TRIM_REBASED_TO_NOOP) =>
@@ -545,106 +425,13 @@ async fn cleanup_tagged_frag_reuse_index(dataset: &mut Dataset) -> lance_core::R
     }
 }
 
-/// Whether a `CreateIndex` payload has the tagged-trim shape: exactly the
-/// tagged FRI entry replaced, or removed outright. A v0 trim (v0 entry
-/// replacing a v0 entry) deliberately does not match.
-pub(crate) fn is_tagged_trim_operation(
-    new_indices: &[IndexMetadata],
-    removed_indices: &[IndexMetadata],
-) -> bool {
-    use lance_table::system_index::frag_reuse::metadata::is_tagged;
-    let [removed] = removed_indices else {
-        return false;
-    };
-    if removed.name != FRAG_REUSE_INDEX_NAME {
-        return false;
-    }
-    match new_indices {
-        [] => is_tagged(removed),
-        [entry] => is_tagged(entry),
-        _ => false,
-    }
-}
-
-/// Derive the trimmed tagged entry from the CURRENT manifest state.
-///
-/// Zero payload IO: retention is computed from the entry's digests and the
-/// stored index metadata alone. Row-map files released by trimming a
-/// stable-partition transition are collected separately by dataset cleanup.
-pub(crate) async fn derive_tagged_trim(dataset: &Dataset) -> lance_core::Result<TaggedTrimOutcome> {
-    let indices = read_manifest_indexes(
-        &dataset.object_store,
-        &dataset.manifest_location,
-        &dataset.manifest,
+pub(crate) async fn derive_tagged_trim(dataset: &Dataset) -> Result<TaggedTrimOutcome> {
+    let hook = crate::io::commit::LanceCommitHook::new(dataset.session.clone());
+    lance_table_runtime::frag_reuse::derive_tagged_trim(
+        &dataset.table_view().to_table(),
+        Some(&hook),
     )
-    .await?;
-    let Some(entry) = indices
-        .iter()
-        .find(|idx| idx.name == FRAG_REUSE_INDEX_NAME)
-        .cloned()
-    else {
-        return Ok(TaggedTrimOutcome::NothingToTrim);
-    };
-    if entry.index_version == 0 {
-        // Reachable only through a rebase whose entry was concurrently
-        // replaced by a v0 one; nothing tagged remains to trim.
-        return Ok(TaggedTrimOutcome::NothingToTrim);
-    }
-
-    let content = load_raw_frag_reuse_content(dataset, &entry).await?;
-    // Full ledger validation (lineage order, digest conservation, mapping
-    // presence) plus unsupported-transition detection before interpreting
-    // anything.
-    let ledger = decode_frag_reuse_ledger_from_content(entry.index_version, &content).await?;
-    if ledger.has_unsupported_transitions() {
-        return Err(Error::not_supported(
-            "the tagged FRI history carries transitions this client cannot interpret; \
-             upgrade to a newer version of Lance before trimming",
-        ));
-    }
-    let elements = split_trim_elements(&content)?;
-    let retained =
-        compute_tagged_retention(&elements, &indices, crate::index::segment::index_is_usable);
-
-    if retained.iter().all(|kept| *kept) {
-        return Ok(TaggedTrimOutcome::NothingToTrim);
-    }
-    if retained.iter().all(|kept| !*kept) {
-        return Ok(TaggedTrimOutcome::Delete {
-            current_entry: Box::new(entry),
-        });
-    }
-
-    let mut new_content = Vec::new();
-    let mut fragment_bitmap = RoaringBitmap::new();
-    for (element, kept) in elements.iter().zip(retained.iter()) {
-        if !kept {
-            continue;
-        }
-        new_content.extend_from_slice(&element.raw);
-        match &element.record {
-            TrimRecord::LegacyVersion(version) => {
-                fragment_bitmap.extend(version.old_frag_ids().iter().map(|&id| id as u32));
-                fragment_bitmap.extend(version.new_frag_ids().iter().map(|&id| id as u32));
-            }
-            TrimRecord::Transition(transition) => {
-                for digest in transition
-                    .sources
-                    .iter()
-                    .chain(transition.destinations.iter())
-                {
-                    fragment_bitmap.insert(digest.id as u32);
-                }
-            }
-        }
-    }
-    // The filtered history must itself decode as a well-formed ledger.
-    decode_frag_reuse_ledger_from_content(entry.index_version, &new_content).await?;
-    let new_entry = build_tagged_frag_reuse_entry(dataset, new_content, fragment_bitmap).await?;
-    Ok(TaggedTrimOutcome::Replace {
-        new_entry: Box::new(new_entry),
-        current_entry: Box::new(entry),
-    })
+    .await
 }
 
 #[cfg(test)]
@@ -652,21 +439,43 @@ pub(crate) mod tests {
     use super::*;
     use crate::dataset::builder::DatasetBuilder;
     use crate::dataset::optimize::{CompactionOptions, compact_files, remapping};
+    use crate::dataset::write::CommitBuilder;
+    use crate::dataset::{WriteMode, WriteParams};
     use crate::index::DatasetIndexExt;
+    use crate::index::frag_reuse::open_frag_reuse_index;
+    use crate::index::frag_reuse_reader::tests as reader_tests;
     use crate::index::vector::details::vector_index_details_default;
     use crate::session::Session;
-    use crate::session::index_caches::{DerivedIndexListingKey, IndexMetadataKey};
+    use crate::session::index_caches::{
+        DerivedIndexListingKey, IndexMetadataKey, QueryIndexListingKey,
+    };
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
     use all_asserts::{assert_false, assert_true};
     use arrow_array::cast::AsArray;
     use arrow_array::types::{Float32Type, Int32Type};
+    use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator};
+    use arrow_schema::{DataType, Field, Schema};
+    use futures::future::BoxFuture;
     use lance_core::ROW_ADDR;
     use lance_core::utils::address::RowAddress;
     use lance_datagen::Dimension;
+    use lance_derive::async_trait;
     use lance_index::IndexType;
-    use lance_index::frag_reuse::FragReuseVersion;
+    use lance_index::frag_reuse::{FragReuseIndexDetails, FragReuseVersion};
     use lance_index::scalar::ScalarIndexParams;
-    use std::collections::HashMap;
+    use lance_io::object_store::ObjectStore;
+    use lance_table::format::Manifest;
+    use lance_table::format::pb;
+    use lance_table::format::pb::transaction::Operation as PbOperation;
+    use lance_table::io::commit::{
+        CommitError, CommitHandler, ConditionalPutCommitHandler, ManifestLocation,
+        ManifestNamingScheme, ManifestWriter,
+    };
+    use lance_table::transaction::action::{Action, CompositeOperation, TrimFragReuse, UserStep};
+    use prost::Message;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn frag_digest(id: u64) -> lance_index::frag_reuse::FragDigest {
         lance_index::frag_reuse::FragDigest {
@@ -702,7 +511,47 @@ pub(crate) mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         }
+    }
+
+    fn reference_version_reaches(versions: &[FragReuseVersion]) -> Vec<RoaringBitmap> {
+        let mut order: Vec<usize> = (0..versions.len()).collect();
+        order.sort_by_key(|&i| versions[i].dataset_version);
+
+        let mut reaches = vec![RoaringBitmap::new(); versions.len()];
+        for (rank, &input_idx) in order.iter().enumerate() {
+            let mut reachable = HashSet::new();
+            let mut bitmap = RoaringBitmap::new();
+            for group in &versions[input_idx].groups {
+                for old_frag in &group.old_frags {
+                    if let Ok(id) = u32::try_from(old_frag.id) {
+                        bitmap.insert(id);
+                    }
+                }
+                for new_frag in &group.new_frags {
+                    reachable.insert(new_frag.id);
+                    if let Ok(id) = u32::try_from(new_frag.id) {
+                        bitmap.insert(id);
+                    }
+                }
+            }
+            for &later_idx in &order[rank + 1..] {
+                for group in &versions[later_idx].groups {
+                    if group.old_frags.iter().any(|f| reachable.contains(&f.id)) {
+                        for new_frag in &group.new_frags {
+                            reachable.insert(new_frag.id);
+                            if let Ok(id) = u32::try_from(new_frag.id) {
+                                bitmap.insert(id);
+                            }
+                        }
+                    }
+                }
+            }
+            reaches[input_idx] = bitmap;
+        }
+        reaches
     }
 
     /// The catch-up determination must not pin the FRI on an index that is
@@ -712,48 +561,63 @@ pub(crate) mod tests {
     fn test_caught_up_uses_fragment_coverage_not_only_version() {
         // A reuse version at dataset_version 10 rewrote fragments [4, 5] -> [6].
         let version = reuse_version(10, &[4, 5], &[6]);
-        let chain = reuse_chain_frag_bitmap(std::slice::from_ref(&version));
+        let reach = &reference_version_reaches(std::slice::from_ref(&version))[0];
 
         // Non-covering, stale version: touches none of the rewritten frags, so
         // caught up despite version 5 < 10 (the case the old gate got wrong).
         assert_true!(
-            is_index_remap_caught_up(&version, &index_covering(5, &[1, 2, 3]), &chain).unwrap()
+            is_index_remap_caught_up(&version, &index_covering(5, &[1, 2, 3]), reach).unwrap()
         );
 
         // Still holds an old fragment: not caught up.
         assert_false!(
-            is_index_remap_caught_up(&version, &index_covering(5, &[1, 4, 5]), &chain).unwrap()
+            is_index_remap_caught_up(&version, &index_covering(5, &[1, 4, 5]), reach).unwrap()
         );
 
         // Bitmap advanced onto the new fragment but data not yet remapped: not
-        // caught up (why the chain must include new frags).
+        // caught up (why the reach must include new frags).
         assert_false!(
-            is_index_remap_caught_up(&version, &index_covering(5, &[1, 6]), &chain).unwrap()
+            is_index_remap_caught_up(&version, &index_covering(5, &[1, 6]), reach).unwrap()
         );
 
         // Built at version 10 itself: still pre-rewrite data, not caught up.
         assert_false!(
-            is_index_remap_caught_up(&version, &index_covering(10, &[1, 6]), &chain).unwrap()
+            is_index_remap_caught_up(&version, &index_covering(10, &[1, 6]), reach).unwrap()
         );
 
         // Built or remapped after version 10: caught up.
         assert_true!(
-            is_index_remap_caught_up(&version, &index_covering(11, &[1, 6]), &chain).unwrap()
+            is_index_remap_caught_up(&version, &index_covering(11, &[1, 6]), reach).unwrap()
         );
     }
 
-    /// The chain spans every reuse version, not just the one being checked: a
-    /// stale index touching only a *later* version's fragment must still fall to
-    /// the version gate (a per-version chain would wrongly clear it).
+    /// A version's reach follows chained later rewrites: a stale index touching
+    /// only a *later* version's chained output must still fall to the version
+    /// gate.
     #[test]
     fn test_caught_up_uses_whole_reuse_chain() {
         let v1 = reuse_version(10, &[4, 5], &[6]); // 4,5 -> 6
         let v2 = reuse_version(11, &[6], &[7]); // 6 -> 7
-        let chain = reuse_chain_frag_bitmap(&[v1.clone(), v2]);
+        let reaches = reference_version_reaches(&[v1.clone(), v2]);
 
-        // Stale index (version 5) covering only v2's new fragment [7]: not
-        // disjoint from the chain, so not caught up on v1.
-        assert_false!(is_index_remap_caught_up(&v1, &index_covering(5, &[1, 7]), &chain).unwrap());
+        // Stale index (version 5) covering only v2's new fragment [7]: reachable
+        // from v1 through v2, so not caught up on v1.
+        assert_false!(
+            is_index_remap_caught_up(&v1, &index_covering(5, &[1, 7]), &reaches[0]).unwrap()
+        );
+    }
+
+    /// Disjoint versions are judged independently: an index rebuilt after v1
+    /// over v1's output must not falsely pin an unrelated later version v2.
+    #[test]
+    fn test_caught_up_is_judged_per_version() {
+        let v1 = reuse_version(10, &[4, 5], &[6]); // 4,5 -> 6
+        let v2 = reuse_version(20, &[8, 9], &[10]); // 8,9 -> 10 (disjoint)
+        let reaches = reference_version_reaches(&[v1.clone(), v2.clone()]);
+
+        let rebuilt_after_v1 = index_covering(15, &[6]);
+        assert_true!(is_index_remap_caught_up(&v1, &rebuilt_after_v1, &reaches[0]).unwrap());
+        assert_true!(is_index_remap_caught_up(&v2, &rebuilt_after_v1, &reaches[1]).unwrap());
     }
 
     /// Whole-fragment removal (every row deleted, no replacement): an index
@@ -764,15 +628,13 @@ pub(crate) mod tests {
     fn test_caught_up_handles_fragment_removal() {
         // Reuse version 20 removed fragment [7] outright (no replacement).
         let version = reuse_version(20, &[7], &[]);
-        let chain = reuse_chain_frag_bitmap(std::slice::from_ref(&version));
+        let reach = &reference_version_reaches(std::slice::from_ref(&version))[0];
 
         // Index emptied by the deletion (empty bitmap): caught up.
-        assert_true!(is_index_remap_caught_up(&version, &index_covering(5, &[]), &chain).unwrap());
+        assert_true!(is_index_remap_caught_up(&version, &index_covering(5, &[]), reach).unwrap());
 
         // Bitmap still lists the removed fragment (not yet updated): retained.
-        assert_false!(
-            is_index_remap_caught_up(&version, &index_covering(5, &[7]), &chain).unwrap()
-        );
+        assert_false!(is_index_remap_caught_up(&version, &index_covering(5, &[7]), reach).unwrap());
     }
 
     #[tokio::test]
@@ -830,7 +692,7 @@ pub(crate) mod tests {
             is_index_remap_caught_up(
                 &frag_reuse_details.versions[0],
                 scalar_index,
-                &reuse_chain_frag_bitmap(&frag_reuse_details.versions),
+                &reference_version_reaches(&frag_reuse_details.versions)[0],
             )
             .unwrap()
         );
@@ -845,7 +707,7 @@ pub(crate) mod tests {
             is_index_remap_caught_up(
                 &frag_reuse_details.versions[0],
                 scalar_index,
-                &reuse_chain_frag_bitmap(&frag_reuse_details.versions),
+                &reference_version_reaches(&frag_reuse_details.versions)[0],
             )
             .unwrap()
         );
@@ -870,6 +732,1536 @@ pub(crate) mod tests {
             cleanup_frag_reuse_index(&mut dataset_clone).await,
             Err(Error::RetryableCommitConflict { .. })
         ));
+    }
+
+    async fn collect_i32_column(
+        dataset: &Dataset,
+        col: &str,
+        filter: &str,
+        use_scalar_index: bool,
+        expected_index_name: Option<&str>,
+    ) -> Vec<i32> {
+        let mut scanner = dataset.scan();
+        scanner
+            .project(&[col])
+            .unwrap()
+            .filter(filter)
+            .unwrap()
+            .use_scalar_index(use_scalar_index);
+        if let Some(index_name) = expected_index_name {
+            let plan = scanner.explain_plan(true).await.unwrap();
+            let expected_target = format!("@{index_name}(");
+            assert!(
+                plan.lines().any(
+                    |line| line.contains("ScalarIndexQuery") && line.contains(&expected_target)
+                ),
+                "expected query plan to have a ScalarIndexQuery hitting '{index_name}', got:\n{plan}"
+            );
+        }
+        let batch = scanner.try_into_batch().await.unwrap();
+        let mut values: Vec<i32> = batch
+            .column_by_name(col)
+            .unwrap()
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .copied()
+            .collect();
+        values.sort_unstable();
+        values
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_v0_retains_chained_rewrites_for_stale_snapshot_index() {
+        let test_dir = lance_core::utils::tempfile::TempStrDir::default();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("i", DataType::Int32, false),
+            Field::new("j", DataType::Int32, false),
+        ]));
+        let make_batch = |range: std::ops::Range<i32>| {
+            let vals: Vec<i32> = range.collect();
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(vals.clone())),
+                    Arc::new(Int32Array::from(vals)),
+                ],
+            )
+            .unwrap()
+        };
+
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(make_batch(0..600))], schema.clone()),
+            test_dir.as_str(),
+            Some(WriteParams {
+                max_rows_per_file: 100,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        dataset
+            .create_index(
+                &["j"],
+                IndexType::Scalar,
+                Some("existing".into()),
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+
+        // Snapshot taken before both chained compactions v1 and v2.
+        let mut stale_ds = dataset.clone();
+        let pre_v1_frags: RoaringBitmap = dataset.fragments().iter().map(|f| f.id as u32).collect();
+
+        // v1: 6 fragments of 100 -> 3 fragments of 200.
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 200,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        // v2: 3 fragments of 200 -> 1 fragment of 600 (chains directly onto v1's output).
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 600,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Append 2 disjoint fragments of 100 rows and compact only them into v3.
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(make_batch(600..800))], schema.clone()),
+            test_dir.as_str(),
+            Some(WriteParams {
+                max_rows_per_file: 100,
+                mode: WriteMode::Append,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset.checkout_latest().await.unwrap();
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 200,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Rebuild `existing` so it is caught up with v1, v2, and v3.
+        dataset
+            .create_index(
+                &["j"],
+                IndexType::Scalar,
+                Some("existing".into()),
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+
+        // Publish an index built on the pre-v1 snapshot; its raw manifest bitmap
+        // still lists the pre-v1 source fragments.
+        stale_ds
+            .create_index(
+                &["i"],
+                IndexType::Scalar,
+                Some("stale_scalar".into()),
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        dataset.checkout_latest().await.unwrap();
+
+        let raw_indices = read_manifest_indexes(
+            &dataset.table_state.object_store,
+            &dataset.table_state.manifest_location,
+            &dataset.manifest,
+        )
+        .await
+        .unwrap();
+        let raw_stale = raw_indices
+            .iter()
+            .find(|idx| idx.name == "stale_scalar")
+            .unwrap();
+        assert_eq!(raw_stale.fragment_bitmap.as_ref(), Some(&pre_v1_frags));
+
+        let fri_before = dataset
+            .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+            .await
+            .unwrap()
+            .unwrap();
+        let details_before = load_frag_reuse_index_details(&dataset, &fri_before)
+            .await
+            .unwrap();
+        assert_eq!(details_before.versions.len(), 3);
+        let expected_kept_stamps = [
+            details_before.versions[0].dataset_version,
+            details_before.versions[1].dataset_version,
+        ];
+
+        cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+
+        let fri_after = dataset
+            .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+            .await
+            .unwrap()
+            .unwrap();
+        let details_after = load_frag_reuse_index_details(&dataset, &fri_after)
+            .await
+            .unwrap();
+        let kept_stamps: Vec<u64> = details_after
+            .versions
+            .iter()
+            .map(|v| v.dataset_version)
+            .collect();
+        assert_eq!(
+            kept_stamps, expected_kept_stamps,
+            "v1 and chained v2 must stay while disjoint v3 is dropped"
+        );
+
+        // Cold reopen: indexed query must hit `stale_scalar` and match full scan.
+        let reopened = DatasetBuilder::from_uri(test_dir.as_str())
+            .with_session(Arc::new(Session::default()))
+            .load()
+            .await
+            .unwrap();
+        let indexed = collect_i32_column(
+            &reopened,
+            "i",
+            "i >= 50 AND i < 350",
+            true,
+            Some("stale_scalar"),
+        )
+        .await;
+        let full_scan =
+            collect_i32_column(&reopened, "i", "i >= 50 AND i < 350", false, None).await;
+        assert_eq!(indexed.len(), 300);
+        assert_eq!(indexed, full_scan);
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_v0_conflicts_with_concurrent_create_index() {
+        let test_dir = lance_core::utils::tempfile::TempStrDir::default();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("i", DataType::Int32, false),
+            Field::new("j", DataType::Int32, false),
+            Field::new("k", DataType::Int32, false),
+        ]));
+        let make_batch = |range: std::ops::Range<i32>| {
+            let vals: Vec<i32> = range.collect();
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(vals.clone())),
+                    Arc::new(Int32Array::from(vals.clone())),
+                    Arc::new(Int32Array::from(vals)),
+                ],
+            )
+            .unwrap()
+        };
+
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(make_batch(0..400))], schema.clone()),
+            test_dir.as_str(),
+            Some(WriteParams {
+                max_rows_per_file: 100,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        dataset
+            .create_index(
+                &["i"],
+                IndexType::Scalar,
+                Some("idx_a".into()),
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["j"],
+                IndexType::Scalar,
+                Some("idx_f".into()),
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+
+        // v1 compacts the first 4 fragments into 2 fragments of 200 rows.
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 200,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Rebuild idx_a so only idx_f pins v1.
+        dataset
+            .create_index(
+                &["i"],
+                IndexType::Scalar,
+                Some("idx_a".into()),
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+
+        // Append 2 disjoint fragments of 100 rows.
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(make_batch(400..600))], schema.clone()),
+            test_dir.as_str(),
+            Some(WriteParams {
+                max_rows_per_file: 100,
+                mode: WriteMode::Append,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset.checkout_latest().await.unwrap();
+
+        // Independent session B reads before v2.
+        let mut session_b = DatasetBuilder::from_uri(test_dir.as_str())
+            .with_session(Arc::new(Session::default()))
+            .load()
+            .await
+            .unwrap();
+
+        // v2 compacts only the 2 appended fragments into 1 fragment of 200 rows.
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 200,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Independent session A reads after v2 (neither idx_a nor idx_f covers v2,
+        // so session A plans to keep v1 and drop v2).
+        let mut session_a = DatasetBuilder::from_uri(test_dir.as_str())
+            .with_session(Arc::new(Session::default()))
+            .load()
+            .await
+            .unwrap();
+
+        // Session B wins first: commits idx_b (built before v2) without touching FRI.
+        session_b
+            .create_index(
+                &["k"],
+                IndexType::Scalar,
+                Some("idx_b".into()),
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+
+        // Session A's stale cleanup must be refused with a retryable conflict instead
+        // of dropping v2 out from under idx_b.
+        let err = cleanup_frag_reuse_index(&mut session_a).await.unwrap_err();
+        assert!(
+            matches!(err, Error::RetryableCommitConflict { .. }),
+            "expected RetryableCommitConflict, got {err}"
+        );
+
+        let mut reopened = DatasetBuilder::from_uri(test_dir.as_str())
+            .with_session(Arc::new(Session::default()))
+            .load()
+            .await
+            .unwrap();
+        let fri = reopened
+            .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+            .await
+            .unwrap()
+            .unwrap();
+        let details = load_frag_reuse_index_details(&reopened, &fri)
+            .await
+            .unwrap();
+        assert_eq!(details.versions.len(), 2, "v2 must still be present");
+
+        // Re-running cleanup on the latest version succeeds as a no-op and keeps both versions.
+        cleanup_frag_reuse_index(&mut reopened).await.unwrap();
+        let fri_after = reopened
+            .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+            .await
+            .unwrap()
+            .unwrap();
+        let details_after = load_frag_reuse_index_details(&reopened, &fri_after)
+            .await
+            .unwrap();
+        assert_eq!(details_after.versions.len(), 2);
+
+        let indexed =
+            collect_i32_column(&reopened, "k", "k >= 420 AND k < 520", true, Some("idx_b")).await;
+        let full_scan =
+            collect_i32_column(&reopened, "k", "k >= 420 AND k < 520", false, None).await;
+        assert_eq!(indexed.len(), 100);
+        assert_eq!(indexed, full_scan);
+    }
+
+    #[rstest::rstest]
+    #[case::shared_session(true)]
+    #[case::independent_session(false)]
+    #[tokio::test]
+    async fn test_cleanup_v0_wins_first_conflicts_stale_create_index(#[case] shared_session: bool) {
+        let test_dir = lance_core::utils::tempfile::TempStrDir::default();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("i", DataType::Int32, false),
+            Field::new("j", DataType::Int32, false),
+            Field::new("k", DataType::Int32, false),
+        ]));
+        let make_batch = |range: std::ops::Range<i32>| {
+            let vals: Vec<i32> = range.collect();
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(vals.clone())),
+                    Arc::new(Int32Array::from(vals.clone())),
+                    Arc::new(Int32Array::from(vals)),
+                ],
+            )
+            .unwrap()
+        };
+
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(make_batch(0..400))], schema.clone()),
+            test_dir.as_str(),
+            Some(WriteParams {
+                max_rows_per_file: 100,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        dataset
+            .create_index(
+                &["i"],
+                IndexType::Scalar,
+                Some("idx_a".into()),
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["j"],
+                IndexType::Scalar,
+                Some("idx_f".into()),
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+
+        // v1 compacts the first 4 fragments into 2 fragments of 200 rows.
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 200,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Rebuild idx_a so only idx_f pins v1.
+        dataset
+            .create_index(
+                &["i"],
+                IndexType::Scalar,
+                Some("idx_a".into()),
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+
+        // Append 2 disjoint fragments of 100 rows.
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(make_batch(400..600))], schema.clone()),
+            test_dir.as_str(),
+            Some(WriteParams {
+                max_rows_per_file: 100,
+                mode: WriteMode::Append,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset.checkout_latest().await.unwrap();
+
+        // Stale builder reads BEFORE v2, using either the SAME session (so the
+        // Rewrite transaction with in-memory `frag_reuse_index: Some(...)` is
+        // in its session cache) or an independent session.
+        let mut stale_builder = if shared_session {
+            dataset.clone()
+        } else {
+            DatasetBuilder::from_uri(test_dir.as_str())
+                .with_session(Arc::new(Session::default()))
+                .load()
+                .await
+                .unwrap()
+        };
+
+        // v2 compacts only the 2 appended fragments into 1 fragment of 200 rows.
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 200,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Cleanup wins first and drops v2 (retaining only v1, which idx_f pins).
+        cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+        let fri = dataset
+            .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+            .await
+            .unwrap()
+            .unwrap();
+        let details = load_frag_reuse_index_details(&dataset, &fri).await.unwrap();
+        assert_eq!(details.versions.len(), 1, "cleanup should drop disjoint v2");
+
+        // Now stale_builder tries to commit an index covering the retired v2
+        // sources whose mapping was already dropped: must fail with a retryable
+        // conflict rather than publishing dangling fragment addresses.
+        let err = stale_builder
+            .create_index(
+                &["k"],
+                IndexType::Scalar,
+                Some("idx_b".into()),
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::RetryableCommitConflict { .. }),
+            "shared_session={shared_session}: expected RetryableCommitConflict, got {err}"
+        );
+
+        let reopened = DatasetBuilder::from_uri(test_dir.as_str())
+            .with_session(Arc::new(Session::default()))
+            .load()
+            .await
+            .unwrap();
+        assert!(
+            reopened
+                .load_index_by_name("idx_b")
+                .await
+                .unwrap()
+                .is_none(),
+            "conflicting stale index must not be committed"
+        );
+    }
+
+    #[derive(Default)]
+    struct BeforeFirstIndexCommit {
+        hook: Mutex<Option<BoxFuture<'static, ()>>>,
+        attempts: AtomicUsize,
+    }
+
+    impl std::fmt::Debug for BeforeFirstIndexCommit {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("BeforeFirstIndexCommit")
+                .finish_non_exhaustive()
+        }
+    }
+
+    #[async_trait]
+    impl CommitHandler for BeforeFirstIndexCommit {
+        async fn commit(
+            &self,
+            manifest: &mut Manifest,
+            indices: Option<Vec<IndexMetadata>>,
+            base_path: &object_store::path::Path,
+            object_store: &ObjectStore,
+            manifest_writer: ManifestWriter,
+            naming_scheme: ManifestNamingScheme,
+            transaction: Option<lance_table::format::Transaction>,
+        ) -> std::result::Result<ManifestLocation, CommitError> {
+            let is_index = transaction
+                .as_ref()
+                .and_then(|transaction| transaction.as_pb().operation.as_ref())
+                .is_some_and(|operation| matches!(operation, PbOperation::CreateIndex(_)));
+            if is_index {
+                self.attempts.fetch_add(1, Ordering::SeqCst);
+                let hook = self.hook.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook.await;
+                }
+            }
+            ConditionalPutCommitHandler
+                .commit(
+                    manifest,
+                    indices,
+                    base_path,
+                    object_store,
+                    manifest_writer,
+                    naming_scheme,
+                    transaction,
+                )
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_v0_slipping_between_index_check_and_write_preserves_query_correctness() {
+        let test_dir = lance_core::utils::tempfile::TempStrDir::default();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("i", DataType::Int32, false),
+            Field::new("j", DataType::Int32, false),
+            Field::new("k", DataType::Int32, false),
+        ]));
+        let make_batch = |range: std::ops::Range<i32>| {
+            let vals: Vec<i32> = range.collect();
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(vals.clone())),
+                    Arc::new(Int32Array::from(vals.clone())),
+                    Arc::new(Int32Array::from(vals)),
+                ],
+            )
+            .unwrap()
+        };
+
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(make_batch(0..400))], schema.clone()),
+            test_dir.as_str(),
+            Some(WriteParams {
+                max_rows_per_file: 100,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        dataset
+            .create_index(
+                &["i"],
+                IndexType::Scalar,
+                Some("idx_a".into()),
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["j"],
+                IndexType::Scalar,
+                Some("idx_f".into()),
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 200,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        dataset
+            .create_index(
+                &["i"],
+                IndexType::Scalar,
+                Some("idx_a".into()),
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(make_batch(400..600))], schema.clone()),
+            test_dir.as_str(),
+            Some(WriteParams {
+                max_rows_per_file: 100,
+                mode: WriteMode::Append,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset.checkout_latest().await.unwrap();
+
+        let uri = test_dir.as_str().to_string();
+        let race = Arc::new(BeforeFirstIndexCommit {
+            hook: Mutex::new(Some(Box::pin(async move {
+                let mut cleaner = DatasetBuilder::from_uri(&uri)
+                    .with_session(Arc::new(Session::default()))
+                    .load()
+                    .await
+                    .unwrap();
+                cleanup_frag_reuse_index(&mut cleaner).await.unwrap();
+            }))),
+            ..Default::default()
+        });
+        let mut stale_builder = DatasetBuilder::from_uri(test_dir.as_str())
+            .with_session(Arc::new(Session::default()))
+            .with_commit_handler(race.clone())
+            .load()
+            .await
+            .unwrap();
+
+        // v2 compacts only the 2 appended fragments into a new live output fragment;
+        // attempt 1 of stale_builder checks v2 while it is still in the FRI, then
+        // our commit hook runs cleanup (dropping v2) before attempt 1's write.
+        // Per Lance's untagged-v0 concurrent-reindex contract, attempt 2 commits
+        // with coverage disjoint from v2's live output (those rows fall back to
+        // scan until reindex) and queries remain 100% accurate.
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 200,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let v2_output_frag = dataset.manifest.max_fragment_id.unwrap();
+
+        stale_builder
+            .create_index(
+                &["k"],
+                IndexType::Scalar,
+                Some("idx_b".into()),
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(race.attempts.load(Ordering::SeqCst), 2);
+
+        let reopened = DatasetBuilder::from_uri(test_dir.as_str())
+            .with_session(Arc::new(Session::default()))
+            .load()
+            .await
+            .unwrap();
+        let idx_b = reopened.load_index_by_name("idx_b").await.unwrap().unwrap();
+        assert!(
+            !idx_b
+                .fragment_bitmap
+                .as_ref()
+                .unwrap()
+                .contains(v2_output_frag),
+            "trimmed v2 must not translate idx_b onto live fragment {v2_output_frag}"
+        );
+        let fri = reopened
+            .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+            .await
+            .unwrap()
+            .unwrap();
+        let details = load_frag_reuse_index_details(&reopened, &fri)
+            .await
+            .unwrap();
+        assert_eq!(details.versions.len(), 1);
+
+        // Queries covering rows moved by trimmed v2 must match full scan exactly.
+        let queried = collect_i32_column(&reopened, "k", "k >= 420 AND k < 520", true, None).await;
+        let full_scan =
+            collect_i32_column(&reopened, "k", "k >= 420 AND k < 520", false, None).await;
+        assert_eq!(queried.len(), 100);
+        assert_eq!(queried, full_scan);
+    }
+
+    #[tokio::test]
+    async fn test_trim_frag_reuse_action_preserves_stable_v0_suffix() {
+        let test_dir = lance_core::utils::tempfile::TempStrDir::default();
+        let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int32, false)]));
+        let batch1 = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from_iter_values(0..100))],
+        )
+        .unwrap();
+        let batch2 = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from_iter_values(100..200))],
+        )
+        .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch1), Ok(batch2)], schema.clone());
+        let mut dataset = Dataset::write(
+            reader,
+            test_dir.as_str(),
+            Some(WriteParams {
+                max_rows_per_file: 100,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        dataset
+            .create_index(
+                &["i"],
+                IndexType::Scalar,
+                Some("idx_a".into()),
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+
+        // First deferred compaction produces v0 FRI version v1; keep idx_a
+        // un-remapped so it still depends on v1.
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 200,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Append disjoint fragments and compact only those into v0 FRI version v2.
+        let batch3 = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from_iter_values(200..300))],
+        )
+        .unwrap();
+        let batch4 = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from_iter_values(300..400))],
+        )
+        .unwrap();
+        let append_reader = RecordBatchIterator::new(vec![Ok(batch3), Ok(batch4)], schema);
+        dataset = Dataset::write(
+            append_reader,
+            test_dir.as_str(),
+            Some(WriteParams {
+                mode: WriteMode::Append,
+                max_rows_per_file: 100,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 200,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        let fri_before = dataset
+            .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+            .await
+            .unwrap()
+            .expect("v0 FRI entry must exist");
+        assert_eq!(fri_before.index_version, 0);
+        let details_before = load_frag_reuse_index_details(&dataset, &fri_before)
+            .await
+            .unwrap();
+        assert_eq!(details_before.versions.len(), 2);
+        let v1_frags: RoaringBitmap = details_before.versions[0]
+            .old_frag_ids()
+            .into_iter()
+            .chain(details_before.versions[0].new_frag_ids())
+            .map(|id| id as u32)
+            .collect();
+        let v2_frags: RoaringBitmap = details_before.versions[1]
+            .old_frag_ids()
+            .into_iter()
+            .chain(details_before.versions[1].new_frag_ids())
+            .map(|id| id as u32)
+            .collect();
+        assert!(v1_frags.is_disjoint(&v2_frags));
+
+        // Submit TrimFragReuse via composite action commit: stable-v0 suffix
+        // retention keeps both v1 and v2 instead of proposing to drop v2.
+        let read_version = dataset.version().version;
+        let trim_txn = Transaction::new(
+            read_version,
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                "trim_frag_reuse",
+                vec![Action::TrimFragReuse(TrimFragReuse {})],
+            )])),
+            None,
+        );
+        let _trimmed = CommitBuilder::new(Arc::new(dataset.clone()))
+            .with_experimental_composite_operations(true)
+            .execute(trim_txn)
+            .await
+            .unwrap();
+
+        // Reopen cold and confirm both v0 versions remain and indexed queries
+        // match a full scan.
+        let reopened = DatasetBuilder::from_uri(test_dir.as_str())
+            .with_session(Arc::new(Session::default()))
+            .load()
+            .await
+            .unwrap();
+        let fri_after = reopened
+            .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+            .await
+            .unwrap()
+            .expect("v0 FRI entry must remain");
+        assert_eq!(fri_after.index_version, 0);
+        let details_after = load_frag_reuse_index_details(&reopened, &fri_after)
+            .await
+            .unwrap();
+        assert_eq!(details_after.versions.len(), 2);
+
+        for predicate in ["i = 42", "i = 250", "i >= 50 AND i < 350"] {
+            let indexed = collect_i32_column(&reopened, "i", predicate, true, Some("idx_a")).await;
+            let scanned = collect_i32_column(&reopened, "i", predicate, false, None).await;
+            assert_eq!(indexed, scanned, "mismatch for predicate: {predicate}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_trim_frag_reuse_action_trims_stable_v0_prefix_and_removes_empty_history() {
+        let test_dir = lance_core::utils::tempfile::TempStrDir::default();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("i", DataType::Int32, false),
+            Field::new("j", DataType::Int32, false),
+        ]));
+        let make_batch = |start: i32, end: i32| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from_iter_values(start..end)),
+                    Arc::new(Int32Array::from_iter_values(start..end)),
+                ],
+            )
+            .unwrap()
+        };
+        let reader = RecordBatchIterator::new(
+            vec![Ok(make_batch(0, 100)), Ok(make_batch(100, 200))],
+            schema.clone(),
+        );
+        let mut dataset = Dataset::write(
+            reader,
+            test_dir.as_str(),
+            Some(WriteParams {
+                max_rows_per_file: 100,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        dataset
+            .create_index(
+                &["i"],
+                IndexType::Scalar,
+                Some("idx_a".into()),
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+
+        // First deferred compaction -> v0 FRI version v1; remap idx_a so v1 is trimmable.
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 200,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        remapping::remap_column_index(&mut dataset, &["i"], Some("idx_a".into()))
+            .await
+            .unwrap();
+
+        // Append disjoint fragments and build idx_b on j after v1 (caught up with v1)
+        // before the second compaction (so idx_b still needs v2).
+        let append_reader = RecordBatchIterator::new(
+            vec![Ok(make_batch(200, 300)), Ok(make_batch(300, 400))],
+            schema,
+        );
+        dataset = Dataset::write(
+            append_reader,
+            test_dir.as_str(),
+            Some(WriteParams {
+                mode: WriteMode::Append,
+                max_rows_per_file: 100,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index(
+                &["j"],
+                IndexType::Scalar,
+                Some("idx_b".into()),
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 200,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        let fri_before = dataset
+            .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+            .await
+            .unwrap()
+            .expect("v0 FRI entry must exist");
+        assert_eq!(fri_before.index_version, 0);
+        let details_before = load_frag_reuse_index_details(&dataset, &fri_before)
+            .await
+            .unwrap();
+        assert_eq!(details_before.versions.len(), 2);
+        let v2_stamp = details_before.versions[1].dataset_version;
+
+        // TrimFragReuse trims the oldest prefix (v1) and keeps the suffix (v2).
+        let trim_txn = Transaction::new(
+            dataset.version().version,
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                "trim_prefix",
+                vec![Action::TrimFragReuse(TrimFragReuse {})],
+            )])),
+            None,
+        );
+        dataset = CommitBuilder::new(Arc::new(dataset.clone()))
+            .with_experimental_composite_operations(true)
+            .execute(trim_txn)
+            .await
+            .unwrap();
+
+        let reopened = DatasetBuilder::from_uri(test_dir.as_str())
+            .with_session(Arc::new(Session::default()))
+            .load()
+            .await
+            .unwrap();
+        let fri_mid = reopened
+            .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+            .await
+            .unwrap()
+            .expect("v2 must remain in v0 FRI");
+        assert_eq!(fri_mid.index_version, 0);
+        let details_mid = load_frag_reuse_index_details(&reopened, &fri_mid)
+            .await
+            .unwrap();
+        assert_eq!(details_mid.versions.len(), 1);
+        assert_eq!(details_mid.versions[0].dataset_version, v2_stamp);
+
+        for (col, idx, predicate) in [
+            ("i", "idx_a", "i = 42"),
+            ("i", "idx_a", "i >= 50 AND i < 350"),
+            ("j", "idx_b", "j = 250"),
+            ("j", "idx_b", "j >= 50 AND j < 350"),
+        ] {
+            let indexed = collect_i32_column(&reopened, col, predicate, true, Some(idx)).await;
+            let scanned = collect_i32_column(&reopened, col, predicate, false, None).await;
+            assert_eq!(indexed, scanned, "mismatch after prefix trim: {predicate}");
+        }
+
+        // Remap idx_b so no index needs v2; TrimFragReuse now removes the empty v0 entry.
+        remapping::remap_column_index(&mut dataset, &["j"], Some("idx_b".into()))
+            .await
+            .unwrap();
+        let trim_all_txn = Transaction::new(
+            dataset.version().version,
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                "trim_all",
+                vec![Action::TrimFragReuse(TrimFragReuse {})],
+            )])),
+            None,
+        );
+        let _trimmed_all = CommitBuilder::new(Arc::new(dataset.clone()))
+            .with_experimental_composite_operations(true)
+            .execute(trim_all_txn)
+            .await
+            .unwrap();
+
+        let reopened_final = DatasetBuilder::from_uri(test_dir.as_str())
+            .with_session(Arc::new(Session::default()))
+            .load()
+            .await
+            .unwrap();
+        assert!(
+            reopened_final
+                .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+                .await
+                .unwrap()
+                .is_none(),
+            "empty v0 FRI entry should be removed when all versions are trimmed"
+        );
+        for (col, idx, predicate) in [
+            ("i", "idx_a", "i = 42"),
+            ("j", "idx_b", "j = 250"),
+            ("j", "idx_b", "j >= 50 AND j < 350"),
+        ] {
+            let indexed =
+                collect_i32_column(&reopened_final, col, predicate, true, Some(idx)).await;
+            let scanned = collect_i32_column(&reopened_final, col, predicate, false, None).await;
+            assert_eq!(indexed, scanned, "mismatch after full trim: {predicate}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_frag_reuse_index_retains_straddling_version() {
+        let mut dataset = lance_datagen::gen_batch()
+            .col("i", lance_datagen::array::step::<Int32Type>())
+            .into_ram_dataset(FragmentCount::from(4), FragmentRowCount::from(500))
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["i"],
+                IndexType::Scalar,
+                Some("i_idx".into()),
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 1_000,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        let raw_indices = read_manifest_indexes(
+            &dataset.table_state.object_store,
+            &dataset.table_state.manifest_location,
+            &dataset.manifest,
+        )
+        .await
+        .unwrap();
+        let fri_before = raw_indices
+            .iter()
+            .find(|idx| idx.name == FRAG_REUSE_INDEX_NAME)
+            .expect("dataset must contain a fragment reuse index");
+        let details_before = load_frag_reuse_index_details(&dataset, fri_before)
+            .await
+            .unwrap();
+        assert_eq!(details_before.versions.len(), 1);
+        assert!(details_before.versions[0].groups[0].old_frags.len() >= 2);
+
+        let fri_stamp = details_before.versions[0].dataset_version;
+        let partial_old_frag = details_before.versions[0].groups[0].old_frags[0].id as u32;
+        let patched_indices: Vec<IndexMetadata> = raw_indices
+            .into_iter()
+            .map(|mut idx| {
+                if idx.name == "i_idx" {
+                    idx.dataset_version = fri_stamp + 1;
+                    idx.fragment_bitmap = Some(RoaringBitmap::from_iter([partial_old_frag]));
+                }
+                idx
+            })
+            .collect();
+        reader_tests::persist_fixture(&mut dataset, patched_indices).await;
+
+        let persisted_indices = dataset
+            .table_state
+            .read_index_metadata(&dataset.manifest)
+            .await
+            .unwrap();
+        let patched_user_idx = persisted_indices
+            .iter()
+            .find(|idx| idx.name == "i_idx")
+            .unwrap();
+        let chain_bitmap = reuse_chain_frag_bitmap(&details_before.versions);
+        assert!(matches!(
+            is_index_remap_caught_up(&details_before.versions[0], patched_user_idx, &chain_bitmap),
+            Err(Error::InvalidInput { .. })
+        ));
+
+        let version_before = dataset.manifest.version;
+        cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+        assert_eq!(dataset.manifest.version, version_before);
+
+        let fri_after = dataset
+            .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+            .await
+            .unwrap()
+            .expect("fragment reuse index must still exist");
+        let details_after = load_frag_reuse_index_details(&dataset, &fri_after)
+            .await
+            .unwrap();
+        assert_eq!(details_after.versions.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_frag_reuse_index_corrupt_metadata_errors() {
+        async fn deferred_dataset_with_fri() -> (Dataset, Vec<IndexMetadata>, IndexMetadata) {
+            let mut dataset = lance_datagen::gen_batch()
+                .col("i", lance_datagen::array::step::<Int32Type>())
+                .into_ram_dataset(FragmentCount::from(4), FragmentRowCount::from(500))
+                .await
+                .unwrap();
+            dataset
+                .create_index(
+                    &["i"],
+                    IndexType::Scalar,
+                    Some("i_idx".into()),
+                    &ScalarIndexParams::default(),
+                    false,
+                )
+                .await
+                .unwrap();
+            compact_files(
+                &mut dataset,
+                CompactionOptions {
+                    target_rows_per_fragment: 1_000,
+                    defer_index_remap: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+            let indices = read_manifest_indexes(
+                &dataset.table_state.object_store,
+                &dataset.table_state.manifest_location,
+                &dataset.manifest,
+            )
+            .await
+            .unwrap();
+            let fri_entry = indices
+                .iter()
+                .find(|idx| idx.name == FRAG_REUSE_INDEX_NAME)
+                .unwrap()
+                .clone();
+            (dataset, indices, fri_entry)
+        }
+
+        // Case 1: Malformed inner changed_row_addrs bytes must error cleanly, not panic.
+        let (mut inner_dataset, _, inner_fri) = deferred_dataset_with_fri().await;
+        let mut details = load_frag_reuse_index_details(&inner_dataset, &inner_fri)
+            .await
+            .unwrap()
+            .as_ref()
+            .clone();
+        details.versions[0].groups[0].changed_row_addrs = vec![0xff];
+        let open_err = open_frag_reuse_index(inner_fri.uuid, &details)
+            .await
+            .expect_err("corrupt changed_row_addrs must return an error");
+        assert!(
+            matches!(open_err, Error::Index { .. }),
+            "expected Error::Index, got: {open_err}"
+        );
+        assert!(
+            open_err
+                .to_string()
+                .contains("failed to deserialize changed row addresses"),
+            "unexpected error message: {open_err}"
+        );
+
+        let corrupt_inner_proto = pb::FragmentReuseIndexDetails {
+            content: Some(pb::fragment_reuse_index_details::Content::Inline(
+                (&details).into(),
+            )),
+        };
+        let corrupt_inner_entry = IndexMetadata {
+            index_details: Some(Arc::new(prost_types::Any {
+                type_url: "/lance.table.FragmentReuseIndexDetails".into(),
+                value: corrupt_inner_proto.encode_to_vec(),
+            })),
+            ..inner_fri
+        };
+        let patched_inner = vec![corrupt_inner_entry];
+        reader_tests::persist_fixture(&mut inner_dataset, patched_inner).await;
+        let inner_err = cleanup_frag_reuse_index(&mut inner_dataset)
+            .await
+            .expect_err("corrupt changed_row_addrs must return an error during cleanup");
+        assert!(
+            matches!(inner_err, Error::Index { .. }),
+            "expected Error::Index, got: {inner_err}"
+        );
+        assert!(
+            inner_err
+                .to_string()
+                .contains("failed to deserialize changed row addresses"),
+            "unexpected error message: {inner_err}"
+        );
+
+        // Case 2: Corrupt outer protobuf bytes must surface as an error from cleanup.
+        let (mut dataset, indices, fri_entry) = deferred_dataset_with_fri().await;
+        let corrupt_outer_entry = IndexMetadata {
+            index_details: Some(Arc::new(prost_types::Any {
+                type_url: "/lance.table.FragmentReuseIndexDetails".into(),
+                value: vec![0xff],
+            })),
+            ..fri_entry
+        };
+        let patched_outer = indices
+            .into_iter()
+            .map(|idx| {
+                if idx.name == FRAG_REUSE_INDEX_NAME {
+                    corrupt_outer_entry.clone()
+                } else {
+                    idx
+                }
+            })
+            .collect();
+        reader_tests::persist_fixture(&mut dataset, patched_outer).await;
+
+        let err = cleanup_frag_reuse_index(&mut dataset)
+            .await
+            .expect_err("corrupt FRI protobuf must return an error");
+        assert!(
+            matches!(err, Error::CorruptFile { .. }),
+            "expected Error::CorruptFile, got: {err}"
+        );
+        assert!(
+            err.to_string().contains("failed to decode"),
+            "unexpected error message: {err}"
+        );
+
+        // Case 3: a record this version cannot interpret refuses the trim
+        // rather than being dropped from the rewritten history.
+        let (mut dataset, indices, fri_entry) = deferred_dataset_with_fri().await;
+        let details = load_frag_reuse_index_details(&dataset, &fri_entry)
+            .await
+            .unwrap();
+        let mut content =
+            pb::fragment_reuse_index_details::InlineContent::from(details.as_ref()).encode_to_vec();
+        prost::encoding::bytes::encode(9, &Vec::<u8>::new(), &mut content);
+        let mut value = Vec::new();
+        prost::encoding::bytes::encode(1, &content, &mut value);
+        let unknown_record_entry = IndexMetadata {
+            index_details: Some(Arc::new(prost_types::Any {
+                type_url: "/lance.table.FragmentReuseIndexDetails".into(),
+                value,
+            })),
+            ..fri_entry
+        };
+        let patched = indices
+            .into_iter()
+            .map(|idx| {
+                if idx.name == FRAG_REUSE_INDEX_NAME {
+                    unknown_record_entry.clone()
+                } else {
+                    idx
+                }
+            })
+            .collect();
+        reader_tests::persist_fixture(&mut dataset, patched).await;
+
+        let err = cleanup_frag_reuse_index(&mut dataset)
+            .await
+            .expect_err("an unknown record must refuse the trim");
+        assert!(
+            matches!(err, Error::NotSupported { .. }),
+            "expected Error::NotSupported, got: {err}"
+        );
+        assert!(
+            err.to_string().contains("field 9"),
+            "unexpected error message: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_v0_index_listing_cannot_be_republished_after_trim() {
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
+        let mut dataset = lance_datagen::gen_batch()
+            .col("i", lance_datagen::array::step::<Int32Type>())
+            .into_dataset(
+                dir.as_str(),
+                FragmentCount::from(2),
+                FragmentRowCount::from(8),
+            )
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["i"],
+                IndexType::ZoneMap,
+                Some("i_idx".into()),
+                &ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::ZoneMap),
+                false,
+            )
+            .await
+            .unwrap();
+        let source = dataset.fragment_bitmap().as_ref().clone();
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 16,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        dataset.delete("false").await.unwrap();
+        let metadata = dataset
+            .table_view()
+            .to_table()
+            .load_index_metadata()
+            .await
+            .unwrap();
+        let stored = metadata.iter().find(|index| index.name == "i_idx").unwrap();
+        assert_eq!(stored.fragment_bitmap.as_ref(), Some(&source));
+        let projected = dataset.load_index_by_name("i_idx").await.unwrap().unwrap();
+        assert_eq!(
+            projected.fragment_bitmap.as_ref(),
+            Some(dataset.fragment_bitmap().as_ref())
+        );
+        assert_ne!(stored.fragment_bitmap, projected.fragment_bitmap);
+
+        dataset.drop_index("i_idx").await.unwrap();
+        cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+        for detached in [false, true] {
+            let transaction = Transaction::new(
+                dataset.version_id(),
+                Operation::CreateIndex {
+                    new_indices: vec![projected.clone()],
+                    removed_indices: Vec::new(),
+                },
+                None,
+            );
+            let error = crate::dataset::write::CommitBuilder::new(Arc::new(dataset.clone()))
+                .with_detached(detached)
+                .execute(transaction.clone())
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }));
+            assert!(error.to_string().contains("unverified coverage"), "{error}");
+            let table = dataset.table_view().to_table();
+            let error = lance_table_runtime::CommitBuilder::new(table)
+                .with_detached(detached)
+                .execute(transaction)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }));
+            assert!(error.to_string().contains("unverified coverage"), "{error}");
+        }
+        dataset
+            .commit_existing_index_segments("i_idx", "i", vec![projected])
+            .await
+            .unwrap();
+
+        let dataset = Dataset::open(dir.as_str()).await.unwrap();
+        let mut indexed = dataset.scan();
+        indexed.filter("i = 3").unwrap();
+        let mut flat = dataset.scan();
+        flat.filter("i = 3").unwrap();
+        flat.use_scalar_index(false);
+        let found = indexed.try_into_batch().await.unwrap();
+        assert_eq!(found.num_rows(), 1);
+        assert_eq!(found, flat.try_into_batch().await.unwrap());
+
+        let mut dataset = dataset;
+        let params = ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::ZoneMap);
+        let direct = crate::index::CreateIndexBuilder::new(
+            &mut dataset,
+            &["i"],
+            IndexType::ZoneMap,
+            &params,
+        )
+        .name("direct".into())
+        .execute_uncommitted()
+        .await
+        .unwrap();
+        dataset
+            .update_config([("standalone_test", "true")])
+            .await
+            .unwrap();
+        assert!(direct.dataset_version < dataset.version_id());
+        for detached in [true, false] {
+            let transaction = Transaction::new(
+                dataset.version_id(),
+                Operation::CreateIndex {
+                    new_indices: vec![direct.clone()],
+                    removed_indices: Vec::new(),
+                },
+                None,
+            );
+            let table = lance_table_runtime::CommitBuilder::new(dataset.table_view().to_table())
+                .with_detached(detached)
+                .execute(transaction)
+                .await
+                .unwrap();
+            let indices = table.load_index_metadata().await.unwrap();
+            let index = indices.iter().find(|index| index.name == "direct").unwrap();
+            assert_eq!(index.fragment_bitmap, direct.fragment_bitmap);
+        }
     }
 
     #[tokio::test]
@@ -927,8 +2319,8 @@ pub(crate) mod tests {
         assert_eq!(fri.index_version, 0);
         let raw_key = IndexMetadataKey {
             version: dataset.manifest.version,
-            store_identity: &dataset.object_store.store_prefix,
-            e_tag: dataset.manifest_location.e_tag.as_deref(),
+            store_identity: &dataset.table_state.object_store.store_prefix,
+            e_tag: dataset.table_state.manifest_location.e_tag.as_deref(),
         };
         let remapped_key = DerivedIndexListingKey {
             version: raw_key.version,
@@ -953,8 +2345,8 @@ pub(crate) mod tests {
         let uncached = open(uncached_session).await.unwrap();
         assert_eq!(*first, *uncached.load_indices().await.unwrap());
 
-        // An entry still awaiting vector-details inference keeps the listing
-        // out of the cache, so a later successful inference is not hidden.
+        // The runtime can cache the bitmap translation while the query
+        // listing still needs to retry vector-details inference.
         let dataset = open(Arc::new(Session::default())).await.unwrap();
         let mut legacy = scalar(&raw);
         legacy.uuid = uuid::Uuid::new_v4();
@@ -971,13 +2363,21 @@ pub(crate) mod tests {
             scalar(&listing).fragment_bitmap,
             scalar(&first).fragment_bitmap
         );
-        assert!(
-            dataset
-                .index_cache
-                .get_with_key(&remapped_key)
-                .await
-                .is_none()
+        let remapped = dataset
+            .index_cache
+            .get_with_key(&remapped_key)
+            .await
+            .unwrap();
+        assert_eq!(
+            scalar(&remapped).fragment_bitmap,
+            scalar(&first).fragment_bitmap
         );
+        let query = dataset
+            .index_cache
+            .get_with_key(&QueryIndexListingKey(remapped_key))
+            .await
+            .unwrap();
+        assert!(query.retry_derivation);
     }
 
     /// With more than one index on the table, remapping every index must catch
@@ -1052,7 +2452,7 @@ pub(crate) mod tests {
                 is_index_remap_caught_up(
                     &frag_reuse_details.versions[0],
                     index,
-                    &reuse_chain_frag_bitmap(&frag_reuse_details.versions),
+                    &reference_version_reaches(&frag_reuse_details.versions)[0],
                 )
                 .unwrap(),
                 "index {col}_idx was not caught up after remap"
@@ -1189,14 +2589,17 @@ pub(crate) mod tests {
             decode_frag_reuse_ledger, load_frag_reuse_records, load_raw_frag_reuse_content,
         };
         use crate::index::frag_reuse_reader::tests as reader_tests;
+        use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
         use arrow_array::cast::AsArray;
         use arrow_array::types::Int32Type;
         use lance_index::IndexType;
         use lance_index::scalar::ScalarIndexParams;
         use lance_table::format::Fragment;
         use lance_table::format::pb::fragment_reuse_index_details as pb_fri;
+        use lance_table::system_index::frag_reuse::history::{
+            FragReuseHistory, HistoryFormat, RetentionContext,
+        };
         use lance_table::system_index::frag_reuse::ledger::Mapping;
-        use lance_table::system_index::frag_reuse::retention::TrimElement;
         use lance_table::transaction::RewriteGroup;
         use uuid::Uuid;
 
@@ -1206,163 +2609,6 @@ pub(crate) mod tests {
                 physical_rows: 4,
                 num_deleted_rows: 0,
             }
-        }
-
-        fn transition_element(sources: &[u64], destinations: &[u64]) -> TrimElement {
-            TrimElement {
-                raw: Vec::new(),
-                record: TrimRecord::Transition(pb_fri::Transition {
-                    sources: sources.iter().copied().map(digest).collect(),
-                    destinations: destinations.iter().copied().map(digest).collect(),
-                    mapping: Some(pb_fri::transition::Mapping::StablePartition(
-                        pb_fri::StablePartition {
-                            map_id: Uuid::new_v4().to_string(),
-                            map_size_bytes: 1,
-                            base_id: None,
-                        },
-                    )),
-                }),
-            }
-        }
-
-        fn legacy_element(dataset_version: u64, old: &[u64], new: &[u64]) -> TrimElement {
-            TrimElement {
-                raw: Vec::new(),
-                record: TrimRecord::LegacyVersion(super::reuse_version(dataset_version, old, new)),
-            }
-        }
-
-        fn named_index(name: &str, dataset_version: u64, covered: &[u32]) -> IndexMetadata {
-            let mut index = super::index_covering(dataset_version, covered);
-            index.name = name.into();
-            index
-        }
-
-        /// The per-transition retention rule (B1-B5, B7-B9): retain iff some
-        /// logical index still derives coverage from the transition's sources
-        /// while not directly covering every destination.
-        #[test]
-        fn transition_retention_rules() {
-            let elements = vec![transition_element(&[1, 2], &[5, 6])];
-            let retain = |indices: &[IndexMetadata]| {
-                compute_tagged_retention(&elements, indices, crate::index::segment::index_is_usable)
-                    [0]
-            };
-
-            // B1: a disjoint index does not block the trim.
-            assert!(!retain(&[named_index("a_idx", 1, &[3, 4])]));
-            // B2: still deriving from the sources, destinations uncovered.
-            assert!(retain(&[named_index("a_idx", 1, &[1, 2])]));
-            // B3: partial drain (one destination still uncovered) retains.
-            assert!(retain(&[named_index("a_idx", 1, &[1, 5])]));
-            // B4: full direct coverage across the index's segments trims,
-            // even while another segment still lists the sources.
-            assert!(!retain(&[
-                named_index("a_idx", 1, &[1, 2]),
-                named_index("a_idx", 2, &[5, 6]),
-            ]));
-            // B5: segments rebuilt onto the destinations (sources gone) trim.
-            assert!(!retain(&[named_index("a_idx", 2, &[5, 6])]));
-            // B7: one index caught up, another still hanging off the sources.
-            assert!(retain(&[
-                named_index("a_idx", 2, &[5, 6]),
-                named_index("b_idx", 1, &[1]),
-            ]));
-            // B8/B9: no indices left, nothing pins the record.
-            assert!(!retain(&[]));
-            // A missing bitmap imposes no constraint (v0 leniency).
-            let mut no_bitmap = named_index("a_idx", 1, &[]);
-            no_bitmap.fragment_bitmap = None;
-            assert!(!retain(std::slice::from_ref(&no_bitmap)));
-            // ... but a sibling segment with a bitmap still pins it.
-            assert!(retain(&[no_bitmap, named_index("a_idx", 1, &[1])]));
-            // System indices are exempt.
-            assert!(!retain(&[named_index(FRAG_REUSE_INDEX_NAME, 1, &[1, 2])]));
-        }
-
-        /// B6: chain retention. A segment hanging off the head of a chain
-        /// pins every downstream hop its translation path traverses; hops
-        /// upstream of where the segment enters are not needed.
-        #[test]
-        fn chain_retention_closes_forward() {
-            let elements = vec![
-                transition_element(&[1], &[2]),
-                transition_element(&[2], &[3]),
-            ];
-            // Enters at the head: both hops retained.
-            assert_eq!(
-                compute_tagged_retention(
-                    &elements,
-                    &[named_index("a_idx", 1, &[1])],
-                    crate::index::segment::index_is_usable
-                ),
-                vec![true, true]
-            );
-            // Enters mid-chain: only the downstream hop retained.
-            assert_eq!(
-                compute_tagged_retention(
-                    &elements,
-                    &[named_index("a_idx", 1, &[2])],
-                    crate::index::segment::index_is_usable
-                ),
-                vec![false, true]
-            );
-            // Fully retired: both trim together.
-            assert_eq!(
-                compute_tagged_retention(
-                    &elements,
-                    &[named_index("a_idx", 2, &[3])],
-                    crate::index::segment::index_is_usable
-                ),
-                vec![false, false]
-            );
-        }
-
-        /// Chain retention traverses lifted legacy groups too, and a legacy
-        /// version retains at whole-version granularity.
-        #[test]
-        fn chain_retention_spans_legacy_versions() {
-            let elements = vec![
-                legacy_element(10, &[1], &[2]),
-                transition_element(&[2], &[3]),
-            ];
-            // A stale index over the legacy sources pins the version (exact
-            // v0 predicate) and, transitively, the downstream transition.
-            assert_eq!(
-                compute_tagged_retention(
-                    &elements,
-                    &[named_index("a_idx", 5, &[1])],
-                    crate::index::segment::index_is_usable
-                ),
-                vec![true, true]
-            );
-            // Caught up past the legacy version and rebuilt onto the final
-            // fragments: everything trims.
-            assert_eq!(
-                compute_tagged_retention(
-                    &elements,
-                    &[named_index("a_idx", 11, &[3])],
-                    crate::index::segment::index_is_usable
-                ),
-                vec![false, false]
-            );
-
-            // Whole-version granularity: a version with two groups where a
-            // transition consumes the second group's output. An index pinning
-            // the FIRST group pins the version, whose second group then pins
-            // the downstream transition.
-            let elements = vec![
-                legacy_element(10, &[1, 5], &[2, 6]),
-                transition_element(&[6], &[7]),
-            ];
-            assert_eq!(
-                compute_tagged_retention(
-                    &elements,
-                    &[named_index("a_idx", 5, &[1])],
-                    crate::index::segment::index_is_usable
-                ),
-                vec![true, true]
-            );
         }
 
         async fn reserve_fragments(dataset: &mut Dataset, num_fragments: u32) {
@@ -1501,6 +2747,132 @@ pub(crate) mod tests {
             assert_eq!(dataset.count_rows(None).await.unwrap(), 12);
         }
 
+        /// Commit an `i_idx` BTree segment built over exactly `fragments`.
+        async fn commit_segment_over_fragments(dataset: &mut Dataset, fragments: &[u32]) -> Uuid {
+            let params = ScalarIndexParams::default();
+            let mut segment =
+                crate::index::CreateIndexBuilder::new(dataset, &["i"], IndexType::BTree, &params)
+                    .name("i_idx_segment".into())
+                    .fragments(fragments.to_vec())
+                    .execute_uncommitted()
+                    .await
+                    .unwrap();
+            segment.name = "i_idx".into();
+            let uuid = segment.uuid;
+            dataset
+                .apply_commit(
+                    Transaction::new(
+                        dataset.manifest.version,
+                        Operation::CreateIndex {
+                            new_indices: vec![segment],
+                            removed_indices: vec![],
+                        },
+                        None,
+                    ),
+                    &Default::default(),
+                    &Default::default(),
+                )
+                .await
+                .unwrap();
+            uuid
+        }
+
+        /// A stable partition whose destinations were compacted away is
+        /// released once the compacted fragment is covered directly, even
+        /// though its own destinations are in no segment's bitmap: the
+        /// retired destinations are settled through their consumer. Both
+        /// older segments keep live fragments of their own, so they stay, and
+        /// every row is still served by the index exactly once.
+        #[tokio::test]
+        #[serial_test::serial(frag_reuse_maintenance)]
+        async fn trim_releases_chain_settled_by_direct_coverage() {
+            // Fragments 0 and 1 hold four rows each, 2 and 3 hold eight, so
+            // the compaction below merges only the partition's destinations.
+            let dataset = lance_datagen::gen_batch()
+                .col("i", lance_datagen::array::step::<Int32Type>())
+                .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(4))
+                .await
+                .unwrap();
+            let batch = lance_datagen::gen_batch()
+                .col("i", lance_datagen::array::step_custom::<Int32Type>(8, 1))
+                .into_batch_rows(lance_datagen::RowCount::from(16))
+                .unwrap();
+            let mut dataset = crate::dataset::InsertBuilder::new(Arc::new(dataset))
+                .with_params(&WriteParams {
+                    mode: crate::dataset::WriteMode::Append,
+                    max_rows_per_file: 8,
+                    ..Default::default()
+                })
+                .execute(vec![batch])
+                .await
+                .unwrap();
+            assert_eq!(
+                dataset.fragments().iter().map(|f| f.id).collect::<Vec<_>>(),
+                vec![0, 1, 2, 3]
+            );
+            let segment_a = commit_segment_over_fragments(&mut dataset, &[0, 2]).await;
+            let segment_b = commit_segment_over_fragments(&mut dataset, &[1, 3]).await;
+            reserve_fragments(&mut dataset, 20).await;
+            let mut dataset = commit_stable_partition(dataset, &[0, 1], 10).await;
+            compact_files(
+                &mut dataset,
+                CompactionOptions {
+                    target_rows_per_fragment: 8,
+                    defer_index_remap: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+            let ledger = decode_frag_reuse_ledger(&dataset, &fri_entry(&dataset).await.unwrap())
+                .await
+                .unwrap();
+            assert_eq!(ledger.transitions().len(), 2);
+            let compaction = &ledger.transitions()[1];
+            assert!(matches!(
+                compaction.mapping(),
+                Mapping::OrderedCompaction(_)
+            ));
+            assert_eq!(
+                compaction
+                    .sources()
+                    .iter()
+                    .map(|d| d.id)
+                    .collect::<Vec<_>>(),
+                vec![10, 11]
+            );
+            let [compacted] = compaction.destinations() else {
+                panic!("the compaction must produce one fragment");
+            };
+            let compacted = compacted.id as u32;
+            let segment_c = commit_segment_over_fragments(&mut dataset, &[compacted]).await;
+
+            cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+
+            assert!(fri_entry(&dataset).await.is_none());
+            let mut segments: Vec<Uuid> = stored_segments(&dataset, "i_idx")
+                .await
+                .iter()
+                .map(|segment| segment.uuid)
+                .collect();
+            segments.sort();
+            let mut expected = vec![segment_a, segment_b, segment_c];
+            expected.sort();
+            assert_eq!(segments, expected);
+            for value in 0..24 {
+                let mut scan = dataset.scan();
+                scan.filter(&format!("i = {value}")).unwrap();
+                let plan = scan.explain_plan(false).await.unwrap();
+                assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+                assert_eq!(
+                    scan.try_into_batch().await.unwrap().num_rows(),
+                    1,
+                    "value {value}"
+                );
+            }
+        }
+
         /// Deletes after tagging (rows of one destination, then the other
         /// destination entirely) leave the history and the segment's stored
         /// provenance alone: the segment keeps translating, trim retains the
@@ -1612,6 +2984,106 @@ pub(crate) mod tests {
             assert_eq!(dataset.count_rows(Some("i = 3".into())).await.unwrap(), 1);
             assert_eq!(dataset.count_rows(Some("i = 4".into())).await.unwrap(), 0);
             assert_eq!(dataset.count_rows(Some("i = 101".into())).await.unwrap(), 1);
+        }
+
+        /// A real stable partition of an indexed table (evens to fragment 10,
+        /// odds to 11), then a delete of every even row, which drops fragment
+        /// 10 outright. With `cover_sibling` a segment then covers 11
+        /// directly. Trims twice and returns, from a fresh session, whether
+        /// the FRI entry survived the first trim; asserts the second trim
+        /// changes nothing and every remaining row is answered through the
+        /// index exactly once.
+        async fn trim_after_destination_deleted(cover_sibling: bool) -> bool {
+            let dir = lance_core::utils::tempfile::TempStrDir::default();
+            let mut dataset = lance_datagen::gen_batch()
+                .col("i", lance_datagen::array::step::<Int32Type>())
+                .into_dataset(
+                    dir.as_str(),
+                    FragmentCount::from(2),
+                    FragmentRowCount::from(4),
+                )
+                .await
+                .unwrap();
+            dataset
+                .create_index(
+                    &["i"],
+                    IndexType::BTree,
+                    Some("i_idx".into()),
+                    &ScalarIndexParams::default(),
+                    false,
+                )
+                .await
+                .unwrap();
+            reserve_fragments(&mut dataset, 20).await;
+            let mut dataset = commit_stable_partition(dataset, &[0, 1], 10).await;
+            let entry = fri_entry(&dataset).await.unwrap();
+            dataset.delete("i % 2 = 0").await.unwrap();
+            assert_eq!(
+                dataset.fragments().iter().map(|f| f.id).collect::<Vec<_>>(),
+                vec![11]
+            );
+            if cover_sibling {
+                commit_segment_over_fragments(&mut dataset, &[11]).await;
+            }
+
+            cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+            let after_first = fri_entry(&dataset).await.map(|index| index.uuid);
+            let version = dataset.manifest.version;
+            cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+            assert_eq!(
+                dataset.manifest.version, version,
+                "the second trim is a no-op"
+            );
+            assert_eq!(
+                fri_entry(&dataset).await.map(|index| index.uuid),
+                after_first
+            );
+
+            let dataset = crate::dataset::builder::DatasetBuilder::from_uri(dir.as_str())
+                .with_session(Arc::new(crate::session::Session::default()))
+                .load()
+                .await
+                .unwrap();
+            assert_eq!(
+                fri_entry(&dataset).await.map(|index| index.uuid),
+                after_first
+            );
+            for value in 0..8 {
+                let predicate = format!("i = {value}");
+                let plan = dataset
+                    .scan()
+                    .filter(&predicate)
+                    .unwrap()
+                    .use_scalar_index(true)
+                    .explain_plan(false)
+                    .await
+                    .unwrap();
+                assert!(plan.contains("ScalarIndexQuery"), "{predicate}: {plan}");
+                let indexed = filtered_values(&dataset, &predicate, true).await;
+                assert_eq!(indexed, filtered_values(&dataset, &predicate, false).await);
+                let expected = if value % 2 == 1 { vec![value] } else { vec![] };
+                assert_eq!(indexed, expected, "{predicate}");
+            }
+            if let Some(uuid) = after_first {
+                assert_eq!(uuid, entry.uuid, "a retained entry is left untouched");
+            }
+            after_first.is_some()
+        }
+
+        /// The live sibling destination is only translated, so the
+        /// transition stays.
+        #[tokio::test]
+        #[serial_test::serial(frag_reuse_maintenance)]
+        async fn deleted_destination_with_translated_sibling_retains() {
+            assert!(trim_after_destination_deleted(false).await);
+        }
+
+        /// The deleted destination pins nothing: once the sibling is covered
+        /// directly the transition is released.
+        #[tokio::test]
+        #[serial_test::serial(frag_reuse_maintenance)]
+        async fn deleted_destination_with_covered_sibling_releases() {
+            assert!(!trim_after_destination_deleted(true).await);
         }
 
         /// A trim committed from a stale read must re-derive at commit time:
@@ -1754,6 +3226,53 @@ pub(crate) mod tests {
             );
         }
 
+        /// The rebased trim settles destinations against the live fragments
+        /// of the version it rebases onto: the stale read still sees the
+        /// second partition's destinations live, but a concurrent compaction
+        /// retires them onto a fragment a new segment covers directly, so the
+        /// rebase releases every record.
+        #[tokio::test]
+        #[serial_test::serial(frag_reuse_maintenance)]
+        async fn trim_rebase_settles_against_rebased_live_fragments() {
+            let mut dataset = reader_tests::fixture().await;
+            reserve_fragments(&mut dataset, 40).await;
+            let source_ids: Vec<u64> = dataset.fragments().iter().map(|f| f.id).collect();
+            let mut dataset = commit_stable_partition(dataset, &source_ids, 10).await;
+            dataset
+                .create_index(
+                    &["i"],
+                    IndexType::Scalar,
+                    Some("i_idx".into()),
+                    &ScalarIndexParams::default(),
+                    true,
+                )
+                .await
+                .unwrap();
+            let mut dataset = commit_stable_partition(dataset, &[10, 11], 20).await;
+
+            // The trim's read: the first partition is releasable, the second
+            // is still needed because 20 and 21 are live and only translated.
+            let mut stale = dataset.clone();
+            compact_files(
+                &mut dataset,
+                CompactionOptions {
+                    target_rows_per_fragment: 100,
+                    defer_index_remap: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+            commit_delta_segment(&mut dataset, None).await;
+
+            cleanup_frag_reuse_index(&mut stale).await.unwrap();
+            assert!(
+                fri_entry(&stale).await.is_none(),
+                "the rebase must settle the retired destinations of the second partition"
+            );
+        }
+
         /// Commit a fresh `i_idx` delta segment built over the current
         /// (translated) table state. `covered` narrows the committed bitmap
         /// to an under-claim, standing in for a segment that directly covers
@@ -1794,8 +3313,8 @@ pub(crate) mod tests {
 
         async fn stored_segments(dataset: &Dataset, name: &str) -> Vec<IndexMetadata> {
             read_manifest_indexes(
-                &dataset.object_store,
-                &dataset.manifest_location,
+                &dataset.table_state.object_store,
+                &dataset.table_state.manifest_location,
                 &dataset.manifest,
             )
             .await
@@ -1848,7 +3367,7 @@ pub(crate) mod tests {
         /// Union of the coverage the reader attributes to the usable
         /// segments of `name`, restricted to live fragments.
         async fn covered_fragments(dataset: &Dataset, name: &str) -> roaring::RoaringBitmap {
-            let live = dataset.fragment_bitmap.as_ref();
+            let live = dataset.table_state.fragment_bitmap.as_ref();
             let mut covered = roaring::RoaringBitmap::new();
             for index in dataset.load_indices().await.unwrap().iter() {
                 if index.name == name
@@ -1934,7 +3453,7 @@ pub(crate) mod tests {
             narrow_segment_bitmap(&mut dataset, "i_idx", delta, &[10]).await;
             let expected_version = dataset.manifest.version;
 
-            prune_superseded_segments(&mut stale).await.unwrap();
+            prune_superseded_segments(&mut stale, None).await.unwrap();
 
             stale.checkout_latest().await.unwrap();
             assert_eq!(
@@ -2057,8 +3576,11 @@ pub(crate) mod tests {
             prost::encoding::encode_varint(6, &mut content);
             content.extend_from_slice(b"future");
 
-            let Err(error) = split_trim_elements(&content) else {
-                panic!("an unknown envelope record must refuse the splice")
+            let history =
+                FragReuseHistory::decode(HistoryFormat::Tagged, content.clone().into()).unwrap();
+            let no_fragments = RoaringBitmap::new();
+            let Err(error) = history.retention(&RetentionContext::new(&[], &no_fragments)) else {
+                panic!("an unknown envelope record must refuse the trim")
             };
             assert!(matches!(error, Error::NotSupported { .. }), "{error}");
             let ledger =
@@ -2103,8 +3625,8 @@ pub(crate) mod tests {
                 ..entry.clone()
             };
             let indices = read_manifest_indexes(
-                &dataset.object_store,
-                &dataset.manifest_location,
+                &dataset.table_state.object_store,
+                &dataset.table_state.manifest_location,
                 &dataset.manifest,
             )
             .await
@@ -2143,35 +3665,6 @@ pub(crate) mod tests {
             }))
         }
 
-        /// Direct coverage from a segment this build cannot serve must not
-        /// mask a transition: only usable segments count as taking over a
-        /// destination, while any segment's provenance still pins.
-        #[test]
-        fn unusable_segments_do_not_mask_transition_coverage() {
-            let elements = vec![transition_element(&[1, 2], &[5, 6])];
-            let pinner = named_index("a_idx", 1, &[1, 2]);
-            let mut unusable_taker = named_index("a_idx", 2, &[5, 6]);
-            unusable_taker.index_details = unusable_details();
-            assert_eq!(
-                compute_tagged_retention(
-                    &elements,
-                    &[pinner.clone(), unusable_taker],
-                    crate::index::segment::index_is_usable
-                ),
-                vec![true],
-                "an unusable segment's bitmap must not stand in as direct coverage"
-            );
-            // The same takeover by a usable segment releases the transition.
-            assert_eq!(
-                compute_tagged_retention(
-                    &elements,
-                    &[pinner, named_index("a_idx", 2, &[5, 6])],
-                    crate::index::segment::index_is_usable
-                ),
-                vec![false]
-            );
-        }
-
         /// Integration: an unusable segment claiming the destinations
         /// neither prunes the usable old segment nor releases the
         /// transition.
@@ -2200,6 +3693,8 @@ pub(crate) mod tests {
                 files: None,
                 clustering_id: None,
                 metadata: Default::default(),
+                local_fragment_aliases: Default::default(),
+                minor_version: 0,
             };
             dataset
                 .apply_commit(

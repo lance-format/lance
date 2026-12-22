@@ -6,6 +6,8 @@
 //! Used as storage backend for Graph based algorithms.
 
 use lance_core::utils::row_addr_remap::RowAddrRemap;
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+use std::arch::aarch64::*;
 use std::{
     cmp::min,
     collections::BinaryHeap,
@@ -13,26 +15,31 @@ use std::{
 };
 
 use arrow::datatypes::{self, UInt8Type};
-use arrow_array::{ArrayRef, ArrowPrimitiveType, PrimitiveArray};
+use arrow_array::{Array, ArrayRef, ArrowPrimitiveType, PrimitiveArray};
 use arrow_array::{
     FixedSizeListArray, RecordBatch, UInt8Array, UInt64Array,
     cast::AsArray,
     types::{Float32Type, UInt64Type},
 };
 use arrow_schema::{DataType, SchemaRef};
-use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
+use half::{bf16, f16};
 use lance_arrow::{FixedSizeListArrayExt, RecordBatchExt};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, ROW_ID, Result};
+use lance_derive::async_trait;
 use lance_file::versions::v1::{
     reader::FileReader as V1FileReader, writer::FileWriter as V1FileWriter,
 };
 use lance_io::{object_store::ObjectStore, utils::read_message};
-use lance_linalg::distance::{Cosine, DistanceType, Dot, L2, dot::DotPrepared, l2::L2Prepared};
+use lance_linalg::distance::{
+    Cosine, DistanceType, Dot, L2, dot::DotPrepared, dot_distance_batch_into, l2::L2Prepared,
+    l2_distance_batch_into, norm_l2::norm_l2,
+};
 use lance_linalg::simd::dist_table::{
     filter_4bit_dist_table_transposed, sum_4bit_dist_table_transposed,
 };
+use lance_select::RowAddrMask;
 use lance_table::utils::LanceIteratorExtension;
 use lance_table::{format::SelfDescribingFileReader, io::manifest::ManifestDescribing};
 use object_store::path::Path;
@@ -41,10 +48,10 @@ use serde::{Deserialize, Serialize};
 
 use super::ProductQuantizer;
 use super::distance::{
-    bounded_4bit_scores, build_distance_table_dot, build_distance_table_dot_prepared,
-    build_distance_table_l2, build_distance_table_l2_prepared, compute_pq_distance,
-    compute_pq_distance_4bit_row, compute_pq_distance_4bit_rows, compute_pq_distance_8bit_rows,
-    compute_pq_distance_into, quantize_4bit_distance_table,
+    bounded_4bit_scores, build_distance_table_dot, build_distance_table_dot_canonical,
+    build_distance_table_dot_prepared, build_distance_table_l2, build_distance_table_l2_canonical,
+    build_distance_table_l2_prepared, compute_pq_distance_4bit_row, compute_pq_distance_4bit_rows,
+    compute_pq_distance_8bit_rows, compute_pq_distance_into, quantize_4bit_distance_table,
 };
 use crate::frag_reuse::{FragReuseIndex, FragReuseIndexHandle};
 use crate::scalar::RowIdRemapper;
@@ -55,7 +62,10 @@ use crate::{
         PQ_CODE_COLUMN,
         pq::transform::PQTransformer,
         quantizer::{Quantizer, QuantizerMetadata, QuantizerStorage},
-        storage::{DistCalculator, VectorStore, accumulate_distances_into_heap},
+        storage::{
+            DistCalculator, DistanceCalculatorOptions, QueryResidual, VectorStore,
+            accumulate_distances_into_heap,
+        },
         transform::Transformer,
     },
 };
@@ -65,6 +75,8 @@ pub const PQ_METADATA_KEY: &str = "lance:pq";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProductQuantizationMetadata {
     pub codebook_position: usize,
+    /// Releases before 0.25 wrote this key as `num_bits`.
+    #[serde(alias = "num_bits")]
     pub nbits: u32,
     pub num_sub_vectors: usize,
     pub dimension: usize,
@@ -72,10 +84,12 @@ pub struct ProductQuantizationMetadata {
     #[serde(skip)]
     pub codebook: Option<FixedSizeListArray>,
 
-    // empty for v1 format
-    // used for v3 format
-    // deprecated in later version
+    /// The codebook as an encoded `pb::Tensor`. v3 writers from 0.12 and v1
+    /// writers from 0.14 filled it until 0.30; later ones leave it empty.
     pub codebook_tensor: Vec<u8>,
+    /// Releases before 0.19.2 did not write this key; their codes are not
+    /// transposed.
+    #[serde(default)]
     pub transposed: bool,
 }
 
@@ -149,10 +163,27 @@ impl QuantizerMetadata for ProductQuantizationMetadata {
                 "Reading PQ storage: metadata key {} not found",
                 PQ_METADATA_KEY
             )))?;
-        let mut metadata: Self = serde_json::from_str(metadata)
+        let value: serde_json::Value = serde_json::from_str(metadata)
+            .map_err(|_| Error::index(format!("Failed to parse PQ metadata: {}", metadata)))?;
+        // Legacy IVF_HNSW_PQ files written before 0.25 name the bit width
+        // `num_bits`. This reader does not support them: it subtracts the
+        // partition centroid from Dot queries, which those writers did not,
+        // and compaction cannot remap them.
+        if value.get("nbits").is_none() && value.get("num_bits").is_some() {
+            return Err(Error::not_supported(format!(
+                "IVF_HNSW_PQ index file {} was written before Lance 0.25 (its {} metadata \
+                 has `num_bits`, not `nbits`) and is no longer supported; rebuild the index",
+                reader.object_reader.path(),
+                PQ_METADATA_KEY
+            )));
+        }
+        let mut metadata: Self = serde_json::from_value(value)
             .map_err(|_| Error::index(format!("Failed to parse PQ metadata: {}", metadata)))?;
 
         debug_assert!(metadata.codebook.is_none());
+        // Holds for the (0,2) files that 0.17 and later releases write: their
+        // `create_index` no longer writes this layout, and the current legacy
+        // writer leaves `codebook_tensor` empty.
         debug_assert!(metadata.codebook_tensor.is_empty());
 
         let codebook_tensor: pb::Tensor =
@@ -302,11 +333,15 @@ impl ProductQuantizationStorage {
 
         if let Some(frag_reuse_index_ref) = frag_reuse_index.as_ref() {
             let transposed_codes = pq_code.values();
+            let has_nulls = row_ids.null_count() > 0;
             let mut new_row_ids = Vec::with_capacity(row_ids.len());
             let mut new_codes = Vec::with_capacity(row_ids.len() * num_sub_vectors);
 
             let row_ids_values = row_ids.values();
             for (i, row_id) in row_ids_values.iter().enumerate() {
+                if has_nulls && row_ids.is_null(i) {
+                    continue;
+                }
                 if let Some(mapped_value) = frag_reuse_index_ref.remap_row_id(*row_id) {
                     new_row_ids.push(mapped_value);
                     new_codes.extend(get_pq_code(
@@ -554,14 +589,145 @@ where
         return original.clone();
     }
 
-    let mut transposed_codes = vec![T::default_value(); original.len()];
-    for (vec_idx, codes) in original.values().chunks_exact(num_columns).enumerate() {
+    let values = original.values().as_ref();
+
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if std::any::TypeId::of::<T::Native>() == std::any::TypeId::of::<u8>()
+        && num_columns != 0
+        && num_rows.checked_mul(num_columns) == Some(values.len())
+        && std::arch::is_aarch64_feature_detected!("neon")
+    {
+        // SAFETY: `TypeId` equality guarantees `T::Native` is literally `u8`.
+        let src_bytes =
+            unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), values.len()) };
+        let mut dst_bytes = vec![0u8; values.len()];
+        // SAFETY: `is_aarch64_feature_detected!("neon")` confirmed NEON support above,
+        // and `num_rows.checked_mul(num_columns) == Some(values.len())` guarantees exact shape.
+        unsafe {
+            transpose_u8_neon(src_bytes, &mut dst_bytes, num_rows, num_columns);
+        }
+        let mut dst_bytes = std::mem::ManuallyDrop::new(dst_bytes);
+        // SAFETY: `dst_bytes` was allocated as `Vec<u8>` and `T::Native` is literally `u8`.
+        let dst = unsafe {
+            Vec::from_raw_parts(
+                dst_bytes.as_mut_ptr().cast::<T::Native>(),
+                dst_bytes.len(),
+                dst_bytes.capacity(),
+            )
+        };
+        return dst.into();
+    }
+
+    transpose_scalar(values, num_rows, num_columns).into()
+}
+
+fn transpose_scalar<T: Copy + Default>(src: &[T], num_rows: usize, num_columns: usize) -> Vec<T> {
+    let mut dst = vec![T::default(); src.len()];
+    for (vec_idx, codes) in src.chunks_exact(num_columns).enumerate() {
         for (sub_vec_idx, code) in codes.iter().enumerate() {
-            transposed_codes[sub_vec_idx * num_rows + vec_idx] = *code;
+            dst[sub_vec_idx * num_rows + vec_idx] = *code;
+        }
+    }
+    dst
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+unsafe fn transpose_16x16_u8_neon(
+    src: *const u8,
+    dst: *mut u8,
+    num_rows: usize,
+    num_columns: usize,
+    row_start: usize,
+    col_start: usize,
+) {
+    // SAFETY: Caller guarantees the 16x16 tile is in bounds for both `src` and `dst`,
+    // and runs under `#[target_feature(enable = "neon")]`.
+    unsafe {
+        let mut r: [uint8x16_t; 16] =
+            std::array::from_fn(|i| vld1q_u8(src.add((row_start + i) * num_columns + col_start)));
+
+        // Stage 1: 8-bit transpose within 2x2 blocks.
+        for k in 0..8 {
+            let a = r[2 * k];
+            let b = r[2 * k + 1];
+            r[2 * k] = vtrn1q_u8(a, b);
+            r[2 * k + 1] = vtrn2q_u8(a, b);
+        }
+
+        // Stage 2: 16-bit transpose within 4x4 blocks.
+        for k in 0..4 {
+            for m in 0..2 {
+                let i = 4 * k + m;
+                let a = vreinterpretq_u16_u8(r[i]);
+                let b = vreinterpretq_u16_u8(r[i + 2]);
+                r[i] = vreinterpretq_u8_u16(vtrn1q_u16(a, b));
+                r[i + 2] = vreinterpretq_u8_u16(vtrn2q_u16(a, b));
+            }
+        }
+
+        // Stage 3: 32-bit transpose within 8x8 blocks.
+        for k in 0..2 {
+            for m in 0..4 {
+                let i = 8 * k + m;
+                let a = vreinterpretq_u32_u8(r[i]);
+                let b = vreinterpretq_u32_u8(r[i + 4]);
+                r[i] = vreinterpretq_u8_u32(vtrn1q_u32(a, b));
+                r[i + 4] = vreinterpretq_u8_u32(vtrn2q_u32(a, b));
+            }
+        }
+
+        // Stage 4: 64-bit transpose across the two 8x8 halves.
+        for m in 0..8 {
+            let a = vreinterpretq_u64_u8(r[m]);
+            let b = vreinterpretq_u64_u8(r[m + 8]);
+            r[m] = vreinterpretq_u8_u64(vtrn1q_u64(a, b));
+            r[m + 8] = vreinterpretq_u8_u64(vtrn2q_u64(a, b));
+        }
+
+        for (c, &col_vec) in r.iter().enumerate() {
+            vst1q_u8(dst.add((col_start + c) * num_rows + row_start), col_vec);
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "neon")]
+unsafe fn transpose_u8_neon(src: &[u8], dst: &mut [u8], num_rows: usize, num_columns: usize) {
+    debug_assert_eq!(src.len(), num_rows * num_columns);
+    debug_assert_eq!(dst.len(), num_rows * num_columns);
+
+    let full_rows = num_rows & !15;
+    let full_cols = num_columns & !15;
+
+    for row_start in (0..full_rows).step_by(16) {
+        for col_start in (0..full_cols).step_by(16) {
+            // SAFETY: `row_start + 16 <= num_rows` and `col_start + 16 <= num_columns`.
+            unsafe {
+                transpose_16x16_u8_neon(
+                    src.as_ptr(),
+                    dst.as_mut_ptr(),
+                    num_rows,
+                    num_columns,
+                    row_start,
+                    col_start,
+                );
+            }
+        }
+        for row in row_start..row_start + 16 {
+            let src_row = &src[row * num_columns + full_cols..row * num_columns + num_columns];
+            for (offset, &val) in src_row.iter().enumerate() {
+                dst[(full_cols + offset) * num_rows + row] = val;
+            }
         }
     }
 
-    transposed_codes.into()
+    for row in full_rows..num_rows {
+        let src_row = &src[row * num_columns..(row + 1) * num_columns];
+        for (col, &val) in src_row.iter().enumerate() {
+            dst[col * num_rows + row] = val;
+        }
+    }
 }
 
 #[async_trait]
@@ -661,11 +827,15 @@ impl QuantizerStorage for ProductQuantizationStorage {
     // because PQ Storage transposed the PQ codes
     fn remap(&self, mapping: &RowAddrRemap) -> Result<Self> {
         let transposed_codes = self.pq_code.values();
+        let has_nulls = self.row_ids.null_count() > 0;
         let mut new_row_ids = Vec::with_capacity(self.len());
         let mut new_codes = Vec::with_capacity(self.len() * self.metadata.num_sub_vectors);
 
         let row_ids = self.row_ids.values();
         for (i, row_id) in row_ids.iter().enumerate() {
+            if has_nulls && self.row_ids.is_null(i) {
+                continue;
+            }
             match mapping.get(*row_id) {
                 Some(Some(new_id)) => {
                     new_row_ids.push(new_id);
@@ -797,6 +967,10 @@ impl VectorStore for ProductQuantizationStorage {
         self.row_ids.values().iter()
     }
 
+    fn row_ids_slice(&self) -> Option<&[u64]> {
+        Some(self.row_ids.values().as_ref())
+    }
+
     fn dist_calculator(&self, query: ArrayRef, _dist_q_c: f32) -> Self::DistanceCalculator<'_> {
         let codebook = self.metadata.codebook.as_ref().unwrap();
         match codebook.value_type() {
@@ -892,6 +1066,29 @@ impl VectorStore for ProductQuantizationStorage {
             ),
             _ => unimplemented!("Unsupported data type: {:?}", codebook.value_type()),
         }
+    }
+
+    fn dist_calculator_canonical_with_scratch<'a>(
+        &'a self,
+        query: ArrayRef,
+        _dist_q_c: f32,
+        _residual: Option<QueryResidual<'a>>,
+        _f32_scratch: &'a mut Vec<f32>,
+        _options: DistanceCalculatorOptions,
+    ) -> Self::DistanceCalculator<'a> {
+        let codebook = self.metadata.codebook.as_ref().unwrap();
+        let codebook_f32 = crate::vector::canonical::array_to_f32_vec(codebook.values().as_ref())
+            .expect("PQ codebook must be a float array");
+        let query_f32 = crate::vector::canonical::array_to_f32_vec(query.as_ref())
+            .expect("PQ query must be a float array");
+        PQDistCalculator::new_canonical(
+            &codebook_f32,
+            self.metadata.nbits,
+            self.metadata.num_sub_vectors,
+            self.pq_code.clone(),
+            &query_f32,
+            self.distance_type,
+        )
     }
 
     fn dist_calculator_from_id(&self, id: u32) -> Self::DistanceCalculator<'_> {
@@ -1012,6 +1209,32 @@ impl PQDistCalculator {
         }
     }
 
+    fn new_canonical(
+        codebook: &[f32],
+        num_bits: u32,
+        num_sub_vectors: usize,
+        pq_code: Arc<UInt8Array>,
+        query: &[f32],
+        distance_type: DistanceType,
+    ) -> Self {
+        let distance_table = match distance_type {
+            DistanceType::L2 | DistanceType::Cosine => {
+                build_distance_table_l2_canonical(codebook, num_bits, num_sub_vectors, query)
+            }
+            DistanceType::Dot => {
+                build_distance_table_dot_canonical(codebook, num_bits, num_sub_vectors, query)
+            }
+            _ => unimplemented!("DistanceType is not supported: {:?}", distance_type),
+        };
+        Self {
+            distance_table,
+            num_sub_vectors,
+            pq_code,
+            num_bits,
+            distance_type,
+        }
+    }
+
     fn new_from_codes(
         pairwise_distance_table: &[f32],
         num_bits: u32,
@@ -1044,6 +1267,45 @@ impl PQDistCalculator {
         )
         .map(|v| v as usize)
     }
+    fn compute_distances_into(&self, dists: &mut Vec<f32>) {
+        match self.distance_type {
+            DistanceType::L2 | DistanceType::Dot => {}
+            DistanceType::Cosine => {
+                // it seems we implemented cosine distance at some version,
+                // but from now on, we should use normalized L2 distance.
+                debug_assert!(
+                    false,
+                    "cosine distance should be converted to normalized L2 distance"
+                );
+            }
+            _ => unimplemented!("distance type is not supported: {:?}", self.distance_type),
+        }
+        compute_pq_distance_into(
+            &self.distance_table,
+            self.num_bits,
+            self.num_sub_vectors,
+            self.pq_code.values(),
+            dists,
+        );
+        match self.distance_type {
+            DistanceType::L2 => {}
+            DistanceType::Cosine => {
+                // L2 over normalized vectors:  ||x - y|| = x^2 + y^2 - 2 * xy = 1 + 1 - 2 * xy = 2 * (1 - xy)
+                // Cosine distance: 1 - |xy| / (||x|| * ||y||) = 1 - xy / (x^2 * y^2) = 1 - xy / (1 * 1) = 1 - xy
+                // Therefore, Cosine = L2 / 2
+                for v in dists.iter_mut() {
+                    *v /= 2.0;
+                }
+            }
+            DistanceType::Dot => {
+                let diff = self.num_sub_vectors as f32 - 1.0;
+                for v in dists.iter_mut() {
+                    *v -= diff;
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
 }
 
 impl DistCalculator for PQDistCalculator {
@@ -1073,63 +1335,63 @@ impl DistCalculator for PQDistCalculator {
 
     fn distance_all_with_scratch(
         &self,
-        k_hint: usize,
+        _k_hint: usize,
         dists: &mut Vec<f32>,
         _u16_scratch: &mut Vec<u16>,
         _u8_scratch: &mut Vec<u8>,
         _u32_scratch: &mut Vec<u32>,
     ) {
-        if self.distance_type != DistanceType::L2 {
-            *dists = self.distance_all(k_hint);
-            return;
-        }
-        compute_pq_distance_into(
-            &self.distance_table,
-            self.num_bits,
-            self.num_sub_vectors,
-            self.pq_code.values(),
-            dists,
-        );
+        self.compute_distances_into(dists);
     }
 
     fn distance_all(&self, _k_hint: usize) -> Vec<f32> {
-        match self.distance_type {
-            DistanceType::L2 => compute_pq_distance(
-                &self.distance_table,
-                self.num_bits,
-                self.num_sub_vectors,
-                self.pq_code.values(),
-            ),
-            DistanceType::Cosine => {
-                // it seems we implemented cosine distance at some version,
-                // but from now on, we should use normalized L2 distance.
-                debug_assert!(
-                    false,
-                    "cosine distance should be converted to normalized L2 distance"
-                );
-                // L2 over normalized vectors:  ||x - y|| = x^2 + y^2 - 2 * xy = 1 + 1 - 2 * xy = 2 * (1 - xy)
-                // Cosine distance: 1 - |xy| / (||x|| * ||y||) = 1 - xy / (x^2 * y^2) = 1 - xy / (1 * 1) = 1 - xy
-                // Therefore, Cosine = L2 / 2
-                let l2_dists = compute_pq_distance(
-                    &self.distance_table,
-                    self.num_bits,
-                    self.num_sub_vectors,
-                    self.pq_code.values(),
-                );
-                l2_dists.into_iter().map(|v| v / 2.0).collect()
+        let mut dists = Vec::new();
+        self.compute_distances_into(&mut dists);
+        dists
+    }
+
+    fn try_visit_selected_distances(
+        &self,
+        offsets: &[u32],
+        scratch: &mut Vec<f32>,
+        mut visit: impl FnMut(u32, f32),
+    ) -> bool {
+        let code = self.pq_code.values();
+        let correction = if self.distance_type == DistanceType::Dot {
+            self.num_sub_vectors as f32 - 1.0
+        } else {
+            0.0
+        };
+        // Four-bit dense and selected kernels use identical accumulation order.
+        // Only go dense when the full scan costs at most 25% more scores.
+        if self.num_bits == 4
+            && !offsets.is_empty()
+            && code.len() / (self.num_sub_vectors / 2) <= offsets.len() + offsets.len() / 4
+        {
+            compute_pq_distance_into(&self.distance_table, 4, self.num_sub_vectors, code, scratch);
+            for &id in offsets {
+                visit(id, scratch[id as usize] - correction);
             }
-            DistanceType::Dot => {
-                let dot_dists = compute_pq_distance(
-                    &self.distance_table,
-                    self.num_bits,
-                    self.num_sub_vectors,
-                    self.pq_code.values(),
-                );
-                let diff = self.num_sub_vectors as f32 - 1.0;
-                dot_dists.into_iter().map(|v| v - diff).collect()
-            }
-            _ => unimplemented!("distance type is not supported: {:?}", self.distance_type),
+            return true;
         }
+        for ids in offsets.chunks(256) {
+            scratch.resize(ids.len(), 0.0);
+            if self.num_bits == 4 {
+                compute_pq_distance_4bit_rows(&self.distance_table, code, ids, scratch);
+            } else {
+                compute_pq_distance_8bit_rows(
+                    &self.distance_table,
+                    self.num_sub_vectors,
+                    code,
+                    ids,
+                    scratch,
+                );
+            }
+            for (&id, &distance) in ids.iter().zip(scratch.iter()) {
+                visit(id, distance - correction);
+            }
+        }
+        true
     }
 
     /// Scores the accepted rows with the selected-rows kernels instead of a
@@ -1190,6 +1452,7 @@ impl DistCalculator for PQDistCalculator {
                 lower_bound,
                 upper_bound,
                 |i| chunk_row_ids[i as usize],
+                None,
                 res,
                 dists,
             );
@@ -1197,12 +1460,13 @@ impl DistCalculator for PQDistCalculator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn accumulate_topk_with_scratch(
+    fn accumulate_topk_with_mask(
         &self,
         k: usize,
         lower_bound: Option<f32>,
         upper_bound: Option<f32>,
         row_id: impl Fn(u32) -> u64,
+        mask: Option<&RowAddrMask>,
         res: &mut BinaryHeap<OrderedNode<u64>>,
         dists: &mut Vec<f32>,
         quantized_dists: &mut Vec<u16>,
@@ -1223,7 +1487,7 @@ impl DistCalculator for PQDistCalculator {
         .flatten();
         let Some(table) = table else {
             self.distance_all_with_scratch(k, dists, quantized_dists, quantized_table, candidates);
-            accumulate_distances_into_heap(k, lower_bound, upper_bound, row_id, res, dists);
+            accumulate_distances_into_heap(k, lower_bound, upper_bound, row_id, mask, res, dists);
             return;
         };
 
@@ -1330,8 +1594,13 @@ impl DistCalculator for PQDistCalculator {
             // distance of this partition before any row is scored. A row marked
             // `u16::MAX` only raises its block's minimum, so the bound holds.
             if lower_bound <= OrderedFloat(f32::MIN)
-                && let Some(sum) =
-                    kth_smallest_sum_bound(&quantized_dists[..num_rows], k, candidates)
+                && let Some(sum) = kth_smallest_sum_bound(
+                    &quantized_dists[..num_rows],
+                    k,
+                    candidates,
+                    mask,
+                    &row_id,
+                )
             {
                 threshold = threshold.min(OrderedFloat(table.kth_bound_distance(sum, score_diff)));
                 let Some(sum) = table.sum_cutoff(threshold.0, score_diff) else {
@@ -1376,14 +1645,17 @@ impl DistCalculator for PQDistCalculator {
                 if dist < lower_bound || dist >= upper_bound {
                     continue;
                 }
-                if res.len() < k {
-                    res.push(OrderedNode::new(row_id(id), dist));
-                } else if let Some(mut top) = res.peek_mut()
-                    && top.dist > dist
-                {
-                    *top = OrderedNode::new(row_id(id), dist);
-                } else {
+                if res.len() >= k && res.peek().is_some_and(|top| top.dist <= dist) {
                     continue;
+                }
+                let row_id = row_id(id);
+                if mask.is_some_and(|mask| !mask.selected(row_id)) {
+                    continue;
+                }
+                if res.len() < k {
+                    res.push(OrderedNode::new(row_id, dist));
+                } else if let Some(mut top) = res.peek_mut() {
+                    *top = OrderedNode::new(row_id, dist);
                 }
                 if res.len() >= k
                     && let Some(node) = res.peek()
@@ -1502,50 +1774,428 @@ fn fused_candidate_budget(num_rows: usize, k: usize) -> usize {
 /// fewer than `k` sums. Each of about `4 * k` contiguous blocks contributes its
 /// minimum, a distinct row, so the k-th smallest block minimum is reached by at
 /// least `k` rows while costing only a vectorizable pass and a small selection.
-fn kth_smallest_sum_bound(sums: &[u16], k: usize, block_mins: &mut Vec<u32>) -> Option<u16> {
+fn kth_smallest_sum_bound(
+    sums: &[u16],
+    k: usize,
+    block_mins: &mut Vec<u32>,
+    mask: Option<&RowAddrMask>,
+    row_id: &impl Fn(u32) -> u64,
+) -> Option<u16> {
     if k == 0 || sums.len() < k {
         return None;
     }
     let block_len = (sums.len() / (4 * k)).max(1);
     block_mins.clear();
-    block_mins.extend(
-        sums.chunks(block_len)
-            .map(|block| block.iter().copied().min().unwrap_or(u16::MAX) as u32),
-    );
-    debug_assert!(
-        block_mins.len() >= k,
-        "{} blocks for k={k}",
-        block_mins.len()
-    );
+    for (i, block) in sums.chunks(block_len).enumerate() {
+        let min = block.iter().copied().min()?;
+        // Each minimum needs a live witness. Skipping a block with a
+        // deleted minimum only loosens this optional initial bound.
+        if let Some(mask) = mask {
+            let first = block.iter().position(|&sum| sum == min)?;
+            if !mask.selected(row_id((i * block_len + first) as u32)) {
+                continue;
+            }
+        }
+        block_mins.push(u32::from(min));
+    }
+    if block_mins.len() < k {
+        return None;
+    }
     let (_, kth, _) = block_mins.select_nth_unstable(k - 1);
     Some(*kth as u16)
 }
 
-#[allow(deprecated)] // Pairwise table construction has an infallible interface.
-pub(crate) fn build_pairwise_distance_table<T: L2 + Cosine + Dot>(
+type PairwiseL2SubvectorFn = unsafe fn(u64, &[f32], &mut [f32]);
+
+lance_core::dispatch! {
+    static PAIRWISE_SUBVECTOR_L2_F32: Dispatch<PairwiseL2SubvectorFn> = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            &[
+                PAIRWISE_SUBVECTOR_L2_F32_AVX512,
+                PAIRWISE_SUBVECTOR_L2_F32_AVX_FMA,
+                PAIRWISE_SUBVECTOR_L2_F32_PORTABLE,
+            ]
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            &[PAIRWISE_SUBVECTOR_L2_F32_PORTABLE]
+        }
+    };
+}
+
+#[inline(always)]
+fn fma_or_mul_add<const FMA: bool>(a: f32, b: f32, acc: f32) -> f32 {
+    if FMA { a.mul_add(b, acc) } else { acc + a * b }
+}
+
+/// Mirror the strict upper triangle of a `num_centroids x num_centroids`
+/// sub-vector table into its lower triangle in `16x16` blocks so power-of-two
+/// strides (e.g. 256 * 4 B = 1 KiB) do not thrash L1 cache sets.
+fn mirror_upper_triangle_tiled(sub_table: &mut [f32], num_centroids: usize) {
+    const BLOCK: usize = 16;
+    for bi in (0..num_centroids).step_by(BLOCK) {
+        let i_end = (bi + BLOCK).min(num_centroids);
+        for i in bi..i_end {
+            let row_i = i * num_centroids;
+            for j in (i + 1)..i_end {
+                sub_table[j * num_centroids + i] = sub_table[row_i + j];
+            }
+        }
+        for bj in (bi + BLOCK..num_centroids).step_by(BLOCK) {
+            let j_end = (bj + BLOCK).min(num_centroids);
+            for j in bj..j_end {
+                let dst_row = j * num_centroids;
+                for i in bi..i_end {
+                    sub_table[dst_row + i] = sub_table[i * num_centroids + j];
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn fill_pairwise_l2_f32<const FMA: bool>(
+    transposed: &[f32],
+    num_centroids: usize,
+    sub_table: &mut [f32],
+) {
+    for i in 0..num_centroids {
+        let out = &mut sub_table[i * num_centroids..(i + 1) * num_centroids];
+        let mut j = i & !15;
+        while j + 16 <= num_centroids {
+            let mut acc = [0.0_f32; 16];
+            for dim_row in transposed.chunks_exact(num_centroids) {
+                let q = dim_row[i];
+                let targets: &[f32; 16] = dim_row[j..j + 16].try_into().unwrap();
+                for k in 0..16 {
+                    let diff = q - targets[k];
+                    acc[k] = fma_or_mul_add::<FMA>(diff, diff, acc[k]);
+                }
+            }
+            out[j..j + 16].copy_from_slice(&acc);
+            j += 16;
+        }
+        for jj in j.max(i)..num_centroids {
+            let mut acc = 0.0_f32;
+            for dim_row in transposed.chunks_exact(num_centroids) {
+                let diff = dim_row[i] - dim_row[jj];
+                acc = fma_or_mul_add::<FMA>(diff, diff, acc);
+            }
+            out[jj] = acc;
+        }
+    }
+}
+
+#[inline(always)]
+fn fill_pairwise_l2_subvector_f32_impl<const FMA: bool>(
+    num_centroids: u64,
+    transposed: &[f32],
+    sub_table: &mut [f32],
+) {
+    let num_centroids = num_centroids as usize;
+    assert!(num_centroids > 0);
+    assert!(transposed.len().is_multiple_of(num_centroids));
+    assert_eq!(sub_table.len(), num_centroids * num_centroids);
+    fill_pairwise_l2_f32::<FMA>(transposed, num_centroids, sub_table);
+    mirror_upper_triangle_tiled(sub_table, num_centroids);
+}
+
+#[cfg(target_arch = "x86_64")]
+lance_core::target_kernel! {
+    #[target_features("avx512f", "fma")]
+    #[candidate(PAIRWISE_SUBVECTOR_L2_F32_AVX512: PairwiseL2SubvectorFn)]
+    fn fill_pairwise_l2_subvector_f32_avx512(
+        num_centroids: u64,
+        transposed: &[f32],
+        sub_table: &mut [f32],
+    ) {
+        fill_pairwise_l2_subvector_f32_impl::<true>(num_centroids, transposed, sub_table);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+lance_core::target_kernel! {
+    #[target_features("avx", "fma")]
+    #[candidate(PAIRWISE_SUBVECTOR_L2_F32_AVX_FMA: PairwiseL2SubvectorFn)]
+    fn fill_pairwise_l2_subvector_f32_avx_fma(
+        num_centroids: u64,
+        transposed: &[f32],
+        sub_table: &mut [f32],
+    ) {
+        fill_pairwise_l2_subvector_f32_impl::<true>(num_centroids, transposed, sub_table);
+    }
+}
+
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(PAIRWISE_SUBVECTOR_L2_F32_PORTABLE: PairwiseL2SubvectorFn)]
+    fn fill_pairwise_l2_subvector_f32_portable(
+        num_centroids: u64,
+        transposed: &[f32],
+        sub_table: &mut [f32],
+    ) {
+        const PORTABLE_FMA: bool = cfg!(target_arch = "aarch64");
+        fill_pairwise_l2_subvector_f32_impl::<PORTABLE_FMA>(num_centroids, transposed, sub_table);
+    }
+}
+
+/// Fill the pairwise `Dot` or `Cosine` sub-vector table using `T::dot_pair_batch_into`
+/// over the upper triangle so per-vector reduction order and orthogonal cancellation
+/// match `T::dot` bit-for-bit across all element types and SIMD tiers.
+fn fill_pairwise_dot_or_cosine<T: Cosine>(
+    centroids: &[T],
+    num_centroids: usize,
+    sub_vector_width: usize,
+    distance_type: DistanceType,
+    norms: &[f32],
+    sub_table: &mut [f32],
+) {
+    assert_eq!(centroids.len(), num_centroids * sub_vector_width);
+    assert_eq!(sub_table.len(), num_centroids * num_centroids);
+    if distance_type == DistanceType::Cosine {
+        assert_eq!(norms.len(), num_centroids);
+    }
+
+    for i in 0..num_centroids {
+        let query_offset = i * sub_vector_width;
+        let query = &centroids[query_offset..query_offset + sub_vector_width];
+        let targets = &centroids[query_offset..];
+        let row = &mut sub_table[i * num_centroids + i..(i + 1) * num_centroids];
+        T::dot_pair_batch_into(query, targets, sub_vector_width, row);
+        match distance_type {
+            DistanceType::Dot => {
+                for dist in row.iter_mut() {
+                    *dist = 1.0 - *dist;
+                }
+            }
+            DistanceType::Cosine => {
+                let norm_i = norms[i];
+                for (dist, &norm_j) in row.iter_mut().zip(&norms[i..]) {
+                    *dist = 1.0 - *dist / (norm_i * norm_j);
+                }
+            }
+            other => unimplemented!("Unsupported distance type for pairwise table: {other}"),
+        }
+    }
+    mirror_upper_triangle_tiled(sub_table, num_centroids);
+}
+
+#[derive(Default)]
+pub(crate) struct F32PairwiseScratch {
+    /// Holds transposed SoA `f32` centroids for `L2`.
+    transposed: Vec<f32>,
+    norms: Vec<f32>,
+}
+
+pub(crate) trait PairwiseDistanceElement: L2 + Cosine + Dot {
+    type Scratch: Default;
+
+    fn fill_subvector_pairwise_table(
+        centroids: &[Self],
+        num_centroids: usize,
+        sub_vector_width: usize,
+        distance_type: DistanceType,
+        scratch: &mut Self::Scratch,
+        sub_table: &mut [f32],
+    );
+}
+
+fn fill_subvector_norms<T: Cosine>(
+    centroids: &[T],
+    num_centroids: usize,
+    sub_vector_width: usize,
+    norms: &mut Vec<f32>,
+) {
+    norms.resize(num_centroids, 0.0);
+    for (norm, centroid) in norms
+        .iter_mut()
+        .zip(centroids.chunks_exact(sub_vector_width))
+    {
+        *norm = norm_l2(centroid);
+    }
+}
+
+fn fill_subvector_pairwise_l2_via_f32<T: Copy>(
+    centroids: &[T],
+    num_centroids: usize,
+    sub_vector_width: usize,
+    transposed: &mut Vec<f32>,
+    sub_table: &mut [f32],
+    to_f32: impl Fn(T) -> f32,
+) {
+    transposed.resize(num_centroids * sub_vector_width, 0.0);
+    for (c, centroid) in centroids.chunks_exact(sub_vector_width).enumerate() {
+        for (d, &val) in centroid.iter().enumerate() {
+            transposed[d * num_centroids + c] = to_f32(val);
+        }
+    }
+    PAIRWISE_SUBVECTOR_L2_F32
+        .get()
+        .call(num_centroids as u64, transposed, sub_table);
+}
+
+fn fill_subvector_pairwise_native_dot<T: Cosine + Copy>(
+    centroids: &[T],
+    num_centroids: usize,
+    sub_vector_width: usize,
+    distance_type: DistanceType,
+    scratch: &mut F32PairwiseScratch,
+    sub_table: &mut [f32],
+    to_f32: impl Fn(T) -> f32,
+) {
+    match distance_type {
+        DistanceType::L2 => fill_subvector_pairwise_l2_via_f32(
+            centroids,
+            num_centroids,
+            sub_vector_width,
+            &mut scratch.transposed,
+            sub_table,
+            to_f32,
+        ),
+        DistanceType::Dot => fill_pairwise_dot_or_cosine(
+            centroids,
+            num_centroids,
+            sub_vector_width,
+            distance_type,
+            &[],
+            sub_table,
+        ),
+        DistanceType::Cosine => {
+            fill_subvector_norms(
+                centroids,
+                num_centroids,
+                sub_vector_width,
+                &mut scratch.norms,
+            );
+            fill_pairwise_dot_or_cosine(
+                centroids,
+                num_centroids,
+                sub_vector_width,
+                distance_type,
+                &scratch.norms,
+                sub_table,
+            );
+        }
+        other => unimplemented!("Unsupported distance type for pairwise table: {other}"),
+    }
+}
+
+macro_rules! impl_pairwise_native_dot {
+    ($ty:ty, $to_f32:expr) => {
+        impl PairwiseDistanceElement for $ty {
+            type Scratch = F32PairwiseScratch;
+
+            fn fill_subvector_pairwise_table(
+                centroids: &[Self],
+                num_centroids: usize,
+                sub_vector_width: usize,
+                distance_type: DistanceType,
+                scratch: &mut Self::Scratch,
+                sub_table: &mut [f32],
+            ) {
+                fill_subvector_pairwise_native_dot(
+                    centroids,
+                    num_centroids,
+                    sub_vector_width,
+                    distance_type,
+                    scratch,
+                    sub_table,
+                    $to_f32,
+                );
+            }
+        }
+    };
+}
+
+impl_pairwise_native_dot!(f32, |v| v);
+impl_pairwise_native_dot!(f16, f16::to_f32);
+impl_pairwise_native_dot!(bf16, bf16::to_f32);
+
+impl PairwiseDistanceElement for f64 {
+    type Scratch = Vec<f32>;
+
+    fn fill_subvector_pairwise_table(
+        centroids: &[Self],
+        num_centroids: usize,
+        sub_vector_width: usize,
+        distance_type: DistanceType,
+        norms: &mut Self::Scratch,
+        sub_table: &mut [f32],
+    ) {
+        if distance_type == DistanceType::Cosine {
+            fill_subvector_norms(centroids, num_centroids, sub_vector_width, norms);
+        }
+
+        for i in 0..num_centroids {
+            let query_offset = i * sub_vector_width;
+            let query = &centroids[query_offset..query_offset + sub_vector_width];
+            let targets = &centroids[query_offset..];
+            let row = &mut sub_table[i * num_centroids + i..(i + 1) * num_centroids];
+            match distance_type {
+                DistanceType::L2 => {
+                    l2_distance_batch_into(query, targets, sub_vector_width, row);
+                }
+                DistanceType::Dot => {
+                    dot_distance_batch_into(query, targets, sub_vector_width, row);
+                }
+                DistanceType::Cosine => {
+                    Self::dot_batch_into(query, targets, sub_vector_width, row);
+                    let norm_i = norms[i];
+                    for (dist, &norm_j) in row.iter_mut().zip(&norms[i..]) {
+                        *dist = 1.0 - *dist / (norm_i * norm_j);
+                    }
+                }
+                other => unimplemented!("Unsupported distance type for pairwise table: {other}"),
+            }
+        }
+        mirror_upper_triangle_tiled(sub_table, num_centroids);
+    }
+}
+
+pub(crate) fn build_pairwise_distance_table<T: PairwiseDistanceElement>(
     codebook: &[T],
     num_bits: u32,
     num_sub_vectors: usize,
     dimension: usize,
     distance_type: DistanceType,
 ) -> Vec<f32> {
+    if !matches!(
+        distance_type,
+        DistanceType::L2 | DistanceType::Dot | DistanceType::Cosine
+    ) {
+        unimplemented!("Unsupported distance type for pairwise table: {distance_type}");
+    }
+
     let num_centroids = 2_usize.pow(num_bits);
     let sub_vector_width = dimension / num_sub_vectors;
-    let mut result = Vec::with_capacity(num_sub_vectors * num_centroids * num_centroids);
-    let distance_fn = distance_type.func();
-    for sub_vector_idx in 0..num_sub_vectors {
+    let table_stride = num_centroids * num_centroids;
+    let total_entries = num_sub_vectors * table_stride;
+
+    if sub_vector_width == 0 {
+        let fill = match distance_type {
+            DistanceType::L2 => 0.0,
+            DistanceType::Dot => 1.0,
+            DistanceType::Cosine => f32::NAN,
+            _ => unreachable!(),
+        };
+        return vec![fill; total_entries];
+    }
+
+    let mut result = vec![0.0_f32; total_entries];
+    let mut scratch = T::Scratch::default();
+    for (sub_vector_idx, sub_table) in result.chunks_exact_mut(table_stride).enumerate() {
         let sub_vector_offset = sub_vector_idx * num_centroids * sub_vector_width;
         let centroids =
             &codebook[sub_vector_offset..sub_vector_offset + num_centroids * sub_vector_width];
-        for query_centroid_idx in 0..num_centroids {
-            let query_offset = query_centroid_idx * sub_vector_width;
-            let query = &centroids[query_offset..query_offset + sub_vector_width];
-            for centroid_idx in 0..num_centroids {
-                let centroid_offset = centroid_idx * sub_vector_width;
-                let centroid = &centroids[centroid_offset..centroid_offset + sub_vector_width];
-                result.push(distance_fn(query, centroid));
-            }
-        }
+        T::fill_subvector_pairwise_table(
+            centroids,
+            num_centroids,
+            sub_vector_width,
+            distance_type,
+            &mut scratch,
+            sub_table,
+        );
     }
     result
 }
@@ -1775,6 +2425,42 @@ mod tests {
     const TOTAL: usize = 512;
     const NUM_SUB_VECTORS: usize = 16;
 
+    /// The JSON shapes v3 writers produced before 0.25 parse, and the current
+    /// shape still serializes as `nbits`, which every release since 0.25 requires.
+    #[rstest]
+    #[case::before_0_19_2("num_bits", vec![1, 2, 3], None)]
+    #[case::before_0_25("num_bits", vec![1, 2, 3], Some(true))]
+    #[case::current("nbits", vec![], Some(true))]
+    fn test_pq_metadata_compatibility(
+        #[case] bits_key: &str,
+        #[case] codebook_tensor: Vec<u8>,
+        #[case] transposed: Option<bool>,
+    ) {
+        let mut json = serde_json::json!({
+            "codebook_position": 123,
+            bits_key: 8,
+            "num_sub_vectors": 2,
+            "dimension": 8,
+            "codebook_tensor": codebook_tensor,
+        });
+        if let Some(transposed) = transposed {
+            json["transposed"] = serde_json::json!(transposed);
+        }
+
+        let metadata: ProductQuantizationMetadata = serde_json::from_value(json).unwrap();
+        assert_eq!(metadata.codebook_position, 123);
+        assert_eq!(metadata.nbits, 8);
+        assert_eq!(metadata.num_sub_vectors, 2);
+        assert_eq!(metadata.dimension, 8);
+        assert!(metadata.codebook.is_none());
+        assert_eq!(metadata.codebook_tensor, codebook_tensor);
+        assert_eq!(metadata.transposed, transposed.unwrap_or_default());
+
+        let serialized = serde_json::to_value(&metadata).unwrap();
+        assert_eq!(serialized["nbits"], 8);
+        assert!(serialized.get("num_bits").is_none());
+    }
+
     async fn create_pq_storage() -> ProductQuantizationStorage {
         create_pq_storage_with_distance(DistanceType::Dot).await
     }
@@ -1988,6 +2674,23 @@ mod tests {
                 expected.push(OrderedNode::new(row_id, dist));
             }
         }
+        // Both highly selective offsets and a nearly complete partition must
+        // agree with the individual score, including the partial final block.
+        for modulus in [2, 13] {
+            let ids: Vec<_> = (0..rows as u32).filter(|id| id % modulus != 0).collect();
+            let mut actual = Vec::new();
+            assert!(
+                calc.try_visit_selected_distances(&ids, &mut Vec::new(), |id, score| {
+                    actual.push((id, score.to_bits()));
+                })
+            );
+            assert_eq!(
+                actual,
+                ids.iter()
+                    .map(|&id| (id, calc.distance(id).to_bits()))
+                    .collect::<Vec<_>>()
+            );
+        }
         let mut scratch = QueryScratch::new();
         calc.accumulate_filtered_topk_with_scratch(
             k,
@@ -2010,6 +2713,47 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(key(actual), key(expected));
+    }
+
+    #[test]
+    fn test_pq4_deleted_rows_cannot_set_initial_cutoff() {
+        let storage = create_4bit_pq_storage(1024, DistanceType::L2);
+        let query: ArrayRef = Arc::new(Float32Array::from_iter_values(
+            (0..DIM).map(|i| i as f32 / DIM as f32),
+        ));
+        let calc = storage.dist_calculator(query, 0.0);
+        let mut by_distance: Vec<_> = (0..storage.len() as u32)
+            .map(|id| (OrderedFloat(calc.distance(id)), storage.row_id(id)))
+            .collect();
+        by_distance.sort_by_key(|&(distance, _)| distance);
+        let k = 10;
+        let (blocked, live) = by_distance.split_at(by_distance.len() - k);
+        let mask = RowAddrMask::from_block(blocked.iter().map(|&(_, row_id)| row_id).collect());
+        let mut actual = BinaryHeap::new();
+        calc.accumulate_topk_with_mask(
+            k,
+            None,
+            None,
+            |id| storage.row_id(id),
+            Some(&mask),
+            &mut actual,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        // Even the farthest k must be returned if every closer row was deleted.
+        let mut actual: Vec<_> = actual
+            .into_iter()
+            .map(|node| (node.id, node.dist.0.to_bits()))
+            .collect();
+        let mut expected: Vec<_> = live
+            .iter()
+            .map(|&(dist, id)| (id, dist.0.to_bits()))
+            .collect();
+        actual.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(actual, expected);
     }
 
     /// The 4-bit bulk scan must select the same top-k, with the same
@@ -2047,7 +2791,15 @@ mod tests {
         }
         let row_id = |id: u32| id as u64 + 1_000_000;
         let mut expected = heap.clone();
-        accumulate_distances_into_heap(k, lower_bound, upper_bound, row_id, &mut expected, &exact);
+        accumulate_distances_into_heap(
+            k,
+            lower_bound,
+            upper_bound,
+            row_id,
+            None,
+            &mut expected,
+            &exact,
+        );
 
         let mut actual = heap;
         calc.accumulate_topk_with_scratch(
@@ -2402,7 +3154,7 @@ mod tests {
     async fn test_async_remap_preserves_transposed_codes() {
         #[derive(Debug)]
         struct Mapping(RowAddrRemap);
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl lance_index_core::remapping::BatchRowIdRemapper for Mapping {
             async fn remap_row_ids(&self, ids: &[u64]) -> Result<Vec<Option<u64>>> {
                 Ok(ids
@@ -2456,5 +3208,608 @@ mod tests {
         assert_eq!(new_storage.batch.num_columns(), 2);
         assert!(new_storage.batch.column_by_name(ROW_ID).is_some());
         assert!(new_storage.batch.column_by_name(PQ_CODE_COLUMN).is_some());
+    }
+
+    #[rstest]
+    #[case::pq8(8, 16)]
+    #[case::pq4(4, 16)]
+    fn test_dot_distance_all_with_scratch_reuses_buffer_and_matches_distance_all(
+        #[case] num_bits: u32,
+        #[case] num_sub_vectors: usize,
+    ) {
+        let num_centroids = 1usize << num_bits;
+        let distance_table: Vec<f32> = (0..num_sub_vectors * num_centroids)
+            .map(|i| ((i % 97) as f32 - 48.0) * 0.03125)
+            .collect();
+        let bytes_per_row = if num_bits == 4 {
+            num_sub_vectors / 2
+        } else {
+            num_sub_vectors
+        };
+
+        let make_calc = |num_rows: usize| {
+            let codes: Vec<u8> = (0..num_rows * bytes_per_row)
+                .map(|i| ((i * 73 + 19) & 0xff) as u8)
+                .collect();
+            PQDistCalculator {
+                distance_table: distance_table.clone(),
+                pq_code: Arc::new(UInt8Array::from(codes)),
+                num_sub_vectors,
+                num_bits,
+                distance_type: DistanceType::Dot,
+            }
+        };
+
+        let mut dists = Vec::with_capacity(512);
+        dists.resize(512, f32::NAN);
+        let initial_ptr = dists.as_ptr();
+        let initial_cap = dists.capacity();
+        let mut u16_scratch = Vec::new();
+        let mut u8_scratch = Vec::new();
+        let mut u32_scratch = Vec::new();
+
+        for num_rows in [257usize, 33, 0, 512] {
+            let calc = make_calc(num_rows);
+            let expected_per_row: Vec<u32> = (0..num_rows)
+                .map(|id| calc.distance(id as u32).to_bits())
+                .collect();
+            let expected_all: Vec<u32> = calc
+                .distance_all(10)
+                .into_iter()
+                .map(f32::to_bits)
+                .collect();
+            calc.distance_all_with_scratch(
+                10,
+                &mut dists,
+                &mut u16_scratch,
+                &mut u8_scratch,
+                &mut u32_scratch,
+            );
+            assert_eq!(dists.as_ptr(), initial_ptr);
+            assert_eq!(dists.capacity(), initial_cap);
+            let actual: Vec<u32> = dists.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(actual, expected_per_row);
+            assert_eq!(actual, expected_all);
+        }
+    }
+
+    fn build_pairwise_reference<T: L2 + Cosine + Dot>(
+        codebook: &[T],
+        num_bits: u32,
+        num_sub_vectors: usize,
+        dimension: usize,
+        distance_type: DistanceType,
+    ) -> Vec<f32> {
+        let num_centroids = 2_usize.pow(num_bits);
+        let sub_vector_width = dimension / num_sub_vectors;
+        let distance_fn = distance_type.try_func().unwrap();
+        let mut expected = Vec::with_capacity(num_sub_vectors * num_centroids * num_centroids);
+        for sub_vector_idx in 0..num_sub_vectors {
+            let sub_vector_offset = sub_vector_idx * num_centroids * sub_vector_width;
+            let centroids =
+                &codebook[sub_vector_offset..sub_vector_offset + num_centroids * sub_vector_width];
+            for i in 0..num_centroids {
+                let q = &centroids[i * sub_vector_width..(i + 1) * sub_vector_width];
+                for j in 0..num_centroids {
+                    let c = &centroids[j * sub_vector_width..(j + 1) * sub_vector_width];
+                    expected.push(distance_fn(q, c));
+                }
+            }
+        }
+        expected
+    }
+
+    fn assert_pairwise_table_matches_ref<T: PairwiseDistanceElement>(
+        codebook: &[T],
+        num_bits: u32,
+        num_sub_vectors: usize,
+        dimension: usize,
+        distance_type: DistanceType,
+        tol: f32,
+    ) {
+        let actual = build_pairwise_distance_table(
+            codebook,
+            num_bits,
+            num_sub_vectors,
+            dimension,
+            distance_type,
+        );
+        let expected = build_pairwise_reference(
+            codebook,
+            num_bits,
+            num_sub_vectors,
+            dimension,
+            distance_type,
+        );
+        assert_eq!(actual.len(), expected.len());
+        let num_centroids = 2_usize.pow(num_bits);
+        let stride = num_centroids * num_centroids;
+        for s in 0..num_sub_vectors {
+            let sub = &actual[s * stride..(s + 1) * stride];
+            let exp = &expected[s * stride..(s + 1) * stride];
+            for i in 0..num_centroids {
+                for j in 0..num_centroids {
+                    let a = sub[i * num_centroids + j];
+                    let sym = sub[j * num_centroids + i];
+                    assert_eq!(
+                        a.to_bits(),
+                        sym.to_bits(),
+                        "table[{s}][{i}][{j}]={a} != table[{s}][{j}][{i}]={sym}"
+                    );
+                    let e = exp[i * num_centroids + j];
+                    if e.is_nan() {
+                        assert!(a.is_nan(), "expected NaN at [{s}][{i}][{j}], got {a}");
+                    } else if e.is_infinite() {
+                        assert_eq!(a, e, "expected {e} at [{s}][{i}][{j}], got {a}");
+                    } else {
+                        assert_relative_eq!(a, e, epsilon = tol, max_relative = tol);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_build_pairwise_distance_table_matches_scalar_reference() {
+        let mut rng = StdRng::from_seed([7; 32]);
+        for (num_bits, num_sub_vectors, sub_width) in [
+            (3u32, 3usize, 1usize),
+            (3, 2, 7),
+            (4, 4, 3),
+            (4, 3, 16),
+            (8, 2, 5),
+            (8, 2, 16),
+        ] {
+            let dimension = num_sub_vectors * sub_width;
+            let num_centroids = 2_usize.pow(num_bits);
+            let cb_f32: Vec<f32> = (0..num_centroids * dimension)
+                .map(|_| rng.random_range(-2.0_f32..2.0_f32))
+                .collect();
+            let cb_f16: Vec<f16> = cb_f32.iter().map(|&v| f16::from_f32(v)).collect();
+            let cb_bf16: Vec<bf16> = cb_f32.iter().map(|&v| bf16::from_f32(v)).collect();
+            let cb_f64: Vec<f64> = cb_f32.iter().map(|&v| v as f64).collect();
+
+            for dt in [DistanceType::L2, DistanceType::Dot, DistanceType::Cosine] {
+                assert_pairwise_table_matches_ref(
+                    &cb_f32,
+                    num_bits,
+                    num_sub_vectors,
+                    dimension,
+                    dt,
+                    1e-5,
+                );
+                assert_pairwise_table_matches_ref(
+                    &cb_f16,
+                    num_bits,
+                    num_sub_vectors,
+                    dimension,
+                    dt,
+                    1e-5,
+                );
+                assert_pairwise_table_matches_ref(
+                    &cb_bf16,
+                    num_bits,
+                    num_sub_vectors,
+                    dimension,
+                    dt,
+                    1e-5,
+                );
+                assert_pairwise_table_matches_ref(
+                    &cb_f64,
+                    num_bits,
+                    num_sub_vectors,
+                    dimension,
+                    dt,
+                    1e-5,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_build_pairwise_distance_table_edge_cases() {
+        // Zero vector, negative values, +Inf, -Inf, and NaN centroids.
+        let num_bits = 4u32;
+        let num_centroids = 16usize;
+        let num_sub_vectors = 2usize;
+        let sub_width = 5usize;
+        let dimension = num_sub_vectors * sub_width;
+
+        let mut cb_f32 = vec![0.0_f32; num_centroids * dimension];
+        for s in 0..num_sub_vectors {
+            let base = s * num_centroids * sub_width;
+            // Centroid 0 stays all-zero.
+            for c in 1..num_centroids {
+                for d in 0..sub_width {
+                    cb_f32[base + c * sub_width + d] = ((c as f32) - 7.5) * 0.25 + (d as f32) * 0.1;
+                }
+            }
+            cb_f32[base + 3 * sub_width] = f32::INFINITY;
+            cb_f32[base + 7 * sub_width + 2] = f32::NEG_INFINITY;
+            cb_f32[base + 11 * sub_width + 4] = f32::NAN;
+        }
+        let cb_f16: Vec<f16> = cb_f32.iter().map(|&v| f16::from_f32(v)).collect();
+        let cb_f64: Vec<f64> = cb_f32.iter().map(|&v| v as f64).collect();
+
+        for dt in [DistanceType::L2, DistanceType::Dot, DistanceType::Cosine] {
+            assert_pairwise_table_matches_ref(
+                &cb_f32,
+                num_bits,
+                num_sub_vectors,
+                dimension,
+                dt,
+                1e-5,
+            );
+            assert_pairwise_table_matches_ref(
+                &cb_f16,
+                num_bits,
+                num_sub_vectors,
+                dimension,
+                dt,
+                1e-5,
+            );
+            assert_pairwise_table_matches_ref(
+                &cb_f64,
+                num_bits,
+                num_sub_vectors,
+                dimension,
+                dt,
+                1e-5,
+            );
+        }
+
+        // Zero sub_vector_width preserves the legacy fill values.
+        assert_eq!(
+            build_pairwise_distance_table::<f32>(&[], 2, 2, 0, DistanceType::L2),
+            vec![0.0; 2 * 16]
+        );
+        assert_eq!(
+            build_pairwise_distance_table::<f32>(&[], 2, 2, 0, DistanceType::Dot),
+            vec![1.0; 2 * 16]
+        );
+        let cosine_empty = build_pairwise_distance_table::<f32>(&[], 2, 2, 0, DistanceType::Cosine);
+        assert_eq!(cosine_empty.len(), 2 * 16);
+        assert!(cosine_empty.iter().all(|v| v.is_nan()));
+    }
+
+    #[test]
+    #[should_panic(expected = "Unsupported distance type for pairwise table")]
+    fn test_build_pairwise_distance_table_rejects_hamming() {
+        let _ = build_pairwise_distance_table::<f32>(&[], 4, 1, 16, DistanceType::Hamming);
+    }
+
+    #[test]
+    fn test_pairwise_f32_dispatch_candidates_match() {
+        let mut rng = StdRng::from_seed([19; 32]);
+        for (num_centroids, sub_width) in [(8usize, 5usize), (16, 8), (20, 7), (64, 16)] {
+            let centroids: Vec<f32> = (0..num_centroids * sub_width)
+                .map(|_| rng.random_range(-1.5_f32..1.5_f32))
+                .collect();
+            let mut transposed = vec![0.0_f32; num_centroids * sub_width];
+            for c in 0..num_centroids {
+                for d in 0..sub_width {
+                    transposed[d * num_centroids + c] = centroids[c * sub_width + d];
+                }
+            }
+
+            let distance_fn = DistanceType::L2.try_func().unwrap();
+            let mut expected = vec![0.0_f32; num_centroids * num_centroids];
+            for i in 0..num_centroids {
+                let q = &centroids[i * sub_width..(i + 1) * sub_width];
+                for j in 0..num_centroids {
+                    let c = &centroids[j * sub_width..(j + 1) * sub_width];
+                    expected[i * num_centroids + j] = distance_fn(q, c);
+                }
+            }
+            for candidate in PAIRWISE_SUBVECTOR_L2_F32.candidates() {
+                let Some(kernel) = candidate.kernel() else {
+                    continue;
+                };
+                let mut actual = vec![f32::NAN; num_centroids * num_centroids];
+                kernel.call(num_centroids as u64, &transposed, &mut actual);
+                for i in 0..num_centroids {
+                    for j in 0..num_centroids {
+                        let a = actual[i * num_centroids + j];
+                        let sym = actual[j * num_centroids + i];
+                        assert_eq!(a.to_bits(), sym.to_bits());
+                        assert_relative_eq!(
+                            a,
+                            expected[i * num_centroids + j],
+                            epsilon = 1e-5,
+                            max_relative = 1e-5
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_build_pairwise_distance_table_dot_orthogonal_cancellation() {
+        use lance_linalg::distance::dot_distance;
+
+        // Test both FMA-residual pairs ([4097, 4097] vs [-4097, 4097]) and
+        // summation-order cancellation pairs ([8192, 1, 8192, 1] vs
+        // [8192, -1, -8192, 1], and extreme dynamic range [1e10, 1, 1e10, 1]).
+        // Every pair must match `dot_distance` bit-for-bit on the active host.
+        let cases: &[(&[f32], &[f32], bool)] = &[
+            (&[4097.0, 4097.0], &[-4097.0, 4097.0], true),
+            (
+                &[8192.0, 1.0, 8192.0, 1.0],
+                &[8192.0, -1.0, -8192.0, 1.0],
+                false,
+            ),
+            (&[1e10, 1.0, 1e10, 1.0], &[1e10, -1.0, -1e10, 1.0], false),
+        ];
+
+        for (num_bits, sub_width) in [(8u32, 16usize), (4, 16), (3, 16), (3, 5)] {
+            let num_centroids = 2_usize.pow(num_bits);
+            for &(x_prefix, y_prefix, always_zero_dot) in cases {
+                let mut codebook = vec![0.0_f32; num_centroids * sub_width];
+                codebook[..x_prefix.len()].copy_from_slice(x_prefix);
+                codebook[sub_width..sub_width + y_prefix.len()].copy_from_slice(y_prefix);
+
+                let x = &codebook[..sub_width];
+                let y = &codebook[sub_width..2 * sub_width];
+                let expected_dot_dist = dot_distance(x, y);
+                if always_zero_dot {
+                    assert_eq!(expected_dot_dist, 1.0);
+                }
+
+                let dot_table = build_pairwise_distance_table(
+                    &codebook,
+                    num_bits,
+                    1,
+                    sub_width,
+                    DistanceType::Dot,
+                );
+                assert_eq!(dot_table[1].to_bits(), expected_dot_dist.to_bits());
+                assert_eq!(
+                    dot_table[num_centroids].to_bits(),
+                    expected_dot_dist.to_bits()
+                );
+
+                let cosine_table = build_pairwise_distance_table(
+                    &codebook,
+                    num_bits,
+                    1,
+                    sub_width,
+                    DistanceType::Cosine,
+                );
+                let expected_cos_dist = 1.0 - f32::dot(x, y) / (norm_l2(x) * norm_l2(y));
+                assert_eq!(cosine_table[1].to_bits(), expected_cos_dist.to_bits());
+                assert_eq!(
+                    cosine_table[num_centroids].to_bits(),
+                    expected_cos_dist.to_bits()
+                );
+            }
+        }
+
+        // Verify Cosine normalization is invariant to centroid ordering (`[x, y, y, x]`):
+        // both normal inputs (`[3, 4]` vs `[12, 5]`) and subnormal-norm `f64` inputs
+        // (`[2^-150, 0]` vs `[2, 4]`) must produce bit-identical results at `[0, 1]` and `[3, 2]`.
+        let mut cos_f32 = vec![0.0_f32; 16 * 2];
+        cos_f32[0..2].copy_from_slice(&[3.0, 4.0]);
+        cos_f32[2..4].copy_from_slice(&[12.0, 5.0]);
+        cos_f32[4..6].copy_from_slice(&[12.0, 5.0]);
+        cos_f32[6..8].copy_from_slice(&[3.0, 4.0]);
+        let cos_f32_table = build_pairwise_distance_table(&cos_f32, 4, 1, 2, DistanceType::Cosine);
+        assert_eq!(
+            cos_f32_table[1].to_bits(),
+            cos_f32_table[3 * 16 + 2].to_bits()
+        );
+
+        let mut cos_f64 = vec![0.0_f64; 16 * 2];
+        let tiny = 2.0_f64.powi(-150);
+        cos_f64[0..2].copy_from_slice(&[tiny, 0.0]);
+        cos_f64[2..4].copy_from_slice(&[2.0, 4.0]);
+        cos_f64[4..6].copy_from_slice(&[2.0, 4.0]);
+        cos_f64[6..8].copy_from_slice(&[tiny, 0.0]);
+        let cos_f64_table = build_pairwise_distance_table(&cos_f64, 4, 1, 2, DistanceType::Cosine);
+        assert_eq!(
+            cos_f64_table[1].to_bits(),
+            cos_f64_table[3 * 16 + 2].to_bits()
+        );
+
+        // Verify native f16 and bf16 Dot parity against `dot_distance::<T>` directly,
+        // including width=24 positions (0, 2, 16, 17) where native `f16::dot` reduces
+        // the first 16 and last 8 elements separately on x86 AVX2+FMA+F16C.
+        let num_bits = 8u32;
+        let num_centroids = 256usize;
+        for (sub_width, pairs) in [
+            (
+                16usize,
+                &[
+                    (0usize, 8192.0f32, 8192.0f32),
+                    (1, 1.0, -1.0),
+                    (2, 8192.0, -8192.0),
+                    (3, 1.0, 1.0),
+                ][..],
+            ),
+            (
+                24usize,
+                &[
+                    (0, 8192.0, 8192.0),
+                    (2, 8192.0, -8192.0),
+                    (16, 1.0, -1.0),
+                    (17, 1.0, 1.0),
+                ][..],
+            ),
+        ] {
+            let mut cb_f16 = vec![f16::from_f32(0.0); num_centroids * sub_width];
+            let mut cb_bf16 = vec![bf16::from_f32(0.0); num_centroids * sub_width];
+            for &(pos, a, b) in pairs {
+                cb_f16[pos] = f16::from_f32(a);
+                cb_f16[sub_width + pos] = f16::from_f32(b);
+                cb_bf16[pos] = bf16::from_f32(a);
+                cb_bf16[sub_width + pos] = bf16::from_f32(b);
+            }
+
+            let expected_f16 =
+                dot_distance(&cb_f16[..sub_width], &cb_f16[sub_width..2 * sub_width]);
+            let f16_table =
+                build_pairwise_distance_table(&cb_f16, num_bits, 1, sub_width, DistanceType::Dot);
+            assert_eq!(f16_table[1].to_bits(), expected_f16.to_bits());
+            assert_eq!(f16_table[num_centroids].to_bits(), expected_f16.to_bits());
+
+            let expected_bf16 =
+                dot_distance(&cb_bf16[..sub_width], &cb_bf16[sub_width..2 * sub_width]);
+            let bf16_table =
+                build_pairwise_distance_table(&cb_bf16, num_bits, 1, sub_width, DistanceType::Dot);
+            assert_eq!(bf16_table[1].to_bits(), expected_bf16.to_bits());
+            assert_eq!(bf16_table[num_centroids].to_bits(), expected_bf16.to_bits());
+        }
+    }
+
+    #[test]
+    fn test_build_pairwise_distance_table_dot_bit_exact_with_pair_kernel() {
+        let mut rng = StdRng::from_seed([19; 32]);
+        for (num_bits, num_sub_vectors, sub_width) in
+            [(3u32, 2usize, 5usize), (4, 2, 16), (8, 1, 24)]
+        {
+            let dimension = num_sub_vectors * sub_width;
+            let num_centroids = 2_usize.pow(num_bits);
+            let cb_f32: Vec<f32> = (0..num_centroids * dimension)
+                .map(|_| rng.random_range(-5.0_f32..5.0_f32))
+                .collect();
+            let cb_f16: Vec<f16> = cb_f32.iter().map(|&v| f16::from_f32(v)).collect();
+            let cb_bf16: Vec<bf16> = cb_f32.iter().map(|&v| bf16::from_f32(v)).collect();
+
+            for (actual, expected) in [
+                (
+                    build_pairwise_distance_table(
+                        &cb_f32,
+                        num_bits,
+                        num_sub_vectors,
+                        dimension,
+                        DistanceType::Dot,
+                    ),
+                    build_pairwise_reference(
+                        &cb_f32,
+                        num_bits,
+                        num_sub_vectors,
+                        dimension,
+                        DistanceType::Dot,
+                    ),
+                ),
+                (
+                    build_pairwise_distance_table(
+                        &cb_f16,
+                        num_bits,
+                        num_sub_vectors,
+                        dimension,
+                        DistanceType::Dot,
+                    ),
+                    build_pairwise_reference(
+                        &cb_f16,
+                        num_bits,
+                        num_sub_vectors,
+                        dimension,
+                        DistanceType::Dot,
+                    ),
+                ),
+                (
+                    build_pairwise_distance_table(
+                        &cb_bf16,
+                        num_bits,
+                        num_sub_vectors,
+                        dimension,
+                        DistanceType::Dot,
+                    ),
+                    build_pairwise_reference(
+                        &cb_bf16,
+                        num_bits,
+                        num_sub_vectors,
+                        dimension,
+                        DistanceType::Dot,
+                    ),
+                ),
+            ] {
+                assert_eq!(actual.len(), expected.len());
+                for (idx, (&a, &e)) in actual.iter().zip(&expected).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        e.to_bits(),
+                        "bit mismatch at index {idx}: actual={a} expected={e}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_transpose_oracle_and_boundaries() {
+        let rows_list = [0, 1, 15, 16, 17, 31, 32, 33, 100];
+        let cols_list = [0, 1, 7, 8, 15, 16, 17, 24, 32, 33, 64];
+
+        for &num_rows in &rows_list {
+            for &num_cols in &cols_list {
+                let len = num_rows * num_cols;
+                let data_u8: Vec<u8> = (0..len)
+                    .map(|i: usize| {
+                        (i.wrapping_mul(37)
+                            ^ (i >> 8).wrapping_mul(131)
+                            ^ (i >> 16).wrapping_mul(17))
+                        .wrapping_add(13) as u8
+                    })
+                    .collect();
+                let arr_u8 = UInt8Array::from(data_u8.clone());
+                if len == 0 {
+                    assert!(transpose(&arr_u8, num_rows, num_cols).is_empty());
+                    continue;
+                }
+                let expected_u8 = transpose_scalar(&data_u8, num_rows, num_cols);
+                assert_eq!(
+                    transpose(&arr_u8, num_rows, num_cols).values().as_ref(),
+                    expected_u8.as_slice(),
+                    "u8 mismatch for {num_rows}x{num_cols}"
+                );
+
+                let data_u16: Vec<u16> = (0..len).map(|i| (i * 131 + 7) as u16).collect();
+                let expected_u16 = transpose_scalar(&data_u16, num_rows, num_cols);
+                let arr_u16 = arrow_array::UInt16Array::from(data_u16);
+                assert_eq!(
+                    transpose(&arr_u16, num_rows, num_cols).values().as_ref(),
+                    expected_u16.as_slice(),
+                    "u16 mismatch for {num_rows}x{num_cols}"
+                );
+
+                let data_u32: Vec<u32> = (0..len)
+                    .map(|i| (i as u32).wrapping_mul(2654435761))
+                    .collect();
+                let expected_u32 = transpose_scalar(&data_u32, num_rows, num_cols);
+                let arr_u32 = arrow_array::UInt32Array::from(data_u32);
+                assert_eq!(
+                    transpose(&arr_u32, num_rows, num_cols).values().as_ref(),
+                    expected_u32.as_slice(),
+                    "u32 mismatch for {num_rows}x{num_cols}"
+                );
+
+                let data_f32: Vec<f32> = (0..len).map(|i| i as f32 * 0.25 - 10.0).collect();
+                let expected_f32 = transpose_scalar(&data_f32, num_rows, num_cols);
+                let arr_f32 = arrow_array::Float32Array::from(data_f32);
+                assert_eq!(
+                    transpose(&arr_f32, num_rows, num_cols).values().as_ref(),
+                    expected_f32.as_slice(),
+                    "f32 mismatch for {num_rows}x{num_cols}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_transpose_non_exact_len_matches_scalar() {
+        let data: Vec<u8> = (1..=10).collect();
+        let arr = UInt8Array::from(data.clone());
+        let expected = transpose_scalar(&data, 3, 3);
+        let actual = transpose(&arr, 3, 3);
+        assert_eq!(actual.values().as_ref(), expected.as_slice());
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_transpose_zero_columns_non_empty_panics() {
+        let arr = UInt8Array::from(vec![1u8, 2, 3]);
+        let _ = transpose(&arr, 3, 0);
     }
 }

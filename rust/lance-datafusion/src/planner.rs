@@ -4,16 +4,20 @@
 //! Exec plan planner
 
 use std::borrow::Cow;
-use std::collections::VecDeque;
-use std::sync::Arc;
+use std::collections::{BTreeSet, VecDeque};
+use std::ops::ControlFlow;
+use std::sync::{Arc, OnceLock};
 
 use crate::exec::{LanceExecutionOptions, get_session_context};
 use crate::expr::safe_coerce_scalar;
-use crate::logical_expr::{coerce_filter_type_to_boolean, get_as_string_scalar_opt, resolve_expr};
-use crate::membership::simplify_membership_regions;
+use crate::logical_expr::{
+    ColumnTypes, coerce_filter_type_to_boolean, get_as_string_scalar_opt, resolve_expr,
+};
+use crate::membership::{preserve_membership_semantics, simplify_membership_regions};
 use crate::numeric_coercion::unwrap_widening_casts;
 use crate::signed_zero::{normalize_float_comparisons, rewrite_float_comparisons};
 use crate::sql::{parse_sql_expr, parse_sql_filter};
+use crate::timestamp_coercion::unwrap_timestamp_widening_casts;
 use arrow::compute::CastOptions;
 use arrow_array::ListArray;
 use arrow_buffer::{OffsetBuffer, i256};
@@ -26,30 +30,31 @@ use arrow_schema::{
 use arrow_select::concat::concat;
 use datafusion::catalog::Session;
 use datafusion::common::DFSchema;
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::config::ConfigOptions;
 use datafusion::error::Result as DFResult;
 use datafusion::execution::context::{SessionContext, SessionState};
-use datafusion::logical_expr::expr::ScalarFunction;
+use datafusion::logical_expr::expr::{Case, ScalarFunction};
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawFieldAccessExpr};
+use datafusion::logical_expr::type_coercion::binary::comparison_coercion;
 use datafusion::logical_expr::{
     AggregateUDF, ColumnarValue, ExprSchemable, GetFieldAccess, ScalarFunctionArgs, ScalarUDF,
     ScalarUDFImpl, Signature, Volatility, WindowUDF,
 };
-use datafusion::optimizer::simplify_expressions::SimplifyContext;
+use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
 use datafusion::sql::planner::{
     ContextProvider, NullOrdering, ParserOptions, PlannerContext, SqlToRel,
 };
 use datafusion::sql::sqlparser::ast::{
-    AccessExpr, Array as SQLArray, BinaryOperator, CeilFloorKind, DataType as SQLDataType,
-    DateTimeField, ExactNumberInfo, Expr as SQLExpr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArguments, Ident, ObjectNamePart, Subscript, TimezoneInfo, TypedString, UnaryOperator,
-    Value, ValueWithSpan,
+    AccessExpr, Array as SQLArray, BinaryOperator, CaseWhen, CeilFloorKind,
+    DataType as SQLDataType, DateTimeField, ExactNumberInfo, Expr as SQLExpr, Function,
+    FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectNamePart, Subscript,
+    TimezoneInfo, TypedString, UnaryOperator, Value, ValueWithSpan, visit_expressions,
 };
 use datafusion::{
-    common::Column,
-    logical_expr::{Between, BinaryExpr, Like, Operator},
+    common::{Column, TableReference},
+    logical_expr::{Between, BinaryExpr, Like, Operator, UNNAMED_TABLE},
     physical_plan::PhysicalExpr,
     prelude::Expr,
     scalar::ScalarValue,
@@ -60,6 +65,9 @@ use lance_core::error::LanceOptionExt;
 
 use chrono::{FixedOffset, Utc};
 use lance_core::{Error, Result};
+
+pub(crate) const IS_VALID_FUNCTION: &str = "is_valid";
+pub(crate) const CAST_LIST_F16_FUNCTION: &str = "_cast_list_f16";
 
 /// Encode a JSON string into a JSONB `LargeBinary` literal expression.
 fn encode_jsonb(json_str: &str) -> Result<Expr> {
@@ -72,7 +80,7 @@ fn encode_jsonb(json_str: &str) -> Result<Expr> {
 /// decimal holding exactly its digits. `None` when its digits, counting the
 /// zeros after the decimal point, are more than a 256-bit decimal holds, or
 /// its exponent puts the scale outside `i8`; such a number stays a float.
-fn parse_decimal(number: &str, negative: bool) -> Option<ScalarValue> {
+pub(crate) fn parse_decimal(number: &str, negative: bool) -> Option<ScalarValue> {
     let (mantissa, exponent) = match number.split_once(['e', 'E']) {
         Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
         None => (number, 0),
@@ -113,6 +121,14 @@ fn parse_decimal(number: &str, negative: bool) -> Option<ScalarValue> {
     }
 }
 
+/// The error for a simple CASE whose operand is volatile: lowering it to
+/// `operand = value` per WHEN would evaluate it once per WHEN.
+fn volatile_case_operand(operand: impl std::fmt::Display) -> Error {
+    Error::invalid_input(format!(
+        "CASE operand '{operand}' is volatile and would be evaluated once per WHEN; use the searched form CASE WHEN ... THEN ... END instead"
+    ))
+}
+
 // The escape in `LIKE/ILIKE ... ESCAPE '<char>'` must be exactly one character.
 // Reject empty or multi-character escape strings rather than silently treating
 // them as "no escape" or truncating to the first character.
@@ -139,7 +155,7 @@ fn parse_like_escape_char(escape_char: &Option<ValueWithSpan>) -> Result<Option<
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
-struct CastListF16Udf {
+pub(crate) struct CastListF16Udf {
     signature: Signature,
 }
 
@@ -153,7 +169,7 @@ impl CastListF16Udf {
 
 impl ScalarUDFImpl for CastListF16Udf {
     fn name(&self) -> &str {
-        "_cast_list_f16"
+        CAST_LIST_F16_FUNCTION
     }
 
     fn signature(&self) -> &Signature {
@@ -295,7 +311,9 @@ impl ContextProvider for LanceContextProvider {
         match f {
             // TODO: cast should go thru CAST syntax instead of UDF
             // Going thru UDF makes it hard for the optimizer to find no-ops
-            "_cast_list_f16" => Some(Arc::new(ScalarUDF::new_from_impl(CastListF16Udf::new()))),
+            CAST_LIST_F16_FUNCTION => {
+                Some(Arc::new(ScalarUDF::new_from_impl(CastListF16Udf::new())))
+            }
             _ => self.with_state(|state| state.scalar_functions().get(f).cloned()),
         }
     }
@@ -330,9 +348,37 @@ impl ContextProvider for LanceContextProvider {
     }
 }
 
+/// Element type of a SQL array literal such as `[0, 0.5, NULL]`.
+///
+/// Untyped `NULL` elements do not take part in the choice, and integer
+/// elements mixed with floating point elements widen to `Float64`, so the
+/// order of the elements does not change the result. Otherwise the first
+/// non-null element decides and the others are coerced to it.
+fn array_literal_element_type(values: &[ScalarValue]) -> ArrowDataType {
+    let mut types = values
+        .iter()
+        .map(ScalarValue::data_type)
+        .filter(|data_type| !data_type.is_null());
+    let Some(first) = types.next() else {
+        return ArrowDataType::Null;
+    };
+    let mut has_float = first.is_floating();
+    let mut all_numeric = first.is_numeric();
+    for data_type in types {
+        has_float |= data_type.is_floating();
+        all_numeric &= data_type.is_numeric();
+    }
+    if has_float && all_numeric && !first.is_floating() {
+        ArrowDataType::Float64
+    } else {
+        first
+    }
+}
+
 pub struct Planner {
     schema: SchemaRef,
     context_provider: LanceContextProvider,
+    has_backtick_prefix: OnceLock<bool>,
     enable_relations: bool,
 }
 
@@ -341,6 +387,7 @@ impl Planner {
         Self {
             schema,
             context_provider: LanceContextProvider::default(),
+            has_backtick_prefix: OnceLock::new(),
             enable_relations: false,
         }
     }
@@ -351,6 +398,7 @@ impl Planner {
         Self {
             schema,
             context_provider: LanceContextProvider::new(session),
+            has_backtick_prefix: OnceLock::new(),
             enable_relations: false,
         }
     }
@@ -368,8 +416,8 @@ impl Planner {
     /// Resolve a column name using case-insensitive matching against the schema.
     /// Returns the actual field name if found, otherwise returns the original name.
     fn resolve_column_name(&self, name: &str) -> String {
-        // Try exact match first
-        if self.schema.field_with_name(name).is_ok() {
+        // Try exact match first. Avoid listing every field on a miss.
+        if self.schema.fields().find(name).is_some() {
             return name.to_string();
         }
         // Fall back to case-insensitive match
@@ -431,6 +479,10 @@ impl Planner {
             BinaryOperator::Or => Operator::Or,
             BinaryOperator::PGBitwiseShiftLeft => Operator::BitwiseShiftLeft,
             BinaryOperator::PGBitwiseShiftRight => Operator::BitwiseShiftRight,
+            BinaryOperator::PGRegexMatch => Operator::RegexMatch,
+            BinaryOperator::PGRegexIMatch => Operator::RegexIMatch,
+            BinaryOperator::PGRegexNotMatch => Operator::RegexNotMatch,
+            BinaryOperator::PGRegexNotIMatch => Operator::RegexNotIMatch,
             _ => {
                 return Err(Error::invalid_input(format!(
                     "Operator {op} is not supported"
@@ -512,8 +564,6 @@ impl Planner {
             return Self::balanced_binary_expr(exprs, df_op);
         }
 
-        let mut left_expr = self.parse_sql_expr(left)?;
-        let mut right_expr = self.parse_sql_expr(right)?;
         if matches!(
             df_op,
             Operator::Eq
@@ -523,15 +573,28 @@ impl Planner {
                 | Operator::Gt
                 | Operator::GtEq
         ) {
-            if let Some(decimal) = self.decimal_operand(right, &left_expr) {
-                right_expr = decimal;
-            } else if let Some(decimal) = self.decimal_operand(left, &right_expr) {
-                left_expr = decimal;
-            }
+            return self.comparison(left, df_op, right);
+        }
+        Ok(Expr::BinaryExpr(BinaryExpr::new(
+            Box::new(self.parse_sql_expr(left)?),
+            df_op,
+            Box::new(self.parse_sql_expr(right)?),
+        )))
+    }
+
+    /// A comparison of `left` and `right`, keeping a fractional number compared
+    /// with a decimal column as an exact decimal literal.
+    fn comparison(&self, left: &SQLExpr, op: Operator, right: &SQLExpr) -> Result<Expr> {
+        let mut left_expr = self.parse_sql_expr(left)?;
+        let mut right_expr = self.parse_sql_expr(right)?;
+        if let Some(decimal) = self.decimal_operand(right, &left_expr)? {
+            right_expr = decimal;
+        } else if let Some(decimal) = self.decimal_operand(left, &right_expr)? {
+            left_expr = decimal;
         }
         Ok(Expr::BinaryExpr(BinaryExpr::new(
             Box::new(left_expr),
-            df_op,
+            op,
             Box::new(right_expr),
         )))
     }
@@ -558,11 +621,33 @@ impl Planner {
         }
     }
 
+    /// Whether DataFusion compares `expr`, such as `price * 2` on a decimal
+    /// column, with `literal` as decimals. Only the coerced expression tells: a
+    /// `CASE` whose first branch is a decimal can still compute a float, and
+    /// the widest decimals share no decimal type with every literal.
+    fn compares_as_decimal(&self, expr: &Expr, literal: &ScalarValue) -> bool {
+        let coerced_type = || {
+            let schema = Arc::new(DFSchema::try_from(self.schema.as_ref().clone())?);
+            let context = SimplifyContext::builder()
+                .with_schema(schema.clone())
+                .build();
+            ExprSimplifier::new(context)
+                .coerce(expr.clone(), &schema)?
+                .get_type(&schema)
+        };
+        coerced_type().is_ok_and(|data_type: ArrowDataType| {
+            data_type.is_decimal()
+                && comparison_coercion(&data_type, &literal.data_type())
+                    .is_some_and(|common| common.is_decimal())
+        })
+    }
+
     /// `operand` as an exact decimal literal when it is a fractional number
-    /// such as `0.05` and `column` is a decimal column. Parsed as a float, its
-    /// digits would no longer be known, so a comparison with the column could
-    /// neither be exact nor use an index on it.
-    fn decimal_operand(&self, operand: &SQLExpr, column: &Expr) -> Option<Expr> {
+    /// such as `0.05` and `column` is a decimal column, or an expression that
+    /// computes a decimal. Parsed as a float, its digits would no longer be
+    /// known, so a comparison with the column could neither be exact nor use an
+    /// index on it.
+    fn decimal_operand(&self, operand: &SQLExpr, column: &Expr) -> Result<Option<Expr>> {
         let (number, negative) = match operand {
             SQLExpr::Value(ValueWithSpan {
                 value: Value::Number(number, _),
@@ -576,10 +661,10 @@ impl Planner {
                     value: Value::Number(number, _),
                     ..
                 }) => (number, true),
-                _ => return None,
+                _ => return Ok(None),
             },
             SQLExpr::Nested(inner) => return self.decimal_operand(inner, column),
-            _ => return None,
+            _ => return Ok(None),
         };
         // Integers keep the integer literal the planner builds for them, which
         // the lowering compares exactly. A negative literal past `i64` is
@@ -587,15 +672,29 @@ impl Planner {
         let is_integer =
             number.parse::<i64>().is_ok() || (!negative && number.parse::<u64>().is_ok());
         if is_integer {
-            return None;
+            return Ok(None);
         }
-        if !matches!(
-            self.column_type(column)?,
-            ArrowDataType::Decimal128(..) | ArrowDataType::Decimal256(..)
-        ) {
-            return None;
+        let Some(column_type) = self.column_type(column) else {
+            // DataFusion coerces this comparison, without the lowering that lets
+            // a column be compared with a number of any size. Numbers it may not
+            // convert to a common decimal type stay floats.
+            let decimal = parse_decimal(number, negative)
+                .filter(|decimal| matches!(decimal, ScalarValue::Decimal128(_, _, 0..)))
+                .filter(|decimal| self.compares_as_decimal(column, decimal));
+            return Ok(decimal.map(|decimal| Expr::Literal(decimal, None)));
+        };
+        if !column_type.is_decimal() {
+            return Ok(None);
         }
-        Some(Expr::Literal(parse_decimal(number, negative)?, None))
+        // Parsed as a float, such a number would round, and the lowering would
+        // compare the rounded value as if it were exact.
+        let decimal = parse_decimal(number, negative).ok_or_else(|| {
+            let sign = if negative { "-" } else { "" };
+            Error::invalid_input(format!(
+                "Cannot compare a decimal column with {sign}{number}: its digits as written do not fit a 256-bit decimal"
+            ))
+        })?;
+        Ok(Some(Expr::Literal(decimal, None)))
     }
 
     fn unary_expr(&self, op: &UnaryOperator, expr: &SQLExpr) -> Result<Expr> {
@@ -709,10 +808,40 @@ impl Planner {
         }
     }
 
+    /// The schema DataFusion plans `expr` against when relations are enabled,
+    /// so that it reads columns as [`Self::column`] does: every field once
+    /// under each relation a compound identifier in `expr` starts with, so
+    /// `relation.column` is that relation's column, and once under DataFusion's
+    /// unnamed table, which makes an unqualified name an unqualified column.
+    fn relation_qualified_schema(&self, expr: &SQLExpr) -> Result<DFSchema> {
+        let mut relations = BTreeSet::new();
+        let _ = visit_expressions(expr, |expr| {
+            if let SQLExpr::CompoundIdentifier(idents) = expr
+                && let [relation, _, ..] = idents.as_slice()
+            {
+                relations.insert(relation.value.clone());
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        let qualified_fields = std::iter::once(UNNAMED_TABLE.to_string())
+            .chain(relations)
+            .flat_map(|relation| {
+                self.schema
+                    .fields()
+                    .iter()
+                    .map(move |field| (Some(TableReference::bare(relation.clone())), field.clone()))
+            })
+            .collect();
+        Ok(DFSchema::new_with_metadata(
+            qualified_fields,
+            self.schema.metadata().clone(),
+        )?)
+    }
+
     fn parse_function(&self, function: SQLExpr) -> Result<Expr> {
         if let SQLExpr::Function(function) = &function
             && let Some(ObjectNamePart::Identifier(name)) = &function.name.0.first()
-            && &name.value == "is_valid"
+            && name.value == IS_VALID_FUNCTION
         {
             return self.legacy_parse_function(function);
         }
@@ -730,10 +859,34 @@ impl Planner {
         );
 
         let mut planner_context = PlannerContext::default();
-        let schema = DFSchema::try_from(self.schema.as_ref().clone())?;
-        sql_to_rel
+        let schema = if self.enable_relations {
+            self.relation_qualified_schema(&function)?
+        } else {
+            DFSchema::try_from(self.schema.as_ref().clone())?
+        };
+        let expr = sql_to_rel
             .sql_to_expr(function, &schema, &mut planner_context)
-            .map_err(|e| Error::invalid_input(format!("Error parsing function: {e}")))
+            .map_err(|e| Error::invalid_input(format!("Error parsing function: {e}")))?;
+        // DataFusion keeps the operand of a simple CASE in an argument, which
+        // resolution lowers to one equality per WHEN, so reject a volatile
+        // operand as `parse_sql_expr` does.
+        let mut volatile_operand = None;
+        expr.apply(|e| {
+            if let Expr::Case(Case {
+                expr: Some(operand),
+                ..
+            }) = e
+                && operand.is_volatile()
+            {
+                volatile_operand = Some(operand.clone());
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        match volatile_operand {
+            Some(operand) => Err(volatile_case_operand(operand)),
+            None => Ok(expr),
+        }
     }
 
     fn parse_type(&self, data_type: &SQLDataType) -> Result<ArrowDataType> {
@@ -812,7 +965,7 @@ impl Planner {
             }
             SQLDataType::Decimal(number_info) => match number_info {
                 ExactNumberInfo::PrecisionAndScale(precision, scale) => {
-                    Ok(ArrowDataType::Decimal128(*precision as u8, *scale as i8))
+                    decimal_type(*precision, *scale)
                 }
                 _ => Err(Error::invalid_input(format!(
                     "Must provide precision and scale for decimal: {:?}",
@@ -904,25 +1057,36 @@ impl Planner {
                     }
                 }
 
-                let field = if !values.is_empty() {
-                    let data_type = values[0].data_type();
-
-                    for value in &mut values {
-                        if value.data_type() != data_type {
-                            *value = safe_coerce_scalar(value, &data_type).ok_or_else(|| Error::invalid_input(format!("Array expressions must have a consistent datatype. Expected: {}, got: {}", data_type, value.data_type())))?;
-                        }
-                    }
-                    Field::new("item", data_type, true)
-                } else {
-                    Field::new("item", ArrowDataType::Null, true)
-                };
-
+                let data_type = array_literal_element_type(&values);
                 let values = values
                     .into_iter()
-                    .map(|v| v.to_array().map_err(Error::from))
+                    .map(|value| {
+                        if value.data_type() == data_type {
+                            Ok(value)
+                        } else if value.is_null() {
+                            ScalarValue::try_from(&data_type).map_err(Error::from)
+                        } else {
+                            safe_coerce_scalar(&value, &data_type).ok_or_else(|| {
+                                Error::invalid_input(format!(
+                                    "Array expressions must have a consistent datatype. Expected: {}, got: {}",
+                                    data_type,
+                                    value.data_type()
+                                ))
+                            })
+                        }
+                    })
                     .collect::<Result<Vec<_>>>()?;
-                let array_refs = values.iter().map(|v| v.as_ref()).collect::<Vec<_>>();
-                let values = concat(&array_refs)?;
+                let values = if values.is_empty() {
+                    arrow_array::new_empty_array(&data_type)
+                } else {
+                    let values = values
+                        .iter()
+                        .map(|v| v.to_array().map_err(Error::from))
+                        .collect::<Result<Vec<_>>>()?;
+                    let array_refs = values.iter().map(|v| v.as_ref()).collect::<Vec<_>>();
+                    concat(&array_refs)?
+                };
+                let field = Field::new("item", data_type, true);
                 let values = ListArray::try_new(
                     field.into(),
                     OffsetBuffer::from_lengths([values.len()]),
@@ -960,16 +1124,12 @@ impl Planner {
             SQLExpr::IsNotTrue(expr) => Ok(Expr::IsNotTrue(Box::new(self.parse_sql_expr(expr)?))),
             SQLExpr::IsNull(expr) => Ok(Expr::IsNull(Box::new(self.parse_sql_expr(expr)?))),
             SQLExpr::IsNotNull(expr) => Ok(Expr::IsNotNull(Box::new(self.parse_sql_expr(expr)?))),
-            SQLExpr::IsDistinctFrom(left, right) => Ok(Expr::BinaryExpr(BinaryExpr::new(
-                Box::new(self.parse_sql_expr(left)?),
-                Operator::IsDistinctFrom,
-                Box::new(self.parse_sql_expr(right)?),
-            ))),
-            SQLExpr::IsNotDistinctFrom(left, right) => Ok(Expr::BinaryExpr(BinaryExpr::new(
-                Box::new(self.parse_sql_expr(left)?),
-                Operator::IsNotDistinctFrom,
-                Box::new(self.parse_sql_expr(right)?),
-            ))),
+            SQLExpr::IsDistinctFrom(left, right) => {
+                self.comparison(left, Operator::IsDistinctFrom, right)
+            }
+            SQLExpr::IsNotDistinctFrom(left, right) => {
+                self.comparison(left, Operator::IsNotDistinctFrom, right)
+            }
             SQLExpr::InList {
                 expr,
                 list,
@@ -978,7 +1138,7 @@ impl Planner {
                 let value_expr = self.parse_sql_expr(expr)?;
                 let list_exprs = list
                     .iter()
-                    .map(|e| match self.decimal_operand(e, &value_expr) {
+                    .map(|e| match self.decimal_operand(e, &value_expr)? {
                         Some(decimal) => Ok(decimal),
                         None => self.parse_sql_expr(e),
                     })
@@ -1037,6 +1197,40 @@ impl Planner {
                     "CEIL with datetime or scale is not supported",
                 )),
             },
+            SQLExpr::Case {
+                operand,
+                conditions,
+                else_result,
+                ..
+            } => {
+                if let Some(operand) = operand
+                    && self.parse_sql_expr(operand)?.is_volatile()
+                {
+                    return Err(volatile_case_operand(operand));
+                }
+                let when_then_expr = conditions
+                    .iter()
+                    .map(|CaseWhen { condition, result }| {
+                        // A simple CASE is lowered to `operand = value` so each
+                        // comparison gets the same literal narrowing, exact
+                        // decimals and signed-zero handling as a plain filter,
+                        // which the operand form of `Expr::Case` would skip.
+                        let when = match operand {
+                            Some(operand) => {
+                                self.binary_expr(operand, &BinaryOperator::Eq, condition)?
+                            }
+                            None => self.parse_sql_expr(condition)?,
+                        };
+                        Ok((Box::new(when), Box::new(self.parse_sql_expr(result)?)))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let else_expr = else_result
+                    .as_deref()
+                    .map(|expr| self.parse_sql_expr(expr))
+                    .transpose()?
+                    .map(Box::new);
+                Ok(Expr::Case(Case::new(None, when_then_expr, else_expr)))
+            }
             SQLExpr::Function(_) => self.parse_function(expr.clone()),
             SQLExpr::ILike {
                 negated,
@@ -1118,14 +1312,33 @@ impl Planner {
                             let key = Box::new(self.parse_sql_expr(index)?);
                             GetFieldAccess::ListIndex { key }
                         }
-                        AccessExpr::Subscript(Subscript::Slice { .. }) => {
-                            return Err(Error::invalid_input("Slice subscript is not supported"));
-                        }
+                        AccessExpr::Subscript(Subscript::Slice {
+                            lower_bound,
+                            upper_bound,
+                            stride,
+                        }) => GetFieldAccess::ListRange {
+                            // Match DataFusion SQL: both bounds are required and
+                            // the array_slice kernel owns index/stride semantics.
+                            start: Box::new(self.parse_sql_expr(
+                                lower_bound.as_ref().ok_or_else(|| {
+                                    Error::invalid_input("Slice subscript requires a lower bound")
+                                })?,
+                            )?),
+                            stop: Box::new(self.parse_sql_expr(
+                                upper_bound.as_ref().ok_or_else(|| {
+                                    Error::invalid_input("Slice subscript requires an upper bound")
+                                })?,
+                            )?),
+                            stride: Box::new(match stride {
+                                Some(stride) => self.parse_sql_expr(stride)?,
+                                None => Expr::Literal(ScalarValue::Int64(Some(1)), None),
+                            }),
+                        },
                         _ => {
                             // Handle other cases like JSON access
                             // Note: JSON access is not supported in lance
                             return Err(Error::invalid_input(
-                                "Only dot notation or index access is supported for field access",
+                                "Only dot notation, index access, or array slicing is supported for field access",
                             ));
                         }
                     };
@@ -1144,11 +1357,11 @@ impl Planner {
             } => {
                 // Parse the main expression and bounds
                 let expr = self.parse_sql_expr(expr)?;
-                let low = match self.decimal_operand(low, &expr) {
+                let low = match self.decimal_operand(low, &expr)? {
                     Some(decimal) => decimal,
                     None => self.parse_sql_expr(low)?,
                 };
-                let high = match self.decimal_operand(high, &expr) {
+                let high = match self.decimal_operand(high, &expr)? {
                     Some(decimal) => decimal,
                     None => self.parse_sql_expr(high)?,
                 };
@@ -1172,7 +1385,7 @@ impl Planner {
     /// Note: the returned expression must be passed through `optimize_expr()`
     /// before being passed to `create_physical_expr()`.
     pub fn parse_filter(&self, filter: &str) -> Result<Expr> {
-        let schema = Schema::try_from(self.schema.as_ref())?;
+        let schema = Schema::try_from_arrow_without_primary_key_validation(self.schema.as_ref())?;
         self.parse_filter_with_schema(filter, &schema)
     }
 
@@ -1180,7 +1393,7 @@ impl Planner {
     /// instead of converting the planner's Arrow schema on every call.
     ///
     /// `schema` must describe the same fields as the planner's Arrow schema.
-    pub fn parse_filter_with_schema(&self, filter: &str, schema: &Schema) -> Result<Expr> {
+    pub fn parse_filter_with_schema(&self, filter: &str, schema: &dyn ColumnTypes) -> Result<Expr> {
         // Allow sqlparser to parse filter as part of ONE SQL statement.
         let mut ast_expr = parse_sql_filter(filter)?;
         self.rewrite_filter_lambdas(&mut ast_expr)?;
@@ -1192,12 +1405,15 @@ impl Planner {
         Ok(coerce_filter_type_to_boolean(resolved))
     }
 
-    /// Rewrite each `array_any_match(list, x -> predicate)` in a parsed filter
-    /// to `any_element(list, 'predicate')`, and reject any other lambda.
+    /// Rewrite supported list predicate lambdas in a filter to scalar calls.
     pub(crate) fn rewrite_filter_lambdas(&self, filter: &mut SQLExpr) -> Result<()> {
         crate::udf::rewrite_element_lambdas(filter, |list| {
             let expr = self.parse_sql_expr(list)?;
-            let schema = DFSchema::try_from(self.schema.as_ref().clone())?;
+            let schema = if self.enable_relations {
+                self.relation_qualified_schema(list)?
+            } else {
+                DFSchema::try_from(self.schema.as_ref().clone())?
+            };
             Ok(expr.get_type(&schema)?)
         })
     }
@@ -1214,22 +1430,25 @@ impl Planner {
     /// Note: the returned expression must be passed through `optimize_filter()`
     /// before being passed to `create_physical_expr()`.
     pub fn parse_expr(&self, expr: &str) -> Result<Expr> {
-        // First check if it's a simple column reference (no operators, functions, etc.)
-        // resolve_column_name tries exact match first, then falls back to case-insensitive.
-        // This also covers literal column names containing dots, which must win over a
-        // nested path interpretation.
-        let resolved_name = self.resolve_column_name(expr);
-        if self.schema.field_with_name(&resolved_name).is_ok() {
-            return Ok(Expr::Column(Column::from_name(resolved_name)));
+        // Literal names win. Skip quoted spellings if none can match.
+        if !expr.starts_with('`')
+            || *self.has_backtick_prefix.get_or_init(|| {
+                self.schema
+                    .fields()
+                    .iter()
+                    .any(|f| f.name().starts_with('`'))
+            })
+        {
+            let resolved_name = self.resolve_column_name(expr);
+            if self.schema.fields().find(&resolved_name).is_some() {
+                return Ok(Expr::Column(Column::from_name(resolved_name)));
+            }
         }
 
-        // A single backtick-quoted name is looked up exactly, as the SQL parser
-        // would. Multi-segment paths are left to the SQL parser: unquoted
-        // segments may carry SQL syntax (e.g. `parent.child + 1`) that
-        // `parse_field_path` does not reject.
+        // Match quoted names exactly. Leave paths like `parent.child + 1` to SQL.
         if let Ok(path) = parse_field_path(expr)
             && let [name] = path.as_slice()
-            && self.schema.field_with_name(name).is_ok()
+            && self.schema.fields().find(name).is_some()
         {
             return Ok(Expr::Column(Column::from_name(name)));
         }
@@ -1237,7 +1456,7 @@ impl Planner {
         // Parse as SQL expression
         let ast_expr = parse_sql_expr(expr)?;
         let expr = self.parse_sql_expr(&ast_expr)?;
-        let schema = Schema::try_from(self.schema.as_ref())?;
+        let schema = Schema::try_from_arrow_without_primary_key_validation(self.schema.as_ref())?;
         let resolved = resolve_expr(&expr, &schema)?;
         Ok(resolved)
     }
@@ -1325,8 +1544,7 @@ impl Planner {
             .with_schema(df_schema.clone())
             .with_query_execution_start_time(Some(Utc::now()))
             .build();
-        let simplifier =
-            datafusion::optimizer::simplify_expressions::ExprSimplifier::new(simplify_context);
+        let simplifier = ExprSimplifier::new(simplify_context);
 
         // Coerce before simplify to match DataFusion's analyzer-before-optimizer pipeline.
         let expr = simplifier.coerce(expr, &df_schema)?;
@@ -1335,6 +1553,15 @@ impl Planner {
         // `Float64` literal, and before the float comparison rewrite, which would
         // otherwise turn a comparison on the cast into ranges on the cast.
         let expr = unwrap_widening_casts(expr, &df_schema)?;
+
+        // Also after coercion, which casts a timestamp column compared with an
+        // operand in a finer unit to that unit, and before `simplify`, which would
+        // move the cast back onto the operand by truncating it to the column's unit.
+        let expr = unwrap_timestamp_widening_casts(
+            expr,
+            &|operand| simplifier.simplify(operand),
+            &df_schema,
+        )?;
 
         // Fold each comparison's own operands and rewrite it before anything above
         // it folds. `simplify` folds an operand and everything above it in one
@@ -1349,6 +1576,11 @@ impl Planner {
         // Group compatible memberships before DataFusion shortens small IN lists
         // to equality/OR expressions and loses their set structure.
         let expr = simplify_membership_regions(expr, &|group| simplifier.simplify(group))?;
+        // DataFusion's rules for memberships left side by side lose NULLs and
+        // compare list items that are columns by name.
+        let expr = preserve_membership_semantics(expr, &df_schema, &|operand| {
+            simplifier.simplify(operand)
+        })?;
         let expr = simplifier.simplify(expr)?;
 
         // Again after simplify, which is what expands `BETWEEN` into two
@@ -1394,6 +1626,32 @@ impl Planner {
     }
 }
 
+/// The decimal type `DECIMAL(precision, scale)` names: `Decimal128` up to 38
+/// digits and `Decimal256` up to 76, as DataFusion's SQL planner chooses. Any
+/// other precision, or a scale greater than the precision, has no Arrow
+/// decimal type. A negative scale, such as in `DECIMAL(5, -6)`, is valid.
+fn decimal_type(precision: u64, scale: i64) -> Result<ArrowDataType> {
+    let invalid = || {
+        Error::invalid_input(format!(
+            "Decimal precision must be between 1 and {DECIMAL256_MAX_PRECISION} and the scale \
+             must not be greater than the precision, got DECIMAL({precision}, {scale})"
+        ))
+    };
+    let precision = u8::try_from(precision)
+        .ok()
+        .filter(|precision| (1..=DECIMAL256_MAX_PRECISION).contains(precision))
+        .ok_or_else(invalid)?;
+    let scale = i8::try_from(scale)
+        .ok()
+        .filter(|scale| i16::from(*scale) <= i16::from(precision))
+        .ok_or_else(invalid)?;
+    Ok(if precision <= DECIMAL128_MAX_PRECISION {
+        ArrowDataType::Decimal128(precision, scale)
+    } else {
+        ArrowDataType::Decimal256(precision, scale)
+    })
+}
+
 /// Gives a zoneless timestamp type the UTC zone when `value` has an explicit UTC offset,
 /// such as `2024-01-01T12:00:00Z`. Casting the string to the zoneless type keeps only its
 /// UTC wall time, which a column with a time zone then reads as local time in its own
@@ -1419,11 +1677,11 @@ mod tests {
 
     use super::*;
 
-    use arrow::datatypes::Float64Type;
+    use arrow::datatypes::{Float64Type, Int64Type};
     use arrow_array::{
-        ArrayRef, BooleanArray, Float32Array, Int32Array, Int64Array, RecordBatch, StringArray,
-        StructArray, Time32SecondArray, TimestampMicrosecondArray, TimestampMillisecondArray,
-        TimestampNanosecondArray, TimestampSecondArray, UInt64Array,
+        Array, ArrayRef, BooleanArray, Decimal128Array, Float32Array, Int32Array, Int64Array,
+        RecordBatch, StringArray, StructArray, Time32SecondArray, TimestampMicrosecondArray,
+        TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt64Array,
     };
     use arrow_schema::{DataType, Fields, Schema};
     use datafusion::{
@@ -1431,6 +1689,7 @@ mod tests {
         prelude::{array_element, get_field},
     };
     use datafusion_functions::core::expr_ext::FieldAccessor;
+    use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY;
     use rstest::rstest;
 
     /// Literal spellings the planner has no mapping for, such as placeholders
@@ -1485,6 +1744,48 @@ mod tests {
             );
         }
         optimized
+    }
+
+    #[rstest]
+    #[case::disjoint_in("i IN (1,2) AND i IN (3,4)")]
+    #[case::disjoint_not_in("i NOT IN (1,2) OR i NOT IN (3,4)")]
+    #[case::excluded("i IN (1,2) AND i NOT IN (2,1,3)")]
+    #[case::excluded_reversed("i NOT IN (2,1,3) AND i IN (1,2)")]
+    #[case::overlapping("i IN (1,2,3) AND i IN (2,3,4)")]
+    #[case::three_lists("i IN (1,2) AND i IN (2,3) AND i IN (3,4)")]
+    #[case::constant_between("i IN (1,2) AND TRUE AND i IN (3,4)")]
+    #[case::constant_comparison("i IN (1,2) AND (1 = 1 AND i IN (3,4))")]
+    #[case::negated_region("NOT (i NOT IN (1,2) OR i IN (1,2,3))")]
+    #[case::string("s NOT IN ('a','b') OR s NOT IN ('c','d')")]
+    #[case::float("f NOT IN (1.0,2.0) OR f NOT IN (3.0,4.0)")]
+    #[case::computed("i + 1 IN (1,2) AND i + 1 IN (3,4)")]
+    #[case::null_item("s IN ('a',NULL) AND s IN ('a','b','c')")]
+    #[case::null_item_negated("s NOT IN ('a',NULL) OR s NOT IN ('a','b','c')")]
+    #[case::column_items("i IN (j,100) AND i IN (k,200)")]
+    #[case::column_items_excluded("i IN (j,100) AND i NOT IN (k,200)")]
+    #[case::column_items_negated("i NOT IN (j,100) OR i NOT IN (k,200)")]
+    fn test_adjacent_memberships_preserve_values(#[case] filter: &str) {
+        let batch = arrow_array::record_batch!(
+            ("i", Int64, [Some(1), Some(2), Some(3), Some(9), None]),
+            ("j", Int64, [Some(1), Some(7), Some(3), None, Some(1)]),
+            ("k", Int64, [Some(1), Some(2), Some(8), Some(9), None]),
+            (
+                "s",
+                Utf8,
+                [Some("a"), Some("c"), Some("z"), Some("b"), None]
+            ),
+            (
+                "f",
+                Float64,
+                [Some(1.0), Some(3.0), Some(9.0), Some(2.0), None]
+            )
+        )
+        .unwrap();
+        let planner = Planner::new(batch.schema());
+        let expr = planner.parse_filter(filter).unwrap();
+        for original in [expr.clone(), !expr.clone(), expr.is_null()] {
+            assert_optimization_preserves_values(&planner, &batch, original);
+        }
     }
 
     #[rstest]
@@ -2248,6 +2549,33 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::nullable_key(true, false)]
+    #[case::nullable_ancestor(false, true)]
+    fn test_plan_expression_with_nullable_primary_key(
+        #[case] is_key_nullable: bool,
+        #[case] is_ancestor_nullable: bool,
+    ) {
+        let key = Field::new("id", DataType::Utf8, is_key_nullable).with_metadata(
+            std::collections::HashMap::from([(
+                LANCE_UNENFORCED_PRIMARY_KEY.to_string(),
+                "true".to_string(),
+            )]),
+        );
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "info",
+            DataType::Struct(Fields::from(vec![key])),
+            is_ancestor_nullable,
+        )]));
+        let planner = Planner::new(schema);
+        let key_expr = get_field(col("info"), "id");
+        assert_eq!(planner.parse_expr("info.id").unwrap(), key_expr);
+        assert_eq!(
+            planner.parse_filter("info.id = 'a'").unwrap(),
+            key_expr.eq(lit("a"))
+        );
+    }
+
     #[test]
     fn test_parse_filter_with_schema_matches_parse_filter() {
         let schema = Arc::new(Schema::new(vec![
@@ -2352,23 +2680,424 @@ mod tests {
         }
     }
 
-    #[rstest::rstest]
-    #[case("CASE WHEN value > 1 THEN TRUE ELSE FALSE END")]
-    #[case("CASE value WHEN 1 THEN TRUE ELSE FALSE END")]
-    fn test_case_filters_remain_unsupported(#[case] filter: &str) {
+    #[rstest]
+    #[case::searched_float32_literal(
+        "CASE WHEN value = 1.2 THEN 1 ELSE 0 END = 1",
+        vec![Some(true), Some(false), Some(false), Some(false)]
+    )]
+    #[case::simple_float32_literal(
+        "CASE value WHEN 1.2 THEN 1 ELSE 0 END = 1",
+        vec![Some(true), Some(false), Some(false), Some(false)]
+    )]
+    #[case::literal_operand(
+        "CASE 1.2 WHEN value THEN TRUE ELSE FALSE END",
+        vec![Some(true), Some(false), Some(false), Some(false)]
+    )]
+    #[case::under_is_true(
+        "(CASE WHEN value = 1.2 THEN TRUE ELSE FALSE END) IS TRUE",
+        vec![Some(true), Some(false), Some(false), Some(false)]
+    )]
+    #[case::not_predicate(
+        "CASE WHEN NOT (value != 1.2) THEN TRUE ELSE FALSE END",
+        vec![Some(true), Some(false), Some(false), Some(false)]
+    )]
+    #[case::simple_signed_zero(
+        "CASE value WHEN 0.0 THEN 'z' ELSE 'n' END = 'z'",
+        vec![Some(false), Some(true), Some(true), Some(false)]
+    )]
+    #[case::searched_signed_zero(
+        "CASE WHEN value = 0.0 THEN 'z' ELSE 'n' END = 'z'",
+        vec![Some(false), Some(true), Some(true), Some(false)]
+    )]
+    #[case::zero_operand(
+        "CASE 0.0 WHEN value THEN TRUE ELSE FALSE END",
+        vec![Some(false), Some(true), Some(true), Some(false)]
+    )]
+    #[case::negative_zero_value(
+        "CASE value WHEN -0.0 THEN TRUE ELSE FALSE END",
+        vec![Some(false), Some(true), Some(true), Some(false)]
+    )]
+    #[case::first_matching_zero(
+        "CASE value WHEN 0.0 THEN 'first' WHEN -0.0 THEN 'second' ELSE 'n' END = 'first'",
+        vec![Some(false), Some(true), Some(true), Some(false)]
+    )]
+    #[case::nested(
+        "CASE WHEN value = 1.2 THEN CASE value WHEN 0.0 THEN 'zero' ELSE 'pos' END ELSE 'n' END = 'pos'",
+        vec![Some(true), Some(false), Some(false), Some(false)]
+    )]
+    #[case::no_else(
+        "CASE WHEN value = 1.2 THEN TRUE END",
+        vec![Some(true), None, None, None]
+    )]
+    #[case::no_else_is_null(
+        "CASE WHEN value = 1.2 THEN 1 END IS NULL",
+        vec![Some(false), Some(true), Some(true), Some(true)]
+    )]
+    #[case::null_operand_row(
+        "CASE value WHEN 1.2 THEN 'a' ELSE 'other' END = 'other'",
+        vec![Some(false), Some(true), Some(true), Some(true)]
+    )]
+    #[case::when_null(
+        "CASE value WHEN NULL THEN TRUE ELSE FALSE END",
+        vec![Some(false), Some(false), Some(false), Some(false)]
+    )]
+    #[case::null_operand(
+        "CASE NULL WHEN NULL THEN TRUE ELSE FALSE END",
+        vec![Some(false), Some(false), Some(false), Some(false)]
+    )]
+    #[case::string_result(
+        "CASE WHEN i > 1 THEN 'high' ELSE 'low' END = 'high'",
+        vec![Some(false), Some(true), Some(true), Some(false)]
+    )]
+    #[case::boolean_column_result(
+        "CASE WHEN i > 1 THEN b ELSE FALSE END",
+        vec![Some(false), Some(false), None, Some(false)]
+    )]
+    #[case::numeric_result(
+        "CASE WHEN i > 1 THEN i * 10 ELSE 0 END >= 20",
+        vec![Some(false), Some(true), Some(true), Some(false)]
+    )]
+    #[case::compared_to_column(
+        "CASE WHEN s = 'a' THEN 1 ELSE 3 END = i",
+        vec![Some(true), Some(false), Some(true), None]
+    )]
+    #[case::in_list_item(
+        "i IN (CASE WHEN value = 1.2 THEN 1 ELSE 2 END)",
+        vec![Some(true), Some(true), Some(false), None]
+    )]
+    #[case::between_bound(
+        "i BETWEEN CASE WHEN value = 1.2 THEN 1 ELSE 2 END AND 3",
+        vec![Some(true), Some(true), Some(true), None]
+    )]
+    #[case::under_cast(
+        "i = CAST(CASE WHEN value = 1.2 THEN 1 ELSE 2 END AS INT)",
+        vec![Some(true), Some(true), Some(false), None]
+    )]
+    #[case::under_cast_swapped(
+        "CAST(CASE WHEN value = 1.2 THEN 1 ELSE 2 END AS INT) = i",
+        vec![Some(true), Some(true), Some(false), None]
+    )]
+    #[case::simple_strings(
+        "CASE s WHEN 'a' THEN 1 WHEN 'b' THEN 2 ELSE 0 END = 2",
+        vec![Some(false), Some(true), Some(false), Some(false)]
+    )]
+    #[case::under_and(
+        "CASE WHEN i > 1 THEN 'high' ELSE 'low' END = 'high' AND s != 'c'",
+        vec![Some(false), Some(true), Some(false), Some(false)]
+    )]
+    fn test_case_filters(#[case] filter: &str, #[case] expected: Vec<Option<bool>>) {
+        let batch = arrow_array::record_batch!(
+            ("value", Float32, [Some(1.2), Some(-0.0), Some(0.0), None]),
+            ("i", Int32, [Some(1), Some(2), Some(3), None]),
+            ("s", Utf8, [Some("a"), Some("b"), Some("c"), None]),
+            ("b", Boolean, [Some(true), Some(false), None, Some(true)])
+        )
+        .unwrap();
+        let planner = Planner::new(batch.schema());
+        let expr = planner
+            .optimize_expr(planner.parse_filter(filter).unwrap())
+            .unwrap();
+        // A cast on the column would mean the WHEN literals were not narrowed,
+        // and the comparison could no longer use an index on `value`.
+        assert!(!expr.to_string().contains("CAST(value"), "{expr}");
+        let result = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        assert_eq!(result.as_ref(), &BooleanArray::from(expected), "{filter}");
+    }
+
+    #[test]
+    fn test_case_result_type_mismatch() {
         let planner = Planner::new(Arc::new(Schema::new(vec![Field::new(
             "value",
-            DataType::Int32,
+            DataType::Float32,
             true,
         )])));
-        let error = planner.parse_filter(filter).unwrap_err();
-        assert!(matches!(error, Error::InvalidInput { .. }));
-        assert!(error.to_string().contains("not supported SQL"));
+        let expr = planner
+            .parse_filter("CASE WHEN value > 1 THEN TRUE ELSE 1 END")
+            .unwrap();
+        let error = planner.optimize_expr(expr).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(
+            error
+                .to_string()
+                .contains("Failed to coerce then (Boolean) and else (Int64)"),
+            "{error}"
+        );
+    }
+
+    #[rstest]
+    #[case::then("CASE WHEN flag THEN value = 1.2 ELSE FALSE END", vec![true, false, false])]
+    #[case::else_branch("CASE WHEN flag THEN FALSE ELSE value = 1.2 END", vec![false, true, true])]
+    #[case::simple_then(
+        "CASE flag WHEN TRUE THEN value = 1.2 ELSE FALSE END",
+        vec![true, false, false]
+    )]
+    #[case::nested(
+        "CASE WHEN flag THEN CASE WHEN value > 1 THEN value = 1.2 ELSE FALSE END ELSE FALSE END",
+        vec![true, false, false]
+    )]
+    #[case::and_not(
+        "CASE WHEN flag THEN FALSE ELSE value = 1.2 AND NOT (value != 1.2) END",
+        vec![false, true, true]
+    )]
+    #[case::in_list(
+        "CASE WHEN flag THEN value IN (1.2) ELSE FALSE END",
+        vec![true, false, false]
+    )]
+    #[case::simple_when_value(
+        "CASE TRUE WHEN value = 1.2 THEN TRUE ELSE FALSE END",
+        vec![true, true, true]
+    )]
+    #[case::simple_operand(
+        "CASE value = 1.2 WHEN TRUE THEN TRUE ELSE FALSE END",
+        vec![true, true, true]
+    )]
+    #[case::simple_column_operand(
+        "CASE flag WHEN value = 1.2 THEN TRUE ELSE FALSE END",
+        vec![true, false, false]
+    )]
+    #[case::compared_result(
+        "CASE WHEN flag THEN (value = 1.2) = TRUE ELSE FALSE END",
+        vec![true, false, false]
+    )]
+    #[case::distinct_result(
+        "CASE WHEN flag THEN (value = 1.2) IS NOT DISTINCT FROM TRUE ELSE FALSE END",
+        vec![true, false, false]
+    )]
+    #[case::function_result(
+        "CASE WHEN flag THEN coalesce(value = 1.2, FALSE) ELSE FALSE END",
+        vec![true, false, false]
+    )]
+    fn test_case_result_predicates(
+        #[case] sql: &str,
+        #[case] expected: Vec<bool>,
+        #[values(true, false)] is_filter: bool,
+    ) {
+        let batch = arrow_array::record_batch!(
+            ("value", Float32, [Some(1.2), Some(1.2), Some(1.2)]),
+            ("flag", Boolean, [Some(true), Some(false), None])
+        )
+        .unwrap();
+        let planner = Planner::new(batch.schema());
+        let parsed = if is_filter {
+            planner.parse_filter(sql)
+        } else {
+            planner.parse_expr(sql)
+        };
+        let expr = planner.optimize_expr(parsed.unwrap()).unwrap();
+        let result = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        assert_eq!(
+            result.as_ref(),
+            &BooleanArray::from(expected),
+            "{sql}: {expr}"
+        );
+        assert!(!expr.to_string().contains("CAST(value"), "{expr}");
+    }
+
+    /// DataFusion parses function arguments itself, so a comparison there can
+    /// hold a literal Lance would have typed differently, such as a double
+    /// compared with a decimal or a string compared with a date. Narrowing such
+    /// a comparison is best effort: one whose literal does not convert is left
+    /// for DataFusion to coerce. A simple CASE in a function argument is
+    /// lowered to equalities like one at the top level.
+    #[rstest]
+    #[case::decimal_eq("coalesce(d = 0.06, FALSE)", vec![Some(true), Some(false), Some(false), Some(false), Some(false)])]
+    #[case::decimal_gt("coalesce(d > 0.051, FALSE)", vec![Some(true), Some(true), Some(false), Some(true), Some(false)])]
+    #[case::decimal_between_units("coalesce(d = 0.055, FALSE)", vec![Some(false); 5])]
+    #[case::decimal_in("coalesce(d IN (0.06, 0.055), FALSE)", vec![Some(true), Some(false), Some(false), Some(false), Some(false)])]
+    #[case::decimal_nullif("nullif(d = 0.06, FALSE)", vec![Some(true), None, None, None, None])]
+    #[case::int_string("coalesce(i = '2', FALSE)", vec![Some(false), Some(true), Some(false), Some(false), Some(false)])]
+    #[case::large_integer(
+        "coalesce(big = 9007199254740992.0, FALSE)",
+        vec![Some(true), Some(false), Some(false), Some(false), Some(false)]
+    )]
+    #[case::large_integer_case(
+        "coalesce(CASE WHEN big = 9007199254740992.0 THEN TRUE ELSE FALSE END, FALSE)",
+        vec![Some(true), Some(false), Some(false), Some(false), Some(false)]
+    )]
+    #[case::large_integer_cast_sum(
+        "coalesce(big = CAST(9007199254740992 AS DOUBLE) + 0.0, FALSE)",
+        vec![Some(true), Some(false), Some(false), Some(false), Some(false)]
+    )]
+    #[case::large_integer_sum_cast(
+        "coalesce(big = TRY_CAST(9007199254740991 + 1 AS DOUBLE), FALSE)",
+        vec![Some(true), Some(false), Some(false), Some(false), Some(false)]
+    )]
+    #[case::not_distinct_cast(
+        "coalesce(big IS NOT DISTINCT FROM CAST(9007199254740992 AS DOUBLE), FALSE)",
+        vec![Some(true), Some(false), Some(false), Some(false), Some(false)]
+    )]
+    #[case::distinct_sum(
+        "coalesce(9007199254740992.0 + 0.0 IS DISTINCT FROM big, FALSE)",
+        vec![Some(false), Some(true), Some(true), Some(true), Some(true)]
+    )]
+    #[case::explicit_column_cast(
+        "coalesce(CAST(big AS DOUBLE) = 9007199254740992.0, FALSE)",
+        vec![Some(true), Some(true), Some(false), Some(false), Some(false)]
+    )]
+    #[case::date_string("coalesce(dt = '2024-01-02', FALSE)", vec![Some(false), Some(true), Some(false), Some(false), Some(false)])]
+    #[case::date_string_compared("(dt = '2024-01-02') = TRUE", vec![Some(false), Some(true), Some(false), Some(false), Some(false)])]
+    #[case::timestamp_string("coalesce(ts > '2024-01-01T12:00:00Z', FALSE)", vec![Some(false), Some(true), Some(false), Some(true), Some(false)])]
+    #[case::case_in_function(
+        "coalesce(CASE WHEN d = 0.06 THEN TRUE ELSE FALSE END, FALSE)",
+        vec![Some(true), Some(false), Some(false), Some(false), Some(false)]
+    )]
+    #[case::simple_case_float32(
+        "coalesce(CASE f32 WHEN 1.2 THEN TRUE ELSE FALSE END, FALSE)",
+        vec![Some(true), Some(false), Some(false), Some(false), Some(false)]
+    )]
+    #[case::simple_case_signed_zero(
+        "coalesce(CASE f64 WHEN 0.0 THEN TRUE ELSE FALSE END, FALSE)",
+        vec![Some(false), Some(true), Some(true), Some(false), Some(false)]
+    )]
+    #[case::simple_case_arithmetic(
+        "abs(CASE f32 WHEN 1.2 THEN 1 ELSE 0 END) = 1",
+        vec![Some(true), Some(false), Some(false), Some(false), Some(false)]
+    )]
+    #[case::simple_case_decimal(
+        "coalesce(CASE d WHEN 0.06 THEN TRUE ELSE FALSE END, FALSE)",
+        vec![Some(true), Some(false), Some(false), Some(false), Some(false)]
+    )]
+    fn test_comparisons_in_function_arguments(
+        #[case] sql: &str,
+        #[case] expected: Vec<Option<bool>>,
+        #[values(true, false)] is_filter: bool,
+    ) {
+        use arrow_array::{Date32Array, Decimal128Array, Float64Array};
+
+        const DAY: i32 = 19_723; // 2024-01-01
+        const HOUR_US: i64 = 3_600_000_000;
+        let ts0 = DAY as i64 * 24 * HOUR_US;
+        let columns: Vec<(&str, ArrayRef)> = vec![
+            (
+                "big",
+                Arc::new(Int64Array::from(vec![
+                    Some(9007199254740992),
+                    Some(9007199254740993),
+                    Some(9007199254740994),
+                    None,
+                    Some(0),
+                ])),
+            ),
+            (
+                "d",
+                Arc::new(
+                    Decimal128Array::from(vec![Some(6), Some(120), None, Some(500), Some(5)])
+                        .with_precision_and_scale(15, 2)
+                        .unwrap(),
+                ),
+            ),
+            (
+                "i",
+                Arc::new(Int32Array::from(vec![
+                    Some(1),
+                    Some(2),
+                    Some(3),
+                    None,
+                    Some(5),
+                ])),
+            ),
+            ("dt", Arc::new(Date32Array::from_iter_values(DAY..DAY + 5))),
+            (
+                "ts",
+                Arc::new(TimestampMicrosecondArray::from(vec![
+                    Some(ts0),
+                    Some(ts0 + 24 * HOUR_US),
+                    None,
+                    Some(ts0 + 48 * HOUR_US),
+                    Some(ts0 + 6 * HOUR_US),
+                ])),
+            ),
+            (
+                "f32",
+                Arc::new(Float32Array::from(vec![
+                    Some(1.2),
+                    Some(-0.0),
+                    Some(0.0),
+                    None,
+                    Some(5.0),
+                ])),
+            ),
+            (
+                "f64",
+                Arc::new(Float64Array::from(vec![
+                    Some(1.2),
+                    Some(-0.0),
+                    Some(0.0),
+                    None,
+                    Some(5.0),
+                ])),
+            ),
+        ];
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let planner = Planner::new(batch.schema());
+        let parsed = if is_filter {
+            planner.parse_filter(sql)
+        } else {
+            planner.parse_expr(sql)
+        };
+        let expr = planner.optimize_expr(parsed.unwrap()).unwrap();
+        let result = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        assert_eq!(
+            result.as_ref(),
+            &BooleanArray::from(expected),
+            "{sql}: {expr}"
+        );
+        assert!(!expr.to_string().contains("CAST(f32"), "{expr}");
     }
 
     #[rstest::rstest]
     #[case("id + 0.5 > 1.0", vec![Some(false), Some(true), Some(true), None])]
     #[case("id + 300 = 300", vec![Some(true), Some(false), Some(false), None])]
+    #[case(
+        "CASE WHEN id + 0.5 > 1.0 THEN TRUE ELSE FALSE END",
+        vec![Some(false), Some(true), Some(true), Some(false)]
+    )]
+    #[case(
+        "CASE WHEN id + 300 = 300 THEN TRUE ELSE FALSE END",
+        vec![Some(true), Some(false), Some(false), Some(false)]
+    )]
+    #[case(
+        "CASE WHEN id = 1 THEN id + 300 ELSE 0 END = 301",
+        vec![Some(false), Some(true), Some(false), Some(false)]
+    )]
+    #[case(
+        "CASE WHEN id > 0 THEN id + 300 > 301 ELSE FALSE END",
+        vec![Some(false), Some(false), Some(true), Some(false)]
+    )]
+    #[case(
+        "CASE WHEN id > 0 THEN FALSE ELSE NOT (id + 300 > 300) END",
+        vec![Some(true), Some(false), Some(false), None]
+    )]
+    #[case(
+        "CASE WHEN id > 0 THEN (id + 300 > 301) = TRUE ELSE FALSE END",
+        vec![Some(false), Some(false), Some(true), Some(false)]
+    )]
+    #[case(
+        "CASE TRUE WHEN id + 300 > 301 THEN TRUE ELSE FALSE END",
+        vec![Some(false), Some(false), Some(true), Some(false)]
+    )]
+    #[case(
+        "coalesce(id + 300 > 301, FALSE)",
+        vec![Some(false), Some(false), Some(true), Some(false)]
+    )]
     fn test_arithmetic_filter_preserves_numeric_promotion(
         #[case] filter: &str,
         #[case] expected: Vec<Option<bool>>,
@@ -2393,6 +3122,11 @@ mod tests {
     #[case("floor(value TO DAY)", "FLOOR with datetime or scale is not supported")]
     #[case("ceil(value, 2)", "CEIL with datetime or scale is not supported")]
     #[case("substring(text)", "SUBSTRING requires a FROM or FOR clause")]
+    #[case("CASE random() WHEN 0.5 THEN TRUE ELSE FALSE END", "is volatile")]
+    #[case(
+        "coalesce(CASE random() WHEN 0.5 THEN TRUE ELSE FALSE END, FALSE)",
+        "is volatile"
+    )]
     fn test_unsupported_scalar_expression_forms(#[case] filter: &str, #[case] message: &str) {
         let planner = Planner::new(Arc::new(Schema::new(vec![
             Field::new("value", DataType::Float32, true),
@@ -2418,6 +3152,33 @@ mod tests {
             predicates.into_array(0).unwrap().as_ref(),
             &BooleanArray::from(vec![false, true])
         );
+
+        // Since a negative literal on an unsigned column folds to a constant
+        // comparison, the second WHEN never matches instead of failing.
+        for (filter, expected) in [
+            (
+                format!("CASE id WHEN {value} THEN 1 ELSE 0 END = 1"),
+                vec![false, true],
+            ),
+            (
+                "CASE id WHEN -1 THEN 1 ELSE 0 END = 1".to_string(),
+                vec![false, false],
+            ),
+        ] {
+            let expr = planner
+                .optimize_expr(planner.parse_filter(&filter).unwrap())
+                .unwrap();
+            let predicates = planner
+                .create_physical_expr(&expr)
+                .unwrap()
+                .evaluate(&batch)
+                .unwrap();
+            assert_eq!(
+                predicates.into_array(0).unwrap().as_ref(),
+                &BooleanArray::from(expected),
+                "{filter}"
+            );
+        }
 
         let expr = planner
             .parse_expr("arrow_cast(NULL, 'Time32(Second)')")
@@ -2497,6 +3258,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_parse_expr_literal_backtick_name_beats_quoted_name() {
+        let batch = arrow_array::record_batch!(("`a`", Int32, [1]), ("a", Int32, [2])).unwrap();
+        let planner = Planner::new(batch.schema());
+        let expected = Expr::Column(Column::from_name("`a`"));
+        assert_eq!(planner.parse_expr("`a`").unwrap(), expected);
+        // Reuse the cached guard.
+        assert_eq!(planner.parse_expr("`a`").unwrap(), expected);
+    }
+
     /// A literal column whose name contains a dot must win over the nested
     /// field interpretation of the same string (see #4825).
     #[test]
@@ -2533,6 +3304,34 @@ mod tests {
         // With relations enabled, the first segment is a relation name.
         let expr = planner.parse_expr("`t`.`id`").unwrap();
         assert_eq!(expr, Expr::Column(Column::new(Some("t"), "id")));
+    }
+
+    /// With relations enabled, a function argument reads a column the way the
+    /// same column outside a function is read, qualified or not.
+    #[rstest]
+    #[case::qualified("target.a")]
+    #[case::other_relation("source.a")]
+    #[case::unqualified("a")]
+    #[case::nested("target.s.x")]
+    fn test_parse_function_args_with_relations(#[case] column: &str) {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new(
+                "s",
+                DataType::Struct(vec![Field::new("x", DataType::Int64, true)].into()),
+                true,
+            ),
+        ]));
+        let planner = Planner::new(schema).with_enable_relations(true);
+        let expected = planner.parse_filter(&format!("{column} > 1")).unwrap();
+        let Expr::BinaryExpr(BinaryExpr { left: expected, .. }) = expected else {
+            panic!("{column} > 1 did not parse as a comparison");
+        };
+        let Expr::ScalarFunction(function) = planner.parse_expr(&format!("abs({column})")).unwrap()
+        else {
+            panic!("abs({column}) did not parse as a function");
+        };
+        assert_eq!(function.args, vec![*expected], "{column}");
     }
 
     #[test]
@@ -2845,6 +3644,226 @@ mod tests {
         assert_eq!(expr, expected);
     }
 
+    #[rstest]
+    #[case::inclusive("1:3", "1, 3", vec![Some(10), None, Some(30)])]
+    #[case::stride("1:4:2", "1, 4, 2", vec![Some(10), Some(30)])]
+    #[case::negative("-3:-1", "-3, -1", vec![None, Some(30), Some(40)])]
+    #[case::reverse("4:1:-2", "4, 1, -2", vec![Some(40), None])]
+    #[case::clamped("-10:20", "-10, 20", vec![Some(10), None, Some(30), Some(40)])]
+    #[case::outside("8:10", "8, 10", vec![])]
+    #[case::wrong_direction("3:1", "3, 1", vec![])]
+    #[case::expression("1 + 1:4 - 1", "1 + 1, 4 - 1", vec![None, Some(30)])]
+    fn test_array_slice_expression(
+        #[case] bounds: &str,
+        #[case] arguments: &str,
+        #[case] expected: Vec<Option<i64>>,
+        #[values(false, true)] large: bool,
+    ) {
+        let rows = vec![
+            Some(vec![Some(10), None, Some(30), Some(40)]),
+            Some(vec![]),
+            None,
+        ];
+        let input: ArrayRef = if large {
+            Arc::new(arrow_array::LargeListArray::from_iter_primitive::<
+                Int64Type,
+                _,
+                _,
+            >(rows))
+        } else {
+            Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(rows))
+        };
+        let batch = RecordBatch::try_from_iter([("items", input)]).unwrap();
+        let planner = Planner::new(batch.schema());
+        let slice = planner.parse_expr(&format!("items[{bounds}]")).unwrap();
+        let function = planner
+            .parse_expr(&format!("array_slice(items, {arguments})"))
+            .unwrap();
+        let evaluate = |expr| {
+            let expr = planner.optimize_expr(expr).unwrap();
+            planner
+                .create_physical_expr(&expr)
+                .unwrap()
+                .evaluate(&batch)
+                .unwrap()
+                .into_array(batch.num_rows())
+                .unwrap()
+        };
+        let actual = evaluate(slice);
+        assert_eq!(actual.as_ref(), evaluate(function).as_ref());
+        let expected_rows = vec![Some(expected), Some(vec![]), None];
+        let expected: ArrayRef = if large {
+            Arc::new(arrow_array::LargeListArray::from_iter_primitive::<
+                Int64Type,
+                _,
+                _,
+            >(expected_rows))
+        } else {
+            Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(
+                expected_rows,
+            ))
+        };
+        assert_eq!(actual.as_ref(), expected.as_ref());
+    }
+
+    #[rstest]
+    #[case::lower("items[:2]", "lower bound")]
+    #[case::upper("items[1:]", "upper bound")]
+    #[case::both("items[:]", "lower bound")]
+    fn test_array_slice_requires_bounds(#[case] sql: &str, #[case] message: &str) {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "items",
+            DataType::List(Arc::new(Field::new("item", DataType::Int64, true))),
+            true,
+        )]));
+        let error = Planner::new(schema).parse_expr(sql).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains(message), "{error}");
+    }
+
+    #[test]
+    fn test_array_slice_dynamic_bounds() {
+        let values = ListArray::from_iter_primitive::<Int64Type, _, _>(
+            (0..4).map(|_| Some(vec![Some(10), Some(20), Some(30), Some(40)])),
+        );
+        let batch = RecordBatch::try_from_iter(vec![
+            ("items", Arc::new(values) as ArrayRef),
+            (
+                "lo",
+                Arc::new(Int64Array::from(vec![Some(1), Some(4), None, Some(1)])),
+            ),
+            (
+                "hi",
+                Arc::new(Int64Array::from(vec![Some(4), Some(1), Some(3), Some(4)])),
+            ),
+            (
+                "step",
+                Arc::new(Int64Array::from(vec![Some(2), Some(-2), Some(1), None])),
+            ),
+        ])
+        .unwrap();
+        let planner = Planner::new(batch.schema());
+        let expr = planner
+            .optimize_expr(planner.parse_expr("items[lo:hi:step]").unwrap())
+            .unwrap();
+        let actual = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(4)
+            .unwrap();
+        let expected = ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
+            Some(vec![Some(10), Some(30)]),
+            Some(vec![Some(40), Some(20)]),
+            None,
+            None,
+        ]);
+        assert_eq!(actual.as_ref(), &expected);
+    }
+
+    #[test]
+    fn test_array_slice_nested_fixed_size_list() {
+        let values = arrow_array::FixedSizeListArray::from_iter_primitive::<Int64Type, _, _>(
+            vec![Some(vec![Some(10), Some(20), Some(30)])],
+            3,
+        );
+        let nested = StructArray::from(vec![(
+            Arc::new(Field::new("items", values.data_type().clone(), true)),
+            Arc::new(values) as ArrayRef,
+        )]);
+        let batch = RecordBatch::try_from_iter([("nested", Arc::new(nested) as ArrayRef)]).unwrap();
+        let planner = Planner::new(batch.schema());
+        let expr = planner
+            .optimize_expr(planner.parse_expr("nested.items[1:3:2][2]").unwrap())
+            .unwrap();
+        let actual = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(1)
+            .unwrap();
+        assert_eq!(actual.as_ref(), &Int64Array::from(vec![30]));
+    }
+
+    #[test]
+    fn test_array_slice_zero_stride() {
+        let values =
+            ListArray::from_iter_primitive::<Int64Type, _, _>(vec![Some(vec![Some(1), Some(2)])]);
+        let batch = RecordBatch::try_from_iter([("items", Arc::new(values) as ArrayRef)]).unwrap();
+        let planner = Planner::new(batch.schema());
+        let expr = planner
+            .optimize_expr(planner.parse_expr("items[1:2:0]").unwrap())
+            .unwrap();
+        let error = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap_err();
+        assert!(
+            matches!(error, datafusion::error::DataFusionError::Execution(_)),
+            "{error}"
+        );
+        assert!(error.to_string().contains("cannot be 0"), "{error}");
+    }
+
+    #[test]
+    fn test_array_literal_element_types() {
+        let float64 = |values: Vec<Option<f64>>| {
+            ListArray::from_iter_primitive::<Float64Type, _, _>(vec![Some(values)])
+        };
+        let int64 = |values: Vec<Option<i64>>| {
+            ListArray::from_iter_primitive::<Int64Type, _, _>(vec![Some(values)])
+        };
+        let empty = ListArray::new(
+            Arc::new(Field::new("item", DataType::Null, true)),
+            OffsetBuffer::from_lengths([0]),
+            arrow_array::new_empty_array(&DataType::Null),
+            None,
+        );
+        let cases = [
+            (
+                "[0, 0.5, 1]",
+                float64(vec![Some(0.0), Some(0.5), Some(1.0)]),
+            ),
+            ("[-1, 0.5]", float64(vec![Some(-1.0), Some(0.5)])),
+            ("[NULL, 1]", int64(vec![None, Some(1)])),
+            ("[1, NULL]", int64(vec![Some(1), None])),
+            ("[1, NULL, 0.5]", float64(vec![Some(1.0), None, Some(0.5)])),
+            ("[1, 2, 3]", int64(vec![Some(1), Some(2), Some(3)])),
+            ("[]", empty),
+        ];
+
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+        let planner = Planner::new(schema);
+        let mismatches = cases
+            .into_iter()
+            .filter_map(|(sql, expected)| {
+                let expected = Expr::Literal(ScalarValue::List(Arc::new(expected)), None);
+                match planner.parse_expr(sql) {
+                    Ok(actual) if actual == expected => None,
+                    Ok(actual) => Some(format!("{sql}: planned {actual:?}")),
+                    Err(err) => Some(format!("{sql}: {err}")),
+                }
+            })
+            .collect::<Vec<_>>();
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    #[test]
+    fn test_array_literal_rejects_incompatible_elements() {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+        let planner = Planner::new(schema);
+
+        let err = planner.parse_expr("[1, 'a']").unwrap_err();
+
+        assert!(
+            err.to_string().contains("consistent datatype"),
+            "unexpected error: {err}"
+        );
+    }
+
     #[test]
     fn test_sql_like() {
         let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
@@ -3014,6 +4033,39 @@ mod tests {
         let physical = planner.create_physical_expr(&expr.unwrap()).unwrap();
         let result = physical.evaluate(&batch).unwrap().into_array(4).unwrap();
         assert_eq!(result.as_ref(), &BooleanArray::from(expected.to_vec()));
+    }
+
+    /// `IS [NOT] DISTINCT FROM` binds tighter than `NOT`, `AND` and `OR`, so its right
+    /// operand must end before them.
+    #[rstest]
+    #[case::and("a IS DISTINCT FROM b AND c", "(a IS DISTINCT FROM b) AND c")]
+    #[case::or("a IS NOT DISTINCT FROM b OR c", "(a IS NOT DISTINCT FROM b) OR c")]
+    #[case::chain(
+        "a IS DISTINCT FROM b AND c OR b IS NOT DISTINCT FROM c AND a",
+        "((a IS DISTINCT FROM b) AND c) OR ((b IS NOT DISTINCT FROM c) AND a)"
+    )]
+    #[case::not("NOT a IS DISTINCT FROM b AND c", "(NOT (a IS DISTINCT FROM b)) AND c")]
+    #[case::literal(
+        "a IS DISTINCT FROM NULL AND x < 3",
+        "(a IS DISTINCT FROM NULL) AND x < 3"
+    )]
+    #[case::arithmetic("x IS DISTINCT FROM x + 1 AND c", "(x IS DISTINCT FROM (x + 1)) AND c")]
+    #[case::lower_case("a is distinct from b and c", "(a IS DISTINCT FROM b) AND c")]
+    fn test_distinct_from_precedence(#[case] sql: &str, #[case] grouped: &str) {
+        let planner = Planner::new(Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Boolean, true),
+            Field::new("b", DataType::Boolean, true),
+            Field::new("c", DataType::Boolean, true),
+            Field::new("x", DataType::Int32, true),
+        ])));
+        assert_eq!(
+            planner.parse_filter(sql).unwrap(),
+            planner.parse_filter(grouped).unwrap()
+        );
+        assert_eq!(
+            planner.parse_expr(sql).unwrap(),
+            planner.parse_expr(grouped).unwrap()
+        );
     }
 
     #[test]
@@ -3192,6 +4244,99 @@ mod tests {
         }
     }
 
+    /// `DECIMAL(p, s)` with more than 38 digits is a `Decimal256`, as in
+    /// DataFusion SQL, so a filter or a projection casting to it plans and
+    /// runs. A precision or scale no Arrow decimal holds is an error rather
+    /// than a type DataFusion cannot plan with.
+    #[rstest]
+    #[case::decimal128("DECIMAL(38, 2)", ArrowDataType::Decimal128(38, 2))]
+    #[case::decimal256("DECIMAL(50, 2)", ArrowDataType::Decimal256(50, 2))]
+    #[case::max_precision("DECIMAL(76, 0)", ArrowDataType::Decimal256(76, 0))]
+    fn test_sql_cast_decimal_precision(#[case] decimal: &str, #[case] expected: ArrowDataType) {
+        let batch = RecordBatch::try_from_iter([(
+            "x",
+            Arc::new(Int32Array::from(vec![Some(1), Some(-2), Some(300), None])) as ArrayRef,
+        )])
+        .unwrap();
+        let planner = Planner::new(batch.schema());
+
+        let projected = planner
+            .parse_expr(&format!("CAST(x AS {decimal})"))
+            .unwrap();
+        let projected = planner.optimize_expr(projected).unwrap();
+        let df_schema = DFSchema::try_from(batch.schema().as_ref().clone()).unwrap();
+        assert_eq!(
+            projected.get_type(&df_schema).unwrap(),
+            expected,
+            "{decimal}"
+        );
+
+        let filter = planner
+            .parse_filter(&format!("CAST(x AS {decimal}) > 100"))
+            .unwrap();
+        let filter = planner.optimize_expr(filter).unwrap();
+        let result = planner
+            .create_physical_expr(&filter)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        assert_eq!(
+            result.as_ref(),
+            &BooleanArray::from(vec![Some(false), Some(false), Some(true), None]) as &dyn Array,
+            "{decimal}"
+        );
+    }
+
+    /// A negative scale rounds to a power of ten: 1000000 as `DECIMAL(5, -6)`
+    /// is stored as the coefficient 1.
+    #[test]
+    fn test_sql_cast_decimal_negative_scale() {
+        let batch =
+            RecordBatch::try_from_iter([("x", Arc::new(Int32Array::from(vec![1])) as ArrayRef)])
+                .unwrap();
+        let planner = Planner::new(batch.schema());
+        let expr = planner
+            .parse_expr("CAST(1000000 AS DECIMAL(5, -6))")
+            .unwrap();
+        let expr = planner.optimize_expr(expr).unwrap();
+        let result = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        assert_eq!(result.data_type(), &ArrowDataType::Decimal128(5, -6));
+        let result = result.as_any().downcast_ref::<Decimal128Array>().unwrap();
+        assert_eq!(result.value(0), 1);
+    }
+
+    #[rstest]
+    #[case::precision_above_decimal256("DECIMAL(77, 2)")]
+    #[case::precision_above_u8("DECIMAL(300, 2)")]
+    #[case::zero_precision("DECIMAL(0, 0)")]
+    #[case::scale_above_precision("DECIMAL(5, 10)")]
+    #[case::scale_one_above_precision("DECIMAL(5, 6)")]
+    #[case::scale_below_i8("DECIMAL(5, -200)")]
+    fn test_sql_cast_invalid_decimal(#[case] decimal: &str) {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)]));
+        let planner = Planner::new(schema);
+        for sql in [
+            format!("CAST(x AS {decimal}) > 1"),
+            format!("x > {decimal} '1'"),
+        ] {
+            let error = planner.parse_filter(&sql).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Decimal precision must be between 1 and 76"),
+                "{sql}: {error}"
+            );
+        }
+    }
+
     #[test]
     fn test_sql_array_literals() {
         let cases = [
@@ -3322,8 +4467,19 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_sql_comparison() {
+    // Each expression is meant to select the final 5 rows
+    #[rstest]
+    #[case::timestamp_s("timestamp_s >= TIMESTAMP '1970-01-01 00:00:05'")]
+    #[case::timestamp_ms("timestamp_ms >= TIMESTAMP '1970-01-01 00:00:00.005'")]
+    #[case::timestamp_us("timestamp_us >= TIMESTAMP '1970-01-01 00:00:00.000005'")]
+    #[case::timestamp_ns("timestamp_ns >= TIMESTAMP '1970-01-01 00:00:00.000005'")]
+    #[case::string_timestamp_s("timestamp_s >= '1970-01-01 00:00:05'")]
+    #[case::string_timestamp_ms("timestamp_ms >= '1970-01-01 00:00:00.005'")]
+    #[case::string_timestamp_us("timestamp_us >= '1970-01-01 00:00:00.000005'")]
+    #[case::string_timestamp_ns("timestamp_ns >= '1970-01-01 00:00:00.000005'")]
+    // Truncated to microseconds, the string would select every row.
+    #[case::string_nanoseconds("timestamp_ns > '1970-01-01 00:00:00.000004999'")]
+    fn test_sql_comparison(#[case] expression: &str) {
         // Create a batch with all data types
         let batch: Vec<(&str, ArrayRef)> = vec![
             (
@@ -3347,28 +4503,18 @@ mod tests {
 
         let planner = Planner::new(batch.schema());
 
-        // Each expression is meant to select the final 5 rows
-        let expressions = &[
-            "timestamp_s >= TIMESTAMP '1970-01-01 00:00:05'",
-            "timestamp_ms >= TIMESTAMP '1970-01-01 00:00:00.005'",
-            "timestamp_us >= TIMESTAMP '1970-01-01 00:00:00.000005'",
-            "timestamp_ns >= TIMESTAMP '1970-01-01 00:00:00.000005'",
-        ];
-
         let expected: ArrayRef = Arc::new(BooleanArray::from_iter(
             std::iter::repeat_n(Some(false), 5).chain(std::iter::repeat_n(Some(true), 5)),
         ));
-        for expression in expressions {
-            // convert to physical expression
-            let logical_expr = planner.parse_filter(expression).unwrap();
-            let logical_expr = planner.optimize_expr(logical_expr).unwrap();
-            let physical_expr = planner.create_physical_expr(&logical_expr).unwrap();
+        // convert to physical expression
+        let logical_expr = planner.parse_filter(expression).unwrap();
+        let logical_expr = planner.optimize_expr(logical_expr).unwrap();
+        let physical_expr = planner.create_physical_expr(&logical_expr).unwrap();
 
-            // Evaluate and assert they have correct results
-            let result = physical_expr.evaluate(&batch).unwrap();
-            let result = result.into_array(batch.num_rows()).unwrap();
-            assert_eq!(&expected, &result, "unexpected result for {}", expression);
-        }
+        // Evaluate and assert they have correct results
+        let result = physical_expr.evaluate(&batch).unwrap();
+        let result = result.into_array(batch.num_rows()).unwrap();
+        assert_eq!(&expected, &result, "unexpected result for {}", expression);
     }
 
     // 12:00:00 to 12:00:05 UTC, which is 07:00:00 to 07:00:05 in New York.
@@ -3382,6 +4528,14 @@ mod tests {
         [0, 1]
     )]
     #[case::no_offset_is_column_local_time("ts >= TIMESTAMP '2024-01-01 07:00:04'", [4, 5])]
+    #[case::string_utc_designator("ts >= '2024-01-01T12:00:03Z'", [3, 4, 5])]
+    #[case::string_numeric_offset("ts >= '2024-01-01 17:00:03+05:00'", [3, 4, 5])]
+    #[case::string_in_list("ts IN ('2024-01-01T12:00:01Z', '2024-01-01T12:00:04Z')", [1, 4])]
+    #[case::string_between(
+        "ts BETWEEN '2024-01-01T11:00:00-01:00' AND '2024-01-01T12:00:01Z'",
+        [0, 1]
+    )]
+    #[case::string_no_offset_is_column_local_time("ts >= '2024-01-01 07:00:04'", [4, 5])]
     fn test_sql_comparison_with_zoned_timestamp<const N: usize>(
         #[case] filter: &str,
         #[case] expected_rows: [usize; N],
@@ -3463,13 +4617,19 @@ mod tests {
     #[rstest]
     #[case::date32(Arc::new(arrow_array::Date32Array::from(vec![0, 1])) as ArrayRef)]
     #[case::date64(Arc::new(arrow_array::Date64Array::from(vec![0, 86_400_000])) as ArrayRef)]
-    fn test_date_column_with_offset_timestamp(#[case] dates: ArrayRef) {
+    fn test_date_column_comparison(
+        #[case] dates: ArrayRef,
+        #[values(
+            "d = TIMESTAMP '1970-01-01T00:00:00Z'",
+            "d = DATE '1970-01-01'",
+            "d = '1970-01-01'"
+        )]
+        filter: &str,
+    ) {
         let batch = RecordBatch::try_from_iter(vec![("d", dates)]).unwrap();
         let planner = Planner::new(batch.schema());
 
-        let expr = planner
-            .parse_filter("d = TIMESTAMP '1970-01-01T00:00:00Z'")
-            .unwrap();
+        let expr = planner.parse_filter(filter).unwrap();
         let expr = planner.optimize_expr(expr).unwrap();
         let result = planner
             .create_physical_expr(&expr)
@@ -3481,24 +4641,182 @@ mod tests {
 
         assert_eq!(
             result.as_ref(),
-            &BooleanArray::from(vec![Some(true), Some(false)])
+            &BooleanArray::from(vec![Some(true), Some(false)]),
+            "unexpected result for {filter}"
         );
     }
 
+    #[rstest]
+    #[case::gt("ts > '2024-06-01'", "ts > TIMESTAMP '2024-06-01'")]
+    #[case::literal_first("'2024-06-01' < ts", "TIMESTAMP '2024-06-01' < ts")]
+    #[case::not("NOT (ts > '2024-06-01')", "NOT (ts > TIMESTAMP '2024-06-01')")]
+    #[case::between(
+        "ts BETWEEN '2024-06-01' AND '2024-06-30'",
+        "ts BETWEEN TIMESTAMP '2024-06-01' AND TIMESTAMP '2024-06-30'"
+    )]
+    #[case::in_list(
+        "ts IN ('2024-06-01', '2024-07-01')",
+        "ts IN (TIMESTAMP '2024-06-01', TIMESTAMP '2024-07-01')"
+    )]
+    fn test_timestamp_string_optimizes_like_typed_literal(
+        #[case] filter: &str,
+        #[case] typed_filter: &str,
+    ) {
+        let planner = Planner::new(Arc::new(Schema::new(vec![Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            true,
+        )])));
+        let optimize = |filter| {
+            planner
+                .optimize_expr(planner.parse_filter(filter).unwrap())
+                .unwrap()
+        };
+
+        assert_eq!(optimize(filter), optimize(typed_filter));
+    }
+
+    /// A string compared with a time column is read as a time of the column's
+    /// type, as DataFusion reads it, so the filter matches the SQL one and
+    /// compares the bare column with a literal of its own type.
+    #[rstest]
+    #[case::gt("t > '01:30:00'", [false, false, true, true])]
+    #[case::literal_first("'01:30:00' < t", [false, false, true, true])]
+    #[case::not("NOT (t > '01:30:00')", [true, true, false, false])]
+    #[case::between("t BETWEEN '01:00:00' AND '02:00:00'", [false, true, true, false])]
+    #[case::in_list("t IN ('01:00:00', '03:00:00')", [false, true, false, true])]
+    #[case::distinct_from("t IS DISTINCT FROM '02:00:00'", [true, true, false, true])]
+    fn test_time_string_comparison(
+        #[case] filter: &str,
+        #[case] expected: [bool; 4],
+        #[values(
+            DataType::Time32(TimeUnit::Second),
+            DataType::Time32(TimeUnit::Millisecond),
+            DataType::Time64(TimeUnit::Microsecond),
+            DataType::Time64(TimeUnit::Nanosecond)
+        )]
+        data_type: DataType,
+    ) {
+        let seconds = [0, 3600, 7200, 10800];
+        let times: ArrayRef = match &data_type {
+            DataType::Time32(TimeUnit::Second) => {
+                Arc::new(Time32SecondArray::from(seconds.to_vec()))
+            }
+            DataType::Time32(_) => Arc::new(arrow_array::Time32MillisecondArray::from(
+                seconds.map(|s| s * 1_000).to_vec(),
+            )),
+            DataType::Time64(TimeUnit::Microsecond) => {
+                Arc::new(arrow_array::Time64MicrosecondArray::from(
+                    seconds.map(|s| i64::from(s) * 1_000_000).to_vec(),
+                ))
+            }
+            _ => Arc::new(arrow_array::Time64NanosecondArray::from(
+                seconds.map(|s| i64::from(s) * 1_000_000_000).to_vec(),
+            )),
+        };
+        let batch = RecordBatch::try_from_iter(vec![("t", times)]).unwrap();
+        let planner = Planner::new(batch.schema());
+
+        let expr = planner.parse_filter(filter).unwrap();
+        let expr = planner.optimize_expr(expr).unwrap();
+        // BETWEEN and IN expand to comparisons joined by AND / OR.
+        if let Expr::BinaryExpr(BinaryExpr { left, op, right }) = &expr
+            && !matches!(op, Operator::And | Operator::Or)
+        {
+            let (column, literal) = match (left.as_ref(), right.as_ref()) {
+                (Expr::Column(_), Expr::Literal(value, _)) => (left, value),
+                (Expr::Literal(value, _), Expr::Column(_)) => (right, value),
+                _ => panic!("{filter} optimizes to {expr}, not a column compared with a literal"),
+            };
+            assert_eq!(column.as_ref(), &col("t"), "{filter}");
+            assert_eq!(literal.data_type(), data_type, "{filter}");
+        }
+        let result = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        assert_eq!(
+            result.as_ref(),
+            &BooleanArray::from(expected.to_vec()) as &dyn Array,
+            "{filter} on {data_type}"
+        );
+    }
+
+    // Only a comparison reads a string as a date or timestamp.
+    #[rstest]
+    #[case::string_on_integer_column(
+        Planner::parse_filter,
+        "n > '1'",
+        "Received literal Utf8(\"1\") and could not convert to literal of type 'Int64'"
+    )]
+    #[case::integer_on_timestamp_column(
+        Planner::parse_filter,
+        "ts > 1",
+        "Received literal Int64(1) and could not convert to literal of type 'Timestamp(Microsecond, None)'"
+    )]
+    #[case::string_concatenated_with_timestamp(
+        Planner::parse_expr,
+        "ts || 'x'",
+        "Received literal Utf8(\"x\") and could not convert to literal of type 'Timestamp(Microsecond, None)'"
+    )]
+    fn test_unconvertible_literal(
+        #[case] parse: fn(&Planner, &str) -> Result<Expr>,
+        #[case] expr: &str,
+        #[case] message: &str,
+    ) {
+        let planner = Planner::new(Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true),
+            Field::new("n", DataType::Int64, true),
+        ])));
+
+        let error = parse(&planner, expr).unwrap_err();
+
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains(message), "{error}");
+    }
+
     #[test]
-    fn test_columns_in_expr() {
+    fn test_unparsable_timestamp_string() {
+        let planner = Planner::new(Arc::new(Schema::new(vec![Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            true,
+        )])));
+
+        // A string compared with a timestamp column is parsed by the optimizer.
+        let expr = planner.parse_filter("ts > 'yesterday'").unwrap();
+        let error = planner.optimize_expr(expr).unwrap_err();
+
+        assert!(matches!(error, Error::Arrow { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("Error parsing timestamp from 'yesterday'"),
+            "{error}"
+        );
+    }
+
+    #[rstest]
+    #[case::plain("st", "st.s1", "st.st.s2")]
+    #[case::backtick("st`x", "`st``x`.s1", "`st``x`.st.s2")]
+    fn test_columns_in_expr(#[case] root: &str, #[case] child: &str, #[case] nested: &str) {
         let expr = col("s0").gt(lit("value")).and(
-            col("st")
+            Expr::Column(Column::from_name(root))
                 .field("st")
                 .field("s2")
                 .eq(lit("value"))
-                .or(col("st")
+                .or(Expr::Column(Column::from_name(root))
                     .field("s1")
                     .in_list(vec![lit("value 1"), lit("value 2")], false)),
         );
 
         let columns = Planner::column_names_in_expr(&expr);
-        assert_eq!(columns, vec!["s0", "st.s1", "st.st.s2"]);
+        let mut expected = vec!["s0", child, nested];
+        expected.sort_unstable();
+        assert_eq!(columns, expected);
     }
 
     #[test]
@@ -3695,6 +5013,35 @@ mod tests {
     }
 
     #[rstest]
+    #[case::matches("name ~ 'e[12]'", [Some(false), Some(true), Some(false), None])]
+    #[case::imatches("name ~* 'e[12]'", [Some(false), Some(true), Some(true), None])]
+    #[case::not_matches("name !~ 'e[12]'", [Some(true), Some(false), Some(true), None])]
+    #[case::not_imatches("name !~* 'e[12]'", [Some(true), Some(false), Some(false), None])]
+    #[case::negated("NOT name ~ 'e[12]'", [Some(true), Some(false), Some(true), None])]
+    fn test_regex_operators(#[case] filter: &str, #[case] expected: [Option<bool>; 4]) {
+        let batch = arrow_array::record_batch!((
+            "name",
+            Utf8,
+            [Some("name0"), Some("name1"), Some("NAME2"), None]
+        ))
+        .unwrap();
+        let planner = Planner::new(batch.schema());
+        let expr = planner
+            .optimize_expr(planner.parse_filter(filter).unwrap())
+            .unwrap();
+        let result = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap();
+
+        assert_eq!(
+            result.into_array(batch.num_rows()).unwrap().as_ref(),
+            &BooleanArray::from(expected.to_vec())
+        );
+    }
+
+    #[rstest]
     #[case::is_not_null("regexp_match(name, 'e[12]') IS NOT NULL")]
     #[case::is_null("regexp_match(name, 'e[12]') IS NULL")]
     #[case::comparison("regexp_match(name, 'e[12]') = regexp_match(name, 'e[12]')")]
@@ -3728,7 +5075,7 @@ mod tests {
             match expr {
                 Expr::Literal(ScalarValue::LargeBinary(Some(bytes)), _) => {
                     assert_eq!(
-                        lance_arrow::json::decode_json(&bytes),
+                        lance_arrow::json::try_decode_json(&bytes).unwrap(),
                         expected,
                         "failed for: {sql}"
                     );

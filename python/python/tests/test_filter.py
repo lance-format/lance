@@ -76,6 +76,53 @@ def test_simple_predicates(dataset):
         assert dataset.to_table(filter=expr) == dataset.to_table().filter(expr)
 
 
+@pytest.mark.parametrize("value_set", [[1, None], [None], [1], []])
+@pytest.mark.parametrize("skip_nulls", [False, True])
+@pytest.mark.parametrize("use_index", [False, True])
+@pytest.mark.parametrize("all_null", [False, True])
+def test_pyarrow_isin_null_value_set(
+    tmp_path: Path, value_set, skip_nulls, use_index, all_null
+):
+    values = [None] * 6 if all_null else [1, None, 2, 1, None, 2]
+    table = pa.table({"i": pa.array(values, pa.int64())})
+    dataset = lance.write_dataset(table, tmp_path, max_rows_per_file=3)
+    assert len(dataset.get_fragments()) == 2
+    if use_index:
+        dataset.create_scalar_index("i", "BTREE")
+
+    expr = pc.is_in(
+        pc.field("i"),
+        value_set=pa.array(value_set, pa.int64()),
+        skip_nulls=skip_nulls,
+    )
+    if not skip_nulls:
+        assert expr.equals(pc.field("i").isin(pa.array(value_set, pa.int64())))
+    if None in value_set:
+        # PyArrow drops skip_nulls during Substrait serialization, so both modes
+        # must be rejected rather than silently applying SQL IN semantics.
+        for predicate in [expr, ~expr, expr | (pc.field("i") == 2)]:
+            with pytest.raises(ValueError, match="skip_nulls"):
+                dataset.to_table(filter=predicate)
+            with pytest.raises(ValueError, match="skip_nulls"):
+                dataset.count_rows(filter=predicate)
+            with pytest.raises(ValueError, match="skip_nulls"):
+                dataset.get_fragments()[0].to_table(filter=predicate)
+        if not skip_nulls:
+            non_null_values = pa.array(
+                [value for value in value_set if value is not None], pa.int64()
+            )
+            explicit_null_match = (
+                pc.field("i").isin(non_null_values) | pc.field("i").is_null()
+            )
+            assert dataset.to_table(filter=explicit_null_match) == table.filter(expr)
+    else:
+        assert dataset.to_table(filter=expr) == table.filter(expr)
+
+    assert dataset.to_table(filter="i IN (1, NULL)")["i"].to_pylist() == [
+        value for value in values if value == 1
+    ]
+
+
 def test_pyarrow_predicate_with_default_row_id(tmp_path: Path):
     table = pa.table({"uid": [1, 2, 3], "number": [10, 20, 10]})
     lance.write_dataset(table, tmp_path)
@@ -148,6 +195,42 @@ def test_timestamp_pyarrow_predicates(tmp_path: Path, unit: str, timezone: str |
         assert dataset.to_table(filter=expr) == table.filter(expr)
 
 
+@pytest.mark.parametrize("unit", ["s", "ms", "us"])
+def test_timestamp_filters_with_finer_literals(tmp_path: Path, unit: str):
+    # A literal finer than the column's unit used to be truncated to that unit, so
+    # `ts >= <12:00:00.5>` also matched the row at 12:00:00.
+    start = datetime(2021, 1, 1, 12)
+    table = pa.table(
+        {
+            "id": range(3),
+            "ts": pa.array(
+                [start + timedelta(seconds=i) for i in range(3)], pa.timestamp(unit)
+            ),
+        }
+    )
+    dataset = lance.write_dataset(table, tmp_path / unit)
+
+    # Half of the column's unit past row 0.
+    fraction = {"s": "5", "ms": "0005", "us": "0000005"}[unit]
+    literal = f"CAST('2021-01-01 12:00:00.{fraction}' AS TIMESTAMP(9))"
+    expected = {
+        f"ts >= {literal}": [1, 2],
+        f"ts > {literal}": [1, 2],
+        f"ts < {literal}": [0],
+        f"ts <= {literal}": [0],
+        f"ts = {literal}": [],
+        f"ts != {literal}": [0, 1, 2],
+        f"ts IN ({literal})": [],
+    }
+    for predicate, ids in expected.items():
+        assert dataset.to_table(filter=predicate)["id"].to_pylist() == ids, predicate
+        assert dataset.count_rows(predicate) == len(ids), predicate
+
+    # Deleting from the bound on must keep the row before it.
+    dataset.delete(f"ts >= {literal}")
+    assert dataset.to_table()["id"].to_pylist() == [0]
+
+
 def test_sql_current_date(tmp_path: Path):
     table = pa.table(
         {"date": pa.array([date(2020, 1, 1), date(2020, 1, 2)], type=pa.date32())}
@@ -164,6 +247,7 @@ def test_illegal_predicates(dataset):
         "str > 10",
         "str AN",
         "🥞",
+        "int > 0 LIMIT 1",
     ]
     for expr in bad_parse:
         with pytest.raises(ValueError, match="Invalid user input: *"):
@@ -455,6 +539,102 @@ def test_filter_on_column_beside_unsupported_substrait_type(tmp_path, column):
     assert ds.to_table()["id"].to_pylist() == [12]
 
 
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pytest.param(pc.field("u8") == 5, id="uint8"),
+        pytest.param(pc.field("u8") < 300, id="uint8_out_of_range"),
+        pytest.param(pc.field("u8") != -1, id="uint8_negative"),
+        pytest.param(~(pc.field("u16") >= 5), id="uint16_not"),
+        pytest.param(pc.field("u32") > 5, id="uint32"),
+        pytest.param(pc.field("u64") <= 5, id="uint64"),
+        pytest.param(pc.field("i8") < 300, id="int8_out_of_range"),
+        pytest.param(pc.field("f32") > 0.7, id="float32_gt"),
+        pytest.param(pc.field("f32") >= 0.1, id="float32_ge"),
+        pytest.param(pc.field("f32") == 0.7, id="float32_eq"),
+        pytest.param(pc.field("fsb") == b"0005", id="fixed_size_binary"),
+        pytest.param(pc.field("fsb") < b"00055", id="fixed_size_binary_longer"),
+        pytest.param(pc.field("s", "i8") > 200, id="struct_int8"),
+        pytest.param(
+            (pc.field("u8") > 3) & (pc.field("fsb") != b"0007"), id="two_columns"
+        ),
+    ],
+)
+@pytest.mark.parametrize("indexed", [False, True])
+def test_pyarrow_filter_with_wider_literal(tmp_path: Path, expr, indexed):
+    """PyArrow casts the column in these comparisons, which its Substrait
+    serializer rejects. The PyArrow dataset filter is the expected result."""
+    values = [None, *range(10)]
+    floats = [None, *(v / 10 for v in range(10))]
+    table = pa.table(
+        {
+            "id": range(len(values)),
+            "u8": pa.array(values, pa.uint8()),
+            "u16": pa.array(values, pa.uint16()),
+            "u32": pa.array(values, pa.uint32()),
+            "u64": pa.array(values, pa.uint64()),
+            "i8": pa.array(values, pa.int8()),
+            "f32": pa.array(floats, pa.float32()),
+            "fsb": pa.array(
+                [None if v is None else b"%04d" % v for v in values], pa.binary(4)
+            ),
+            "s": pa.array([{"i8": v} for v in values], pa.struct([("i8", pa.int8())])),
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=6)
+    if indexed:
+        for column in ["u8", "u16", "u32", "u64", "i8", "f32", "fsb"]:
+            ds.create_scalar_index(column, "BTREE")
+
+    expected = table.filter(expr)["id"].to_pylist()
+    assert sorted(ds.to_table(filter=expr)["id"].to_pylist()) == expected
+    assert ds.count_rows(filter=expr) == len(expected)
+
+    ds.delete(expr)
+    kept = [i for i in range(len(values)) if i not in expected]
+    assert sorted(ds.to_table()["id"].to_pylist()) == kept
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        # Rows 0 and 1 match in float32 arithmetic, but only row 1 in float64.
+        pytest.param(
+            (pc.field("f") + pa.scalar(0.1, pa.float32())) > 0.70000004, id="float32"
+        ),
+        pytest.param(
+            (pc.field("u") == 5) & (pc.field("f") * pc.field("f") > 0.5), id="nested"
+        ),
+    ],
+)
+def test_pyarrow_filter_rejects_widened_arithmetic(tmp_path: Path, expr):
+    """Binding the columns as wider types would change the arithmetic, so the
+    expression is rejected instead of selecting or deleting other rows."""
+    table = pa.table(
+        {
+            "id": [0, 1, 2],
+            "f": pa.array([0.6, 0.7, None], pa.float32()),
+            "u": pa.array([5, 5, 5], pa.uint8()),
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path)
+    with pytest.raises(pa.ArrowInvalid):
+        ds.to_table(filter=expr)
+    with pytest.raises(pa.ArrowInvalid):
+        ds.delete(~expr)
+    assert ds.count_rows() == 3
+
+
+def test_duckdb_fixed_size_binary_filter(tmp_path: Path):
+    duckdb = pytest.importorskip("duckdb")
+
+    table = pa.table(
+        {"id": [1, 2, 3], "key": pa.array([b"aa", b"bb", None], pa.binary(2))}
+    )
+    ds = lance.write_dataset(table, tmp_path)  # noqa: F841
+    assert duckdb.sql("SELECT id FROM ds WHERE key = 'bb'::BLOB").fetchall() == [(2,)]
+
+
 @pytest.mark.skip(
     reason="requires a release build; see "
     "https://github.com/lance-format/lance/pull/4190"
@@ -469,3 +649,98 @@ def test_filter_depth_limit():
     with pytest.raises(ValueError, match="the filter expression is too long"):
         filter = " AND ".join([f"{column_name} = {i}" for i in range(501)])
         ds.to_table(filter=filter)
+
+
+@pytest.mark.parametrize(
+    "predicate,expected",
+    [
+        ("double_y > 10", [12]),
+        ("y * 2 > 10", [12]),
+        ("y > 1 AND double_y > 10", [12]),
+        ("y > 100 OR double_y > 10", [12]),
+        ("NOT (double_y <= 10)", [12]),
+        ("double_y < 5", [2]),
+        ("abs(double_y) > 10", [12]),
+        ("abs(double_y) + 1 > 11", [12]),
+    ],
+)
+def test_filter_on_derived_projection_column(tmp_path: Path, predicate, expected):
+    ds = lance.write_dataset(pa.table({"y": [1, 5, 6]}), tmp_path)
+    result = ds.to_table(columns={"double_y": "y * 2"}, filter=predicate)
+    assert result["double_y"].to_pylist() == expected
+
+
+def test_filter_on_derived_column_with_nulls(tmp_path: Path):
+    ds = lance.write_dataset(
+        pa.table({"y": pa.array([1, None, 5, 6, None, 7], type=pa.int32())}),
+        tmp_path,
+    )
+    result = ds.to_table(columns={"double_y": "y * 2"}, filter="double_y > 10")
+    assert result["double_y"].to_pylist() == [12, 14]
+
+
+def test_filter_on_decimal_derived_alias(tmp_path: Path):
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "price": pa.array(
+                    [Decimal("10.55"), Decimal("20.00")], type=pa.decimal128(15, 2)
+                )
+            }
+        ),
+        tmp_path,
+    )
+    result = ds.to_table(columns={"p": "price"}, filter="p = 10.55")
+    assert result["p"].to_pylist() == [Decimal("10.55")]
+
+
+@pytest.mark.parametrize(
+    "predicate,expected",
+    [
+        ("_rowoffset > 2", [40, 50]),
+        ("_rowoffset < 2", [10, 20]),
+        ("_rowoffset <> 2", [10, 20, 40, 50]),
+        ("_rowoffset NOT IN (0, 1, 2)", [40, 50]),
+        ("x > 20 AND _rowoffset > 2", [40, 50]),
+        ("x < 20 OR _rowoffset > 3", [10, 50]),
+        ("NOT (_rowoffset <= 2)", [40, 50]),
+        ("_rowoffset IN (1, 3)", [20, 40]),
+        ("x > 20 AND _rowoffset IN (1, 3)", [40]),
+        ("_rowoffset IN (1, 3) AND _rowoffset > 2", [40]),
+        ("_rowoffset > 2 AND _rowoffset IN (3, 4)", [40, 50]),
+    ],
+)
+def test_filter_on_row_offset(tmp_path: Path, predicate, expected):
+    ds = lance.write_dataset(pa.table({"x": [10, 20, 30, 40, 50]}), tmp_path)
+    assert ds.to_table(filter=predicate)["x"].to_pylist() == expected
+
+
+def test_row_offset_filter_keeps_global_numbering(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"x": [10, 20, 30, 40, 50]}), tmp_path)
+    result = ds.to_table(
+        columns={"o": "_rowoffset"}, filter="x > 20 AND _rowoffset > 2"
+    )
+    assert result["o"].to_pylist() == [3, 4]
+
+
+def test_row_offset_filter_with_deletions(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"x": [10, 20, 30, 40, 50, 60]}), tmp_path)
+    ds.delete("x = 20")
+    assert ds.to_table(filter="_rowoffset > 2")["x"].to_pylist() == [50, 60]
+
+
+@pytest.mark.parametrize(
+    "predicate,limit,offset,expected",
+    [
+        ("_rowoffset > 2", 2, None, [40, 50]),
+        ("_rowoffset > 1", 2, 1, [40, 50]),
+        ("x > 20 AND _rowoffset > 2", 1, None, [40]),
+        ("_rowoffset > 2", 1, 1, [50]),
+    ],
+)
+def test_row_offset_filter_applies_limit_after_filter(
+    tmp_path: Path, predicate, limit, offset, expected
+):
+    ds = lance.write_dataset(pa.table({"x": [10, 20, 30, 40, 50]}), tmp_path)
+    result = ds.to_table(filter=predicate, limit=limit, offset=offset)
+    assert result["x"].to_pylist() == expected

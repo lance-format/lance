@@ -53,7 +53,7 @@ fn test_phrase_search_propagates_corrupt_packed_positions() {
 }
 
 #[rstest]
-fn test_exact_phrase_with_repeated_terms(#[values(false, true)] is_compressed: bool) {
+fn test_phrase_with_repeated_terms(#[values(false, true)] is_compressed: bool) {
     let mut docs = DocSet::default();
     docs.append(0, 16);
 
@@ -92,10 +92,42 @@ fn test_exact_phrase_with_repeated_terms(#[values(false, true)] is_compressed: b
     let wand = Wand::new(Operator::And, postings.into_iter(), &docs, bm25);
     assert!(wand.check_exact_positions().unwrap());
     assert!(wand.check_positions(0).unwrap());
+    assert!(wand.check_positions(1).unwrap());
 }
 
 #[rstest]
-fn test_exact_phrase_respects_query_position_gaps(#[values(false, true)] is_compressed: bool) {
+#[case::early_last_term([vec![0], vec![2], vec![1, 3]], true)]
+#[case::slop_per_gap([vec![0], vec![2], vec![4]], true)]
+#[case::later_prefix([vec![0, 2], vec![1, 4], vec![5]], true)]
+#[case::broken_prefix([vec![0], vec![1, 4], vec![5]], false)]
+fn test_sloppy_phrase_rechecks_adjacent_positions(
+    #[case] positions: [Vec<u32>; 3],
+    #[case] expected: bool,
+    #[values(false, true)] is_compressed: bool,
+) {
+    let mut docs = DocSet::default();
+    docs.append(0, 6);
+    let postings = positions.into_iter().enumerate().map(|(i, positions)| {
+        PostingIterator::new(
+            i.to_string(),
+            i as u32,
+            i as u32,
+            generate_posting_list_with_positions(vec![0], vec![positions], 1.0, is_compressed),
+            docs.len(),
+        )
+    });
+    let wand = Wand::new(Operator::And, postings, &docs, UnitScorer);
+    assert_eq!(wand.check_positions(1).unwrap(), expected);
+}
+
+#[rstest]
+#[case::matching(2, true)]
+#[case::beyond_document(u32::MAX, false)]
+fn test_phrase_respects_query_position_gaps(
+    #[case] query_offset: u32,
+    #[case] expected: bool,
+    #[values(false, true)] is_compressed: bool,
+) {
     let mut docs = DocSet::default();
     docs.append(0, 16);
 
@@ -110,7 +142,7 @@ fn test_exact_phrase_respects_query_position_gaps(#[values(false, true)] is_comp
         PostingIterator::new(
             String::from("apple"),
             1,
-            2,
+            query_offset,
             generate_posting_list_with_positions(vec![0], vec![vec![2_u32]], 1.0, is_compressed),
             docs.len(),
         ),
@@ -118,8 +150,9 @@ fn test_exact_phrase_respects_query_position_gaps(#[values(false, true)] is_comp
 
     let bm25 = IndexBM25Scorer::new(std::iter::empty());
     let wand = Wand::new(Operator::And, postings.into_iter(), &docs, bm25);
-    assert!(wand.check_exact_positions().unwrap());
-    assert!(wand.check_positions(0).unwrap());
+    assert_eq!(wand.check_exact_positions().unwrap(), expected);
+    assert_eq!(wand.check_positions(0).unwrap(), expected);
+    assert_eq!(wand.check_positions(1).unwrap(), expected);
 }
 
 #[rstest]
@@ -633,7 +666,7 @@ fn phrase_skips_position_confirm_when_complete_score_cannot_beat_floor(
     params.phrase_slop = Some(phrase_slop);
     let hits = wand.search(&params, &NoOpMetricsCollector).unwrap();
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].posting_doc_id, phrase_doc as u64);
+    assert_eq!(hits[0].document, phrase_doc as u64);
     assert_eq!(wand.bulk_and_searches, usize::from(mode == BulkAndMode::On));
     let expected_checks = if phrase_first && limit == 1 {
         1
@@ -641,4 +674,36 @@ fn phrase_skips_position_confirm_when_complete_score_cannot_beat_floor(
         num_docs
     };
     assert_eq!(wand.phrase_position_checks.get(), expected_checks);
+}
+
+#[rstest]
+#[case::wand(BulkAndMode::Off)]
+#[case::bulk(BulkAndMode::On)]
+fn test_phrase_search_large_slop_does_not_wrap(#[case] mode: BulkAndMode) {
+    let mut docs = DocSet::default();
+    docs.append(0, 10);
+
+    let postings = vec![
+        PostingIterator::new(
+            String::from("hello"),
+            0,
+            0,
+            generate_posting_list_with_positions(vec![0], vec![vec![0]], 1.0, true),
+            docs.len(),
+        ),
+        PostingIterator::new(
+            String::from("world"),
+            1,
+            1,
+            generate_posting_list_with_positions(vec![0], vec![vec![1]], 1.0, true),
+            docs.len(),
+        ),
+    ];
+    let mut wand =
+        Wand::new(Operator::And, postings.into_iter(), &docs, UnitScorer).with_bulk_and_mode(mode);
+    let mut params = FtsSearchParams::default().with_limit(Some(10));
+    params.phrase_slop = Some(u32::MAX);
+    let hits = wand.search(&params, &NoOpMetricsCollector).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].document, 0);
 }

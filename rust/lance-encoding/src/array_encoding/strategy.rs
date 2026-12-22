@@ -26,10 +26,8 @@ use crate::{
             packed_struct::PackedStructEncoder,
         },
     },
-    constants::{
-        COMPRESSION_LEVEL_META_KEY, COMPRESSION_META_KEY, PACKED_STRUCT_LEGACY_META_KEY,
-        PACKED_STRUCT_META_KEY,
-    },
+    compression::validate_packed_struct_children,
+    constants::{COMPRESSION_LEVEL_META_KEY, COMPRESSION_META_KEY, PACKED_STRUCT_META_KEY},
     encoder::{
         ArrayEncoder, ArrayEncodingStrategy, ColumnIndexSequence, EncodeTask, EncodedColumn,
         FieldEncoder, FieldEncodingContext, FieldEncodingStrategy, OutOfLineBuffers,
@@ -44,7 +42,6 @@ use crate::{
 };
 
 use lance_core::datatypes::{BLOB_DESC_FIELD, Field};
-use lance_core::utils::parse::str_is_truthy;
 use lance_core::{Error, Result};
 
 /// Field-to-column composition for the `pb::ArrayEncoding` grammar.
@@ -135,10 +132,11 @@ impl ArrayFieldEncodingStrategy {
 
     fn is_primitive_type(data_type: &DataType) -> bool {
         if let DataType::FixedSizeList(item, _) = data_type {
-            // The 2.0 reader cannot decode a fixed-size list of variable-width items.
+            // The 2.0 reader cannot decode a fixed-size list of variable-width or
+            // struct items.
             return match item.data_type() {
                 nested @ DataType::FixedSizeList(..) => Self::is_primitive_type(nested),
-                DataType::Dictionary(..) => false,
+                DataType::Dictionary(..) | DataType::Struct(_) => false,
                 item => !item.is_binary_like(),
             };
         }
@@ -551,12 +549,8 @@ impl ArrayFieldEncodingStrategy {
                     )))
                 }
                 DataType::Struct(_) => {
-                    let field_metadata = &field.metadata;
-                    if field_metadata
-                        .get(PACKED_STRUCT_LEGACY_META_KEY)
-                        .map(|v| str_is_truthy(v))
-                        .unwrap_or(field_metadata.contains_key(PACKED_STRUCT_META_KEY))
-                    {
+                    if field.is_packed_struct() {
+                        validate_packed_struct_children(field)?;
                         Ok(Box::new(PrimitiveFieldEncoder::try_new(
                             options,
                             self.array_encoding_strategy.clone(),
@@ -606,6 +600,24 @@ impl ArrayFieldEncodingStrategy {
     }
 }
 
+/// Released 2.0 readers cannot parse the `decimal:32` and `decimal:64` logical
+/// types at any depth, including inside a packed struct, so the 2.0 grammar
+/// refuses a field that holds one anywhere in its tree.
+fn reject_decimal32_and_decimal64(field: &Field) -> Result<()> {
+    if field.logical_type.is_decimal32_or_decimal64() {
+        return Err(Error::invalid_input(format!(
+            "field '{}' has data type {}, which the selected file format cannot store; \
+             write Decimal32 and Decimal64 columns with file version 2.3 or later",
+            field.name,
+            field.data_type()
+        )));
+    }
+    field
+        .children
+        .iter()
+        .try_for_each(reject_decimal32_and_decimal64)
+}
+
 impl Default for ArrayFieldEncodingStrategy {
     fn default() -> Self {
         Self::new()
@@ -623,6 +635,9 @@ impl FieldEncodingStrategy for ArrayFieldEncodingStrategy {
         column_index: &mut ColumnIndexSequence,
         context: &FieldEncodingContext<'_>,
     ) -> Result<Box<dyn FieldEncoder>> {
+        // Children recurse through `create_field_encoder_raw`, not back through
+        // here, so check the whole tree once up front.
+        reject_decimal32_and_decimal64(field)?;
         let encoder = self.create_field_encoder_raw(field, column_index, context)?;
         Ok(Box::new(ValidatingFieldEncoder::new(
             encoder,
@@ -652,6 +667,7 @@ impl ArrayStrategy {
 
     fn default_binary_encoder(
         arrays: &[ArrayRef],
+        data_type: &DataType,
         field_meta: Option<&HashMap<String, String>>,
         data_size: u64,
     ) -> Result<Box<dyn ArrayEncoder>> {
@@ -660,6 +676,11 @@ impl ArrayStrategy {
 
         if let Some(compression) = field_meta.and_then(Self::get_field_compression) {
             if compression.scheme() == CompressionScheme::Fsst {
+                // The 2.0 FSST encoding only stores 32-bit offsets, so large
+                // strings and binaries keep the plain binary encoding.
+                if matches!(data_type, DataType::LargeUtf8 | DataType::LargeBinary) {
+                    return Ok(Box::new(BinaryEncoder::try_new(bin_indices_encoder, None)?));
+                }
                 // User requested FSST
                 let raw_encoder = Box::new(BinaryEncoder::try_new(bin_indices_encoder, None)?);
                 Ok(Box::new(FsstArrayEncoder::new(raw_encoder)))
@@ -732,7 +753,7 @@ impl ArrayStrategy {
                         dict_items_encoder,
                     )))
                 } else {
-                    Self::default_binary_encoder(arrays, field_meta, data_size)
+                    Self::default_binary_encoder(arrays, data_type, field_meta, data_size)
                 }
             }
             DataType::Struct(fields) => {
@@ -915,7 +936,8 @@ mod tests {
     };
     use crate::constants::{COMPRESSION_LEVEL_META_KEY, COMPRESSION_META_KEY};
     use crate::encoder::{BatchEncoder, EncodingOptions};
-    use arrow_array::{ArrayRef, StringArray};
+    use crate::testing::{TestCases, TestEncoding, check_round_trip_encoding_of_data};
+    use arrow_array::{ArrayRef, LargeBinaryArray, LargeStringArray, StringArray};
     use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
     use lance_core::{Error, datatypes::Schema};
     use std::collections::HashMap;
@@ -1104,5 +1126,16 @@ mod tests {
             ])),
             "BinaryEncoder { indices_encoder: BasicEncoder { values_encoder: ValueEncoder }, compression_config: Some(CompressionConfig { scheme: Zstd, level: Some(22) }), buffer_compressor: Some(ZstdBufferCompressor { compression_level: 22 }) }",
         );
+    }
+
+    #[rstest::rstest]
+    #[case::utf8(Arc::new(StringArray::from_iter_values((0..4096).map(|i| format!("value-{}", i % 50)))) as ArrayRef)]
+    #[case::large_utf8(Arc::new(LargeStringArray::from_iter_values((0..4096).map(|i| format!("value-{}", i % 50)))) as ArrayRef)]
+    #[case::large_binary(Arc::new(LargeBinaryArray::from_iter_values((0..4096).map(|i| format!("value-{}", i % 50)))) as ArrayRef)]
+    #[tokio::test]
+    async fn test_explicit_fsst_round_trips(#[case] array: ArrayRef) {
+        let test_cases = TestCases::default().with_encoding(TestEncoding::Array);
+        let metadata = HashMap::from([(COMPRESSION_META_KEY.to_string(), "fsst".to_string())]);
+        check_round_trip_encoding_of_data(vec![array], &test_cases, metadata).await;
     }
 }

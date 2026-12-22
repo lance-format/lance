@@ -67,6 +67,40 @@ from lance.otel import set_memory_observation
 set_memory_observation(True)
 ```
 
+Index progress callbacks can also inspect memory without installing
+OpenTelemetry or a metrics recorder. With memory observation enabled on Linux,
+callbacks for index training and merging receive a `lance.progress.MemorySnapshot`
+in the `memory` field of each `start`, `progress`, and `complete` event:
+
+```python
+from lance.otel import set_memory_observation
+
+set_memory_observation(True)
+
+def report_progress(event):
+    memory = event.memory
+    if event.event == "progress" and memory is not None:
+        print(f"{event.stage}: {event.completed} {event.unit}, RSS={memory.rss_bytes}")
+
+dataset.create_scalar_index("text", "INVERTED", progress_callback=report_progress)
+```
+
+`start` and `complete` take fresh readings at the stage boundary. Intermediate
+`progress` events use a process-wide cache, refreshed on demand at most once
+every 100 ms. Each snapshot describes the whole process and its cgroup:
+`rss_bytes`, `cgroup_bytes`, and `cgroup_limit_bytes`. An unavailable reading is
+`None`. The snapshot excludes heap estimates and component accounting. With
+observation disabled, or on other platforms, `memory` is `None`. Creating an
+index definition without training also leaves `memory` set to `None`.
+
+Only a `complete` event includes `memory.peak_bytes`, the stage's peak process
+RSS. Peaks are lower bounds: sampling can miss a spike unless it increases the
+kernel's all-time process RSS peak. Other work in the process also contributes
+to these readings. A stage completing does not mean that the index has been
+committed; a later failure can still prevent the operation from committing.
+The observation switch is checked once when the operation starts, so changing
+it in a callback affects subsequent operations.
+
 ### Java
 
 The Java SDK includes an OpenTelemetry bridge in `org.lance.otel`. Register it

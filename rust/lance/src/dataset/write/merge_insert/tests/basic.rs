@@ -146,13 +146,13 @@ async fn test_merge_insert_requires_on_or_primary_key() {
 #[tokio::test]
 async fn test_merge_insert_defaults_to_unenforced_primary_key() {
     // Define a simple schema with an unenforced primary key on `id`.
-    let id_field = Field::new("id", DataType::Int32, false).with_metadata(
-        [(
-            "lance-schema:unenforced-primary-key".to_string(),
-            "true".to_string(),
-        )]
-        .into(),
-    );
+    let id_field =
+        Field::new("id", DataType::Int32, false).with_metadata(std::collections::HashMap::from([
+            (
+                "lance-schema:unenforced-primary-key".to_string(),
+                "true".to_string(),
+            ),
+        ]));
     let value_field = Field::new("value", DataType::Int32, false);
     let schema = Arc::new(Schema::new(vec![id_field, value_field]));
 
@@ -219,6 +219,89 @@ async fn test_merge_insert_defaults_to_unenforced_primary_key() {
     pairs.sort_unstable();
 
     assert_eq!(pairs, vec![(1, 10), (2, 200), (3, 300), (4, 400)]);
+}
+
+#[rstest::rstest]
+#[case::hyphen("user-id", "`user-id`")]
+#[case::quotes("a\"\"b", "`a\"\"b`")]
+#[case::backticks("`id`", "```id```")]
+#[tokio::test]
+async fn merge_insert_preserves_inferred_key_path(#[case] name: &str, #[case] path: &str) {
+    let key =
+        Field::new(name, DataType::Int32, false).with_metadata(std::collections::HashMap::from([
+            (
+                "lance-schema:unenforced-primary-key".to_string(),
+                "true".to_string(),
+            ),
+        ]));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        key,
+    ]));
+    let batch = RecordBatch::new_empty(schema.clone());
+    let ds = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    let dataset = Arc::new(ds);
+    let builder = MergeInsertBuilder::try_new(dataset.clone(), Vec::new()).unwrap();
+    assert_eq!(builder.params.on, [path]);
+    assert_eq!(
+        builder.params.primary_key_field_ids(dataset.schema()),
+        Some(vec![dataset.schema().fields[1].id])
+    );
+}
+
+#[rstest::rstest]
+#[case::explicit(vec!["meta.id"], "meta.id")]
+#[case::composite(vec!["id", "META.ID"], "META.ID")]
+#[case::inferred(vec![], "meta.id")]
+#[tokio::test]
+async fn merge_insert_nested_key_is_rejected(#[case] keys: Vec<&str>, #[case] path: &str) {
+    let child =
+        Field::new("id", DataType::Int32, false).with_metadata(std::collections::HashMap::from([
+            (
+                "lance-schema:unenforced-primary-key".to_string(),
+                "true".to_string(),
+            ),
+        ]));
+    let meta = StructArray::from(vec![(
+        Arc::new(child),
+        Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef,
+    )]);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("meta", meta.data_type().clone(), false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int32Array::from(vec![10, 20])), Arc::new(meta)],
+    )
+    .unwrap();
+    let ds = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            max_rows_per_group: 1,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let error =
+        MergeInsertBuilder::try_new(Arc::new(ds), keys.into_iter().map(String::from).collect())
+            .expect_err("merge_insert accepted a nested join key");
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("'{path}' must be a top-level column")),
+        "{error}"
+    );
 }
 
 #[rstest::rstest]
@@ -1635,4 +1718,78 @@ async fn test_merge_insert_with_params_refuses_what_merge_insert_owns() {
         assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
         assert!(error.to_string().contains(needle), "{needle}: {error}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_merge_insert_with_transaction_properties() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("value", DataType::Int32, false),
+    ]));
+    let initial_batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2, 3])),
+            Arc::new(Int32Array::from(vec![10, 20, 30])),
+        ],
+    )
+    .unwrap();
+    let ds = Arc::new(
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(initial_batch)], schema.clone()),
+            "memory://merge_insert_txn_props",
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+
+    let props = std::collections::HashMap::from([("reason".to_string(), "upsert".to_string())]);
+    let source_batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![2, 4])),
+            Arc::new(Int32Array::from(vec![200, 400])),
+        ],
+    )
+    .unwrap();
+    let mut builder = MergeInsertBuilder::try_new(ds.clone(), vec!["id".to_string()]).unwrap();
+    builder
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .with_transaction_properties(props.clone());
+    let job = builder.try_build().unwrap();
+    let stream = reader_to_stream(Box::new(RecordBatchIterator::new(
+        [Ok(source_batch.clone())],
+        schema.clone(),
+    )));
+    let (updated_ds, stats) = job.execute(stream).await.unwrap();
+    assert_eq!(stats.num_updated_rows, 1);
+    assert_eq!(stats.num_inserted_rows, 1);
+
+    let txn = updated_ds
+        .read_transaction()
+        .await
+        .unwrap()
+        .expect("expected merge_insert transaction");
+    assert_eq!(txn.transaction_properties.as_deref(), Some(&props));
+
+    let staged_props =
+        std::collections::HashMap::from([("reason".to_string(), "staged".to_string())]);
+    let mut staged_builder =
+        MergeInsertBuilder::try_new(updated_ds, vec!["id".to_string()]).unwrap();
+    staged_builder
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .with_transaction_properties(staged_props.clone());
+    let staged_job = staged_builder.try_build().unwrap();
+    let staged_stream = reader_to_stream(Box::new(RecordBatchIterator::new(
+        [Ok(source_batch)],
+        schema,
+    )));
+    let staged = staged_job.execute_uncommitted(staged_stream).await.unwrap();
+    assert_eq!(
+        staged.transaction.transaction_properties.as_deref(),
+        Some(&staged_props)
+    );
 }

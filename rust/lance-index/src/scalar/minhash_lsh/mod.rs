@@ -45,11 +45,14 @@
 
 mod builder;
 mod index;
+pub use index::{MinHashScanSummary, read_minhash_scan_summary};
 #[cfg(test)]
 mod tests;
 
 pub use builder::MinHashLshIndexBuilder;
-pub use index::{MinHashLshIndex, merge_minhash_indices};
+pub use index::MinHashLshIndex;
+#[allow(deprecated)]
+pub use index::merge_minhash_indices;
 
 use builder::{RowIdTransform, SignatureSource};
 
@@ -67,7 +70,6 @@ use arrow_array::{
     Array, ArrayRef, FixedSizeListArray, RecordBatch, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion_execution::SendableRecordBatchStream;
 use futures::stream::FuturesOrdered;
@@ -78,10 +80,12 @@ use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
 use lance_core::utils::tracing::{IO_TYPE_LOAD_SCALAR_PART, TRACE_IO_EVENTS};
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
+use lance_derive::async_trait;
 use lance_encoding::constants::{
     COMPRESSION_META_KEY, STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY,
 };
 use lance_select::RowAddrMask;
+use lance_table::format::IndexDetailsType;
 use lance_tokenizer::TokenStream;
 use prost::Message;
 use rayon::slice::ParallelSliceMut;
@@ -480,7 +484,7 @@ impl MinHashLshIndexParams {
 
     /// Parse the details stored in the index metadata.
     pub fn from_details_any(details: &prost_types::Any) -> Result<Self> {
-        Self::from_details(&details.to_msg::<pb::MinHashLshIndexDetails>()?)
+        Self::from_details(&decode_minhash_details(details)?)
     }
 
     fn details_hex(&self) -> Result<String> {
@@ -496,6 +500,23 @@ impl MinHashLshIndexParams {
         })?;
         Self::from_details(&details)
     }
+}
+
+/// Whether the supplied type URL declares the registered MinHash LSH details message.
+pub fn is_minhash_details_type(type_url: &str) -> bool {
+    IndexDetailsType::from_url(type_url) == Some(IndexDetailsType::MinHashLsh)
+}
+
+fn decode_minhash_details(details: &prost_types::Any) -> Result<pb::MinHashLshIndexDetails> {
+    if !is_minhash_details_type(&details.type_url) {
+        return Err(Error::invalid_input(format!(
+            "Unrecognized MinHash LSH details type {}",
+            details.type_url
+        )));
+    }
+    Ok(pb::MinHashLshIndexDetails::decode(
+        details.value.as_slice(),
+    )?)
 }
 
 /// Deterministic 64-bit generator (SplitMix64) used to derive the permutation
@@ -889,8 +910,36 @@ impl ScalarIndexPlugin for MinHashLshIndexPlugin {
         false
     }
 
+    fn current_minor_version(
+        &self,
+        _index_version: u32,
+        _index_details: &prost_types::Any,
+    ) -> Option<u32> {
+        Some(0)
+    }
+
     fn version(&self) -> u32 {
         MINHASH_LSH_INDEX_VERSION
+    }
+
+    fn row_address_version(&self) -> Option<u32> {
+        Some(MINHASH_LSH_INDEX_VERSION)
+    }
+
+    fn supports_eager_remap(&self) -> bool {
+        true
+    }
+
+    fn supports_merge(&self) -> bool {
+        true
+    }
+
+    fn supports_staged_v0_translation(&self) -> bool {
+        true
+    }
+
+    fn old_data_address_domain(&self, _reference_index: &dyn ScalarIndex) -> bool {
+        true
     }
 
     fn new_query_parser(
@@ -944,7 +993,7 @@ impl ScalarIndexPlugin for MinHashLshIndexPlugin {
     }
 
     fn details_as_json(&self, details: &prost_types::Any) -> Result<serde_json::Value> {
-        let details = details.to_msg::<pb::MinHashLshIndexDetails>()?;
+        let details = decode_minhash_details(details)?;
         let params = MinHashLshIndexParams::from_details(&details)?;
         let mut value = serde_json::to_value(&params)?;
         if let Some(object) = value.as_object_mut() {
