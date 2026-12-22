@@ -1096,6 +1096,112 @@ async fn test_update_if_ignores_values_under_null_source_struct(
     assert_eq!(updated, expected_updates);
 }
 
+/// A field read inside a computed struct, such as `coalesce`, also honors the
+/// nulls of its parents. Every row has `target.s.inner.x = 2`. Source row 2 is
+/// a null `s` over a valid `inner` with `x = 1`, so `coalesce` must fall back to
+/// the target there and only row 1 matches.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_update_if_ignores_values_under_null_struct_in_computed_parent(
+    #[values(
+        "get_field(coalesce(source.s.inner, target.s.inner), 'x') = 1",
+        "coalesce(source.s.inner, target.s.inner)['x'] = 1"
+    )]
+    condition: &str,
+    #[values(false, true)] partial_source: bool,
+    #[values(false, true)] use_index: bool,
+) {
+    let inner_fields: arrow_schema::Fields = vec![Field::new("x", DataType::Int64, true)].into();
+    let s_fields: arrow_schema::Fields = vec![Field::new(
+        "inner",
+        DataType::Struct(inner_fields.clone()),
+        true,
+    )]
+    .into();
+    let s_of = |xs: Vec<i64>, valid: Option<Vec<bool>>| -> ArrayRef {
+        let inner = StructArray::new(
+            inner_fields.clone(),
+            vec![Arc::new(Int64Array::from(xs))],
+            None,
+        );
+        Arc::new(StructArray::new(
+            s_fields.clone(),
+            vec![Arc::new(inner)],
+            valid.map(Into::into),
+        ))
+    };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("s", DataType::Struct(s_fields.clone()), true),
+        Field::new("b", DataType::Utf8, true),
+    ]));
+    let target = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..5)),
+            s_of(vec![2; 5], None),
+            Arc::new(StringArray::from(vec!["old"; 5])),
+        ],
+    )
+    .unwrap();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new([Ok(target)], schema.clone()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["id"],
+        IndexType::BTree,
+        None,
+        &ScalarIndexParams::default(),
+        false,
+    )
+    .await
+    .unwrap();
+
+    let source = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3])),
+            s_of(vec![1, 1, 3], Some(vec![true, false, true])),
+            Arc::new(StringArray::from(vec!["new"; 3])),
+        ],
+    )
+    .unwrap();
+    let source = if partial_source {
+        source.project(&[0, 1]).unwrap()
+    } else {
+        source
+    };
+    let source_schema = source.schema();
+    let (ds, stats) = MergeInsertBuilder::try_new(Arc::new(ds.clone()), vec!["id".into()])
+        .unwrap()
+        .when_matched(WhenMatched::update_if(&ds, condition).unwrap())
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .use_index(use_index)
+        .try_build()
+        .unwrap()
+        .execute_reader(RecordBatchIterator::new([Ok(source)], source_schema))
+        .await
+        .unwrap();
+    assert_eq!(stats.num_updated_rows, 1);
+
+    // Every target row starts with `x = 2`; an updated row has `x = 1` or a null `s`.
+    let after = ds.scan().try_into_batch().await.unwrap();
+    let ids = after["id"].as_primitive::<arrow_array::types::Int64Type>();
+    let structs = after["s"].as_struct();
+    let inner = structs["inner"].as_struct();
+    let xs = inner["x"].as_primitive::<arrow_array::types::Int64Type>();
+    let mut updated = (0..after.num_rows())
+        .filter(|&i| structs.is_null(i) || inner.is_null(i) || xs.value(i) != 2)
+        .map(|i| ids.value(i))
+        .collect::<Vec<_>>();
+    updated.sort_unstable();
+    assert_eq!(updated, [1]);
+}
+
 /// A literal compared with a `Float32` column the source omits is narrowed to
 /// the column's type, as for any filter: `score = 0.1` matches the stored
 /// `0.1f32`. An unqualified column only becomes a target field once bound, so

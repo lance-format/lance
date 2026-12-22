@@ -82,7 +82,9 @@ fn qualify_unqualified_columns(expr: Expr, relation: &'static str) -> Result<Exp
 /// hidden values, but a source batch comes from the caller and can hold them.
 ///
 /// The unqualified `source` and `target` structs that [`bind_struct_columns`] uses
-/// are never null, so only the parents inside them are checked.
+/// are never null, so only the parents inside them are checked. A computed parent,
+/// such as `coalesce(source.s.inner, target.s.inner)`, is guarded the same way
+/// first, so the field reads inside it honor their own parents.
 pub fn null_fields_of_null_structs(expr: Expr) -> Result<Expr> {
     expr.transform_down(|expr| {
         let mut fields = Vec::new();
@@ -94,33 +96,34 @@ pub fn null_fields_of_null_structs(expr: Expr) -> Result<Expr> {
             fields.extend(names.iter().rev());
             root = base;
         }
-        // The first entry is the field itself, the others are its parents.
-        let Some((_, parents)) = fields.split_first() else {
+        // From the outermost name in: the field itself, then its parents.
+        let Some((field, parents)) = fields.split_first() else {
             return Ok(Transformed::no(expr));
         };
-        let mut parents = parents.iter().rev();
-        let mut parent = root.clone();
-        if let Expr::Column(column) = root
+        let field = (*field).clone();
+        let mut parents = parents.iter().rev().map(|name| (*name).clone());
+        let mut parent = null_fields_of_null_structs(root.clone())?;
+        if let Expr::Column(column) = &parent
             && column.relation.is_none()
             && matches!(column.name.as_str(), "source" | "target")
         {
             let Some(top_level) = parents.next() else {
                 return Ok(Transformed::no(expr));
             };
-            parent =
-                datafusion::functions::core::get_field().call(vec![parent, (*top_level).clone()]);
+            parent = datafusion::functions::core::get_field().call(vec![parent, top_level]);
         }
         let mut has_value = parent.clone().is_not_null();
-        for field in parents {
-            parent = datafusion::functions::core::get_field().call(vec![parent, (*field).clone()]);
+        for name in parents {
+            parent = datafusion::functions::core::get_field().call(vec![parent, name]);
             has_value = has_value.and(parent.clone().is_not_null());
         }
+        let field = datafusion::functions::core::get_field().call(vec![parent, field]);
         let guarded = Expr::Case(Case::new(
             None,
-            vec![(Box::new(has_value), Box::new(expr))],
+            vec![(Box::new(has_value), Box::new(field))],
             None,
         ));
-        // The parents are guarded together, so do not guard them again.
+        // The parents are guarded together and the base was guarded above.
         Ok(Transformed::new(guarded, true, TreeNodeRecursion::Jump))
     })
     .data()
