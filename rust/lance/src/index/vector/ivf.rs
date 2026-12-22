@@ -2799,7 +2799,11 @@ async fn merge_segments_inner(
             aliased.uuid
         )));
     }
-    if segments.len() == 1 {
+    // A lone distributed RQ shard still stores row-major codes; merging it
+    // packs them into a new segment, as a merge of several shards would.
+    if segments.len() == 1
+        && !is_row_major_rq_shard(object_store, indices_dir, &segments[0]).await?
+    {
         return Ok(segments.into_iter().next().unwrap());
     }
 
@@ -2853,6 +2857,45 @@ async fn merge_segments_inner(
     Ok(merged_segment)
 }
 
+/// Whether `segment` is an IVF_RQ shard still holding row-major codes. HNSW
+/// variants are left out: a lone HNSW shard keeps its graph as built.
+async fn is_row_major_rq_shard(
+    object_store: &ObjectStore,
+    indices_dir: &Path,
+    segment: &TableIndexMetadata,
+) -> Result<bool> {
+    use lance_index::pb::vector_index_details::Compression;
+
+    let is_ivf_rq = match segment.index_details.as_deref() {
+        Some(details) => super::details::decode_vector_details(details)
+            .ok()
+            .flatten()
+            .is_some_and(|details| {
+                details.hnsw_index_config.is_none()
+                    && matches!(details.compression, Some(Compression::Rq(_)))
+            }),
+        None => false,
+    };
+    let has_auxiliary_file = segment
+        .files
+        .iter()
+        .flatten()
+        .any(|file| file.path == INDEX_AUXILIARY_FILE_NAME);
+    // `indices_dir` is the dataset's own; a segment in another base is not ours to rewrite.
+    if !is_ivf_rq || !has_auxiliary_file || segment.base_id.is_some() {
+        return Ok(false);
+    }
+    let aux_path = indices_dir
+        .clone()
+        .join(segment.uuid.to_string())
+        .join(INDEX_AUXILIARY_FILE_NAME);
+    lance_index::vector::distributed::index_merger::rq_shard_stores_row_major_codes(
+        object_store,
+        &aux_path,
+    )
+    .await
+}
+
 /// Merge the selected input segments into `final_dir`.
 ///
 /// The caller defines the source segment group explicitly. This helper reads
@@ -2869,10 +2912,7 @@ async fn merge_segments_to_dir(
 ) -> Result<Vec<IndexFile>> {
     reset_final_segment_dir(object_store, final_dir).await?;
 
-    debug_assert!(
-        segments.len() > 1,
-        "merge helper should only be used for multi-source groups"
-    );
+    debug_assert!(!segments.is_empty(), "merge helper needs a source segment");
 
     let aux_paths = segments
         .iter()

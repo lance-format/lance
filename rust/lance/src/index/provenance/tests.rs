@@ -3149,17 +3149,7 @@ async fn test_a_merge_at_its_build_version_commits_without_reading_history() {
     .await
     .unwrap();
     assert!(unverified.is_empty(), "{unverified:?}");
-    let history_reads = latest
-        .table_state
-        .object_store
-        .io_stats_incremental()
-        .requests
-        .into_iter()
-        .filter(|request| {
-            request.method.starts_with("list") || request.path.as_ref().contains("_versions")
-        })
-        .count();
-    assert_eq!(history_reads, 0);
+    assert_eq!(history_reads(&latest), 0);
 }
 
 /// Committing the merge keeps the coverage decisions: appended fragments
@@ -3425,4 +3415,291 @@ async fn test_coverage_record_file_checks_are_bounded() {
     let after_change =
         receipt::validate_staged_coverage_record(&dataset, &segment, &record, snapshot, None).await;
     assert!(!matches!(after_change, Ok(Some(_))));
+}
+
+const RQ_TEST_DIM: i32 = 16;
+
+/// Distributed IVF_RQ shards, one per fragment group, built on the current
+/// snapshot of a five-fragment table, as workers build them.
+async fn staged_rq_shards(
+    uri: &str,
+    groups: &[Vec<u32>],
+    num_bits: u8,
+) -> (Dataset, Vec<IndexMetadata>) {
+    use lance_arrow::FixedSizeListArrayExt;
+    use lance_index::vector::bq::builder::RabitQuantizer;
+    use lance_index::vector::bq::{RQBuildParams, RQRotationType};
+    use lance_index::vector::ivf::IvfBuildParams;
+    use lance_linalg::distance::MetricType;
+
+    use crate::index::vector::VectorIndexParams;
+
+    let mut dataset = write_fragmented_vector_dataset(uri, RQ_TEST_DIM).await;
+    let centroids = (0..RQ_TEST_DIM)
+        .map(|value| value as f32)
+        .chain((0..RQ_TEST_DIM).map(|value| value as f32 + 3000.0))
+        .collect::<arrow_array::Float32Array>();
+    let centroids = Arc::new(
+        arrow_array::FixedSizeListArray::try_new_from_values(centroids, RQ_TEST_DIM).unwrap(),
+    );
+    let mut rq = RQBuildParams::with_rotation_type(num_bits, RQRotationType::Fast);
+    rq.rotation = Some(
+        RabitQuantizer::new::<Float32Type>(num_bits, RQ_TEST_DIM)
+            .metadata_ref()
+            .clone(),
+    );
+    let params = VectorIndexParams::with_ivf_rq_params(
+        MetricType::L2,
+        IvfBuildParams::try_with_centroids(2, centroids).unwrap(),
+        rq,
+    );
+    let mut staged = Vec::with_capacity(groups.len());
+    for group in groups {
+        staged.push(
+            dataset
+                .create_index_builder(&["vector"], IndexType::Vector, &params)
+                .name("vector_idx".into())
+                .fragments(group.clone())
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    (dataset, staged)
+}
+
+async fn stores_row_major_rq_codes(dataset: &Dataset, segment: &IndexMetadata) -> bool {
+    let aux_path = dataset
+        .indices_dir()
+        .join(segment.uuid.to_string())
+        .join(lance_index::INDEX_AUXILIARY_FILE_NAME);
+    lance_index::vector::distributed::index_merger::rq_shard_stores_row_major_codes(
+        &dataset.table_state.object_store,
+        &aux_path,
+    )
+    .await
+    .unwrap()
+}
+
+async fn append_vector_rows(mut dataset: Dataset, appends: i32) {
+    use lance_arrow::FixedSizeListArrayExt;
+
+    for append in 0..appends {
+        let values = (0..RQ_TEST_DIM).map(|value| (value + append) as f32);
+        let vectors = arrow_array::FixedSizeListArray::try_new_from_values(
+            values.collect::<arrow_array::Float32Array>(),
+            RQ_TEST_DIM,
+        )
+        .unwrap();
+        let schema = Arc::new(arrow_schema::Schema::from(dataset.schema()));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![10_000 + append])),
+                Arc::new(vectors),
+            ],
+        )
+        .unwrap();
+        dataset
+            .append(RecordBatchIterator::new([Ok(batch)], schema), None)
+            .await
+            .unwrap();
+    }
+}
+
+fn history_reads(dataset: &Dataset) -> usize {
+    dataset
+        .table_state
+        .object_store
+        .io_stats_incremental()
+        .requests
+        .into_iter()
+        .filter(|request| {
+            request.method.starts_with("list") || request.path.as_ref().contains("_versions")
+        })
+        .count()
+}
+
+/// Packs a merged RQ segment that still holds row-major codes into a new
+/// segment, as a caller must before serving it.
+async fn pack_if_row_major(dataset: &Dataset, mut segment: IndexMetadata) -> IndexMetadata {
+    use crate::index::DatasetIndexInternalExt;
+    use crate::index::vector::builder::IvfIndexBuilder;
+    use lance_core::utils::row_addr_remap::RowAddrRemap;
+    use lance_index::metrics::NoOpMetricsCollector;
+    use lance_index::vector::bq::builder::RabitQuantizer;
+    use lance_index::vector::flat::index::FlatIndex;
+
+    if !stores_row_major_rq_codes(dataset, &segment).await {
+        return segment;
+    }
+    let index = dataset
+        .open_vector_index_from_metadata("vector", &segment, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let uuid = Uuid::new_v4();
+    let files = IvfIndexBuilder::<FlatIndex, RabitQuantizer>::new_remapper(
+        dataset.clone(),
+        "vector".to_string(),
+        dataset.indices_dir().join(uuid.to_string()),
+        index,
+    )
+    .unwrap()
+    .remap(&RowAddrRemap::empty())
+    .await
+    .unwrap();
+    segment.uuid = uuid;
+    segment.files = Some(files);
+    segment
+}
+
+/// A distributed IVF_RQ build merged on its build snapshot, from one shard or
+/// several, and packed if the merge left row-major codes. After many
+/// appends its commit check reads no table history, and it commits while
+/// another writer keeps appending.
+#[rstest::rstest]
+#[case::one_shard(vec![vec![0, 1, 2]], 1)]
+#[case::one_shard_5_bits(vec![vec![0, 1, 2]], 5)]
+#[case::two_shards(vec![vec![0, 1], vec![2]], 1)]
+#[tokio::test]
+async fn test_a_merged_rq_build_commits_without_reading_history(
+    #[case] groups: Vec<Vec<u32>>,
+    #[case] num_bits: u8,
+) {
+    let test_dir = TempStrDir::default();
+    let (mut read, staged) = staged_rq_shards(&test_dir, &groups, num_bits).await;
+    for shard in &staged {
+        assert!(stores_row_major_rq_codes(&read, shard).await);
+    }
+    let merged = read.merge_existing_index_segments(staged).await.unwrap();
+    assert_eq!(merged.dataset_version, read.manifest.version);
+    let segment = pack_if_row_major(&read, merged).await;
+
+    append_vector_rows(Dataset::open(&test_dir).await.unwrap(), 20).await;
+    let latest = Dataset::open(&test_dir).await.unwrap();
+    assert_eq!(latest.manifest.version, read.manifest.version + 20);
+    latest.table_state.object_store.io_stats_incremental();
+    let unverified =
+        unverified_coverage_at_commit(&latest, &segment, Some(&read), Some(read.manifest.version), &[])
+            .await
+            .unwrap();
+    assert!(unverified.is_empty(), "{unverified:?}");
+    assert_eq!(history_reads(&latest), 0);
+
+    let writer = tokio::spawn(append_vector_rows(
+        Dataset::open(&test_dir).await.unwrap(),
+        10,
+    ));
+    read.commit_existing_index_segments("vector_idx", "vector", vec![segment])
+        .await
+        .unwrap();
+    writer.await.unwrap();
+    let latest = Dataset::open(&test_dir).await.unwrap();
+    let covered = latest.load_indices_by_name("vector_idx").await.unwrap()[0]
+        .fragment_bitmap
+        .clone()
+        .unwrap();
+    assert_eq!(covered, RoaringBitmap::from_iter([0, 1, 2]));
+}
+
+/// A lone shard merged on a later snapshot than its build is packed and
+/// recorded against the merge snapshot, so its commit reads no history.
+#[tokio::test]
+async fn test_a_lone_rq_shard_merged_after_appends_commits_without_reading_history() {
+    let test_dir = TempStrDir::default();
+    let (built, staged) = staged_rq_shards(&test_dir, &[vec![0, 1, 2]], 1).await;
+    append_vector_rows(Dataset::open(&test_dir).await.unwrap(), 3).await;
+    let mut read = Dataset::open(&test_dir).await.unwrap();
+    assert_eq!(read.manifest.version, built.manifest.version + 3);
+    let merged = read.merge_existing_index_segments(staged).await.unwrap();
+    assert!(!stores_row_major_rq_codes(&read, &merged).await);
+    let (record, _) = read_staged_coverage_record(&read, &merged)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.snapshot_version, read.manifest.version);
+
+    append_vector_rows(Dataset::open(&test_dir).await.unwrap(), 5).await;
+    let latest = Dataset::open(&test_dir).await.unwrap();
+    latest.table_state.object_store.io_stats_incremental();
+    let unverified =
+        unverified_coverage_at_commit(&latest, &merged, Some(&read), Some(read.manifest.version), &[])
+            .await
+            .unwrap();
+    assert!(unverified.is_empty(), "{unverified:?}");
+    assert_eq!(history_reads(&latest), 0);
+    read.commit_existing_index_segments("vector_idx", "vector", vec![merged])
+        .await
+        .unwrap();
+}
+
+/// Rows moved or deleted between the build and the commit are not served
+/// from the packed segment.
+#[tokio::test]
+async fn test_a_merged_rq_build_commits_the_same_coverage() {
+    use arrow_array::cast::AsArray;
+
+    let test_dir = TempStrDir::default();
+    let (mut read, staged) = staged_rq_shards(&test_dir, &[vec![0, 1, 2]], 1).await;
+    let merged = read.merge_existing_index_segments(staged).await.unwrap();
+
+    let writer = Dataset::open(&test_dir).await.unwrap();
+    let moved = writer
+        .scan()
+        .filter("id = 0")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap()["vector"]
+        .as_fixed_size_list()
+        .value(0);
+    // The update moves the row out of fragment 0 into a new fragment.
+    let mut writer = UpdateBuilder::new(Arc::new(writer))
+        .update_where("id = 0")
+        .unwrap()
+        .set("id", "100000")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap()
+        .new_dataset;
+    // Fragment 2 holds ids 160..240.
+    Arc::make_mut(&mut writer)
+        .delete("id >= 160 AND id < 240")
+        .await
+        .unwrap();
+
+    read.commit_existing_index_segments("vector_idx", "vector", vec![merged])
+        .await
+        .unwrap();
+    let latest = Dataset::open(&test_dir).await.unwrap();
+    let covered = latest.load_indices_by_name("vector_idx").await.unwrap()[0]
+        .fragment_bitmap
+        .clone()
+        .unwrap();
+    // Fragment 2 is gone; the update only deleted a row from fragment 0.
+    assert_eq!(
+        &covered & latest.fragment_bitmap().as_ref(),
+        RoaringBitmap::from_iter([0, 1])
+    );
+
+    let nearest_ids = |query: arrow_array::ArrayRef| {
+        let latest = latest.clone();
+        async move {
+            let batch = latest
+                .scan()
+                .nearest("vector", query.as_ref(), 3)
+                .unwrap()
+                .nprobes(2)
+                .try_into_batch()
+                .await
+                .unwrap();
+            batch["id"].as_primitive::<Int32Type>().values().to_vec()
+        }
+    };
+    let ids = nearest_ids(moved).await;
+    assert_eq!(ids[0], 100000, "{ids:?}");
+    assert!(!ids.contains(&0), "{ids:?}");
 }
