@@ -340,6 +340,9 @@
 <p><code>json_extract</code> returns values in JSON format. String values include quotes (e.g., <code>"Alice"</code>), 
 numbers are returned as-is (e.g., <code>30</code>), and booleans as <code>true</code>/<code>false</code>.</p>
 </div>
+<p>Filter and projection expressions also accept <code>data.user.name</code> and
+<code>data['user']['name']</code> as shorthand for <code>json_extract(data, '$.user.name')</code>.
+SQL queries (<code>dataset.sql()</code>) and array positions still need <code>json_extract</code>.</p>
 <h4 id="json_get">json_get<a class="headerlink" href="#json_get" title="Permanent link">&para;</a></h4>
 <p>Retrieves a field or array element from JSON, returning it as JSONB for further processing.</p>
 <p><strong>Syntax:</strong> <code>json_get(json_column, key_or_index)</code></p>
