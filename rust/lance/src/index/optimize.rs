@@ -703,11 +703,11 @@ pub(crate) enum OptimizeExecution {
 async fn optimization_unavailable_reason(
     dataset: &Dataset,
     segments: &[&IndexMetadata],
-    tagged_history: Option<&IndexMetadata>,
+    has_tagged_history: bool,
     requires_local_tokenizer: bool,
 ) -> Result<Option<String>> {
     for segment in segments {
-        if tagged_history.is_some() {
+        if has_tagged_history {
             let cannot_translate = match segment_coverage_reason(dataset, segment).await? {
                 Some(MissingCoverageReason::Unsupported) => true,
                 // Scalar maintenance requires the plugin's batch remapping entry
@@ -771,10 +771,9 @@ pub(crate) async fn plan_optimize_indices_or_skip(
         );
         return Ok(None);
     }
-    let tagged_history = indices
+    let tagged = indices
         .iter()
-        .find(|index| lance_table::system_index::frag_reuse::metadata::is_tagged(index));
-    let tagged = tagged_history.is_some();
+        .any(lance_table::system_index::frag_reuse::metadata::is_tagged);
     let named = options.index_names.is_some();
     let bounded = options.max_rows_per_task.is_some() || options.max_rows_per_segment.is_some();
     let mut plan = OptimizeIndicesPlan {
@@ -820,13 +819,9 @@ pub(crate) async fn plan_optimize_indices_or_skip(
         // can dispatch tasks. Tagged histories are refused before that open.
         let requires_local_tokenizer =
             matches!(execution, OptimizeExecution::Local) || (split && !tagged);
-        if let Some(reason) = optimization_unavailable_reason(
-            dataset,
-            &segments,
-            tagged_history,
-            requires_local_tokenizer,
-        )
-        .await?
+        if let Some(reason) =
+            optimization_unavailable_reason(dataset, &segments, tagged, requires_local_tokenizer)
+                .await?
         {
             if named {
                 return Err(Error::not_supported(format!(

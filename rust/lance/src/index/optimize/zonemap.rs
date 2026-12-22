@@ -228,7 +228,7 @@ impl ZoneMapMaintenance {
         }
         let tagged = indices
             .iter()
-            .find(|s| lance_table::system_index::frag_reuse::metadata::is_tagged(s));
+            .any(lance_table::system_index::frag_reuse::metadata::is_tagged);
         // Check whole logical indices, including unreadable siblings. These
         // names were discovered, so keep the table-wide skip behavior.
         let groups = optimizable_indices(
