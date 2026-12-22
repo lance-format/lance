@@ -13,6 +13,7 @@ import lance
 import numpy as np
 import pyarrow as pa
 import pytest
+from lance._dataset.scanner import serialize_row_addrs
 from lance.sampler import (
     ShardedBatchSampler,
     ShardedFixedBatchSampler,
@@ -1582,6 +1583,79 @@ def test_maybe_sample_saved_window(tmp_path, max_takes, preserve_numpy_state):
     assert ds.take_row_ids(result["_rowid"], columns=["id"])["id"].to_pylist() == ids
 
 
+@pytest.mark.parametrize("columns", [["id"], {"id": "id"}])
+@pytest.mark.parametrize("randomize", [False, True])
+@pytest.mark.parametrize("scope", ["filter", "fragments", "slices", "window", "empty"])
+def test_batch_sampler_reads_only_saved_scan(tmp_path, scope, randomize, columns):
+    uri = tmp_path / "data.lance"
+    ds = lance.write_dataset(pa.table({"id": range(40)}), uri, max_rows_per_file=7)
+    ds.delete("id % 5 = 0")
+    fragments = ds.get_fragments()
+    options = {
+        "filter": {"filter": "id >= 11 AND id % 2 = 1"},
+        "fragments": {"fragments": [fragments[1], fragments[4]]},
+        "slices": {
+            "fragment_slices": [lance.FragmentSlice(fragments[2].fragment_id, 1, 5)]
+        },
+        "window": {"offset": 5, "limit": 17},
+        "empty": {"fragments": []},
+    }[scope]
+    view = lance.dataset(uri, default_scan_options=options)
+    selected = view.to_table(columns=["id"])["id"].to_pylist()
+
+    seen = []
+    for rank in range(2):
+        sampler = ShardedBatchSampler(rank, 2, randomize=randomize, seed=3)
+        batches = [
+            batch["id"].to_pylist()
+            for batch in sampler(view, batch_size=3, columns=columns)
+        ]
+        # Each batch still holds consecutive rows of the saved scan.
+        expected = [
+            selected[start : start + 3] for start in range(rank * 3, len(selected), 6)
+        ]
+        assert sorted(batches) == expected
+        seen.extend(row for batch in batches for row in batch)
+    assert sorted(seen) == selected
+
+
+@pytest.mark.parametrize("option", ["row_addr_allowlist", "row_addr_blocklist"])
+def test_samplers_read_only_saved_row_addrs(tmp_path, option):
+    uri = tmp_path / "data.lance"
+    ds = lance.write_dataset(pa.table({"id": range(12)}), uri, max_rows_per_file=5)
+    addrs = ds.to_table(columns=["_rowaddr"])["_rowaddr"].to_pylist()
+    mask = serialize_row_addrs([addrs[1], addrs[4], addrs[7]])
+    view = lance.dataset(uri, default_scan_options={option: mask})
+    selected = view.to_table(columns=["id"])["id"].to_pylist()
+    assert (selected == [1, 4, 7]) == (option == "row_addr_allowlist")
+
+    batches = ShardedBatchSampler(0, 1)(view, batch_size=2, columns=["id"])
+    assert [row for batch in batches for row in batch["id"].to_pylist()] == selected
+    for n in (2, 12):
+        sample = pa.Table.from_batches(maybe_sample(view, n, ["id"]))
+        rows = sample["id"].to_pylist()
+        assert len(rows) == min(n, len(selected))
+        assert set(rows) <= set(selected)
+
+
+def test_batch_sampler_saved_scan_even_batches_and_row_ids(tmp_path):
+    uri = tmp_path / "data.lance"
+    lance.write_dataset(pa.table({"id": range(40)}), uri, max_rows_per_file=7)
+    view = lance.dataset(uri, default_scan_options={"filter": "id >= 20"})
+    row_ids = view.to_table(columns=["id"], with_row_id=True).to_pydict()
+
+    ranks = []
+    for rank in range(2):
+        sampler = ShardedBatchSampler(rank, 2, even_batches=False)
+        ranks.append(
+            list(sampler(view, batch_size=4, columns=["id"], with_row_id=True))
+        )
+    # 20 rows make 5 batches, so the incomplete last group is dropped.
+    assert [len(batches) for batches in ranks] == [2, 2]
+    rows = pa.Table.from_batches(ranks[0] + ranks[1]).sort_by("id").to_pydict()
+    assert rows == {name: values[:16] for name, values in row_ids.items()}
+
+
 @pytest.mark.parametrize("rank", [0, 1])
 def test_fragment_sampler_shards_only_saved_fragments(tmp_path, rank):
     uri = tmp_path / "data.lance"
@@ -1594,3 +1668,44 @@ def test_fragment_sampler_shards_only_saved_fragments(tmp_path, rank):
         for batch in sampler(view, columns=["id"])
         for row in batch["id"].to_pylist()
     ] == fragments[rank].to_table()["id"].to_pylist()
+
+
+@pytest.mark.parametrize("search", ["nearest", "full_text_query", "full_text_search"])
+def test_maybe_sample_saved_search(tmp_path, search, preserve_numpy_state):
+    data = pa.table(
+        {
+            "id": range(20),
+            "text": ["cat"] * 4 + ["dog"] * 16,
+            "vec": pa.FixedSizeListArray.from_arrays(np.arange(40, dtype="float32"), 2),
+        }
+    )
+    dataset = lance.write_dataset(data, tmp_path)
+    if search == "nearest":
+        query = {"column": "vec", "q": np.array([0, 1], dtype="float32"), "k": 4}
+    else:
+        dataset.create_scalar_index("text", "INVERTED")
+        query = {"query": "cat", "columns": ["text"]}
+    view = lance.dataset(tmp_path, default_scan_options={search: query})
+
+    # Fewer matches than requested, but fewer requested than the table contains.
+    batches = list(maybe_sample(view, 10, "id", batch_size=2))
+    assert sorted(pa.Table.from_batches(batches)["id"].to_pylist()) == [0, 1, 2, 3]
+
+
+def test_saved_nearest_shards(tmp_path):
+    data = pa.table(
+        {
+            "id": range(20),
+            "vec": pa.FixedSizeListArray.from_arrays(np.arange(40, dtype="float32"), 2),
+        }
+    )
+    lance.write_dataset(data, tmp_path)
+    query = {"column": "vec", "q": np.array([38, 39], dtype="float32"), "k": 5}
+    view = lance.dataset(tmp_path, default_scan_options={"nearest": query})
+    ranks = []
+    for rank in range(2):
+        sampler = ShardedBatchSampler(rank, 2)
+        ranks.append(
+            [b["id"].to_pylist() for b in sampler(view, columns=["id"], batch_size=2)]
+        )
+    assert ranks == [[[19, 18], [15]], [[17, 16]]]

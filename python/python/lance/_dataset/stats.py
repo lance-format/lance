@@ -81,6 +81,71 @@ class LanceStats:
         ----------
         index_name: str
             The name of the index to get statistics for.
+
+        Returns
+        -------
+        dict
+            The statistics of the index. Keys that apply to every index type:
+
+            ``index_type``, ``name``
+                The type and the name of the index.
+            ``num_segments`` (also ``num_indices``)
+                The number of segments of the index.
+            ``segments`` (also ``indices``)
+                One dictionary per segment with the statistics of its index
+                type. The keys differ between index types.
+            ``segment_formats``
+                One dictionary per segment, in the same order, describing how
+                the segment is stored. See below.
+            ``num_segments_behind``
+                The number of segments with ``behind`` set in
+                ``segment_formats``.
+            ``num_indexed_fragments``, ``num_unindexed_fragments``
+                The number of fragments the index covers and does not cover.
+            ``num_indexed_rows``, ``num_unindexed_rows``
+                The number of rows the index covers and does not cover.
+            ``num_indexed_rows_per_delta``
+                The number of rows covered by each segment.
+            ``updated_at_timestamp_ms``
+                When the newest segment was created, in milliseconds since the
+                Unix epoch, or None if it is not recorded.
+
+            Each entry of ``segment_formats`` has these keys:
+
+            ``uuid``
+                The UUID of the segment.
+            ``results_are_row_addrs``
+                True if the segment stores row addresses,
+                ``(fragment_id << 32) | offset``, rather than stable row IDs.
+                It is only meaningful on a dataset with stable row IDs. Without
+                stable row IDs a row ID is a row address, yet the value is
+                False for the segments of scalar and vector indices alike, so
+                do not read False there as "stores stable row IDs". On a
+                dataset with stable row IDs, check it on every segment before
+                compacting with ``defer_index_remap=True``.
+            ``minor_version``, ``current_minor_version``, ``behind``
+                The minor version of the layout the segment was written in,
+                the minor version the index type writes now, and whether the
+                segment is behind. Only a dataset that tracks minor versions
+                (see :py:meth:`lance.LanceDataset.start_tracking_index_minor_versions`)
+                has segments behind. ``optimize.optimize_indices`` rebuilds
+                them within the budget ``max_rows_to_upgrade``.
+
+        Examples
+        --------
+        Check whether every segment of an index stores row addresses:
+
+        >>> import tempfile
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> with tempfile.TemporaryDirectory() as tmp:
+        ...     ds = lance.write_dataset(
+        ...         pa.table({"id": [1, 2, 3]}), tmp, enable_stable_row_ids=True
+        ...     )
+        ...     ds.create_scalar_index("id", "BTREE", name="id_idx")
+        ...     stats = ds.stats.index_stats("id_idx")
+        ...     all(s["results_are_row_addrs"] for s in stats["segment_formats"])
+        True
         """
         index_stats = json.loads(self._ds.index_statistics(index_name))
         return index_stats
@@ -195,6 +260,91 @@ class LanceStats:
             )
         """
         return pa.Table.from_batches([self._ds.zone_statistics(index_name)])
+
+    def zone_null_rows(self, index_name: str) -> Optional[pa.Array]:
+        """
+        Exact null row positions from a ZoneMap index.
+
+        The array is built from the persisted null bitmap and does not scan
+        data files. ``zone_statistics()`` reports per-zone ``null_count``;
+        this method returns the exact positions. Values are row addresses
+        when stable row ids are off, and row ids when they are on. Later
+        deletions do not remove stored positions. After compaction and
+        version cleanup, stable row ids are recovered from remaining rewrite
+        metadata when the training snapshot is gone.
+
+        Parameters
+        ----------
+        index_name : str
+            Name of the ZoneMap index.
+
+        Returns
+        -------
+        pyarrow.Array or None
+            Sorted ``uint64`` positions of null rows. ``None`` when any
+            segment of the index has no persisted null bitmap.
+
+        Raises
+        ------
+        ValueError
+            If ``index_name`` does not exist or is not a ZoneMap index.
+
+        Examples
+        --------
+        .. code-block:: python
+
+            null_rows = dataset.stats.zone_null_rows("x_zonemap")
+            if null_rows is not None:
+                print(null_rows.to_pylist())
+        """
+        return self._ds.zone_null_rows(index_name)
+
+    def bitmap_value_counts(
+        self, index_name: str, fragment_ids: Optional[List[int]] = None
+    ) -> pa.Table:
+        """
+        Per-fragment value counts from a BITMAP index.
+
+        The table is built from the index bitmaps and does not scan data files.
+        Counts are membership at index-build time: later deletions are not
+        subtracted. Each segment contributes only fragments it currently
+        covers, so leftover postings after an in-place rewrite are not
+        counted with a later replacement. ``fragment_ids`` limits the result
+        to those fragments.
+
+        Parameters
+        ----------
+        index_name : str
+            Name of the BITMAP index.
+        fragment_ids : list of int, optional
+            Fragments to count. ``None`` counts every fragment covered by the
+            index. An empty list, or fragments outside the current BITMAP
+            coverage, returns a zero-row table with the same columns.
+
+        Returns
+        -------
+        pyarrow.Table
+            One row per ``(fragment_id, value)`` pair with a positive count.
+            Columns are ``fragment_id``, ``value``, and ``count``. ``value`` is
+            nullable; a null means the indexed column's null value.
+
+        Raises
+        ------
+        ValueError
+            If ``index_name`` does not exist or is not a BITMAP index.
+
+        Examples
+        --------
+        .. code-block:: python
+
+            counts = dataset.stats.bitmap_value_counts(
+                "status_bitmap", fragment_ids=[1]
+            )
+            print(counts.select(["fragment_id", "value", "count"]))
+        """
+        return pa.Table.from_batches(
+            [self._ds.bitmap_value_counts(index_name, fragment_ids)]
+        )
 
     def column_layout_stats(self) -> List[FragmentColumnLayoutStats]:
         """

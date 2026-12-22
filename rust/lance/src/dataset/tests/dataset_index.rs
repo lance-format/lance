@@ -10288,6 +10288,75 @@ async fn test_json_inverted_flat_match_query() {
     assert_eq!(2, batch.num_rows());
 }
 
+/// An index created with no rows to train on must still tokenize the column as
+/// JSON, for the rows it has not indexed yet and for those `optimize_indices` adds.
+#[rstest]
+#[case::empty_table(true)]
+#[case::untrained(false)]
+#[tokio::test]
+async fn test_json_inverted_created_without_training_rows(#[case] empty_table: bool) {
+    let batch = json_batch(vec![
+        r#"{"title":"red fox"}"#,
+        r#"{"title":"blue bird"}"#,
+        r#"{"title":"grey fox"}"#,
+        r#"{"body":"fox"}"#,
+    ]);
+    let schema = batch.schema();
+    let initial = if empty_table {
+        batch.slice(0, 0)
+    } else {
+        batch.clone()
+    };
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(initial)], schema.clone()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    dataset
+        .create_index_builder(
+            &["json"],
+            IndexType::Inverted,
+            &InvertedIndexParams::default(),
+        )
+        .name("json_idx".into())
+        .train(empty_table)
+        .await
+        .unwrap();
+    if empty_table {
+        dataset
+            .append(RecordBatchIterator::new([Ok(batch)], schema), None)
+            .await
+            .unwrap();
+    }
+
+    for is_optimized in [false, true] {
+        if is_optimized {
+            dataset
+                .optimize_indices(&OptimizeOptions::default())
+                .await
+                .unwrap();
+        }
+        let unindexed = dataset.unindexed_fragments("json_idx").await.unwrap();
+        assert_eq!(unindexed.is_empty(), is_optimized);
+
+        let query = MatchQuery::new("title,str,fox".into()).with_column(Some("json".into()));
+        let hits = dataset
+            .scan()
+            .with_row_id()
+            .full_text_search(FullTextSearchQuery::new_query(FtsQuery::Match(query)))
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let mut ids = hits[ROW_ID].as_primitive::<UInt64Type>().values().to_vec();
+        ids.sort_unstable();
+        assert_eq!(ids, [0, 2], "is_optimized={is_optimized}");
+    }
+}
+
 #[tokio::test]
 async fn test_json_inverted_segment_merge() {
     let batch = json_batch(vec![
@@ -11684,4 +11753,80 @@ async fn test_scalar_index_plan_reports_row_coverage() {
 
     let analyzed = scan.analyze_plan().await.unwrap();
     assert!(analyzed.contains("indexed_rows=64/128"), "{analyzed}");
+}
+
+/// The path of a text field inside list elements has no single projectable field,
+/// so rows an append left uncovered must be read through the FTS traversal.
+#[tokio::test]
+async fn test_list_struct_compound_fts_with_unindexed_rows() {
+    let texts: ArrayRef = Arc::new(StringArray::from(vec!["alpha", "beta", "alpha", "beta"]));
+    let elements = StructArray::from(vec![
+        (
+            Arc::new(Field::new("n", DataType::Int32, true)),
+            Arc::new(Int32Array::from_iter_values(0..4)) as ArrayRef,
+        ),
+        (Arc::new(Field::new("text", DataType::Utf8, true)), texts),
+    ]);
+    // Rows: [alpha, beta], [alpha], [], [beta].
+    let docs = ListArray::new(
+        Arc::new(Field::new("item", elements.data_type().clone(), true)),
+        arrow_buffer::OffsetBuffer::from_lengths([2, 1, 0, 1]),
+        Arc::new(elements),
+        None,
+    );
+    let batch = RecordBatch::try_from_iter([("docs", Arc::new(docs) as ArrayRef)]).unwrap();
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], schema.clone()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["docs.text"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    dataset
+        .append(RecordBatchIterator::new([Ok(batch)], schema), None)
+        .await
+        .unwrap();
+
+    let appended = 1_u64 << 32;
+    let queries: [(FtsQuery, Vec<u64>); 2] = [
+        (
+            MultiMatchQuery::try_new("alpha".to_owned(), vec!["docs.text".to_owned()])
+                .unwrap()
+                .into(),
+            vec![0, 1, appended, appended + 1],
+        ),
+        (
+            BooleanQuery::new([
+                (Occur::Must, compound_match_query("alpha", "docs.text", 1.0)),
+                (
+                    Occur::MustNot,
+                    compound_match_query("beta", "docs.text", 1.0),
+                ),
+            ])
+            .into(),
+            vec![1, appended + 1],
+        ),
+    ];
+    for (query, expected) in queries {
+        let plan = compound_fts_plan(&dataset, query.clone(), 10).await;
+        assert_contains!(&plan, "HybridCompoundFtsScorer");
+        let mut row_ids = compound_fts_results(&dataset, query, Some(10))
+            .await
+            .into_iter()
+            .map(|(row_id, _)| row_id)
+            .collect::<Vec<_>>();
+        row_ids.sort_unstable();
+        assert_eq!(row_ids, expected, "{plan}");
+    }
 }

@@ -110,6 +110,10 @@ impl CompressionStrategy for Strategy {
         true
     }
 
+    fn allows_fixed_packed_struct_full_zip(&self) -> bool {
+        true
+    }
+
     fn create_dictionary_index_compressor(
         &self,
         field: &Field,

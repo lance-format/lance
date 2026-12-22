@@ -536,10 +536,13 @@ class FixedShapeImageTensorArray(ImageArray):
         """
         Encode FixedShapeImageTensorArray to PNG bytes and return an EncodedImageArray.
 
+        Null images stay null.
+
         Parameters
         ----------
         encoder : Callable[np.ndarray], optional
-            An encoder function that takes a numpy.ndarray and returns an encoded image.
+            A function that takes a numpy.ndarray of images and returns an Arrow array
+            with one encoded image each. It receives only the images that are not null.
         storage_type : pa.DataType, optional
             The storage type to use for the encoded images. Default is pa.binary().
             To support arrays with more than 2GiB of data, use pa.large_binary().
@@ -590,9 +593,20 @@ class FixedShapeImageTensorArray(ImageArray):
                     "encoder argument."
                 )
 
-        return EncodedImageArray.from_storage(
-            EncodedImageType(storage_type), encoder(self.to_numpy())
-        )
+        if self.null_count == 0:
+            encoded = encoder(self.to_numpy())
+        elif self.null_count == len(self):
+            encoded = pa.nulls(len(self), storage_type)
+        else:
+            # A null image has no pixels to encode. Encode the others, then put
+            # each one back at its position.
+            valid = self.is_valid()
+            present = type(self).from_storage(self.type, self.storage.filter(valid))
+            mask = valid.to_numpy(zero_copy_only=False)
+            positions = pa.array(np.cumsum(mask) - 1, mask=~mask)
+            encoded = encoder(present.to_numpy()).take(positions)
+
+        return EncodedImageArray.from_storage(EncodedImageType(storage_type), encoded)
 
 
 class ImageScalar(pa.ExtensionScalar):

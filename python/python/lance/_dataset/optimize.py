@@ -140,6 +140,20 @@ class DatasetOptimizer:
         defer_index_remap: bool, optional
             Whether to defer index remapping during compaction. If not specified,
             uses the manifest config value, or False.
+
+            A dataset with stable row IDs can defer remapping only if every index
+            stores row addresses (``results_are_row_addrs`` in the
+            ``segment_formats`` of ``dataset.stats.index_stats(name)``). Otherwise
+            compaction fails with "Cannot compact with defer_index_remap" and lists
+            the indices it cannot confirm. A vector index built on such a dataset
+            stores stable row IDs by default, so compact without
+            ``defer_index_remap`` there. Rebuild a scalar index written by an older
+            release with ``create_scalar_index(..., replace=True)``.
+
+            The first deferred compaction on a dataset with stable row IDs also
+            sets a feature flag. Lance releases older than 17 cannot open that
+            version or any later one, even after the fragment reuse index is
+            cleaned up.
         num_threads: int, optional
             The number of threads to use when performing compaction. If not
             specified, defaults to the number of cores on the machine.

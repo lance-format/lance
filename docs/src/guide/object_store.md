@@ -243,7 +243,8 @@ A dataset can register additional base paths that store part of its data, and ea
 base may live in a different bucket, account, or storage provider. A storage option
 key of the form `base_<id>.<key>` applies `<key>` only to the base path with that
 manifest id. Every base inherits the unscoped options; base-scoped entries add to or
-override them for that base only.
+override them for that base only, whichever accepted spelling of the S3, Azure or GCS
+option each side uses.
 
 ```python
 import lance
@@ -267,8 +268,8 @@ sequentially starting at 1, in order) and can be inspected with
 primary storage unless that path was explicitly registered as a base.
 
 Keys that do not match `base_<id>.<key>` exactly (e.g. `base_url`) are treated as
-regular storage options. Exact per-base parameter maps (`base_store_params`, keyed
-by base path URI) take precedence over base-scoped keys for that base.
+regular storage options. Per-base parameter maps (`base_store_params`, keyed
+by base path URI or URI prefix) take precedence over base-scoped keys for that base.
 
 ## S3 Configuration
 
