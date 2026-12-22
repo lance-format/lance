@@ -1081,6 +1081,9 @@ impl PostingIterator {
             }
             return;
         }
+        // Give each frequency slice the same extent as its doc IDs so
+        // the merge can check both arrays with a single index per side.
+        let out_freqs = &mut out_freqs[..docs.len()];
         let shift = match &self.list {
             PostingList::Compressed(list) => list.block_shift(),
             PostingList::Plain(_) => return,
@@ -1117,19 +1120,20 @@ impl PostingIterator {
                     let compressed = unsafe { &*self.ensure_compressed_block_ptr(list, block_idx) };
                     let mut j = self.index & mask;
                     let n = compressed.doc_ids.len();
+                    let freqs = &compressed.freqs[..n];
                     while i < docs.len() && j < n {
                         let block_doc = u64::from(compressed.doc_ids[j]);
                         if block_doc < docs[i] {
                             j += 1;
                         } else if block_doc == docs[i] {
-                            out_freqs[i] = compressed.freqs[j];
+                            out_freqs[i] = freqs[j];
                             i += 1;
                             j += 1;
                         } else {
                             i += 1;
                         }
                     }
-                    let stay = (j < n).then(|| (compressed.doc_ids[j], compressed.freqs[j]));
+                    let stay = (j < n).then(|| (compressed.doc_ids[j], freqs[j]));
                     (stay, j)
                 }
                 PostingList::Plain(_) => return,
