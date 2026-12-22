@@ -635,8 +635,8 @@ sequentially starting at 1, in order) and can be inspected with
 <code>DatasetBasePath</code>; its iteration order is unspecified, and it does not include the
 primary storage unless that path was explicitly registered as a base.</p>
 <p>Keys that do not match <code>base_&lt;id&gt;.&lt;key&gt;</code> exactly (e.g. <code>base_url</code>) are treated as
-regular storage options. Exact per-base parameter maps (<code>base_store_params</code>, keyed
-by base path URI) take precedence over base-scoped keys for that base.</p>
+regular storage options. Per-base parameter maps (<code>base_store_params</code>, keyed
+by base path URI or URI prefix) take precedence over base-scoped keys for that base.</p>
 <h2 id="s3-configuration">S3 Configuration<a class="headerlink" href="#s3-configuration" title="Permanent link">&para;</a></h2>
 <p>S3 (and S3-compatible stores) have additional configuration options that configure
 authorization and S3-specific features (such as server-side encryption).</p>
