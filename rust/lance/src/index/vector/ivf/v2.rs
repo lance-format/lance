@@ -1305,6 +1305,10 @@ pub(crate) trait IvfStateEntry: DeepSizeOf + Send + Sync + 'static {
         &self,
     ) -> Option<lance_index::vector::bq::storage::RabitQuantizationMetadata>;
 
+    fn query_summary(&self) -> Result<super::VectorQuerySummary>;
+
+    fn planning_info(&self, index_version: i32) -> Result<super::VectorSegmentPlanningInfo>;
+
     /// Whether the state carries a prebuilt quantizer for its reconstructions.
     #[cfg(test)]
     fn has_quantizer(&self) -> bool;
@@ -1584,6 +1588,64 @@ impl<Q: Quantization + 'static> IvfStateEntry for IvfIndexState<Q> {
         (&self.metadata as &dyn std::any::Any)
             .downcast_ref::<lance_index::vector::bq::storage::RabitQuantizationMetadata>()
             .cloned()
+    }
+
+    fn query_summary(&self) -> Result<super::VectorQuerySummary> {
+        let ivf_dim = self.ivf.dimension();
+        let dimension = if ivf_dim != 0 {
+            ivf_dim
+        } else if let Some(quantizer) = &self.quantizer {
+            super::quantizer_dimension(quantizer)
+        } else {
+            let quantizer = Q::from_metadata(&self.metadata, self.distance_type)?;
+            super::quantizer_dimension(&quantizer)
+        };
+        Ok(super::VectorQuerySummary {
+            metric: self.distance_type,
+            dimension,
+            sub_index_type: (self.sub_index_type, self.quantization_type),
+            quantization_type: self.quantization_type,
+        })
+    }
+
+    fn planning_info(&self, index_version: i32) -> Result<super::VectorSegmentPlanningInfo> {
+        let owned_quantizer;
+        let quantizer = match &self.quantizer {
+            Some(quantizer) => quantizer,
+            None => {
+                owned_quantizer = Q::from_metadata(&self.metadata, self.distance_type)?;
+                &owned_quantizer
+            }
+        };
+        let ivf_dim = self.ivf.dimension();
+        let dimension = if ivf_dim != 0 {
+            ivf_dim
+        } else {
+            super::quantizer_dimension(quantizer)
+        };
+        let query = super::VectorQuerySummary {
+            metric: self.distance_type,
+            dimension,
+            sub_index_type: (self.sub_index_type, self.quantization_type),
+            quantization_type: quantizer.quantization_type(),
+        };
+        let type_id = match self.sub_index_type {
+            SubIndexType::Flat => std::any::TypeId::of::<IVFIndex<FlatIndex, Q>>(),
+            SubIndexType::Hnsw => std::any::TypeId::of::<IVFIndex<HNSW, Q>>(),
+        };
+        let model = super::VectorSegmentModelRef::from_parts(
+            type_id,
+            index_version,
+            false,
+            query,
+            self.ivf.centroids_array(),
+            quantizer,
+        );
+        Ok(super::VectorSegmentPlanningInfo {
+            model,
+            num_partitions: self.ivf.num_partitions(),
+            partition_lengths: self.aux_ivf.lengths.clone(),
+        })
     }
 
     #[cfg(test)]
