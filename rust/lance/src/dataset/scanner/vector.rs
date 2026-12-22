@@ -2012,9 +2012,13 @@ impl Scanner {
             .data_storage_format
             .lance_file_format()
             == lance_file::version::ConcreteFileVersion::V1;
-        // The legacy storage scan keeps identifying its rows by `_rowid`.
+        // The legacy storage scan keeps identifying its rows by `_rowid`. So
+        // does a dataset without stable row ids: there the two columns hold the
+        // same values, so `_rowaddr` saves nothing, and `_rowid` is the column
+        // executors that predate address-domain prefilters can load.
+        let scan_row_addrs = !is_legacy && self.dataset.manifest.uses_stable_row_ids();
         let identity_projection = match identity {
-            UncoveredRowIdentity::RowAddr if !is_legacy => {
+            UncoveredRowIdentity::RowAddr if scan_row_addrs => {
                 self.dataset.empty_projection().with_row_addr()
             }
             _ => self.dataset.empty_projection().with_row_id(),

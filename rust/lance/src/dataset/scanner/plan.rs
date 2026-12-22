@@ -3059,18 +3059,21 @@ mod tests {
                 ))
             );
         } else {
-            // A scanned source identifies rows the way its consumer asked.
+            // A scanned source identifies rows the way its consumer asked,
+            // except without stable row ids, where it keeps `_rowid`.
+            let identity = if stable_row_ids { ROW_ADDR } else { ROW_ID };
+            assert!(plan.schema().column_with_name(identity).is_some());
             let actual: BTreeSet<_> = batches
                 .iter()
                 .flat_map(|batch| {
-                    batch[ROW_ADDR]
+                    batch[identity]
                         .as_primitive::<UInt64Type>()
                         .values()
                         .iter()
                         .copied()
                 })
                 .collect();
-            assert_eq!(actual, expected_in(ROW_ADDR));
+            assert_eq!(actual, expected_in(identity));
         }
     }
 
