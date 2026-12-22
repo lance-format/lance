@@ -514,7 +514,9 @@ impl Scanner {
             let ann_node = match vector_type {
                 DataType::FixedSizeList(_, _) => {
                     // Apply bounds before the ANN heaps cut their candidate
-                    // lists. An exact re-score later uses the original bounds.
+                    // lists, except for the upper bound of a refined search,
+                    // which the ANN node leaves to refinement. An exact
+                    // re-score later uses the original bounds.
                     let ann_query = if rescored_exactly || ann_score_scale != 1.0 {
                         Query {
                             lower_bound: q.lower_bound.map(|lower| lower * native_distance_scale),
@@ -534,18 +536,29 @@ impl Scanner {
                     .await?
                 }
                 DataType::List(_) => {
+                    // WARP and XTR scores are approximate too, so a refined
+                    // search leaves the upper bound to refinement here as well.
+                    let ann_query = Query {
+                        upper_bound: q.upper_bound.filter(|_| q.refine_factor.is_none()),
+                        ..ann_query
+                    };
                     // XTR remains for the indices WARP cannot search.
                     if warp_supports_segments(&self.dataset, &q.column, &index_segments).await? {
                         self.multivec_warp_ann(
-                            &q,
+                            &ann_query,
                             &index_segments,
                             filter_plan,
                             overlay_block.clone(),
                         )
                         .await?
                     } else {
-                        self.multivec_ann(&q, &index_segments, filter_plan, overlay_block.clone())
-                            .await?
+                        self.multivec_ann(
+                            &ann_query,
+                            &index_segments,
+                            filter_plan,
+                            overlay_block.clone(),
+                        )
+                        .await?
                     }
                 }
                 _ => unreachable!(),
@@ -788,12 +801,17 @@ impl Scanner {
             return Ok(false);
         }
 
+        // The adaptive batch search would drop refinement candidates whose
+        // approximate distance is past the upper bound. Single-key search
+        // leaves that bound to refinement.
+        let adaptive_upper_bound = adaptive && q.refine_factor.is_some() && q.upper_bound.is_some();
+
         // PQ and SQ use the same accumulator as sequential scalar search.
         // RQ can select different candidates even within a single partition.
         let supports = |ty| match ty {
             IndexType::IvfFlat => !quantized,
-            IndexType::IvfPq => !quantized && (!mixed || sequential),
-            IndexType::IvfSq => !mixed || sequential,
+            IndexType::IvfPq => !quantized && !adaptive_upper_bound && (!mixed || sequential),
+            IndexType::IvfSq => !adaptive_upper_bound && (!mixed || sequential),
             IndexType::IvfRq => !mixed && !adaptive,
             _ => false,
         };
@@ -910,6 +928,15 @@ impl Scanner {
             // the original query for exact rescoring.
             batch_query.lower_bound = q.lower_bound.map(|bound| bound * native_distance_scale);
             batch_query.upper_bound = q.upper_bound.map(|bound| bound * native_distance_scale);
+        }
+        if q.refine_factor.is_some()
+            && self.quantized_refine_factor.is_none()
+            && q.maximum_nprobes == Some(q.minimum_nprobes)
+        {
+            // BatchRefineExec applies the upper bound to exact distances. On
+            // approximate ones it could only lose rows that are in range.
+            // Adaptive probing needs it to decide when to stop.
+            batch_query.upper_bound = None;
         }
         let prefilter_source = self
             .ann_prefilter_source(filter_plan, index_segments)
