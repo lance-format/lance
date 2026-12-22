@@ -116,8 +116,8 @@ pub struct WriteParams<S> {
     /// unscoped options that every base inherits.
     pub store_params: Option<ObjectStoreParams>,
 
-    /// Exact object store params per base path URI, taking precedence over
-    /// `base_<id>.<key>` storage options in [`Self::store_params`]. See
+    /// Object store params per base path URI or URI prefix, taking precedence
+    /// over `base_<id>.<key>` storage options in [`Self::store_params`]. See
     /// [`Self::with_base_store_params`].
     pub base_store_params: Option<HashMap<String, ObjectStoreParams>>,
 
@@ -226,10 +226,11 @@ pub struct WriteParams<S> {
     /// Default is false.
     pub disable_transaction_file: bool,
 
-    /// If true, eligible small single-PUT `Append` writes overlap background
-    /// data-file uploads with pre-commit `_versions/` catch-up, rebase, and
-    /// manifest staging, strictly gating final manifest publication on a
-    /// durability barrier so readers never observe an uncommitted data file.
+    /// If true, eligible small single-PUT `Append` and committed `MergeInsert`
+    /// writes overlap background data-file uploads with pre-commit `_versions/`
+    /// catch-up, rebase, and manifest staging, strictly gating final manifest
+    /// publication on a durability barrier so readers never observe an
+    /// uncommitted data file.
     ///
     /// Default is false.
     pub overlap_data_manifest_write: bool,
@@ -385,9 +386,10 @@ impl<S> WriteParams<S> {
             .unwrap_or_default()
     }
 
-    /// Set exact runtime object store params for a registered base path.
+    /// Set runtime object store params for a registered base path.
     ///
-    /// These params are used as-is for that base, taking precedence over
+    /// `base_path` is a base path URI or a prefix of one; the most specific
+    /// match applies. The params are used as-is, taking precedence over
     /// `base_<id>.<key>` storage options in `store_params`. The write-level
     /// default `store_params` remain the fallback for bases without an
     /// explicit binding.

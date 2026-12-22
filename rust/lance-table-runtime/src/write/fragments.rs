@@ -114,6 +114,7 @@ async fn do_write_fragments_impl<OpenWriter, OpenWriterFuture>(
     preassigned_data_file_name: Option<Arc<String>>,
     created_blob_payloads: Option<BlobPayloadInventory>,
     mut dictionary_budget: Option<DictionaryValueBudget>,
+    pending_single_puts: Option<PendingSinglePutCollector>,
 ) -> Result<Vec<Fragment>>
 where
     OpenWriter: Fn(Arc<ObjectStore>, Schema, Path, WriterOptions) -> OpenWriterFuture + Send + Sync,
@@ -415,6 +416,12 @@ where
     drop(buffered_reader);
 
     if let Err(error) = write_result {
+        // Wait for any deferred single-PUT uploads started during this call
+        // before deleting written fragment files so cleanup cannot race an
+        // in-flight upload and leave an orphan behind.
+        if let Some(pending) = &pending_single_puts {
+            let _ = pending.wait_all().await;
+        }
         // A retry can reuse a preassigned file and its sidecars. Their paths
         // alone do not establish that this attempt owns them.
         if !has_preassigned_file_name {
@@ -904,6 +911,7 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
         }
         ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 => None,
     };
+    let pending_for_open = pending_single_puts.clone();
     do_write_fragments_impl(
         version,
         dataset,
@@ -914,7 +922,7 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
         params,
         move |object_store, schema, base_dir, options| {
             let sidecar_rewrite = sidecar_rewrite.clone();
-            let pending_single_puts = pending_single_puts.clone();
+            let pending_single_puts = pending_for_open.clone();
             async move {
                 let mut options = options;
                 options.sidecar_rewrite = sidecar_rewrite;
@@ -929,6 +937,7 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
         preassigned_data_file_name,
         created_blob_payloads,
         dictionary_budget,
+        pending_single_puts,
     )
     .await
 }
@@ -1378,6 +1387,7 @@ mod tests {
             None,
             None,
             SeedCollector::disabled(),
+            None,
             None,
             None,
             None,

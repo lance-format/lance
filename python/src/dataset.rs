@@ -1293,6 +1293,28 @@ impl Dataset {
         Ok(PyBytes::new(py, &statistics))
     }
 
+    #[pyo3(signature = (query, *, index_name, statistics, expected_snapshot_identity, max_import_bytes))]
+    #[allow(clippy::too_many_arguments)]
+    fn checked_indexed_bm25(
+        &self,
+        py: Python<'_>,
+        query: PyFullTextQuery,
+        index_name: String,
+        statistics: &Bound<'_, PyBytes>,
+        expected_snapshot_identity: &str,
+        max_import_bytes: &Bound<'_, PyAny>,
+    ) -> PyResult<crate::fts::PyCheckedIndexedBm25> {
+        crate::fts::PyCheckedIndexedBm25::import(
+            py,
+            self.ds.clone(),
+            query,
+            index_name,
+            statistics,
+            expected_snapshot_identity,
+            max_import_bytes,
+        )
+    }
+
     /// Remap row addresses across compactions still recorded in the
     /// fragment-reuse index. Rows a compaction dropped become null. The index
     /// retains only recent rounds (older ones are pruned as index remap catches
@@ -2610,13 +2632,14 @@ impl Dataset {
     }
 
     /// Deep clone the selected version into a new dataset.
-    #[pyo3(signature = (target_path, reference, storage_options=None))]
+    #[pyo3(signature = (target_path, reference, storage_options=None, *, resume=false))]
     fn deep_clone(
         &mut self,
         py: Python,
         target_path: String,
         reference: Option<Bound<PyAny>>,
         storage_options: Option<HashMap<String, String>>,
+        resume: bool,
     ) -> PyResult<Self> {
         let store_params = storage_options.as_ref().map(|opts| ObjectStoreParams {
             storage_options_accessor: Some(Arc::new(
@@ -2630,7 +2653,7 @@ impl Dataset {
         let ds = rt()
             .block_on(
                 Some(py),
-                new_self.deep_clone(&target_path, reference, store_params),
+                new_self.deep_clone_with_resume(&target_path, reference, store_params, resume),
             )?
             .map_err(|err: Error| PyIOError::new_err(err.to_string()))?;
 
@@ -3572,6 +3595,38 @@ impl Dataset {
     ) -> PyResult<Bound<'py, PyAny>> {
         let batch = rt()
             .block_on(None, self.ds.statistics().zone_statistics(&index_name))?
+            .infer_error()?;
+        batch.to_pyarrow(py)
+    }
+
+    /// Exact ZoneMap null row positions, or ``None`` when no null bitmap is persisted.
+    #[pyo3(signature = (index_name))]
+    fn zone_null_rows<'py>(
+        &self,
+        py: Python<'py>,
+        index_name: String,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let rows = rt()
+            .block_on(None, self.ds.statistics().zone_null_rows(&index_name))?
+            .infer_error()?;
+        rows.map(|array| array.to_data().to_pyarrow(py)).transpose()
+    }
+
+    /// Per-fragment value counts for a BITMAP index, as one Arrow record batch.
+    #[pyo3(signature = (index_name, fragment_ids=None))]
+    fn bitmap_value_counts<'py>(
+        &self,
+        py: Python<'py>,
+        index_name: String,
+        fragment_ids: Option<Vec<u32>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let batch = rt()
+            .block_on(
+                None,
+                self.ds
+                    .statistics()
+                    .bitmap_value_counts(&index_name, fragment_ids.as_deref()),
+            )?
             .infer_error()?;
         batch.to_pyarrow(py)
     }

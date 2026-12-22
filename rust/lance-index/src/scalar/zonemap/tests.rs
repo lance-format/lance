@@ -7934,6 +7934,12 @@ async fn test_zonemap_calculate_included_frags_uses_bounded_batch_remapping() {
         version: ZoneMapIndexVersion::V1,
     };
 
+    assert_eq!(
+        index.stored_fragment_ids().unwrap(),
+        RoaringBitmap::from_iter([7u32])
+    );
+    assert_eq!(spy.calls.load(Ordering::SeqCst), 0);
+
     let frags = index.calculate_included_frags().await.unwrap();
     assert_eq!(frags, RoaringBitmap::from_iter([42u32]));
     assert_eq!(spy.calls.load(Ordering::SeqCst), 2);

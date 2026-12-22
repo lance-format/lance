@@ -131,7 +131,12 @@ impl FragmentReadContext {
             fragment_id,
             field_id_offset as i32,
             *max_field_id,
-            Some(&self.storage().metadata_cache.file_metadata_cache(&path)),
+            Some(
+                &self
+                    .storage()
+                    .metadata_cache
+                    .data_file_metadata_cache(&object_store.store_prefix, &path),
+            ),
         )
         .await?;
         let initialized_schema = reader.schema().project_by_schema(

@@ -533,17 +533,20 @@ impl<'a> TransactionRebase<'a> {
                         return Ok(());
                     }
 
-                    // A row-moving update (RewriteRows) relocates the rows it
-                    // touches out to new fragments; only the rows it actually
-                    // moved lose their overlay, so we conflict only when the
-                    // moved rows intersect the overlay's coverage.
-                    let moves_rows = !self_new_fragments.is_empty()
-                        && matches!(self_update_mode, Some(UpdateMode::RewriteRows) | None);
+                    // A row-moving or delete-only update (RewriteRows or None)
+                    // chooses its rows by reading values at its read version,
+                    // and an overlay covering one of those rows may have
+                    // changed the value the operation matched on (and a moved
+                    // row also drops its overlay value). Retry so the operation
+                    // is re-evaluated against the overlaid values; an overlay
+                    // that only covers kept rows is compatible.
+                    //
                     // `affected_rows` holds the physical offsets (per fragment)
-                    // this update moved. The overlay's coverage is in the same
-                    // physical-offset space, so we can intersect the two in
-                    // memory. Without affected rows we cannot be precise, so we
-                    // fall back to a fragment-granular conflict.
+                    // this update removes or moves, the same space as the
+                    // overlay's coverage. Without per-fragment offsets (a
+                    // whole-fragment removal, a full-fragment selection, or a
+                    // commit that did not supply them) we cannot be precise, so
+                    // we fall back to a fragment-granular conflict.
                     for group in groups {
                         if !self.modified_fragment_ids.contains(&group.fragment_id) {
                             continue;
@@ -565,21 +568,15 @@ impl<'a> TransactionRebase<'a> {
                                 self.retryable_conflict_err(other_transaction, other_version)
                             );
                         }
-                        if !moves_rows {
-                            continue;
-                        }
-                        let Some(affected_rows) = self.affected_rows else {
-                            return Err(
-                                self.retryable_conflict_err(other_transaction, other_version)
-                            );
-                        };
-                        let Some(moved) =
-                            affected_rows.get_fragment_bitmap(group.fragment_id as u32)
-                        else {
-                            continue;
-                        };
-                        let coverage = overlay_group_coverage(group);
-                        if !(moved & &coverage).is_empty() {
+                        let removed_or_moved = self
+                            .affected_rows
+                            .and_then(|rows| rows.get_fragment_bitmap(group.fragment_id as u32));
+                        let misses_overlay = !self_removed_fragment_ids
+                            .contains(&group.fragment_id)
+                            && removed_or_moved.is_some_and(|rows| {
+                                rows.is_disjoint(&overlay_group_coverage(group))
+                            });
+                        if !misses_overlay {
                             return Err(
                                 self.retryable_conflict_err(other_transaction, other_version)
                             );
