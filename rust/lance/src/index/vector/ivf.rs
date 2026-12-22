@@ -2967,8 +2967,16 @@ async fn pack_row_major_rq_shard(
         .filter(|_| coverage_withdrawn);
     let uuid = Uuid::new_v4();
     let identity = RowAddrTranslator::sync(RowAddrRemap::empty());
-    let files =
-        remap_index_file_v3(dataset, &uuid, index, &identity, column, keep_fragments).await?;
+    let files = remap_index_file_v3_with_budget(
+        dataset,
+        &uuid,
+        index,
+        &identity,
+        column,
+        keep_fragments,
+        None,
+    )
+    .await?;
     segment.uuid = uuid;
     segment.files = Some(files);
     segment.created_at = Some(chrono::Utc::now());

@@ -3602,12 +3602,13 @@ async fn pack_if_row_major(dataset: &Dataset, mut segment: IndexMetadata) -> Ind
         .unwrap();
     segment.uuid = Uuid::new_v4();
     let identity = RowAddrTranslator::sync(RowAddrRemap::empty());
-    let files = crate::index::vector::ivf::remap_index_file_v3(
+    let files = crate::index::vector::ivf::remap_index_file_v3_with_budget(
         dataset,
         &segment.uuid,
         index,
         &identity,
         "vector".to_string(),
+        None,
         None,
     )
     .await
