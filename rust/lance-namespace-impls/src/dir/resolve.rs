@@ -524,6 +524,41 @@ impl DirectoryNamespace {
         .await
     }
 
+    /// The name of root table `id` when reads find it by directory listing but
+    /// the manifest does not have it, such as one written without the namespace.
+    /// The manifest alone would treat that name as free.
+    pub(super) async fn listed_table_missing_from_manifest(
+        &self,
+        manifest_ns: &manifest::ManifestNamespace,
+        id: &Option<Vec<String>>,
+    ) -> Result<Option<String>> {
+        if !self.table_discovery_mode.has_directory_listing()
+            || id.as_ref().is_none_or(|id| id.len() != 1)
+        {
+            return Ok(None);
+        }
+        // The manifest accepts names that no listed directory can have.
+        let Ok(table_name) = Self::table_name_from_id(id) else {
+            return Ok(None);
+        };
+        let status = self.check_table_status(&table_name).await?;
+        if !status.exists
+            || status.is_deregistered
+            || !self.table_has_actual_manifests(&table_name).await?
+        {
+            return Ok(None);
+        }
+        let request = TableExistsRequest {
+            id: id.clone(),
+            ..Default::default()
+        };
+        match manifest_ns.table_exists(request).await {
+            Ok(()) => Ok(None),
+            Err(e) if Self::is_manifest_table_absent_error(&e) => Ok(Some(table_name)),
+            Err(e) => Err(e),
+        }
+    }
+
     pub(super) async fn filter_declared_tables(
         &self,
         tables: Vec<String>,
