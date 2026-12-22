@@ -24,8 +24,8 @@ use crate::transaction::test_support::{
     default_build_config, overlay_with_field, sample_index_metadata,
 };
 use crate::transaction::{
-    DataOverlayGroup, Operation, RewriteGroup, RewrittenIndex, Transaction, UpdateMapEntry,
-    UpdateMode, UpdatedFragmentOffsets,
+    DataOverlayGroup, DataReplacementGroup, Operation, RewriteGroup, RewrittenIndex, Transaction,
+    UpdateMapEntry, UpdateMode, UpdatedFragmentOffsets,
 };
 use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
 use lance_core::datatypes::{Field, Schema};
@@ -466,6 +466,14 @@ fn legacy_update_of_c(read: &Manifest) -> Operation {
     operation
 }
 
+/// A legacy replacement of `c` in fragment 1.
+fn replace_data_of_c(data_change: bool) -> Operation {
+    Operation::DataReplacement {
+        replacements: vec![DataReplacementGroup(1, field_file("c-replaced-1", C))],
+        data_change,
+    }
+}
+
 /// A legacy merge that adds a fragment of new rows.
 fn merge_adding_rows() -> Operation {
     let mut fragments = table().fragments.as_ref().clone();
@@ -713,6 +721,12 @@ fn outcome(ours: &Operation, theirs: &Operation) -> Outcome {
     Conflicts,
     Conflicts
 )]
+#[case::a_tightening_and_a_legacy_replacement_of_it(
+    alter_c(|alter| alter.with_nullable(false)),
+    replace_data_of_c(true),
+    Conflicts,
+    Conflicts
+)]
 // A merge that unbinds a field's file, or overlays it, changes its values too.
 #[case::a_cast_and_a_merge_unbinding_it(action_cast_c(), merge_unbinding_c(), Conflicts, Conflicts)]
 #[case::a_cast_and_a_merge_overlaying_it(
@@ -906,6 +920,17 @@ fn outcome(ours: &Operation, theirs: &Operation) -> Outcome {
     Conflicts
 )]
 #[case::two_resets(reset(), reset(), Conflicts, Conflicts)]
+#[case::a_legacy_overwrite_and_an_append(
+    Operation::Overwrite {
+        fragments: vec![],
+        schema: table().schema,
+        config_upsert_values: None,
+        initial_bases: None,
+    },
+    append(),
+    Lands,
+    Conflicts
+)]
 // Named operations: post-images are read whole.
 #[case::a_legacy_delete_and_a_delete(legacy_delete(), delete_rows(0), Conflicts, Conflicts)]
 #[case::a_legacy_delete_and_a_rewrite(legacy_delete(), replace_c(0), Conflicts, Lands)]
@@ -2473,6 +2498,14 @@ fn test_clustering_definition_depends_on_key_identity(
 #[case::a_legacy_merge_and_projection(&[
     legacy_add_d,
     |_: &Manifest| Operation::Project { schema: table().schema, preserves_nullability: true },
+])]
+#[case::legacy_merges(&[
+    legacy_add_d,
+    |_: &Manifest| Operation::Merge {
+        fragments: table().fragments.as_ref().clone(),
+        schema: table().schema,
+        preserves_nullability: true,
+    },
 ])]
 #[case::legacy_schema_metadata_edits(&[
     |_: &Manifest| legacy_schema_metadata(Some("v")),

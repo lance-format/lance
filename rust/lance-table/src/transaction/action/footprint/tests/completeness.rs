@@ -21,7 +21,6 @@
 
 use super::*;
 use crate::feature_flags::FLAG_STABLE_ROW_IDS;
-use crate::transaction::DataReplacementGroup;
 
 const WHEN_IT_FAILS: &str = "left: parts changed but not declared; right: those the case \
      lists. See \"When a case fails\" in footprint/tests/completeness.rs";
@@ -34,6 +33,8 @@ fn fixture() -> Manifest {
     let fragment = &mut Arc::make_mut(&mut manifest.fragments)[1];
     fragment.overlays = vec![overlay_with_field(C, 1)];
     fragment.deletion_file = Some(deletion_file(2));
+    let base = BasePath::new(1, "s3://old".into(), Some("old".into()), false);
+    manifest.base_paths.insert(base.id, base);
     manifest.config = entry();
     manifest.table_metadata = entry();
     manifest.schema.metadata = entry();
@@ -133,6 +134,10 @@ fn overlays_over(fragment: Option<&Fragment>, field: i32) -> Vec<&str> {
 
 /// The wider parts that include `part`, so that declaring one declares it.
 ///
+/// A dropped field's data is an exception: fragments are compared without it,
+/// so an operation that drops a field must not count on `DataFiles` or
+/// `Overlays` for it. No case does.
+///
 /// Matched without a wildcard, so that a new part has to be placed: with the
 /// parts [`changed_parts`] looks for, or with those it leaves to finer ones.
 fn wider_parts(part: &Part) -> Vec<Part> {
@@ -215,13 +220,6 @@ fn update_moving_fragment_1() -> Operation {
     operation
 }
 
-fn replace_data_of_c(data_change: bool) -> Operation {
-    Operation::DataReplacement {
-        replacements: vec![DataReplacementGroup(1, field_file("c-replaced-1", C))],
-        data_change,
-    }
-}
-
 /// A legacy merge that changes only fragment 0's row count, which no part finer
 /// than its data files shows.
 fn merge_recounting_fragment_0() -> Operation {
@@ -302,7 +300,7 @@ fn legacy_config_update() -> Operation {
 #[case::a_legacy_config_update(legacy_config_update(), vec![])]
 #[case::a_legacy_base(
     Operation::UpdateBases {
-        new_bases: vec![BasePath::new(1, "s3://x".into(), Some("b".into()), false)],
+        new_bases: vec![BasePath::new(2, "s3://x".into(), Some("b".into()), false)],
     },
     vec![]
 )]
