@@ -16978,6 +16978,31 @@ def test_branches(tmp_path: Path):
     assert branch1.to_table().combine_chunks() == expected_branch1.combine_chunks()
 
 
+def test_branch_deletion_blockers(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"id": [1, 2]}), tmp_path, max_rows_per_file=1)
+    dev = ds.create_branch("dev")
+    dev = lance.write_dataset(pa.table({"id": [3]}), dev, mode="append")
+    child = dev.create_branch("audit")
+    child = lance.write_dataset(pa.table({"id": [4]}), child, mode="append")
+    child.create_branch("review")
+    ds.tags.create("baseline", 1)
+    ds.tags.create("other", ("audit", 3))
+    ds.tags.create("release", ("dev", 2))
+    ds.tags.create("first", ("dev", 1))
+
+    assert ds.branches.deletion_blockers("dev") == {
+        "branches": [("review", 2), ("audit", 2)],
+        "tags": [("first", 1), ("release", 2)],
+    }
+    assert ds.checkout_version("release").count_rows() == 3
+    assert child.branches.get("review")["parent_version"] == 3
+
+    with pytest.raises(ValueError, match="branch missing does not exist"):
+        ds.branches.deletion_blockers("missing")
+    with pytest.raises(ValueError, match="Ref is invalid"):
+        ds.branches.deletion_blockers("main")
+
+
 def test_branch_get_reads_only_requested_ref(tmp_path: Path):
     ds = lance.write_dataset(pa.table({"id": [1]}), tmp_path)
     ds.create_branch("feature/dev")
