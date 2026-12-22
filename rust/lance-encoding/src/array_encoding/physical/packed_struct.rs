@@ -41,6 +41,9 @@ pub struct PackedStructPageScheduler {
     _inner_schedulers: Vec<Box<dyn PageScheduler>>,
     fields: Fields,
     buffer_offset: u64,
+    /// Set when the requested fields do not match the children stored in the
+    /// page. Rows can then not be split correctly, so reads fail.
+    layout_mismatch: bool,
 }
 
 impl PackedStructPageScheduler {
@@ -56,7 +59,13 @@ impl PackedStructPageScheduler {
             _inner_schedulers,
             fields,
             buffer_offset,
+            layout_mismatch: false,
         }
+    }
+
+    pub(crate) fn with_layout_mismatch(mut self, layout_mismatch: bool) -> Self {
+        self.layout_mismatch = layout_mismatch;
+        self
     }
 }
 
@@ -67,6 +76,14 @@ impl PageScheduler for PackedStructPageScheduler {
         scheduler: &Arc<dyn EncodingsIo>,
         top_level_row: u64,
     ) -> BoxFuture<'static, Result<Box<dyn PrimitivePageDecoder>>> {
+        if self.layout_mismatch {
+            let fields = self.fields.iter().map(|field| field.name().as_str());
+            let fields = fields.collect::<Vec<_>>().join(", ");
+            return futures::future::ready(Err(Error::not_supported(format!(
+                "cannot read children [{fields}] of a packed struct on their own: the page stores different children; read the whole struct instead"
+            ))))
+            .boxed();
+        }
         let mut total_bytes_per_row: u64 = 0;
 
         for field in &self.fields {

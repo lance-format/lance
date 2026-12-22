@@ -3083,6 +3083,74 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
+    /// Reading some children of a struct nested in a packed 2.0 struct must
+    /// never return another child's bytes: it returns the requested values or
+    /// fails.
+    #[rstest]
+    #[tokio::test]
+    async fn test_v2_0_nested_packed_struct_projection_is_not_misread(
+        #[values(&["s.inner"], &["s.inner.y"], &["s.a", "s.inner.x"])] columns: &[&str],
+    ) {
+        use lance_arrow::RecordBatchExt;
+
+        let ints = |values: Vec<i32>| Arc::new(Int32Array::from(values)) as ArrayRef;
+        let inner = StructArray::new(
+            ArrowFields::from(vec![
+                ArrowField::new("x", DataType::Int32, false),
+                ArrowField::new("y", DataType::Int32, false),
+            ]),
+            vec![ints(vec![10, 20, 30]), ints(vec![100, 200, 300])],
+            None,
+        );
+        let packed = packed_struct_with_child("inner", Arc::new(inner));
+        let field =
+            ArrowField::new("s", packed.data_type().clone(), true).with_metadata(packed_metadata());
+        let schema = Arc::new(ArrowSchema::new(vec![field]));
+        let expected = RecordBatch::try_new(schema.clone(), vec![Arc::new(packed)]).unwrap();
+
+        let fs = FsFixture::default();
+        crate::testing::write_lance_file(
+            arrow_array::RecordBatchIterator::new(vec![Ok(expected.clone())], schema.clone()),
+            &fs,
+            ConcreteFileVersion::V2_0,
+            FileWriterOptions::default(),
+        )
+        .await;
+        let reader = crate::testing::open_lance_file(
+            &fs,
+            Arc::<DecoderPlugins>::default(),
+            FileReaderOptions::default(),
+        )
+        .await;
+        let projection = versions::reader_projection_from_column_names(
+            ConcreteFileVersion::V2_0,
+            reader.schema(),
+            columns,
+        )
+        .unwrap();
+        let expected = expected
+            .project_by_schema(&ArrowSchema::from(projection.schema.as_ref()))
+            .unwrap();
+        let result = match reader
+            .read_stream_projected(
+                ReadBatchParams::RangeFull,
+                2,
+                1,
+                projection,
+                FilterExpression::no_filter(),
+            )
+            .await
+        {
+            Ok(stream) => stream.try_collect::<Vec<_>>().await,
+            Err(error) => Err(error),
+        };
+        if let Ok(batches) = result {
+            let actual =
+                arrow_select::concat::concat_batches(&expected.schema(), &batches).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
     /// Packed structs whose children are values still round-trip: fixed-width
     /// children on every version and variable-width children from 2.2 on.
     #[rstest]
