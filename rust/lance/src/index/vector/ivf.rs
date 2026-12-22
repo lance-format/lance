@@ -90,7 +90,7 @@ use lance_index::vector::v3::shuffler::create_owned_ivf_shuffler;
 use lance_index::vector::v3::subindex::{IvfSubIndex, SubIndexType};
 use lance_index::{
     INDEX_AUXILIARY_FILE_NAME, INDEX_FILE_NAME, INDEX_METADATA_SCHEMA_KEY, Index, IndexMetadata,
-    IndexType, MAX_PARTITION_SIZE_FACTOR, MIN_PARTITION_SIZE_PERCENT,
+    IndexType,
     optimize::OptimizeOptions,
     pb,
     vector::{
@@ -105,6 +105,8 @@ use lance_index::{
         },
     },
 };
+#[cfg(test)]
+use lance_index::{MAX_PARTITION_SIZE_FACTOR, MIN_PARTITION_SIZE_PERCENT};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::utils::CachedFileSize;
 use lance_io::{
@@ -148,9 +150,10 @@ pub mod io;
 mod partition_serde;
 mod retention;
 pub(crate) use retention::{
-    PlanningModelByteBudget, SteadyStateRebalanceAccumulator, VectorQuerySummary,
-    VectorSegmentModelRef, quantizer_dimension, validate_vector_query_summary_against_first,
-    vector_models_match, vector_models_share_merge_model,
+    PlanningModelByteBudget, QuantizerFingerprint, SteadyStateRebalanceAccumulator,
+    VectorQuerySummary, VectorSegmentModelRef, quantizer_dimension,
+    validate_vector_query_summary_against_first, vector_models_match,
+    vector_models_share_merge_model,
 };
 pub(crate) mod search_memory;
 mod shape;
@@ -446,6 +449,7 @@ pub(crate) enum SteadyStateRebalance {
 /// collapse every delta into a handful of partitions. That merge needs the
 /// segments to share one model, so segments with different centroids (whose
 /// partition ids do not even correspond) are never joined.
+#[cfg(test)]
 pub(crate) fn select_steady_state_rebalance(
     logical_index: &LogicalIvfView<'_>,
     compatibility: VectorSegmentCompatibility,
@@ -586,6 +590,7 @@ fn vector_model_mismatch(indices: &[Arc<dyn VectorIndex>]) -> Option<VectorModel
     None
 }
 
+#[cfg(test)]
 fn vector_segments_share_merge_model(
     left: (&TableIndexMetadata, &Arc<dyn VectorIndex>),
     right: (&TableIndexMetadata, &Arc<dyn VectorIndex>),
@@ -667,6 +672,7 @@ pub(crate) fn compaction_vector_segment_merge_groups(
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn vector_segment_compatibility(
     logical_index: &LogicalIvfView<'_>,
     operation: &str,

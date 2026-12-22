@@ -45,8 +45,9 @@ use prost::{
 use uuid::Uuid;
 
 use super::{
-    PlanningModelByteBudget, VectorQuerySummary, VectorSegmentModelRef,
-    compatibility::VectorQueryContract, quantizer_dimension, v2,
+    PlanningModelByteBudget, QuantizerFingerprint, VectorQuerySummary, VectorSegmentModelRef,
+    compatibility::{BoundedFileProbe, VectorQueryContract, open_bounded_range_file},
+    v2,
 };
 use crate::{
     Dataset,
@@ -483,12 +484,17 @@ async fn read_shape(file: &FileScheduler, buffer: &BufferDescriptor) -> Result<(
     Ok((model.num_partitions(), model.dimension()))
 }
 
+/// Initial tail bytes fetched by bounded range readers in `shape.rs` before
+/// inspecting the 40-byte Lance v2 footer and GBO table.
+const SHAPE_INITIAL_TAIL_READ_BYTES: u64 = 4096;
+
 async fn validate_cached_or_read_aux_identity_domain(
     dataset: &Dataset,
     store: &Arc<ObjectStore>,
     aux_path: &object_store::path::Path,
     segment: &TableIndexMetadata,
-) -> Result<()> {
+    model_budget: Option<&Arc<PlanningModelByteBudget>>,
+) -> Result<bool> {
     if let Some(cached_meta) = dataset
         .table_state
         .metadata_cache
@@ -496,22 +502,40 @@ async fn validate_cached_or_read_aux_identity_domain(
         .get_resident_with_key(&v2::FileMetadataCacheKey)
         .await
     {
-        return check_vector_identity_domain(cached_meta.file_schema.as_ref(), segment);
+        check_vector_identity_domain(cached_meta.file_schema.as_ref(), segment)?;
+        return Ok(true);
     }
-    let aux_size = segment
-        .files
-        .iter()
-        .flatten()
-        .find(|file| file.path == INDEX_AUXILIARY_FILE_NAME)
-        .map(|file| CachedFileSize::new(file.size_bytes))
-        .unwrap_or_else(CachedFileSize::unknown);
+    let file_sizes = segment.file_size_map();
+    let file_metadata_sizes = segment.file_metadata_size_map();
+    let aux_known_size = file_sizes.get(INDEX_AUXILIARY_FILE_NAME).copied();
+    let aux_meta_hint = file_metadata_sizes.get(INDEX_AUXILIARY_FILE_NAME).copied();
     let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(store));
-    let aux_file = scheduler
-        .open_file(aux_path, &aux_size)
-        .await?
-        .with_metadata_read_size(4096)?;
+    let BoundedFileProbe::Ready {
+        scheduler: aux_file,
+        metadata_bytes,
+        needs_expanded_read,
+        ..
+    } = open_bounded_range_file(
+        store,
+        &scheduler,
+        aux_path,
+        aux_known_size,
+        aux_meta_hint,
+        SHAPE_INITIAL_TAIL_READ_BYTES,
+    )
+    .await?
+    else {
+        return Ok(false);
+    };
+    let schema_guard = match (needs_expanded_read, model_budget) {
+        (true, Some(budget)) => Some(budget.acquire(metadata_bytes.saturating_mul(2)).await),
+        _ => None,
+    };
     let aux_schema = FileReader::read_schema(&aux_file).await?;
-    check_vector_identity_domain(&aux_schema, segment)
+    let res = check_vector_identity_domain(&aux_schema, segment);
+    drop((aux_schema, schema_guard));
+    res?;
+    Ok(true)
 }
 
 /// Strictly header-only inspection of one vector segment's query-compatibility
@@ -519,19 +543,25 @@ async fn validate_cached_or_read_aux_identity_domain(
 /// centroids, loading partitions, loading `IVF_RQ` resident columns, or
 /// admitting cache entries.
 ///
+/// Uses `open_range_reader` + `TailCachedRangeReader` (bypassing whole-object
+/// `SmallReader` even under large `ObjectStoreParams::block_size`) and bounds
+/// expanded metadata/schema reads under `model_budget` before allocating them.
+///
 /// When `check_aux_domain` is true, concurrently reads `auxiliary.idx`'s schema
 /// using a bounded 4 KiB initial tail read and enforces
 /// [`check_vector_identity_domain`] for current-format segments.
 ///
 /// Returns `Ok(None)` for legacy v0.0..=0.2 files, `< 40 B` legacy v0.1 files,
-/// index extensions, unsupported column element types, non-canonical IVF
-/// protobuf layouts, or zero-dimension/centroid-less IVF buffers so the caller
-/// routes those segments through the single-segment non-admitting fallback.
+/// oversized/displaced metadata headers, index extensions, unsupported column
+/// element types, non-canonical IVF protobuf layouts, or zero-dimension /
+/// centroid-less IVF buffers so the caller routes those segments through the
+/// single-segment non-admitting fallback.
 pub async fn inspect_vector_segment_query_summary(
     dataset: &Dataset,
     field_path: &str,
     segment: &TableIndexMetadata,
     check_aux_domain: bool,
+    model_budget: Option<&Arc<PlanningModelByteBudget>>,
 ) -> Result<Option<VectorQuerySummary>> {
     let (_, element_type) = get_vector_type(dataset.schema(), field_path)?;
     let store = dataset.object_store_for_index(segment).await?;
@@ -551,9 +581,17 @@ pub async fn inspect_vector_segment_query_summary(
     if let Some(entry) = dataset.index_cache.get_resident_with_key(&state_key).await {
         let summary = entry.state.query_summary()?;
         drop(entry);
-        if check_aux_domain {
-            validate_cached_or_read_aux_identity_domain(dataset, &store, &aux_path, segment)
-                .await?;
+        if check_aux_domain
+            && !validate_cached_or_read_aux_identity_domain(
+                dataset,
+                &store,
+                &aux_path,
+                segment,
+                model_budget,
+            )
+            .await?
+        {
+            return Ok(None);
         }
         return Ok((summary.dimension != 0).then_some(summary));
     }
@@ -564,40 +602,114 @@ pub async fn inspect_vector_segment_query_summary(
     {
         return Ok(None);
     }
-    let file_size = |name: &str| {
-        segment
-            .files
-            .iter()
-            .flatten()
-            .find(|file| file.path == name)
-            .map(|file| CachedFileSize::new(file.size_bytes))
-            .unwrap_or_else(CachedFileSize::unknown)
-    };
+    let file_sizes = segment.file_size_map();
+    let file_metadata_sizes = segment.file_metadata_size_map();
+    let index_known_size = file_sizes.get(INDEX_FILE_NAME).copied();
+    let index_meta_hint = file_metadata_sizes.get(INDEX_FILE_NAME).copied();
+    let aux_known_size = file_sizes.get(INDEX_AUXILIARY_FILE_NAME).copied();
+    let aux_meta_hint = file_metadata_sizes.get(INDEX_AUXILIARY_FILE_NAME).copied();
     let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
-    let index_file = scheduler
-        .open_file(&index_path, &file_size(INDEX_FILE_NAME))
-        .await?
-        .with_metadata_read_size(4096)?;
 
-    let (index_res, aux_res) = if check_aux_domain {
-        let aux_size = file_size(INDEX_AUXILIARY_FILE_NAME);
-        let aux_fut = async {
-            let aux_file = scheduler
-                .open_file(&aux_path, &aux_size)
-                .await?
-                .with_metadata_read_size(4096)?;
-            FileReader::read_schema(&aux_file).await
-        };
-        let (idx_res, aux_res) = tokio::join!(
-            FileReader::read_schema_and_global_buffers(&index_file),
-            aux_fut,
+    let (index_probe_res, aux_probe_res) = if check_aux_domain {
+        let (idx_probe, aux_probe) = tokio::join!(
+            open_bounded_range_file(
+                &store,
+                &scheduler,
+                &index_path,
+                index_known_size,
+                index_meta_hint,
+                SHAPE_INITIAL_TAIL_READ_BYTES,
+            ),
+            open_bounded_range_file(
+                &store,
+                &scheduler,
+                &aux_path,
+                aux_known_size,
+                aux_meta_hint,
+                SHAPE_INITIAL_TAIL_READ_BYTES,
+            ),
         );
-        (idx_res, Some(aux_res))
+        (idx_probe, Some(aux_probe))
     } else {
         (
-            FileReader::read_schema_and_global_buffers(&index_file).await,
+            open_bounded_range_file(
+                &store,
+                &scheduler,
+                &index_path,
+                index_known_size,
+                index_meta_hint,
+                SHAPE_INITIAL_TAIL_READ_BYTES,
+            )
+            .await,
             None,
         )
+    };
+
+    let (index_file, index_meta_bytes, index_needs_expanded) = match index_probe_res {
+        Ok(BoundedFileProbe::Ready {
+            scheduler,
+            metadata_bytes,
+            needs_expanded_read,
+            ..
+        }) => (scheduler, metadata_bytes, needs_expanded_read),
+        Ok(BoundedFileProbe::NeedsFullOpen)
+        | Err(Error::VersionConflict {
+            major_version: 0,
+            minor_version: 0..=2,
+            ..
+        })
+        | Err(Error::CorruptFile { .. }) => {
+            drop(aux_probe_res);
+            return Ok(None);
+        }
+        Err(err) => {
+            drop(aux_probe_res);
+            return Err(err);
+        }
+    };
+
+    let (aux_ready, deferred_aux_err) = match aux_probe_res {
+        None => (None, None),
+        Some(Ok(BoundedFileProbe::Ready {
+            scheduler,
+            metadata_bytes,
+            needs_expanded_read,
+            ..
+        })) => (Some((scheduler, metadata_bytes, needs_expanded_read)), None),
+        Some(Ok(BoundedFileProbe::NeedsFullOpen)) => return Ok(None),
+        Some(Err(err)) => (None, Some(err)),
+    };
+
+    let expanded_schema_bytes = (if index_needs_expanded {
+        index_meta_bytes
+    } else {
+        0
+    })
+    .saturating_add(match &aux_ready {
+        Some((_, aux_meta_bytes, true)) => *aux_meta_bytes,
+        _ => 0,
+    });
+    let schema_guard = match (expanded_schema_bytes > 0, model_budget) {
+        (true, Some(budget)) => Some(
+            budget
+                .acquire(expanded_schema_bytes.saturating_mul(2))
+                .await,
+        ),
+        _ => None,
+    };
+
+    let (index_res, aux_res) = match &aux_ready {
+        Some((aux_file, _, _)) => {
+            let (idx_res, aux_res) = tokio::join!(
+                FileReader::read_schema_and_global_buffers(&index_file),
+                FileReader::read_schema(aux_file),
+            );
+            (idx_res, Some(aux_res))
+        }
+        None => (
+            FileReader::read_schema_and_global_buffers(&index_file).await,
+            None,
+        ),
     };
 
     let (schema, buffers) = match index_res {
@@ -611,10 +723,13 @@ pub async fn inspect_vector_segment_query_summary(
             // Legacy v0.0..=0.2 or < 40 B v0.1 files: discard any concurrent
             // auxiliary read and let the single-segment fallback opener handle
             // legacy dispatch and error semantics.
-            drop(aux_res);
+            drop((aux_res, schema_guard));
             return Ok(None);
         }
-        Err(err) => return Err(err),
+        Err(err) => {
+            drop((aux_res, schema_guard));
+            return Err(err);
+        }
     };
 
     let Some(raw) = schema.metadata.get(INDEX_METADATA_SCHEMA_KEY) else {
@@ -651,19 +766,28 @@ pub async fn inspect_vector_segment_query_summary(
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&p| p > 0)
         .and_then(|p| buffers.get(p))
+        .map(|b| BufferDescriptor {
+            position: b.position,
+            size: b.size,
+        })
     else {
         return Ok(None);
     };
 
-    let Some(shape) = probe_ivf_header_shape(&index_file, ivf_buffer).await? else {
-        return Ok(None);
-    };
-    let dimension = shape.dimension;
-
+    if let Some(err) = deferred_aux_err {
+        return Err(err);
+    }
     if let Some(aux_res) = aux_res {
         let aux_schema = aux_res?;
         check_vector_identity_domain(&aux_schema, segment)?;
+        drop(aux_schema);
     }
+    drop((schema, buffers, schema_guard));
+
+    let Some(shape) = probe_ivf_header_shape(&index_file, &ivf_buffer).await? else {
+        return Ok(None);
+    };
+    let dimension = shape.dimension;
 
     Ok(Some(VectorQuerySummary {
         metric: contract.metric(),
@@ -683,15 +807,15 @@ pub struct VectorSegmentPlanningInfo {
     pub partition_lengths: Vec<u32>,
 }
 
-struct PreparedQuantizer<'a, M> {
+struct PreparedQuantizer<M> {
     metadata: M,
-    buffer: Option<&'a BufferDescriptor>,
+    buffer: Option<BufferDescriptor>,
 }
 
-fn prepare_quantizer_from_aux<'a, Q: Quantization>(
+fn prepare_quantizer_from_aux<Q: Quantization>(
     aux_schema: &lance_core::datatypes::Schema,
-    aux_buffers: &'a [BufferDescriptor],
-) -> Option<PreparedQuantizer<'a, <Q::Storage as QuantizerStorage>::Metadata>>
+    aux_buffers: &[BufferDescriptor],
+) -> Option<PreparedQuantizer<<Q::Storage as QuantizerStorage>::Metadata>>
 where
     <Q::Storage as QuantizerStorage>::Metadata: serde::de::DeserializeOwned + QuantizerMetadata,
 {
@@ -701,14 +825,20 @@ where
     let metadata: <Q::Storage as QuantizerStorage>::Metadata =
         serde_json::from_str(&metadata_str).ok()?;
     let buffer = match metadata.buffer_index() {
-        Some(pos) => Some(aux_buffers.get(pos as usize)?),
+        Some(pos) => {
+            let desc = aux_buffers.get(pos as usize)?;
+            Some(BufferDescriptor {
+                position: desc.position,
+                size: desc.size,
+            })
+        }
         None => None,
     };
     Some(PreparedQuantizer { metadata, buffer })
 }
 
 async fn finish_quantizer_from_aux<Q: Quantization>(
-    mut prepared: PreparedQuantizer<'_, <Q::Storage as QuantizerStorage>::Metadata>,
+    mut prepared: PreparedQuantizer<<Q::Storage as QuantizerStorage>::Metadata>,
     aux_file: &FileScheduler,
     distance_type: DistanceType,
 ) -> Result<Quantizer>
@@ -724,44 +854,37 @@ where
     Q::from_metadata(&prepared.metadata, distance_type)
 }
 
-enum PreparedQuantizerSpec<'a> {
+enum PreparedQuantizerSpec {
     Flat(
-        PreparedQuantizer<
-            'a,
-            <<FlatQuantizer as Quantization>::Storage as QuantizerStorage>::Metadata,
-        >,
+        PreparedQuantizer<<<FlatQuantizer as Quantization>::Storage as QuantizerStorage>::Metadata>,
     ),
     FlatBin(
         PreparedQuantizer<
-            'a,
             <<FlatBinQuantizer as Quantization>::Storage as QuantizerStorage>::Metadata,
         >,
     ),
     Product(
         PreparedQuantizer<
-            'a,
             <<ProductQuantizer as Quantization>::Storage as QuantizerStorage>::Metadata,
         >,
     ),
     Scalar(
         PreparedQuantizer<
-            'a,
             <<ScalarQuantizer as Quantization>::Storage as QuantizerStorage>::Metadata,
         >,
     ),
     Rabit(
         PreparedQuantizer<
-            'a,
             <<RabitQuantizer as Quantization>::Storage as QuantizerStorage>::Metadata,
         >,
     ),
 }
 
-impl<'a> PreparedQuantizerSpec<'a> {
+impl PreparedQuantizerSpec {
     fn prepare(
         qtype: QuantizationType,
         aux_schema: &lance_core::datatypes::Schema,
-        aux_buffers: &'a [BufferDescriptor],
+        aux_buffers: &[BufferDescriptor],
     ) -> Option<Self> {
         match qtype {
             QuantizationType::Flat => {
@@ -786,13 +909,23 @@ impl<'a> PreparedQuantizerSpec<'a> {
         }
     }
 
+    fn has_global_buffer(&self) -> bool {
+        match self {
+            Self::Flat(p) => p.buffer.is_some(),
+            Self::FlatBin(p) => p.buffer.is_some(),
+            Self::Product(p) => p.buffer.is_some(),
+            Self::Scalar(p) => p.buffer.is_some(),
+            Self::Rabit(p) => p.buffer.is_some(),
+        }
+    }
+
     fn buffer_size(&self) -> u64 {
         match self {
-            Self::Flat(p) => p.buffer.map_or(0, |b| b.size),
-            Self::FlatBin(p) => p.buffer.map_or(0, |b| b.size),
-            Self::Product(p) => p.buffer.map_or(0, |b| b.size),
-            Self::Scalar(p) => p.buffer.map_or(0, |b| b.size),
-            Self::Rabit(p) => p.buffer.map_or(0, |b| b.size),
+            Self::Flat(p) => p.buffer.as_ref().map_or(0, |b| b.size),
+            Self::FlatBin(p) => p.buffer.as_ref().map_or(0, |b| b.size),
+            Self::Product(p) => p.buffer.as_ref().map_or(0, |b| b.size),
+            Self::Scalar(p) => p.buffer.as_ref().map_or(0, |b| b.size),
+            Self::Rabit(p) => p.buffer.as_ref().map_or(0, |b| b.size),
         }
     }
 
@@ -821,18 +954,27 @@ impl<'a> PreparedQuantizerSpec<'a> {
     }
 }
 
+enum QuantizerPhase {
+    Inline(QuantizerFingerprint),
+    External(PreparedQuantizerSpec),
+}
+
 /// Inspect exact physical model fingerprint and partition counts of a modern v2
 /// built-in vector segment without loading resident columns, retaining centroid
 /// tensors, or admitting `index_cache` entries.
 ///
-/// Header/schema reads proceed at caller `io_concurrency`, while IVF centroid
-/// and quantizer global-buffer downloads + decoding are gated by `model_budget`
-/// and immediately hashed into a fixed-size [`VectorSegmentModelRef`] before
-/// releasing the budget guard and yielding to the caller's reorder buffer.
+/// Uses `open_range_reader` + `TailCachedRangeReader` (bypassing whole-object
+/// `SmallReader` even under large `ObjectStoreParams::block_size`). Initial
+/// `<= 4 KiB` tail probes proceed at caller `io_concurrency`, while expanded
+/// schema reads / legacy inline quantizer parsing (`pq_in_schema`) and IVF /
+/// quantizer global-buffer downloads are gated by non-nested phases of
+/// `model_budget` (provably deadlock-free) and immediately hashed into a
+/// fixed-size [`VectorSegmentModelRef`] before releasing the budget guard and
+/// yielding to the caller's reorder buffer.
 ///
-/// Returns `Ok(None)` for legacy v0.x files, custom extensions, or malformed
-/// headers so the caller can fall back to a bounded single-segment open with
-/// `index_cache.without_admission(...)`.
+/// Returns `Ok(None)` for legacy v0.x files, oversized/displaced metadata
+/// headers, custom extensions, or malformed headers so the caller can fall back
+/// to a bounded single-segment open with `index_cache.without_admission(...)`.
 pub async fn inspect_vector_segment_planning_model(
     dataset: &Dataset,
     column: &str,
@@ -855,7 +997,17 @@ pub async fn inspect_vector_segment_planning_model(
     if let Some(entry) = dataset.index_cache.get_resident_with_key(&state_key).await {
         let info = entry.state.planning_info(segment.index_version)?;
         drop(entry);
-        validate_cached_or_read_aux_identity_domain(dataset, &store, &aux_path, segment).await?;
+        if !validate_cached_or_read_aux_identity_domain(
+            dataset,
+            &store,
+            &aux_path,
+            segment,
+            Some(model_budget),
+        )
+        .await?
+        {
+            return Ok(None);
+        }
         return Ok(Some(info));
     }
     if dataset
@@ -865,163 +1017,315 @@ pub async fn inspect_vector_segment_planning_model(
     {
         return Ok(None);
     }
-    let file_size = |name: &str| {
-        segment
-            .files
-            .iter()
-            .flatten()
-            .find(|file| file.path == name)
-            .map(|file| CachedFileSize::new(file.size_bytes))
-            .unwrap_or_else(CachedFileSize::unknown)
-    };
+    let file_sizes = segment.file_size_map();
+    let file_metadata_sizes = segment.file_metadata_size_map();
+    let index_known_size = file_sizes.get(INDEX_FILE_NAME).copied();
+    let index_meta_hint = file_metadata_sizes.get(INDEX_FILE_NAME).copied();
+    let aux_known_size = file_sizes.get(INDEX_AUXILIARY_FILE_NAME).copied();
+    let aux_meta_hint = file_metadata_sizes.get(INDEX_AUXILIARY_FILE_NAME).copied();
     let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
-    let index_file = scheduler
-        .open_file(&index_path, &file_size(INDEX_FILE_NAME))
-        .await?
-        .with_metadata_read_size(4096)?;
-    let aux_size = file_size(INDEX_AUXILIARY_FILE_NAME);
-    let aux_fut = async {
-        let aux_file = scheduler
-            .open_file(&aux_path, &aux_size)
-            .await?
-            .with_metadata_read_size(4096)?;
-        let (schema, buffers) = FileReader::read_schema_and_global_buffers(&aux_file).await?;
-        Ok::<_, Error>((aux_file, schema, buffers))
-    };
 
-    let (index_res, aux_res) = tokio::join!(
-        FileReader::read_schema_and_global_buffers(&index_file),
-        aux_fut,
+    let (index_probe_res, aux_probe_res) = tokio::join!(
+        open_bounded_range_file(
+            &store,
+            &scheduler,
+            &index_path,
+            index_known_size,
+            index_meta_hint,
+            SHAPE_INITIAL_TAIL_READ_BYTES,
+        ),
+        open_bounded_range_file(
+            &store,
+            &scheduler,
+            &aux_path,
+            aux_known_size,
+            aux_meta_hint,
+            SHAPE_INITIAL_TAIL_READ_BYTES,
+        ),
     );
 
-    let (index_schema, index_buffers) = match index_res {
-        Ok(result) => result,
-        Err(Error::VersionConflict {
+    let (index_file, index_meta_bytes, index_needs_expanded) = match index_probe_res {
+        Ok(BoundedFileProbe::Ready {
+            scheduler,
+            metadata_bytes,
+            needs_expanded_read,
+            ..
+        }) => (scheduler, metadata_bytes, needs_expanded_read),
+        Ok(BoundedFileProbe::NeedsFullOpen)
+        | Err(Error::VersionConflict {
             major_version: 0,
             minor_version: 0..=2,
             ..
         })
         | Err(Error::CorruptFile { .. }) => {
-            drop(aux_res);
+            drop(aux_probe_res);
             return Ok(None);
         }
-        Err(err) => return Err(err),
+        Err(err) => {
+            drop(aux_probe_res);
+            return Err(err);
+        }
     };
 
-    let Some(raw) = index_schema.metadata.get(INDEX_METADATA_SCHEMA_KEY) else {
-        return Ok(None);
+    let (aux_ready, deferred_aux_err) = match aux_probe_res {
+        Ok(BoundedFileProbe::Ready {
+            scheduler,
+            metadata_bytes,
+            needs_expanded_read,
+            ..
+        }) => (Some((scheduler, metadata_bytes, needs_expanded_read)), None),
+        Ok(BoundedFileProbe::NeedsFullOpen) => return Ok(None),
+        Err(err) => (None, Some(err)),
     };
-    let file_metadata: IndexMetadata = serde_json::from_str(raw)?;
-    let Ok(contract) = VectorQueryContract::from_file_metadata(&file_metadata) else {
-        return Ok(None);
-    };
-    let sub_index_type = match contract.index_type() {
-        IndexType::IvfFlat => match element_type {
-            DataType::Float16 | DataType::Float32 | DataType::Float64 => {
-                (SubIndexType::Flat, QuantizationType::Flat)
+
+    // Phase 1: Bound expanded schema reads and legacy inline quantizer parsing
+    // (`pq_in_schema`) under `model_budget`, fingerprinting inline quantizers
+    // and releasing `schema_guard` BEFORE Phase 2 acquires `budget_guard`
+    // (non-nested guards -> deadlock-free).
+    let (
+        aux_file,
+        contract,
+        sub_index_type,
+        type_id,
+        index_ivf_buf,
+        aux_ivf_buf,
+        aux_distance_type,
+        quantizer_phase,
+    ) = {
+        let expanded_schema_bytes = (if index_needs_expanded {
+            index_meta_bytes
+        } else {
+            0
+        })
+        .saturating_add(match &aux_ready {
+            Some((_, aux_meta_bytes, true)) => *aux_meta_bytes,
+            _ => 0,
+        });
+        let schema_guard = if expanded_schema_bytes > 0 {
+            Some(
+                model_budget
+                    .acquire(expanded_schema_bytes.saturating_mul(3))
+                    .await,
+            )
+        } else {
+            None
+        };
+
+        let (index_res, aux_res) = match &aux_ready {
+            Some((aux_file, _, _)) => {
+                let (idx_res, aux_res) = tokio::join!(
+                    FileReader::read_schema_and_global_buffers(&index_file),
+                    FileReader::read_schema_and_global_buffers(aux_file),
+                );
+                (idx_res, Some(aux_res))
             }
-            DataType::UInt8 => (SubIndexType::Flat, QuantizationType::FlatBin),
+            None => (
+                FileReader::read_schema_and_global_buffers(&index_file).await,
+                None,
+            ),
+        };
+
+        let (index_schema, index_buffers) = match index_res {
+            Ok(result) => result,
+            Err(Error::VersionConflict {
+                major_version: 0,
+                minor_version: 0..=2,
+                ..
+            })
+            | Err(Error::CorruptFile { .. }) => {
+                drop((aux_res, schema_guard));
+                return Ok(None);
+            }
+            Err(err) => {
+                drop((aux_res, schema_guard));
+                return Err(err);
+            }
+        };
+
+        let Some(raw) = index_schema.metadata.get(INDEX_METADATA_SCHEMA_KEY) else {
+            return Ok(None);
+        };
+        let file_metadata: IndexMetadata = serde_json::from_str(raw)?;
+        let Ok(contract) = VectorQueryContract::from_file_metadata(&file_metadata) else {
+            return Ok(None);
+        };
+        let sub_index_type = match contract.index_type() {
+            IndexType::IvfFlat => match element_type {
+                DataType::Float16 | DataType::Float32 | DataType::Float64 => {
+                    (SubIndexType::Flat, QuantizationType::Flat)
+                }
+                DataType::UInt8 => (SubIndexType::Flat, QuantizationType::FlatBin),
+                _ => return Ok(None),
+            },
+            IndexType::IvfPq => (SubIndexType::Flat, QuantizationType::Product),
+            IndexType::IvfSq => (SubIndexType::Flat, QuantizationType::Scalar),
+            IndexType::IvfRq => (SubIndexType::Flat, QuantizationType::Rabit),
+            IndexType::IvfHnswFlat => match element_type {
+                DataType::UInt8 => (SubIndexType::Hnsw, QuantizationType::FlatBin),
+                _ => (SubIndexType::Hnsw, QuantizationType::Flat),
+            },
+            IndexType::IvfHnswPq => (SubIndexType::Hnsw, QuantizationType::Product),
+            IndexType::IvfHnswSq => (SubIndexType::Hnsw, QuantizationType::Scalar),
+            IndexType::IvfHnswRq => (SubIndexType::Hnsw, QuantizationType::Rabit),
             _ => return Ok(None),
-        },
-        IndexType::IvfPq => (SubIndexType::Flat, QuantizationType::Product),
-        IndexType::IvfSq => (SubIndexType::Flat, QuantizationType::Scalar),
-        IndexType::IvfRq => (SubIndexType::Flat, QuantizationType::Rabit),
-        IndexType::IvfHnswFlat => match element_type {
-            DataType::UInt8 => (SubIndexType::Hnsw, QuantizationType::FlatBin),
-            _ => (SubIndexType::Hnsw, QuantizationType::Flat),
-        },
-        IndexType::IvfHnswPq => (SubIndexType::Hnsw, QuantizationType::Product),
-        IndexType::IvfHnswSq => (SubIndexType::Hnsw, QuantizationType::Scalar),
-        IndexType::IvfHnswRq => (SubIndexType::Hnsw, QuantizationType::Rabit),
-        _ => return Ok(None),
-    };
-    let type_id = match sub_index_type {
-        (SubIndexType::Flat, QuantizationType::Flat) => {
-            TypeId::of::<v2::IVFIndex<FlatIndex, FlatQuantizer>>()
+        };
+        let type_id = match sub_index_type {
+            (SubIndexType::Flat, QuantizationType::Flat) => {
+                TypeId::of::<v2::IVFIndex<FlatIndex, FlatQuantizer>>()
+            }
+            (SubIndexType::Flat, QuantizationType::FlatBin) => {
+                TypeId::of::<v2::IVFIndex<FlatIndex, FlatBinQuantizer>>()
+            }
+            (SubIndexType::Flat, QuantizationType::Product) => {
+                TypeId::of::<v2::IVFIndex<FlatIndex, ProductQuantizer>>()
+            }
+            (SubIndexType::Flat, QuantizationType::Scalar) => {
+                TypeId::of::<v2::IVFIndex<FlatIndex, ScalarQuantizer>>()
+            }
+            (SubIndexType::Flat, QuantizationType::Rabit) => {
+                TypeId::of::<v2::IVFIndex<FlatIndex, RabitQuantizer>>()
+            }
+            (SubIndexType::Hnsw, QuantizationType::Flat) => {
+                TypeId::of::<v2::IVFIndex<HNSW, FlatQuantizer>>()
+            }
+            (SubIndexType::Hnsw, QuantizationType::FlatBin) => {
+                TypeId::of::<v2::IVFIndex<HNSW, FlatBinQuantizer>>()
+            }
+            (SubIndexType::Hnsw, QuantizationType::Product) => {
+                TypeId::of::<v2::IVFIndex<HNSW, ProductQuantizer>>()
+            }
+            (SubIndexType::Hnsw, QuantizationType::Scalar) => {
+                TypeId::of::<v2::IVFIndex<HNSW, ScalarQuantizer>>()
+            }
+            (SubIndexType::Hnsw, QuantizationType::Rabit) => {
+                TypeId::of::<v2::IVFIndex<HNSW, RabitQuantizer>>()
+            }
+        };
+
+        if let Some(err) = deferred_aux_err {
+            return Err(err);
         }
-        (SubIndexType::Flat, QuantizationType::FlatBin) => {
-            TypeId::of::<v2::IVFIndex<FlatIndex, FlatBinQuantizer>>()
-        }
-        (SubIndexType::Flat, QuantizationType::Product) => {
-            TypeId::of::<v2::IVFIndex<FlatIndex, ProductQuantizer>>()
-        }
-        (SubIndexType::Flat, QuantizationType::Scalar) => {
-            TypeId::of::<v2::IVFIndex<FlatIndex, ScalarQuantizer>>()
-        }
-        (SubIndexType::Flat, QuantizationType::Rabit) => {
-            TypeId::of::<v2::IVFIndex<FlatIndex, RabitQuantizer>>()
-        }
-        (SubIndexType::Hnsw, QuantizationType::Flat) => {
-            TypeId::of::<v2::IVFIndex<HNSW, FlatQuantizer>>()
-        }
-        (SubIndexType::Hnsw, QuantizationType::FlatBin) => {
-            TypeId::of::<v2::IVFIndex<HNSW, FlatBinQuantizer>>()
-        }
-        (SubIndexType::Hnsw, QuantizationType::Product) => {
-            TypeId::of::<v2::IVFIndex<HNSW, ProductQuantizer>>()
-        }
-        (SubIndexType::Hnsw, QuantizationType::Scalar) => {
-            TypeId::of::<v2::IVFIndex<HNSW, ScalarQuantizer>>()
-        }
-        (SubIndexType::Hnsw, QuantizationType::Rabit) => {
-            TypeId::of::<v2::IVFIndex<HNSW, RabitQuantizer>>()
-        }
+        let (aux_file, _, _) = aux_ready.expect("aux_ready present when deferred_aux_err is None");
+        let (aux_schema, aux_buffers) = aux_res.expect("aux_res present with aux_ready")?;
+        check_vector_identity_domain(&aux_schema, segment)?;
+
+        let Some(index_ivf_buf) = index_schema
+            .metadata
+            .get(IVF_METADATA_KEY)
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&p| p > 0)
+            .and_then(|p| index_buffers.get(p))
+            .map(|b| BufferDescriptor {
+                position: b.position,
+                size: b.size,
+            })
+        else {
+            return Ok(None);
+        };
+        let Some(aux_ivf_buf) = aux_schema
+            .metadata
+            .get(IVF_METADATA_KEY)
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&p| p > 0)
+            .and_then(|p| aux_buffers.get(p))
+            .map(|b| BufferDescriptor {
+                position: b.position,
+                size: b.size,
+            })
+        else {
+            return Ok(None);
+        };
+        let Some(aux_distance_str) = aux_schema.metadata.get(DISTANCE_TYPE_KEY) else {
+            return Ok(None);
+        };
+        let Ok(aux_distance_type) = DistanceType::try_from(aux_distance_str.as_str()) else {
+            return Ok(None);
+        };
+
+        let Some(prepared_quantizer) =
+            PreparedQuantizerSpec::prepare(sub_index_type.1, &aux_schema, &aux_buffers)
+        else {
+            return Ok(None);
+        };
+
+        let quantizer_phase = if prepared_quantizer.has_global_buffer() {
+            QuantizerPhase::External(prepared_quantizer)
+        } else {
+            // Inline quantizer (including legacy `pq_in_schema` codebooks):
+            // construct, fingerprint, and drop while `schema_guard` is held so
+            // zero inline tensor bytes survive unbudgeted into Phase 2.
+            let quantizer = prepared_quantizer
+                .load(&aux_file, aux_distance_type)
+                .await?;
+            let fp = QuantizerFingerprint::of(&quantizer);
+            drop(quantizer);
+            QuantizerPhase::Inline(fp)
+        };
+
+        drop((
+            index_schema,
+            index_buffers,
+            aux_schema,
+            aux_buffers,
+            schema_guard,
+        ));
+        (
+            aux_file,
+            contract,
+            sub_index_type,
+            type_id,
+            index_ivf_buf,
+            aux_ivf_buf,
+            aux_distance_type,
+            quantizer_phase,
+        )
     };
 
-    let (aux_file, aux_schema, aux_buffers) = aux_res?;
-    check_vector_identity_domain(&aux_schema, segment)?;
-
-    let Some(index_ivf_buf) = index_schema
-        .metadata
-        .get(IVF_METADATA_KEY)
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&p| p > 0)
-        .and_then(|p| index_buffers.get(p))
-    else {
-        return Ok(None);
+    // Phase 2: Account for raw protobuf/quantizer global buffers and decoded
+    // Arrow/model representations coexisting transiently until fingerprinted
+    // and dropped.
+    let quantizer_buf_bytes = match &quantizer_phase {
+        QuantizerPhase::Inline(_) => 0,
+        QuantizerPhase::External(spec) => spec.buffer_size(),
     };
-    let Some(aux_ivf_buf) = aux_schema
-        .metadata
-        .get(IVF_METADATA_KEY)
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&p| p > 0)
-        .and_then(|p| aux_buffers.get(p))
-    else {
-        return Ok(None);
-    };
-    let Some(aux_distance_str) = aux_schema.metadata.get(DISTANCE_TYPE_KEY) else {
-        return Ok(None);
-    };
-    let Ok(aux_distance_type) = DistanceType::try_from(aux_distance_str.as_str()) else {
-        return Ok(None);
-    };
-
-    let Some(prepared_quantizer) =
-        PreparedQuantizerSpec::prepare(sub_index_type.1, &aux_schema, &aux_buffers)
-    else {
-        return Ok(None);
-    };
-
-    // Account for both raw protobuf/quantizer buffers and decoded Arrow/model
-    // representations coexisting transiently until fingerprinted and dropped.
     let estimated_model_bytes = index_ivf_buf
         .size
         .saturating_add(aux_ivf_buf.size)
-        .saturating_add(prepared_quantizer.buffer_size())
+        .saturating_add(quantizer_buf_bytes)
         .saturating_mul(2);
     let budget_guard = model_budget.acquire(estimated_model_bytes).await;
 
-    let (index_ivf_bytes, aux_ivf_bytes, quantizer) = tokio::try_join!(
-        index_file.submit_single(
-            index_ivf_buf.position..index_ivf_buf.position + index_ivf_buf.size,
-            0
-        ),
-        aux_file.submit_single(
-            aux_ivf_buf.position..aux_ivf_buf.position + aux_ivf_buf.size,
-            0
-        ),
-        prepared_quantizer.load(&aux_file, aux_distance_type),
-    )?;
+    let (index_ivf_bytes, aux_ivf_bytes, quantizer_fp) = match quantizer_phase {
+        QuantizerPhase::Inline(fp) => {
+            let (idx_bytes, aux_bytes) = tokio::try_join!(
+                index_file.submit_single(
+                    index_ivf_buf.position..index_ivf_buf.position + index_ivf_buf.size,
+                    0
+                ),
+                aux_file.submit_single(
+                    aux_ivf_buf.position..aux_ivf_buf.position + aux_ivf_buf.size,
+                    0
+                ),
+            )?;
+            (idx_bytes, aux_bytes, fp)
+        }
+        QuantizerPhase::External(prepared_quantizer) => {
+            let (idx_bytes, aux_bytes, quantizer) = tokio::try_join!(
+                index_file.submit_single(
+                    index_ivf_buf.position..index_ivf_buf.position + index_ivf_buf.size,
+                    0
+                ),
+                aux_file.submit_single(
+                    aux_ivf_buf.position..aux_ivf_buf.position + aux_ivf_buf.size,
+                    0
+                ),
+                prepared_quantizer.load(&aux_file, aux_distance_type),
+            )?;
+            let fp = QuantizerFingerprint::of(&quantizer);
+            drop(quantizer);
+            (idx_bytes, aux_bytes, fp)
+        }
+    };
 
     let ivf = IvfModel::try_from(pb::Ivf::decode(index_ivf_bytes)?)?;
     let aux_ivf = IvfModel::try_from(pb::Ivf::decode(aux_ivf_bytes)?)?;
@@ -1031,25 +1335,25 @@ pub async fn inspect_vector_segment_planning_model(
         if ivf_dim != 0 {
             ivf_dim
         } else {
-            quantizer_dimension(&quantizer)
+            quantizer_fp.dimension
         }
     };
     let query = VectorQuerySummary {
         metric: contract.metric(),
         dimension,
         sub_index_type,
-        quantization_type: quantizer.quantization_type(),
+        quantization_type: quantizer_fp.quantization_type,
     };
-    let model = VectorSegmentModelRef::from_parts(
+    let model = VectorSegmentModelRef::from_quantizer_fingerprint(
         type_id,
         segment.index_version,
         false,
         query,
         ivf.centroids_array(),
-        &quantizer,
+        quantizer_fp,
     );
     let partition_lengths = aux_ivf.lengths;
-    drop((ivf, quantizer, budget_guard));
+    drop((ivf, budget_guard));
     Ok(Some(VectorSegmentPlanningInfo {
         model,
         num_partitions,

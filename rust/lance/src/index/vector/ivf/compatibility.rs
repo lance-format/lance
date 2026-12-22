@@ -254,10 +254,12 @@ impl PrevalidatedVectorContracts {
     }
 }
 
-enum BoundedFileProbe {
+pub(super) enum BoundedFileProbe {
     Ready {
         scheduler: FileScheduler,
         tail: Bytes,
+        metadata_bytes: u64,
+        needs_expanded_read: bool,
     },
     NeedsFullOpen,
 }
@@ -382,6 +384,28 @@ async fn open_bounded_compat_file(
     known_size: Option<u64>,
     metadata_size_hint: Option<u64>,
 ) -> Result<BoundedFileProbe> {
+    open_bounded_range_file(
+        object_store,
+        scheduler,
+        path,
+        known_size,
+        metadata_size_hint,
+        COMPAT_INITIAL_TAIL_READ_BYTES,
+    )
+    .await
+}
+
+/// Open a range reader (bypassing whole-object `SmallReader`), fetch at most
+/// `initial_tail_bytes` from EOF, and validate footer / GBO / column-metadata /
+/// schema byte bounds BEFORE handing off to `FileReader`.
+pub(super) async fn open_bounded_range_file(
+    object_store: &ObjectStore,
+    scheduler: &Arc<ScanScheduler>,
+    path: &Path,
+    known_size: Option<u64>,
+    metadata_size_hint: Option<u64>,
+    initial_tail_bytes: u64,
+) -> Result<BoundedFileProbe> {
     if metadata_size_hint.is_some_and(|hint| hint > MAX_COMPAT_METADATA_BYTES) {
         return Ok(BoundedFileProbe::NeedsFullOpen);
     }
@@ -398,12 +422,15 @@ async fn open_bounded_compat_file(
         return Ok(BoundedFileProbe::NeedsFullOpen);
     }
 
-    let tail_len = file_len.min(COMPAT_INITIAL_TAIL_READ_BYTES);
+    let tail_len = file_len.min(initial_tail_bytes.max(FOOTER_LEN as u64));
     let tail_start = file_len - tail_len;
     let tail = base_reader.get_range_u64(tail_start..file_len).await?;
     if tail.len() < FOOTER_LEN {
         return Ok(BoundedFileProbe::NeedsFullOpen);
     }
+
+    let mut metadata_bytes = 0u64;
+    let mut needs_expanded_read = false;
 
     let footer_slice = &tail[tail.len() - FOOTER_LEN..];
     if &footer_slice[36..40] == LANCE_MAGIC {
@@ -437,12 +464,15 @@ async fn open_bounded_compat_file(
                 return Ok(BoundedFileProbe::NeedsFullOpen);
             }
 
-            let schema_size = if global_buff_offsets_start >= tail_start {
+            let (schema_pos, schema_size) = if global_buff_offsets_start >= tail_start {
                 let rel = (global_buff_offsets_start - tail_start) as usize;
                 if rel + 16 > tail.len() {
                     return Ok(BoundedFileProbe::NeedsFullOpen);
                 }
-                u64::from_le_bytes(tail[rel + 8..rel + 16].try_into().unwrap())
+                (
+                    u64::from_le_bytes(tail[rel..rel + 8].try_into().unwrap()),
+                    u64::from_le_bytes(tail[rel + 8..rel + 16].try_into().unwrap()),
+                )
             } else {
                 let gbo0 = base_reader
                     .get_range_u64(global_buff_offsets_start..global_buff_offsets_start + 16)
@@ -450,17 +480,30 @@ async fn open_bounded_compat_file(
                 if gbo0.len() < 16 {
                     return Ok(BoundedFileProbe::NeedsFullOpen);
                 }
-                u64::from_le_bytes(gbo0[8..16].try_into().unwrap())
+                (
+                    u64::from_le_bytes(gbo0[0..8].try_into().unwrap()),
+                    u64::from_le_bytes(gbo0[8..16].try_into().unwrap()),
+                )
             };
 
-            if schema_size > MAX_COMPAT_METADATA_BYTES
-                || gbo_bytes
-                    .saturating_add(cmo_bytes)
-                    .saturating_add(schema_size)
-                    > MAX_COMPAT_METADATA_BYTES
+            if schema_pos
+                .checked_add(schema_size)
+                .is_none_or(|end| end > file_len)
             {
                 return Ok(BoundedFileProbe::NeedsFullOpen);
             }
+
+            let total_meta_bytes = gbo_bytes
+                .saturating_add(cmo_bytes)
+                .saturating_add(schema_size);
+            if schema_size > MAX_COMPAT_METADATA_BYTES
+                || total_meta_bytes > MAX_COMPAT_METADATA_BYTES
+            {
+                return Ok(BoundedFileProbe::NeedsFullOpen);
+            }
+
+            metadata_bytes = total_meta_bytes;
+            needs_expanded_read = global_buff_offsets_start < tail_start || schema_pos < tail_start;
         }
     }
 
@@ -476,6 +519,8 @@ async fn open_bounded_compat_file(
     Ok(BoundedFileProbe::Ready {
         scheduler: file_scheduler,
         tail,
+        metadata_bytes,
+        needs_expanded_read,
     })
 }
 
@@ -569,6 +614,7 @@ pub async fn probe_vector_segment_compatibility(
         let BoundedFileProbe::Ready {
             scheduler: file_scheduler,
             tail,
+            ..
         } = open_bounded_compat_file(
             &object_store,
             &scheduler,
@@ -1290,7 +1336,9 @@ async fn probe_vector_segment_contract(
     )
     .await
     {
-        Ok(BoundedFileProbe::Ready { scheduler, tail }) => (scheduler, tail),
+        Ok(BoundedFileProbe::Ready {
+            scheduler, tail, ..
+        }) => (scheduler, tail),
         Ok(BoundedFileProbe::NeedsFullOpen) => return Ok(ContractProbe::NeedsFullOpen),
         Err(error) if error.is_not_found() => return Ok(ContractProbe::Missing),
         Err(error) => return Err(error),

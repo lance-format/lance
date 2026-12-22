@@ -127,7 +127,7 @@ impl PlanningModelByteBudget {
     }
 }
 
-/// Streaming accumulator equivalent to [`super::select_steady_state_rebalance`],
+/// Streaming accumulator equivalent to `select_steady_state_rebalance`,
 /// allowing maintenance planning to fold one opened segment at a time without
 /// retaining every segment handle simultaneously.
 #[derive(Debug, Default)]
@@ -374,10 +374,7 @@ fn hash_array_data(hasher: &mut blake3::Hasher, data: &ArrayData) {
     }
 }
 
-fn fingerprint_vector_model(
-    centroids: Option<&FixedSizeListArray>,
-    quantizer: &Quantizer,
-) -> ([u8; 32], Option<Range<f64>>) {
+fn fingerprint_centroids(centroids: Option<&FixedSizeListArray>) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     match centroids {
         Some(arr) => {
@@ -388,7 +385,11 @@ fn fingerprint_vector_model(
             hasher.update(&[0u8]);
         }
     }
+    *hasher.finalize().as_bytes()
+}
 
+fn fingerprint_quantizer(quantizer: &Quantizer) -> ([u8; 32], Option<Range<f64>>) {
+    let mut hasher = blake3::Hasher::new();
     let mut sq_bounds = None;
     match quantizer {
         Quantizer::Flat(q) => {
@@ -454,6 +455,36 @@ fn fingerprint_vector_model(
     (*hasher.finalize().as_bytes(), sq_bounds)
 }
 
+fn combine_model_fingerprints(centroids_fp: [u8; 32], quantizer_fp: [u8; 32]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&centroids_fp);
+    hasher.update(&quantizer_fp);
+    *hasher.finalize().as_bytes()
+}
+
+/// Compact fingerprint of a decoded [`Quantizer`] so inline-schema quantizers
+/// (for example legacy `pq_in_schema`) can be fingerprinted and dropped while
+/// still under the schema budget guard, before acquiring the IVF buffer guard.
+#[derive(Debug, Clone)]
+pub struct QuantizerFingerprint {
+    fingerprint: [u8; 32],
+    sq_bounds: Option<Range<f64>>,
+    pub dimension: usize,
+    pub quantization_type: QuantizationType,
+}
+
+impl QuantizerFingerprint {
+    pub fn of(quantizer: &Quantizer) -> Self {
+        let (fingerprint, sq_bounds) = fingerprint_quantizer(quantizer);
+        Self {
+            fingerprint,
+            sq_bounds,
+            dimension: quantizer_dimension(quantizer),
+            quantization_type: quantizer.quantization_type(),
+        }
+    }
+}
+
 /// Fixed-size physical model fingerprint of one vector segment for incremental
 /// model comparison without retaining open `VectorIndex` handles, file readers,
 /// resident columns, or centroid/quantizer tensors in memory.
@@ -480,6 +511,26 @@ impl VectorSegmentModelRef {
         )
     }
 
+    pub fn from_quantizer_fingerprint(
+        type_id: std::any::TypeId,
+        index_version: i32,
+        is_legacy: bool,
+        query: VectorQuerySummary,
+        centroids: Option<&FixedSizeListArray>,
+        quantizer_fp: QuantizerFingerprint,
+    ) -> Self {
+        let centroids_fp = fingerprint_centroids(centroids);
+        let model_fingerprint = combine_model_fingerprints(centroids_fp, quantizer_fp.fingerprint);
+        Self {
+            type_id,
+            index_version,
+            is_legacy,
+            query,
+            model_fingerprint,
+            sq_bounds: quantizer_fp.sq_bounds,
+        }
+    }
+
     pub fn from_parts(
         type_id: std::any::TypeId,
         index_version: i32,
@@ -488,15 +539,14 @@ impl VectorSegmentModelRef {
         centroids: Option<&FixedSizeListArray>,
         quantizer: &Quantizer,
     ) -> Self {
-        let (model_fingerprint, sq_bounds) = fingerprint_vector_model(centroids, quantizer);
-        Self {
+        Self::from_quantizer_fingerprint(
             type_id,
             index_version,
             is_legacy,
             query,
-            model_fingerprint,
-            sq_bounds,
-        }
+            centroids,
+            QuantizerFingerprint::of(quantizer),
+        )
     }
 }
 

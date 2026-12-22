@@ -11,9 +11,12 @@ use crate::index::DatasetIndexExt;
 use crate::index::loading::{DatasetIndexInternalExt, IvfIndexStateCacheKey};
 use crate::index::vector::VectorIndexParams;
 use crate::index::vector::ivf::{
+    PlanningModelByteBudget, SteadyStateRebalance, SteadyStateRebalanceAccumulator,
+    VectorQuerySummary, VectorSegmentCompatibility, VectorSegmentModelRef,
     inspect_vector_segment_planning_model, inspect_vector_segment_query_summary,
     select_steady_state_rebalance, trailing_shared_model_segments, v2::aux_file_key,
-    vector_segment_compatibility,
+    validate_vector_query_summary_against_first, vector_models_match,
+    vector_models_share_merge_model, vector_segment_compatibility,
 };
 use crate::session::{CacheSpec, Session};
 use crate::utils::test::copy_test_data_to_tmp;
@@ -2851,19 +2854,16 @@ async fn test_h1_persistent_cache_cold_ram_uses_bounded_planning_with_delayed_au
 
     // 1. Concurrent query-summary inspection with delayed auxiliary reads must NOT
     //    deserialize full IVF tensors from the persistent disk tier.
-    let summaries: Vec<_> =
-        stream::iter(
-            segs.iter().cloned().map(|meta| {
-                let ds = tiered_ds.clone();
-                async move {
-                    inspect_vector_segment_query_summary(ds.as_ref(), "vector", &meta, true).await
-                }
-            }),
-        )
-        .buffered(8)
-        .try_collect()
-        .await
-        .unwrap();
+    let summaries: Vec<_> = stream::iter(segs.iter().cloned().map(|meta| {
+        let ds = tiered_ds.clone();
+        async move {
+            inspect_vector_segment_query_summary(ds.as_ref(), "vector", &meta, true, None).await
+        }
+    }))
+    .buffered(8)
+    .try_collect()
+    .await
+    .unwrap();
     assert_eq!(summaries.len(), NUM_SEGS);
     for s in &summaries {
         assert_eq!(s.as_ref().unwrap().dimension, DIM);
@@ -2998,7 +2998,7 @@ async fn test_h1_persistent_cache_cold_ram_uses_bounded_planning_with_delayed_au
     log.clear();
     for seg in &segs_v2 {
         let summary =
-            inspect_vector_segment_query_summary(tiered_ds_v2.as_ref(), "vector", seg, true)
+            inspect_vector_segment_query_summary(tiered_ds_v2.as_ref(), "vector", seg, true, None)
                 .await
                 .unwrap()
                 .unwrap();
@@ -3024,5 +3024,328 @@ async fn test_h1_persistent_cache_cold_ram_uses_bounded_planning_with_delayed_au
         backend.total_disk_deserializations(),
         0,
         "RAM-resident shortcut must not hit persistent disk deserialization"
+    );
+}
+
+#[tokio::test]
+async fn test_h1_large_block_size_bypasses_small_reader_for_cold_planning() {
+    let dir = TempStrDir::default();
+    let uri = dir.as_str();
+    let dim: i32 = 128;
+    let num_partitions: usize = 16_384; // 16,384 * 128 * 4 = 8 MiB centroids per segment
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new(
+            "vector",
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), dim),
+            true,
+        ),
+    ]));
+    let make_batch = |start: i32, count: i32| {
+        let ids = Int32Array::from_iter_values(start..start + count);
+        let vals: Vec<f32> = (0..(count as usize * dim as usize))
+            .map(|i| (((start as usize + i) % 97) as f32) * 0.01)
+            .collect();
+        let vectors =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vals), dim).unwrap();
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(ids), Arc::new(vectors)]).unwrap()
+    };
+
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new([Ok(make_batch(0, 16))], schema.clone()),
+        uri,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let centroid_values: Vec<f32> = (0..num_partitions * dim as usize)
+        .map(|i| ((i % 251) as f32) * 0.001)
+        .collect();
+    let centroids = Arc::new(
+        FixedSizeListArray::try_new_from_values(Float32Array::from(centroid_values), dim).unwrap(),
+    );
+    let ivf = IvfBuildParams::try_with_centroids(num_partitions, centroids).unwrap();
+    let params = VectorIndexParams::with_ivf_rq_params(
+        MetricType::L2,
+        ivf,
+        RQBuildParams::with_rotation_type(1, RQRotationType::Fast),
+    );
+    ds.create_index(
+        &["vector"],
+        IndexType::Vector,
+        Some("vector_idx".into()),
+        &params,
+        true,
+    )
+    .await
+    .unwrap();
+
+    for seg_i in 1..3i32 {
+        ds.append(
+            RecordBatchIterator::new([Ok(make_batch(seg_i * 100, 16))], schema.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+        ds.optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+    }
+    // Add one extra unindexed fragment for end-to-end append() check.
+    ds.append(
+        RecordBatchIterator::new([Ok(make_batch(300, 16))], schema.clone()),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let segs = ds.load_indices_by_name("vector_idx").await.unwrap();
+    assert_eq!(segs.len(), 3);
+    for seg in &segs {
+        let idx_size = seg.file_size_map().get(INDEX_FILE_NAME).copied().unwrap();
+        assert!(
+            idx_size >= 8 * 1024 * 1024,
+            "expected >= 8 MiB index.idx for segment {}, got {idx_size} B",
+            seg.uuid
+        );
+    }
+
+    // Open with a 16 MiB block_size (> 8 MiB index.idx size), where `ObjectStore::open`
+    // would choose `SmallReader` and download the entire 8+ MiB file on first read.
+    let log = Arc::new(ReadLog::default());
+    let cold_session = Arc::new(Session::new(0, 0, Default::default()));
+    let cold_ds = Arc::new(
+        DatasetBuilder::from_uri(uri)
+            .with_block_size(16 * 1024 * 1024)
+            .with_read_params(ReadParams {
+                session: Some(cold_session),
+                store_options: Some(ObjectStoreParams {
+                    block_size: Some(16 * 1024 * 1024),
+                    object_store_wrapper: Some(Arc::new(ReadLogWrapper(log.clone()))),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap(),
+    );
+
+    // 1. Cold `inspect_vector_segment_query_summary` must bypass `SmallReader` and
+    //    skip the 8+ MiB centroid payload on every segment.
+    log.clear();
+    let budget = Arc::new(PlanningModelByteBudget::default());
+    for seg in &segs {
+        let summary = inspect_vector_segment_query_summary(
+            cold_ds.as_ref(),
+            "vector",
+            seg,
+            true,
+            Some(&budget),
+        )
+        .await
+        .unwrap()
+        .expect("modern IVF_RQ segment must use bounded query-summary path");
+        assert_eq!(summary.dimension, dim as usize);
+        let (_, idx_bytes) = log.segment_reads(&seg.uuid, INDEX_FILE_NAME);
+        let (_, aux_bytes) = log.segment_reads(&seg.uuid, INDEX_AUXILIARY_FILE_NAME);
+        // 16,384 partitions carry ~80 KiB of IVF offset/length header varints
+        // before the 8 MiB centroid tensor, so bounded header probing reads
+        // < 256 KiB instead of downloading the entire >= 8 MiB `index.idx`.
+        assert!(
+            idx_bytes > 0 && idx_bytes < 256 * 1024,
+            "query-summary with 16 MiB block_size must bypass SmallReader on 8+ MiB index.idx for {}, read {idx_bytes} B",
+            seg.uuid
+        );
+        assert!(
+            aux_bytes > 0 && aux_bytes <= 4096,
+            "query-summary with 16 MiB block_size must read bounded tail on auxiliary.idx for {}, read {aux_bytes} B",
+            seg.uuid
+        );
+    }
+
+    // 2. RAM-resident `IvfIndexState` with cold `metadata_cache` (0 B) must also
+    //    bypass `SmallReader` in `validate_cached_or_read_aux_identity_domain`.
+    let warm_index_cold_meta_log = Arc::new(ReadLog::default());
+    let warm_index_cold_meta_ds = Arc::new(
+        DatasetBuilder::from_uri(uri)
+            .with_block_size(16 * 1024 * 1024)
+            .with_read_params(ReadParams {
+                session: Some(Arc::new(Session::new(
+                    64 * 1024 * 1024,
+                    0,
+                    Default::default(),
+                ))),
+                store_options: Some(ObjectStoreParams {
+                    block_size: Some(16 * 1024 * 1024),
+                    object_store_wrapper: Some(Arc::new(ReadLogWrapper(
+                        warm_index_cold_meta_log.clone(),
+                    ))),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap(),
+    );
+    let _ = warm_index_cold_meta_ds
+        .open_vector_index("vector", &segs[0].uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    warm_index_cold_meta_log.clear();
+    let summary0 = inspect_vector_segment_query_summary(
+        warm_index_cold_meta_ds.as_ref(),
+        "vector",
+        &segs[0],
+        true,
+        Some(&budget),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(summary0.dimension, dim as usize);
+    let (idx0_reads, _) = warm_index_cold_meta_log.segment_reads(&segs[0].uuid, INDEX_FILE_NAME);
+    let (_, aux0_bytes) =
+        warm_index_cold_meta_log.segment_reads(&segs[0].uuid, INDEX_AUXILIARY_FILE_NAME);
+    assert_eq!(
+        idx0_reads, 0,
+        "RAM-resident shortcut must issue 0 index.idx reads"
+    );
+    assert!(
+        aux0_bytes > 0 && aux0_bytes <= 4096,
+        "validate_cached_or_read_aux_identity_domain with 16 MiB block_size must read <= 4 KiB tail, read {aux0_bytes} B"
+    );
+
+    // 3. End-to-end `append()` with 16 MiB block_size must not download the 8+ MiB
+    //    `index.idx` files of unselected prefix segments.
+    log.clear();
+    let seg_refs: Vec<&_> = segs.iter().collect();
+    let unindexed_frag = cold_ds.manifest.fragments.last().unwrap().clone();
+    let _ = merge_indices_with_unindexed_frags(
+        cold_ds.clone(),
+        &seg_refs,
+        &[unindexed_frag],
+        &OptimizeOptions::append(),
+    )
+    .await
+    .unwrap();
+    for unselected in &segs[..2] {
+        let (_, idx_bytes) = log.segment_reads(&unselected.uuid, INDEX_FILE_NAME);
+        let (_, aux_bytes) = log.segment_reads(&unselected.uuid, INDEX_AUXILIARY_FILE_NAME);
+        assert!(
+            idx_bytes > 0 && idx_bytes < 256 * 1024,
+            "end-to-end append() with 16 MiB block_size must bypass SmallReader on unselected 8+ MiB index.idx {}, read {idx_bytes} B",
+            unselected.uuid
+        );
+        assert!(
+            aux_bytes > 0 && aux_bytes <= 4096,
+            "end-to-end append() with 16 MiB block_size must keep auxiliary.idx tail bounded for {}, read {aux_bytes} B",
+            unselected.uuid
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_h1_legacy_pq_in_schema_budgets_expanded_schema_and_inline_quantizer() {
+    let test_dir = copy_test_data_to_tmp("v0.27.1/pq_in_schema").unwrap();
+    let uri = test_dir.path_str();
+
+    let log = Arc::new(ReadLog::default());
+    let ds = Arc::new(
+        DatasetBuilder::from_uri(&uri)
+            .with_block_size(16 * 1024 * 1024)
+            .with_read_params(ReadParams {
+                session: Some(Arc::new(Session::new(0, 0, Default::default()))),
+                store_options: Some(ObjectStoreParams {
+                    block_size: Some(16 * 1024 * 1024),
+                    object_store_wrapper: Some(Arc::new(ReadLogWrapper(log.clone()))),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap(),
+    );
+
+    let segs = ds.load_indices_by_name("vec_idx").await.unwrap();
+    assert_eq!(segs.len(), 1);
+    let seg = &segs[0];
+    let aux_disk_size = std::fs::metadata(format!(
+        "{}/_indices/{}/{}",
+        uri, seg.uuid, INDEX_AUXILIARY_FILE_NAME
+    ))
+    .unwrap()
+    .len();
+    assert!(
+        aux_disk_size > 100_000,
+        "expected > 100 KiB v0.27.1/pq_in_schema auxiliary.idx, got {aux_disk_size} B"
+    );
+
+    // 1. `inspect_vector_segment_query_summary` must gate the 118 KiB expanded
+    //    auxiliary schema read under `PlanningModelByteBudget` BEFORE reading it,
+    //    and bypass `SmallReader` even with 16 MiB `block_size`.
+    log.clear();
+    let summary_budget = Arc::new(PlanningModelByteBudget::default());
+    let summary =
+        inspect_vector_segment_query_summary(ds.as_ref(), "vec", seg, true, Some(&summary_budget))
+            .await
+            .unwrap()
+            .expect("v0.27.1/pq_in_schema must succeed on bounded query-summary path");
+    assert_eq!(
+        summary.quantization_type,
+        lance_index::vector::quantizer::QuantizationType::Product
+    );
+    let summary_peak = summary_budget.peak_in_flight_bytes();
+    assert!(
+        summary_peak >= 200_000,
+        "expanded auxiliary.idx schema (> 100 KiB) must be budgeted before read, got peak {summary_peak} B"
+    );
+    let (_, summary_aux_bytes) = log.segment_reads(&seg.uuid, INDEX_AUXILIARY_FILE_NAME);
+    assert!(
+        summary_aux_bytes > 100_000 && summary_aux_bytes < aux_disk_size,
+        "query-summary on pq_in_schema with 16 MiB block_size must use bounded range reads (skipping data pages), read {summary_aux_bytes} B vs file {aux_disk_size} B"
+    );
+
+    // 2. Concurrent `inspect_vector_segment_planning_model` calls on inline PQ must
+    //    account for the expanded schema + inline PQ codebook under a tight
+    //    `PlanningModelByteBudget` (serializing 8 concurrent tasks without exceeding
+    //    the budget or deadlocking) and produce an exact `VectorSegmentModelRef`
+    //    matching full `open_vector_index`.
+    log.clear();
+    let tight_budget = Arc::new(PlanningModelByteBudget::new(400 * 1024));
+    let infos: Vec<_> = stream::iter((0..8).map(|_| {
+        let ds = ds.clone();
+        let meta = seg.clone();
+        let budget = tight_budget.clone();
+        async move {
+            inspect_vector_segment_planning_model(ds.as_ref(), "vec", &meta, &budget)
+                .await?
+                .ok_or_else(|| Error::index("expected modern planning info for pq_in_schema"))
+        }
+    }))
+    .buffered(8)
+    .try_collect()
+    .await
+    .unwrap();
+    assert_eq!(infos.len(), 8);
+    let plan_peak = tight_budget.peak_in_flight_bytes();
+    assert!(
+        (300_000..=400 * 1024).contains(&plan_peak),
+        "inline pq_in_schema planning must budget expanded schema + inline PQ (~354 KiB) and bound 8 concurrent tasks to <= 400 KiB, got peak {plan_peak} B"
+    );
+
+    // Exact model parity against canonical full open.
+    let full_index = ds
+        .open_vector_index("vec", &seg.uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let full_ref = VectorSegmentModelRef::of_index(seg, full_index.as_ref());
+    assert!(
+        vector_models_share_merge_model(&infos[0].model, &full_ref),
+        "inline pq_in_schema VectorSegmentModelRef must match canonical open_vector_index"
     );
 }
