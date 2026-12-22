@@ -284,6 +284,7 @@ def test_bf16_array_cast():
         floats = pa.array(np.array([1.0, 2.0, 3.0, 4.0], dtype=dt))
         bf16_arr = lance.arrow.cast(floats, "bfloat16")
         assert isinstance(bf16_arr, BFloat16Array)
+        assert not bf16_arr.to_numpy().flags.writeable
         assert bf16_arr[0] == BFloat16(1.0)
         assert bf16_arr[0] == bfloat16(1.0)
 
@@ -299,7 +300,8 @@ def test_bf16_array_cast():
 
 def test_bf16_array_cast_with_nulls():
     for dt in [pa.float16(), pa.float32(), pa.float64()]:
-        floats = pa.array([1.0, None, 3.0, 4.0, None], dt).slice(1)
+        scalar = dt.to_pandas_dtype()
+        floats = pa.array([scalar(1), None, scalar(3), scalar(4), None], dt).slice(1)
         bf16_arr = lance.arrow.cast(floats, "bfloat16")
         assert isinstance(bf16_arr, BFloat16Array)
         assert bf16_arr.is_null().to_pylist() == [True, False, False, True]
