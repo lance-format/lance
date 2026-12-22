@@ -296,17 +296,15 @@ pub async fn ann_ivf_partition_exec_from_proto(
                 format!("Invalid UUID in AnnIvfPartitionExecProto: {e}").into(),
             )
         })?;
-    let mut indices_by_uuid = dataset
-        .load_indices()
-        .await?
+    let metadata = dataset.load_indices().await?;
+    let mut indices_by_uuid = metadata
         .iter()
-        .cloned()
         .map(|index| (index.uuid, index))
         .collect::<HashMap<_, _>>();
     let indices = index_uuids
         .into_iter()
         .map(|uuid| {
-            indices_by_uuid.remove(&uuid).ok_or_else(|| {
+            indices_by_uuid.remove(&uuid).cloned().ok_or_else(|| {
                 Error::not_found(format!(
                     "ANNIvfPartitionExec index metadata for UUID {uuid}"
                 ))
@@ -703,6 +701,14 @@ mod tests {
         assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
         assert!(error.to_string().contains("ANN plan requires dataset"));
 
+        let mut duplicate = proto.clone();
+        duplicate.index_uuids.push(proto.index_uuids[0].clone());
+        let error = ann_ivf_partition_exec_from_proto(duplicate, Some(dataset.clone()))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::NotFound { .. }));
+        assert!(error.to_string().contains(&proto.index_uuids[0]));
+
         let back = ann_ivf_partition_exec_from_proto(proto, Some(dataset.clone()))
             .await
             .unwrap();
@@ -711,7 +717,7 @@ mod tests {
         assert_eq!(back.query.k, 10);
         assert_eq!(back.query.minimum_nprobes, 2);
         assert_eq!(back.query.refine_factor, Some(2));
-        assert_eq!(back.index_uuids.len(), indices.len());
+        assert_eq!(back.index_uuids, exec.index_uuids);
         assert_eq!(back.dataset.uri(), dataset.uri());
     }
 

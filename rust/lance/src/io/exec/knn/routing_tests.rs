@@ -356,6 +356,8 @@ async fn cold_opens_are_bounded_and_emit_before_the_group_finishes(
 ) {
     let mut fixture = Fixture::new(models).await;
     let mut exec = fixture.exec();
+    exec.query.minimum_nprobes = 1;
+    exec.query.maximum_nprobes = Some(1);
     let opened_indices: OpenedIndicesMap = Arc::new(Mutex::new(HashMap::new()));
     exec.opened_indices = Some(opened_indices.clone());
     let mut stream = exec.execute(0, context(concurrency)).unwrap();
@@ -376,7 +378,7 @@ async fn cold_opens_are_bounded_and_emit_before_the_group_finishes(
     );
     assert!(fixture.started.try_recv().is_err());
     // In particular, segment 0 must emit without releasing the other members.
-    for i in 0..3 {
+    for (i, model) in models.into_iter().enumerate() {
         fixture.release(i);
         let batch = timeout(Duration::from_secs(5), stream.next())
             .await
@@ -384,6 +386,14 @@ async fn cold_opens_are_bounded_and_emit_before_the_group_finishes(
             .unwrap()
             .unwrap();
         assert_eq!(batch_uuid(&batch), fixture.indices[i].uuid);
+        // The closest centroid to (0.4, 0.6) is (1, 0) in both models,
+        // but reversing their centroid order changes its partition ID.
+        let ids = batch[PART_ID_COLUMN].as_list::<i32>().value(0);
+        assert_eq!(ids.as_primitive::<UInt32Type>().values(), &[model as u32]);
+        let distances = batch[DIST_Q_C_COLUMN].as_list::<i32>().value(0);
+        let distances = distances.as_primitive::<Float32Type>().values();
+        assert_eq!(distances.len(), 1);
+        assert!((distances[0] - 0.72).abs() < 1e-6);
         // The downstream search can reuse each handle as soon as its batch emits.
         assert!(
             opened_indices

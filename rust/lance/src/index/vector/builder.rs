@@ -864,16 +864,33 @@ struct FreshPartitionInput {
     loss: f64,
 }
 
+/// Public build statistics and files, independent of internal manifest metadata.
+///
+/// ```
+/// use lance::index::vector::builder::VectorIndexBuildSummary;
+/// let result = VectorIndexBuildSummary {
+///     indices_merged: 0,
+///     files: vec![],
+///     num_vectors_shuffled: 0,
+/// };
+/// let VectorIndexBuildSummary { indices_merged, files, num_vectors_shuffled } = result;
+/// assert!(files.is_empty());
+/// ```
 #[derive(Debug)]
 pub struct VectorIndexBuildSummary {
     pub indices_merged: usize,
     pub files: Vec<IndexFile>,
-    pub(crate) coarse_quantizer_fingerprint: Option<CoarseQuantizerFingerprint>,
     /// Vectors the shuffle assigned to partitions. Null and non-finite vectors
     /// are not indexed. Old vectors reread for repartitioning are included;
     /// old entries copied directly into the output are excluded. A train-only
     /// build shuffles nothing and counts zero.
     pub num_vectors_shuffled: usize,
+}
+
+#[derive(Debug)]
+pub(crate) struct IvfBuildOutput {
+    pub(crate) summary: VectorIndexBuildSummary,
+    pub(crate) coarse_quantizer_fingerprint: Option<CoarseQuantizerFingerprint>,
 }
 
 /// Retain completed stages and unconsumed input on error or cancellation. The
@@ -1029,7 +1046,10 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             builder: self,
             input,
         };
-        pipeline::build_ivf_index(&guard.builder.build_options(), &mut guard.input, sources).await
+        let output =
+            pipeline::build_ivf_index(&guard.builder.build_options(), &mut guard.input, sources)
+                .await?;
+        Ok(output.summary)
     }
 
     fn build_options(&self) -> pipeline::BuildOptions<'_, S, Q> {
@@ -3110,13 +3130,6 @@ mod tests {
         )
         .await?;
         assert_eq!(index.ivf_model().centroids.as_ref(), Some(&centroids));
-        assert_eq!(
-            summary.coarse_quantizer_fingerprint,
-            Some(
-                CoarseQuantizerFingerprint::from_model(index.ivf_model(), DistanceType::L2)
-                    .unwrap()
-            )
-        );
         for (partition, expected_ids) in expected.iter().enumerate() {
             assert_eq!(index.partition_size(partition), expected_ids.len());
             if !expected_ids.is_empty() {
@@ -3163,16 +3176,6 @@ mod tests {
         assert_eq!(summary.num_vectors_shuffled, 0);
         // A fresh build with the same empty input would retain all three centroids.
         assert_eq!(builder.ivf.as_ref().unwrap().num_partitions(), 1);
-        assert_eq!(
-            summary.coarse_quantizer_fingerprint,
-            Some(
-                CoarseQuantizerFingerprint::from_model(
-                    builder.ivf.as_ref().unwrap(),
-                    DistanceType::L2,
-                )
-                .unwrap()
-            )
-        );
         Ok(())
     }
 

@@ -606,7 +606,7 @@ fn execute_segment<'a>(
                     let fri = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
                     if let Some(fragments) = effective_fragments.as_deref() {
                         if vector_params_have_precomputed_ivf(vec_params) {
-                            let (segment_uuid, summary) = Box::pin(build_distributed_vector_index(
+                            let (segment_uuid, output) = Box::pin(build_distributed_vector_index(
                                 dataset,
                                 column,
                                 vector_label,
@@ -618,7 +618,11 @@ fn execute_segment<'a>(
                             ))
                             .await?;
                             output_index_uuid = segment_uuid;
-                            (summary.files, None, summary.coarse_quantizer_fingerprint)
+                            (
+                                output.summary.files,
+                                None,
+                                output.coarse_quantizer_fingerprint,
+                            )
                         } else {
                             let built = Box::pin(build_filtered_vector_index(
                                 dataset,

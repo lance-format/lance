@@ -1950,7 +1950,7 @@ pub async fn append_vector_segment<'a>(
     append_options.num_indices_to_merge = Some(0);
     append_options.enable_partition_rebalancing = false;
     append_options.retrain = false;
-    let (new_uuid, summary) = optimize_vector_indices(
+    let (new_uuid, output) = optimize_vector_indices(
         dataset.clone(),
         Some(new_data_stream),
         field_path,
@@ -1959,10 +1959,10 @@ pub async fn append_vector_segment<'a>(
     )
     .boxed()
     .await?;
-    if summary.indices_merged != 0 {
+    if output.summary.indices_merged != 0 {
         return Err(Error::index(format!(
             "Optimize vector index append unexpectedly merged {} existing segments",
-            summary.indices_merged
+            output.summary.indices_merged
         )));
     }
     Ok(IndexMergeResults {
@@ -1981,9 +1981,9 @@ pub async fn append_vector_segment<'a>(
                 .as_deref()
                 .cloned()
                 .unwrap_or_else(vector_index_details_default),
-            summary.coarse_quantizer_fingerprint,
+            output.coarse_quantizer_fingerprint,
         )?,
-        files: summary.files,
+        files: output.summary.files,
         copied_minor_version: None,
     })
 }
@@ -2348,7 +2348,7 @@ async fn merge_indices_impl<'a>(
                     vec![(selected_metadata, selected_index)],
                 )?;
                 let selected_ivf_view = selected_logical_index.as_ivf()?;
-                let (new_uuid, summary) = Box::pin(optimize_vector_indices(
+                let (new_uuid, output) = Box::pin(optimize_vector_indices(
                     dataset.as_ref().clone(),
                     Option::<
                         lance_io::stream::RecordBatchStreamAdapter<
@@ -2360,7 +2360,7 @@ async fn merge_indices_impl<'a>(
                     options,
                 ))
                 .await?;
-                if summary.indices_merged == 0 {
+                if output.summary.indices_merged == 0 {
                     return Ok(None);
                 }
 
@@ -2389,10 +2389,10 @@ async fn merge_indices_impl<'a>(
                                 .as_deref()
                                 .cloned()
                                 .unwrap_or_else(vector_index_details_default),
-                            summary.coarse_quantizer_fingerprint,
+                            output.coarse_quantizer_fingerprint,
                         )?,
                         removed_segment.index_version as u32,
-                        summary.files,
+                        output.summary.files,
                     ),
                     removed_segment.dataset_version,
                 ))
@@ -2431,7 +2431,7 @@ async fn merge_indices_impl<'a>(
                     )
                 };
 
-                let (new_uuid, summary) = optimize_vector_indices(
+                let (new_uuid, output) = optimize_vector_indices(
                     dataset.as_ref().clone(),
                     new_data_stream,
                     &field_path,
@@ -2442,7 +2442,7 @@ async fn merge_indices_impl<'a>(
                 .await?;
 
                 let removed_indices =
-                    old_indices[old_indices.len() - summary.indices_merged..].to_vec();
+                    old_indices[old_indices.len() - output.summary.indices_merged..].to_vec();
                 let new_dataset_version = removed_indices
                     .iter()
                     .map(|index| index.dataset_version)
@@ -2486,7 +2486,7 @@ async fn merge_indices_impl<'a>(
                     })
                     .unwrap_or_else(vector_index_details_default);
                 let index_details =
-                    with_fingerprint(index_details, summary.coarse_quantizer_fingerprint)?;
+                    with_fingerprint(index_details, output.coarse_quantizer_fingerprint)?;
                 // The merged segment replaces the sources it absorbed and
                 // stores what they stored, so it keeps their version -- which
                 // is also what records their identity domain.
@@ -2500,7 +2500,7 @@ async fn merge_indices_impl<'a>(
                     new_uuid,
                     removed_indices,
                     frag_bitmap,
-                    (index_details, index_version, summary.files),
+                    (index_details, index_version, output.summary.files),
                     new_dataset_version,
                 ))
             }

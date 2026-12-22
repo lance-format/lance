@@ -14,7 +14,9 @@ use super::{
     },
 };
 use super::{
-    builder::{ExistingIndex, IvfIndexBuilder, VectorIndexBuildSummary, index_type_string},
+    builder::{
+        ExistingIndex, IvfBuildOutput, IvfIndexBuilder, VectorIndexBuildSummary, index_type_string,
+    },
     utils::PartitionLoadLock,
 };
 use crate::dataset::index::dataset_format_version;
@@ -801,7 +803,7 @@ pub(crate) async fn optimize_vector_indices(
     vector_column: &str,
     logical_index: &LogicalIvfView<'_>,
     options: &OptimizeOptions,
-) -> Result<(Uuid, VectorIndexBuildSummary)> {
+) -> Result<(Uuid, IvfBuildOutput)> {
     let existing_indices = logical_index.indices().cloned().collect::<Vec<_>>();
     // Sanity check the indices
     if existing_indices.is_empty() {
@@ -908,11 +910,13 @@ pub(crate) async fn optimize_vector_indices(
     // because we won't update the legacy vector index format
     Ok((
         new_uuid,
-        VectorIndexBuildSummary {
-            indices_merged: merged,
-            files: vec![file],
+        IvfBuildOutput {
+            summary: VectorIndexBuildSummary {
+                indices_merged: merged,
+                files: vec![file],
+                num_vectors_shuffled: 0,
+            },
             coarse_quantizer_fingerprint: None,
-            num_vectors_shuffled: 0,
         },
     ))
 }
@@ -932,7 +936,7 @@ async fn optimize_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static
     quantizer: Q,
     existing_sources: Vec<ExistingIndex>,
     unindexed: Option<impl RecordBatchStream + Unpin + 'static>,
-) -> Result<super::builder::VectorIndexBuildSummary> {
+) -> Result<IvfBuildOutput> {
     let input = match unindexed {
         Some(stream) => VectorInput::Stream(stream.boxed()),
         None => VectorInput::Empty,
@@ -989,7 +993,7 @@ pub(crate) async fn optimize_vector_indices_v2(
     existing_indices: &[ExistingIndex],
     options: &OptimizeOptions,
     target_partition_size: Option<usize>,
-) -> Result<(Uuid, VectorIndexBuildSummary)> {
+) -> Result<(Uuid, IvfBuildOutput)> {
     // Sanity check the indices
     if existing_indices.is_empty() {
         return Err(Error::index(
@@ -1022,7 +1026,7 @@ pub(crate) async fn optimize_vector_indices_v2(
     let (_, element_type) = get_vector_type(dataset.schema(), vector_column)?;
     let existing_indices = existing_indices.to_vec();
     // Keep each variant's temporaries off the outer poll frame for Java's 1 MiB stack.
-    let build: BoxFuture<'_, Result<VectorIndexBuildSummary>> = match index_type {
+    let build: BoxFuture<'_, Result<IvfBuildOutput>> = match index_type {
         // IVF_FLAT
         (SubIndexType::Flat, QuantizationType::Flat) => async {
             if element_type == DataType::UInt8 {

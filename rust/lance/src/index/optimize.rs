@@ -1830,7 +1830,7 @@ async fn merge_vector_segments(
         pairs.push((metadata.clone(), index));
     }
     let logical_index = LogicalVectorIndex::try_new(last.name.clone(), field_path.clone(), pairs)?;
-    let (uuid, summary) = optimize_vector_indices(
+    let (uuid, output) = optimize_vector_indices(
         dataset.clone(),
         Option::<
             lance_io::stream::RecordBatchStreamAdapter<
@@ -1843,10 +1843,10 @@ async fn merge_vector_segments(
     )
     .boxed()
     .await?;
-    if summary.indices_merged != inputs.len() {
+    if output.summary.indices_merged != inputs.len() {
         return Err(Error::internal(format!(
             "optimize merge combined {} segments, expected {}",
-            summary.indices_merged,
+            output.summary.indices_merged,
             inputs.len()
         )));
     }
@@ -1868,12 +1868,12 @@ async fn merge_vector_segments(
                 .as_deref()
                 .cloned()
                 .unwrap_or_else(super::vector::details::vector_index_details_default),
-            summary.coarse_quantizer_fingerprint,
+            output.coarse_quantizer_fingerprint,
         )?)),
         index_version: last.index_version,
         created_at: Some(Utc::now()),
         base_id: None,
-        files: Some(summary.files),
+        files: Some(output.summary.files),
         clustering_id: None,
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),

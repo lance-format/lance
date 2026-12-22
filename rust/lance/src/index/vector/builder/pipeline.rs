@@ -203,7 +203,7 @@ pub(in crate::index::vector) async fn build_ivf_index<
     options: &BuildOptions<'_, S, Q>,
     input: &mut BuildInput<Q>,
     existing_sources: Vec<ExistingIndex>,
-) -> Result<VectorIndexBuildSummary> {
+) -> Result<IvfBuildOutput> {
     // Keep completed stages in the caller-owned input, including on cancellation.
     let BuildInput {
         ivf,
@@ -385,14 +385,16 @@ pub(in crate::index::vector) async fn build_ivf_index<
     )
     .await?;
     progress.stage_complete("merge_partitions").await?;
-    Ok(VectorIndexBuildSummary {
-        indices_merged,
-        files,
+    Ok(IvfBuildOutput {
+        summary: VectorIndexBuildSummary {
+            indices_merged,
+            files,
+            num_vectors_shuffled,
+        },
         coarse_quantizer_fingerprint: super::CoarseQuantizerFingerprint::from_model(
             ivf,
             options.distance_type,
         ),
-        num_vectors_shuffled,
     })
 }
 
@@ -2567,7 +2569,7 @@ pub(in crate::index::vector) mod tests {
         let mut options = options::<FlatIndex>(&dataset, id, ());
         options.optimize_options = Some(OptimizeOptions::default());
         options.target_partition_size = Some(if old_source { 12 } else { 4 });
-        let summary = build_ivf_index(
+        let output = build_ivf_index(
             &options,
             &mut BuildInput {
                 ivf: Some(model()),
@@ -2578,8 +2580,15 @@ pub(in crate::index::vector) mod tests {
             sources,
         )
         .await?;
-        assert_eq!(summary.num_vectors_shuffled, 1);
+        assert_eq!(output.summary.num_vectors_shuffled, 1);
         let index = open::<FlatIndex>(&dataset, id).await;
+        assert_eq!(
+            output.coarse_quantizer_fingerprint,
+            Some(
+                CoarseQuantizerFingerprint::from_model(index.ivf_model(), index.metric_type())
+                    .unwrap()
+            )
+        );
         assert_eq!(index.ivf_model().num_partitions(), 1);
         assert_eq!(
             index.ivf_model().loss,
@@ -2679,7 +2688,7 @@ pub(in crate::index::vector) mod tests {
         let mut options = options::<FlatIndex>(&dataset, id, ());
         options.optimize_options = Some(OptimizeOptions::default());
         options.target_partition_size = Some(12);
-        let summary = build_ivf_index(
+        let output = build_ivf_index(
             &options,
             &mut BuildInput {
                 ivf: Some(reference),
@@ -2693,8 +2702,8 @@ pub(in crate::index::vector) mod tests {
             )],
         )
         .await?;
-        assert_eq!(summary.indices_merged, 1);
-        assert_eq!(summary.num_vectors_shuffled, 2 + values.len());
+        assert_eq!(output.summary.indices_merged, 1);
+        assert_eq!(output.summary.num_vectors_shuffled, 2 + values.len());
         let index = open::<FlatIndex>(&dataset, id).await;
         assert_eq!(index.ivf_model().num_partitions(), 1);
         let storage = index.load_partition_storage(0, None).await?;
@@ -2826,7 +2835,7 @@ pub(in crate::index::vector) mod tests {
         let mut options = make_options(id);
         options.optimize_options = Some(OptimizeOptions::default());
         options.target_partition_size = Some(if join { 8 } else { 1 });
-        let summary = build_ivf_index(
+        let output = build_ivf_index(
             &options,
             &mut BuildInput {
                 ivf: Some(reference),
@@ -2837,8 +2846,18 @@ pub(in crate::index::vector) mod tests {
             vec![source],
         )
         .await?;
-        assert_eq!(summary.num_vectors_shuffled, if join { 1 } else { 7 });
+        assert_eq!(
+            output.summary.num_vectors_shuffled,
+            if join { 1 } else { 7 }
+        );
         let index = open(id).await?;
+        assert_eq!(
+            output.coarse_quantizer_fingerprint,
+            Some(
+                CoarseQuantizerFingerprint::from_model(index.ivf_model(), index.metric_type())
+                    .unwrap()
+            )
+        );
         let partitions = if join { 1 } else { 7 };
         assert_eq!(index.ivf_model().num_partitions(), partitions);
         let mut actual_ids = Vec::new();
@@ -3010,7 +3029,7 @@ pub(in crate::index::vector) mod tests {
         let mut options = make_options(joined, 3);
         options.optimize_options = Some(OptimizeOptions::default());
         options.target_partition_size = Some(8);
-        let summary = build_ivf_index(
+        let output = build_ivf_index(
             &options,
             &mut BuildInput {
                 ivf: Some(reference),
@@ -3021,8 +3040,8 @@ pub(in crate::index::vector) mod tests {
             vec![ExistingIndex::unfiltered(Arc::new(open(base).await?), true)],
         )
         .await?;
-        assert_eq!(summary.indices_merged, 1);
-        assert_eq!(summary.num_vectors_shuffled, 1);
+        assert_eq!(output.summary.indices_merged, 1);
+        assert_eq!(output.summary.num_vectors_shuffled, 1);
         let expected = Uuid::new_v4();
         build_ivf_index(
             &make_options(expected, 2),
@@ -3321,8 +3340,8 @@ pub(in crate::index::vector) mod tests {
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(error.to_string().contains("IVF input was consumed"));
         input.vectors = VectorInput::Stream(stream::iter([Ok(rows.clone())]).boxed());
-        let summary = build_ivf_index(&options, &mut input, Vec::new()).await?;
-        assert_eq!(summary.num_vectors_shuffled, 4);
+        let output = build_ivf_index(&options, &mut input, Vec::new()).await?;
+        assert_eq!(output.summary.num_vectors_shuffled, 4);
         assert_split_rows(open::<FlatIndex>(&dataset, id).await.as_ref(), &rows).await?;
         Ok(())
     }
@@ -3439,7 +3458,7 @@ pub(in crate::index::vector) mod tests {
             vectors: VectorInput::Empty,
             update: None,
         };
-        let summary = build_ivf_index(
+        let output = build_ivf_index(
             &options,
             &mut input,
             vec![ExistingIndex::unfiltered(
@@ -3448,7 +3467,7 @@ pub(in crate::index::vector) mod tests {
             )],
         )
         .await?;
-        assert_eq!(summary.num_vectors_shuffled, 6);
+        assert_eq!(output.summary.num_vectors_shuffled, 6);
         assert_eq!(input.ivf.as_ref().unwrap().num_partitions(), 7);
         let index = open::<FlatIndex>(&dataset, id).await;
         let expected = rows
