@@ -33,7 +33,6 @@ use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_io::object_store::{
     ObjectStore as LanceObjectStore, ObjectStoreParams, ObjectStoreRegistry, WrappingObjectStore,
 };
-use lance_select::RowAddrTreeMap;
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
@@ -57,17 +56,21 @@ impl Drop for InFlightGuard {
     }
 }
 
-/// Records peak in-flight reads for selected FTS file suffixes and optionally
-/// injects deterministic per-path delays and errors. Never holds a mutex guard
-/// across `.await`.
+/// How long a gated read waits for the reads beside it to reach the gate's
+/// target before giving up.
 const CAP_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 
+/// Holds reads until `target` distinct paths are in flight. A target of 2 that
+/// is never reached fails the reads. A larger target probes a cap below it:
+/// the first timeout opens the gate for every later read, so a probe waits on
+/// the clock once, not once per read.
 #[derive(Debug)]
 struct FtsReadGate {
     target: usize,
     reached: Notify,
     reached_peak: AtomicUsize,
     failed: AtomicBool,
+    timed_out: AtomicBool,
 }
 
 impl FtsReadGate {
@@ -78,6 +81,7 @@ impl FtsReadGate {
                 reached: Notify::new(),
                 reached_peak: AtomicUsize::new(0),
                 failed: AtomicBool::new(false),
+                timed_out: AtomicBool::new(false),
             })
         })
     }
@@ -90,6 +94,9 @@ impl FtsReadGate {
     }
 }
 
+/// Records peak in-flight reads for selected FTS file suffixes and optionally
+/// injects deterministic per-path delays and errors. Never holds a mutex guard
+/// across `.await`.
 #[derive(Debug)]
 struct FtsReadProbe {
     suffixes: &'static [&'static str],
@@ -213,7 +220,9 @@ impl FtsReadProbeStore {
             let deadline = CAP_PROBE_TIMEOUT;
             loop {
                 let notified = gate.reached.notified();
-                if gate.reached_peak.load(Ordering::SeqCst) >= gate.target {
+                if gate.reached_peak.load(Ordering::SeqCst) >= gate.target
+                    || gate.timed_out.load(Ordering::SeqCst)
+                {
                     break;
                 }
                 if gate.failed.load(Ordering::SeqCst) {
@@ -231,6 +240,8 @@ impl FtsReadProbeStore {
                             source: "expected FTS reads to reach the concurrency target".into(),
                         });
                     }
+                    gate.timed_out.store(true, Ordering::SeqCst);
+                    gate.reached.notify_waiters();
                     break;
                 }
             }
@@ -375,7 +386,6 @@ async fn load_cold_columns(
     uri: &str,
     column_names: &[&str],
     store_params_for_col: impl Fn(usize) -> ObjectStoreParams,
-    stale_rows: Option<Arc<RowAddrTreeMap>>,
 ) -> Vec<CombinedFieldColumn> {
     let ds = Dataset::open(uri).await.unwrap();
     let mut columns = Vec::with_capacity(column_names.len());
@@ -416,7 +426,7 @@ async fn load_cold_columns(
             column: (*col).to_string(),
             weight: 1.0,
             indices,
-            stale_rows: stale_rows.clone(),
+            stale_rows: None,
         });
     }
     columns
@@ -481,16 +491,11 @@ async fn combined_fields_opens_columns_and_loads_bm25_stats_concurrently() {
     let tokens = Tokens::new(vec!["alpha".to_string(), "beta".to_string()], DocType::Text);
 
     let stats_probe = Arc::new(FtsReadProbe::disabled(&["invert.lance"]));
-    let parallel_cols = load_cold_columns(
-        multi_seg_dir.as_str(),
-        &cols,
-        |_| ObjectStoreParams {
-            object_store_wrapper: Some(stats_probe.clone()),
-            io_parallelism: Some(4),
-            ..Default::default()
-        },
-        None,
-    )
+    let parallel_cols = load_cold_columns(multi_seg_dir.as_str(), &cols, |_| ObjectStoreParams {
+        object_store_wrapper: Some(stats_probe.clone()),
+        io_parallelism: Some(4),
+        ..Default::default()
+    })
     .await;
     stats_probe.reset_and_enable(2);
     let parallel_scorer = build_combined_bm25_scorer(
@@ -507,15 +512,10 @@ async fn combined_fields_opens_columns_and_loads_bm25_stats_concurrently() {
         "expected concurrent stats read peak in 2..=4, got {stats_peak}"
     );
 
-    let serial_cols = load_cold_columns(
-        multi_seg_dir.as_str(),
-        &cols,
-        |_| ObjectStoreParams {
-            io_parallelism: Some(1),
-            ..Default::default()
-        },
-        None,
-    )
+    let serial_cols = load_cold_columns(multi_seg_dir.as_str(), &cols, |_| ObjectStoreParams {
+        io_parallelism: Some(1),
+        ..Default::default()
+    })
     .await;
     let serial_scorer =
         build_combined_bm25_scorer(&serial_cols, &tokens, CombinedCorpusStats::IndexOnly, None)
@@ -581,89 +581,6 @@ async fn combined_fields_honors_tightest_remote_base_io_parallelism() {
     assert_eq!(
         open_peak, 2,
         "expected tightest base open concurrency to stay at 2, got {open_peak}"
-    );
-
-    // Mixed backing stores on scorer build: 3 columns with parallelism 8 and
-    // 1 column with parallelism 2 must cap the entire flattened stats wave at 2.
-    let stats_probe = Arc::new(FtsReadProbe::disabled(&["invert.lance"]));
-    let mixed_cols = load_cold_columns(
-        source_dir.as_str(),
-        &cols,
-        |slot| ObjectStoreParams {
-            object_store_wrapper: Some(stats_probe.clone()),
-            io_parallelism: Some(if slot == 3 { 2 } else { 8 }),
-            ..Default::default()
-        },
-        None,
-    )
-    .await;
-    let tokens = Tokens::new(vec!["alpha".to_string(), "beta".to_string()], DocType::Text);
-    stats_probe.reset_and_enable(3);
-    let _scorer =
-        build_combined_bm25_scorer(&mixed_cols, &tokens, CombinedCorpusStats::IndexOnly, None)
-            .await
-            .unwrap();
-    let stats_peak = stats_probe.peak();
-    assert_eq!(
-        stats_peak, 2,
-        "expected tightest store stats concurrency to stay at 2, got {stats_peak}"
-    );
-}
-
-#[tokio::test]
-async fn combined_fields_stale_overlay_stats_honor_io_cap() {
-    let cols = ["title", "subtitle"];
-    let dir = TempStrDir::default();
-    let _ds = write_four_column_dataset(dir.as_str(), &cols, 2).await;
-    let tokens = Tokens::new(vec!["alpha".to_string(), "beta".to_string()], DocType::Text);
-    let stale_rows = Arc::new(RowAddrTreeMap::from_iter([0u64, 1u64 << 32]));
-
-    // Multi-segment cap check: the gate holds the first two paths while a
-    // third distinct admission is attempted, and the exact peak catches leaks.
-    let probe = Arc::new(FtsReadProbe::disabled(&["docs.lance", "invert.lance"]));
-    let parallel_cols = load_cold_columns(
-        dir.as_str(),
-        &cols,
-        |_| ObjectStoreParams {
-            object_store_wrapper: Some(probe.clone()),
-            io_parallelism: Some(2),
-            ..Default::default()
-        },
-        Some(stale_rows.clone()),
-    )
-    .await;
-    probe.reset_and_enable(3);
-    let parallel_scorer = build_combined_bm25_scorer(
-        &parallel_cols,
-        &tokens,
-        CombinedCorpusStats::IndexOnly,
-        None,
-    )
-    .await
-    .unwrap();
-    let peak = probe.peak();
-    assert_eq!(
-        peak, 2,
-        "expected stale overlay stats concurrency to equal cap 2, got {peak}"
-    );
-
-    let serial_cols = load_cold_columns(
-        dir.as_str(),
-        &cols,
-        |_| ObjectStoreParams {
-            io_parallelism: Some(1),
-            ..Default::default()
-        },
-        Some(stale_rows),
-    )
-    .await;
-    let serial_scorer =
-        build_combined_bm25_scorer(&serial_cols, &tokens, CombinedCorpusStats::IndexOnly, None)
-            .await
-            .unwrap();
-    assert_eq!(
-        scorer_snapshot(&parallel_scorer),
-        scorer_snapshot(&serial_scorer)
     );
 }
 

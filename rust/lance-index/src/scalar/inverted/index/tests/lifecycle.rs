@@ -665,6 +665,95 @@ async fn test_merge_segments_uses_memory_limit_for_old_partitions() -> Result<()
     Ok(())
 }
 
+fn anchored_doc_stream(row_addrs: std::ops::Range<u64>) -> SendableRecordBatchStream {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("doc", DataType::Utf8, true),
+        Field::new(ROW_ADDR, DataType::UInt64, false),
+    ]));
+    let docs = StringArray::from_iter_values(row_addrs.clone().map(|row| {
+        std::iter::once("anchor".to_owned())
+            .chain((0..16).map(|word| format!("tok{row}w{word}")))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }));
+    let row_addrs = UInt64Array::from_iter_values(row_addrs);
+    let batch =
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(docs), Arc::new(row_addrs)]).unwrap();
+    Box::pin(RecordBatchStreamAdapter::new(
+        schema,
+        stream::iter(vec![Ok(batch)]),
+    ))
+}
+
+/// A byte-sized budget splits a few dozen documents into several partitions,
+/// and merging such segments with new rows keeps every partition's documents.
+#[tokio::test]
+async fn test_merge_segments_preserves_multi_partition_sources() -> Result<()> {
+    const MEMORY_LIMIT_BYTES: u64 = 16 << 10;
+    let params = InvertedIndexParams::default()
+        .with_position(true)
+        .num_workers(1);
+    let memory_store = |name: &str| {
+        Arc::new(LanceIndexStore::new(
+            Arc::new(ObjectStore::memory()),
+            object_store::path::Path::from(name),
+            Arc::new(LanceCache::no_cache()),
+        ))
+    };
+    let builder =
+        || InvertedIndexBuilder::new(params.clone()).with_memory_limit_bytes(MEMORY_LIMIT_BYTES);
+    let build_segment = |name: &'static str, row_addrs: std::ops::Range<u64>| {
+        let store = memory_store(name);
+        let mut builder = builder();
+        async move {
+            builder
+                .update(anchored_doc_stream(row_addrs), store.as_ref(), None)
+                .await?;
+            InvertedIndex::load(store, None, &LanceCache::no_cache()).await
+        }
+    };
+
+    let first = build_segment("first", 0..60).await?;
+    assert!(
+        first.partitions.len() >= 2,
+        "expected a multi-partition source, got {}",
+        first.partitions.len()
+    );
+    let second = build_segment("second", 60..70).await?;
+
+    let dest_store = memory_store("merged");
+    builder()
+        .update_from_segments(
+            anchored_doc_stream(70..75),
+            dest_store.as_ref(),
+            &[first, second],
+            &[None, None],
+        )
+        .await?;
+    let merged = InvertedIndex::load(dest_store, None, &LanceCache::no_cache()).await?;
+    assert!(
+        merged.partitions.len() >= 2,
+        "merging must not collapse sources past the memory limit, got {}",
+        merged.partitions.len()
+    );
+
+    let tokens = Arc::new(Tokens::new(vec!["anchor".to_owned()], DocType::Text));
+    let search_params = Arc::new(FtsSearchParams::new().with_limit(Some(1000)));
+    let (mut row_addrs, _) = merged
+        .bm25_search(
+            tokens,
+            search_params,
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+        )
+        .await?;
+    row_addrs.sort_unstable();
+    assert_eq!(row_addrs, (0..75).collect::<Vec<u64>>());
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_modern_index_without_deleted_col_has_empty_bitmap() {
     // An index created before the deleted_fragments feature was added

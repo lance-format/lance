@@ -153,15 +153,15 @@ async fn test_soft_vs_hard_single_doc_memory_limit() -> Result<()> {
     // Now test the real build pipeline: explicit memory_limit_mb is a hard
     // single-doc cap, while constrained policy separates soft flush target from
     // hard single-doc rejection (`single_doc_memory_limit_bytes == None`).
-    let constrained = memory::resolve_build_memory_policy_for_limit(
-        &InvertedIndexParams::default(),
-        1,
-        None,
-        2048,
-        None,
-        4,
-        Some(256 * 1024 * 1024),
-    );
+    let inputs = |explicit_limit_bytes| memory::FtsBuildMemory {
+        explicit_limit_bytes,
+        env_partition_size_mib: None,
+        default_partition_size_mib: 2048,
+        env_write_queue_size: None,
+        default_write_queue_size: 4,
+        cgroup_limit: Some(256 * 1024 * 1024),
+    };
+    let constrained = inputs(None).policy(1);
     assert_eq!(
         constrained.single_doc_memory_limit_bytes, None,
         "constrained cgroup policy must treat worker_memory_limit_bytes ({}) as soft flush target without hard single-doc rejection",
@@ -169,16 +169,7 @@ async fn test_soft_vs_hard_single_doc_memory_limit() -> Result<()> {
     );
     assert!(constrained.worker_memory_limit_bytes <= 32 * 1024 * 1024);
 
-    let explicit_params = InvertedIndexParams::default().memory_limit_mb(1);
-    let explicit_policy = memory::resolve_build_memory_policy_for_limit(
-        &explicit_params,
-        1,
-        None,
-        2048,
-        None,
-        4,
-        Some(256 * 1024 * 1024),
-    );
+    let explicit_policy = inputs(Some(1 << 20)).policy(1);
     assert_eq!(
         explicit_policy.single_doc_memory_limit_bytes,
         Some(explicit_policy.worker_memory_limit_bytes),
