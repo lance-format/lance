@@ -2665,3 +2665,39 @@ async fn test_a_widening_withdraws_an_overlay_newer_than_its_segment(
     };
     assert_eq!(added, expected);
 }
+
+/// NGram detection matches how the legacy index check reads index details:
+/// case-insensitive, and through a JSON index to its target.
+#[rstest::rstest]
+#[case::ngram("type.googleapis.com/lance.index.pb.NGramIndexDetails", None, true)]
+#[case::lowercase("type.googleapis.com/lance.index.pb.ngramindexdetails", None, true)]
+#[case::json_over_ngram(
+    "type.googleapis.com/lance.index.pb.JsonIndexDetails",
+    Some("type.googleapis.com/lance.index.pb.NGramIndexDetails"),
+    true
+)]
+#[case::btree("type.googleapis.com/lance.index.pb.BTreeIndexDetails", None, false)]
+#[case::json_over_btree(
+    "type.googleapis.com/lance.index.pb.JsonIndexDetails",
+    Some("type.googleapis.com/lance.index.pb.BTreeIndexDetails"),
+    false
+)]
+fn test_is_ngram(#[case] type_url: &str, #[case] target_url: Option<&str>, #[case] expected: bool) {
+    let mut value = Vec::new();
+    if let Some(target_url) = target_url {
+        let target_details = prost_types::Any {
+            type_url: target_url.to_string(),
+            value: Vec::new(),
+        };
+        // JsonIndexDetails.target_details is protobuf field 2.
+        prost::encoding::message::encode(2, &target_details, &mut value);
+    }
+    let details = Arc::new(prost_types::Any {
+        type_url: type_url.to_string(),
+        value,
+    });
+    assert_eq!(
+        crate::commit::conflict_resolver::check::is_ngram(Some(&details)),
+        expected
+    );
+}
