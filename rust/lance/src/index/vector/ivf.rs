@@ -54,7 +54,6 @@ use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::{
     Error, Result,
     cache::{CacheKeySchema, KeyBuilder, LanceCache, UnsizedCacheKey, WeakLanceCache},
-    utils::parse::parse_env_as_bool,
     utils::tracing::{IO_TYPE_LOAD_VECTOR_PART, TRACE_IO_EVENTS},
 };
 use lance_derive::async_trait;
@@ -128,7 +127,6 @@ use prost::Message;
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use roaring::{RoaringBitmap, RoaringTreemap};
-use serde::Serialize;
 use std::{
     any::Any,
     collections::{HashMap, HashSet},
@@ -160,6 +158,11 @@ mod shape;
 pub(crate) use shape::{
     VectorSegmentPlanningInfo, inspect_vector_segment_planning_model,
     inspect_vector_segment_query_summary,
+};
+pub(crate) mod statistics;
+pub(crate) use statistics::maybe_centroids_for_stats;
+pub use statistics::{
+    IvfIndexPartitionStatistics, IvfIndexStatistics, LANCE_INCLUDE_VECTOR_CENTROIDS_ENV,
 };
 mod streaming_hamming;
 pub mod v2;
@@ -1333,101 +1336,30 @@ async fn optimize_ivf_pq_indices(
     ))
 }
 
-#[derive(Serialize)]
-pub struct IvfIndexPartitionStatistics {
-    size: u32,
-}
-
-#[derive(Serialize)]
-pub struct IvfIndexStatistics {
-    index_type: String,
-    uuid: String,
-    uri: String,
-    metric_type: String,
-    num_partitions: usize,
-    sub_index: serde_json::Value,
-    partitions: Vec<IvfIndexPartitionStatistics>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    centroids: Option<Vec<Vec<f32>>>,
-    loss: Option<f64>,
-    index_file_version: IndexFileVersion,
-}
-
-/// Environment variable controlling whether vector index statistics include
-/// the centroid vectors. When unset, centroids are still included for
-/// backward compatibility, but a one-time warning is logged. Set to a truthy
-/// value (e.g. `1`, `true`) to keep the current behavior without the warning,
-/// or any other value (e.g. `0`, `false`) to omit centroids from stats.
-pub const LANCE_INCLUDE_VECTOR_CENTROIDS_ENV: &str = "LANCE_INCLUDE_VECTOR_CENTROIDS";
-
-/// Read the centroids for inclusion in index stats, honoring
-/// `LANCE_INCLUDE_VECTOR_CENTROIDS`.
-///
-/// - If the env var is set to a truthy value (per `parse_env_as_bool`),
-///   returns the converted centroids.
-/// - If the env var is set to any other value, returns `Ok(None)` without
-///   reading the centroids.
-/// - If unset, returns the converted centroids and logs a one-time
-///   deprecation warning that the default will change in a future release.
-pub(crate) fn maybe_centroids_for_stats(
-    centroids: &FixedSizeListArray,
-) -> Result<Option<Vec<Vec<f32>>>> {
-    use std::sync::Once;
-    static WARN_ONCE: Once = Once::new();
-
-    if std::env::var(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV).is_err() {
-        WARN_ONCE.call_once(|| {
-            warn!(
-                "Vector index statistics currently include centroids, which can use \
-                 significant memory for large indexes. In a future release, centroids \
-                 will be excluded from statistics by default. Set {}=true to preserve \
-                 the current behavior (and silence this warning), or {}=false to opt \
-                 in to the new behavior now.",
-                LANCE_INCLUDE_VECTOR_CENTROIDS_ENV, LANCE_INCLUDE_VECTOR_CENTROIDS_ENV
-            );
-        });
+impl IVFIndex {
+    pub(super) fn write_statistics_json(&self, out: &mut Vec<u8>) -> Result<String> {
+        let centroids_arr = self.ivf.centroids.as_ref().unwrap();
+        let include_centroids = statistics::include_vector_centroids_in_stats();
+        if include_centroids {
+            statistics::validate_centroids_for_stats(centroids_arr)?;
+        }
+        let index_type = self.index_type().to_string();
+        let sub_index = self.sub_index.statistics()?;
+        statistics::write_ivf_statistics_json(
+            index_type.clone(),
+            self.uuid.to_string(),
+            to_local_path(self.reader.path()),
+            self.metric_type.to_string(),
+            self.ivf.num_partitions(),
+            sub_index,
+            |part_id| self.ivf.partition_size(part_id) as u32,
+            include_centroids.then_some(centroids_arr),
+            self.ivf.loss(),
+            IndexFileVersion::Legacy,
+            out,
+        )?;
+        Ok(index_type)
     }
-    if !parse_env_as_bool(LANCE_INCLUDE_VECTOR_CENTROIDS_ENV, true) {
-        return Ok(None);
-    }
-    Ok(Some(centroids_to_vectors(centroids)?))
-}
-
-fn centroids_to_vectors(centroids: &FixedSizeListArray) -> Result<Vec<Vec<f32>>> {
-    centroids
-        .iter()
-        .map(|v| {
-            if let Some(row) = v {
-                match row.data_type() {
-                    DataType::Float16 => Ok(row
-                        .as_primitive::<Float16Type>()
-                        .values()
-                        .iter()
-                        .map(|v| v.to_f32())
-                        .collect::<Vec<_>>()),
-                    DataType::Float32 => Ok(row.as_primitive::<Float32Type>().values().to_vec()),
-                    DataType::Float64 => Ok(row
-                        .as_primitive::<Float64Type>()
-                        .values()
-                        .iter()
-                        .map(|v| *v as f32)
-                        .collect::<Vec<_>>()),
-                    DataType::UInt8 => Ok(row
-                        .as_primitive::<UInt8Type>()
-                        .values()
-                        .iter()
-                        .map(|v| *v as f32)
-                        .collect::<Vec<_>>()),
-                    _ => Err(Error::index(format!(
-                        "IVF centroids must be FixedSizeList of floating number, got: {}",
-                        row.data_type()
-                    ))),
-                }
-            } else {
-                Err(Error::index("Invalid centroid".to_string()))
-            }
-        })
-        .collect()
 }
 
 #[async_trait]

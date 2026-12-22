@@ -4001,6 +4001,36 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             quantizer: self.storage.retained_quantizer().cloned(),
         }))
     }
+    fn build_sub_index_statistics(&self) -> Result<serde_json::Value> {
+        super::statistics::build_v2_sub_index_statistics(
+            &self.sub_index_metadata,
+            serde_json::to_value(self.storage.metadata())?,
+            S::name(),
+            Q::quantization_type(),
+            self.distance_type,
+        )
+    }
+
+    pub(super) fn write_statistics_json(&self, out: &mut Vec<u8>) -> Result<String> {
+        let (sub_index_type, quantization_type) = self.sub_index_type();
+        super::statistics::write_v2_statistics_json(
+            super::statistics::V2IvfStatisticsInput {
+                index_type: index_type_string(sub_index_type, quantization_type),
+                uuid: self.uuid.to_string(),
+                uri: self.uri.clone(),
+                distance_type: self.distance_type,
+                num_partitions: self.ivf.num_partitions(),
+                sub_index_metadata: &self.sub_index_metadata,
+                store_metadata: self.storage.metadata(),
+                sub_index_name: S::name(),
+                quantization_type: Q::quantization_type(),
+                centroids: self.ivf.centroids.as_ref().unwrap(),
+                loss: self.ivf.loss(),
+            },
+            |part_id| self.storage.partition_size(part_id) as u32,
+            out,
+        )
+    }
 }
 
 #[async_trait]
@@ -4095,45 +4125,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> Index for IVFIndex<S, 
 
         let (sub_index_type, quantization_type) = self.sub_index_type();
         let index_type = index_type_string(sub_index_type, quantization_type);
-        let mut sub_index_stats: serde_json::Map<String, serde_json::Value> =
-            if let Some(metadata) = self.sub_index_metadata.iter().find(|m| !m.is_empty()) {
-                serde_json::from_str(metadata)?
-            } else {
-                serde_json::map::Map::new()
-            };
-        let mut store_stats = serde_json::to_value(self.storage.metadata())?;
-        let store_stats = store_stats.as_object_mut().ok_or(Error::internal(
-            "failed to get storage metadata".to_string(),
-        ))?;
-
-        sub_index_stats.append(store_stats);
-        if S::name() == "FLAT" {
-            let qt_label = match Q::quantization_type() {
-                // FlatBin is the Hamming variant of Flat; report as "FLAT".
-                QuantizationType::FlatBin => "FLAT".to_string(),
-                other => other.to_string(),
-            };
-            sub_index_stats.insert("index_type".to_string(), qt_label.into());
-        } else {
-            sub_index_stats.insert("index_type".to_string(), S::name().into());
-        }
-
-        let sub_index_distance_type = if matches!(Q::quantization_type(), QuantizationType::Product)
-            && self.distance_type == DistanceType::Cosine
-        {
-            DistanceType::L2
-        } else {
-            self.distance_type
-        };
-        sub_index_stats.insert(
-            "metric_type".to_string(),
-            sub_index_distance_type.to_string().into(),
-        );
-
-        // we need to drop some stats from the metadata
-        sub_index_stats.remove("codebook_position");
-        sub_index_stats.remove("codebook");
-        sub_index_stats.remove("codebook_tensor");
+        let sub_index = self.build_sub_index_statistics()?;
 
         Ok(serde_json::to_value(IvfIndexStatistics {
             index_type,
@@ -4141,7 +4133,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> Index for IVFIndex<S, 
             uri: self.uri.clone(),
             metric_type: self.distance_type.to_string(),
             num_partitions: self.ivf.num_partitions(),
-            sub_index: serde_json::Value::Object(sub_index_stats),
+            sub_index,
             partitions: partitions_statistics,
             centroids: centroid_vecs,
             loss: self.ivf.loss(),
