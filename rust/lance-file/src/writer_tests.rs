@@ -3204,6 +3204,84 @@ mod tests {
         assert_eq!(actual.column(0), expected.column(0));
     }
 
+    /// A list of packed structs round-trips when some pages hold no structs because
+    /// every list in them is empty or null, including the first page of the column.
+    #[rstest]
+    #[case::only_empty_lists(vec![vec![Some(vec![]), None]])]
+    #[case::empty_page_between(vec![
+        vec![Some(vec![(1, 10)])],
+        vec![Some(vec![]), None],
+        vec![Some(vec![(2, 20), (3, 30)])],
+    ])]
+    #[case::empty_first_page(vec![vec![None, Some(vec![])], vec![Some(vec![(1, 10)])]])]
+    #[tokio::test]
+    async fn test_list_of_packed_struct_with_empty_pages_round_trips(
+        #[case] batches: Vec<Vec<Option<Vec<(i32, i64)>>>>,
+        #[values(
+            ConcreteFileVersion::V2_0,
+            ConcreteFileVersion::V2_1,
+            ConcreteFileVersion::V2_2
+        )]
+        version: ConcreteFileVersion,
+    ) {
+        let struct_fields = ArrowFields::from(vec![
+            ArrowField::new("a", DataType::Int32, false),
+            ArrowField::new("b", DataType::Int64, false),
+        ]);
+        let item_field = Arc::new(
+            ArrowField::new("item", DataType::Struct(struct_fields.clone()), true)
+                .with_metadata(packed_metadata()),
+        );
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "boxes",
+            DataType::List(item_field.clone()),
+            true,
+        )]));
+        let batches = batches
+            .into_iter()
+            .map(|rows| {
+                let lengths = rows.iter().map(|row| row.as_ref().map_or(0, Vec::len));
+                let offsets = OffsetBuffer::from_lengths(lengths);
+                let validity =
+                    NullBuffer::from(rows.iter().map(Option::is_some).collect::<Vec<_>>());
+                let values = rows.into_iter().flatten().flatten().collect::<Vec<_>>();
+                let items = StructArray::new(
+                    struct_fields.clone(),
+                    vec![
+                        Arc::new(Int32Array::from_iter_values(values.iter().map(|v| v.0))),
+                        Arc::new(Int64Array::from_iter_values(values.iter().map(|v| v.1))),
+                    ],
+                    None,
+                );
+                let list =
+                    ListArray::new(item_field.clone(), offsets, Arc::new(items), Some(validity));
+                RecordBatch::try_new(schema.clone(), vec![Arc::new(list)]).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let expected = arrow_select::concat::concat_batches(&schema, &batches).unwrap();
+
+        let fs = FsFixture::default();
+        crate::testing::write_lance_file(
+            arrow_array::RecordBatchIterator::new(batches.into_iter().map(Ok), schema.clone()),
+            &fs,
+            version,
+            // Flush a page for every batch
+            FileWriterOptions {
+                data_cache_bytes: Some(1),
+                ..Default::default()
+            },
+        )
+        .await;
+        let output = crate::testing::read_lance_file(
+            &fs,
+            Arc::<DecoderPlugins>::default(),
+            lance_encoding::decoder::FilterExpression::no_filter(),
+        )
+        .await;
+        let actual = arrow_select::concat::concat_batches(&schema, &output).unwrap();
+        assert_eq!(actual, expected);
+    }
+
     /// A packed struct with many fixed-width children round-trips on every version,
     /// including at row widths where other columns switch to full-zip pages.
     #[rstest]
