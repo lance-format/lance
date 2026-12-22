@@ -499,6 +499,41 @@ def test_add_columns_udf_pandas_rejects_other_field_in_map(tmp_path):
     assert lance.dataset(tmp_path).schema.names == ["a"]
 
 
+class _PointExtension(pa.ExtensionType):
+    def __init__(self):
+        storage = pa.struct([("x", pa.int64()), ("y", pa.int64())])
+        super().__init__(storage, "lance.test.point")
+
+    def __arrow_ext_serialize__(self):
+        return b""
+
+    @classmethod
+    def __arrow_ext_deserialize__(cls, storage_type, serialized):
+        return cls()
+
+
+@pytest.mark.parametrize("in_list", [False, True])
+def test_add_columns_udf_pandas_rejects_other_field_in_extension(tmp_path, in_list):
+    dataset = lance.write_dataset(pa.table({"a": [0, 1]}), tmp_path)
+    point = _PointExtension()
+    values = pa.ExtensionArray.from_storage(
+        point, pa.array([{"x": 1, "y": 2}, {"x": 3, "y": 4}], point.storage_type)
+    )
+    declared = pa.struct([("x", pa.int64())])
+    if in_list:
+        values = pa.ListArray.from_arrays(pa.array([0, 1, 2], pa.int32()), values)
+        declared = pa.list_(declared)
+
+    @lance.batch_udf(output_schema=pa.schema([pa.field("b", declared)]))
+    def func(batch):
+        column = values.take(batch["a"])
+        return pd.DataFrame({"b": pd.Series(column, dtype=pd.ArrowDtype(column.type))})
+
+    with pytest.raises(Exception, match="does not match the expected schema"):
+        dataset.add_columns(func)
+    assert lance.dataset(tmp_path).schema.names == ["a"]
+
+
 @pytest.mark.parametrize("decorated", [False, True])
 def test_add_columns_pandas_inferred_schema_rejects_new_field(tmp_path, decorated):
     # The schema is inferred from the first row, which lacks `y`.

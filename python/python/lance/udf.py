@@ -95,6 +95,11 @@ def _cast_to_declared_schema(
 
 def _has_other_struct_fields(source: pa.DataType, target: pa.DataType) -> bool:
     """Whether a struct in ``source`` has a field that ``target`` lacks."""
+    # A cast converts the storage of an extension type, so compare that.
+    if isinstance(source, pa.ExtensionType):
+        source = source.storage_type
+    if isinstance(target, pa.ExtensionType):
+        target = target.storage_type
     if pa.types.is_struct(source) and pa.types.is_struct(target):
         targets = {field.name: field.type for field in target}
         return any(
