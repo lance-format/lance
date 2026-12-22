@@ -2701,3 +2701,70 @@ fn test_is_ngram(#[case] type_url: &str, #[case] target_url: Option<&str>, #[cas
         expected
     );
 }
+
+/// New coverage retries over a compaction that recorded no move, whether it
+/// compacted the covered fragment or a fragment a recorded move put its rows
+/// in; the repair can follow only recorded moves.
+#[rstest::rstest]
+#[case::unrecorded_move(None, 0, true)]
+#[case::unrecorded_move_after_a_recorded_one(Some(7), 7, true)]
+#[case::unrelated_compaction(Some(7), 1, false)]
+#[tokio::test]
+async fn test_new_coverage_retries_over_an_unrecorded_move(
+    #[case] recorded_move: Option<u32>,
+    #[case] compacted: u64,
+    #[case] expected: bool,
+) {
+    let dataset = test_dataset(10, 2).await;
+    let ours = action_txn(vec![TxnAction::AddIndexSegment(
+        AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+            uuid: uuid::Uuid::new_v4(),
+            name: "by_i".into(),
+            fields: vec![FieldRef::Committed(0)],
+            covering_fields: vec![],
+            index_details: None,
+            index_version: 1,
+            minor_version: 0,
+            covered_fragments: Some(vec![ActionRef::Committed(0)]),
+            files: vec![],
+            base: None,
+            created_at: None,
+            dataset_version: None,
+            clustering_id: None,
+            metadata: Default::default(),
+            data_change: false,
+        })
+        .unwrap(),
+    )]);
+    let mut rebase = TransactionRebase::try_new(&dataset, ours, None)
+        .await
+        .unwrap();
+    if let Some(destination) = recorded_move {
+        rebase.untagged_reuse = Some(Box::new(UntaggedReuse {
+            groups: HashSet::from([Arc::from([0u64])]),
+            sources: HashMap::from([(destination, Arc::from([0u64]))]),
+            outputs: HashMap::from([(0, vec![destination])]),
+            manifest: dataset.manifest.clone(),
+        }));
+    }
+    let compaction = Transaction::new_from_version(
+        1,
+        Operation::Rewrite {
+            groups: vec![RewriteGroup {
+                old_fragments: vec![Fragment::new(compacted)],
+                new_fragments: vec![Fragment::new(9)],
+            }],
+            rewritten_indices: vec![],
+            frag_reuse_index: None,
+        },
+    );
+    let mut latest = dataset.manifest.as_ref().clone();
+    latest.version = 2;
+
+    let result = rebase.check_txns(&dataset.manifest, &latest, &[(2, &compaction)]);
+    assert_eq!(
+        matches!(result, Err(Error::RetryableCommitConflict { .. })),
+        expected,
+        "{result:?}"
+    );
+}
