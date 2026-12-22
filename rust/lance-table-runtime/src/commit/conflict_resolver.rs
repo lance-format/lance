@@ -499,6 +499,46 @@ pub(crate) fn refuse_field_identity_change(
     Ok(())
 }
 
+/// The first commit in `committed` that brings back a field id the appended
+/// `fragments` write after an earlier commit since `since` dropped it.
+///
+/// While field ids are reusable, dropping the highest-id column can free its
+/// id, and the next column added takes it. The appended files would then read
+/// back as that column: the dropped column's values under another name, or
+/// data the new column's type cannot decode. A drop alone stays compatible;
+/// the appended values are dropped with the column.
+fn readded_written_field<'t>(
+    fragments: &[Fragment],
+    since: &Manifest,
+    committed: &[(u64, &'t Transaction)],
+) -> Option<(u64, &'t Transaction)> {
+    let written = fragments
+        .iter()
+        .flat_map(|fragment| &fragment.files)
+        .flat_map(|file| file.fields.iter().copied())
+        .filter(|field_id| *field_id >= 0)
+        .collect::<HashSet<_>>();
+    written
+        .into_iter()
+        .filter_map(|field_id| {
+            let mut present = since.schema.field_by_id(field_id).is_some();
+            for &(version, transaction) in committed {
+                let (Operation::Project { schema, .. } | Operation::Merge { schema, .. }) =
+                    &transaction.operation
+                else {
+                    continue;
+                };
+                let now_present = schema.field_by_id(field_id).is_some();
+                if now_present && !present {
+                    return Some((version, transaction));
+                }
+                present = now_present;
+            }
+            None
+        })
+        .min_by_key(|(version, _)| *version)
+}
+
 /// Every field of `read` is still the same field under the same id in
 /// `landing`: same name, logical type and parent. Since every read field is
 /// checked, a parent's own identity covers the path above it, and a child's

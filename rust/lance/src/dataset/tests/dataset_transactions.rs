@@ -3053,6 +3053,67 @@ async fn test_append_allows_compatible_concurrent_schema_change(#[case] change: 
     }
 }
 
+/// While field ids are reusable, a column added after a drop can take the
+/// dropped column's id. An append that read the table before both must not
+/// land its values for the dropped column in the new one.
+#[rstest::rstest]
+#[case::same_type(DataType::Int64)]
+#[case::other_type(DataType::Utf8)]
+#[tokio::test]
+async fn test_append_conflicts_with_concurrent_drop_and_reused_field_id(
+    #[case] new_type: DataType,
+) {
+    let batch = record_batch!(("id", Int64, [1, 2])).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    // A data file of its own, so the drop removes the file and nothing
+    // references the id any more.
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![("x".into(), "id * 10".into())]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let mut stale = dataset.clone();
+    let x_id = dataset.schema().field("x").unwrap().id;
+    dataset.drop_columns(&["x"]).await.unwrap();
+    dataset
+        .add_columns(
+            NewColumnTransform::AllNulls(Arc::new(ArrowSchema::new(vec![ArrowField::new(
+                "y", new_type, true,
+            )]))),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dataset.schema().field("y").unwrap().id, x_id);
+
+    let append_batch = record_batch!(("id", Int64, [3]), ("x", Int64, [7])).unwrap();
+    let result = stale
+        .append(
+            RecordBatchIterator::new([Ok(append_batch.clone())], append_batch.schema()),
+            None,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(Error::RetryableCommitConflict { .. })),
+        "{result:?}"
+    );
+
+    dataset.checkout_latest().await.unwrap();
+    let rows = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(rows["id"].as_ref(), &Int64Array::from(vec![1, 2]));
+    assert_eq!(rows["y"].null_count(), 2);
+}
+
 // Which clause rejects the lossy round-trip depends on the hole's
 // position: a hole before the last field remaps a shared id, while a
 // hole at the end reuses the dropped id for the new field.
