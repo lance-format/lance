@@ -1545,6 +1545,18 @@ impl Planner {
             .with_query_execution_start_time(Some(Utc::now()))
             .build();
         let simplifier = ExprSimplifier::new(simplify_context);
+        // Simplify a part of the filter with the same membership protection the
+        // whole filter gets below. The passes before it fold operands, such as the
+        // `x IN (..) AND x IN (..)` in `(..) = TRUE`, and DataFusion's set rules
+        // would otherwise drop the NULL of such an operand there.
+        let simplify_operand = |operand: Expr| -> DFResult<Expr> {
+            let operand =
+                simplify_membership_regions(operand, &|group| simplifier.simplify(group))?;
+            let operand = preserve_membership_semantics(operand, &df_schema, &|operand| {
+                simplifier.simplify(operand)
+            })?;
+            simplifier.simplify(operand)
+        };
 
         // Coerce before simplify to match DataFusion's analyzer-before-optimizer pipeline.
         let expr = simplifier.coerce(expr, &df_schema)?;
@@ -1557,11 +1569,7 @@ impl Planner {
         // Also after coercion, which casts a timestamp column compared with an
         // operand in a finer unit to that unit, and before `simplify`, which would
         // move the cast back onto the operand by truncating it to the column's unit.
-        let expr = unwrap_timestamp_widening_casts(
-            expr,
-            &|operand| simplifier.simplify(operand),
-            &df_schema,
-        )?;
+        let expr = unwrap_timestamp_widening_casts(expr, &simplify_operand, &df_schema)?;
 
         // Fold each comparison's own operands and rewrite it before anything above
         // it folds. `simplify` folds an operand and everything above it in one
@@ -1570,8 +1578,7 @@ impl Planner {
         // `-1.0 * 0.0 < (1.0 - 1.0)` answered `true` where IEEE says false, and a
         // wrapper such as `IS TRUE` or a `CAST` did the same to the comparison's
         // own result.
-        let expr =
-            normalize_float_comparisons(expr, &|operand| simplifier.simplify(operand), &df_schema)?;
+        let expr = normalize_float_comparisons(expr, &simplify_operand, &df_schema)?;
 
         // Group compatible memberships before DataFusion shortens small IN lists
         // to equality/OR expressions and loses their set structure.
@@ -1785,6 +1792,36 @@ mod tests {
         let expr = planner.parse_filter(filter).unwrap();
         for original in [expr.clone(), !expr.clone(), expr.is_null()] {
             assert_optimization_preserves_values(&planner, &batch, original);
+        }
+    }
+
+    #[rstest]
+    #[case::equal_true("({}) = TRUE")]
+    #[case::equal_false("({}) = FALSE")]
+    #[case::not_equal_false("({}) <> FALSE")]
+    #[case::is_not_distinct_true("({}) IS NOT DISTINCT FROM TRUE")]
+    #[case::in_true("({}) IN (TRUE)")]
+    #[case::cast("CAST(({}) AS BOOLEAN)")]
+    #[case::is_true("({}) IS TRUE")]
+    fn test_wrapped_adjacent_memberships_preserve_values(#[case] wrapper: &str) {
+        let batch = arrow_array::record_batch!(
+            ("i", Int64, [Some(1), Some(2), Some(3), Some(9), None]),
+            ("j", Int64, [Some(1), Some(7), Some(3), None, Some(1)]),
+            ("k", Int64, [Some(1), Some(2), Some(8), Some(9), None])
+        )
+        .unwrap();
+        let planner = Planner::new(batch.schema());
+        for membership in [
+            "i IN (1,2) AND i IN (3,4)",
+            "i NOT IN (1,2) OR i NOT IN (3,4)",
+            "i IN (j,100) AND i IN (k,200)",
+        ] {
+            let expr = planner
+                .parse_filter(&wrapper.replace("{}", membership))
+                .unwrap();
+            for original in [expr.clone(), !expr.clone(), expr.is_null()] {
+                assert_optimization_preserves_values(&planner, &batch, original);
+            }
         }
     }
 
