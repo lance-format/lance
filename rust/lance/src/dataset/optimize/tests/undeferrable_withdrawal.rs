@@ -3306,6 +3306,71 @@ async fn a_read_failure_refuses_to_prune_a_superseded_segment() {
 }
 
 /// The explicit remap classifies and commits one segment at a time, in
+/// manifest order. When a NEWER sibling built before the compaction needs
+/// translation and its index file cannot be read, its coverage cannot be
+/// verified: the older segment, visited first, must not be published either.
+#[tokio::test]
+async fn an_explicit_remap_refuses_a_readable_segment_beside_an_unverifiable_sibling() {
+    let dir = TempStrDir::default();
+    let path = format!("{}/fts_remap_unverifiable_sibling", dir.as_str());
+    drop(tagged_with_fts_index(&path).await);
+
+    let mut writer = DatasetBuilder::from_uri(&path).load().await.unwrap();
+    let delta_uuid = commit_fts_delta_segment(&mut writer).await;
+    let options = deferred_options(4 * INDEX_ROWS_PER_FRAGMENT as usize);
+    run_deferred_compaction(&mut writer, &options, None).await;
+    drop(writer);
+
+    let suffix = format!(
+        "{delta_uuid}/{}",
+        lance_index::scalar::inverted::METADATA_FILE
+    );
+    let (mut dataset, failing) = open_with_failing_reads(&path, suffix).await;
+    let before = stored_segments(&dataset).await;
+    let registered: Vec<Uuid> = load_all_indices(&dataset)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|index| index.name == FTS_INDEX)
+        .map(|index| index.uuid)
+        .collect();
+    assert_eq!(registered.len(), 2);
+    assert_ne!(
+        registered[0], delta_uuid,
+        "the fixture relies on the readable segment being visited first"
+    );
+
+    failing.store(true, Ordering::SeqCst);
+    let error = crate::dataset::optimize::remapping::remap_column_index(
+        &mut dataset,
+        &["doc"],
+        Some(FTS_INDEX.into()),
+    )
+    .await
+    .expect_err("a sibling whose coverage cannot be verified must refuse the remap");
+    let message = error.to_string();
+    assert!(
+        message.contains(FTS_INDEX) && message.contains("could not verify the coverage"),
+        "{message}"
+    );
+    dataset.checkout_latest().await.unwrap();
+    assert_eq!(
+        stored_segments(&dataset).await,
+        before,
+        "a refused remap must publish nothing"
+    );
+
+    failing.store(false, Ordering::SeqCst);
+    crate::dataset::optimize::remapping::remap_column_index(
+        &mut dataset,
+        &["doc"],
+        Some(FTS_INDEX.into()),
+    )
+    .await
+    .expect("the remap must succeed once reads recover");
+}
+
+/// The explicit remap classifies and commits one segment at a time, in
 /// manifest order, and the older translating segment is visited before the
 /// newer directly covering delta. The delta was built after the compaction,
 /// so its direct coverage is known from its metadata without reading its
