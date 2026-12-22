@@ -3821,11 +3821,9 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        match &self.prefilter_source {
-            PreFilterSource::None => vec![&self.input],
-            PreFilterSource::FilteredRowIds(src) => vec![&self.input, &src],
-            PreFilterSource::ScalarIndexQuery(src) => vec![&self.input, &src],
-        }
+        std::iter::once(&self.input)
+            .chain(self.prefilter_source.execution_plan())
+            .collect()
     }
 
     fn required_input_distribution(&self) -> Vec<Distribution> {
@@ -3850,15 +3848,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
         let plan = if children.len() == 1 || children.len() == 2 {
             let prefilter_source = if children.len() == 2 {
                 let prefilter = children.pop().expect("length checked");
-                match &self.prefilter_source {
-                    PreFilterSource::None => PreFilterSource::None,
-                    PreFilterSource::FilteredRowIds(_) => {
-                        PreFilterSource::FilteredRowIds(prefilter)
-                    }
-                    PreFilterSource::ScalarIndexQuery(_) => {
-                        PreFilterSource::ScalarIndexQuery(prefilter)
-                    }
-                }
+                self.prefilter_source.with_execution_plan(prefilter)?
             } else {
                 self.prefilter_source.clone()
             };

@@ -1271,11 +1271,14 @@ impl ExecutionPlan for FlatMatchQueryExec {
                     }
                     // Candidate selection is deliberately inside this node: even
                     // an empty selection must not remove the corpus producer.
-                    let mask = match candidate_filter {
-                        PreFilterSource::FilteredRowIds(input) => {
-                            FilteredRowIdsToPrefilter::new(input.execute(partition, context)?)
-                                .load()
-                                .await?
+                    let mask = match candidate_filter.normalized()? {
+                        PreFilterSource::FilteredRows(rows) => {
+                            FilteredRowIdsToPrefilter::new(
+                                rows.plan().execute(partition, context)?,
+                                rows.domain(),
+                            )
+                            .load()
+                            .await?
                         }
                         PreFilterSource::ScalarIndexQuery(input) => {
                             SelectionVectorToPrefilter::try_new(
@@ -1288,6 +1291,10 @@ impl ExecutionPlan for FlatMatchQueryExec {
                             .await?
                         }
                         PreFilterSource::None => return Ok(stream),
+                        #[allow(deprecated)]
+                        PreFilterSource::FilteredRowIds(_) => {
+                            unreachable!("a normalized prefilter source has no FilteredRowIds")
+                        }
                     };
                     // This node emits the row addresses the FTS path ranks
                     // on, so a source that produced row ids is translated.

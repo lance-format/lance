@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 
 use arrow_array::{Array, RecordBatch, UInt64Array};
-use arrow_schema::{DataType, Schema, SchemaRef};
+use arrow_schema::{DataType, SchemaRef};
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -77,10 +77,67 @@ where
         .buffered(fragment_readahead)
 }
 
+/// A scan of the rows that match a filter condition, and the domain it
+/// identifies them in.
+///
+/// The scan identifies each row by its `_rowaddr` column or, without one, its
+/// `_rowid` column. [`Self::try_new`] reads that from the plan's schema once, so
+/// every consumer of the scan agrees on its domain.
+#[derive(Debug, Clone)]
+pub struct FilteredRows {
+    plan: Arc<dyn ExecutionPlan>,
+    domain: MaskDomain,
+}
+
+impl FilteredRows {
+    /// Wrap a filtered scan, taking its domain from the identity column it
+    /// projects. Fails if `plan` projects neither `_rowaddr` nor `_rowid`.
+    pub fn try_new(plan: Arc<dyn ExecutionPlan>) -> Result<Self> {
+        let schema = plan.schema();
+        let domain = if schema.column_with_name(ROW_ADDR).is_some() {
+            MaskDomain::RowAddress
+        } else if schema.column_with_name(ROW_ID).is_some() {
+            MaskDomain::RowId
+        } else {
+            return Err(Error::invalid_input(format!(
+                "prefilter input schema has neither a {ROW_ADDR} nor a {ROW_ID} column: {schema:?}"
+            )));
+        };
+        Ok(Self { plan, domain })
+    }
+
+    /// The scan producing the matching rows.
+    pub fn plan(&self) -> &Arc<dyn ExecutionPlan> {
+        &self.plan
+    }
+
+    /// The domain the scan identifies its rows in.
+    pub fn domain(&self) -> MaskDomain {
+        self.domain
+    }
+
+    /// The same scan, replaced by `plan`: an equivalent plan such as an
+    /// optimized or shared copy. Its domain is read again rather than carried
+    /// over, so a replacement that changes the identity column cannot be
+    /// mislabeled.
+    pub(crate) fn with_plan(&self, plan: Arc<dyn ExecutionPlan>) -> Result<Self> {
+        Self::try_new(plan)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum PreFilterSource {
+    /// The prefilter input is a scan of the rows that match the filter condition
+    FilteredRows(FilteredRows),
     /// The prefilter input is a scan of the rows that match the filter condition, identified
     /// by its `_rowaddr` column or, without one, its `_rowid` column
+    ///
+    /// Lance never builds this variant. A source that holds it behaves exactly
+    /// like [`Self::FilteredRows`] built from the same plan.
+    #[deprecated(
+        since = "17.0.0",
+        note = "use `PreFilterSource::filtered_rows`, which records the domain the scan identifies rows in"
+    )]
     FilteredRowIds(Arc<dyn ExecutionPlan>),
     /// The input is one serialized selection mask, including composed index and row-ID sources.
     ScalarIndexQuery(Arc<dyn ExecutionPlan>),
@@ -308,6 +365,23 @@ impl PreFilterMasks {
 }
 
 impl PreFilterSource {
+    /// A prefilter of the rows `plan` produces, in the domain of the identity
+    /// column it projects. See [`FilteredRows::try_new`].
+    pub fn filtered_rows(plan: Arc<dyn ExecutionPlan>) -> Result<Self> {
+        Ok(Self::FilteredRows(FilteredRows::try_new(plan)?))
+    }
+
+    /// This source with a deprecated [`Self::FilteredRowIds`] replaced by the
+    /// [`Self::FilteredRows`] it stands for, so code matching on a source has
+    /// only one form of filtered scan to handle.
+    #[allow(deprecated)]
+    pub(crate) fn normalized(&self) -> Result<Self> {
+        match self {
+            Self::FilteredRowIds(plan) => Self::filtered_rows(plan.clone()),
+            other => Ok(other.clone()),
+        }
+    }
+
     /// Return one plan-local shared source per consumer, e.g. per MultiMatch
     /// field or per boolean/boost leaf. The source then runs once per query
     /// instead of once per consumer, which also matters for correctness: the
@@ -318,35 +392,40 @@ impl PreFilterSource {
         if consumer_count <= 1 {
             return vec![self.clone(); consumer_count];
         }
-        match self {
-            // A compound nested in another compound inherits its parent's sharing.
-            Self::FilteredRowIds(source) | Self::ScalarIndexQuery(source)
-                if source.downcast_ref::<SharedPreFilterExec>().is_some() =>
-            {
-                vec![self.clone(); consumer_count]
-            }
-            Self::FilteredRowIds(source) | Self::ScalarIndexQuery(source) => {
-                let materialization = Arc::new(SharedPreFilterMaterialization::new());
-                (0..consumer_count)
-                    .map(|_| {
-                        let shared = Arc::new(SharedPreFilterExec::new(
-                            source.clone(),
-                            materialization.clone(),
-                        ));
-                        if matches!(self, Self::FilteredRowIds(_)) {
-                            Self::FilteredRowIds(shared)
-                        } else {
-                            Self::ScalarIndexQuery(shared)
-                        }
-                    })
-                    .collect()
-            }
-            Self::None => vec![self.clone(); consumer_count],
+        let Some(source) = self.execution_plan() else {
+            return vec![self.clone(); consumer_count];
+        };
+        // A compound nested in another compound inherits its parent's sharing.
+        if source.downcast_ref::<SharedPreFilterExec>().is_some() {
+            return vec![self.clone(); consumer_count];
         }
+        let materialization = Arc::new(SharedPreFilterMaterialization::new());
+        (0..consumer_count)
+            .map(|_| {
+                let shared = Arc::new(SharedPreFilterExec::new(
+                    source.clone(),
+                    materialization.clone(),
+                ));
+                // The shared node has its source's schema, so the source's
+                // domain still describes it.
+                #[allow(deprecated)]
+                match self {
+                    Self::FilteredRows(rows) => Self::FilteredRows(FilteredRows {
+                        plan: shared,
+                        domain: rows.domain,
+                    }),
+                    Self::FilteredRowIds(_) => Self::FilteredRowIds(shared),
+                    Self::ScalarIndexQuery(_) => Self::ScalarIndexQuery(shared),
+                    Self::None => unreachable!("a source without a plan was returned above"),
+                }
+            })
+            .collect()
     }
 
     pub(crate) fn execution_plan(&self) -> Option<&Arc<dyn ExecutionPlan>> {
+        #[allow(deprecated)]
         match self {
+            Self::FilteredRows(rows) => Some(rows.plan()),
             Self::FilteredRowIds(source) | Self::ScalarIndexQuery(source) => Some(source),
             Self::None => None,
         }
@@ -356,8 +435,10 @@ impl PreFilterSource {
         &self,
         source: Arc<dyn ExecutionPlan>,
     ) -> DataFusionResult<Self> {
+        #[allow(deprecated)]
         match self {
-            Self::FilteredRowIds(_) => Ok(Self::FilteredRowIds(source)),
+            Self::FilteredRows(rows) => Ok(Self::FilteredRows(rows.with_plan(source)?)),
+            Self::FilteredRowIds(_) => Ok(Self::filtered_rows(source)?),
             Self::ScalarIndexQuery(_) => Ok(Self::ScalarIndexQuery(source)),
             Self::None => Err(DataFusionError::Internal(
                 "prefilter source received an unexpected execution-plan child".to_string(),
@@ -418,10 +499,12 @@ fn is_prefilter_union(node: &Arc<dyn ExecutionPlan>) -> bool {
     node.downcast_ref::<PrefilterUnionExec>().is_some()
 }
 
+/// `filtered_rows_domain` is the domain of a shared filtered scan, and `None`
+/// for a shared scalar-index query.
 fn shared_prefilter_future(
     materialization: Arc<SharedPreFilterMaterialization>,
     source: Arc<dyn ExecutionPlan>,
-    is_scalar_index_query: bool,
+    filtered_rows_domain: Option<MaskDomain>,
     context: Arc<datafusion::execution::TaskContext>,
     partition: usize,
     dataset: Arc<Dataset>,
@@ -460,7 +543,13 @@ fn shared_prefilter_future(
                     future: {
                         async move {
                             let result = async move {
-                                if is_scalar_index_query {
+                                if let Some(domain) = filtered_rows_domain {
+                                    let stream = source.execute(partition, context)?;
+                                    let mask = FilteredRowIdsToPrefilter::new(stream, domain)
+                                        .load()
+                                        .await?;
+                                    Ok((mask, true))
+                                } else {
                                     let exact_flag =
                                         Arc::new(std::sync::atomic::AtomicBool::new(false));
                                     let mask = scalar_index_prefilter_mask(
@@ -475,11 +564,6 @@ fn shared_prefilter_future(
                                         mask,
                                         exact_flag.load(std::sync::atomic::Ordering::Acquire),
                                     ))
-                                } else {
-                                    let stream = source.execute(partition, context)?;
-                                    let mask =
-                                        FilteredRowIdsToPrefilter::new(stream).load().await?;
-                                    Ok((mask, true))
                                 }
                             }
                             .await;
@@ -538,13 +622,14 @@ fn source_mask_future(
 ) -> Result<(Option<SourceMaskFuture>, Arc<std::sync::atomic::AtomicBool>)> {
     let exact_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut shared_filter = None;
+    let prefilter_source = prefilter_source.normalized()?;
     let prefilter_loader = match &prefilter_source {
-        PreFilterSource::FilteredRowIds(src_node) => {
-            if let Some(shared) = src_node.downcast_ref::<SharedPreFilterExec>() {
+        PreFilterSource::FilteredRows(rows) => {
+            if let Some(shared) = rows.plan().downcast_ref::<SharedPreFilterExec>() {
                 shared_filter = Some(shared_prefilter_future(
                     shared.materialization.clone(),
                     shared.source.clone(),
-                    false,
+                    Some(rows.domain()),
                     context,
                     partition,
                     dataset,
@@ -554,11 +639,11 @@ fn source_mask_future(
                 if !has_external_mask {
                     exact_flag.store(true, std::sync::atomic::Ordering::Release);
                 }
-                let stream = src_node.execute(partition, context)?;
+                let stream = rows.plan().execute(partition, context)?;
                 // Attribute physical materialization to this FTS node. Shared loaders
                 // need a separate owner so racing consumers do not receive arbitrary metrics.
-                let loader =
-                    FilteredRowIdsToPrefilter::new(stream).with_metrics(metrics, partition);
+                let loader = FilteredRowIdsToPrefilter::new(stream, rows.domain())
+                    .with_metrics(metrics, partition);
                 Some(loader.load().boxed())
             }
         }
@@ -567,7 +652,7 @@ fn source_mask_future(
                 shared_filter = Some(shared_prefilter_future(
                     shared.materialization.clone(),
                     shared.source.clone(),
-                    true,
+                    None,
                     context,
                     partition,
                     dataset,
@@ -585,6 +670,10 @@ fn source_mask_future(
             }
         }
         PreFilterSource::None => None,
+        #[allow(deprecated)]
+        PreFilterSource::FilteredRowIds(_) => {
+            unreachable!("a normalized prefilter source has no FilteredRowIds")
+        }
     };
     if let Some(shared_filter) = shared_filter {
         let flag_for_task = exact_flag.clone();
@@ -836,17 +925,21 @@ struct RowIdPrefilterMetrics {
 
 /// Converts a filtered scan's row identifiers into a prefilter.
 ///
-/// The scan says which domain it identifies rows in by the column it
-/// projects: `_rowaddr` yields an address-domain mask, `_rowid` a row-id one.
+/// `domain` is the domain the scan identifies its rows in, as recorded by
+/// [`FilteredRows`]: an address-domain scan yields an address-domain mask
+/// read from its `_rowaddr` column, a row-id one a row-id mask read from its
+/// `_rowid` column.
 pub(crate) struct FilteredRowIdsToPrefilter {
     stream: SendableRecordBatchStream,
+    domain: MaskDomain,
     metrics: Option<RowIdPrefilterMetrics>,
 }
 
 impl FilteredRowIdsToPrefilter {
-    pub(crate) fn new(stream: SendableRecordBatchStream) -> Self {
+    pub(crate) fn new(stream: SendableRecordBatchStream, domain: MaskDomain) -> Self {
         Self {
             stream,
+            domain,
             metrics: None,
         }
     }
@@ -872,27 +965,13 @@ impl FilteredRowIdsToPrefilter {
 }
 
 impl FilteredRowIdsToPrefilter {
-    /// The domain a filtered scan with `schema` identifies its rows in, and
-    /// so the domain [`Self::load`] tags its mask with.
-    pub(crate) fn domain(schema: &Schema) -> Result<MaskDomain> {
-        if schema.column_with_name(ROW_ADDR).is_some() {
-            Ok(MaskDomain::RowAddress)
-        } else if schema.column_with_name(ROW_ID).is_some() {
-            Ok(MaskDomain::RowId)
-        } else {
-            Err(Error::internal(format!(
-                "prefilter input schema has neither a {ROW_ADDR} nor a {ROW_ID} column: {schema:?}"
-            )))
-        }
-    }
-
     pub(crate) async fn load(mut self) -> Result<DomainMask> {
         let metrics = self.metrics.as_ref();
         let _load_timer = metrics.map(|m| m.load_time.timer());
         if let Some(metrics) = metrics {
             metrics.loads.add(1);
         }
-        let domain = Self::domain(&self.stream.schema())?;
+        let domain = self.domain;
         let column = match domain {
             MaskDomain::RowAddress => ROW_ADDR,
             MaskDomain::RowId => ROW_ID,
@@ -2268,6 +2347,75 @@ mod tests {
         }
     }
 
+    fn identity_plan(columns: &[&str]) -> Arc<dyn ExecutionPlan> {
+        let batch = RecordBatch::try_from_iter(columns.iter().map(|column| {
+            (
+                *column,
+                Arc::new(UInt64Array::from(vec![1_u64, 2])) as ArrayRef,
+            )
+        }))
+        .unwrap();
+        Arc::new(OneShotExec::from_batch(batch))
+    }
+
+    #[rstest::rstest]
+    #[case::row_ids(&[ROW_ID], lance_select::MaskDomain::RowId)]
+    #[case::row_addrs(&[lance_core::ROW_ADDR], lance_select::MaskDomain::RowAddress)]
+    // A scan that projects both identifies its rows by address.
+    #[case::both(&[ROW_ID, lance_core::ROW_ADDR], lance_select::MaskDomain::RowAddress)]
+    fn filtered_rows_takes_its_domain_from_the_identity_column(
+        #[case] columns: &[&str],
+        #[case] domain: lance_select::MaskDomain,
+    ) {
+        let rows = super::FilteredRows::try_new(identity_plan(columns)).unwrap();
+        assert_eq!(rows.domain(), domain);
+    }
+
+    #[test]
+    fn filtered_rows_rejects_a_plan_without_an_identity_column() {
+        let error = super::FilteredRows::try_new(identity_plan(&["x"])).unwrap_err();
+        assert!(error.to_string().contains("_rowaddr"), "{error}");
+        // Replacing a filtered scan's plan validates the replacement too.
+        let source = PreFilterSource::filtered_rows(identity_plan(&[ROW_ID])).unwrap();
+        assert!(source.with_execution_plan(identity_plan(&["x"])).is_err());
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn deprecated_filtered_row_ids_is_read_as_filtered_rows() {
+        let source = PreFilterSource::FilteredRowIds(identity_plan(&[lance_core::ROW_ADDR]));
+        let PreFilterSource::FilteredRows(rows) = source.normalized().unwrap() else {
+            panic!("expected FilteredRows");
+        };
+        assert_eq!(rows.domain(), lance_select::MaskDomain::RowAddress);
+        // A plan replacement, as in `with_new_children`, upgrades it as well.
+        let replaced = source
+            .with_execution_plan(identity_plan(&[ROW_ID]))
+            .unwrap();
+        let PreFilterSource::FilteredRows(rows) = replaced else {
+            panic!("expected FilteredRows");
+        };
+        assert_eq!(rows.domain(), lance_select::MaskDomain::RowId);
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn deprecated_filtered_row_ids_loads_in_its_scan_domain() {
+        let source = PreFilterSource::FilteredRowIds(identity_plan(&[lance_core::ROW_ADDR]));
+        let (future, _) = source_mask_future(
+            Arc::new(datafusion::execution::TaskContext::default()),
+            0,
+            &source,
+            false,
+            &ExecutionPlanMetricsSet::new(),
+            test_dataset().await,
+        )
+        .unwrap();
+        let loaded = future.unwrap().await.unwrap().mask;
+        assert_eq!(loaded.domain, lance_select::MaskDomain::RowAddress);
+        assert!(loaded.mask.selected(1) && loaded.mask.selected(2));
+    }
+
     #[rstest::rstest]
     #[case::row_ids(ROW_ID, lance_select::MaskDomain::RowId)]
     #[case::row_addrs(lance_core::ROW_ADDR, lance_select::MaskDomain::RowAddress)]
@@ -2281,17 +2429,21 @@ mod tests {
             Arc::new(UInt64Array::from(vec![Some(1), None, Some(2), Some(1)])) as ArrayRef,
         )])
         .unwrap();
-        let stream = Box::pin(RecordBatchStreamAdapter::new(
-            batch.schema(),
-            futures::stream::iter(vec![Ok(batch)]),
-        ));
+        // The scan's domain is the one of the identity column it projects.
+        let rows = super::FilteredRows::try_new(Arc::new(OneShotExec::from_batch(batch))).unwrap();
+        assert_eq!(rows.domain(), domain);
+        let stream = rows
+            .plan()
+            .execute(0, Arc::new(datafusion::execution::TaskContext::default()))
+            .unwrap();
         let metrics = ExecutionPlanMetricsSet::new();
-        let loader = FilteredRowIdsToPrefilter::new(stream).with_metrics(&metrics, 0);
+        let loader =
+            FilteredRowIdsToPrefilter::new(stream, rows.domain()).with_metrics(&metrics, 0);
         let super::DomainMask {
             mask,
             domain: loaded,
         } = loader.load().await.unwrap();
-        // The mask is in the domain of the identity column the scan projected.
+        // The mask is tagged with the scan's domain.
         assert_eq!(loaded, domain);
         assert_eq!(mask.max_len(), Some(2));
         assert!(mask.selected(1));
@@ -2383,34 +2535,26 @@ mod tests {
         if is_scalar_index_query {
             PreFilterSource::ScalarIndexQuery(source)
         } else {
-            PreFilterSource::FilteredRowIds(source)
+            PreFilterSource::filtered_rows(source).unwrap()
         }
     }
 
     fn shared_materialization(source: &PreFilterSource) -> Arc<SharedPreFilterMaterialization> {
-        match source {
-            PreFilterSource::FilteredRowIds(source) | PreFilterSource::ScalarIndexQuery(source) => {
-                source
-                    .downcast_ref::<SharedPreFilterExec>()
-                    .expect("expected a shared prefilter source")
-                    .materialization
-                    .clone()
-            }
-            _ => panic!("expected a shared prefilter source"),
-        }
+        source
+            .execution_plan()
+            .and_then(|source| source.downcast_ref::<SharedPreFilterExec>())
+            .expect("expected a shared prefilter source")
+            .materialization
+            .clone()
     }
 
     fn shared_source(source: &PreFilterSource) -> Arc<dyn ExecutionPlan> {
-        match source {
-            PreFilterSource::FilteredRowIds(source) | PreFilterSource::ScalarIndexQuery(source) => {
-                source
-                    .downcast_ref::<SharedPreFilterExec>()
-                    .expect("expected a shared prefilter source")
-                    .source
-                    .clone()
-            }
-            _ => panic!("expected a shared prefilter source"),
-        }
+        source
+            .execution_plan()
+            .and_then(|source| source.downcast_ref::<SharedPreFilterExec>())
+            .expect("expected a shared prefilter source")
+            .source
+            .clone()
     }
 
     #[rstest]
@@ -2439,7 +2583,7 @@ mod tests {
             shared_prefilter_future(
                 shared_materialization(source),
                 shared_source(source),
-                is_scalar_index_query,
+                (!is_scalar_index_query).then_some(lance_select::MaskDomain::RowId),
                 context.clone(),
                 0,
                 dataset.clone(),
@@ -2468,7 +2612,7 @@ mod tests {
         let single = prefilter_source(false, false).shared_for_consumers(1);
         assert!(matches!(
             single.as_slice(),
-            [PreFilterSource::FilteredRowIds(_)]
+            [PreFilterSource::FilteredRows(_)]
         ));
     }
 
@@ -2480,7 +2624,7 @@ mod tests {
         assert_eq!(nested.len(), 3);
         // Wrapping again would execute the parent's shared node as a source.
         assert!(nested.iter().all(|source| {
-            matches!(source, PreFilterSource::FilteredRowIds(_))
+            matches!(source, PreFilterSource::FilteredRows(_))
                 && Arc::ptr_eq(source.execution_plan().unwrap(), parent_source)
         }));
     }
@@ -2498,14 +2642,14 @@ mod tests {
                 "shared prefilter failure".to_string(),
             ))]),
         ));
-        let source = PreFilterSource::FilteredRowIds(Arc::new(OneShotExec::new(stream)));
+        let source = PreFilterSource::filtered_rows(Arc::new(OneShotExec::new(stream))).unwrap();
         let shared_sources = source.shared_for_consumers(2);
         let context = Arc::new(datafusion::execution::TaskContext::default());
         let dataset = test_dataset().await;
         let left = shared_prefilter_future(
             shared_materialization(&shared_sources[0]),
             shared_source(&shared_sources[0]),
-            false,
+            Some(lance_select::MaskDomain::RowId),
             context.clone(),
             0,
             dataset.clone(),
@@ -2513,7 +2657,7 @@ mod tests {
         let right = shared_prefilter_future(
             shared_materialization(&shared_sources[1]),
             shared_source(&shared_sources[1]),
-            false,
+            Some(lance_select::MaskDomain::RowId),
             context,
             0,
             dataset,
@@ -2563,7 +2707,7 @@ mod tests {
                 Ok(batch)
             }),
         ));
-        let source = PreFilterSource::FilteredRowIds(Arc::new(OneShotExec::new(stream)));
+        let source = PreFilterSource::filtered_rows(Arc::new(OneShotExec::new(stream))).unwrap();
         let shared_sources = source.shared_for_consumers(2);
         let materialization = shared_materialization(&shared_sources[0]);
         let context = Arc::new(datafusion::execution::TaskContext::default());
@@ -2571,7 +2715,7 @@ mod tests {
         let first = tokio::spawn(shared_prefilter_future(
             materialization.clone(),
             shared_source(&shared_sources[0]),
-            false,
+            Some(lance_select::MaskDomain::RowId),
             context.clone(),
             0,
             dataset.clone(),
@@ -2583,7 +2727,7 @@ mod tests {
         let second = tokio::spawn(shared_prefilter_future(
             materialization.clone(),
             shared_source(&shared_sources[1]),
-            false,
+            Some(lance_select::MaskDomain::RowId),
             context,
             0,
             dataset,
@@ -2630,13 +2774,13 @@ mod tests {
                 std::future::pending::<DataFusionResult<RecordBatch>>().await
             }),
         ));
-        let source = PreFilterSource::FilteredRowIds(Arc::new(OneShotExec::new(stream)));
+        let source = PreFilterSource::filtered_rows(Arc::new(OneShotExec::new(stream))).unwrap();
         let shared_sources = source.shared_for_consumers(2);
         let materialization = shared_materialization(&shared_sources[0]);
         let waiter = tokio::spawn(shared_prefilter_future(
             materialization.clone(),
             shared_source(&shared_sources[0]),
-            false,
+            Some(lance_select::MaskDomain::RowId),
             Arc::new(datafusion::execution::TaskContext::default()),
             0,
             test_dataset().await,
@@ -2750,8 +2894,9 @@ mod tests {
             None,
         )
         .unwrap();
-        let field_sources =
-            PreFilterSource::FilteredRowIds(Arc::new(source_plan)).shared_for_consumers(2);
+        let field_sources = PreFilterSource::filtered_rows(Arc::new(source_plan))
+            .unwrap()
+            .shared_for_consumers(2);
         let output_schema = Arc::new(Schema::new(vec![Field::new(
             "allowed_rows",
             DataType::UInt64,

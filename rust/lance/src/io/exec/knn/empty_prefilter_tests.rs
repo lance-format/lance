@@ -971,7 +971,7 @@ async fn physical_plan_entry_empty_prefilter_enforces_native_rq_refine_budget() 
             ds,
             &indices,
             &query,
-            PreFilterSource::FilteredRowIds(empty_filter_exec),
+            PreFilterSource::filtered_rows(empty_filter_exec).unwrap(),
             None,
             None,
             None,
@@ -1178,7 +1178,8 @@ async fn physical_plan_batch_and_zero_nprobe_enforce_refine_factor_zero() {
         indices.as_ref().clone(),
         batch_query,
         2,
-        PreFilterSource::FilteredRowIds(Arc::new(EmptyExec::new(empty_rowids_schema.clone()))),
+        PreFilterSource::filtered_rows(Arc::new(EmptyExec::new(empty_rowids_schema.clone())))
+            .unwrap(),
     )
     .unwrap();
     let ctx = Arc::new(datafusion::execution::TaskContext::default());
@@ -1235,7 +1236,8 @@ async fn physical_plan_batch_and_zero_nprobe_enforce_refine_factor_zero() {
             ds,
             &indices,
             &query,
-            PreFilterSource::FilteredRowIds(Arc::new(EmptyExec::new(empty_rowids_schema.clone()))),
+            PreFilterSource::filtered_rows(Arc::new(EmptyExec::new(empty_rowids_schema.clone())))
+                .unwrap(),
             None,
             None,
             None,

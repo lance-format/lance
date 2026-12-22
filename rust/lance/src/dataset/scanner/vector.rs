@@ -2096,7 +2096,7 @@ impl Scanner {
                 };
                 if scope.is_empty() {
                     if let Some(plan) = missing {
-                        return Ok(PreFilterSource::FilteredRowIds(plan));
+                        return PreFilterSource::filtered_rows(plan);
                     }
                     let batch = lance_select::IndexExprResult::exact(
                         lance_select::RowAddrMask::allow_nothing(),
@@ -2153,7 +2153,7 @@ impl Scanner {
                 None,
             )
             .await?;
-        Ok(PreFilterSource::FilteredRowIds(plan))
+        PreFilterSource::filtered_rows(plan)
     }
 }
 
