@@ -70,7 +70,7 @@ pub const INDEX_SEGMENTS_METRIC: &str = "index_segments";
 pub struct IndexJoinSpec {
     /// Keep the original target scan's batch and I/O limits for the uncovered scan.
     pub provider: Arc<LanceTableProvider>,
-    /// Original inner or outer join preserving only the probe input.
+    /// An inner join or an outer join that preserves only the probe input.
     pub join_type: JoinType,
     /// Position of the indexed table in the original output schema.
     pub target_side: JoinSide,

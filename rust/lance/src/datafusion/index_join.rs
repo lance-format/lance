@@ -412,8 +412,9 @@ impl ExtensionPlanner for IndexJoinPlanner {
 
 #[cfg(test)]
 mod tests {
-    use arrow_array::{Array, Int64Array, RecordBatch, cast::AsArray, types::Int64Type};
+    use arrow_array::{Int64Array, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
+    use arrow_select::concat::concat_batches;
     use datafusion::common::JoinType;
     use datafusion::datasource::MemTable;
     use datafusion::execution::SessionStateBuilder;
@@ -421,7 +422,7 @@ mod tests {
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::physical_plan::{collect, displayable};
     use datafusion::physical_planner::DefaultPhysicalPlanner;
-    use datafusion::prelude::{SessionConfig, SessionContext};
+    use datafusion::prelude::{SessionConfig, SessionContext, col};
     use lance_datagen::array;
     use lance_index::IndexType;
     use lance_index::scalar::ScalarIndexParams;
@@ -762,8 +763,8 @@ mod tests {
         }
     }
 
-    /// Both input orders must preserve the original schema and only unmatched
-    /// source rows. A target-preserving join needs to enumerate the table.
+    /// Both orientations preserve the schema. Only outer joins keep unmatched
+    /// source rows, and preserving unmatched targets requires a table scan.
     #[rstest::rstest]
     #[case::target_left(JoinSide::Left, JoinType::Right, true)]
     #[case::target_right(JoinSide::Right, JoinType::Left, true)]
@@ -795,9 +796,10 @@ mod tests {
             .unwrap();
         // Exercise both indexed and uncovered matches in each orientation.
         let appended = arrow_array::record_batch!(("id", Int64, [11])).unwrap();
+        let schema = appended.schema();
         dataset
             .append(
-                arrow_array::RecordBatchIterator::new([Ok(appended.clone())], appended.schema()),
+                arrow_array::RecordBatchIterator::new([Ok(appended)], schema),
                 Some(WriteParams::default()),
             )
             .await
@@ -831,6 +833,8 @@ mod tests {
             source.join(target, join_type, &["customer_id"], &["id"], None)
         }
         .unwrap()
+        .sort(vec![col("payload").sort(true, true)])
+        .unwrap()
         .into_parts();
 
         let state = SessionStateBuilder::new_from_existing(state)
@@ -851,24 +855,12 @@ mod tests {
                 .await
                 .unwrap();
         let batches = collect(physical, state.task_ctx()).await.unwrap();
-        let mut rows = Vec::new();
-        for batch in batches {
-            assert_eq!(batch.schema().as_ref(), plan.schema().as_arrow());
-            let payload = batch["payload"].as_primitive::<Int64Type>();
-            let source = batch["customer_id"].as_primitive::<Int64Type>();
-            let target = batch["id"].as_primitive::<Int64Type>();
-            for (i, (source, target)) in source.iter().zip(target.iter()).enumerate() {
-                assert_eq!(batch[ROW_ADDR].is_null(i), target.is_none());
-                assert_eq!(batch[ROW_ID].is_null(i), target.is_none());
-                rows.push((payload.value(i), source, target));
-            }
-        }
-        rows.sort_unstable();
-        let mut expected = vec![(10, Some(1), Some(1)), (40, Some(11), Some(11))];
-        if join_type != JoinType::Inner {
-            expected.extend([(20, Some(99), None), (30, None, None)]);
-            expected.sort_unstable();
-        }
-        assert_eq!(rows, expected);
+        // Compare every column, including locators, independent of batch boundaries.
+        let ordinary = ctx.state().create_physical_plan(&plan).await.unwrap();
+        let expected = collect(ordinary, ctx.task_ctx()).await.unwrap();
+        assert_eq!(
+            concat_batches(&batches[0].schema(), &batches).unwrap(),
+            concat_batches(&expected[0].schema(), &expected).unwrap()
+        );
     }
 }
