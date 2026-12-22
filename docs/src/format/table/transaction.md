@@ -690,6 +690,10 @@ an earlier commit reserved. Apply rejects a committed fragment, field, base,
 or clustering id above the mark, since a concurrent commit may have minted it
 for an unrelated object in the meantime.
 
+The *target snapshot* is the committed version to which the writer applies
+the operation on a given attempt. On rebase, the target snapshot advances
+to the latest committed version of the branch. The read version stays fixed.
+
 The full action vocabulary and the reasoning behind its shape are defined in
 `protos/transaction/actions.proto`.
 
@@ -729,12 +733,15 @@ correctness. Apply rejects an unchanged tombstone whose fields are not all
 re-bound that way, and an `AddDataFile` whose `data_unchanged` differs from
 that of the tombstone it re-binds.
 
-`ConfigUpdate` must preserve the presence and exact value of each packing
-key (`packed` and `lance-encoding:packed`). Compare every field ID present
-in both the target manifest (including concurrent commits) and the resulting
-manifest (after all actions). This applies even if the field has no stored
-data or is rewritten under the same ID. A concurrent writer can still
-commit a file in the original layout.
+To validate `ConfigUpdate`, compare the schema of the target snapshot with
+the schema after all actions, before any automatic conversion of legacy
+blobs to [Blob v2](blob.md#schema). For every field ID present in both
+schemas, `ConfigUpdate` must preserve the presence and exact value of
+`packed`, `lance-encoding:packed` and `lance-encoding:blob`. If the field is
+Blob v2 in either schema, the same rule applies to `ARROW:extension:name`.
+These rules apply even if the field has no stored data or is rewritten
+under the same ID. A concurrent writer can still commit a file in the
+original layout.
 
 ### Column Order
 
@@ -767,16 +774,23 @@ where the type fixes the order of its children, as it does for a map
 entry's key and value or the fields of a [Blob v2](blob.md#table-schema).
 The map, blob or packed struct can itself move as a unit among its siblings.
 
-Check these restrictions in the target schema before applying any pending
+Check these restrictions in the target snapshot before applying any pending
 actions, at `MoveField` after the preceding actions, and in the schema
 after all actions. Check each field by ID wherever it exists. Clearing a
 packing key for the duration of a move cannot make the move valid.
 
-Reject the move unless the writer can rule out packed storage of the
-parent and its ancestors in every live base or [overlay](data_overlay_file.md)
-column of the resulting manifest. Use each file's version and
-[field-to-column mapping](index.md#data-files) and, if needed, its stored
-encoding. Missing packing keys alone do not establish how a file was written.
+Reject the move if any live base or [overlay](data_overlay_file.md) column
+in the resulting manifest may store the parent or an ancestor in packed
+form. Check each file's [field-to-column mapping](index.md#data-files)
+by field ID. Missing packing keys alone do not establish how a file was
+written.
+
+- In **2.1+** files, look up the struct's field ID in `DataFile.fields`.
+  For a struct with children, a nonnegative `column_indices` entry at
+  that position means the struct is packed.
+- In **2.0** files, even an unpacked struct has its own column. The writer
+  must verify that the column's page uses `SimpleStruct` encoding or
+  reject the move.
 
 If the move commits first, a writer replaying `AddDataFile` or `AddOverlays`
 must ensure that any packed values it binds still match the resulting
@@ -804,13 +818,13 @@ children of a struct created in this operation or for a move after a
 `ResetTable` in this operation. After a reset, a move can refer only to
 live fields added since the last reset.
 
-Before replaying any actions, compare the ordered field IDs at the read
-and target versions for each list on which a move depends. Compare only
-the top-level IDs for a top-level move, or only the direct child IDs of
-the same parent for a nested move. A difference anywhere in that list
-conflicts. The parent, moved field and anchor, when committed, must each
-survive from the read version. Dropping one and reusing its ID conflicts
-even if the lists match.
+Before replaying any actions, compare the ordered field IDs in the target
+snapshot with those at the read version for each list on which a move
+depends. For a top-level move, compare only the top-level IDs. For a
+nested move, compare only the direct child IDs of the same parent.
+A difference anywhere in that list conflicts. The parent, moved field and
+anchor, when committed, must each survive from the read version. Dropping
+one and reusing its ID conflicts even if the lists match.
 
 The full sibling order is a precondition because replaying two moves can
 produce an order neither writer intended, even when all referenced fields
@@ -830,7 +844,7 @@ if that operation also resets the table before moving a field.
 | `MoveField` | Only if the order check applies and the lists differ. Committed moves that restore the original order are compatible. |
 | `AlterField` | No. Either referenced field can change its name or nullability. |
 | `PromoteField` (when supported) | No. A promotion keeps the field ID and position. |
-| `ConfigUpdate` | No. Changing either packing key on a surviving field is invalid even without a move. |
+| `ConfigUpdate` | No. The rules for preserving decoding keys apply even without a move. |
 | `AddDataFile`, `AddOverlays` | Only if an added file may supply packed values for the parent or an ancestor in the resulting manifest. |
 | `AddFragment`, `RemoveFragment`, `TombstoneFieldData`, `SetDeletionFile`, `RefreshRowVersionMetadata` | No. |
 | `AddIndexSegment`, `RemoveIndexSegment`, `AdjustIndexCoverage`, `DropIndex`, `AppendFragReuseTransition`, `TrimFragReuse`, `UpdateCompactedSsTables` | No. |
