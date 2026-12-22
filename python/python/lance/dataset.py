@@ -4204,9 +4204,13 @@ class LanceDataset(pa.dataset.Dataset):
             is currently working on this dataset.  Otherwise the dataset could be put
             into a corrupted state.
 
-            Exception: on a table with a MemWAL, objects under ``_blobs/`` that may
-            belong to data not yet compacted into the table are kept regardless of
-            this flag. Compact the MemWAL and run cleanup again to reclaim them.
+            Exception: objects under ``_blobs/`` modified within the Blob v2 upload
+            deadline (five minutes by default) before cleanup starts are kept
+            regardless of this flag or ``unverified_min_age``, because a MemWAL
+            writer may not have recorded them yet. On a table with a MemWAL,
+            cleanup also keeps those that may belong to data not yet compacted
+            into the table. Compact the MemWAL and run cleanup again to reclaim
+            them.
 
         unverified_min_age: timedelta, optional
             Only remove unverified files last modified strictly more than this
