@@ -815,6 +815,9 @@ class _Dataset:
         limit: Optional[int] = None,
         descending: bool = False,
     ) -> List[Version]: ...
+    def versions_before(
+        self, before_version: int, limit: Optional[int] = None
+    ) -> List[Version]: ...
     def _version_as_of(
         self, matches_timestamp: Callable[[int], bool]
     ) -> int | None: ...
