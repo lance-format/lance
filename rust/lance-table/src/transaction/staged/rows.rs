@@ -14,7 +14,7 @@ use lance_core::{Error, ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID, Result};
 use super::decisions::FieldRole;
 use super::{StagedChanges, StagedStep};
 use crate::format::{DeletionFile, Fragment};
-use crate::transaction::action::{RowSelection, SelectedRows};
+use crate::transaction::action::{RowSelection, SelectedRows, is_assertable_field};
 
 /// The fields a delete or update reads and writes, resolved to field ids.
 ///
@@ -133,7 +133,7 @@ impl RowChangePlan {
             guarded_field_ids: schema
                 .fields
                 .iter()
-                .filter(|field| field.children.is_empty() || field.is_packed_struct())
+                .filter(|field| is_assertable_field(field))
                 .map(|field| field.id)
                 .collect(),
             has_unresolved_predicate,
