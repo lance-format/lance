@@ -2286,8 +2286,10 @@ async fn merge_indices_impl<'a>(
                 // segment before replacing them from source rows (metadata-only;
                 // superseded physical payloads and auxiliary files are skipped
                 // on the reference fast path because raw rows replace them).
+                let mut last_frag_reuse_uuid = None;
                 for metadata in &selected_metadatas {
-                    validate_maintenance_segment_metadata(dataset.as_ref(), metadata).await?;
+                    last_frag_reuse_uuid =
+                        validate_maintenance_segment_metadata(dataset.as_ref(), metadata).await?;
                 }
                 let reference_metadata = selected_metadatas.last().ok_or_else(|| {
                     Error::index(format!(
@@ -2307,6 +2309,7 @@ async fn merge_indices_impl<'a>(
                             reference_metadata,
                             false,
                             None,
+                            last_frag_reuse_uuid.as_ref(),
                         )
                         .await?
                         {
@@ -2329,6 +2332,7 @@ async fn merge_indices_impl<'a>(
                                     dataset.as_ref(),
                                     &field_path,
                                     reference_metadata,
+                                    last_frag_reuse_uuid.as_ref(),
                                 )
                                 .await?;
                             let params = fresh_vector_segment_params(

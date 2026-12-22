@@ -1584,10 +1584,11 @@ async fn assert_physical_planning_parity(
     let mut actual_trailing = 0usize;
     let model_budget = Arc::new(PlanningModelByteBudget::default());
     for (idx, meta) in segs.iter().enumerate() {
-        let info = inspect_vector_segment_planning_model(&cold_ds, "vector", meta, &model_budget)
-            .await
-            .unwrap()
-            .expect("modern IVF_RQ segment must use inspect_vector_segment_planning_model");
+        let info =
+            inspect_vector_segment_planning_model(&cold_ds, "vector", meta, &model_budget, None)
+                .await
+                .unwrap()
+                .expect("modern IVF_RQ segment must use inspect_vector_segment_planning_model");
         acc.observe_parts(
             meta,
             info.model.query.index_type(),
@@ -2449,9 +2450,10 @@ async fn test_h1_high_dim_concurrent_planning_bounds_model_bytes_with_slow_segme
         let meta = segs[idx].clone();
         let budget = tight_budget.clone();
         async move {
-            let info = inspect_vector_segment_planning_model(ds.as_ref(), "vector", &meta, &budget)
-                .await?
-                .expect("modern dim=1024 IVF_RQ segment must use planning inspection");
+            let info =
+                inspect_vector_segment_planning_model(ds.as_ref(), "vector", &meta, &budget, None)
+                    .await?
+                    .expect("modern dim=1024 IVF_RQ segment must use planning inspection");
             if idx == 0 {
                 // Stall segment 0 AFTER its budget guard has already been released,
                 // forcing segments 1..5 to complete and sit in `.buffered(8)` ahead of it.
@@ -2872,7 +2874,8 @@ async fn test_h1_persistent_cache_cold_ram_uses_bounded_planning_with_delayed_au
     let summaries: Vec<_> = stream::iter(segs.iter().cloned().map(|meta| {
         let ds = tiered_ds.clone();
         async move {
-            inspect_vector_segment_query_summary(ds.as_ref(), "vector", &meta, true, None).await
+            inspect_vector_segment_query_summary(ds.as_ref(), "vector", &meta, true, None, None)
+                .await
         }
     }))
     .buffered(8)
@@ -2901,7 +2904,7 @@ async fn test_h1_persistent_cache_cold_ram_uses_bounded_planning_with_delayed_au
         let ds = tiered_ds.clone();
         let budget = tight_budget.clone();
         async move {
-            inspect_vector_segment_planning_model(ds.as_ref(), "vector", &meta, &budget)
+            inspect_vector_segment_planning_model(ds.as_ref(), "vector", &meta, &budget, None)
                 .await?
                 .ok_or_else(|| Error::index("expected modern planning model"))
         }
@@ -3012,17 +3015,24 @@ async fn test_h1_persistent_cache_cold_ram_uses_bounded_planning_with_delayed_au
     backend.reset_counters();
     log.clear();
     for seg in &segs_v2 {
-        let summary =
-            inspect_vector_segment_query_summary(tiered_ds_v2.as_ref(), "vector", seg, true, None)
-                .await
-                .unwrap()
-                .unwrap();
+        let summary = inspect_vector_segment_query_summary(
+            tiered_ds_v2.as_ref(),
+            "vector",
+            seg,
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(summary.dimension, DIM);
         let info = inspect_vector_segment_planning_model(
             tiered_ds_v2.as_ref(),
             "vector",
             seg,
             &tight_budget,
+            None,
         )
         .await
         .unwrap()
@@ -3159,6 +3169,7 @@ async fn test_h1_large_block_size_bypasses_small_reader_for_cold_planning() {
             seg,
             true,
             Some(&budget),
+            None,
         )
         .await
         .unwrap()
@@ -3217,6 +3228,7 @@ async fn test_h1_large_block_size_bypasses_small_reader_for_cold_planning() {
         &segs[0],
         true,
         Some(&budget),
+        None,
     )
     .await
     .unwrap()
@@ -3305,11 +3317,17 @@ async fn test_h1_legacy_pq_in_schema_budgets_expanded_schema_and_inline_quantize
     //    and bypass `SmallReader` even with 16 MiB `block_size`.
     log.clear();
     let summary_budget = Arc::new(PlanningModelByteBudget::default());
-    let summary =
-        inspect_vector_segment_query_summary(ds.as_ref(), "vec", seg, true, Some(&summary_budget))
-            .await
-            .unwrap()
-            .expect("v0.27.1/pq_in_schema must succeed on bounded query-summary path");
+    let summary = inspect_vector_segment_query_summary(
+        ds.as_ref(),
+        "vec",
+        seg,
+        true,
+        Some(&summary_budget),
+        None,
+    )
+    .await
+    .unwrap()
+    .expect("v0.27.1/pq_in_schema must succeed on bounded query-summary path");
     assert_eq!(
         summary.quantization_type,
         lance_index::vector::quantizer::QuantizationType::Product
@@ -3337,7 +3355,7 @@ async fn test_h1_legacy_pq_in_schema_budgets_expanded_schema_and_inline_quantize
         let meta = seg.clone();
         let budget = tight_budget.clone();
         async move {
-            inspect_vector_segment_planning_model(ds.as_ref(), "vec", &meta, &budget)
+            inspect_vector_segment_planning_model(ds.as_ref(), "vec", &meta, &budget, None)
                 .await?
                 .ok_or_else(|| Error::index("expected modern planning info for pq_in_schema"))
         }
@@ -3414,10 +3432,11 @@ async fn test_h1_small_modern_model_file_uses_single_physical_get() {
         );
 
         fixture_log.clear();
-        let info = inspect_vector_segment_planning_model(fixture_ds.as_ref(), "vec", seg, &budget)
-            .await
-            .unwrap()
-            .expect("fri_straddle_pre_6610 segment must use bounded planning path");
+        let info =
+            inspect_vector_segment_planning_model(fixture_ds.as_ref(), "vec", seg, &budget, None)
+                .await
+                .unwrap()
+                .expect("fri_straddle_pre_6610 segment must use bounded planning path");
         let (idx_gets, idx_bytes) = fixture_log.segment_gets(&seg.uuid, INDEX_FILE_NAME);
         let (aux_gets, aux_bytes) = fixture_log.segment_gets(&seg.uuid, INDEX_AUXILIARY_FILE_NAME);
         assert_eq!(
@@ -3446,6 +3465,7 @@ async fn test_h1_small_modern_model_file_uses_single_physical_get() {
             seg,
             true,
             Some(&budget),
+            None,
         )
         .await
         .unwrap()
@@ -3493,7 +3513,7 @@ async fn test_h1_small_modern_model_file_uses_single_physical_get() {
     .unwrap();
     let params = VectorIndexParams::with_ivf_pq_params(
         MetricType::L2,
-        IvfBuildParams::new(2),
+        IvfBuildParams::new(1),
         PQBuildParams {
             num_sub_vectors: 8,
             num_bits: 8,
@@ -3686,7 +3706,7 @@ async fn test_h1_forced_fallback_uses_cache_isolated_inspection_opener() {
     .unwrap();
     let params = VectorIndexParams::with_ivf_pq_params(
         MetricType::L2,
-        IvfBuildParams::new(2),
+        IvfBuildParams::new(1),
         PQBuildParams {
             num_sub_vectors: 8,
             num_bits: 8,
@@ -3722,6 +3742,39 @@ async fn test_h1_forced_fallback_uses_cache_isolated_inspection_opener() {
     .await
     .unwrap();
 
+    // Persist oversized auxiliary.idx metadata_size_hint (> 8 MiB
+    // MAX_COMPAT_METADATA_BYTES) directly into the dataset manifest so
+    // `merge_indices_with_unindexed_frags` reloads the oversized hints from
+    // disk and is guaranteed to route every segment through Tier-2 fallback.
+    let orig_segs = ds.load_indices_by_name("vector_idx").await.unwrap();
+    assert_eq!(orig_segs.len(), 3);
+    let oversized_hint = std::num::NonZeroU64::new(9 * 1024 * 1024);
+    let forced_manifest_segs: Vec<_> = orig_segs
+        .iter()
+        .cloned()
+        .map(|mut seg| {
+            if let Some(files) = seg.files.as_mut() {
+                for f in files {
+                    if f.path == INDEX_AUXILIARY_FILE_NAME {
+                        f.file_metadata_size_bytes = oversized_hint;
+                    }
+                }
+            }
+            seg
+        })
+        .collect();
+    let txn = Transaction::new(
+        ds.manifest.version,
+        Operation::CreateIndex {
+            new_indices: forced_manifest_segs,
+            removed_indices: orig_segs,
+        },
+        None,
+    );
+    ds.apply_commit(txn, &Default::default(), &Default::default())
+        .await
+        .unwrap();
+
     // Seed persistent disk tier of `PersistentTierCacheBackend` for all 3 segments.
     let backend = Arc::new(PersistentTierCacheBackend::default());
     let warm_session = Arc::new(Session::with_cache_backends(
@@ -3739,9 +3792,15 @@ async fn test_h1_forced_fallback_uses_cache_isolated_inspection_opener() {
             .await
             .unwrap(),
     );
-    let segs = warm_ds.load_indices_by_name("vector_idx").await.unwrap();
-    assert_eq!(segs.len(), 3);
-    for seg in &segs {
+    let forced_fallback_segs = warm_ds.load_indices_by_name("vector_idx").await.unwrap();
+    assert_eq!(forced_fallback_segs.len(), 3);
+    for seg in &forced_fallback_segs {
+        assert_eq!(
+            seg.file_metadata_size_map().get(INDEX_AUXILIARY_FILE_NAME),
+            Some(&(9 * 1024 * 1024)),
+            "persisted manifest metadata must carry oversized hint for {}",
+            seg.uuid
+        );
         let _ = warm_ds
             .open_vector_index("vector", &seg.uuid, &NoOpMetricsCollector)
             .await
@@ -3751,26 +3810,14 @@ async fn test_h1_forced_fallback_uses_cache_isolated_inspection_opener() {
         .expect("IvfIndexStateCacheKey must define a persistent codec")
         .type_id();
     assert_eq!(backend.disk_entries_for_type(ivf_state_type_id), 3);
-
-    // Force every segment onto the Tier-2 fallback path by marking auxiliary.idx
-    // metadata_size_hint > MAX_COMPAT_METADATA_BYTES (8 MiB), simulating an
-    // oversized inline PQ schema.
-    let oversized_hint = std::num::NonZeroU64::new(9 * 1024 * 1024);
-    let forced_fallback_segs: Vec<_> = segs
-        .iter()
-        .cloned()
-        .map(|mut seg| {
-            if let Some(files) = seg.files.as_mut() {
-                for f in files {
-                    if f.path == INDEX_AUXILIARY_FILE_NAME {
-                        f.file_metadata_size_bytes = oversized_hint;
-                    }
-                }
-            }
-            seg
-        })
-        .collect();
     let forced_refs: Vec<&_> = forced_fallback_segs.iter().collect();
+
+    let count_fallback_opens = |check_segs: &[IndexMetadata]| -> usize {
+        check_segs
+            .iter()
+            .map(|s| vector_plan::fallback_inspection_opens_for_uuid(&s.uuid))
+            .sum()
+    };
 
     // Helper to open a fresh dataset with cold-RAM/warm-disk index_cache and a
     // clean, nonzero 16 MiB metadata_cache.
@@ -3844,6 +3891,7 @@ async fn test_h1_forced_fallback_uses_cache_isolated_inspection_opener() {
             &forced_fallback_segs[0],
             true,
             Some(&budget),
+            None,
         )
         .await
         .unwrap()
@@ -3855,15 +3903,17 @@ async fn test_h1_forced_fallback_uses_cache_isolated_inspection_opener() {
             "vector",
             &forced_fallback_segs[0],
             &budget,
+            None,
         )
         .await
         .unwrap()
         .is_none()
     );
 
-    // 1. Forced fallback on `default()` NoOp: 0 disk deserializations, 0 RAM/metadata admissions.
+    // 1. Forced fallback on `default()` NoOp: 3 fallback opens, 0 disk deserializations, 0 RAM/metadata admissions.
     let ds_default = open_cold_ram_nonzero_meta().await;
-    let _ = merge_indices_with_unindexed_frags(
+    let before = count_fallback_opens(&forced_fallback_segs);
+    let default_res = merge_indices_with_unindexed_frags(
         ds_default.clone(),
         &forced_refs,
         &[],
@@ -3871,31 +3921,52 @@ async fn test_h1_forced_fallback_uses_cache_isolated_inspection_opener() {
     )
     .await
     .unwrap();
+    assert!(
+        default_res.is_none(),
+        "balanced 1-partition steady-state default() must return NoOp"
+    );
     assert_eq!(
-        backend.total_disk_deserializations(),
+        count_fallback_opens(&forced_fallback_segs) - before,
+        3,
+        "default() must route all 3 persisted oversized-hint segments through Tier-2 fallback"
+    );
+    assert_eq!(
+        backend.disk_deserializations_for_type(ivf_state_type_id),
         0,
-        "forced-fallback default() must not promote persistent disk index_cache entries"
+        "forced-fallback default() must not promote persistent disk IvfIndexState entries"
     );
     assert_segments_not_cached(ds_default, forced_fallback_segs.clone()).await;
 
-    // 2. Forced fallback on rebalancing-append NoOp: 0 disk deserializations, 0 RAM/metadata admissions.
+    // 2. Forced fallback on rebalancing-append NoOp: 3 fallback opens, 0 disk deserializations, 0 RAM/metadata admissions.
     let ds_rebal = open_cold_ram_nonzero_meta().await;
+    let before = count_fallback_opens(&forced_fallback_segs);
     let mut rebal_opts = OptimizeOptions::append();
     rebal_opts.enable_partition_rebalancing = true;
-    let _ = merge_indices_with_unindexed_frags(ds_rebal.clone(), &forced_refs, &[], &rebal_opts)
-        .await
-        .unwrap();
+    let rebal_res =
+        merge_indices_with_unindexed_frags(ds_rebal.clone(), &forced_refs, &[], &rebal_opts)
+            .await
+            .unwrap();
+    assert!(
+        rebal_res.is_none(),
+        "rebalancing_append with no unindexed fragments must return NoOp"
+    );
     assert_eq!(
-        backend.total_disk_deserializations(),
+        count_fallback_opens(&forced_fallback_segs) - before,
+        3,
+        "rebalancing_append must route all 3 persisted oversized-hint segments through Tier-2 fallback"
+    );
+    assert_eq!(
+        backend.disk_deserializations_for_type(ivf_state_type_id),
         0,
-        "forced-fallback rebalancing_append must not promote persistent disk index_cache entries"
+        "forced-fallback rebalancing_append must not promote persistent disk IvfIndexState entries"
     );
     assert_segments_not_cached(ds_rebal, forced_fallback_segs.clone()).await;
 
     // 3. Forced fallback on `append()` with unindexed fragment: unselected prefix
-    //    segments [0..2] must incur 0 RAM/metadata admissions and at most 1 disk
-    //    deserialization (the selected reference segment [2]).
+    //    segments [0..2] must run through Tier-2 fallback (2 opens) with 0 RAM/metadata
+    //    admissions and at most 1 disk deserialization (the selected reference segment [2]).
     let ds_append = open_cold_ram_nonzero_meta().await;
+    let before = count_fallback_opens(&forced_fallback_segs[..2]);
     let unindexed_frag = ds_append.manifest.fragments.last().unwrap().clone();
     let _ = merge_indices_with_unindexed_frags(
         ds_append.clone(),
@@ -3905,17 +3976,23 @@ async fn test_h1_forced_fallback_uses_cache_isolated_inspection_opener() {
     )
     .await
     .unwrap();
+    assert_eq!(
+        count_fallback_opens(&forced_fallback_segs[..2]) - before,
+        2,
+        "append() must route both unselected persisted oversized-hint prefix segments through Tier-2 fallback"
+    );
     assert!(
-        backend.total_disk_deserializations() <= 1,
+        backend.disk_deserializations_for_type(ivf_state_type_id) <= 1,
         "forced-fallback append() must not promote unselected prefix segments from disk, got {}",
-        backend.total_disk_deserializations()
+        backend.disk_deserializations_for_type(ivf_state_type_id)
     );
     assert_segments_not_cached(ds_append, forced_fallback_segs[..2].to_vec()).await;
 
     // 4. Forced fallback on `merge(1)` with unindexed fragment: unselected prefix
-    //    segments [0..2] must incur 0 RAM/metadata admissions and at most 1 disk
-    //    deserialization (the selected merge source [2]).
+    //    segments [0..2] must run through Tier-2 fallback (2 opens) with 0 RAM/metadata
+    //    admissions and at most 1 disk deserialization (the selected merge source [2]).
     let ds_merge1 = open_cold_ram_nonzero_meta().await;
+    let before = count_fallback_opens(&forced_fallback_segs[..2]);
     let _ = merge_indices_with_unindexed_frags(
         ds_merge1.clone(),
         &forced_refs,
@@ -3924,10 +4001,159 @@ async fn test_h1_forced_fallback_uses_cache_isolated_inspection_opener() {
     )
     .await
     .unwrap();
+    assert_eq!(
+        count_fallback_opens(&forced_fallback_segs[..2]) - before,
+        2,
+        "merge(1) must route both unselected persisted oversized-hint prefix segments through Tier-2 fallback"
+    );
     assert!(
-        backend.total_disk_deserializations() <= 1,
+        backend.disk_deserializations_for_type(ivf_state_type_id) <= 1,
         "forced-fallback merge(1) must not promote unselected prefix segments from disk, got {}",
-        backend.total_disk_deserializations()
+        backend.disk_deserializations_for_type(ivf_state_type_id)
     );
     assert_segments_not_cached(ds_merge1, forced_fallback_segs[..2].to_vec()).await;
+}
+
+#[tokio::test]
+async fn test_h1_warm_legacy_v0_fri_reuses_scoped_cache_without_store_reads() {
+    let legacy_dir = copy_test_data_to_tmp("v0.24.1/legacy_ivf_pq_4bit_unpacked_appended").unwrap();
+    let legacy_uri = legacy_dir.path_str();
+
+    // Compact with deferred index remap on a pre-FRI-flag legacy dataset to
+    // materialize a real v0 Fragment Reuse Index with a nonempty cache ID.
+    let mut setup_ds = Dataset::open(&legacy_uri).await.unwrap();
+    let metrics = compact_files(
+        &mut setup_ds,
+        CompactionOptions {
+            target_rows_per_fragment: 100_000,
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        metrics.fragments_removed > 0,
+        "compaction must merge legacy fragments to create a v0 FRI"
+    );
+
+    let log = Arc::new(ReadLog::default());
+    let warm_ds = Arc::new(
+        DatasetBuilder::from_uri(&legacy_uri)
+            .with_read_params(ReadParams {
+                session: Some(Arc::new(Session::new(
+                    64 * 1024 * 1024,
+                    16 * 1024 * 1024,
+                    Default::default(),
+                ))),
+                store_options: Some(ObjectStoreParams {
+                    object_store_wrapper: Some(Arc::new(ReadLogWrapper(log.clone()))),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap(),
+    );
+
+    let legacy_segs = warm_ds.load_indices_by_name("vector_idx").await.unwrap();
+    assert!(legacy_segs.len() >= 2);
+    let seg0 = &legacy_segs[0];
+    let fri_uuid = validate_maintenance_segment_metadata(warm_ds.as_ref(), seg0)
+        .await
+        .unwrap()
+        .expect("legacy dataset compacted with defer_index_remap must resolve a nonempty v0 FRI cache ID");
+
+    // Warm legacy segment 0 under its v0 FRI-scoped cache key.
+    let _warm_handle = warm_ds
+        .open_vector_index("vector", &seg0.uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let scoped_key =
+        crate::index::loading::LegacyVectorIndexCacheKey::new(&seg0.uuid, Some(&fri_uuid));
+    let unscoped_key = crate::index::loading::LegacyVectorIndexCacheKey::new(&seg0.uuid, None);
+    assert!(
+        warm_ds
+            .index_cache
+            .peek_resident_with_key(&scoped_key)
+            .await,
+        "warm legacy segment must be resident under its v0 FRI-scoped cache key"
+    );
+    assert!(
+        !warm_ds
+            .index_cache
+            .peek_resident_with_key(&unscoped_key)
+            .await,
+        "unscoped None key must be absent when v0 FRI cache ID is nonempty"
+    );
+
+    // 1. Direct Tier-1 probes must detect the resident FRI-scoped legacy entry
+    //    and return Ok(None) with 0 physical store reads on segment 0.
+    let budget = Arc::new(PlanningModelByteBudget::default());
+    log.clear();
+    assert!(
+        inspect_vector_segment_query_summary(
+            warm_ds.as_ref(),
+            "vector",
+            seg0,
+            true,
+            Some(&budget),
+            Some(&fri_uuid),
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        inspect_vector_segment_planning_model(
+            warm_ds.as_ref(),
+            "vector",
+            seg0,
+            &budget,
+            Some(&fri_uuid),
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert_eq!(
+        log.any_segment_reads(&seg0.uuid),
+        0,
+        "Tier-1 probes carrying v0 FRI cache ID must incur 0 physical reads on warm legacy segment"
+    );
+
+    // 2. End-to-end `merge(1)` and `default()` planning must both reuse the
+    //    warm v0 FRI-scoped legacy entry with 0 physical store reads on segment 0.
+    let legacy_refs: Vec<&_> = legacy_segs.iter().collect();
+    log.clear();
+    let _ = merge_indices_with_unindexed_frags(
+        warm_ds.clone(),
+        &legacy_refs,
+        &[],
+        &OptimizeOptions::merge(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        log.any_segment_reads(&seg0.uuid),
+        0,
+        "end-to-end merge(1) must incur 0 physical reads on warm legacy v0-FRI prefix segment"
+    );
+
+    log.clear();
+    let _ = merge_indices_with_unindexed_frags(
+        warm_ds.clone(),
+        &legacy_refs,
+        &[],
+        &OptimizeOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        log.any_segment_reads(&seg0.uuid),
+        0,
+        "end-to-end default() must incur 0 physical reads on warm legacy v0-FRI segment"
+    );
 }

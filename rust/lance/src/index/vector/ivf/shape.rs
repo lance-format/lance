@@ -579,6 +579,7 @@ pub async fn inspect_vector_segment_query_summary(
     segment: &TableIndexMetadata,
     check_aux_domain: bool,
     model_budget: Option<&Arc<PlanningModelByteBudget>>,
+    frag_reuse_uuid: Option<&Uuid>,
 ) -> Result<Option<VectorQuerySummary>> {
     let (_, element_type) = get_vector_type(dataset.schema(), field_path)?;
     let store = dataset.object_store_for_index(segment).await?;
@@ -614,7 +615,10 @@ pub async fn inspect_vector_segment_query_summary(
     }
     if dataset
         .index_cache
-        .peek_resident_with_key(&LegacyVectorIndexCacheKey::new(&segment.uuid, None))
+        .peek_resident_with_key(&LegacyVectorIndexCacheKey::new(
+            &segment.uuid,
+            frag_reuse_uuid,
+        ))
         .await
     {
         return Ok(None);
@@ -999,6 +1003,7 @@ pub async fn inspect_vector_segment_planning_model(
     column: &str,
     segment: &TableIndexMetadata,
     model_budget: &Arc<PlanningModelByteBudget>,
+    frag_reuse_uuid: Option<&Uuid>,
 ) -> Result<Option<VectorSegmentPlanningInfo>> {
     let Ok((_, element_type)) = get_vector_type(dataset.schema(), column) else {
         return Ok(None);
@@ -1031,7 +1036,10 @@ pub async fn inspect_vector_segment_planning_model(
     }
     if dataset
         .index_cache
-        .peek_resident_with_key(&LegacyVectorIndexCacheKey::new(&segment.uuid, None))
+        .peek_resident_with_key(&LegacyVectorIndexCacheKey::new(
+            &segment.uuid,
+            frag_reuse_uuid,
+        ))
         .await
     {
         return Ok(None);

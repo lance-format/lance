@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+#[cfg(test)]
+use std::collections::HashMap;
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::{LazyLock, Mutex};
 
 use futures::{StreamExt, stream};
 use lance_core::{Error, Result};
@@ -25,28 +29,45 @@ use crate::{
     },
 };
 
+#[cfg(test)]
+static FALLBACK_INSPECTION_OPENS: LazyLock<Mutex<HashMap<Uuid, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+pub(super) fn fallback_inspection_opens_for_uuid(uuid: &Uuid) -> usize {
+    FALLBACK_INSPECTION_OPENS
+        .lock()
+        .unwrap()
+        .get(uuid)
+        .copied()
+        .unwrap_or(0)
+}
+
 /// Validate per-segment maintenance metadata preconditions (no provisional
 /// fragment aliases and valid FRI maintenance remapping plan) without opening
-/// any physical vector index files.
+/// any physical vector index files, returning the resolved v0 FRI cache ID
+/// (if any) so legacy cache probes use the exact FRI-scoped key.
 pub(super) async fn validate_maintenance_segment_metadata(
     dataset: &Dataset,
     segment: &IndexMetadata,
-) -> Result<()> {
+) -> Result<Option<Uuid>> {
     if !segment.local_fragment_aliases.is_empty() {
         return Err(Error::not_supported(format!(
             "Vector segment {} stores provisional fragment ids",
             segment.uuid
         )));
     }
-    open_row_id_remapping_with_plan(
-        dataset,
-        segment,
-        None,
-        OpenPurpose::Maintenance,
-        &NoOpMetricsCollector,
-    )
-    .await?;
-    Ok(())
+    let resolved = dataset
+        .index_cache
+        .without_admission(open_row_id_remapping_with_plan(
+            dataset,
+            segment,
+            None,
+            OpenPurpose::Maintenance,
+            &NoOpMetricsCollector,
+        ))
+        .await?;
+    Ok(fri_cache_id(&resolved).copied())
 }
 
 /// Open a single vector segment for throwaway Tier-2 fallback inspection
@@ -60,25 +81,23 @@ pub(super) async fn open_vector_segment_for_fallback_inspection(
     dataset: &Dataset,
     field_path: &str,
     metadata: &IndexMetadata,
+    frag_reuse_uuid: Option<&Uuid>,
 ) -> Result<Arc<dyn VectorIndex>> {
+    #[cfg(test)]
+    {
+        *FALLBACK_INSPECTION_OPENS
+            .lock()
+            .unwrap()
+            .entry(metadata.uuid)
+            .or_insert(0) += 1;
+    }
     if !metadata.local_fragment_aliases.is_empty() {
         return Err(Error::not_supported(format!(
             "Vector segment {} stores provisional fragment ids",
             metadata.uuid
         )));
     }
-    let resolved = dataset
-        .index_cache
-        .without_admission(open_row_id_remapping_with_plan(
-            dataset,
-            metadata,
-            None,
-            OpenPurpose::Maintenance,
-            &NoOpMetricsCollector,
-        ))
-        .await?;
-    let frag_reuse_uuid = fri_cache_id(&resolved).copied();
-    let legacy_key = LegacyVectorIndexCacheKey::new(&metadata.uuid, frag_reuse_uuid.as_ref());
+    let legacy_key = LegacyVectorIndexCacheKey::new(&metadata.uuid, frag_reuse_uuid);
     if let Some(cached) = dataset.index_cache.get_resident_with_key(&legacy_key).await {
         return Ok(cached.0.clone());
     }
@@ -165,22 +184,24 @@ pub(super) async fn plan_vector_index_write(
                 let metadata = selected_metadatas[idx].clone();
                 let budget = model_budget.clone();
                 async move {
-                    validate_maintenance_segment_metadata(ds.as_ref(), &metadata).await?;
+                    let frag_reuse_uuid =
+                        validate_maintenance_segment_metadata(ds.as_ref(), &metadata).await?;
                     let summary = inspect_vector_segment_query_summary(
                         ds.as_ref(),
                         &fp,
                         &metadata,
                         true,
                         Some(&budget),
+                        frag_reuse_uuid.as_ref(),
                     )
                     .await?;
-                    Ok::<_, Error>((idx, metadata, summary))
+                    Ok::<_, Error>((idx, metadata, frag_reuse_uuid, summary))
                 }
             }))
             .buffered(io_concurrency);
 
             while let Some(item) = prefix_stream.next().await {
-                let (idx, metadata, summary) = item?;
+                let (idx, metadata, frag_reuse_uuid, summary) = item?;
                 if let Some(summary) = summary {
                     if let Some(first) = &first_summary {
                         validate_vector_query_summary_against_first(
@@ -190,9 +211,13 @@ pub(super) async fn plan_vector_index_write(
                         first_summary = Some(summary);
                     }
                 } else {
-                    let index =
-                        open_vector_segment_for_fallback_inspection(dataset, field_path, &metadata)
-                            .await?;
+                    let index = open_vector_segment_for_fallback_inspection(
+                        dataset,
+                        field_path,
+                        &metadata,
+                        frag_reuse_uuid.as_ref(),
+                    )
+                    .await?;
                     let summary = VectorQuerySummary::of_index(index.as_ref());
                     if let Some(first) = &first_summary {
                         validate_vector_query_summary_against_first(
@@ -276,22 +301,24 @@ pub(super) async fn plan_vector_index_write(
                 let metadata = selected_metadatas[idx].clone();
                 let budget = model_budget.clone();
                 async move {
-                    validate_maintenance_segment_metadata(ds.as_ref(), &metadata).await?;
+                    let frag_reuse_uuid =
+                        validate_maintenance_segment_metadata(ds.as_ref(), &metadata).await?;
                     let summary = inspect_vector_segment_query_summary(
                         ds.as_ref(),
                         &fp,
                         &metadata,
                         true,
                         Some(&budget),
+                        frag_reuse_uuid.as_ref(),
                     )
                     .await?;
-                    Ok::<_, Error>((idx, metadata, summary))
+                    Ok::<_, Error>((idx, metadata, frag_reuse_uuid, summary))
                 }
             }))
             .buffered(io_concurrency);
 
             while let Some(item) = prefix_stream.next().await {
-                let (idx, metadata, summary) = item?;
+                let (idx, metadata, frag_reuse_uuid, summary) = item?;
                 if let Some(summary) = summary {
                     if let Some(first) = &first_summary {
                         validate_vector_query_summary_against_first(
@@ -301,9 +328,13 @@ pub(super) async fn plan_vector_index_write(
                         first_summary = Some(summary);
                     }
                 } else {
-                    let index =
-                        open_vector_segment_for_fallback_inspection(dataset, field_path, &metadata)
-                            .await?;
+                    let index = open_vector_segment_for_fallback_inspection(
+                        dataset,
+                        field_path,
+                        &metadata,
+                        frag_reuse_uuid.as_ref(),
+                    )
+                    .await?;
                     let summary = VectorQuerySummary::of_index(index.as_ref());
                     if let Some(first) = &first_summary {
                         validate_vector_query_summary_against_first(
@@ -379,23 +410,33 @@ pub(super) async fn plan_vector_index_write(
                 let metadata = selected_metadatas[idx].clone();
                 let budget = model_budget.clone();
                 async move {
-                    validate_maintenance_segment_metadata(ds.as_ref(), &metadata).await?;
-                    let info =
-                        inspect_vector_segment_planning_model(ds.as_ref(), &fp, &metadata, &budget)
-                            .await?;
-                    Ok::<_, Error>((idx, metadata, info))
+                    let frag_reuse_uuid =
+                        validate_maintenance_segment_metadata(ds.as_ref(), &metadata).await?;
+                    let info = inspect_vector_segment_planning_model(
+                        ds.as_ref(),
+                        &fp,
+                        &metadata,
+                        &budget,
+                        frag_reuse_uuid.as_ref(),
+                    )
+                    .await?;
+                    Ok::<_, Error>((idx, metadata, frag_reuse_uuid, info))
                 }
             }))
             .buffered(io_concurrency);
 
             while let Some(item) = plan_stream.next().await {
-                let (idx, metadata, info) = item?;
+                let (idx, metadata, frag_reuse_uuid, info) = item?;
                 let model = if let Some(info) = info {
                     info.model
                 } else {
-                    let index =
-                        open_vector_segment_for_fallback_inspection(dataset, field_path, &metadata)
-                            .await?;
+                    let index = open_vector_segment_for_fallback_inspection(
+                        dataset,
+                        field_path,
+                        &metadata,
+                        frag_reuse_uuid.as_ref(),
+                    )
+                    .await?;
                     record_legacy_readability(
                         check_legacy_readability,
                         &mut first_legacy_unreadable,
@@ -474,17 +515,23 @@ pub(super) async fn plan_vector_index_write(
                 let metadata = selected_metadatas[idx].clone();
                 let budget = model_budget.clone();
                 async move {
-                    validate_maintenance_segment_metadata(ds.as_ref(), &metadata).await?;
-                    let info =
-                        inspect_vector_segment_planning_model(ds.as_ref(), &fp, &metadata, &budget)
-                            .await?;
-                    Ok::<_, Error>((idx, metadata, info))
+                    let frag_reuse_uuid =
+                        validate_maintenance_segment_metadata(ds.as_ref(), &metadata).await?;
+                    let info = inspect_vector_segment_planning_model(
+                        ds.as_ref(),
+                        &fp,
+                        &metadata,
+                        &budget,
+                        frag_reuse_uuid.as_ref(),
+                    )
+                    .await?;
+                    Ok::<_, Error>((idx, metadata, frag_reuse_uuid, info))
                 }
             }))
             .buffered(io_concurrency);
 
             while let Some(item) = plan_stream.next().await {
-                let (idx, metadata, info) = item?;
+                let (idx, metadata, frag_reuse_uuid, info) = item?;
                 let model = if let Some(info) = info {
                     if let Some(acc) = rebalance_acc.as_mut() {
                         acc.observe_parts(
@@ -496,9 +543,13 @@ pub(super) async fn plan_vector_index_write(
                     }
                     info.model
                 } else {
-                    let index =
-                        open_vector_segment_for_fallback_inspection(dataset, field_path, &metadata)
-                            .await?;
+                    let index = open_vector_segment_for_fallback_inspection(
+                        dataset,
+                        field_path,
+                        &metadata,
+                        frag_reuse_uuid.as_ref(),
+                    )
+                    .await?;
                     record_legacy_readability(
                         check_legacy_readability,
                         &mut first_legacy_unreadable,
