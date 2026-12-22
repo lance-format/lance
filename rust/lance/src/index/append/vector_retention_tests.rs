@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
 use super::tests::clustered_vector_batch;
 use super::*;
 use std::sync::Mutex;
