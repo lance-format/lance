@@ -7,7 +7,7 @@
     <groupId>org.lance</groupId>
     <artifactId>lance-core</artifactId>
     <name>Lance Core</name>
-    <version>16.0.0-rc.2</version>
+    <version>16.0.0-rc.3</version>
     <packaging>jar</packaging>
 
     <description>Lance Format Java API</description>
