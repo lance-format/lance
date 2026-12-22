@@ -773,7 +773,10 @@ async fn test_drop_table_missing_from_manifest_keeps_registered_directory(
         temp_dir.join(format!("{table_name}.lance")).exists(),
         "registered table data was deleted; drop result: {result:?}"
     );
-    assert_eq!(mutation_error_code(result.unwrap_err()), ErrorCode::InvalidInput);
+    assert_eq!(
+        mutation_error_code(result.unwrap_err()),
+        ErrorCode::InvalidInput
+    );
     let mut request = DescribeTableRequest::new();
     request.id = Some(vec!["team".to_string(), "people".to_string()]);
     let location = namespace.describe_table(request).await.unwrap().location;
@@ -828,7 +831,10 @@ async fn test_drop_table_missing_from_manifest_checks_build_time_catalog() {
         data.exists(),
         "registered table data was deleted after chdir; drop result: {result:?}"
     );
-    assert_eq!(mutation_error_code(result.unwrap_err()), ErrorCode::InvalidInput);
+    assert_eq!(
+        mutation_error_code(result.unwrap_err()),
+        ErrorCode::InvalidInput
+    );
     let users = Dataset::open(data.to_str().unwrap()).await.unwrap();
     assert_eq!(users.count_rows(None).await.unwrap(), 3);
 }
