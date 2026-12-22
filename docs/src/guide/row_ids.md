@@ -192,7 +192,7 @@ An update preserves `_rowid` and `_row_created_at_version`, while advancing `_ro
 
 Stable row IDs preserve logical identity for applications, but they do not make index maintenance unnecessary. On a dataset with stable row IDs, what an index stores depends on its type:
 
-- **Scalar and full-text indexes** store row addresses, so compaction has to remap them, as it does on any other dataset.
+- **Scalar and full-text indexes** store row addresses, so compaction has to remap them, as it does on any other dataset. `ZONEMAP` and `BLOOMFILTER` indexes cannot be remapped: after a default compaction they no longer cover the rewritten fragments, and queries scan those fragments until you run `optimize_indices()` or rebuild the index.
 - **Vector indexes** store stable row IDs by default, so compaction does not have to remap them.
 
 Indexes built by Lance releases older than 17 may store stable row IDs whatever their type. To find out what an existing index stores, check `results_are_row_addrs` for each of its segments, as shown in [Inspect Indexes and Index Coverage](indexing.md#inspect-indexes-and-index-coverage).
