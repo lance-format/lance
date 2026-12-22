@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::any::Any;
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
@@ -14,6 +15,8 @@ use tokio::sync::Notify;
 
 use lance_index::vector::VectorIndex;
 use lance_io::read_budget::Reservation;
+
+use super::v2::quantized_partition_inputs;
 
 /// One registration and one progress exception for an IVF search across all of
 /// its segments. Request admission must budget for the peak of one partition:
@@ -77,6 +80,7 @@ impl PartitionSearchMemory {
                 is_unknown_size: bytes.is_none(),
             }),
             read: Mutex::default(),
+            resident: OnceLock::new(),
         }))
     }
 
@@ -100,6 +104,20 @@ pub struct PartitionReservation {
     pool: Option<PoolAdmission>,
     /// Read memory budget charges for partition data no cache keeps.
     read: Mutex<Vec<Reservation>>,
+    /// Pin fully resident quantized inputs so eviction after a zero-byte
+    /// admission cannot force a reload.
+    resident: OnceLock<ResidentInputs>,
+}
+
+/// Type-erased cache entries for the loader of the same index and partition.
+pub type ResidentInputs = Arc<dyn Any + Send + Sync>;
+
+/// Inputs available at admission for a quantized batch search.
+pub enum PartitionInputs {
+    /// All required entries are pinned for the loader.
+    Resident(ResidentInputs),
+    /// Estimated bytes to load the partition, including any unpinned entries.
+    Load(u64),
 }
 
 impl PartitionReservation {
@@ -108,13 +126,23 @@ impl PartitionReservation {
         Arc::new(Self {
             pool: None,
             read: Mutex::default(),
+            resident: OnceLock::new(),
         })
     }
 
-    /// Keeps `reservation` until the partition is scored, unless the task
-    /// pool already charges the partition.
+    /// Return the pinned inputs if their type matches the loader.
+    pub(crate) fn resident<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.resident.get()?.clone().downcast().ok()
+    }
+
+    /// A positive task reservation replaces the read charge. Unpooled searches
+    /// and zero-byte admissions keep the read charge through scoring.
     pub(crate) fn hold_read(&self, reservation: Reservation) {
-        if self.pool.is_none() {
+        if self
+            .pool
+            .as_ref()
+            .is_none_or(|pool| pool.reserved.size() == 0)
+        {
             self.read
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -141,16 +169,44 @@ impl Drop for PoolAdmission {
     }
 }
 
+/// The loader determines which cache entries count toward admission.
+/// For example, RaBitQ reranking bypasses the plane cache.
+#[derive(Clone, Copy)]
+enum PartitionLoad {
+    Search,
+    QuantizedBatch { is_reranking: bool },
+}
+
 /// A segment's size metadata paired with the common search reservation.
 #[derive(Clone)]
 pub struct SegmentSearchMemory {
     search: Arc<PartitionSearchMemory>,
     partition_bytes: Option<Arc<[u64]>>,
-    index: Option<Arc<dyn VectorIndex>>,
+    index: Option<(Arc<dyn VectorIndex>, PartitionLoad)>,
 }
 
 impl SegmentSearchMemory {
     pub(crate) fn new(search: Arc<PartitionSearchMemory>, index: &Arc<dyn VectorIndex>) -> Self {
+        Self::with_load(search, index, PartitionLoad::Search)
+    }
+
+    pub(crate) fn for_quantized_batch(
+        search: Arc<PartitionSearchMemory>,
+        index: &Arc<dyn VectorIndex>,
+        is_reranking: bool,
+    ) -> Self {
+        Self::with_load(
+            search,
+            index,
+            PartitionLoad::QuantizedBatch { is_reranking },
+        )
+    }
+
+    fn with_load(
+        search: Arc<PartitionSearchMemory>,
+        index: &Arc<dyn VectorIndex>,
+        load: PartitionLoad,
+    ) -> Self {
         let partition_bytes = match index.ivf_partition_payload_bytes() {
             Ok(bytes) => bytes.map(Arc::from),
             Err(error) => {
@@ -163,37 +219,68 @@ impl SegmentSearchMemory {
         Self {
             search,
             partition_bytes,
-            index: Some(index.clone()),
+            index: Some((index.clone(), load)),
         }
     }
 
-    /// The bytes admitting `partition` charges: what the index says loading
-    /// it brings into memory, else its recorded payload.
-    async fn bytes(&self, partition: usize) -> Option<usize> {
+    /// Prefer the loader's estimate or pinned inputs over the recorded payload.
+    /// Without a usable size the partition runs alone.
+    async fn inputs(&self, partition: usize) -> (Option<usize>, Option<ResidentInputs>) {
         let load = match &self.index {
-            Some(index) => index
-                .ivf_partition_load_bytes(partition)
-                .await
-                .unwrap_or_else(|error| {
-                    tracing::debug!(%error, partition, "IVF partition load size is unavailable");
-                    None
-                }),
-            None => None,
-        };
-        load.or_else(|| {
-            self.partition_bytes
-                .as_ref()
-                .and_then(|bytes| bytes.get(partition).copied())
-        })
-        .and_then(|bytes| usize::try_from(bytes).ok())
+            Some((index, PartitionLoad::Search)) => index.ivf_partition_load_bytes(partition).await,
+            Some((index, PartitionLoad::QuantizedBatch { is_reranking })) => {
+                match quantized_partition_inputs(index.as_ref(), partition, *is_reranking).await {
+                    Ok(Some(PartitionInputs::Resident(entries))) => {
+                        return (Some(0), Some(entries));
+                    }
+                    Ok(Some(PartitionInputs::Load(bytes))) => Ok(Some(bytes)),
+                    Ok(None) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            }
+            None => Ok(None),
+        }
+        .unwrap_or_else(|error| {
+            tracing::debug!(%error, partition, "IVF partition load size is unavailable");
+            None
+        });
+        let bytes = load
+            .or_else(|| {
+                self.partition_bytes
+                    .as_ref()
+                    .and_then(|bytes| bytes.get(partition).copied())
+            })
+            .and_then(|bytes| usize::try_from(bytes).ok());
+        (bytes, None)
     }
 
     pub(crate) async fn try_reserve(&self, partition: usize) -> Option<Arc<PartitionReservation>> {
-        self.search.try_reserve(self.bytes(partition).await)
+        let (bytes, resident) = self.inputs(partition).await;
+        let reservation = self.search.try_reserve(bytes)?;
+        if let Some(resident) = resident {
+            let _ = reservation.resident.set(resident);
+        }
+        Some(reservation)
     }
 
     pub(crate) async fn reserve(&self, partition: usize) -> Arc<PartitionReservation> {
-        self.search.reserve(self.bytes(partition).await).await
+        let (bytes, resident) = self.inputs(partition).await;
+        let reservation = self.search.reserve(bytes).await;
+        if let Some(resident) = resident {
+            let _ = reservation.resident.set(resident);
+        }
+        reservation
+    }
+}
+
+#[cfg(test)]
+impl SegmentSearchMemory {
+    pub(crate) fn with_partition_bytes(search: Arc<PartitionSearchMemory>, bytes: &[u64]) -> Self {
+        Self {
+            search,
+            partition_bytes: Some(Arc::from(bytes)),
+            index: None,
+        }
     }
 }
 
@@ -301,6 +388,7 @@ mod tests {
 
     use datafusion::execution::memory_pool::{GreedyMemoryPool, TrackConsumersPool};
     use futures::poll;
+    use lance_io::read_budget::{QueryId, ReadMemoryBudget};
 
     use super::*;
 
@@ -314,11 +402,7 @@ mod tests {
         let other = MemoryConsumer::new("other operator").register(&pool);
         other.try_grow(10).unwrap();
         let search = PartitionSearchMemory::for_pool(&pool).unwrap();
-        let first = SegmentSearchMemory {
-            search: search.clone(),
-            index: None,
-            partition_bytes: Some(Arc::from([4_u64])),
-        };
+        let first = SegmentSearchMemory::with_partition_bytes(search.clone(), &[4]);
         let second = first.clone();
 
         let active = first.reserve(0).await;
@@ -339,15 +423,37 @@ mod tests {
         assert_eq!(pool.reserved(), 0);
     }
 
+    #[rstest::rstest]
+    #[case::charged(Some(4), 0)]
+    #[case::zero_bytes(Some(0), 2)]
+    #[case::unknown_size(None, 2)]
+    #[tokio::test]
+    async fn ivf_pool_charge_replaces_the_read_charge_only_when_nonzero(
+        #[case] admitted: Option<usize>,
+        #[case] read_held: u64,
+    ) {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8));
+        let search = PartitionSearchMemory::for_pool(&pool).unwrap();
+        let budget = Arc::new(ReadMemoryBudget::new(8));
+        let partition = search.try_reserve(admitted).unwrap();
+        let read = budget
+            .reader(QueryId::unique())
+            .admission()
+            .reserve(2)
+            .await;
+        partition.hold_read(read);
+        assert_eq!(pool.reserved(), admitted.unwrap_or_default());
+        assert_eq!(budget.reserved_bytes(), read_held);
+        drop(partition);
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(pool.reserved(), 0);
+    }
+
     #[tokio::test]
     async fn ivf_cancelled_preparation_releases_its_reservation() {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4));
         let search = PartitionSearchMemory::for_pool(&pool).unwrap();
-        let segment = SegmentSearchMemory {
-            search: search.clone(),
-            index: None,
-            partition_bytes: Some(Arc::from([4_u64, 1])),
-        };
+        let segment = SegmentSearchMemory::with_partition_bytes(search.clone(), &[4, 1]);
         let preparing = admit_partitions(stream::iter([0, 1]), Some(segment), |id| *id)
             .map(|probe| async move {
                 let _preparing = probe?;
@@ -366,11 +472,7 @@ mod tests {
     async fn ivf_admission_flushes_before_waiting_for_capacity() {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8));
         let search = PartitionSearchMemory::for_pool(&pool).unwrap();
-        let segment = SegmentSearchMemory {
-            search,
-            index: None,
-            partition_bytes: Some(Arc::from([4_u64, 4, 1])),
-        };
+        let segment = SegmentSearchMemory::with_partition_bytes(search, &[4, 4, 1]);
         let prepared = admit_partitions(stream::iter([0, 1, 2]), Some(segment), |id| *id);
         tokio::pin!(prepared);
         let first = prepared.next().await.unwrap().unwrap();
