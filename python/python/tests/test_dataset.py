@@ -11066,6 +11066,58 @@ def test_update_with_retry_parameters(tmp_path: Path):
     check_update_stats(update_dict, (10,))
 
 
+@pytest.mark.parametrize("operation", ["update", "delete"])
+@pytest.mark.parametrize(
+    "matches_remain", [True, False], ids=["new-matches", "no-matches"]
+)
+def test_retry_rechecks_predicate_on_named_branch(tmp_path, operation, matches_remain):
+    original = pa.table({"id": [0, 1, 2], "value": [10, 0, 20]})
+    main = lance.write_dataset(original, tmp_path)
+    pinned = main.create_branch("dev", main.version)
+    stale = main.checkout_version(("dev", None))
+    winner = main.checkout_version(("dev", None))
+    main.update({"value": "value + 100"})
+    main_rows = pa.table({"id": [0, 1, 2], "value": [110, 100, 120]})
+
+    # Row 0 leaves the predicate. In the first case row 1 enters and row 2 stays.
+    assignment = "CASE WHEN id = 1 THEN 30 ELSE 1 END" if matches_remain else "1"
+    winner.update({"value": assignment}, where="id < 2" if matches_remain else None)
+    winning_rows = pa.table(
+        {"id": [0, 1, 2], "value": [1, 30, 20] if matches_remain else [1, 1, 1]}
+    )
+
+    def run(retries):
+        if operation == "delete":
+            return stale.delete("value >= 10", conflict_retries=retries)[
+                "num_deleted_rows"
+            ]
+        return stale.update(
+            {"value": "value + 1"}, where="value >= 10", conflict_retries=retries
+        )["num_rows_updated"]
+
+    with pytest.raises(OSError, match="Too many concurrent writers"):
+        run(0)
+    head = main.checkout_version(("dev", None))
+    assert head.version == winner.version
+    assert head.to_table().sort_by("id") == winning_rows
+    assert run(1) == (2 if matches_remain else 0)
+    if matches_remain and operation == "update":
+        expected = pa.table({"id": [0, 1, 2], "value": [1, 31, 21]})
+    elif matches_remain:
+        expected = pa.table({"id": [0], "value": [1]})
+    else:
+        expected = winning_rows
+    latest = main.checkout_version(("dev", None))
+    if matches_remain:
+        assert latest.version == winner.version + 1
+    assert stale.version == latest.version
+    assert latest.to_table().sort_by("id") == expected
+    assert pinned.to_table().sort_by("id") == original
+    reopened_main = lance.dataset(tmp_path)
+    assert reopened_main.version == main.version
+    assert reopened_main.to_table().sort_by("id") == main_rows
+
+
 def test_conflict_retries_rejects_negative(tmp_path: Path):
     dataset = lance.write_dataset(pa.table({"a": range(4)}), tmp_path / "dataset")
     with pytest.raises(ValueError, match="conflict_retries must be non-negative"):
@@ -13661,6 +13713,75 @@ def test_zone_statistics_multi_segment(tmp_path: Path):
     assert (
         zones.schema.metadata is None or b"rows_per_zone" not in zones.schema.metadata
     )
+
+
+@pytest.mark.parametrize("enable_stable_row_ids", [False, True])
+def test_bitmap_value_counts(tmp_path: Path, enable_stable_row_ids: bool):
+    table = pa.table(
+        {
+            "status": [
+                "CREATED",
+                "PAID",
+                "CREATED",
+                None,
+                "PAID",
+                "UNKNOWN",
+                "UNKNOWN",
+                "PAID",
+            ]
+        }
+    )
+    dataset = lance.write_dataset(
+        table,
+        tmp_path,
+        max_rows_per_file=4,
+        enable_stable_row_ids=enable_stable_row_ids,
+    )
+    dataset.create_scalar_index("status", index_type="BITMAP", name="status_bitmap")
+    dataset.create_scalar_index("status", index_type="BTREE", name="status_btree")
+
+    counts = dataset.stats.bitmap_value_counts("status_bitmap")
+    assert counts.column_names == ["fragment_id", "value", "count"]
+    rows = {
+        (row["fragment_id"], row["value"]): row["count"] for row in counts.to_pylist()
+    }
+    assert rows == {
+        (0, "CREATED"): 2,
+        (0, "PAID"): 1,
+        (0, None): 1,
+        (1, "PAID"): 2,
+        (1, "UNKNOWN"): 2,
+    }
+
+    filtered = dataset.stats.bitmap_value_counts("status_bitmap", fragment_ids=[1])
+    filtered_rows = {
+        (row["fragment_id"], row["value"]): row["count"] for row in filtered.to_pylist()
+    }
+    assert filtered_rows == {(1, "PAID"): 2, (1, "UNKNOWN"): 2}
+
+    for fragment_ids in ([], [99]):
+        empty = dataset.stats.bitmap_value_counts(
+            "status_bitmap", fragment_ids=fragment_ids
+        )
+        assert empty.num_rows == 0
+        assert empty.column_names == ["fragment_id", "value", "count"]
+        assert empty.schema.field("fragment_id").type == pa.uint64()
+        assert empty.schema.field("value").type == pa.string()
+        assert empty.schema.field("value").nullable
+        assert empty.schema.field("count").type == pa.uint64()
+
+    dataset.delete("status = 'UNKNOWN'")
+    after_delete = dataset.stats.bitmap_value_counts("status_bitmap", fragment_ids=[1])
+    after_rows = {
+        (row["fragment_id"], row["value"]): row["count"]
+        for row in after_delete.to_pylist()
+    }
+    assert after_rows[(1, "UNKNOWN")] == 2
+
+    with pytest.raises(ValueError, match="not found"):
+        dataset.stats.bitmap_value_counts("missing")
+    with pytest.raises(ValueError, match="not a BITMAP"):
+        dataset.stats.bitmap_value_counts("status_btree")
 
 
 @pytest.mark.parametrize("enable_stable_row_ids", [False, True])
@@ -16818,7 +16939,9 @@ def test_branches(tmp_path: Path):
     assert "branch1" in branches
     assert "branch2" in branches
 
-    b1_meta = branches["branch1"]
+    b1_meta = ds_main.branches.get("branch1")
+    assert b1_meta == branches["branch1"]
+    assert branch1.branches.get("branch2") == branches["branch2"]
     assert isinstance(b1_meta["parent_version"], int)
     assert b1_meta["manifest_size"] > 0
     assert b1_meta["branch_identifier"][0][0] == b1_meta["parent_version"]
@@ -16838,6 +16961,8 @@ def test_branches(tmp_path: Path):
             raise
 
     ds_main.branches.delete("branch2")
+    with pytest.raises(ValueError, match="branch branch2 does not exist"):
+        ds_main.branches.get("branch2")
     branches_after = ds_main.branches.list()
     assert "branch2" not in branches_after
     assert "branch1" in branches_after
@@ -16851,6 +16976,25 @@ def test_branches(tmp_path: Path):
     branch1.checkout_latest()
     assert branch1.version == 2
     assert branch1.to_table().combine_chunks() == expected_branch1.combine_chunks()
+
+
+def test_branch_get_reads_only_requested_ref(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"id": [1]}), tmp_path)
+    ds.create_branch("feature/dev")
+    expected = ds.branches.list()["feature/dev"]
+    refs = tmp_path / "_refs" / "branches"
+    (refs / "broken.json").write_text("invalid JSON")
+
+    assert ds.branches.get("feature/dev") == expected
+    with pytest.raises(OSError):
+        ds.branches.get("broken")
+
+
+@pytest.mark.parametrize("branch", ["", "invalid//name", "main"])
+def test_branch_get_invalid_name(tmp_path: Path, branch: str):
+    ds = lance.write_dataset(pa.table({"id": [1]}), tmp_path)
+    with pytest.raises(ValueError, match="Ref is invalid"):
+        ds.branches.get(branch)
 
 
 @pytest.mark.parametrize(
@@ -17481,6 +17625,13 @@ class TestLanceScannerTake:
         scanner = ds.scanner(batch_size=4, strict_batch_size=True)
         positions = [2, 3, 4, 5, 7, 8, 19]
         assert scanner.take(positions)["id"].to_pylist() == positions
+
+        # Ordered positions need no second gather across the native batches.
+        ordered = scanner.take(range(1, 20, 3))
+        assert ordered["id"].to_pylist() == list(range(1, 20, 3))
+        assert ordered["id"].num_chunks > 1
+        assert scanner.take([1, 1, 5])["id"].to_pylist() == [1, 1, 5]
+        assert scanner.take(range(4, 0, -2))["id"].to_pylist() == [4, 2]
 
     @pytest.mark.parametrize(
         "positions",

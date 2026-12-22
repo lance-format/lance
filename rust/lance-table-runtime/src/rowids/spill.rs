@@ -243,7 +243,10 @@ pub(super) async fn read_spilled_column(
         .file_reader_options()
         .map(|o| o.as_ref().clone())
         .unwrap_or_default();
-    let cache = ctx.storage().metadata_cache.file_metadata_cache(&path);
+    let cache = ctx
+        .storage()
+        .metadata_cache
+        .data_file_metadata_cache(&object_store.store_prefix, &path);
     let io =
         Arc::new(LanceEncodingsIo::new(file.clone()).with_read_chunk_size(options.read_chunk_size));
     let file_version = data_file.file_version()?;

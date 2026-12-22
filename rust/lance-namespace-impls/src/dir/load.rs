@@ -14,9 +14,14 @@ impl DirectoryNamespace {
     /// Internal describe_table implementation that doesn't record metrics.
     /// Used by both the public describe_table (which records metrics) and
     /// internal callers like resolve_table_location (which shouldn't).
+    ///
+    /// `location_root` is the root the returned location of a directory-listed
+    /// table is built from. The table itself is always read at
+    /// [`Self::table_open_uri`].
     pub(super) async fn describe_table_impl(
         &self,
         request: DescribeTableRequest,
+        location_root: &str,
     ) -> Result<DescribeTableResponse> {
         let is_root_level = request.id.as_ref().is_some_and(|id| id.len() == 1);
         let is_child_table = request.id.as_ref().is_some_and(|id| id.len() > 1);
@@ -79,7 +84,7 @@ impl DirectoryNamespace {
             return Err(NamespaceError::TableNotFound { message: table_id }.into());
         }
 
-        let table_uri = self.table_full_uri(&table_name);
+        let table_uri = Self::table_uri_under(location_root, &table_name);
 
         // Atomically check table existence and deregistration status
         let status = self.check_table_status(&table_name).await?;
@@ -116,7 +121,12 @@ impl DirectoryNamespace {
 
         let snapshot = self
             .snapshot_reader()
-            .describe(&request, &table_name, &table_uri, is_only_declared)
+            .describe(
+                &request,
+                &table_name,
+                &self.table_open_uri(&table_name),
+                is_only_declared,
+            )
             .await?;
         let storage_options = self
             .get_storage_options_for_table(&table_uri, vend_credentials, identity)

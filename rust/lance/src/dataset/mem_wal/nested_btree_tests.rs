@@ -506,3 +506,59 @@ async fn test_nested_btree_unsupported_rebind_precedes_epoch_claim(
         .unwrap();
     writer.close().await.unwrap();
 }
+
+/// Without an index on the nested field, a filter on it reads the child array
+/// of each in-memory batch. A value under a null struct must stay hidden there,
+/// as it does once the row is in a Lance file.
+#[tokio::test]
+async fn test_filter_ignores_values_under_null_struct() {
+    let tmp = tempfile::tempdir().unwrap();
+    let uri = format!("{}/base", tmp.path().display());
+    let base = rows(&[(1, true, Some(7), 0), (2, false, Some(7), 0)]);
+    let mut dataset = write_base(&uri, base, LanceFileVersion::V2_1).await;
+    dataset
+        .initialize_mem_wal()
+        .unsharded()
+        .maintained_indexes(Vec::<String>::new())
+        .execute()
+        .await
+        .unwrap();
+    let shard = Uuid::new_v4();
+    let writer = dataset.mem_wal_writer_builder(shard).open().await.unwrap();
+    let put = rows(&[
+        (10, true, Some(7), 0),
+        (11, false, Some(7), 0),
+        (12, true, None, 0),
+        (13, true, Some(8), 0),
+    ]);
+    writer.put(vec![put]).await.unwrap();
+
+    let assert_filters = async |writer: &ShardWriter, num_sstables: usize| {
+        let snapshot = snapshot(writer).await;
+        assert_eq!(snapshot.sstables.len(), num_sstables);
+        let refs = writer.in_memory_memtable_refs().await.unwrap();
+        let scanner = || {
+            LsmScanner::new(
+                Arc::new(dataset.clone()),
+                vec![snapshot.clone()],
+                vec!["id".into()],
+            )
+            .with_mem_wal_dir_id(&writer.config().dir_id)
+            .with_in_memory_memtables(shard, refs.clone())
+        };
+        scan(scanner(), "attrs.code = 7", false, &[1, 10]).await;
+        scan(scanner(), "attrs.code != 7", false, &[13]).await;
+        scan(scanner(), "attrs.code IS NULL", false, &[2, 11, 12]).await;
+    };
+    assert_filters(&writer, 0).await;
+
+    // The rows replayed from the WAL, then the same rows in an SSTable.
+    writer.abort().await.unwrap();
+    drop(writer);
+    let writer = dataset.mem_wal_writer_builder(shard).open().await.unwrap();
+    assert_filters(&writer, 0).await;
+    writer.close().await.unwrap();
+    let writer = dataset.mem_wal_writer_builder(shard).open().await.unwrap();
+    assert_filters(&writer, 1).await;
+    writer.close().await.unwrap();
+}

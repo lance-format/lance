@@ -243,7 +243,7 @@ mod tests {
     use tokio::sync::watch;
 
     use super::*;
-    use crate::dataset::mem_wal::test_util::failing_memory_store;
+    use crate::dataset::mem_wal::test_util::{failing_memory_store, observable_store_params};
     use crate::session::Session;
 
     #[tokio::test]
@@ -273,12 +273,26 @@ mod tests {
     #[tokio::test]
     async fn native_metadata_read_drains_submitted_chunks_on_error() {
         use arrow_array::{Int32Array, RecordBatch};
+        use lance_core::utils::tempfile::TempStrDir;
         use lance_file::version::ConcreteFileVersion;
         use lance_file::versions::v2_0::Writer;
         use lance_file::writer::FileWriterOptions;
+        use lance_io::object_store::ObjectStoreRegistry;
         use std::time::Duration;
 
-        let (store, base, controls) = failing_memory_store().await;
+        // The standard scheduler keeps submitted chunks running after an
+        // error, so the read must drain them. Memory stores use the lite
+        // scheduler, which cancels them on drop, so use a local store.
+        let dir = TempStrDir::default();
+        let (params, controls) = observable_store_params();
+        let (store, base) = ObjectStore::from_uri_and_params(
+            Arc::new(ObjectStoreRegistry::default()),
+            dir.as_str(),
+            &params,
+        )
+        .await
+        .unwrap();
+        assert!(!store.prefers_lite_scheduler());
         let path = base.join("count-v2-0.lance");
         let mut writer = Writer::new_lazy(
             store.create(&path).await.unwrap(),

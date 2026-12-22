@@ -21,6 +21,10 @@ import org.lance.LanceConstants;
 import org.lance.LanceException;
 import org.lance.ReadOptions;
 import org.lance.WriteParams;
+import org.lance.index.IndexOptions;
+import org.lance.index.IndexParams;
+import org.lance.index.IndexType;
+import org.lance.index.scalar.ScalarIndexParams;
 import org.lance.schema.SqlExpressions;
 import org.lance.util.JsonFields;
 
@@ -47,7 +51,9 @@ import org.apache.arrow.vector.util.Text;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayInputStream;
@@ -67,6 +73,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -118,6 +125,11 @@ class AggregateSplitPlanTest {
         .dataStorageVersion(LanceConstants.FILE_FORMAT_VERSION_NEXT)
         .execute()
         .close();
+    append(allocator, root, cap, 1L).close();
+  }
+
+  private Dataset append(BufferAllocator allocator, VectorSchemaRoot root, int cap, long version)
+      throws Exception {
     List<FragmentMetadata> fragments =
         Fragment.write()
             .datasetUri(path.toString())
@@ -127,9 +139,8 @@ class AggregateSplitPlanTest {
             .dataStorageVersion(LanceConstants.FILE_FORMAT_VERSION_NEXT)
             .maxRowsPerFile(cap)
             .execute();
-    Dataset.commit(
-            allocator, path.toString(), new FragmentOperation.Append(fragments), Optional.of(1L))
-        .close();
+    return Dataset.commit(
+        allocator, path.toString(), new FragmentOperation.Append(fragments), Optional.of(version));
   }
 
   // Exchange every batch through IPC, with the last worker arriving first.
@@ -206,6 +217,121 @@ class AggregateSplitPlanTest {
     }
   }
 
+  // Use the same six fragments as the Rust and Python prefix scans.
+  private Dataset partiallyIndexedDataset(BufferAllocator allocator) throws Exception {
+    Schema schema =
+        new Schema(
+            List.of(
+                Field.nullable("seq", new ArrowType.Int(32, true)),
+                Field.nullable("id", ArrowType.Utf8.INSTANCE)));
+    String[] ids = {
+      "abc0", "x", null, "abc1", "x", "abc2", "abc3", null, "abc4", "abc4", "x", "y", null, "z",
+      "abc5", "abc6", "x", "abc7", null, "abc8", "abc9", "y", "abc10", null
+    };
+    try (VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator)) {
+      root.allocateNew();
+      IntVector seq = (IntVector) root.getVector("seq");
+      VarCharVector id = (VarCharVector) root.getVector("id");
+      for (int i = 0; i < ids.length; i++) {
+        seq.setSafe(i, i);
+        if (ids[i] != null) {
+          id.setSafe(i, ids[i].getBytes(StandardCharsets.UTF_8));
+        }
+      }
+      root.setRowCount(ids.length);
+      try (VectorSchemaRoot indexed = root.slice(0, 16);
+          VectorSchemaRoot tail = root.slice(16, 8)) {
+        write(allocator, indexed, 4);
+        try (Dataset dataset = Dataset.open(path.toString(), allocator)) {
+          IndexParams params =
+              IndexParams.builder()
+                  .setScalarIndexParams(ScalarIndexParams.create("btree", "{}"))
+                  .build();
+          dataset.createIndex(IndexOptions.builder(List.of("id"), IndexType.BTREE, params).build());
+          return append(allocator, tail, 4, dataset.version());
+        }
+      }
+    }
+  }
+
+  private static Stream<Arguments> indexLimits() {
+    return Stream.of(
+        Arguments.of(
+            SplitOptions.builder()
+                .maxRows(24)
+                .indexedMaxFragments(3)
+                .unindexedMaxFragments(1)
+                .build(),
+            4),
+        Arguments.of(
+            SplitOptions.builder().maxRows(24).indexedMaxFragments(3).unindexedMaxRows(2).build(),
+            2),
+        Arguments.of(
+            SplitOptions.builder().maxRows(24).indexedMaxFragments(3).unindexedMaxBytes(1).build(),
+            1));
+  }
+
+  @ParameterizedTest
+  @MethodSource("indexLimits")
+  void planSplitsByIndex(SplitOptions caps, int tailRows) throws Exception {
+    String filter = "id LIKE 'abc%'";
+    ScanOptions read = new ScanOptions.Builder().filter(filter).columns(List.of("seq")).build();
+    ScanOptions aggregate = aggregateScan("index_splits").filter(filter).build();
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = partiallyIndexedDataset(allocator)) {
+      dataset.delete("seq IN (5, 20)");
+      ReadOptions version = new ReadOptions.Builder().setVersion(dataset.version()).build();
+      List<Fragment> fragments = dataset.getFragments();
+      assertEquals(6, fragments.size());
+      List<FragmentSlice> whole = new ArrayList<>();
+      for (Fragment fragment : fragments) {
+        whole.add(new FragmentSlice(fragment.getId(), 0, 4));
+      }
+      List<List<FragmentSlice>> expected = new ArrayList<>();
+      expected.add(whole.subList(0, 3));
+      expected.add(List.of(whole.get(3)));
+      for (Fragment fragment : fragments.subList(4, 6)) {
+        for (int offset = 0; offset < 4; offset += tailRows) {
+          expected.add(List.of(new FragmentSlice(fragment.getId(), offset, tailRows)));
+        }
+      }
+      try (LanceScanner scan = dataset.newScan(read);
+          LanceScanner planner = dataset.newScan(aggregate);
+          AggregateSplitPlan plan = planner.planAggregateSplits(caps);
+          ArrowReader ordinary = planner.scanBatches()) {
+        List<List<FragmentSlice>> splits = scan.planSplits(caps);
+        assertEquals(expected, splits);
+        assertEquals(expected, plan.getSplits());
+        SplitOptions general = SplitOptions.builder().maxRows(24).build();
+        assertEquals(List.of(whole), scan.planSplits(general));
+        try (AggregateSplitPlan original = planner.planAggregateSplits(general)) {
+          assertEquals(List.of(whole), original.getSplits());
+        }
+        List<List<Object>> totals = List.of(List.of(10L, 9L, 113L, 11.3));
+        assertEquals(totals, rows(ordinary));
+
+        dataset.delete("seq = 0");
+        try (Dataset snapshot = Dataset.open(allocator, path.toString(), version);
+            LanceScanner worker = snapshot.newScan(aggregate);
+            ArrowReader result = plan.merge(exchange(allocator, worker, plan))) {
+          assertEquals(totals, rows(result));
+          List<Integer> seq = new ArrayList<>();
+          for (List<FragmentSlice> split : splits) {
+            ScanOptions task = new ScanOptions.Builder(read).fragmentSlices(split).build();
+            try (LanceScanner reader = snapshot.newScan(task);
+                ArrowReader batches = reader.scanBatches()) {
+              for (List<Object> row : rows(batches)) {
+                seq.add((Integer) row.get(0));
+              }
+            }
+          }
+          Collections.sort(seq);
+          assertEquals(List.of(0, 3, 6, 8, 9, 14, 15, 17, 19, 22), seq);
+        }
+      }
+    }
+  }
+
   @ParameterizedTest
   @ValueSource(ints = {3, 4, 8})
   void groupedAggregates(int cap) throws Exception {
@@ -262,6 +388,10 @@ class AggregateSplitPlanTest {
         ArrowReader empty =
             plan.merge(worker.executeAggregateSplit(List.of(new FragmentSlice(0, 0, 4))))) {
       assertTrue(plan.getSplits().isEmpty());
+      try (AggregateSplitPlan limited =
+          scanner.planAggregateSplits(SplitOptions.builder().unindexedMaxRows(2).build())) {
+        assertTrue(limited.getSplits().isEmpty());
+      }
       List<List<Object>> expected =
           query.equals("count") ? List.of(Arrays.asList(0L, null)) : List.of();
       assertEquals(expected, rows(result));

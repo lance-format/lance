@@ -2341,6 +2341,71 @@ pub async fn test_scan_blobs() {
     }
 }
 
+/// Fragment takes read Blob v2 columns as the descriptors a scan returns.
+#[rstest]
+#[tokio::test]
+async fn test_fragment_take_blob_v2_descriptors(
+    #[values(LanceFileVersion::V2_2, LanceFileVersion::V2_3)] version: LanceFileVersion,
+    #[values(false, true)] nested: bool,
+) {
+    // The dataset writer converts the legacy blob marker to Blob v2.
+    let blob = Field::new("blob", DataType::LargeBinary, true).with_metadata(HashMap::from([(
+        BLOB_META_KEY.to_string(),
+        "true".to_string(),
+    )]));
+    let payloads: ArrayRef = Arc::new(LargeBinaryArray::from_opt_vec(vec![
+        Some(b"first".as_slice()),
+        Some(b"deleted".as_slice()),
+        None,
+        Some(b"".as_slice()),
+        Some(b"last".as_slice()),
+    ]));
+    let (field, values) = if nested {
+        let values = StructArray::from(vec![(Arc::new(blob), payloads)]);
+        (
+            Field::new("outer", values.data_type().clone(), true),
+            Arc::new(values) as ArrayRef,
+        )
+    } else {
+        (blob, payloads)
+    };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        field,
+    ]));
+    let ids = Arc::new(Int32Array::from_iter_values(0..5));
+    let batch = RecordBatch::try_new(schema.clone(), vec![ids, values]).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(version),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset.delete("id = 1").await.unwrap();
+
+    let scanned = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(scanned.num_rows(), 4);
+    let offsets = [3, 0, 1];
+    let expected =
+        arrow_select::take::take_record_batch(&scanned, &UInt32Array::from(offsets.to_vec()))
+            .unwrap();
+
+    let fragment = dataset.get_fragments().pop().unwrap();
+    let taken = fragment.take(&offsets, dataset.schema()).await.unwrap();
+    assert_eq!(taken.columns(), expected.columns());
+
+    let session = fragment
+        .open_session(dataset.schema(), false)
+        .await
+        .unwrap();
+    let taken = session.take(&offsets).await.unwrap();
+    assert_eq!(taken.columns(), expected.columns());
+}
+
 /// Test that take_blobs_by_indices works correctly with enable_stable_row_ids=true.
 ///
 /// This is a regression test for a bug where take_blobs_by_indices would fail

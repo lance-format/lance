@@ -19,18 +19,74 @@ use crate::index::DatasetIndexExt;
 use crate::index::remap::remap_index;
 use crate::index::scalar::{IndexDetails, infer_scalar_index_details};
 use arrow_schema::DataType;
+use futures::{StreamExt, TryStreamExt};
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
 use lance_file::version::ConcreteFileVersion;
-use lance_index::is_system_index;
 use lance_index::pb::VectorIndexDetails;
 use lance_index::scalar::lance_format::LanceIndexStore;
+use lance_index::{INDEX_AUXILIARY_FILE_NAME, INDEX_FILE_NAME, is_system_index};
 use lance_io::object_store::ObjectStore;
 use lance_table::format::IndexMetadata;
 use lance_table::transaction::RewriteGroup;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use uuid::Uuid;
+
+/// Byte budget (24 MiB) for concurrently opened and remapped vector index
+/// segments in `remap_and_merge_vector_segments`.
+const COMPACTION_REMAP_BUDGET_KIB: usize = 24 * 1024;
+const COMPACTION_REMAP_MAX_CONCURRENCY: usize = 8;
+const COMPACTION_REMAP_UNKNOWN_SEGMENT_KIB: usize = 8 * 1024;
+
+fn compaction_remap_concurrency_for_limit(
+    io_parallelism: usize,
+    memory_limit: Option<u64>,
+) -> usize {
+    if lance_core::memory::constrained_cgroup_limit_bytes(memory_limit).is_some() {
+        // Match `IvfIndexBuilder::remap_with_stream_threshold`: under a
+        // constrained cgroup (< 2 GiB), remap segments sequentially so
+        // concurrent decoded partitions and remapped output buffers cannot
+        // multiply peak memory beyond the single-segment bound.
+        1
+    } else {
+        io_parallelism.clamp(1, COMPACTION_REMAP_MAX_CONCURRENCY)
+    }
+}
+
+fn estimate_remap_segment_kib(segment: &IndexMetadata) -> usize {
+    let Some(files) = segment.files.as_ref() else {
+        return COMPACTION_REMAP_UNKNOWN_SEGMENT_KIB.clamp(1, COMPACTION_REMAP_BUDGET_KIB);
+    };
+    let mut index_bytes: u64 = 0;
+    let mut aux_bytes: u64 = 0;
+    let mut other_bytes: u64 = 0;
+    for file in files {
+        if file.path == INDEX_FILE_NAME {
+            index_bytes = index_bytes.saturating_add(file.size_bytes);
+        } else if file.path == INDEX_AUXILIARY_FILE_NAME {
+            aux_bytes = aux_bytes.saturating_add(file.size_bytes);
+        } else {
+            other_bytes = other_bytes.saturating_add(file.size_bytes);
+        }
+    }
+    // Account for both IVF metadata (`index.idx`) and vector payload
+    // (`auxiliary.idx`, 2x for decoded input + remapped output working set).
+    let known_bytes = index_bytes
+        .saturating_add(aux_bytes.saturating_mul(2))
+        .saturating_add(other_bytes);
+    let mut kib = if known_bytes > 0 {
+        usize::try_from(known_bytes.div_ceil(1024)).unwrap_or(usize::MAX)
+    } else {
+        COMPACTION_REMAP_UNKNOWN_SEGMENT_KIB
+    };
+    if aux_bytes == 0 {
+        // If auxiliary payload size is absent from manifest metadata, charge a
+        // conservative fallback so unknown payload-heavy segments stay bounded.
+        kib = kib.saturating_add(COMPACTION_REMAP_UNKNOWN_SEGMENT_KIB);
+    }
+    kib.clamp(1, COMPACTION_REMAP_BUDGET_KIB)
+}
 
 use super::optimize::{IndexRemapper, IndexRemapperOptions};
 use super::versions;
@@ -187,18 +243,58 @@ impl DatasetIndexRemapper {
             return Ok(None);
         }
 
-        let mut segment_results = Vec::with_capacity(segments.len());
-        for segment in segments {
-            // See the call-site note in `remap_indices` about boxing this future.
-            let result = Box::pin(crate::index::remap::remap_index(
-                &self.dataset,
-                &segment.uuid,
-                mapping,
-                segment.fragment_bitmap.as_ref(),
-            ))
+        let cleanup_concurrency = self
+            .dataset
+            .table_state
+            .object_store
+            .io_parallelism()
+            .clamp(1, COMPACTION_REMAP_MAX_CONCURRENCY);
+        let remap_concurrency = compaction_remap_concurrency_for_limit(
+            cleanup_concurrency,
+            lance_core::memory::cgroup_memory_limit_bytes(),
+        );
+        let budget = Arc::new(Semaphore::new(COMPACTION_REMAP_BUDGET_KIB));
+        let dataset = self.dataset.clone();
+        let remap_inputs: Vec<_> = segments
+            .iter()
+            .enumerate()
+            .map(|(orig_idx, segment)| {
+                (
+                    orig_idx,
+                    segment.uuid,
+                    estimate_remap_segment_kib(segment) as u32,
+                    segment.fragment_bitmap.clone(),
+                )
+            })
+            .collect();
+        let mut indexed_results = futures::stream::iter(remap_inputs)
+            .map(|(orig_idx, uuid, permits, owned_fragments)| {
+                let budget = Arc::clone(&budget);
+                let dataset = Arc::clone(&dataset);
+                async move {
+                    let _permit = budget
+                        .acquire_many_owned(permits)
+                        .await
+                        .map_err(|_| Error::internal("remap memory budget semaphore closed"))?;
+                    // See the call-site note in `remap_indices` about boxing this future.
+                    let result = Box::pin(crate::index::remap::remap_index(
+                        &dataset,
+                        &uuid,
+                        mapping,
+                        owned_fragments.as_ref(),
+                    ))
+                    .await?;
+                    Ok::<_, Error>((orig_idx, result))
+                }
+            })
+            .buffer_unordered(remap_concurrency)
+            .try_collect::<Vec<_>>()
             .await?;
-            segment_results.push((*segment, result));
-        }
+        indexed_results.sort_unstable_by_key(|(orig_idx, _)| *orig_idx);
+        let segment_results: Vec<(&IndexMetadata, RemapResult)> = indexed_results
+            .into_iter()
+            .map(|(orig_idx, result)| (segments[orig_idx], result))
+            .collect();
 
         if segment_results
             .iter()
@@ -247,22 +343,24 @@ impl DatasetIndexRemapper {
             ))
         })?;
 
-        for remapped in &remapped_results {
-            let intermediate_dir = self.dataset.indices_dir().join(remapped.new_id.to_string());
-            if let Err(error) = self
-                .dataset
-                .table_state
-                .object_store
-                .remove_dir_all(intermediate_dir)
-                .await
-            {
-                log::warn!(
-                    "Failed to remove intermediate remapped index {}: {}",
-                    remapped.new_id,
-                    error
-                );
-            }
-        }
+        futures::stream::iter(&remapped_results)
+            .for_each_concurrent(cleanup_concurrency, |remapped| async move {
+                let intermediate_dir = self.dataset.indices_dir().join(remapped.new_id.to_string());
+                if let Err(error) = self
+                    .dataset
+                    .table_state
+                    .object_store
+                    .remove_dir_all(intermediate_dir)
+                    .await
+                {
+                    log::warn!(
+                        "Failed to remove intermediate remapped index {}: {}",
+                        remapped.new_id,
+                        error
+                    );
+                }
+            })
+            .await;
 
         let minor_version = crate::index::segment::merged_minor_version(segments.iter().copied());
         Ok(Some(
@@ -1195,5 +1293,100 @@ mod tests {
             .find(|f| f.path == lance_index::scalar::inverted::METADATA_FILE)
             .unwrap();
         assert_eq!(metadata.size_bytes, actual_size);
+    }
+
+    #[test]
+    fn test_compaction_remap_concurrency_and_payload_budget() {
+        use lance_table::format::IndexFile;
+
+        // Under constrained cgroups (< 2 GiB), segment remap must stay sequential (1)
+        // regardless of object-store io_parallelism.
+        assert_eq!(
+            compaction_remap_concurrency_for_limit(64, Some(192 * 1024 * 1024)),
+            1
+        );
+        assert_eq!(
+            compaction_remap_concurrency_for_limit(64, Some(1024 * 1024 * 1024)),
+            1
+        );
+        // Under unconstrained memory (>= 2 GiB or no cgroup cap), honor bounded parallelism.
+        assert_eq!(
+            compaction_remap_concurrency_for_limit(64, None),
+            COMPACTION_REMAP_MAX_CONCURRENCY
+        );
+        assert_eq!(
+            compaction_remap_concurrency_for_limit(64, Some(4 * 1024 * 1024 * 1024)),
+            COMPACTION_REMAP_MAX_CONCURRENCY
+        );
+        assert_eq!(compaction_remap_concurrency_for_limit(2, None), 2);
+
+        let make_seg = |files: Option<Vec<IndexFile>>| IndexMetadata {
+            uuid: Uuid::new_v4(),
+            name: "vec_idx".to_string(),
+            fields: vec![1],
+            dataset_version: 1,
+            fragment_bitmap: None,
+            index_details: None,
+            index_version: 0,
+            created_at: None,
+            base_id: None,
+            files,
+            minor_version: 0,
+            local_fragment_aliases: Default::default(),
+            covering_fields: vec![],
+            clustering_id: None,
+            metadata: Default::default(),
+        };
+
+        // Payload-heavy segment: tiny index.idx (16 KiB) + large auxiliary.idx (32 MiB)
+        // must clamp to the entire semaphore budget so remaps run exclusively.
+        let payload_heavy = make_seg(Some(vec![
+            IndexFile {
+                path: INDEX_FILE_NAME.to_string(),
+                size_bytes: 16 * 1024,
+                file_metadata_size_bytes: None,
+            },
+            IndexFile {
+                path: INDEX_AUXILIARY_FILE_NAME.to_string(),
+                size_bytes: 32 * 1024 * 1024,
+                file_metadata_size_bytes: None,
+            },
+        ]));
+        assert_eq!(
+            estimate_remap_segment_kib(&payload_heavy),
+            COMPACTION_REMAP_BUDGET_KIB
+        );
+
+        // Small segment: index.idx (786 KiB) + auxiliary.idx (55 KiB) -> 896 KiB,
+        // allowing full 8-way concurrency under the 24 MiB budget.
+        let small = make_seg(Some(vec![
+            IndexFile {
+                path: INDEX_FILE_NAME.to_string(),
+                size_bytes: 786 * 1024,
+                file_metadata_size_bytes: None,
+            },
+            IndexFile {
+                path: INDEX_AUXILIARY_FILE_NAME.to_string(),
+                size_bytes: 55 * 1024,
+                file_metadata_size_bytes: None,
+            },
+        ]));
+        assert_eq!(estimate_remap_segment_kib(&small), 786 + 2 * 55);
+
+        // Missing files or missing auxiliary.idx falls back conservatively.
+        let unknown_all = make_seg(None);
+        assert_eq!(
+            estimate_remap_segment_kib(&unknown_all),
+            COMPACTION_REMAP_UNKNOWN_SEGMENT_KIB
+        );
+        let missing_aux = make_seg(Some(vec![IndexFile {
+            path: INDEX_FILE_NAME.to_string(),
+            size_bytes: 16 * 1024,
+            file_metadata_size_bytes: None,
+        }]));
+        assert_eq!(
+            estimate_remap_segment_kib(&missing_aux),
+            16 + COMPACTION_REMAP_UNKNOWN_SEGMENT_KIB
+        );
     }
 }

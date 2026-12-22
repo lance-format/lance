@@ -339,7 +339,11 @@ impl AdmittedFtsSnapshot<'_> {
             .ok_or_else(unsupported)?;
         reserve_bytes(Some(&workspace), bytes)?;
         let (store, path) = self.dataset.resolve_data_file_location(file).await?;
-        let config = SchedulerConfig::max_bandwidth(&store);
+        // Only the standard queue admits payload reads, whatever the store prefers.
+        let config = SchedulerConfig {
+            use_lite_scheduler: Some(false),
+            ..SchedulerConfig::max_bandwidth(&store)
+        };
         let scheduler = ScanScheduler::new(store, config)
             .open_file_with_payload_read_budget(
                 &path,

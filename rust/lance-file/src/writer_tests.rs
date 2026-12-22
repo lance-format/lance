@@ -1513,6 +1513,115 @@ mod tests {
         assert_minichunk_scan_and_take(&reader, &batch).await;
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum Layer {
+        List,
+        Fsl(i32),
+    }
+
+    /// Fixed-size lists repeat the levels of an empty or null list once per item. A column
+    /// that is mostly such lists has to be split into pages, as it is without them.
+    #[rstest]
+    #[case::list_of_fsl(&[Layer::List, Layer::Fsl(2)])]
+    #[case::fsl_of_list(&[Layer::Fsl(2), Layer::List])]
+    #[case::list_of_fsl_of_list(&[Layer::List, Layer::Fsl(2), Layer::List])]
+    #[case::list_between_fsls(&[Layer::Fsl(2), Layer::List, Layer::Fsl(3)])]
+    #[tokio::test]
+    async fn test_sparse_lists_with_fixed_size_list_layers(
+        #[case] layers: &[Layer],
+        #[values(ConcreteFileVersion::V2_2, ConcreteFileVersion::V2_3)]
+        version: ConcreteFileVersion,
+    ) {
+        const NUM_ROWS: usize = 70_000;
+
+        #[derive(Clone, Copy)]
+        enum Slots {
+            Lists(usize),
+            Fixed(usize, i32),
+        }
+
+        // Size every layer from the outside in. Few lists have items, and the others
+        // alternate between null and empty.
+        let has_items = |index: usize| index.is_multiple_of(9_000);
+        let mut num_slots = NUM_ROWS;
+        let mut slots = Vec::new();
+        for layer in layers {
+            match layer {
+                Layer::List => {
+                    slots.push(Slots::Lists(num_slots));
+                    num_slots = 2 * (0..num_slots).filter(|index| has_items(*index)).count();
+                }
+                Layer::Fsl(dimension) => {
+                    slots.push(Slots::Fixed(num_slots, *dimension));
+                    num_slots *= *dimension as usize;
+                }
+            }
+        }
+
+        let wrap = |child: ArrayRef| -> ArrayRef {
+            Arc::new(StructArray::new(
+                vec![ArrowField::new("x", child.data_type().clone(), true)].into(),
+                vec![child],
+                None,
+            ))
+        };
+        let mut column = wrap(Arc::new(Int32Array::from_iter_values(0..num_slots as i32)));
+        for slot in slots.into_iter().rev() {
+            let item = Arc::new(ArrowField::new("item", column.data_type().clone(), true));
+            column = wrap(match slot {
+                Slots::Lists(len) => Arc::new(ListArray::new(
+                    item,
+                    OffsetBuffer::from_lengths(
+                        (0..len).map(|index| if has_items(index) { 2 } else { 0 }),
+                    ),
+                    column,
+                    Some(NullBuffer::from_iter(
+                        (0..len).map(|index| has_items(index) || index % 2 == 0),
+                    )),
+                )),
+                Slots::Fixed(len, dimension) => {
+                    assert_eq!(column.len(), len * dimension as usize);
+                    Arc::new(FixedSizeListArray::new(item, dimension, column, None))
+                }
+            });
+        }
+        // 2.3 only plans dense pages for these columns when mini-block is requested.
+        let mut metadata = HashMap::new();
+        if version == ConcreteFileVersion::V2_3 {
+            metadata.insert(
+                STRUCTURAL_ENCODING_META_KEY.to_string(),
+                STRUCTURAL_ENCODING_MINIBLOCK.to_string(),
+            );
+        }
+        let field = ArrowField::new("a", column.data_type().clone(), true).with_metadata(metadata);
+        let batch =
+            RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![field])), vec![column]).unwrap();
+        assert_eq!(batch.num_rows(), NUM_ROWS);
+
+        let fs = FsFixture::default();
+        let reader = write_minichunk_fixture(&fs, version, &batch, CompressionParams::new()).await;
+        let pages = &reader.metadata().column_infos[0].page_infos;
+        assert!(pages.len() > 1);
+        // Pages count every fixed-size list item as a row, and must not split a real row.
+        let page_rows_per_row = layers
+            .iter()
+            .map(|layer| match layer {
+                Layer::List => 1,
+                Layer::Fsl(dimension) => *dimension as u64,
+            })
+            .product::<u64>();
+        assert!(
+            pages
+                .iter()
+                .all(|page| page.num_rows.is_multiple_of(page_rows_per_row))
+        );
+        assert_eq!(
+            pages.iter().map(|page| page.num_rows).sum::<u64>(),
+            NUM_ROWS as u64 * page_rows_per_row
+        );
+        assert_minichunk_scan_and_take(&reader, &batch).await;
+    }
+
     #[rstest]
     #[tokio::test]
     async fn test_stable_miniblock_rejects_all_null_fixed_size_list_children(
@@ -3095,6 +3204,70 @@ mod tests {
         assert_eq!(actual.column(0), expected.column(0));
     }
 
+    /// A packed struct with many fixed-width children round-trips on every version,
+    /// including at row widths where other columns switch to full-zip pages.
+    #[rstest]
+    #[case::v2_0(ConcreteFileVersion::V2_0)]
+    #[case::v2_1(ConcreteFileVersion::V2_1)]
+    #[case::v2_2(ConcreteFileVersion::V2_2)]
+    #[case::v2_3(ConcreteFileVersion::V2_3)]
+    #[tokio::test]
+    async fn test_wide_fixed_packed_struct_round_trips(
+        #[case] version: ConcreteFileVersion,
+        // 248 bytes per row is below the full-zip threshold, 256 reaches it, and
+        // 4088 is the widest row that fits twice in a 2.1 mini-block chunk.
+        #[values(31, 32, 511)] num_children: usize,
+        #[values(false, true)] in_list: bool,
+    ) {
+        const NUM_ROWS: usize = 100;
+        let (fields, children): (Vec<_>, Vec<_>) = (0..num_children)
+            .map(|child| {
+                let values = (0..NUM_ROWS).map(|row| (row * 1000 + child) as f64);
+                (
+                    ArrowField::new(format!("c{child}"), DataType::Float64, false),
+                    Arc::new(arrow_array::Float64Array::from_iter_values(values)) as ArrayRef,
+                )
+            })
+            .unzip();
+        let packed = StructArray::new(fields.into(), children, None);
+        let packed_field = ArrowField::new("item", packed.data_type().clone(), true)
+            .with_metadata(packed_metadata());
+        let (field, column): (ArrowField, ArrayRef) = if in_list {
+            let offsets = [0, 0, 1, 40, 100];
+            let list = ListArray::new(
+                Arc::new(packed_field),
+                OffsetBuffer::new(ScalarBuffer::from(offsets.to_vec())),
+                Arc::new(packed),
+                None,
+            );
+            (
+                ArrowField::new("s", list.data_type().clone(), true),
+                Arc::new(list),
+            )
+        } else {
+            (packed_field, Arc::new(packed))
+        };
+        let schema = Arc::new(ArrowSchema::new(vec![field]));
+        let expected = RecordBatch::try_new(schema.clone(), vec![column]).unwrap();
+
+        let fs = FsFixture::default();
+        crate::testing::write_lance_file(
+            arrow_array::RecordBatchIterator::new(vec![Ok(expected.clone())], schema.clone()),
+            &fs,
+            version,
+            FileWriterOptions::default(),
+        )
+        .await;
+        let output = crate::testing::read_lance_file(
+            &fs,
+            Arc::<DecoderPlugins>::default(),
+            lance_encoding::decoder::FilterExpression::no_filter(),
+        )
+        .await;
+        let actual = arrow_select::concat::concat_batches(&schema, &output).unwrap();
+        assert_eq!(actual, expected);
+    }
+
     /// Writers only pack structs, so the packed key on a list or map leaves
     /// its children in their own columns. Readers must map columns the same
     /// way, or the full read fails and projected columns read a neighbor's data.
@@ -3196,6 +3369,94 @@ mod tests {
             .unwrap();
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].column(0), expected.column(2));
+    }
+
+    /// The slots of a null fixed-size list can hold valid structs. The writer clears
+    /// the lists and maps in those slots, which must also work when they are required.
+    #[rstest]
+    #[case::list(false, false)]
+    #[case::map(true, false)]
+    #[case::nested_fixed_size_list(false, true)]
+    #[tokio::test]
+    async fn test_required_list_under_null_fixed_size_list(
+        #[case] map: bool,
+        #[case] nested: bool,
+        #[values(ConcreteFileVersion::V2_2, ConcreteFileVersion::V2_3)]
+        version: ConcreteFileVersion,
+        #[values(false, true)] null_parent_struct: bool,
+    ) {
+        fn structs(child: ArrayRef) -> ArrayRef {
+            Arc::new(StructArray::new(
+                vec![ArrowField::new("x", child.data_type().clone(), false)].into(),
+                vec![child],
+                None,
+            ))
+        }
+        fn pairs(items: ArrayRef, validity: Option<NullBuffer>) -> ArrayRef {
+            let field = ArrowField::new("item", items.data_type().clone(), true);
+            Arc::new(FixedSizeListArray::new(Arc::new(field), 2, items, validity))
+        }
+
+        let num_rows = 3;
+        let num_lists = if nested { num_rows * 4 } else { num_rows * 2 };
+        let offsets = OffsetBuffer::from_lengths(vec![2; num_lists]);
+        let values: ArrayRef = Arc::new(Int32Array::from_iter_values(0..num_lists as i32 * 2));
+        let required: ArrayRef = if map {
+            let entries = StructArray::new(
+                vec![
+                    ArrowField::new("keys", DataType::Int32, false),
+                    ArrowField::new("values", DataType::Int32, true),
+                ]
+                .into(),
+                vec![values.clone(), values],
+                None,
+            );
+            let entries_field = ArrowField::new("entries", entries.data_type().clone(), false);
+            Arc::new(arrow_array::MapArray::new(
+                Arc::new(entries_field),
+                offsets,
+                entries,
+                None,
+                false,
+            ))
+        } else {
+            let item_field = Arc::new(ArrowField::new("item", DataType::Int32, true));
+            Arc::new(ListArray::new(item_field, offsets, values, None))
+        };
+        let mut items = structs(required);
+        if nested {
+            items = structs(pairs(items, None));
+        }
+
+        let validity = Some(NullBuffer::from(vec![true, false, true]));
+        let column: ArrayRef = if null_parent_struct {
+            let lists = pairs(items, None);
+            Arc::new(StructArray::new(
+                vec![ArrowField::new("f", lists.data_type().clone(), true)].into(),
+                vec![lists],
+                validity,
+            ))
+        } else {
+            pairs(items, validity)
+        };
+        let expected = RecordBatch::try_from_iter_with_nullable([("a", column, true)]).unwrap();
+
+        let fs = FsFixture::default();
+        crate::testing::write_lance_file(
+            arrow_array::RecordBatchIterator::new(vec![Ok(expected.clone())], expected.schema()),
+            &fs,
+            version,
+            FileWriterOptions::default(),
+        )
+        .await;
+        let output = crate::testing::read_lance_file(
+            &fs,
+            Arc::<DecoderPlugins>::default(),
+            FilterExpression::no_filter(),
+        )
+        .await;
+        let actual = arrow_select::concat::concat_batches(&expected.schema(), &output).unwrap();
+        assert_eq!(actual, expected);
     }
 
     fn struct_array(fields: ArrowFields, nulls: Option<NullBuffer>) -> StructArray {
@@ -5426,6 +5687,59 @@ mod tests {
             .unwrap();
         let actual = arrow_select::concat::concat_batches(&batch.schema(), &batches).unwrap();
         assert_eq!(actual, batch);
+    }
+
+    /// Every visible value of the required child is equal, so 2.2 stores a constant
+    /// page. The slots of a null fixed-size list hold valid items, which the page
+    /// must not turn into nulls in the required child.
+    #[rstest]
+    #[case::int32(Arc::new(Int32Array::from(vec![0; 6])))]
+    #[case::boolean(Arc::new(arrow_array::BooleanArray::from(vec![false; 6])))]
+    #[case::utf8(Arc::new(StringArray::from(vec![""; 6])))]
+    #[tokio::test]
+    async fn test_constant_required_child_under_null_fixed_size_list(
+        #[case] values: ArrayRef,
+        #[values(ConcreteFileVersion::V2_2, ConcreteFileVersion::V2_3)]
+        version: ConcreteFileVersion,
+        #[values(false, true)] null_parent_struct: bool,
+        #[values(false, true)] all_null: bool,
+    ) {
+        let validity = Some(NullBuffer::from(vec![false, !all_null, false]));
+        let items = StructArray::new(
+            vec![ArrowField::new("x", values.data_type().clone(), false)].into(),
+            vec![values],
+            None,
+        );
+        let item_field = Arc::new(ArrowField::new("item", items.data_type().clone(), true));
+        let list_validity = validity.clone().filter(|_| !null_parent_struct);
+        let lists = FixedSizeListArray::new(item_field, 2, Arc::new(items), list_validity);
+        let column: ArrayRef = if null_parent_struct {
+            Arc::new(StructArray::new(
+                vec![ArrowField::new("f", lists.data_type().clone(), true)].into(),
+                vec![Arc::new(lists)],
+                validity,
+            ))
+        } else {
+            Arc::new(lists)
+        };
+        let expected = RecordBatch::try_from_iter_with_nullable([("a", column, true)]).unwrap();
+
+        let fs = FsFixture::default();
+        crate::testing::write_lance_file(
+            arrow_array::RecordBatchIterator::new(vec![Ok(expected.clone())], expected.schema()),
+            &fs,
+            version,
+            FileWriterOptions::default(),
+        )
+        .await;
+        let output = crate::testing::read_lance_file(
+            &fs,
+            Arc::<DecoderPlugins>::default(),
+            FilterExpression::no_filter(),
+        )
+        .await;
+        let actual = arrow_select::concat::concat_batches(&expected.schema(), &output).unwrap();
+        assert_eq!(actual, expected);
     }
 
     fn pq_code_batches(

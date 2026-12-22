@@ -349,6 +349,34 @@ pub async fn take_rows(
 async fn take_expressions(
     view: &TableView<'_>,
     selection: TakeSelection<'_>,
+    projection: Arc<ProjectionPlan>,
+    options: TakeOptions,
+    io_stats: Option<Arc<dyn IoStatsRecorder>>,
+) -> Result<RecordBatch> {
+    let batch = take_stored_expressions(view, selection, projection, options, io_stats).await?;
+    Ok(convert_lance_json_to_arrow(&batch)?)
+}
+
+/// Take rows by physical address, keeping JSON columns as the JSONB that a scan
+/// plan carries. The public takes return them as Arrow JSON text instead.
+pub async fn take_stored_addresses(
+    dataset: &Dataset,
+    addresses: &[u64],
+    projection: Arc<ProjectionPlan>,
+) -> Result<RecordBatch> {
+    take_stored_expressions(
+        &dataset.table_view(),
+        TakeSelection::RowAddresses(addresses),
+        projection,
+        TakeOptions::default(),
+        None,
+    )
+    .await
+}
+
+async fn take_stored_expressions(
+    view: &TableView<'_>,
+    selection: TakeSelection<'_>,
     mut projection: Arc<ProjectionPlan>,
     options: TakeOptions,
     io_stats: Option<Arc<dyn IoStatsRecorder>>,
@@ -370,7 +398,7 @@ async fn take_expressions(
                 Arc::new(UInt64Array::from(Vec::<u64>::new())),
             )?;
         }
-        return Ok(convert_lance_json_to_arrow(&batch)?);
+        return Ok(batch);
     };
 
     if options.with_row_address
@@ -386,9 +414,7 @@ async fn take_expressions(
                 name: ROW_ADDR.to_string(),
             });
     }
-    Ok(convert_lance_json_to_arrow(
-        &projection.project_batch(batch).await?,
-    )?)
+    projection.project_batch(batch).await
 }
 
 /// Get a stream of batches based on iterator of ranges of row numbers.

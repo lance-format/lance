@@ -1353,8 +1353,7 @@ async fn merge_scalar_indices<'a>(
                 reference_index.as_ref(),
                 reuse,
                 &base_unindexed_bitmap,
-            )
-            .await?
+            )?
         } else {
             false
         }

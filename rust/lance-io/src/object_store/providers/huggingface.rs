@@ -11,6 +11,7 @@ use url::Url;
 
 use crate::object_store::dynamic_opendal::DynamicOpenDalStore;
 use crate::object_store::opendal_store::OpendalStore;
+use crate::object_store::storage_options::find_option;
 use crate::object_store::{
     DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, DEFAULT_MAX_IOP_SIZE,
     HF_DEFAULT_REVISION, HfRevisionResolution, ObjectStore, ObjectStoreParams, ObjectStoreProvider,
@@ -43,6 +44,20 @@ fn build_hf_base_options(
         options.insert("revision".to_string(), revision.to_string());
     }
     options
+}
+
+/// Use the `HF_TOKEN` or `HUGGINGFACE_TOKEN` environment variable when the
+/// options hold no token under any spelling.
+fn add_ambient_hf_token(
+    options: &mut HashMap<String, String>,
+    env_var: impl Fn(&str) -> Option<String>,
+) {
+    if find_option(options, &["hf_token", "token"]).is_some() {
+        return;
+    }
+    if let Some(token) = env_var("HF_TOKEN").or_else(|| env_var("HUGGINGFACE_TOKEN")) {
+        options.insert("hf_token".to_string(), token);
+    }
 }
 
 fn normalize_download_mode(download_mode: String) -> Result<String> {
@@ -94,10 +109,7 @@ fn normalize_hf_config(options: &HashMap<String, String>) -> Result<HashMap<Stri
         config_map.insert("root".to_string(), root);
     }
 
-    if let Some(token) = options
-        .get("hf_token")
-        .cloned()
-        .or_else(|| options.get("token").cloned())
+    if let Some(token) = find_option(options, &["hf_token", "token"]).cloned()
         && !token.is_empty()
     {
         config_map.insert("token".to_string(), token);
@@ -283,13 +295,7 @@ impl HuggingfaceStoreProvider {
 
         let mut base_options =
             build_hf_base_options(&repo_type, &repo_id, bound_revision, &storage_options);
-        if !base_options.contains_key("hf_token") && !base_options.contains_key("token") {
-            if let Ok(token) = std::env::var("HF_TOKEN") {
-                base_options.insert("hf_token".to_string(), token);
-            } else if let Ok(token) = std::env::var("HUGGINGFACE_TOKEN") {
-                base_options.insert("hf_token".to_string(), token);
-            }
-        }
+        add_ambient_hf_token(&mut base_options, |name| std::env::var(name).ok());
         #[cfg(any(test, feature = "test-util"))]
         if let Some(endpoint) = endpoint {
             base_options.insert(TEST_ENDPOINT_OPTION.to_string(), endpoint.to_string());
@@ -571,6 +577,49 @@ mod tests {
             Bytes::from_static(b"bucket")
         );
         auth.assert_all_synthetic();
+    }
+
+    /// A token scoped to a base, in any case, must win over the ambient
+    /// `HF_TOKEN`; the ambient token is used only when no token is set.
+    #[rstest]
+    #[case::upper_case("HF_TOKEN")]
+    #[case::mixed_case("Hf_Token")]
+    #[tokio::test]
+    async fn scoped_hf_token_beats_ambient_token(#[case] scoped_key: &str) {
+        let parent = StorageOptionsAccessor::with_static_options(HashMap::from([
+            ("hf_token".to_string(), "synthetic-shared-token".to_string()),
+            (
+                format!("base_1.{scoped_key}"),
+                "synthetic-scoped-token".to_string(),
+            ),
+        ]));
+        let scoped = Arc::new(parent).scoped_to_base(Some(1));
+        let storage_options = StorageOptions::new(scoped.get_storage_options().await.unwrap().0);
+        let mut options = build_hf_base_options("datasets", "acme/repo", None, &storage_options);
+        add_ambient_hf_token(&mut options, |name| {
+            (name == "HF_TOKEN").then(|| "synthetic-ambient-token".to_string())
+        });
+        let config = normalize_hf_config(&options).unwrap();
+        assert_eq!(
+            config.get("token").map(String::as_str),
+            Some("synthetic-scoped-token")
+        );
+    }
+
+    #[test]
+    fn ambient_hf_token_fills_missing_token() {
+        let mut options = HashMap::from([
+            ("repo_type".to_string(), "datasets".to_string()),
+            ("repo_id".to_string(), "acme/repo".to_string()),
+        ]);
+        add_ambient_hf_token(&mut options, |name| {
+            (name == "HUGGINGFACE_TOKEN").then(|| "synthetic-ambient-token".to_string())
+        });
+        let config = normalize_hf_config(&options).unwrap();
+        assert_eq!(
+            config.get("token").map(String::as_str),
+            Some("synthetic-ambient-token")
+        );
     }
 
     #[test]
