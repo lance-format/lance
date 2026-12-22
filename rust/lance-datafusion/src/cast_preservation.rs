@@ -9,8 +9,8 @@
 //! and `TRY_CAST(big AS INT) != 5` became `big != 5`, which matches a value that
 //! does not fit and should be NULL (or, for `CAST`, an overflow error).
 //! [`CastPreservingSimplifier`] shows such a cast to the simplifier as an
-//! opaque column, or as an opaque volatile function when the cast is volatile,
-//! and puts it back afterwards.
+//! opaque function, volatile when the cast is volatile, and puts it back
+//! afterwards.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -97,7 +97,7 @@ impl CastPreservingSimplifier {
                 // gets its own placeholder, which is volatile too.
                 if cast.is_volatile() {
                     casts.push(cast);
-                    let placeholder = VolatilePlaceholder::new(field);
+                    let placeholder = CastPlaceholder::volatile(field);
                     return Ok(Transformed::yes(Expr::ScalarFunction(
                         ScalarFunction::new_udf(
                             Arc::new(ScalarUDF::new_from_impl(placeholder)),
@@ -105,16 +105,30 @@ impl CastPreservingSimplifier {
                         ),
                     )));
                 }
-                let name = match casts.iter().position(|other| *other == cast) {
-                    Some(known) => format!("{prefix}{known}"),
-                    None => {
-                        let name = field.name().clone();
-                        fields.push(field);
-                        casts.push(cast);
-                        name
-                    }
-                };
-                Ok(Transformed::yes(Expr::Column(Column::from_name(name))))
+                // Equal casts share a placeholder: a function of a hidden column.
+                // A bare column would let the simplifier turn `c = 1 OR c = 2`
+                // into `c IN (1, 2)` and intersect it with another list on `c`
+                // by comparing items as expressions, which drops matches when an
+                // item is not a literal. Those rules leave functions alone, and
+                // the column keeps the function from being evaluated as a
+                // constant.
+                let known = casts.iter().position(|other| *other == cast);
+                let index = known.unwrap_or(casts.len());
+                let placeholder = CastPlaceholder::opaque(Field::new(
+                    format!("{prefix}{index}"),
+                    field.data_type().clone(),
+                    field.is_nullable(),
+                ));
+                if known.is_none() {
+                    fields.push(field);
+                    casts.push(cast);
+                }
+                Ok(Transformed::yes(Expr::ScalarFunction(
+                    ScalarFunction::new_udf(
+                        Arc::new(ScalarUDF::new_from_impl(placeholder)),
+                        vec![Expr::Column(Column::from_name(format!("{prefix}{index}")))],
+                    ),
+                )))
             })?
             .data;
 
@@ -133,9 +147,8 @@ impl CastPreservingSimplifier {
         Ok(expr
             .transform_up(|node| {
                 let cast = match &node {
-                    Expr::Column(column) => hidden_cast(&column.name),
-                    Expr::ScalarFunction(ScalarFunction { func, args })
-                        if args.is_empty() && func.inner().is::<VolatilePlaceholder>() =>
+                    Expr::ScalarFunction(ScalarFunction { func, .. })
+                        if func.inner().is::<CastPlaceholder>() =>
                     {
                         hidden_cast(func.name())
                     }
@@ -196,24 +209,33 @@ fn changes_values(source: &DataType, target: &DataType) -> bool {
     source_scale > target_scale || !holds_every_value(source, target)
 }
 
-/// Stands for a volatile cast while the simplifier runs. It is volatile itself,
-/// so the simplifier neither merges nor reorders evaluations of it.
+/// Stands for a cast while the simplifier runs.
 #[derive(Debug, PartialEq, Eq, Hash)]
-struct VolatilePlaceholder {
+struct CastPlaceholder {
     field: FieldRef,
     signature: Signature,
 }
 
-impl VolatilePlaceholder {
-    fn new(field: Field) -> Self {
+impl CastPlaceholder {
+    /// For a volatile cast: takes no input and is volatile itself, so the
+    /// simplifier neither merges nor reorders evaluations of it.
+    fn volatile(field: Field) -> Self {
         Self {
             field: Arc::new(field),
             signature: Signature::nullary(Volatility::Volatile),
         }
     }
+
+    /// For any other cast: takes the hidden column that stands for the cast.
+    fn opaque(field: Field) -> Self {
+        Self {
+            field: Arc::new(field),
+            signature: Signature::any(1, Volatility::Immutable),
+        }
+    }
 }
 
-impl ScalarUDFImpl for VolatilePlaceholder {
+impl ScalarUDFImpl for CastPlaceholder {
     fn name(&self) -> &str {
         self.field.name()
     }

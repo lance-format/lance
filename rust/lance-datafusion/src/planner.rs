@@ -2358,6 +2358,80 @@ mod tests {
         }
     }
 
+    /// A narrowing cast compared with a list that holds a column must not be
+    /// merged with a list built from `=` comparisons of the same cast: lists
+    /// are intersected by comparing items as expressions, so `peer` never
+    /// matched `1` even in rows where `peer = 1`.
+    #[rstest]
+    #[case::or_of_equalities(
+        "(CAST(big AS INT) IN (peer, CAST(3 AS INT)) AND (CAST(big AS INT) = CAST(1 AS INT) \
+         OR CAST(big AS INT) = CAST(2 AS INT))) IS FALSE"
+    )]
+    #[case::two_lists("CAST(big AS INT) IN (peer, 3) AND CAST(big AS INT) IN (1, 2)")]
+    #[case::try_cast(
+        "(TRY_CAST(big AS INT) IN (peer, 3) AND (TRY_CAST(big AS INT) = 1 \
+         OR TRY_CAST(big AS INT) = 2)) IS FALSE"
+    )]
+    fn test_value_changing_cast_memberships_keep_column_items(#[case] filter: &str) {
+        let batch = RecordBatch::try_from_iter_with_nullable([
+            (
+                "big",
+                Arc::new(Int64Array::from(vec![
+                    Some(1),
+                    Some(1),
+                    Some(3),
+                    Some(2),
+                    None,
+                ])) as ArrayRef,
+                true,
+            ),
+            (
+                "peer",
+                Arc::new(Int32Array::from(vec![
+                    Some(1),
+                    Some(2),
+                    Some(1),
+                    Some(2),
+                    Some(1),
+                ])) as ArrayRef,
+                true,
+            ),
+        ])
+        .unwrap();
+        let planner = Planner::new(batch.schema());
+        let expr = planner.parse_filter(filter).unwrap();
+        let evaluate = |expr: &Expr| {
+            planner
+                .create_physical_expr(expr)
+                .unwrap()
+                .evaluate(&batch)
+                .unwrap()
+                .into_array(batch.num_rows())
+                .unwrap()
+        };
+        // The unsimplified filter, only coerced so that it can be planned.
+        let schema = Arc::new(DFSchema::try_from(batch.schema().as_ref().clone()).unwrap());
+        let coerced = ExprSimplifier::new(
+            SimplifyContext::builder()
+                .with_schema(schema.clone())
+                .build(),
+        )
+        .coerce(expr.clone(), &schema)
+        .unwrap();
+        for (expr, coerced) in [
+            (expr.clone(), coerced.clone()),
+            (!expr.clone(), !coerced.clone()),
+            (expr.is_null(), coerced.is_null()),
+        ] {
+            let optimized = planner.optimize_expr(expr).unwrap();
+            assert_eq!(
+                evaluate(&optimized).as_ref(),
+                evaluate(&coerced).as_ref(),
+                "{optimized}"
+            );
+        }
+    }
+
     #[test]
     fn test_many_same_column_memberships() {
         let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
