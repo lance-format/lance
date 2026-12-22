@@ -38,7 +38,7 @@ async fn test_nullable_fragment_sampling_memory_stays_bounded() {
     let batches = (0..num_fragments)
         .map(|fragment| {
             let len = rows_per_fragment * dim as usize;
-            // Distinct values keep the encoded fragments full size, so the
+            // High-entropy values keep the encoded fragments full size, so the
             // full-scan lower bound below holds; cheaper than seeded random floats.
             let values = Float32Array::from_iter_values(
                 (fragment * len..(fragment + 1) * len)
