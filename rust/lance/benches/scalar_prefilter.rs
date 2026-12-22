@@ -16,7 +16,7 @@ use lance::{
     index::DatasetIndexExt,
     io::exec::{PreFilterSource, fts::MatchQueryExec},
 };
-use lance_core::{ROW_ADDR, ROW_ID, deepsize::DeepSizeOf};
+use lance_core::{ROW_ID, deepsize::DeepSizeOf};
 use lance_index::{
     IndexType,
     scalar::{FullTextSearchQuery, ScalarIndexParams},
@@ -126,11 +126,9 @@ async fn execute_scalar_prefilter(
             mask = result.upper;
             mask_batches += 1;
         } else {
-            // An FTS prefilter scan identifies rows by address, which is the
-            // row id on this fixture: it has no stable row ids.
-            let rows = batch[ROW_ADDR].as_primitive::<UInt64Type>();
-            materialized_rows += rows.len() - rows.null_count();
-            selection.extend(rows.iter().flatten());
+            let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>();
+            materialized_rows += row_ids.len() - row_ids.null_count();
+            selection.extend(row_ids.iter().flatten());
         }
     }
     if is_mask {
