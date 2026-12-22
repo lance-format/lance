@@ -271,7 +271,7 @@ impl<'a> TransactionRebase<'a> {
         {
             return None;
         }
-        new_coverage(&self.transaction, &self.coverage_repair.ngram_segments)
+        new_coverage(&self.transaction, &self.coverage_repair.widened_segments)
             .iter()
             .flat_map(|coverage| coverage.fragments.iter().copied())
             .filter(|fragment| {
@@ -1597,7 +1597,7 @@ impl<'a> TransactionRebase<'a> {
             moved_to: &moved_to,
         };
         let withdrawals: Vec<(uuid::Uuid, Vec<u64>)> =
-            new_coverage(&self.transaction, &self.coverage_repair.ngram_segments)
+            new_coverage(&self.transaction, &self.coverage_repair.widened_segments)
                 .into_iter()
                 .map(|coverage| (coverage.segment, stale_coverage(&since, &coverage)))
                 .filter(|(_, stale)| !stale.is_empty())
@@ -1637,17 +1637,17 @@ pub(super) fn is_ngram(details: Option<&Arc<prost_types::Any>>) -> bool {
 /// Whether `transaction` adds or widens index coverage over committed
 /// fragments, so its coverage may need repair against what committed since.
 pub fn adds_index_coverage(transaction: &Transaction) -> bool {
-    new_coverage(transaction, &HashSet::new())
+    new_coverage(transaction, &HashMap::new())
         .iter()
         .any(|coverage| !coverage.fragments.is_empty())
 }
 
 /// Every index segment `transaction` adds or widens over committed fragments,
-/// where `ngram_segments` are the widened segments that are NGram segments.
-/// System indices cover no rows a commit could rewrite.
+/// where `widened_segments` are the segments it widens as the latest manifest
+/// records them. System indices cover no rows a commit could rewrite.
 fn new_coverage(
     transaction: &Transaction,
-    ngram_segments: &HashSet<uuid::Uuid>,
+    widened_segments: &HashMap<uuid::Uuid, WidenedSegment>,
 ) -> Vec<NewCoverage> {
     let committed_fields = |fields: &[ActionFieldRef], covering: &[ActionFieldRef]| {
         fields
@@ -1697,12 +1697,16 @@ fn new_coverage(
                 }
                 Action::AdjustIndexCoverage(adjust) => {
                     let parts = adjust.parts();
+                    let widened = widened_segments
+                        .get(&parts.uuid)
+                        .copied()
+                        .unwrap_or(WidenedSegment::UNKNOWN);
                     Some(NewCoverage {
                         segment: parts.uuid,
                         fields: committed_fields(&parts.fields, &parts.covering_fields),
                         fragments: committed_fragments(&parts.add_fragments),
-                        built_at: transaction.read_version,
-                        cannot_follow_moves: ngram_segments.contains(&parts.uuid),
+                        built_at: widened.built_at,
+                        cannot_follow_moves: widened.cannot_follow_moves,
                     })
                 }
                 _ => None,

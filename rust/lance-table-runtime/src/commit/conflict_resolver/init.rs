@@ -377,13 +377,16 @@ impl<'a> TransactionRebase<'a> {
                     _ => None,
                 })
                 .collect();
-            self.coverage_repair.ngram_segments = indices
+            self.coverage_repair.widened_segments = indices
                 .iter()
-                .filter(|index| {
-                    adjusted.contains(&index.uuid)
-                        && super::check::is_ngram(index.index_details.as_ref())
+                .filter(|index| adjusted.contains(&index.uuid))
+                .map(|index| {
+                    let segment = super::WidenedSegment {
+                        built_at: index.dataset_version,
+                        cannot_follow_moves: super::check::is_ngram(index.index_details.as_ref()),
+                    };
+                    (index.uuid, segment)
                 })
-                .map(|index| index.uuid)
                 .collect();
         }
         let Some(entry) = indices

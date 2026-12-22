@@ -128,15 +128,35 @@ pub struct TransactionRebase<'a> {
     coverage_repair: CoverageRepair,
 }
 
+/// A segment an `AdjustIndexCoverage` widens, as the latest manifest records it.
+#[derive(Debug, Clone, Copy)]
+struct WidenedSegment {
+    /// The segment's own `dataset_version`. Widening doesn't rebuild it, so
+    /// overlays on the added fragments newer than this are masked by reads,
+    /// not seen by the segment.
+    built_at: u64,
+    /// Whether it is an NGram segment, which cannot follow moved rows.
+    cannot_follow_moves: bool,
+}
+
+impl WidenedSegment {
+    /// For a segment missing from the latest manifest: assume it has seen
+    /// nothing and cannot follow moves, which only withdraws coverage.
+    const UNKNOWN: Self = Self {
+        built_at: 0,
+        cannot_follow_moves: true,
+    };
+}
+
 /// What [`TransactionRebase::repair_index_coverage`] needs, gathered before
 /// the check.
 #[derive(Debug, Default)]
 struct CoverageRepair {
-    /// The segments the action set widens that are NGram segments in the
-    /// latest manifest, which cannot follow moved rows. An
-    /// `AdjustIndexCoverage` carries no index details of its own, so they are
-    /// looked up by [`TransactionRebase::load_current_lineage`].
-    ngram_segments: HashSet<uuid::Uuid>,
+    /// The segments the action set widens, as the latest manifest records
+    /// them. An `AdjustIndexCoverage` carries neither the segment's
+    /// `dataset_version` nor its index details, so they are looked up by
+    /// [`TransactionRebase::load_current_lineage`].
+    widened_segments: HashMap<uuid::Uuid, WidenedSegment>,
     /// What committed in the window. Recorded only for a transaction that
     /// adds index coverage over committed fragments, and for a legacy
     /// `CreateIndex` only once an action set committed underneath it, since

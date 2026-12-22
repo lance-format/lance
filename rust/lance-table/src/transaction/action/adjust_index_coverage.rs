@@ -217,8 +217,9 @@ impl AdjustIndexCoverage {
     /// for a new segment: a fragment whose keyed or carried columns were
     /// rewritten since is withdrawn from the widening, and one a compaction
     /// moved stays covered, its rows reached through the fragment reuse
-    /// history. Overlays need nothing, since a read masks an overlay newer
-    /// than the segment's `dataset_version`.
+    /// history. A read masks an overlay newer than the segment's own
+    /// `dataset_version`, which widening leaves unchanged, but a compaction
+    /// that folds such an overlay into the base data withdraws the fragment.
     ///
     /// Removals claim nothing: coverage the index gives up cannot collide with
     /// coverage another writer takes on.
