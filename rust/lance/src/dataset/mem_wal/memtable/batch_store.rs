@@ -41,15 +41,20 @@
 //! ```
 
 use std::cell::UnsafeCell;
-use std::collections::HashSet;
 use std::mem::MaybeUninit;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use arrow::array::ArrayData;
-use arrow_array::RecordBatch;
-use arrow_buffer::Buffer;
+use arrow_array::types::{ByteArrayType, ByteViewType};
+use arrow_array::{
+    Array, ArrowPrimitiveType, BinaryArray, BinaryViewArray, BooleanArray, FixedSizeListArray,
+    GenericByteArray, GenericByteViewArray, LargeBinaryArray, LargeStringArray, PrimitiveArray,
+    RecordBatch, StringArray, StringViewArray, downcast_primitive_array,
+};
+use arrow_buffer::{ArrowNativeType, Buffer, NullBuffer};
 use arrow_schema::DataType;
+use rustc_hash::FxHashSet;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::dataset::blob::BlobPreprocessor;
@@ -132,8 +137,17 @@ pub struct StoredBatch {
 impl StoredBatch {
     /// Create a new StoredBatch.
     pub fn new(data: RecordBatch, row_offset: u64, batch_position: usize) -> Self {
-        let num_rows = data.num_rows();
         let estimated_size = Self::estimate_batch_size(&data);
+        Self::new_with_estimated_size(data, row_offset, batch_position, estimated_size)
+    }
+
+    fn new_with_estimated_size(
+        data: RecordBatch,
+        row_offset: u64,
+        batch_position: usize,
+        estimated_size: usize,
+    ) -> Self {
+        let num_rows = data.num_rows();
         Self {
             data,
             num_rows,
@@ -150,12 +164,194 @@ impl StoredBatch {
     /// is a zero-copy slice of a larger parent contributes only its own window
     /// rather than the whole shared buffer.
     pub(crate) fn estimate_batch_size(batch: &RecordBatch) -> usize {
-        batch
-            .columns()
-            .iter()
-            .map(|col| Self::estimate_array_size(&col.to_data()))
-            .sum::<usize>()
-            + std::mem::size_of::<RecordBatch>()
+        Self::account_batch(batch, None)
+    }
+
+    /// Estimate the batch size and, when `tracker` is given, charge every
+    /// distinct allocation it retains, in one pass over the columns.
+    ///
+    /// Common flat columns are accounted directly from their concrete Arrow
+    /// arrays, avoiding the `ArrayData` materialization (`Vec<Buffer>` and
+    /// nested `Vec<ArrayData>` allocations) that `to_data()` performs. Layouts
+    /// not covered by [`Self::fast_array_size`] fall back to a single
+    /// `to_data()` shared by both estimates.
+    fn account_batch(batch: &RecordBatch, mut tracker: Option<&mut RetainedTracker<'_>>) -> usize {
+        let mut estimated_size = std::mem::size_of::<RecordBatch>();
+        for column in batch.columns() {
+            if let Some(size) = Self::fast_array_size(column.as_ref()) {
+                estimated_size += size;
+                if let Some(tracker) = tracker.as_deref_mut() {
+                    Self::fast_visit_buffers(column.as_ref(), tracker);
+                }
+            } else {
+                let data = column.to_data();
+                estimated_size += Self::estimate_array_size(&data);
+                if let Some(tracker) = tracker.as_deref_mut() {
+                    BatchStore::walk_buffers(&data, &mut |buffer| {
+                        Self::charge_buffer(buffer, tracker);
+                    });
+                }
+            }
+        }
+        estimated_size
+    }
+
+    /// Byte size of the validity bitmap, matching `ArrayDataBuilder` which
+    /// drops all-valid null buffers before `get_slice_memory_size` sees them.
+    fn null_bytes(nulls: Option<&NullBuffer>, len: usize) -> usize {
+        if nulls.is_some_and(|nulls| nulls.null_count() != 0) {
+            len.div_ceil(8)
+        } else {
+            0
+        }
+    }
+
+    fn charge_buffer(buffer: &Buffer, tracker: &mut RetainedTracker<'_>) {
+        if tracker.seen.insert(buffer.data_ptr().as_ptr() as usize) {
+            // `capacity` reads 0 for a foreign allocation whose size
+            // arrow was not told; the window is the only figure left.
+            tracker.added += buffer.capacity().max(buffer.len());
+        }
+    }
+
+    fn visit_nulls(nulls: Option<&NullBuffer>, tracker: &mut RetainedTracker<'_>) {
+        if let Some(nulls) = nulls.filter(|nulls| nulls.null_count() != 0) {
+            Self::charge_buffer(nulls.buffer(), tracker);
+        }
+    }
+
+    fn primitive_size<T: ArrowPrimitiveType>(array: &PrimitiveArray<T>) -> usize {
+        let len = array.len();
+        len * std::mem::size_of::<T::Native>() + Self::null_bytes(array.nulls(), len)
+    }
+
+    fn byte_array_size<T: ByteArrayType>(array: &GenericByteArray<T>) -> usize {
+        let len = array.len();
+        let offsets = array.value_offsets();
+        let value_bytes = (offsets[len] - offsets[0]).as_usize();
+        (len + 1) * std::mem::size_of::<T::Offset>()
+            + value_bytes
+            + Self::null_bytes(array.nulls(), len)
+    }
+
+    fn byte_view_size<T: ByteViewType + ?Sized>(array: &GenericByteViewArray<T>) -> usize {
+        let len = array.len();
+        len * 16
+            + array
+                .data_buffers()
+                .iter()
+                .map(|buffer| buffer.capacity())
+                .sum::<usize>()
+            + Self::null_bytes(array.nulls(), len)
+    }
+
+    /// Slice-aware size of an array without materializing `ArrayData`, or
+    /// `None` for layouts that must go through the `to_data()` fallback.
+    ///
+    /// Every formula mirrors `ArrayData::get_slice_memory_size` plus
+    /// [`Self::view_data_buffers_size`] on the `ArrayData` that `to_data()`
+    /// would build; keep them in sync if Arrow's layout accounting changes.
+    fn fast_array_size(array: &dyn Array) -> Option<usize> {
+        let len = array.len();
+        if let Some(array) = array.as_any().downcast_ref::<BooleanArray>() {
+            return Some(len.div_ceil(8) + Self::null_bytes(array.nulls(), len));
+        }
+        if let Some(array) = array.as_any().downcast_ref::<StringArray>() {
+            return Some(Self::byte_array_size(array));
+        }
+        if let Some(array) = array.as_any().downcast_ref::<LargeStringArray>() {
+            return Some(Self::byte_array_size(array));
+        }
+        if let Some(array) = array.as_any().downcast_ref::<BinaryArray>() {
+            return Some(Self::byte_array_size(array));
+        }
+        if let Some(array) = array.as_any().downcast_ref::<LargeBinaryArray>() {
+            return Some(Self::byte_array_size(array));
+        }
+        if let Some(array) = array.as_any().downcast_ref::<StringViewArray>() {
+            return Some(Self::byte_view_size(array));
+        }
+        if let Some(array) = array.as_any().downcast_ref::<BinaryViewArray>() {
+            return Some(Self::byte_view_size(array));
+        }
+        if let Some(array) = array.as_any().downcast_ref::<FixedSizeListArray>() {
+            let child = Self::fast_array_size(array.values().as_ref())?;
+            return Some(child + Self::null_bytes(array.nulls(), len));
+        }
+        downcast_primitive_array!(
+            array => {
+                Some(Self::primitive_size(array))
+            }
+            _ => None
+        )
+    }
+
+    /// Visit the same buffers `walk_buffers(&array.to_data())` would visit.
+    ///
+    /// Call only when [`Self::fast_array_size`] returned `Some` for `array`:
+    /// falling back afterwards would charge a partially walked column twice.
+    fn fast_visit_buffers(array: &dyn Array, tracker: &mut RetainedTracker<'_>) {
+        if let Some(array) = array.as_any().downcast_ref::<BooleanArray>() {
+            Self::charge_buffer(array.values().inner(), tracker);
+            Self::visit_nulls(array.nulls(), tracker);
+            return;
+        }
+        if let Some(array) = array.as_any().downcast_ref::<StringArray>() {
+            Self::visit_byte_array(array, tracker);
+            return;
+        }
+        if let Some(array) = array.as_any().downcast_ref::<LargeStringArray>() {
+            Self::visit_byte_array(array, tracker);
+            return;
+        }
+        if let Some(array) = array.as_any().downcast_ref::<BinaryArray>() {
+            Self::visit_byte_array(array, tracker);
+            return;
+        }
+        if let Some(array) = array.as_any().downcast_ref::<LargeBinaryArray>() {
+            Self::visit_byte_array(array, tracker);
+            return;
+        }
+        if let Some(array) = array.as_any().downcast_ref::<StringViewArray>() {
+            Self::visit_byte_view(array, tracker);
+            return;
+        }
+        if let Some(array) = array.as_any().downcast_ref::<BinaryViewArray>() {
+            Self::visit_byte_view(array, tracker);
+            return;
+        }
+        if let Some(array) = array.as_any().downcast_ref::<FixedSizeListArray>() {
+            Self::visit_nulls(array.nulls(), tracker);
+            Self::fast_visit_buffers(array.values().as_ref(), tracker);
+            return;
+        }
+        downcast_primitive_array!(
+            array => {
+                Self::charge_buffer(array.values().inner(), tracker);
+                Self::visit_nulls(array.nulls(), tracker);
+            }
+            _ => {}
+        );
+    }
+
+    fn visit_byte_array<T: ByteArrayType>(
+        array: &GenericByteArray<T>,
+        tracker: &mut RetainedTracker<'_>,
+    ) {
+        Self::charge_buffer(array.offsets().inner().inner(), tracker);
+        Self::charge_buffer(array.values(), tracker);
+        Self::visit_nulls(array.nulls(), tracker);
+    }
+
+    fn visit_byte_view<T: ByteViewType + ?Sized>(
+        array: &GenericByteViewArray<T>,
+        tracker: &mut RetainedTracker<'_>,
+    ) {
+        Self::charge_buffer(array.views().inner(), tracker);
+        for buffer in array.data_buffers() {
+            Self::charge_buffer(buffer, tracker);
+        }
+        Self::visit_nulls(array.nulls(), tracker);
     }
 
     /// Slice-aware buffer size of a single array.
@@ -250,6 +446,26 @@ struct BatchSlot {
     end_of_write: bool,
 }
 
+/// Running totals for [`StoredBatch::account_batch`]'s retained-buffer pass.
+///
+/// The unit is the allocation, not the window a batch reads through it: a
+/// one-row zero-copy slice pins its whole parent buffer, so measuring the
+/// window would let an unbounded footprint in under a small number.
+///
+/// Charged once per *distinct buffer view*, not strictly once per allocation.
+/// `Buffer::data_ptr` returns the allocation base, so ordinary slices of one
+/// parent dedupe; a buffer that came back re-sliced into a new allocation
+/// (`concat`, `take`, or a foreign buffer view) presents a different
+/// `data_ptr` and is charged again in full. That over-counts, which is the
+/// safe direction for a ceiling.
+///
+/// The `seen` set is never pruned: it grows with every batch the store accepts,
+/// bounded only by the store being dropped at flush.
+struct RetainedTracker<'a> {
+    seen: &'a mut FxHashSet<usize>,
+    added: usize,
+}
+
 pub struct BatchStore {
     /// Pre-allocated storage slots.
     /// Each slot is either uninitialized or contains a valid `BatchSlot`.
@@ -281,7 +497,7 @@ pub struct BatchStore {
     /// Only `append`/`append_batches` touch it, already serialized by the
     /// writer guard; the `Mutex` is what makes that sound for a `Sync` type,
     /// not a second layer of exclusion.
-    retained_buffers: Mutex<HashSet<usize>>,
+    retained_buffers: Mutex<FxHashSet<usize>>,
 
     /// Writer-global coordinate of this store's batch 0.
     ///
@@ -371,7 +587,7 @@ impl BatchStore {
             total_rows: AtomicUsize::new(0),
             estimated_bytes: AtomicUsize::new(0),
             retained_bytes: AtomicUsize::new(0),
-            retained_buffers: Mutex::new(HashSet::new()),
+            retained_buffers: Mutex::new(FxHashSet::default()),
             global_offset,
             target,
             generation,
@@ -439,10 +655,15 @@ impl BatchStore {
         // Row offset is the total rows BEFORE this batch
         let row_offset = self.total_rows.load(Ordering::Relaxed) as u64;
 
-        let retained = self.charge_retained(&batch);
-        let stored = StoredBatch::new(batch, row_offset, idx);
+        let mut seen = self.retained_buffers.lock().unwrap();
+        let mut tracker = RetainedTracker {
+            seen: &mut seen,
+            added: 0,
+        };
+        let estimated_size = StoredBatch::account_batch(&batch, Some(&mut tracker));
+        let retained = tracker.added;
+        let stored = StoredBatch::new_with_estimated_size(batch, row_offset, idx, estimated_size);
         let num_rows = stored.num_rows;
-        let estimated_size = stored.estimated_size;
 
         // SAFETY:
         // 1. idx < capacity, so slot exists
@@ -504,17 +725,21 @@ impl BatchStore {
         let mut results = Vec::with_capacity(count);
         let mut total_rows_added = 0usize;
         let mut total_bytes_added = 0usize;
-        let mut total_retained_added = 0usize;
         let mut row_offset = self.total_rows.load(Ordering::Relaxed) as u64;
+        let mut seen = self.retained_buffers.lock().unwrap();
+        let mut tracker = RetainedTracker {
+            seen: &mut seen,
+            added: 0,
+        };
 
         // Write all batches to slots (not yet visible to readers)
         for (i, batch) in batches.into_iter().enumerate() {
             let idx = start_idx + i;
             let end_of_write = i + 1 == count;
-            total_retained_added += self.charge_retained(&batch);
-            let stored = StoredBatch::new(batch, row_offset, idx);
+            let estimated_size = StoredBatch::account_batch(&batch, Some(&mut tracker));
+            let stored =
+                StoredBatch::new_with_estimated_size(batch, row_offset, idx, estimated_size);
             let num_rows = stored.num_rows;
-            let estimated_size = stored.estimated_size;
 
             // SAFETY:
             // 1. idx < capacity (checked above)
@@ -536,6 +761,7 @@ impl BatchStore {
             total_rows_added += num_rows;
             total_bytes_added += estimated_size;
         }
+        let total_retained_added = tracker.added;
 
         // Update counters (Relaxed - just tracking, not synchronization)
         self.total_rows
@@ -552,42 +778,6 @@ impl BatchStore {
             .store(start_idx + count, Ordering::Release);
 
         Ok(results)
-    }
-
-    /// Charge the allocations `batch` retains that this store has not counted
-    /// yet, and return how much that added.
-    ///
-    /// The unit is the allocation, not the window a batch reads through it: a
-    /// one-row zero-copy slice pins its whole parent buffer, so measuring the
-    /// window would let an unbounded footprint in under a small number.
-    ///
-    /// Charged once per *distinct buffer view*, not strictly once per
-    /// allocation. `ArrayData::slice` advances the offset and leaves the buffer
-    /// pointer alone, so ordinary slices of one parent do dedupe; a buffer that
-    /// came back re-sliced from a kernel (`Buffer::slice_with_length`, concat or
-    /// take output) presents a different `data_ptr` for the same allocation and
-    /// is charged again in full. That over-counts, which is the safe direction
-    /// for a ceiling.
-    ///
-    /// `retained_buffers` is never pruned: it grows with every batch this store
-    /// accepts, bounded only by the store being dropped at flush. The walk plus
-    /// `to_data`, the mutex and a hash insert run per column per append — fine
-    /// at current batch rates, and the thing to look at first if that changes.
-    ///
-    /// Call under the writer guard, before the batch is moved into its slot.
-    fn charge_retained(&self, batch: &RecordBatch) -> usize {
-        let mut seen = self.retained_buffers.lock().unwrap();
-        let mut added = 0;
-        for column in batch.columns() {
-            Self::walk_buffers(&column.to_data(), &mut |buffer| {
-                if seen.insert(buffer.data_ptr().as_ptr() as usize) {
-                    // `capacity` reads 0 for a foreign allocation whose size
-                    // arrow was not told; the window is the only figure left.
-                    added += buffer.capacity().max(buffer.len());
-                }
-            });
-        }
-        added
     }
 
     /// Every buffer reachable from `data`, validity and nested children
@@ -1083,7 +1273,11 @@ impl ExactSizeIterator for BatchStoreIterReversed<'_> {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::Int32Array;
+    use arrow_array::{
+        ArrayRef, Decimal128Array, DictionaryArray, Float16Array, Float32Array, Float64Array,
+        Int32Array, Int64Array, ListArray, StructArray, TimestampNanosecondArray,
+    };
+    use arrow_buffer::{BooleanBuffer, OffsetBuffer, ScalarBuffer};
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use std::sync::{Arc, Barrier};
 
@@ -1775,5 +1969,492 @@ mod tests {
         for r in readers {
             r.join().unwrap();
         }
+    }
+
+    // =========================================================================
+    // Task 8: merged accounting equivalence tests
+    // =========================================================================
+
+    fn reference_estimate_batch(batch: &RecordBatch) -> usize {
+        batch
+            .columns()
+            .iter()
+            .map(|col| StoredBatch::estimate_array_size(&col.to_data()))
+            .sum::<usize>()
+            + std::mem::size_of::<RecordBatch>()
+    }
+
+    fn reference_retained_bytes(batches: &[RecordBatch]) -> usize {
+        fn charge(buffer: &Buffer, seen: &mut std::collections::HashSet<usize>, total: &mut usize) {
+            if seen.insert(buffer.data_ptr().as_ptr() as usize) {
+                *total += buffer.capacity().max(buffer.len());
+            }
+        }
+        fn walk(data: &ArrayData, seen: &mut std::collections::HashSet<usize>, total: &mut usize) {
+            for buffer in data.buffers() {
+                charge(buffer, seen, total);
+            }
+            if let Some(nulls) = data.nulls() {
+                charge(nulls.buffer(), seen, total);
+            }
+            for child in data.child_data() {
+                walk(child, seen, total);
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut total = 0;
+        for batch in batches {
+            for column in batch.columns() {
+                walk(&column.to_data(), &mut seen, &mut total);
+            }
+        }
+        total
+    }
+
+    fn named_column(name: &str, array: ArrayRef) -> (Field, ArrayRef) {
+        let field = Field::new(name, array.data_type().clone(), true);
+        (field, array)
+    }
+
+    fn mixed_type_batch(rows: usize) -> RecordBatch {
+        let f16_values: Vec<half::f16> = (0..rows).map(|i| half::f16::from_f32(i as f32)).collect();
+        let timestamp = TimestampNanosecondArray::from(
+            (0..rows)
+                .map(|i| Some(i as i64 * 1_000))
+                .collect::<Vec<_>>(),
+        )
+        .with_timezone("UTC");
+        let decimal = Decimal128Array::from(
+            (0..rows)
+                .map(|i| Some((i as i128 + 1) * 1_000))
+                .collect::<Vec<_>>(),
+        )
+        .with_precision_and_scale(38, 10)
+        .unwrap();
+        let utf8_values: Vec<String> = (0..rows).map(|i| format!("utf8-{i}")).collect();
+        let utf8 = StringArray::from(
+            utf8_values
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (i % 3 != 1).then_some(s.as_str()))
+                .collect::<Vec<_>>(),
+        );
+        let large_utf8 = LargeStringArray::from(
+            utf8_values
+                .iter()
+                .map(|s| Some(s.as_str()))
+                .collect::<Vec<_>>(),
+        );
+        let binary_values: Vec<Vec<u8>> = (0..rows)
+            .map(|i| vec![b'a' + (i % 26) as u8; i % 5 + 1])
+            .collect();
+        let binary = BinaryArray::from(
+            binary_values
+                .iter()
+                .map(|b| Some(b.as_slice()))
+                .collect::<Vec<_>>(),
+        );
+        let large_binary = LargeBinaryArray::from(
+            binary_values
+                .iter()
+                .map(|b| Some(b.as_slice()))
+                .collect::<Vec<_>>(),
+        );
+        let view_values: Vec<String> = (0..rows)
+            .map(|i| {
+                if i % 2 == 0 {
+                    format!("s{i}")
+                } else {
+                    format!("long-inline-bypass-{i:04}-{}", "x".repeat(40))
+                }
+            })
+            .collect();
+        let utf8_view = StringViewArray::from(
+            view_values
+                .iter()
+                .map(|s| Some(s.as_str()))
+                .collect::<Vec<_>>(),
+        );
+        let view_bin_values: Vec<Vec<u8>> = (0..rows)
+            .map(|i| {
+                if i % 2 == 0 {
+                    vec![b'z'; 4]
+                } else {
+                    vec![b'z'; 64]
+                }
+            })
+            .collect();
+        let binary_view = BinaryViewArray::from(
+            view_bin_values
+                .iter()
+                .map(|b| Some(b.as_slice()))
+                .collect::<Vec<_>>(),
+        );
+        let bool_values: Vec<Option<bool>> = (0..rows)
+            .map(|i| if i % 4 == 1 { None } else { Some(i % 2 == 0) })
+            .collect();
+        let fsl_values = Float32Array::from((0..rows * 32).map(|i| i as f32).collect::<Vec<_>>());
+        let fsl_nulls = if rows == 0 {
+            None
+        } else {
+            Some(NullBuffer::new(BooleanBuffer::from(
+                (0..rows).map(|i| i % 4 != 1).collect::<Vec<_>>(),
+            )))
+        };
+        let fsl = FixedSizeListArray::new(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            32,
+            Arc::new(fsl_values),
+            fsl_nulls,
+        );
+
+        // FixedSizeList whose child is a Struct: exercises the whole-column
+        // `to_data()` fallback triggered from inside a FixedSizeList.
+        let child_rows = rows * 4;
+        let struct_child_fields: arrow_schema::Fields = vec![
+            Arc::new(Field::new("a", DataType::Int32, true)),
+            Arc::new(Field::new("b", DataType::Utf8, true)),
+        ]
+        .into();
+        let struct_child_utf8: Vec<String> = (0..child_rows).map(|i| format!("v{i}")).collect();
+        let struct_child = StructArray::new(
+            struct_child_fields.clone(),
+            vec![
+                Arc::new(Int32Array::from(
+                    (0..child_rows).map(|i| i as i32).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(
+                    struct_child_utf8
+                        .iter()
+                        .map(|s| Some(s.as_str()))
+                        .collect::<Vec<_>>(),
+                )),
+            ],
+            None,
+        );
+        let fsl_struct = FixedSizeListArray::new(
+            Arc::new(Field::new(
+                "item",
+                DataType::Struct(struct_child_fields),
+                true,
+            )),
+            4,
+            Arc::new(struct_child),
+            None,
+        );
+
+        let list_offsets: Vec<i32> = (0..=rows).map(|i| (i * 2) as i32).collect();
+        let list = ListArray::new(
+            Arc::new(Field::new("item", DataType::Int32, true)),
+            OffsetBuffer::new(ScalarBuffer::from(list_offsets)),
+            Arc::new(Int32Array::from(
+                (0..rows * 2).map(|i| i as i32).collect::<Vec<_>>(),
+            )),
+            None,
+        );
+
+        let struct_fields: arrow_schema::Fields = vec![
+            Arc::new(Field::new("x", DataType::Int32, true)),
+            Arc::new(Field::new("s", DataType::Utf8View, true)),
+        ]
+        .into();
+        let struct_utf8: Vec<String> = (0..rows)
+            .map(|i| format!("struct-view-value-{i:04}-{}", "q".repeat(24)))
+            .collect();
+        let struct_array = StructArray::new(
+            struct_fields,
+            vec![
+                Arc::new(Int32Array::from(
+                    (0..rows).map(|i| i as i32).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringViewArray::from(
+                    struct_utf8
+                        .iter()
+                        .map(|s| Some(s.as_str()))
+                        .collect::<Vec<_>>(),
+                )),
+            ],
+            None,
+        );
+
+        let dictionary = DictionaryArray::<arrow_array::types::Int32Type>::try_new(
+            Int32Array::from((0..rows).map(|i| (i % 3) as i32).collect::<Vec<_>>()),
+            Arc::new(StringArray::from(vec!["alpha", "beta", "gamma"])),
+        )
+        .unwrap();
+
+        let columns = vec![
+            named_column(
+                "i32",
+                Arc::new(Int32Array::from(
+                    (0..rows).map(|i| i as i32).collect::<Vec<_>>(),
+                )),
+            ),
+            named_column(
+                "i64",
+                Arc::new(Int64Array::from(
+                    (0..rows).map(|i| i as i64 * 7).collect::<Vec<_>>(),
+                )),
+            ),
+            named_column(
+                "f32",
+                Arc::new(Float32Array::from(
+                    (0..rows).map(|i| i as f32 + 0.5).collect::<Vec<_>>(),
+                )),
+            ),
+            named_column(
+                "f64",
+                Arc::new(Float64Array::from(
+                    (0..rows).map(|i| i as f64 + 0.25).collect::<Vec<_>>(),
+                )),
+            ),
+            named_column("f16", Arc::new(Float16Array::from(f16_values))),
+            named_column("bool", Arc::new(BooleanArray::from(bool_values))),
+            named_column("ts", Arc::new(timestamp)),
+            named_column("dec", Arc::new(decimal)),
+            named_column("utf8", Arc::new(utf8)),
+            named_column("large_utf8", Arc::new(large_utf8)),
+            named_column("binary", Arc::new(binary)),
+            named_column("large_binary", Arc::new(large_binary)),
+            named_column("utf8_view", Arc::new(utf8_view)),
+            named_column("binary_view", Arc::new(binary_view)),
+            named_column("fsl", Arc::new(fsl)),
+            named_column("fsl_struct", Arc::new(fsl_struct)),
+            named_column("list", Arc::new(list)),
+            named_column("struct", Arc::new(struct_array)),
+            named_column("dict", Arc::new(dictionary)),
+        ];
+        let schema = Arc::new(ArrowSchema::new(
+            columns
+                .iter()
+                .map(|(field, _)| field.clone())
+                .collect::<Vec<_>>(),
+        ));
+        RecordBatch::try_new(
+            schema,
+            columns.into_iter().map(|(_, array)| array).collect(),
+        )
+        .unwrap()
+    }
+
+    /// Every column carries an explicit, all-valid `NullBuffer`
+    /// (`null_count == 0`), which `to_data()` drops from its `ArrayData`.
+    fn all_valid_nulls_batch(rows: usize) -> RecordBatch {
+        let all_valid = || Some(NullBuffer::new_valid(rows));
+        let i32_array = Int32Array::new(
+            ScalarBuffer::from((0..rows).map(|i| i as i32).collect::<Vec<_>>()),
+            all_valid(),
+        );
+        let bool_array = BooleanArray::new(
+            BooleanBuffer::from((0..rows).map(|i| i % 2 == 0).collect::<Vec<_>>()),
+            all_valid(),
+        );
+        let strings: Vec<String> = (0..rows).map(|i| format!("value-{i}")).collect();
+        let offsets = OffsetBuffer::<i32>::from_lengths(strings.iter().map(|s| s.len()));
+        let bytes: Vec<u8> = strings.iter().flat_map(|s| s.bytes()).collect();
+        let utf8_array = StringArray::new(offsets, Buffer::from(bytes), all_valid());
+
+        let view_values: Vec<String> = (0..rows)
+            .map(|i| format!("long-explicit-nulls-{i:04}-{}", "v".repeat(30)))
+            .collect();
+        let base_view = StringViewArray::from(
+            view_values
+                .iter()
+                .map(|s| Some(s.as_str()))
+                .collect::<Vec<_>>(),
+        );
+        let view_array = StringViewArray::new(
+            base_view.views().clone(),
+            base_view.data_buffers().to_vec(),
+            all_valid(),
+        );
+
+        let list_offsets: Vec<i32> = (0..=rows).map(|i| (i * 2) as i32).collect();
+        let list_array = ListArray::new(
+            Arc::new(Field::new("item", DataType::Int32, true)),
+            OffsetBuffer::new(ScalarBuffer::from(list_offsets)),
+            Arc::new(Int32Array::from(
+                (0..rows * 2).map(|i| i as i32).collect::<Vec<_>>(),
+            )),
+            all_valid(),
+        );
+        let fsl_array = FixedSizeListArray::new(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            8,
+            Arc::new(Float32Array::from(
+                (0..rows * 8).map(|i| i as f32).collect::<Vec<_>>(),
+            )),
+            all_valid(),
+        );
+        let dict_keys = Int32Array::new(
+            ScalarBuffer::from((0..rows).map(|i| (i % 2) as i32).collect::<Vec<_>>()),
+            all_valid(),
+        );
+        let dict_array = DictionaryArray::<arrow_array::types::Int32Type>::try_new(
+            dict_keys,
+            Arc::new(StringArray::from(vec!["a", "b"])),
+        )
+        .unwrap();
+        let struct_fields: arrow_schema::Fields = vec![
+            Arc::new(Field::new("a", DataType::Int32, true)),
+            Arc::new(Field::new("b", DataType::Utf8, true)),
+        ]
+        .into();
+        let struct_array = StructArray::new(
+            struct_fields,
+            vec![
+                Arc::new(Int32Array::from(
+                    (0..rows).map(|i| i as i32).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(
+                    (0..rows)
+                        .map(|i| Some(format!("row-{i}")))
+                        .collect::<Vec<_>>(),
+                )),
+            ],
+            all_valid(),
+        );
+
+        let columns = vec![
+            named_column("i32", Arc::new(i32_array)),
+            named_column("bool", Arc::new(bool_array)),
+            named_column("utf8", Arc::new(utf8_array)),
+            named_column("utf8_view", Arc::new(view_array)),
+            named_column("list", Arc::new(list_array)),
+            named_column("fsl", Arc::new(fsl_array)),
+            named_column("dict", Arc::new(dict_array)),
+            named_column("struct", Arc::new(struct_array)),
+        ];
+        let schema = Arc::new(ArrowSchema::new(
+            columns
+                .iter()
+                .map(|(field, _)| field.clone())
+                .collect::<Vec<_>>(),
+        ));
+        RecordBatch::try_new(
+            schema,
+            columns.into_iter().map(|(_, array)| array).collect(),
+        )
+        .unwrap()
+    }
+
+    fn assert_accounting_matches_reference(batch: &RecordBatch) {
+        let expected = reference_estimate_batch(batch);
+        assert_eq!(
+            StoredBatch::estimate_batch_size(batch),
+            expected,
+            "estimate_batch_size diverged from to_data reference"
+        );
+        let stored = StoredBatch::new(batch.clone(), 0, 0);
+        assert_eq!(
+            stored.estimated_size, expected,
+            "StoredBatch::new estimated_size diverged"
+        );
+
+        let store = BatchStore::with_capacity(1);
+        let (_, _, appended) = store.append(batch.clone()).unwrap();
+        assert_eq!(appended, expected, "append reported size diverged");
+        assert_eq!(store.row_bytes(), expected);
+        assert_eq!(
+            store.retained_bytes(),
+            reference_retained_bytes(std::slice::from_ref(batch)),
+            "retained_bytes diverged for one batch"
+        );
+    }
+
+    #[test]
+    fn test_accounting_matches_to_data_reference_across_types() {
+        for rows in [0usize, 8] {
+            assert_accounting_matches_reference(&mixed_type_batch(rows));
+            assert_accounting_matches_reference(&all_valid_nulls_batch(rows));
+        }
+
+        let parent = mixed_type_batch(8);
+        for (offset, len) in [(0, 8), (0, 0), (2, 4), (7, 1), (3, 0), (5, 2)] {
+            assert_accounting_matches_reference(&parent.slice(offset, len));
+        }
+
+        let nulls_parent = all_valid_nulls_batch(5);
+        for (offset, len) in [(0, 5), (1, 3), (4, 0)] {
+            assert_accounting_matches_reference(&nulls_parent.slice(offset, len));
+        }
+    }
+
+    #[test]
+    fn test_accounting_matches_to_data_reference_for_slices_and_mixed_appends() {
+        let parent = mixed_type_batch(8);
+        let slices = vec![
+            parent.slice(0, 8),
+            parent.slice(1, 4),
+            parent.slice(3, 0),
+            parent.slice(4, 1),
+            parent.slice(2, 6),
+        ];
+
+        // Shared-parent slices: windows sum into row_bytes while the pinned
+        // parent allocations are charged once into retained_bytes.
+        let store = BatchStore::with_capacity(slices.len());
+        let mut expected_row_bytes = 0;
+        for slice in &slices {
+            expected_row_bytes += reference_estimate_batch(slice);
+            store.append(slice.clone()).unwrap();
+        }
+        assert_eq!(store.len(), slices.len());
+        assert_eq!(store.row_bytes(), expected_row_bytes);
+        for (i, slice) in slices.iter().enumerate() {
+            assert_eq!(
+                store.get(i).unwrap().estimated_size,
+                reference_estimate_batch(slice)
+            );
+        }
+        assert_eq!(
+            store.retained_bytes(),
+            reference_retained_bytes(&slices),
+            "shared parent buffers must be charged once"
+        );
+        assert!(
+            store.retained_bytes() < store.row_bytes(),
+            "one-row slices overcount windows while sharing one parent allocation"
+        );
+
+        // Mix append and append_batches, including the all-valid NullBuffer
+        // batch, and verify running totals stay byte-identical to the old
+        // independent formulas.
+        let nulls_batch = all_valid_nulls_batch(5);
+        let empty_batch = mixed_type_batch(0);
+        let sequence = vec![
+            parent.slice(0, 2),
+            parent.slice(2, 3),
+            parent.slice(3, 0),
+            nulls_batch.clone(),
+            nulls_batch.slice(1, 3),
+            empty_batch,
+        ];
+        let mixed_store = BatchStore::with_capacity(sequence.len());
+        mixed_store.append(sequence[0].clone()).unwrap();
+        mixed_store
+            .append_batches(vec![sequence[1].clone(), sequence[2].clone()])
+            .unwrap();
+        mixed_store.append(sequence[3].clone()).unwrap();
+        mixed_store
+            .append_batches(vec![sequence[4].clone(), sequence[5].clone()])
+            .unwrap();
+
+        assert_eq!(mixed_store.len(), sequence.len());
+        let expected_row_bytes: usize = sequence.iter().map(reference_estimate_batch).sum();
+        let expected_rows: usize = sequence.iter().map(|batch| batch.num_rows()).sum();
+        assert_eq!(mixed_store.row_bytes(), expected_row_bytes);
+        assert_eq!(mixed_store.total_rows(), expected_rows);
+        for (i, batch) in sequence.iter().enumerate() {
+            let stored = mixed_store.get(i).unwrap();
+            assert_eq!(stored.batch_position, i);
+            assert_eq!(stored.num_rows, batch.num_rows());
+            assert_eq!(stored.estimated_size, reference_estimate_batch(batch));
+        }
+        assert_eq!(
+            mixed_store.retained_bytes(),
+            reference_retained_bytes(&sequence),
+            "mixed append/append_batches retained ledger diverged"
+        );
     }
 }
