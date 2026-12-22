@@ -318,11 +318,67 @@ fn resolve_append_staged_field_ids(
                 fragment.id
             )));
         }
+        check_renumbered_files_readable(fragment, table_schema, &positional, &table_to_positional)?;
         remap_fragment_field_ids(
             std::slice::from_mut(fragment),
             &table_to_positional,
             &HashSet::new(),
         );
+    }
+    Ok(())
+}
+
+/// Reject renumbering a fragment whose files would not read back under the new IDs.
+///
+/// A file keeps the layout it was written with, so each renumbered field must
+/// decode the same way under the new schema, for example both packed or both
+/// not. A legacy file locates columns in its page table by their offset from
+/// the smallest field ID, so its IDs can only move together.
+fn check_renumbered_files_readable(
+    fragment: &Fragment,
+    table_schema: &Schema,
+    schema: &Schema,
+    table_to_positional: &HashMap<i32, i32>,
+) -> Result<()> {
+    let reject = |reason: String| {
+        Err(Error::invalid_input(format!(
+            "Fragment {} was written with the table's field IDs and cannot be matched to \
+             the overwrite schema by name: {reason}. Write the fragments with \
+             mode=\"overwrite\" or pass a LanceSchema with explicit field IDs",
+            fragment.id
+        )))
+    };
+    for file in fragment.referenced_lance_files() {
+        let ids = file.fields.iter().filter(|id| **id >= 0);
+        for id in ids.clone() {
+            let (Some(before), Some(after)) = (
+                table_schema.field_by_id(*id),
+                table_to_positional
+                    .get(id)
+                    .and_then(|new_id| schema.field_by_id(*new_id)),
+            ) else {
+                continue;
+            };
+            if let Some(key) = changed_decoding_key(before, after) {
+                return reject(format!(
+                    "the table's field `{}` and the new field `{}` differ in `{key}`, \
+                     so the stored data has another layout",
+                    before.name, after.name
+                ));
+            }
+        }
+        if matches!(file.file_version(), Ok(ConcreteFileVersion::V1)) {
+            let mut shifts = ids.filter_map(|id| table_to_positional.get(id).map(|new| new - id));
+            if let Some(shift) = shifts.next()
+                && shifts.any(|other| other != shift)
+            {
+                return reject(format!(
+                    "its legacy file {} stores columns by their offset from the smallest \
+                     field ID, and the new IDs do not keep those offsets",
+                    file.path
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -2139,8 +2195,13 @@ mod tests {
         for field in &mut schema.fields {
             clear_field_ids(field);
         }
+        let mut fragment = fragment_with_file_fields(0, "new.lance", file_fields);
+        (
+            fragment.files[0].file_major_version,
+            fragment.files[0].file_minor_version,
+        ) = ConcreteFileVersion::V2_0.to_data_file_numbers();
         let mut operation = Operation::Overwrite {
-            fragments: vec![fragment_with_file_fields(0, "new.lance", file_fields)],
+            fragments: vec![fragment],
             schema,
             config_upsert_values: None,
             initial_bases: None,
