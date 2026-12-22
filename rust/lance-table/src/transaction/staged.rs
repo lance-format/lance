@@ -37,7 +37,8 @@ pub struct StagedChanges {
     requires_original_version: bool,
     write_schema_dirty: bool,
     cached_manifest: Option<(Manifest, Vec<IndexMetadata>)>,
-    /// One entry per planned step, including steps that staged no actions.
+    /// One entry per planned step, including steps that staged no actions. Only
+    /// tests read it, to compare plans made against different versions.
     decisions: Vec<StepDecisions>,
 }
 
@@ -66,8 +67,8 @@ impl StagedChanges {
         &self.decisions
     }
 
-    /// Record what a step resolved, naming fields so that they compare equal
-    /// across table versions.
+    /// Build the decisions of a step, naming fields so that they compare equal
+    /// across table versions. The caller records them once the step commits.
     fn step_decisions(
         &self,
         named: impl IntoIterator<Item = (FieldRole, String, Option<i32>)>,
@@ -1299,32 +1300,15 @@ mod tests {
     /// Stage a step that adds `column` to a one-fragment table, and return the
     /// staged state with the id the column was given.
     fn changes_with_added_column(column: arrow_schema::Field) -> (StagedChanges, i32) {
-        use super::super::action::AddField;
-
         let mut changes = StagedChanges::new(
             sample_manifest(false, 1),
             Vec::new(),
             &ManifestBuildConfig::default(),
         )
         .unwrap();
-        let mut step = changes.step("add column");
-        step.push_action(Action::AddField(AddField::new(
-            0,
-            lance_core::datatypes::Field::try_from(&column).unwrap(),
-        )))
-        .unwrap();
-        for (token, child) in lance_core::datatypes::Field::try_from(&column)
-            .unwrap()
-            .children
-            .into_iter()
-            .enumerate()
-        {
-            step.push_action(Action::AddField(
-                AddField::new(token as u32 + 1, child).with_parent(FieldRef::Local(0)),
-            ))
+        changes
+            .stage_add_null_column(lance_core::datatypes::Field::try_from(&column).unwrap())
             .unwrap();
-        }
-        step.commit().unwrap();
         let id = changes
             .working_manifest()
             .schema()

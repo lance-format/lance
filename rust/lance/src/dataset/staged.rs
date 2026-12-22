@@ -367,6 +367,7 @@ impl StagedTransaction {
             .execute_uncommitted_artifacts()
             .await?;
         if deletions.is_empty() {
+            // Stages nothing, but records which fields the step resolved.
             self.state.changes.stage_row_changes(plan, Vec::new())?;
             return Ok(num_deleted_rows);
         }
@@ -453,6 +454,7 @@ impl StagedTransaction {
             .state
             .changes
             .stage_append(&written.schema, written.fragments);
+        // Nothing was staged, so the cached staged dataset is still current.
         if is_empty {
             return staged;
         }

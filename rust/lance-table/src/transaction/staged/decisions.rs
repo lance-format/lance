@@ -36,7 +36,8 @@ pub struct StepDecisions {
     /// The field that each given name resolved to, or `None` if the schema has
     /// no such field. The name keeps two fields that swapped names apart.
     pub named: HashMap<(FieldRole, String), Option<FieldRef>>,
-    /// Fields the step uses without being given their names: those an update
-    /// copies, and those nested in a column that is appended, added, or dropped.
+    /// Fields the step uses, recorded without a name: those an update copies,
+    /// and every field of a column that is appended, added, or dropped. That
+    /// includes the column itself, which is also in `named`.
     pub unnamed: HashSet<FieldRef>,
 }

@@ -46,7 +46,8 @@ impl RowChangePlan {
     ///
     /// Predicate columns match case-insensitively. One that does not resolve is
     /// not an error, but pins the base version if the step touches a committed
-    /// fragment.
+    /// fragment, unless it is a system column whose values cannot change in
+    /// place.
     pub fn delete<'a>(
         schema: &Schema,
         predicate_columns: impl IntoIterator<Item = &'a str>,
@@ -64,6 +65,9 @@ impl RowChangePlan {
                 .and_then(|path| path.first().map(|field| field.id));
             plan.named_fields
                 .push((FieldRole::Predicate, name.to_string(), field_id));
+            // A row in a given fragment keeps its values of the system columns
+            // listed here. `_row_last_updated_at_version` is not one of them: a
+            // concurrent write in place changes it.
             if let Some(field_id) = field_id {
                 plan.guarded_field_ids.push(field_id);
             } else if ![ROW_ID, ROW_ADDR, ROW_CREATED_AT_VERSION]
@@ -80,6 +84,12 @@ impl RowChangePlan {
     ///
     /// `assigned_paths` are the fields SET assigns, which may be nested.
     /// `read_columns` are the top-level columns the assigned values read.
+    /// Predicate columns resolve as in [`Self::delete`]. The other names must
+    /// match exactly.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an assigned path or read column is not in `schema`.
     pub fn update<'a>(
         schema: &Schema,
         predicate_columns: impl IntoIterator<Item = &'a str>,
@@ -127,9 +137,11 @@ impl RowChangePlan {
             label: "update",
             named_fields,
             copied_field_ids,
-            // An update reads the predicate and SET inputs and copies the other
-            // columns, so it guards every column that a guard can name. A
-            // column with children is left out rather than pinning the version.
+            // An update copies every column it does not assign, so it guards
+            // every column that a guard can name. Lists and unpacked structs
+            // are left out rather than pinning the version: moving rows out of
+            // a fragment already conflicts with a concurrent write to that
+            // fragment's columns.
             guarded_field_ids: schema
                 .fields
                 .iter()
@@ -220,9 +232,11 @@ impl StagedChanges {
 
     /// Stage the fragments that a planned delete or update changed.
     ///
-    /// Asserts that the values the step read in committed fragments have not
-    /// changed, or pins the base version where an assertion cannot say so. With
-    /// no changes, nothing is staged. On error, `self` is left unchanged.
+    /// In the committed fragments touched, asserts that the fields the plan
+    /// guards have not changed. Pins the base version instead for a guarded
+    /// field that an assertion cannot name, or a predicate column that did not
+    /// resolve. With no changes, nothing is staged. On error, `self` is left
+    /// unchanged.
     pub fn stage_row_changes(
         &mut self,
         plan: RowChangePlan,

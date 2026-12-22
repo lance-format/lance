@@ -110,6 +110,7 @@ impl<'a> StagedUpdateBuilder<'a> {
         }
 
         if uncommitted_list.is_empty() {
+            // Stages nothing, but records which fields the step resolved.
             self.tx.state.changes.stage_row_changes(plan, Vec::new())?;
             return Ok(0);
         }
