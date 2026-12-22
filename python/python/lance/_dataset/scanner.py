@@ -2331,6 +2331,9 @@ class LanceScanner(pa.dataset.Scanner):
         -------
         Table
         """
+        ordered_range = (
+            isinstance(indices, range) and indices.step > 0 and indices.start >= 0
+        )
         if isinstance(indices, int):
             indices = [indices]
         elif isinstance(indices, (pa.Array, pa.ChunkedArray)):
@@ -2349,7 +2352,7 @@ class LanceScanner(pa.dataset.Scanner):
             indices = list(indices)
         if not indices:
             raise ValueError("take requires at least one index")
-        if any(
+        if not ordered_range and any(
             not (
                 isinstance(i, int)
                 or (_check_for_numpy(i) and isinstance(i, np.integer))
@@ -2362,7 +2365,9 @@ class LanceScanner(pa.dataset.Scanner):
         # Collect the rows at the requested filtered-relative positions. Rows
         # are gathered in scan order first and re-ordered to the caller's
         # index order at the end, so repeated and unsorted indices work.
-        sorted_unique = sorted({operator.index(i) for i in indices})
+        sorted_unique = (
+            indices if ordered_range else sorted({operator.index(i) for i in indices})
+        )
         max_index = sorted_unique[-1]
         # An index beyond the native integer range still needs the scan's row
         # count for the bounds error. An empty native selection only counts rows.
@@ -2383,6 +2388,9 @@ class LanceScanner(pa.dataset.Scanner):
             return pa.table(
                 {"_": pa.nulls(len(indices))}, metadata=table.schema.metadata
             ).select([])
+        # The native scan already gathered these rows in order, one batch at a time.
+        if indices == sorted_unique:
+            return table
         # rows are in sorted-unique index order; map back to the caller's order.
         row_lookup = {idx: i for i, idx in enumerate(sorted_unique)}
         take_order = [row_lookup[i] for i in indices]
