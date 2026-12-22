@@ -3,11 +3,11 @@
 
 //! What a staged step resolved from its inputs, kept so two plans can be compared.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::transaction::action::FieldRef;
 
-/// How a staged step uses a field.
+/// How a staged step uses a column it was given by name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FieldRole {
     /// Appended rows carry a value for it.
@@ -18,8 +18,6 @@ pub enum FieldRole {
     SetTarget,
     /// The value of a SET clause reads it.
     SetInput,
-    /// An update carries its value into the rewritten row.
-    Copied,
     Added,
     Altered,
     Dropped,
@@ -27,13 +25,18 @@ pub enum FieldRole {
 
 /// The fields one staged step resolved, whether or not a guard names them.
 ///
-/// A step planned twice, on two versions of a table, did the same thing both
-/// times if its decisions are equal. A field the transaction added is held by
-/// its token, because its id depends on the version planned against.
+/// A step planned on two versions of a table chose the same fields both times
+/// if its decisions are equal. A field the transaction added is held by its
+/// token, because its id depends on the version planned against.
+///
+/// Reading or appending a nested field counts as using its top-level column, so
+/// two nested fields that swap names go unnoticed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StepDecisions {
-    pub fields: HashSet<(FieldRole, FieldRef)>,
-    /// The WHERE clause names a column that is neither in the schema nor a
-    /// system column whose value cannot change.
-    pub has_unresolved_predicate: bool,
+    /// The field that each given name resolved to, or `None` if the schema has
+    /// no such field. The name keeps two fields that swapped names apart.
+    pub named: HashMap<(FieldRole, String), Option<FieldRef>>,
+    /// Fields the step uses without being given their names: those an update
+    /// copies, and those nested in a column that is appended, added, or dropped.
+    pub unnamed: HashSet<FieldRef>,
 }

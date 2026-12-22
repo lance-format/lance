@@ -66,14 +66,26 @@ impl StagedChanges {
         &self.decisions
     }
 
-    /// Name `fields` so that they compare equal across table versions.
-    fn step_decisions(&self, fields: impl IntoIterator<Item = (FieldRole, i32)>) -> StepDecisions {
+    /// Record what a step resolved, naming fields so that they compare equal
+    /// across table versions.
+    fn step_decisions(
+        &self,
+        named: impl IntoIterator<Item = (FieldRole, String, Option<i32>)>,
+        unnamed: impl IntoIterator<Item = i32>,
+    ) -> StepDecisions {
+        let working = &self.working;
         StepDecisions {
-            fields: fields
+            named: named
                 .into_iter()
-                .map(|(role, id)| (role, self.working.field_ref_for_id(id)))
+                .map(|(role, name, id)| ((role, name), id.map(|id| working.field_ref_for_id(id))))
                 .collect(),
-            has_unresolved_predicate: false,
+            // The built manifest gives a promoted blob column children that the
+            // working schema lacks. Their ids differ between versions.
+            unnamed: unnamed
+                .into_iter()
+                .filter(|&id| working.schema().field_by_id(id).is_some())
+                .map(|id| working.field_ref_for_id(id))
+                .collect(),
         }
     }
 

@@ -17,8 +17,10 @@ impl StagedChanges {
     pub fn stage_drop_columns(&mut self, columns: &[&str]) -> Result<()> {
         let (manifest, _) = self.built_manifest()?;
         let remaining = plan_drop_columns(&manifest, columns)?;
-        let mut dropped = manifest
-            .schema
+        // Ids come from the working schema, which is what the actions apply to.
+        // It lacks the children that the built manifest gives a promoted blob.
+        let schema = self.working.schema();
+        let mut dropped = schema
             .fields_pre_order()
             .map(|field| field.id)
             .filter(|&id| remaining.field_by_id(id).is_none())
@@ -29,8 +31,12 @@ impl StagedChanges {
             .iter()
             .map(|&id| Action::DropField(DropField::new(self.working.field_ref_for_id(id))))
             .collect();
-        let roles = dropped.into_iter().map(|id| (FieldRole::Dropped, id));
-        self.stage_schema_step("drop columns", actions, roles)
+        let named = columns.iter().map(|name| {
+            let id = schema.field(name).map(|field| field.id);
+            (FieldRole::Dropped, name.to_string(), id)
+        });
+        let decisions = self.step_decisions(named, dropped);
+        self.stage_schema_step("drop columns", actions, decisions)
     }
 
     /// Stage renaming columns or making them nullable.
@@ -55,12 +61,12 @@ impl StagedChanges {
                 actions.push(Action::AlterField(alter));
             }
         }
-        let roles = alterations
-            .iter()
-            .filter_map(|alteration| schema.field(&alteration.path))
-            .map(|field| (FieldRole::Altered, field.id))
-            .collect::<Vec<_>>();
-        self.stage_schema_step("alter columns", actions, roles)
+        let named = alterations.iter().map(|alteration| {
+            let id = schema.field(&alteration.path).map(|field| field.id);
+            (FieldRole::Altered, alteration.path.clone(), id)
+        });
+        let decisions = self.step_decisions(named, []);
+        self.stage_schema_step("alter columns", actions, decisions)
     }
 
     /// Stage adding `column`, which reads as null in every existing row.
@@ -79,6 +85,11 @@ impl StagedChanges {
         }
 
         let mut next_token = self.working.next_field_token()?;
+        let mut decisions = StepDecisions::default();
+        decisions.named.insert(
+            (FieldRole::Added, column.name.clone()),
+            Some(FieldRef::Local(next_token)),
+        );
         let mut actions = Vec::new();
         let mut pending = vec![(None, column)];
         while let Some((parent, mut field)) = pending.pop() {
@@ -86,6 +97,7 @@ impl StagedChanges {
             next_token = token.checked_add(1).ok_or_else(|| {
                 Error::invalid_input(format!("Staged local field token {token} overflows u32"))
             })?;
+            decisions.unnamed.insert(FieldRef::Local(token));
             let children = std::mem::take(&mut field.children);
             // Reversed, because the last one pushed is added first.
             pending.extend(
@@ -100,29 +112,16 @@ impl StagedChanges {
             }
             actions.push(Action::AddField(add));
         }
-        let added = actions
-            .iter()
-            .filter_map(|action| match action {
-                Action::AddField(add) => Some((FieldRole::Added, FieldRef::Local(add.local()))),
-                _ => None,
-            })
-            .collect();
-        self.apply_step(UserStep::new("add column", actions))?;
-        self.decisions.push(StepDecisions {
-            fields: added,
-            ..Default::default()
-        });
-        Ok(())
+        self.stage_schema_step("add column", actions, decisions)
     }
 
-    /// Stage `actions` as one step, if there are any, and record its fields.
+    /// Stage `actions` as one step, if there are any, and record its decisions.
     fn stage_schema_step(
         &mut self,
         label: &str,
         actions: Vec<Action>,
-        fields: impl IntoIterator<Item = (FieldRole, i32)>,
+        decisions: StepDecisions,
     ) -> Result<()> {
-        let decisions = self.step_decisions(fields);
         if !actions.is_empty() {
             self.apply_step(UserStep::new(label, actions))?;
         }
@@ -164,10 +163,13 @@ mod tests {
             .collect()
     }
 
-    fn decisions(expected: &[(FieldRole, FieldRef)]) -> StepDecisions {
+    fn decisions(named: &[(FieldRole, &str, FieldRef)], unnamed: &[FieldRef]) -> StepDecisions {
         StepDecisions {
-            fields: expected.iter().copied().collect(),
-            has_unresolved_predicate: false,
+            named: named
+                .iter()
+                .map(|(role, name, field)| ((*role, name.to_string()), Some(*field)))
+                .collect(),
+            unnamed: unnamed.iter().copied().collect(),
         }
     }
 
@@ -225,23 +227,26 @@ mod tests {
         assert_eq!(
             changes.decisions(),
             [
-                decisions(&[(FieldRole::Added, local(0))]),
-                decisions(&[
-                    (FieldRole::Added, local(1)),
-                    (FieldRole::Added, local(2)),
-                    (FieldRole::Added, local(3)),
-                ]),
-                decisions(&[(FieldRole::Altered, local(0))]),
-                decisions(&[
-                    (FieldRole::Predicate, FieldRef::Committed(0)),
-                    (FieldRole::Predicate, local(0)),
-                ]),
-                decisions(&[
-                    (FieldRole::Dropped, local(0)),
-                    (FieldRole::Dropped, local(1)),
-                    (FieldRole::Dropped, local(2)),
-                    (FieldRole::Dropped, local(3)),
-                ]),
+                decisions(&[(FieldRole::Added, "extra", local(0))], &[local(0)]),
+                decisions(
+                    &[(FieldRole::Added, "s", local(1))],
+                    &[local(1), local(2), local(3)]
+                ),
+                decisions(&[(FieldRole::Altered, "extra", local(0))], &[]),
+                decisions(
+                    &[
+                        (FieldRole::Predicate, "id", FieldRef::Committed(0)),
+                        (FieldRole::Predicate, "more", local(0)),
+                    ],
+                    &[]
+                ),
+                decisions(
+                    &[
+                        (FieldRole::Dropped, "s", local(1)),
+                        (FieldRole::Dropped, "more", local(0)),
+                    ],
+                    &[local(0), local(1), local(2), local(3)]
+                ),
             ]
         );
     }
@@ -261,7 +266,7 @@ mod tests {
             step.actions,
             [Action::AlterField(AlterField::new(id).with_nullable(true))]
         );
-        let altered = decisions(&[(FieldRole::Altered, id)]);
+        let altered = decisions(&[(FieldRole::Altered, "id", id)], &[]);
         assert_eq!(changes.decisions(), [altered.clone(), altered]);
     }
 

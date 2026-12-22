@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use lance_core::datatypes::Schema;
 use lance_core::{Error, ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID, Result};
 
-use super::decisions::{FieldRole, StepDecisions};
+use super::decisions::FieldRole;
 use super::{StagedChanges, StagedStep};
 use crate::format::{DeletionFile, Fragment};
 use crate::transaction::action::{RowSelection, SelectedRows};
@@ -34,7 +34,8 @@ use crate::transaction::action::{RowSelection, SelectedRows};
 #[derive(Debug, Clone)]
 pub struct RowChangePlan {
     label: &'static str,
-    fields: Vec<(FieldRole, i32)>,
+    named_fields: Vec<(FieldRole, String, Option<i32>)>,
+    copied_field_ids: Vec<i32>,
     /// Fields whose values must not change in the fragments the step touches.
     guarded_field_ids: Vec<i32>,
     has_unresolved_predicate: bool,
@@ -52,17 +53,19 @@ impl RowChangePlan {
     ) -> Self {
         let mut plan = Self {
             label: "delete",
-            fields: Vec::new(),
+            named_fields: Vec::new(),
+            copied_field_ids: Vec::new(),
             guarded_field_ids: Vec::new(),
             has_unresolved_predicate: false,
         };
         for name in predicate_columns {
-            if let Some(field) = schema
+            let field_id = schema
                 .resolve_case_insensitive(name)
-                .and_then(|path| path.first().copied())
-            {
-                plan.fields.push((FieldRole::Predicate, field.id));
-                plan.guarded_field_ids.push(field.id);
+                .and_then(|path| path.first().map(|field| field.id));
+            plan.named_fields
+                .push((FieldRole::Predicate, name.to_string(), field_id));
+            if let Some(field_id) = field_id {
+                plan.guarded_field_ids.push(field_id);
             } else if ![ROW_ID, ROW_ADDR, ROW_CREATED_AT_VERSION]
                 .iter()
                 .any(|system_column| name.eq_ignore_ascii_case(system_column))
@@ -84,7 +87,7 @@ impl RowChangePlan {
         read_columns: impl IntoIterator<Item = &'a str>,
     ) -> Result<Self> {
         let Self {
-            mut fields,
+            mut named_fields,
             has_unresolved_predicate,
             ..
         } = Self::delete(schema, predicate_columns);
@@ -97,7 +100,7 @@ impl RowChangePlan {
         let mut assigned_ids = HashSet::new();
         for path in assigned_paths {
             let target = schema.field(path).ok_or_else(|| missing(path))?;
-            fields.push((FieldRole::SetTarget, target.id));
+            named_fields.push((FieldRole::SetTarget, path.to_string(), Some(target.id)));
             assigned_ids.insert(target.id);
         }
         for name in read_columns {
@@ -106,8 +109,9 @@ impl RowChangePlan {
                 .iter()
                 .find(|field| field.name == name)
                 .ok_or_else(|| missing(name))?;
-            fields.push((FieldRole::SetInput, column.id));
+            named_fields.push((FieldRole::SetInput, name.to_string(), Some(column.id)));
         }
+        let mut copied_field_ids = Vec::new();
         // Assigning a field replaces everything nested in it. Parents come first
         // in this order, so the set grows down each assigned subtree.
         for field in schema.fields_pre_order() {
@@ -115,13 +119,14 @@ impl RowChangePlan {
                 assigned_ids.insert(field.id);
             }
             if !assigned_ids.contains(&field.id) {
-                fields.push((FieldRole::Copied, field.id));
+                copied_field_ids.push(field.id);
             }
         }
 
         Ok(Self {
             label: "update",
-            fields,
+            named_fields,
+            copied_field_ids,
             // An update reads the predicate and SET inputs and copies the other
             // columns, so it guards every column that a guard can name. A
             // column with children is left out rather than pinning the version.
@@ -199,15 +204,12 @@ impl StagedChanges {
         written_schema: &Schema,
         fragments: Vec<Fragment>,
     ) -> Result<()> {
-        let staged_schema = self.working.schema();
-        // Promoting a legacy blob column gives it children that the table does
-        // not have until the append applies. They are not columns of the input.
-        let fields = written_schema
-            .fields_pre_order()
-            .filter(|field| staged_schema.field_by_id(field.id).is_some())
-            .map(|field| (FieldRole::AppendInput, field.id))
-            .collect::<Vec<_>>();
-        let decisions = self.step_decisions(fields);
+        let columns = written_schema
+            .fields
+            .iter()
+            .map(|field| (FieldRole::AppendInput, field.name.clone(), Some(field.id)));
+        let field_ids = written_schema.fields_pre_order().map(|field| field.id);
+        let decisions = self.step_decisions(columns, field_ids);
 
         let mut step = self.step("append");
         step.add_fragments(fragments)?;
@@ -226,10 +228,7 @@ impl StagedChanges {
         plan: RowChangePlan,
         changes: Vec<RowChanges>,
     ) -> Result<()> {
-        let decisions = StepDecisions {
-            has_unresolved_predicate: plan.has_unresolved_predicate,
-            ..self.step_decisions(plan.fields)
-        };
+        let decisions = self.step_decisions(plan.named_fields, plan.copied_field_ids);
 
         let mut step = self.step(plan.label);
         let mut selections = Vec::new();
@@ -249,6 +248,7 @@ impl StagedChanges {
 
 #[cfg(test)]
 mod tests {
+    use super::super::decisions::StepDecisions;
     use super::super::tests::{legacy_blob_manifest, new_fragment, sample_manifest};
     use super::*;
     use crate::format::{DeletionFileType, Manifest, ManifestBuildConfig};
@@ -279,10 +279,14 @@ mod tests {
         StagedChanges::new(manifest(), Vec::new(), &ManifestBuildConfig::default()).unwrap()
     }
 
-    fn committed(role: FieldRole, ids: &[i32]) -> Vec<(FieldRole, FieldRef)> {
-        ids.iter()
-            .map(|&id| (role, FieldRef::Committed(id)))
-            .collect()
+    fn decisions(named: &[(FieldRole, &str, Option<i32>)], unnamed: &[i32]) -> StepDecisions {
+        StepDecisions {
+            named: named
+                .iter()
+                .map(|(role, name, id)| ((*role, name.to_string()), id.map(FieldRef::Committed)))
+                .collect(),
+            unnamed: unnamed.iter().copied().map(FieldRef::Committed).collect(),
+        }
     }
 
     fn deletion_file() -> DeletionFile {
@@ -337,12 +341,8 @@ mod tests {
             unresolved || column == "s.x"
         );
 
-        let expected = StepDecisions {
-            fields: committed(FieldRole::Predicate, expected)
-                .into_iter()
-                .collect(),
-            has_unresolved_predicate: unresolved,
-        };
+        let resolved = expected.first().copied();
+        let expected = decisions(&[(FieldRole::Predicate, column, resolved)], &[]);
         assert_eq!(changes.decisions(), [expected.clone(), expected]);
     }
 
@@ -367,22 +367,12 @@ mod tests {
             vec![new_fragment("data/new.lance", 1, ConcreteFileVersion::V2_1)];
         changes.stage_row_changes(plan, rewritten).unwrap();
 
-        let fields = [
-            committed(FieldRole::Predicate, &[0]),
-            committed(FieldRole::SetTarget, &[assigned_id]),
-            committed(FieldRole::SetInput, &[4]),
-            committed(FieldRole::Copied, copied),
-        ]
-        .concat()
-        .into_iter()
-        .collect();
-        assert_eq!(
-            changes.decisions(),
-            [StepDecisions {
-                fields,
-                has_unresolved_predicate: false
-            }]
-        );
+        let named = [
+            (FieldRole::Predicate, "id", Some(0)),
+            (FieldRole::SetTarget, assigned, Some(assigned_id)),
+            (FieldRole::SetInput, "Total", Some(4)),
+        ];
+        assert_eq!(changes.decisions(), [decisions(&named, copied)]);
 
         let actions = &changes.steps()[0].actions;
         assert!(
@@ -453,12 +443,10 @@ mod tests {
         assert!(changes.is_empty());
         assert_eq!(
             changes.decisions(),
-            [StepDecisions {
-                fields: committed(FieldRole::AppendInput, &[4])
-                    .into_iter()
-                    .collect(),
-                has_unresolved_predicate: false
-            }]
+            [decisions(
+                &[(FieldRole::AppendInput, "Total", Some(4))],
+                &[4]
+            )]
         );
     }
 
