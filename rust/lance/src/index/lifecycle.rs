@@ -2259,6 +2259,37 @@ impl DatasetIndexExt for Dataset {
         Ok(listing.indices.clone())
     }
 
+    async fn plan_index_segment_merge(
+        &self,
+        index_name: &str,
+        segments_per_task: usize,
+        max_segments_to_merge: Option<usize>,
+    ) -> Result<crate::index::segment_merge::IndexMergePlan> {
+        crate::index::merge::plan_index_segment_merge(
+            self,
+            index_name,
+            segments_per_task,
+            max_segments_to_merge,
+        )
+        .await
+    }
+
+    async fn execute_index_merge_task(
+        &self,
+        plan: &crate::index::segment_merge::IndexMergePlan,
+        task_id: u32,
+    ) -> Result<crate::index::segment_merge::IndexMergeResult> {
+        crate::index::merge::execute_index_merge_task(self, plan, task_id).await
+    }
+
+    async fn commit_index_merge_results(
+        &mut self,
+        plan: &crate::index::segment_merge::IndexMergePlan,
+        results: Vec<crate::index::segment_merge::IndexMergeResult>,
+    ) -> Result<()> {
+        crate::index::merge::commit_index_merge_results(self, plan, results).await
+    }
+
     async fn merge_existing_index_segments(
         &self,
         source_segments: Vec<IndexMetadata>,

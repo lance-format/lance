@@ -65,7 +65,8 @@ use lance::dataset::{
 use lance::index::vector::utils::{get_vector_type, validate_vector_index};
 use lance::index::vector::vector_index_row_addrs_to_row_ids;
 use lance::index::{
-    DatasetIndexExt, DatasetIndexInternalExt, IndexScanStatisticsOptions, vector::VectorIndexParams,
+    DatasetIndexExt, DatasetIndexInternalExt, IndexMergePlan, IndexMergeResult,
+    IndexScanStatisticsOptions, vector::VectorIndexParams,
 };
 use lance::{dataset::builder::DatasetBuilder, index::vector::IndexFileVersion};
 use lance_arrow::as_fixed_size_list_array;
@@ -3671,6 +3672,66 @@ impl Dataset {
             ),
         )?
         .infer_error()?;
+        self.ds = Arc::new(new_self);
+        Ok(())
+    }
+
+    /// Plan a distributed merge and return the plan as JSON.
+    ///
+    /// JSON rather than Python objects because the plan crosses a
+    /// driver-to-executor boundary: a string pickles and ships without a
+    /// shared object graph, and all validation stays in the Rust core.
+    #[pyo3(signature = (index_name, segments_per_task, max_segments_to_merge = None))]
+    fn plan_index_segment_merge(
+        &self,
+        index_name: &str,
+        segments_per_task: usize,
+        max_segments_to_merge: Option<usize>,
+    ) -> PyResult<String> {
+        let plan = rt()
+            .block_on(
+                None,
+                self.ds.plan_index_segment_merge(
+                    index_name,
+                    segments_per_task,
+                    max_segments_to_merge,
+                ),
+            )?
+            .infer_error()?;
+        serde_json::to_string(&plan).map_err(|err| {
+            PyValueError::new_err(format!("failed to serialize index merge plan: {err}"))
+        })
+    }
+
+    /// Run one task of a merge plan and return the result as JSON.
+    fn execute_index_merge_task(&self, plan: &str, task_id: u32) -> PyResult<String> {
+        let plan: IndexMergePlan = serde_json::from_str(plan).map_err(|err| {
+            PyValueError::new_err(format!("failed to parse index merge plan: {err}"))
+        })?;
+        let result = rt()
+            .block_on(None, self.ds.execute_index_merge_task(&plan, task_id))?
+            .infer_error()?;
+        serde_json::to_string(&result).map_err(|err| {
+            PyValueError::new_err(format!("failed to serialize index merge result: {err}"))
+        })
+    }
+
+    /// Publish the merged segments reported by one fan-out round.
+    fn commit_index_merge_results(&mut self, plan: &str, results: Vec<String>) -> PyResult<()> {
+        let plan: IndexMergePlan = serde_json::from_str(plan).map_err(|err| {
+            PyValueError::new_err(format!("failed to parse index merge plan: {err}"))
+        })?;
+        let results = results
+            .iter()
+            .map(|result| {
+                serde_json::from_str::<IndexMergeResult>(result).map_err(|err| {
+                    PyValueError::new_err(format!("failed to parse index merge result: {err}"))
+                })
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let mut new_self = self.ds.as_ref().clone();
+        rt().block_on(None, new_self.commit_index_merge_results(&plan, results))?
+            .infer_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }

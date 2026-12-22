@@ -2713,7 +2713,41 @@ pub(crate) async fn merge_segments(
         dataset.table_state.storage.as_ref(),
         &dataset.indices_dir(),
         segments,
+        None,
         Some(row_filters),
+        lance_index::progress::noop_progress(),
+        merge_lone_segment,
+    )
+    .await
+}
+
+/// Merge a caller-defined group whose sources may live under different base
+/// directories, as a shallow clone's imported segments do.
+pub(crate) async fn merge_segments_with_dirs(
+    dataset: &Dataset,
+    segments: Vec<TableIndexMetadata>,
+    source_dirs: Option<&[Path]>,
+) -> Result<TableIndexMetadata> {
+    let merge_lone_segment = match segments.as_slice() {
+        [segment] => is_row_major_rq_shard(dataset, segment).await?,
+        _ => false,
+    };
+    if merge_lone_segment
+        && !dataset.manifest.uses_stable_row_ids()
+        && crate::index::loading::find_frag_reuse_index_meta(dataset)
+            .await?
+            .is_none()
+    {
+        let segment = segments.into_iter().next().unwrap();
+        return pack_row_major_rq_shard(dataset, segment, false).await;
+    }
+    let row_filters = crate::index::merge::vector_merge_row_filters(dataset, &segments).await?;
+    merge_segments_inner(
+        dataset.table_state.storage.as_ref(),
+        &dataset.indices_dir(),
+        segments,
+        source_dirs,
+        row_filters,
         lance_index::progress::noop_progress(),
         merge_lone_segment,
     )
@@ -2730,6 +2764,7 @@ pub(crate) async fn merge_remapped_segments(
         dataset.table_state.storage.as_ref(),
         &dataset.indices_dir(),
         segments,
+        None,
         None,
         lance_index::progress::noop_progress(),
         false,
@@ -2765,6 +2800,7 @@ pub(crate) async fn merge_segments_with_progress(
         storage,
         indices_dir,
         segments,
+        None,
         Some(row_filters),
         progress,
         false,
@@ -2776,6 +2812,7 @@ async fn merge_segments_inner(
     storage: &Storage,
     indices_dir: &Path,
     segments: Vec<TableIndexMetadata>,
+    source_dirs: Option<&[Path]>,
     row_filters: Option<Vec<lance_index::scalar::OldIndexDataFilter>>,
     progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
     merge_lone_segment: bool,
@@ -2819,6 +2856,15 @@ async fn merge_segments_inner(
     }
 
     let index_version = infer_source_index_version(&segments)?;
+    // The result contract carries the oldest source version, because that is
+    // the snapshot the merged rows were last known to be complete at. A
+    // partial round can finish out of order, so the first source is not
+    // necessarily the oldest.
+    let oldest_source_version = segments
+        .iter()
+        .map(|segment| segment.dataset_version)
+        .min()
+        .unwrap_or(merged_segment.dataset_version);
     let segment_uuid = Uuid::new_v4();
     let final_dir = indices_dir.clone().join(segment_uuid.to_string());
     let files = merge_segments_to_dir(
@@ -2826,6 +2872,7 @@ async fn merge_segments_inner(
         indices_dir,
         &final_dir,
         &segments,
+        source_dirs,
         row_filters.as_deref(),
         None,
         progress,
@@ -2841,6 +2888,7 @@ async fn merge_segments_inner(
         files: Some(files),
         clustering_id: None,
         metadata: Default::default(),
+        dataset_version: oldest_source_version,
         ..merged_segment
     };
     Ok(merged_segment)
@@ -2928,11 +2976,13 @@ async fn pack_row_major_rq_shard(
 /// The caller defines the source segment group explicitly. This helper reads
 /// those input segments directly from `indices/<segment_uuid>/` and writes the
 /// merged auxiliary/index files into `final_dir`.
+#[allow(clippy::too_many_arguments)]
 async fn merge_segments_to_dir(
     storage: &Storage,
     indices_dir: &Path,
     final_dir: &Path,
     segments: &[TableIndexMetadata],
+    source_dirs: Option<&[Path]>,
     row_filters: Option<&[lance_index::scalar::OldIndexDataFilter]>,
     _requested_index_type: Option<IndexType>,
     progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
@@ -2941,23 +2991,23 @@ async fn merge_segments_to_dir(
 
     debug_assert!(!segments.is_empty(), "merge helper needs a source segment");
 
+    // `source_dirs` already point at each segment directory; the fallback
+    // derives that from the shared index root.
+    let source_dir_for = |index: usize, segment: &TableIndexMetadata| {
+        source_dirs.map_or_else(
+            || indices_dir.clone().join(segment.uuid.to_string()),
+            |dirs| dirs[index].clone(),
+        )
+    };
     let aux_paths = segments
         .iter()
-        .map(|segment| {
-            indices_dir
-                .clone()
-                .join(segment.uuid.to_string())
-                .join(INDEX_AUXILIARY_FILE_NAME)
-        })
+        .enumerate()
+        .map(|(index, segment)| source_dir_for(index, segment).join(INDEX_AUXILIARY_FILE_NAME))
         .collect::<Vec<_>>();
     let source_index_paths = segments
         .iter()
-        .map(|segment| {
-            indices_dir
-                .clone()
-                .join(segment.uuid.to_string())
-                .join(INDEX_FILE_NAME)
-        })
+        .enumerate()
+        .map(|(index, segment)| source_dir_for(index, segment).join(INDEX_FILE_NAME))
         .collect::<Vec<_>>();
     let auxiliary_file = if let Some(row_filters) = row_filters {
         lance_index::vector::distributed::index_merger::merge_partial_vector_auxiliary_files_with_row_filters(
