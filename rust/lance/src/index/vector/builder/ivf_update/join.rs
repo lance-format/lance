@@ -804,6 +804,165 @@ mod tests {
                 source_batches[0].push(duplicate);
             }
         }
+        #[derive(Debug)]
+        struct CountingPartitionIndex {
+            inner: Arc<dyn VectorIndex>,
+            survivor_reads: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl lance_core::cache::DeepSizeOf for CountingPartitionIndex {
+            fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+                0
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl lance_index::Index for CountingPartitionIndex {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+
+            fn as_index(self: Arc<Self>) -> Arc<dyn lance_index::Index> {
+                self
+            }
+
+            fn statistics(&self) -> Result<serde_json::Value> {
+                self.inner.statistics()
+            }
+
+            async fn prewarm(&self) -> Result<()> {
+                self.inner.prewarm().await
+            }
+
+            fn index_type(&self) -> lance_index::IndexType {
+                self.inner.index_type()
+            }
+
+            async fn calculate_included_frags(&self) -> Result<RoaringBitmap> {
+                self.inner.calculate_included_frags().await
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl VectorIndex for CountingPartitionIndex {
+            async fn search(
+                &self,
+                query: &lance_index::vector::Query,
+                pre_filter: Arc<dyn lance_index::prefilter::PreFilter>,
+                metrics: &dyn lance_index::metrics::MetricsCollector,
+            ) -> Result<RecordBatch> {
+                self.inner.search(query, pre_filter, metrics).await
+            }
+
+            fn find_partitions(
+                &self,
+                query: &lance_index::vector::Query,
+            ) -> Result<(UInt32Array, Float32Array)> {
+                self.inner.find_partitions(query)
+            }
+
+            fn total_partitions(&self) -> usize {
+                self.inner.total_partitions()
+            }
+
+            async fn search_in_partition(
+                &self,
+                partition_id: usize,
+                query: &lance_index::vector::Query,
+                pre_filter: Arc<dyn lance_index::prefilter::PreFilter>,
+                metrics: &dyn lance_index::metrics::MetricsCollector,
+            ) -> Result<RecordBatch> {
+                self.inner
+                    .search_in_partition(partition_id, query, pre_filter, metrics)
+                    .await
+            }
+
+            fn is_loadable(&self) -> bool {
+                self.inner.is_loadable()
+            }
+
+            fn use_residual(&self) -> bool {
+                self.inner.use_residual()
+            }
+
+            async fn load(
+                &self,
+                reader: Arc<dyn lance_io::traits::Reader>,
+                offset: usize,
+                length: usize,
+            ) -> Result<Box<dyn VectorIndex>> {
+                self.inner.load(reader, offset, length).await
+            }
+
+            async fn partition_reader(
+                &self,
+                partition_id: usize,
+                with_vector: bool,
+                metrics: &dyn lance_index::metrics::MetricsCollector,
+            ) -> Result<datafusion::execution::SendableRecordBatchStream> {
+                if partition_id != 0 {
+                    self.survivor_reads
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                self.inner
+                    .partition_reader(partition_id, with_vector, metrics)
+                    .await
+            }
+
+            fn supports_row_id_only_partition_reader(&self) -> bool {
+                self.inner.supports_row_id_only_partition_reader()
+            }
+
+            async fn to_batch_stream(
+                &self,
+                with_vector: bool,
+            ) -> Result<datafusion::execution::SendableRecordBatchStream> {
+                self.inner.to_batch_stream(with_vector).await
+            }
+
+            fn num_rows(&self) -> u64 {
+                self.inner.num_rows()
+            }
+
+            fn row_ids(&self) -> Box<dyn Iterator<Item = &'_ u64> + '_> {
+                self.inner.row_ids()
+            }
+
+            async fn remap(
+                &mut self,
+                mapping: &lance_core::utils::row_addr_remap::RowAddrRemap,
+            ) -> Result<()> {
+                let _ = mapping;
+                unimplemented!()
+            }
+
+            fn ivf_model(&self) -> &lance_index::vector::ivf::storage::IvfModel {
+                self.inner.ivf_model()
+            }
+
+            fn quantizer(&self) -> lance_index::vector::quantizer::Quantizer {
+                self.inner.quantizer()
+            }
+
+            fn partition_size(&self, part_id: usize) -> usize {
+                self.inner.partition_size(part_id)
+            }
+
+            fn sub_index_type(
+                &self,
+            ) -> (
+                lance_index::vector::v3::subindex::SubIndexType,
+                lance_index::vector::quantizer::QuantizationType,
+            ) {
+                self.inner.sub_index_type()
+            }
+
+            fn metric_type(&self) -> DistanceType {
+                self.inner.metric_type()
+            }
+        }
+
+        let survivor_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut sources = Vec::new();
         for batches in source_batches {
             let id = Uuid::new_v4();
@@ -827,7 +986,7 @@ mod tests {
                 )))
                 .build()
                 .await?;
-            let index = Arc::new(
+            let inner: Arc<dyn VectorIndex> = Arc::new(
                 IVFIndex::<FlatIndex, FlatQuantizer>::try_new(
                     dataset.table_state.object_store.clone(),
                     dataset.indices_dir(),
@@ -840,7 +999,11 @@ mod tests {
                 )
                 .await?,
             );
-            index.prewarm_partitions(&[0]).await?;
+            inner.prewarm_partitions(&[0]).await?;
+            let index: Arc<dyn VectorIndex> = Arc::new(CountingPartitionIndex {
+                inner,
+                survivor_reads: survivor_reads.clone(),
+            });
             let source = if matches!(
                 case,
                 SurvivorRows::UnknownCoverage | SurvivorRows::RepeatedOldRows
@@ -907,8 +1070,7 @@ mod tests {
                 .finish(dataset.session().spill_store())
                 .await?,
         );
-        let store = &dataset.table_state.object_store;
-        store.io_stats_incremental();
+        survivor_reads.store(0, std::sync::atomic::Ordering::SeqCst);
         let (model, update) = update(
             &dataset,
             "vec",
@@ -922,7 +1084,7 @@ mod tests {
             8,
         )
         .await?;
-        let reads = store.io_stats_incremental().read_iops;
+        let reads = survivor_reads.load(std::sync::atomic::Ordering::SeqCst);
         let assignment = update.join_assignment().unwrap();
         assert_eq!(model.num_partitions(), 2);
         assert_eq!(&assignment.room[1..], &expected_room);
