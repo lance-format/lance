@@ -12,6 +12,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
+from lance.dataset import ColumnOrdering
 from lance.mem_wal import (
     CompactedSsTable,
     LsmPointLookupPlanner,
@@ -294,6 +295,57 @@ def test_lsm_scanner_with_memtables(tmp_path):
     assert len(offset_table) == 2, "Offset-only LSM scan should not require a limit"
 
 
+def test_lsm_scanner_order_by(tmp_path):
+    def rows(ids, names):
+        return pa.table({"id": ids, "name": names}, schema=_LOOKUP_SCHEMA)
+
+    ds = lance.write_dataset(
+        rows([3, 1, 5, 2, 4, 6], ["x", "z", "m", "y", "m", None]),
+        tmp_path / "base",
+        max_rows_per_file=2,
+    )
+    ds.initialize_mem_wal()
+    with ds.mem_wal_writer(str(uuid.uuid4())) as writer:
+        writer.put(rows([1, 3, 7], ["n", "w", "m"]))
+        writer.delete(pa.table({"id": [2]}))
+        writer.flush()
+        writer.put(rows([1, 8], ["a", None]))
+        writer.delete(pa.table({"id": [3]}))
+
+        order = [ColumnOrdering("name", ascending=False, nulls_first=False), "id"]
+        # Published order: 3(w), 1(n), 4/5/7(m), 6(NULL).
+        published = LsmScanner.latest(lance.dataset(ds.uri))
+        page = published.order_by(order).limit(2, 1).to_table()
+        assert page["id"].to_pylist() == [1, 4]
+        # Writer order: 4/5/7(m), 1(a), 6/8(NULL).
+        scanner = writer.lsm_scanner()
+        assert scanner.order_by(iter(order)) is scanner
+        assert scanner.limit(2, 1).to_reader().read_all()["id"].to_pylist() == [5, 7]
+        scanner.filter("id IN (8, 7, 6, 5, 4, 3, 2, 1, 1)").limit(3)
+        assert scanner.to_table()["id"].to_pylist() == [4, 5, 7]
+        assert scanner.limit(2, 1).to_table()["id"].to_pylist() == [5, 7]
+        ascending = scanner.order_by(["name", "id"]).limit().to_table()
+        assert ascending["id"].to_pylist() == [1, 4, 5, 7, 6, 8]
+        first = [ColumnOrdering("name", nulls_first=True), "id"]
+        assert scanner.order_by(first).limit(2).to_table()["id"].to_pylist() == [6, 8]
+
+
+def test_lsm_scanner_order_by_validation(tmp_path):
+    ds = _mem_wal_dataset(tmp_path)
+    scanner = LsmScanner.from_snapshots(ds, []).project(["id"])
+    with pytest.raises(TypeError, match="list of column names or ColumnOrdering"):
+        scanner.order_by("name")
+    with pytest.raises(TypeError, match="must contain column names or ColumnOrdering"):
+        scanner.order_by([1])
+    scanner.order_by(["name"])
+    assert scanner.count_rows() == 3
+    with pytest.raises(OSError, match="not in the scan projection"):
+        scanner.to_table()
+    assert scanner.order_by(None).to_table().num_rows == 3
+    with pytest.raises(ValueError, match="order_by column 'missing' not found"):
+        scanner.order_by(["missing"])
+
+
 def test_lsm_scanner_full_text_search_with_memtables(tmp_path):
     schema = pa.schema(
         [
@@ -334,6 +386,9 @@ def test_lsm_scanner_full_text_search_with_memtables(tmp_path):
         with pytest.raises(TypeError, match="FullTextQuery.*str"):
             scanner.full_text_search("user")  # type: ignore[arg-type]
         assert scanner.full_text_search(query) is scanner
+        with pytest.raises(OSError, match="order_by with vector or full-text search"):
+            scanner.order_by(["id"]).to_table()
+        scanner.order_by([])
         hits = scanner.with_row_address().with_memtable_gen().project(["id"]).to_table()
         columns = ["id", "_rowaddr", "_memtable_gen"]
         active = hits.select(columns).sort_by("id")

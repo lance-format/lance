@@ -7005,7 +7005,7 @@ mod tests {
         let keys = MERGE_BITMAP_BATCH_ROWS + 1;
         let mut dirs = Vec::new();
         let mut sources = Vec::new();
-        for source in 0..256 {
+        for source in 0..=MAX_OPEN_LOCAL_MERGE_SOURCES as u64 {
             let (dir, store) = test_util::index_store();
             let values = (0..keys).map(|i| Some(format!("k-{i:05}")));
             let stream = utf8_value_stream(values, (0..keys).map(|i| source * keys + i));

@@ -281,6 +281,12 @@ pub(in crate::scalar::inverted) fn expand_fuzzy_vocabulary<'a>(
 }
 
 impl InvertedIndex {
+    pub(in crate::scalar::inverted) fn contains_token(&self, token: &str) -> bool {
+        self.partitions
+            .iter()
+            .any(|partition| partition.map(token).is_some())
+    }
+
     /// Add this segment's lexicographically smallest fuzzy candidates for one
     /// compiled query-token automaton to a caller-owned cross-segment merge
     /// set.

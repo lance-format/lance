@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Root collection for a single distinct required term and up to three SHOULD clauses.
+//! Root collection for a single distinct required term and up to three optional terms.
 
 use super::{
-    CollectionStatus, FtsQuery, LoadedLeaf, MetricsCollector, PreparedLeaf, Result, ScoredRow,
-    TopKCollector, WandDocuments,
+    CollectionStatus, FtsQuery, LoadedLeaf, MetricsCollector, Operator, PreparedLeaf, Result,
+    ScoredRow, TopKCollector, WandDocuments,
 };
 use std::ops::ControlFlow;
 
@@ -22,7 +22,10 @@ tokio::task_local! {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Eligible(reqopt::Layout);
+pub(super) struct Eligible {
+    layout: reqopt::Layout,
+    grouped: bool,
+}
 
 pub(super) fn query_eligibility(query: &FtsQuery, leaves: &[PreparedLeaf]) -> Option<Eligible> {
     let FtsQuery::Boolean(query) = query else {
@@ -33,7 +36,7 @@ pub(super) fn query_eligibility(query: &FtsQuery, leaves: &[PreparedLeaf]) -> Op
     };
     if !query.must_not.is_empty()
         || !matches!(query.must.len(), 1..=3)
-        || !matches!(query.should.len(), 1..=3)
+        || !matches!(query.should.len(), 1..=reqopt::MAX_OPTIONAL_TERMS)
         || leaves.len() != query.must.len() + query.should.len()
         || !query.should.iter().chain(&query.must).all(|clause| {
             matches!(clause, FtsQuery::Match(term)
@@ -43,13 +46,48 @@ pub(super) fn query_eligibility(query: &FtsQuery, leaves: &[PreparedLeaf]) -> Op
             leaf.params.phrase_slop.is_none()
                 && !leaf.params.expands_vocabulary()
                 && leaf.params.wand_factor == 1.0
-                && leaf.query.tokens().len() == 1
         })
     {
         return None;
     }
-    // Preparation visits SHOULD before MUST. A prepared scorer can be
-    // supplied per leaf, so matching token text alone does not imply that
+    // Preparation visits SHOULD before MUST. With exactly two leaves,
+    // the nonempty clause lists above must each contain one Match.
+    // A single OR leaf has the same optional subtotal as its terms in
+    // separate SHOULD clauses. Multiple multi-term leaves would change
+    // the f32 parentheses. Keep the original scorer on every posting.
+    if let [optional, driver] = leaves
+        && optional.query.tokens().len() > 1
+    {
+        let tokens = optional.query.tokens();
+        let required = driver.query.tokens();
+        if optional.operator != Operator::Or
+            || tokens.len() > reqopt::MAX_OPTIONAL_TERMS
+            || required.len() != 1
+        {
+            return None;
+        }
+        let mut layout = reqopt::Layout::new(1);
+        for i in 0..tokens.len() {
+            let term = tokens.get_token(i);
+            if term == required.get_token(0)
+                || (0..i).any(|j| tokens.get_token(j) == term)
+                || (i > 0
+                    && (tokens.position(i) <= tokens.position(i - 1)
+                        || tokens.term_group(i) <= tokens.term_group(i - 1)))
+            {
+                return None;
+            }
+            layout.push_new();
+        }
+        return Some(Eligible {
+            layout,
+            grouped: true,
+        });
+    }
+    if !leaves.iter().all(|leaf| leaf.query.tokens().len() == 1) {
+        return None;
+    }
+    // A scorer can be supplied per leaf, so matching token text alone does not imply that
     // two occurrences can reuse a score or its impact bound.
     let (optional, must) = leaves.split_at(query.should.len());
     let driver = must.last()?;
@@ -91,15 +129,42 @@ pub(super) fn query_eligibility(query: &FtsQuery, leaves: &[PreparedLeaf]) -> Op
             layout.push_new();
         }
     }
-    Some(Eligible(layout))
+    Some(Eligible {
+        layout,
+        grouped: false,
+    })
 }
 
 impl Eligible {
     pub(super) fn partition(self, leaves: &[LoadedLeaf]) -> Option<(Self, usize)> {
-        let cost = reqopt::eligible_required_cost(
-            leaves.iter().map(|leaf| leaf.postings.as_slice()),
-            self.0,
-        )?;
+        let cost = if self.grouped {
+            let [optional, driver] = leaves else {
+                return None;
+            };
+            // Stop-word removal can leave gaps in term indices. Only their
+            // order matters for the optional subtotal. The cost guard checks
+            // the posting count against the layout to reject missing terms.
+            let terms = &optional.postings;
+            if terms
+                .windows(2)
+                .any(|pair| pair[0].term_index() >= pair[1].term_index())
+            {
+                return None;
+            }
+            reqopt::eligible_required_cost(
+                (0..terms.len().checked_add(1)?).map(|i| {
+                    terms
+                        .get(i)
+                        .map_or(driver.postings.as_slice(), std::slice::from_ref)
+                }),
+                self.layout,
+            )?
+        } else {
+            reqopt::eligible_required_cost(
+                leaves.iter().map(|leaf| leaf.postings.as_slice()),
+                self.layout,
+            )?
+        };
         Some((self, cost))
     }
 }
@@ -114,7 +179,7 @@ pub(super) fn collect<D: WandDocuments, K: Copy + Ord>(
 ) -> Result<CollectionStatus> {
     // Specialize the collector as well as the scoring loop. Each query
     // selects once, before constructing the per-document callback.
-    let (Eligible(layout), _) = plan;
+    let layout = plan.0.layout;
     if layout.shared() {
         collect_plan::<true, D, K>(documents, leaves, plan, metrics, collector, map_document)
     } else {
@@ -125,7 +190,7 @@ pub(super) fn collect<D: WandDocuments, K: Copy + Ord>(
 fn collect_plan<const SHARED: bool, D: WandDocuments, K: Copy + Ord>(
     documents: &D,
     mut leaves: Vec<LoadedLeaf>,
-    (Eligible(layout), required_cost): (Eligible, usize),
+    (Eligible { layout, .. }, required_cost): (Eligible, usize),
     metrics: &dyn MetricsCollector,
     collector: &mut TopKCollector<K>,
     mut map_document: impl FnMut(u64) -> Result<Option<K>>,
@@ -151,9 +216,15 @@ fn collect_plan<const SHARED: bool, D: WandDocuments, K: Copy + Ord>(
         (&mut required.postings[0], required.scorer.as_ref()),
         optional
             .iter_mut()
+            .flat_map(|leaf| {
+                let scorer = leaf.scorer.as_ref();
+                leaf.postings
+                    .iter_mut()
+                    .map(move |posting| (posting, scorer))
+            })
             .enumerate()
             .filter(|(i, _)| layout.is_source(*i))
-            .map(|(_, leaf)| (&mut leaf.postings[0], leaf.scorer.as_ref())),
+            .map(|(_, term)| term),
         metrics,
         || competitive_score.get(),
         |key, score| {
