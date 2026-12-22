@@ -7,19 +7,25 @@
 //! column is compared with. That is exact when the cast keeps every value, but
 //! `CAST(price AS INT) = 5` became `price = 5.00`, which misses a price of 5.30,
 //! and `TRY_CAST(big AS INT) != 5` became `big != 5`, which matches a value that
-//! does not fit and should be NULL. [`CastPreservingSimplifier`] shows such a
-//! cast to the simplifier as an opaque column and puts it back afterwards.
+//! does not fit and should be NULL (or, for `CAST`, an overflow error).
+//! [`CastPreservingSimplifier`] shows such a cast to the simplifier as an
+//! opaque column, or as an opaque volatile function when the cast is volatile,
+//! and puts it back afterwards.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_schema::{DataType, Field, Fields};
+use arrow_schema::{DataType, Field, FieldRef, Fields};
+use datafusion::common::internal_err;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, DFSchema};
 use datafusion::error::Result;
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::interval_arithmetic::NullableInterval;
-use datafusion::logical_expr::{Cast, ExprSchemable, TryCast};
+use datafusion::logical_expr::{
+    Cast, ColumnarValue, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, Signature, TryCast, Volatility,
+};
 use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
 use datafusion::prelude::Expr;
 use datafusion::scalar::ScalarValue;
@@ -82,16 +88,32 @@ impl CastPreservingSimplifier {
                     ),
                     other => other,
                 };
-                let known = casts.iter().position(|other| *other == cast);
-                let name = format!("{prefix}{}", known.unwrap_or(casts.len()));
-                if known.is_none() {
-                    fields.push(Field::new(
-                        &name,
-                        cast.get_type(schema.as_ref())?,
-                        cast.nullable(schema.as_ref())?,
-                    ));
+                let field = Field::new(
+                    format!("{prefix}{}", casts.len()),
+                    cast.get_type(schema.as_ref())?,
+                    cast.nullable(schema.as_ref())?,
+                );
+                // Each evaluation of a volatile cast can differ, so every one
+                // gets its own placeholder, which is volatile too.
+                if cast.is_volatile() {
                     casts.push(cast);
+                    let placeholder = VolatilePlaceholder::new(field);
+                    return Ok(Transformed::yes(Expr::ScalarFunction(
+                        ScalarFunction::new_udf(
+                            Arc::new(ScalarUDF::new_from_impl(placeholder)),
+                            vec![],
+                        ),
+                    )));
                 }
+                let name = match casts.iter().position(|other| *other == cast) {
+                    Some(known) => format!("{prefix}{known}"),
+                    None => {
+                        let name = field.name().clone();
+                        fields.push(field);
+                        casts.push(cast);
+                        name
+                    }
+                };
                 Ok(Transformed::yes(Expr::Column(Column::from_name(name))))
             })?
             .data;
@@ -104,14 +126,19 @@ impl CastPreservingSimplifier {
             .build();
         let expr = self.simplify_in(context, expr)?;
 
-        let hidden_cast = |column: &Column| {
-            let index = column.name.strip_prefix(&prefix)?;
+        let hidden_cast = |name: &str| {
+            let index = name.strip_prefix(&prefix)?;
             casts.get(index.parse::<usize>().ok()?).cloned()
         };
         Ok(expr
             .transform_up(|node| {
                 let cast = match &node {
-                    Expr::Column(column) => hidden_cast(column),
+                    Expr::Column(column) => hidden_cast(&column.name),
+                    Expr::ScalarFunction(ScalarFunction { func, args })
+                        if args.is_empty() && func.inner().is::<VolatilePlaceholder>() =>
+                    {
+                        hidden_cast(func.name())
+                    }
                     _ => None,
                 };
                 Ok(match cast {
@@ -147,7 +174,7 @@ fn value_changing_cast(expr: &Expr, schema: &DFSchema) -> Option<Expr> {
         _ => return None,
     };
     let source = input.get_type(schema).ok()?;
-    if !input.any_column_refs() || !changes_values(&source, &target, is_try) {
+    if !input.any_column_refs() || !changes_values(&source, &target) {
         return None;
     }
     Some(match expr {
@@ -160,12 +187,52 @@ fn value_changing_cast(expr: &Expr, schema: &DFSchema) -> Option<Expr> {
 }
 
 /// Whether a cast between two of the exact numeric types whose casts DataFusion
-/// unwraps can drop fractional digits or, for `TRY_CAST`, turn a value into NULL.
-fn changes_values(source: &DataType, target: &DataType, is_try: bool) -> bool {
+/// unwraps can drop fractional digits or meet a value that does not fit, which
+/// `TRY_CAST` turns into NULL and `CAST` reports as an error.
+fn changes_values(source: &DataType, target: &DataType) -> bool {
     let (Some(source_scale), Some(target_scale)) = (scale(source), scale(target)) else {
         return false;
     };
-    source_scale > target_scale || (is_try && !holds_every_value(source, target))
+    source_scale > target_scale || !holds_every_value(source, target)
+}
+
+/// Stands for a volatile cast while the simplifier runs. It is volatile itself,
+/// so the simplifier neither merges nor reorders evaluations of it.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct VolatilePlaceholder {
+    field: FieldRef,
+    signature: Signature,
+}
+
+impl VolatilePlaceholder {
+    fn new(field: Field) -> Self {
+        Self {
+            field: Arc::new(field),
+            signature: Signature::nullary(Volatility::Volatile),
+        }
+    }
+}
+
+impl ScalarUDFImpl for VolatilePlaceholder {
+    fn name(&self) -> &str {
+        self.field.name()
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(self.field.data_type().clone())
+    }
+
+    fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
+        Ok(self.field.clone())
+    }
+
+    fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        internal_err!("{} stands for a cast and is never evaluated", self.name())
+    }
 }
 
 fn scale(data_type: &DataType) -> Option<i8> {
@@ -213,23 +280,21 @@ mod tests {
     use rstest::rstest;
 
     #[rstest]
-    #[case::fraction_to_integer(DataType::Decimal128(10, 2), DataType::Int32, true, true)]
-    #[case::smaller_scale(DataType::Decimal128(10, 2), DataType::Decimal128(10, 1), true, true)]
-    #[case::larger_scale(DataType::Decimal128(10, 2), DataType::Decimal128(12, 4), false, false)]
-    #[case::fewer_digits(DataType::Decimal128(10, 2), DataType::Decimal128(5, 2), false, true)]
-    #[case::narrower_integer(DataType::Int64, DataType::Int32, false, true)]
-    #[case::wider_integer(DataType::Int32, DataType::Int64, false, false)]
-    #[case::unsigned_to_signed(DataType::UInt32, DataType::Int32, false, true)]
-    #[case::unsigned_to_wider_signed(DataType::UInt32, DataType::Int64, false, false)]
-    #[case::signed_to_unsigned(DataType::Int32, DataType::UInt64, false, true)]
-    #[case::integer_to_string(DataType::Int32, DataType::Utf8, false, false)]
+    #[case::fraction_to_integer(DataType::Decimal128(10, 2), DataType::Int32, true)]
+    #[case::smaller_scale(DataType::Decimal128(10, 2), DataType::Decimal128(10, 1), true)]
+    #[case::larger_scale(DataType::Decimal128(10, 2), DataType::Decimal128(12, 4), false)]
+    #[case::fewer_digits(DataType::Decimal128(10, 2), DataType::Decimal128(5, 2), true)]
+    #[case::narrower_integer(DataType::Int64, DataType::Int32, true)]
+    #[case::wider_integer(DataType::Int32, DataType::Int64, false)]
+    #[case::unsigned_to_signed(DataType::UInt32, DataType::Int32, true)]
+    #[case::unsigned_to_wider_signed(DataType::UInt32, DataType::Int64, false)]
+    #[case::signed_to_unsigned(DataType::Int32, DataType::UInt64, true)]
+    #[case::integer_to_string(DataType::Int32, DataType::Utf8, false)]
     fn test_changes_values(
         #[case] source: DataType,
         #[case] target: DataType,
-        #[case] cast: bool,
-        #[case] try_cast: bool,
+        #[case] expected: bool,
     ) {
-        assert_eq!(changes_values(&source, &target, false), cast);
-        assert_eq!(changes_values(&source, &target, true), try_cast);
+        assert_eq!(changes_values(&source, &target), expected);
     }
 }

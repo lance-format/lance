@@ -2076,7 +2076,6 @@ mod tests {
     #[rstest]
     #[case::wider("CAST(i AS BIGINT) = 5")]
     #[case::try_wider("TRY_CAST(i AS BIGINT) = 5")]
-    #[case::narrower_integer("CAST(big AS INT) = 5")]
     fn test_value_preserving_casts_are_unwrapped(#[case] filter: &str) {
         let batch = arrow_array::record_batch!(("i", Int32, [5]), ("big", Int64, [5])).unwrap();
         let planner = Planner::new(batch.schema());
@@ -2085,6 +2084,97 @@ mod tests {
             .unwrap();
         // A cast left on the column would hide it from a scalar index.
         assert!(!expr.to_string().contains("CAST"), "{expr}");
+    }
+
+    #[rstest]
+    #[case::not_equal("CAST(big AS INT) != 5")]
+    #[case::not_in_list("CAST(big AS INT) NOT IN (5, 9)")]
+    #[case::fewer_digits("CAST(price AS DECIMAL(5, 2)) != 5")]
+    fn test_overflowing_casts_still_fail(#[case] filter: &str) {
+        // Each column holds one value that does not fit the cast type.
+        let price = Decimal128Array::from(vec![530, 1_234_567])
+            .with_precision_and_scale(10, 2)
+            .unwrap();
+        let big = Int64Array::from(vec![5, 3_000_000_000]);
+        let batch = RecordBatch::try_from_iter([
+            ("price", Arc::new(price) as ArrayRef),
+            ("big", Arc::new(big) as ArrayRef),
+        ])
+        .unwrap();
+        let planner = Planner::new(batch.schema());
+        let expr = planner.parse_filter(filter).unwrap();
+        let evaluate = |expr: &Expr| planner.create_physical_expr(expr).unwrap().evaluate(&batch);
+        // The unsimplified filter, only coerced so that it can be planned.
+        let schema = Arc::new(DFSchema::try_from(batch.schema().as_ref().clone()).unwrap());
+        let coerced = datafusion::optimizer::simplify_expressions::ExprSimplifier::new(
+            SimplifyContext::builder().with_schema(schema.clone()).build(),
+        )
+        .coerce(expr.clone(), &schema)
+        .unwrap();
+        assert!(evaluate(&coerced).is_err());
+        let optimized = planner.optimize_expr(expr).unwrap();
+        let result = evaluate(&optimized);
+        assert!(result.is_err(), "{optimized}: {result:?}");
+    }
+
+    #[rstest]
+    #[case::equal_casts(false)]
+    #[case::equal_try_casts(true)]
+    fn test_repeated_volatile_casts_are_evaluated_separately(#[case] is_try: bool) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Returns 5 and 6 in turn, so two calls never agree.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let udf_calls = calls.clone();
+        let alternating = datafusion::logical_expr::create_udf(
+            "alternating",
+            vec![DataType::Int32],
+            DataType::Int64,
+            Volatility::Volatile,
+            Arc::new(move |_| {
+                let call = udf_calls.fetch_add(1, Ordering::SeqCst) as i64;
+                Ok(ColumnarValue::Scalar(ScalarValue::Int64(Some(
+                    5 + call % 2,
+                ))))
+            }),
+        );
+        let input = Box::new(alternating.call(vec![col("id")]));
+        let cast = if is_try {
+            Expr::TryCast(datafusion::logical_expr::TryCast::new(
+                input,
+                DataType::Int32,
+            ))
+        } else {
+            Expr::Cast(datafusion::logical_expr::Cast::new(input, DataType::Int32))
+        };
+        let batch = arrow_array::record_batch!(("id", Int32, [0])).unwrap();
+        let planner = Planner::new(batch.schema());
+        let evaluate = |expr: &Expr| {
+            calls.store(0, Ordering::SeqCst);
+            planner
+                .create_physical_expr(expr)
+                .unwrap()
+                .evaluate(&batch)
+                .unwrap()
+                .into_array(batch.num_rows())
+                .unwrap()
+        };
+        for expr in [
+            cast.clone().eq(cast.clone()),
+            cast.clone()
+                .eq(cast.clone())
+                .and(cast.clone().eq(lit(5i32))),
+            cast.clone()
+                .eq(lit(5i32))
+                .and(cast.clone().not_eq(lit(5i32))),
+        ] {
+            let expected = evaluate(&expr);
+            let optimized = planner.optimize_expr(expr).unwrap();
+            assert_eq!(
+                evaluate(&optimized).as_ref(),
+                expected.as_ref(),
+                "{optimized}"
+            );
+        }
     }
 
     #[test]

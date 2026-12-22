@@ -3258,3 +3258,63 @@ async fn test_filter_and_delete_with_value_changing_cast(
         .collect::<Vec<_>>();
     assert_eq!(ids, expected);
 }
+
+#[rstest]
+#[case::not_equal("CAST(big AS INT) != 5")]
+#[case::equal("CAST(big AS INT) = 3000000000")]
+#[case::fewer_digits("CAST(price AS DECIMAL(5, 2)) != 5")]
+#[tokio::test]
+async fn test_filter_and_delete_with_overflowing_cast_fail(
+    #[case] filter: &str,
+    #[values(false, true)] indexed: bool,
+) {
+    // `big` and `price` each hold one value that does not fit the cast type.
+    let price = Decimal128Array::from(vec![530, 500, 1_234_567])
+        .with_precision_and_scale(10, 2)
+        .unwrap();
+    let batch = RecordBatch::try_from_iter([
+        ("id", Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef),
+        ("price", Arc::new(price) as ArrayRef),
+        (
+            "big",
+            Arc::new(Int64Array::from(vec![5, 3_000_000_000, 7])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    // Without simplification the cast reports the overflow.
+    let planner = lance_datafusion::planner::Planner::new(batch.schema());
+    let unsimplified = planner
+        .create_physical_expr(&planner.parse_filter(filter).unwrap())
+        .unwrap();
+    assert!(unsimplified.evaluate(&batch).is_err());
+
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    if indexed {
+        for column in ["price", "big"] {
+            dataset
+                .create_index(
+                    &[column],
+                    IndexType::BTree,
+                    None,
+                    &ScalarIndexParams::default(),
+                    false,
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    let mut scan = dataset.scan();
+    scan.filter(filter).unwrap();
+    let result = scan.try_into_batch().await;
+    assert!(result.is_err(), "{result:?}");
+
+    assert!(dataset.delete(filter).await.is_err());
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 3);
+}
