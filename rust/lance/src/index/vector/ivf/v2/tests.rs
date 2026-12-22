@@ -37,6 +37,7 @@ use crate::dataset::{InsertBuilder, UpdateBuilder, WriteMode, WriteParams};
 use crate::index::DatasetIndexExt;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::prefilter::DatasetPreFilter;
+use crate::index::vector::coarse_quantizer::CoarseQuantizerFingerprint;
 use crate::index::vector::details::{
     target_partition_size_from_details, vector_index_details_default,
 };
@@ -4482,7 +4483,7 @@ async fn test_vector_index_types_use_physical_files_and_cache_only_types() {
     let flat_segment = build_vector_segment(&mut dataset, &flat, vec![2, 3]).await;
     // A single-segment raw commit may supply syntactically valid details
     // copied from another index. A query still searches the actual RQ file.
-    rq_segment.index_details = Some(Arc::new(vector_index_details(&flat, Some(64))));
+    rq_segment.index_details = Some(Arc::new(vector_index_details(&flat, Some(64), None)));
     let (rq_uuid, flat_uuid) = (rq_segment.uuid, flat_segment.uuid);
     let mut dataset = commit_raw_index_segments(
         &dataset,
@@ -4927,6 +4928,19 @@ async fn test_merge_existing_hnsw_segments_rebuilds_graph(
         .commit_existing_index_segments("vector_idx", "vector", vec![merged])
         .await
         .unwrap();
+
+    let logical = dataset
+        .open_logical_vector_index("vector", "vector_idx")
+        .await
+        .unwrap();
+    let (metadata, index) = logical.iter().next().unwrap();
+    let expected =
+        CoarseQuantizerFingerprint::from_model(index.ivf_model(), index.metric_type()).unwrap();
+    assert_eq!(
+        CoarseQuantizerFingerprint::from_metadata(metadata),
+        Some(expected),
+        "distributed {expected_index_type} must preserve its final routing identity through merge"
+    );
 
     let stats = dataset.index_statistics("vector_idx").await.unwrap();
     let stats: serde_json::Value = serde_json::from_str(&stats).unwrap();
