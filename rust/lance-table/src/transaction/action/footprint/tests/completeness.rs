@@ -92,6 +92,14 @@ const CHILD_ADDED: Exception = Exception {
              Part::NewRowSchema",
 };
 
+const CHILD_REDEFINES_NOTHING: Exception = Exception {
+    name: "child_added_redefines_nothing",
+    reason: "a pending MemWAL write need not see a child added under a struct \
+             (Forbid::FieldsRedefined): a row still in the WAL reads the child back as null, \
+             and one it writes to the table declares Part::NewRowSchema; attaching the MemWAL \
+             first and adding the child after is accepted too",
+};
+
 const NEW_ROW_SCHEMA: Exception = Exception {
     name: "new_row_schema_is_read_by_writers",
     reason: "Part::NewRowSchema is declared by writers of rows and values; the change that \
@@ -140,6 +148,7 @@ const EXCEPTIONS: &[&Exception] = &[
     &RESTAMP_COMMUTES,
     &DROP_TOMBSTONES,
     &CHILD_ADDED,
+    &CHILD_REDEFINES_NOTHING,
     &NEW_ROW_SCHEMA,
     &COVERAGE_WITHDRAWN,
     &SPENT_SEGMENT,
@@ -154,26 +163,15 @@ struct KnownGap {
     reason: &'static str,
 }
 
-const KNOWN_GAPS: &[KnownGap] = &[
-    KnownGap {
-        cases: &["Rewrite", "Rewrite_with_deletions"],
-        violation: "Did.supplied_row_ids",
-        reason: "suspected bug: on a table with stable row ids, a legacy Rewrite's new fragments \
+const KNOWN_GAPS: &[KnownGap] = &[KnownGap {
+    cases: &["Rewrite", "Rewrite_with_deletions"],
+    violation: "Did.supplied_row_ids",
+    reason: "suspected bug: on a table with stable row ids, a legacy Rewrite's new fragments \
              carry the row ids of the rows they keep, but its footprint does not record them, \
              so a pending writer's Forbid::RowIds over the same ids misses it; the action-set \
              compaction records them. Repro: Rewrite of fragment 0 into one fragment carrying \
              row ids 0..3, read at the stable fixture",
-    },
-    KnownGap {
-        cases: &["add_child_under_s", "add_backed_child_under_s"],
-        violation: "Did.redefines_fields",
-        reason: "suspected bug: a child added under a committed struct changes the struct's \
-             definition, but AddField does not record it, so a pending MemWAL write lands over \
-             it (Forbid::FieldsRedefined) holding rows without the child; a legacy Merge adding \
-             the same child records it and conflicts. Repro: a MemWAL segment added over \
-             AddField of y under s, both read at the plain fixture",
-    },
-];
+}];
 
 #[derive(Debug, Clone, PartialEq)]
 enum Violation {
@@ -1534,22 +1532,9 @@ impl Diff<'_> {
                 map: ConfigMap::Field(field),
                 ..
             } => self.drop_of(*field),
-            Part::FieldDefinition(field) => {
-                let was = self.read.schema.field_by_id(*field)?;
-                let now = self.latest.schema.field_by_id(*field)?;
-                let children = |field: &Field| -> Vec<i32> {
-                    field.children.iter().map(|child| child.id).collect()
-                };
-                let only_children_added = Field {
-                    children: vec![],
-                    ..was.clone()
-                } == Field {
-                    children: vec![],
-                    ..now.clone()
-                } && children(now).starts_with(&children(was));
-                (only_children_added && self.declares(&Part::FieldExists(*field)))
-                    .then_some(&CHILD_ADDED)
-            }
+            Part::FieldDefinition(field) => (self.only_gained_children(*field)
+                && self.declares(&Part::FieldExists(*field)))
+            .then_some(&CHILD_ADDED),
             Part::NewRowSchema => self.new_row_schema_serialized().then_some(&NEW_ROW_SCHEMA),
             // Fragments pruned of a dropped field's files and overlays, which
             // the fragment parts compare with the field tombstoned.
@@ -1560,6 +1545,21 @@ impl Diff<'_> {
                 .then_some(&DROP_TOMBSTONES),
             _ => None,
         }
+    }
+
+    /// Whether children added after those it had are all that changed in
+    /// `field`'s definition.
+    fn only_gained_children(&self, field: i32) -> bool {
+        let (Some(was), Some(now)) = (
+            self.read.schema.field_by_id(field),
+            self.latest.schema.field_by_id(field),
+        ) else {
+            return false;
+        };
+        let (name, nullable, logical_type, children) = window::definition(was);
+        let (new_name, new_nullable, new_logical_type, new_children) = window::definition(now);
+        (name, nullable, logical_type) == (new_name, new_nullable, new_logical_type)
+            && new_children.starts_with(&children)
     }
 
     /// Whether every change that moved [`Part::NewRowSchema`] is serialized
@@ -1747,7 +1747,11 @@ impl Diff<'_> {
         }
         for field in self.read_fields() {
             if self.window.changed(&Part::FieldDefinition(field)) && !did.redefines_fields {
-                missing("Did.redefines_fields", format!("field {field}"));
+                if self.only_gained_children(field) {
+                    exceptions.push(CHILD_REDEFINES_NOTHING.name);
+                } else {
+                    missing("Did.redefines_fields", format!("field {field}"));
+                }
             }
         }
         if self.window.changed(&Part::Schema) && !did.has_schema_changes {

@@ -1532,9 +1532,10 @@ fn test_a_write_into_a_new_fragment_over_a_cast(
 
 /// A MemWAL attached or advanced holds rows matched to fields by id and
 /// definition as it read them, so it cannot land over a field removed or
-/// redefined since. A column added redefines nothing. The other way round
-/// the footprint lets the change land: the manifest build refuses the ones a
-/// MemWAL cannot take.
+/// redefined since. A column added redefines nothing, nor does a child added
+/// under a struct: a row written without it reads it back as null. The other
+/// way round the footprint lets the change land: the manifest build refuses the
+/// ones a MemWAL cannot take.
 #[rstest]
 #[case::a_legacy_cast(legacy_cast_c(), Conflicts)]
 #[case::a_legacy_drop(legacy_drop_c(&table()), Conflicts)]
@@ -1542,6 +1543,7 @@ fn test_a_write_into_a_new_fragment_over_a_cast(
 #[case::an_action_drop(drop_c(), Conflicts)]
 #[case::an_action_rename(alter_c(|alter| alter.with_name("d")), Conflicts)]
 #[case::an_action_add(add_column(true), Lands)]
+#[case::an_action_child_add(add_child_under_s(), Lands)]
 fn test_a_memwal_over_a_schema_change(
     #[case] change: Operation,
     #[case] expected: Outcome,
