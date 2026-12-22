@@ -4166,7 +4166,7 @@ async fn partitioned_fixture(uri: &str) -> Dataset {
 /// partitioned into {10, 11}. S stores addresses in 0, which the history maps
 /// to 10, and FM has no batch remapper, so the reader leaves S out of
 /// coverage. Returns the dataset and S.
-async fn fm_segment_over_a_destination(uri: &str) -> (Dataset, IndexMetadata) {
+async fn fm_segment_built_before_a_partition(uri: &str) -> (Dataset, IndexMetadata) {
     let mut dataset = disk_fixture(uri).await;
     let s = staged_segment(&mut dataset, "text", IndexType::Fm, vec![0]).await;
     dataset
@@ -4204,9 +4204,9 @@ async fn assert_replaced_by(dir: &str, version: u64, s: Uuid, incoming: &IndexMe
 /// to {10}.
 #[tokio::test]
 #[serial_test::serial(frag_reuse_maintenance)]
-async fn a_segment_without_a_batch_remapper_can_still_be_replaced_over_the_same_fragments() {
+async fn a_segment_without_a_batch_remapper_can_be_replaced_over_its_destinations() {
     let dir = TempStrDir::default();
-    let (mut dataset, s) = fm_segment_over_a_destination(dir.as_str()).await;
+    let (mut dataset, s) = fm_segment_built_before_a_partition(dir.as_str()).await;
     let version = dataset.manifest.version;
     let incoming = staged_segment(&mut dataset, "text", IndexType::Fm, vec![10]).await;
     assert_eq!(
@@ -4226,7 +4226,7 @@ async fn a_segment_without_a_batch_remapper_can_still_be_replaced_over_the_same_
 #[serial_test::serial(frag_reuse_maintenance)]
 async fn a_segment_without_a_batch_remapper_can_be_replaced_by_one_over_more_fragments() {
     let dir = TempStrDir::default();
-    let (dataset, s) = fm_segment_over_a_destination(dir.as_str()).await;
+    let (dataset, s) = fm_segment_built_before_a_partition(dir.as_str()).await;
     let mut dataset = append_scalar_rows(dataset, 8, 4).await;
     let appended = *fragment_ids(&dataset).iter().max().unwrap();
     assert!(appended > 11);
@@ -4323,7 +4323,7 @@ async fn mixed_removals_land_when_each_is_supplied_again() {
 #[serial_test::serial(frag_reuse_maintenance)]
 async fn a_replacement_is_decided_again_after_a_concurrent_append() {
     let dir = TempStrDir::default();
-    let (dataset, s) = fm_segment_over_a_destination(dir.as_str()).await;
+    let (dataset, s) = fm_segment_built_before_a_partition(dir.as_str()).await;
     let mut stale = dataset.clone();
     let incoming = staged_segment(&mut stale, "text", IndexType::Fm, vec![10]).await;
     let latest = append_scalar_rows(dataset, 8, 4).await;
@@ -4349,7 +4349,7 @@ async fn a_failed_conditional_write_is_returned_not_decided_again(
     #[case] failure: crate::utils::test::AmbiguousFailure,
 ) {
     let dir = TempStrDir::default();
-    let (dataset, s) = fm_segment_over_a_destination(dir.as_str()).await;
+    let (dataset, s) = fm_segment_built_before_a_partition(dir.as_str()).await;
     let version = dataset.manifest.version;
     drop(dataset);
     let handler = Arc::new(crate::utils::test::AmbiguousCommitHandler::default());
