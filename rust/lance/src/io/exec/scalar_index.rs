@@ -8,7 +8,7 @@ use super::utils::{IndexMetrics, InstrumentedRecordBatchStreamAdapter};
 use crate::{
     Dataset,
     dataset::rowids::{
-        load_row_id_sequences, row_id_index_for_translation, translate_addr_treemap_to_row_ids,
+        load_row_id_sequences, translate_addr_treemap_to_row_ids,
         translate_row_id_mask_to_row_addrs, translate_row_id_plain_mask_to_row_addrs,
     },
     index::{
@@ -82,17 +82,12 @@ impl ScalarIndexLoader for Dataset {
     ) -> Result<NullableIndexExprResult> {
         // Addresses and row ids only diverge under stable row ids; otherwise the
         // id is the address and there is nothing to translate.
-        let Some(row_id_index) = row_id_index_for_translation(self).await? else {
+        if !self.manifest.uses_stable_row_ids() {
             return Ok(result.with_domain(MaskDomain::RowAddress));
-        };
+        }
 
         result
-            .try_map(|mask| {
-                std::future::ready(translate_row_id_mask_to_row_addrs(
-                    row_id_index.as_ref(),
-                    mask,
-                ))
-            })
+            .try_map(|mask| translate_row_id_mask_to_row_addrs(self, mask))
             .await
             .map(|r| r.with_domain(MaskDomain::RowAddress))
     }
@@ -307,7 +302,7 @@ impl ScalarIndexLoader for ScopedScalarIndexLoader<'_> {
 }
 
 /// Finalize an [`IndexExprResult`] to row-address domain, converting via the
-/// dataset's row-id index if it is currently row-id domain (e.g. a lone
+/// dataset's fragment lookups if it is currently row-id domain (e.g. a lone
 /// Inverted/NGram/MinHashLSH predicate, or a legacy pre-migration BTree/Bitmap
 /// segment, with no address-domain sibling to force conversion during `And`/
 /// `Or` combination — see `ScalarIndexExpr::evaluate_with_options`). A no-op
@@ -319,16 +314,8 @@ pub(crate) async fn finalize_to_row_addrs(
     if result.domain == MaskDomain::RowAddress {
         return Ok(result);
     }
-    let Some(row_id_index) = row_id_index_for_translation(dataset).await? else {
-        return Ok(result.with_domain(MaskDomain::RowAddress));
-    };
     result
-        .try_map(|mask| {
-            std::future::ready(translate_row_id_plain_mask_to_row_addrs(
-                row_id_index.as_ref(),
-                mask,
-            ))
-        })
+        .try_map(|mask| translate_row_id_plain_mask_to_row_addrs(dataset, mask))
         .await
         .map(|r| r.with_domain(MaskDomain::RowAddress))
 }
@@ -338,8 +325,7 @@ pub(crate) async fn finalize_to_row_addrs(
 /// domain. A no-op when already row-id domain (including every
 /// non-stable-row-id dataset, where address and id coincide).
 ///
-/// Unlike [`finalize_to_row_addrs`], this is the slow direction (a
-/// `RowIdSequence` scan per fragment) — it exists for [`MaterializeIndexExec`],
+/// This loads the touched fragments' row-id sequences for [`MaterializeIndexExec`],
 /// whose take-by-id contract genuinely needs row ids, and for
 /// [`super::prefilter_union::PrefilterUnionExec`], whose `missing` branch is
 /// pinned to row-id domain (see that module); the fast path to
@@ -570,10 +556,7 @@ impl ScalarIndexExec {
             // Match ScalarIndexExec's wire contract even if the leaf index uses
             // stable row IDs: the coverage bitmap is in physical fragments.
             let mask = if domain == MaskDomain::RowId {
-                match row_id_index_for_translation(dataset.as_ref()).await? {
-                    Some(index) => translate_row_id_plain_mask_to_row_addrs(index.as_ref(), mask)?,
-                    None => mask,
-                }
+                translate_row_id_plain_mask_to_row_addrs(dataset.as_ref(), mask).await?
             } else {
                 mask
             };
@@ -2010,8 +1993,8 @@ mod tests {
         assert_eq!(row_ids, vec![6, 8]);
 
         // The opposite direction: row-id -> row-address, via
-        // `Dataset::row_id_result_to_row_addrs` (a `RowIdIndex` lookup, not a
-        // `RowIdSequence` scan). Round-trips the ids just obtained above
+        // `Dataset::row_id_result_to_row_addrs` using fragment lookups.
+        // Round-trips the ids just obtained above
         // ([6, 8], at offsets 1 and 3 of `fragment_id`) back to their
         // addresses.
         let addr_1 = u64::from(RowAddress::new_from_parts(fragment_id, 1));
@@ -2066,7 +2049,7 @@ mod tests {
 
         // `ScopedScalarIndexLoader` just delegates for this direction — no
         // fragment pre-scoping, since a row id has no reliable fragment
-        // component and the row-id index lookup is already dataset-wide.
+        // component and resolution must find its current fragment.
         let scope = [0].into_iter().collect();
         let loader = ScopedScalarIndexLoader {
             dataset: &dataset,
@@ -2178,6 +2161,61 @@ mod tests {
             actual.sort_unstable();
             assert_eq!(actual, expected, "{filter}, compact={compact}");
         }
+    }
+
+    #[rstest]
+    #[case::point("value = 9", vec![Some(9)])]
+    #[case::deleted("value = 10", vec![])]
+    #[case::nulls("value IS NULL", vec![None, None])]
+    #[case::exclusion("value != 9", (1..8).chain(11..16).map(Some).collect())]
+    #[tokio::test]
+    async fn legacy_btree_translation_uses_fragment_lookups(
+        #[case] filter: &str,
+        #[case] expected: Vec<Option<i32>>,
+        #[values(true, false)] has_etag: bool,
+    ) {
+        let dir = copy_test_data_to_tmp("v14.0.0-beta.15/stable_row_id_btree.lance").unwrap();
+        let mut dataset = Dataset::open(&dir.path_str()).await.unwrap();
+        dataset.delete("value = 10").await.unwrap();
+        // A fresh session keeps maintenance above from warming the translation cache.
+        let mut dataset = Dataset::open(&dir.path_str()).await.unwrap();
+        assert!(dataset.table_state.manifest_location.e_tag.is_some());
+        if !has_etag {
+            dataset.table_state.manifest_location.e_tag = None;
+        }
+        assert_eq!(dataset.fragments().len(), 2);
+        let index =
+            ScalarIndexLoader::load_index(&dataset, "value", "value_idx", &NoOpMetricsCollector)
+                .await
+                .unwrap();
+        assert!(!index.results_are_row_addresses());
+
+        let mut scanner = dataset.scan();
+        scanner.project(&["value"]).unwrap().filter(filter).unwrap();
+        let plan = scanner.explain_plan(false).await.unwrap();
+        assert!(plan.contains("ScalarIndexQuery"), "{filter}: {plan}");
+        let batch = scanner.try_into_batch().await.unwrap();
+        let mut actual = batch["value"]
+            .as_primitive::<Int32Type>()
+            .iter()
+            .collect::<Vec<_>>();
+        actual.sort_unstable();
+        assert_eq!(actual, expected, "{filter}");
+
+        let (cache, e_tag) = dataset
+            .table_state
+            .row_visibility_cache(&dataset.manifest, &dataset.index_cache);
+        assert!(
+            cache
+                .get_with_key(&crate::session::index_caches::RowIdIndexKey {
+                    version: dataset.manifest.version,
+                    with_deletions: true,
+                    e_tag,
+                })
+                .await
+                .is_none(),
+            "{filter}: translating legacy index matches must not build the whole-table row id index"
+        );
     }
 
     #[tokio::test]

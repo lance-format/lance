@@ -295,7 +295,8 @@ impl IndexInformationProvider for ScalarIndexInfo {
 }
 
 pub(crate) async fn open_index_proto(reader: &dyn Reader) -> Result<pb::Index> {
-    let file_size = reader.size().await?;
+    let file_size = usize::try_from(reader.size_u64().await?)
+        .map_err(|_| Error::index("index metadata size exceeds usize::MAX"))?;
     let tail_bytes = read_last_block(reader).await?;
     let metadata_pos = read_metadata_offset(&tail_bytes)?;
     let proto: pb::Index = if metadata_pos < file_size - tail_bytes.len() {

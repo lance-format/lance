@@ -918,3 +918,27 @@ fn elements_at<'a>(
         .map(|element| element.ok_or(Error::InvalidJsonb))
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Selector;
+    use crate::jsonpath::parse_json_path;
+    use crate::{OwnedJsonb, RawJsonb};
+
+    #[test]
+    fn index_union_reads_array_prefix_once() {
+        let array: OwnedJsonb = "[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]".parse().unwrap();
+        let path = parse_json_path(b"$[7, 3, 7, 5]").unwrap();
+        let mut selector = Selector::new(array.as_raw());
+
+        let before = RawJsonb::jentry_read_count();
+        let values = selector.select_values(&path).unwrap();
+        let reads = RawJsonb::jentry_read_count() - before;
+
+        assert_eq!(values.len(), 4);
+        assert!(
+            reads <= 8,
+            "index union read {reads} JEntries for an 8-element prefix"
+        );
+    }
+}

@@ -191,7 +191,7 @@ where
                     reached_dictionary_limit = admission.is_full;
                 }
                 let mut reached_planned_file_boundary = false;
-                let mut current_file_bytes = 0;
+                let mut current_encoded_bytes = 0;
                 // Nothing is admitted when the next batch would overflow a dictionary of
                 // the current file; finish the file without writing.
                 if rows_to_take > 0 {
@@ -282,14 +282,13 @@ where
                         false
                     };
 
-                    current_file_bytes = writer
-                        .as_mut()
-                        .ok_or_else(|| Error::internal("Writer disappeared after writing a batch"))?
-                        .tell()
-                        .await?;
+                    let written_bytes = active_writer.tell().await?;
+                    current_encoded_bytes = written_bytes
+                        .checked_add(active_writer.pending_encoded_bytes(written_bytes))
+                        .ok_or_else(|| Error::internal("Encoded data file size overflows u64"))?;
                     if let Some(cb) = &params.write_progress {
                         cb.call(WriteStats {
-                            bytes_written: bytes_completed + current_file_bytes,
+                            bytes_written: bytes_completed + written_bytes,
                             rows_written: rows_completed + num_rows_in_current_file as u64,
                             files_written,
                         });
@@ -301,7 +300,7 @@ where
                 } else {
                     num_rows_in_current_file >= params.max_rows_per_file
                 };
-                let reached_byte_limit = current_file_bytes >= params.max_bytes_per_file as u64;
+                let reached_byte_limit = current_encoded_bytes >= params.max_bytes_per_file as u64;
 
                 if reached_row_limit || reached_byte_limit || reached_dictionary_limit {
                     if has_file_row_counts {
@@ -832,10 +831,64 @@ fn validate_external_blob_write_params(params: &WriteParams) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::file::open_current_writer;
+    use std::sync::Mutex;
+
+    use super::super::{WriteProgressFn, file::open_current_writer};
     use super::*;
-    use lance_file::version::LanceFileVersion;
+    use lance_file::{version::LanceFileVersion, writer::FileWriterOptions};
+    use lance_io::stream::RecordBatchStreamAdapter;
     use lance_table::format::DataFile;
+
+    #[rstest::rstest]
+    #[case::at_limit(128, &[3, 3])]
+    #[case::below_limit(129, &[6])]
+    #[tokio::test]
+    async fn fragment_byte_limit_counts_pending_page_buffers(
+        #[case] max_bytes_per_file: usize,
+        #[case] expected_rows: &[usize],
+    ) {
+        // A small MiniBlock has one aligned metadata buffer and one aligned
+        // data buffer. The first write hands just the data buffer to the object writer.
+        let batch = arrow_array::record_batch!(("value", Int32, [7, -4, 13])).unwrap();
+        let schema = Schema::try_from(batch.schema_ref().as_ref()).unwrap();
+        let stream = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            futures::stream::iter([Ok(batch.clone()), Ok(batch)]),
+        ));
+        let stats = Arc::new(Mutex::new(Vec::new()));
+        let progress = stats.clone();
+        let (fragments, _) = write_fragments(
+            ConcreteFileVersion::V2_3,
+            None,
+            Arc::new(ObjectStore::memory()),
+            &Path::from("pending-page-buffers"),
+            schema,
+            stream,
+            WriteParams {
+                max_bytes_per_file,
+                file_writer_options: Some(FileWriterOptions {
+                    data_cache_bytes: Some(1),
+                    ..Default::default()
+                }),
+                write_progress: Some(WriteProgressFn::new(move |stats| {
+                    progress.lock().unwrap().push(stats);
+                })),
+                ..Default::default()
+            },
+            FragmentWriteOptions::default(),
+        )
+        .await
+        .unwrap();
+        let fragment_rows: Vec<_> = fragments
+            .iter()
+            .map(|fragment| fragment.physical_rows.unwrap())
+            .collect();
+        assert_eq!(fragment_rows, expected_rows);
+        let stats = stats.lock().unwrap();
+        assert_eq!(stats[0].bytes_written, 64);
+        assert_eq!(stats[0].rows_written, 3);
+        assert_eq!(stats[0].files_written, 0);
+    }
 
     async fn open_v2_1_test_writer(
         object_store: Arc<ObjectStore>,

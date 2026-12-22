@@ -43,8 +43,8 @@ pub mod utils;
 
 pub use filter::LanceFilterExec;
 pub use knn::{
-    ANNIvfBatchExec, ANNIvfPartitionExec, ANNIvfSubIndexExec, KNNVectorDistanceExec,
-    MultivectorScoringExec, QUERY_INDEX_COL,
+    ANNIvfBatchExec, ANNIvfPartitionExec, ANNIvfSubIndexExec, BatchRefineExec,
+    KNNVectorDistanceExec, MultivectorScoringExec, QUERY_INDEX_COL,
 };
 pub use lance_datafusion::planner::Planner;
 pub use lance_index::scalar::expression::FilterPlan;

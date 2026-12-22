@@ -712,7 +712,7 @@ mod tests {
         Writer::shutdown(&mut writer).await.unwrap();
 
         let reader = object_store.open(&path).await.unwrap();
-        let bytes = reader.get_range(0..30).await.unwrap();
+        let bytes = reader.get_range_u64(0..30).await.unwrap();
         let mut expected = vec![2, 3, 4, 5, 7, 8];
         expected.extend_from_slice(&11_u64.to_le_bytes());
         expected.extend_from_slice(&12_u64.to_le_bytes());

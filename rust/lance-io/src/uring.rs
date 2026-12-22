@@ -3,7 +3,7 @@
 
 //! io_uring-based I/O for disks with high IOPS capacity (e.g. NVMe)
 //!
-//! This module provides two implementations of the [`Reader`](crate::traits::Reader) trait
+//! This module provides two implementations of the [`Reader`] trait
 //! using Linux's io_uring interface for asynchronous I/O.
 //!
 //! One of these uses a pool of dedicated background threads which each own an io_uring instance.
@@ -45,7 +45,7 @@
 //! let reader = store.open(&path).await?;
 //!
 //! // Reader will use io_uring
-//! let data = reader.get_range(0..1024).await?;
+//! let data = reader.get_range_u64(0..1024).await?;
 //! # Ok(())
 //! # }
 //! ```
@@ -62,10 +62,39 @@ pub(crate) mod current_thread_future;
 #[cfg(test)]
 mod tests;
 
-use std::sync::LazyLock;
+use std::{ops::Range, sync::LazyLock};
+
+use futures::{StreamExt, future::BoxFuture, stream};
+
+use crate::{
+    object_store::DEFAULT_MAX_IOP_SIZE,
+    traits::{ByteStream, Reader, range_length},
+};
 
 pub(crate) use current_thread::UringCurrentThreadReader;
 pub use reader::UringReader;
+
+/// Submit one bounded read at a time on the polling thread (also required by thread-local rings).
+fn stream_range<R: Reader + 'static>(
+    reader: R,
+    range: Range<u64>,
+) -> BoxFuture<'static, object_store::Result<ByteStream>> {
+    Box::pin(async move {
+        range_length(&range)?;
+        let chunk_size = (*DEFAULT_MAX_IOP_SIZE).clamp(1, isize::MAX as u64);
+        Ok(
+            stream::try_unfold((reader, range), move |(reader, range)| async move {
+                if range.is_empty() {
+                    return Ok(None);
+                }
+                let end = range.start.saturating_add(chunk_size).min(range.end);
+                let bytes = reader.get_range_u64(range.start..end).await?;
+                Ok(Some((bytes, (reader, end..range.end))))
+            })
+            .boxed(),
+        )
+    })
+}
 
 /// Default block size for io_uring reads (4KB)
 pub const DEFAULT_URING_BLOCK_SIZE: usize = 4 * 1024;

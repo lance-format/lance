@@ -41,6 +41,7 @@ mod all_null;
 mod field;
 mod fullzip_decode;
 mod miniblock_decode;
+mod repetition_index;
 mod structural_encoder;
 mod structure;
 mod wide_value_split;

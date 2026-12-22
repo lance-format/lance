@@ -187,7 +187,7 @@ mod tests {
             .open(&fs.tmp_path)
             .await
             .unwrap()
-            .get_range(offset as usize..(offset + size) as usize)
+            .get_range_u64(offset..offset + size)
             .await
             .unwrap();
         if version == ConcreteFileVersion::V2_1 {

@@ -142,12 +142,11 @@ async fn read_fri_external_range(
     let end = file
         .offset
         .checked_add(file.size)
-        .and_then(|n| usize::try_from(n).ok())
         .ok_or_else(|| Error::corrupt_file_named("FRI details", "external FRI range overflow"))?;
     store
         .open(path)
         .await?
-        .get_range(file.offset as usize..end)
+        .get_range_u64(file.offset..end)
         .await
         .map_err(Error::from)
 }

@@ -127,8 +127,8 @@ pub(super) enum CommitOutcome {
     },
     /// A manifest exists at the version and belongs to another writer.
     Foreign { duplicate_append: bool },
-    /// No manifest exists at the version: this attempt definitely did not
-    /// land.
+    /// No manifest was visible at verification time. An outstanding write
+    /// may still complete after this observation.
     Absent,
     /// The verification reads themselves kept failing; whether the commit
     /// landed cannot be determined. Callers must not run destructive cleanup
@@ -259,7 +259,7 @@ async fn read_manifest_transaction(
     if let Some(position) = manifest.transaction_section {
         let reader = if let Some(size) = location.size {
             object_store
-                .open_with_size(&location.path, size as usize)
+                .open_with_size_u64(&location.path, size)
                 .await?
         } else {
             object_store.open(&location.path).await?

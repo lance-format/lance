@@ -21,8 +21,8 @@ use lance_file::versions::data_file_columns;
 use lance_io::scheduler::FileScheduler;
 use lance_table::format::DataFile;
 use lance_table::format::index_seed::{
-    CarriedSeed, MergeableSeed, ROWS_PER_ZONE_DEFAULT, SEED_META_KEY_PREFIX,
-    merge_seeds_for_binary_copy, parse_seed_for_binary_copy,
+    CarriedSeed, MergeableSeed, SEED_META_KEY_PREFIX, merge_seeds_for_binary_copy,
+    parse_seed_for_binary_copy,
 };
 
 use lance_core::{Result, datatypes::Schema};
@@ -38,10 +38,11 @@ pub enum SourceColumnSeed {
 }
 
 /// The `rows_per_zone` an output column's locator declares: the current
-/// index specification for the column when one exists, else the writer
-/// default. It is write-time configuration; zones are located by length.
-pub fn output_rows_per_zone(index_rows_per_zone: Option<u64>) -> u64 {
-    index_rows_per_zone.unwrap_or(ROWS_PER_ZONE_DEFAULT)
+/// seeded index specification for the column when one exists, else
+/// `unindexed_rows_per_zone`. It is write-time configuration; zones are
+/// located by length.
+pub fn output_rows_per_zone(index_rows_per_zone: Option<u64>, unindexed_rows_per_zone: u64) -> u64 {
+    index_rows_per_zone.unwrap_or(unindexed_rows_per_zone)
 }
 
 /// The validated seeds of one input file, keyed by field id. An input with no
@@ -212,8 +213,8 @@ impl OutputSeedAccumulator {
     /// A column is kept only when every input carries a version 1 seed of one
     /// value type; zones are located by length, so differing collection
     /// granularities concatenate freely and the output locator declares the
-    /// column's current `rows_per_zone` from `index_rows_per_zone` (or the
-    /// writer default). Each column is decided on its own: an input without
+    /// column's current `rows_per_zone` from `index_rows_per_zone` (or
+    /// `unindexed_rows_per_zone`). Each column is decided on its own: an input without
     /// a seed, with a version this build cannot interpret, or with a version
     /// 0 seed drops that column (no conversion or relabeling), and the data
     /// still copies.
@@ -221,6 +222,7 @@ impl OutputSeedAccumulator {
         &mut self,
         current_schema: &Schema,
         index_rows_per_zone: &HashMap<i32, u64>,
+        unindexed_rows_per_zone: u64,
     ) -> Result<Vec<OutputSeed>> {
         let sources = std::mem::take(&mut self.sources);
         let Some(first) = sources.first() else {
@@ -295,7 +297,10 @@ impl OutputSeedAccumulator {
             };
             output.push(OutputSeed {
                 column_name: current_field.name.clone(),
-                rows_per_zone: output_rows_per_zone(index_rows_per_zone.get(field_id).copied()),
+                rows_per_zone: output_rows_per_zone(
+                    index_rows_per_zone.get(field_id).copied(),
+                    unindexed_rows_per_zone,
+                ),
                 bytes,
             });
         }

@@ -79,6 +79,18 @@ impl CompressionStrategy for Strategy {
             && !field.metadata.contains_key(AXIS_DELTA_META_KEY)
     }
 
+    fn fixed_size_list_miniblock_params(&self, field: &Field) -> Option<CompressionFieldParams> {
+        if !matches!(field.data_type(), DataType::FixedSizeList(_, _))
+            || field.metadata.contains_key(AXIS_DELTA_META_KEY)
+        {
+            return None;
+        }
+        let params = self.field_params(field);
+        (params.axis_delta.is_none()
+            && matches!(params.compression.as_deref(), None | Some("lz4" | "zstd")))
+        .then_some(params)
+    }
+
     fn allows_byte_wide_fsl_booleans(&self) -> bool {
         true
     }

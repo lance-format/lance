@@ -19,6 +19,8 @@ IndexScanEntryCount = _lance.indices.IndexScanEntryCount
 IndexScanFtsStatistics = _lance.indices.IndexScanFtsStatistics
 IndexScanScalarStatistics = _lance.indices.IndexScanScalarStatistics
 IndexTermStatistics = _lance.indices.IndexTermStatistics
+IndexLabelStatistics = _lance.indices.IndexLabelStatistics
+IndexNGramStatistics = _lance.indices.IndexNGramStatistics
 IndexScanStatistics = _lance.indices.IndexScanStatistics
 
 __all__ = [
@@ -38,6 +40,8 @@ __all__ = [
     "IndexScanFtsStatistics",
     "IndexScanScalarStatistics",
     "IndexTermStatistics",
+    "IndexLabelStatistics",
+    "IndexNGramStatistics",
     "IndexScanStatistics",
 ]
 

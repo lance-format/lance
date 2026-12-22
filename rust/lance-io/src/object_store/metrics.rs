@@ -1560,8 +1560,8 @@ mod tests {
 
             // Reads go through LocalObjectReader.
             let reader = store.open(&path).await.unwrap();
-            assert_eq!(reader.size().await.unwrap(), data.len());
-            assert_eq!(reader.get_range(0..5).await.unwrap().len(), 5);
+            assert_eq!(reader.size_u64().await.unwrap(), data.len() as u64);
+            assert_eq!(reader.get_range_u64(0..5).await.unwrap().len(), 5);
             assert_eq!(reader.get_all().await.unwrap().len(), data.len());
             // The file is smaller than the block size, so it streams as one chunk.
             let chunks: Vec<_> = reader.get_stream().await.unwrap().collect().await;
@@ -1625,7 +1625,7 @@ mod tests {
 
             let reader = store.open(&path).await.unwrap();
             // Reading past the end of the file fails.
-            assert!(reader.get_range(0..100).await.is_err());
+            assert!(reader.get_range_u64(0..100).await.is_err());
         });
 
         let labels = [("operation", "get"), ("base", "file")];

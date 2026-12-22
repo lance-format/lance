@@ -39,6 +39,15 @@ impl ListRetryStream {
         max_retries: usize,
     ) -> Self {
         let current_stream = object_store.list(prefix.as_ref());
+        Self::with_initial_stream(object_store, prefix, max_retries, current_stream)
+    }
+
+    pub(super) fn with_initial_stream(
+        object_store: Arc<dyn ObjectStore>,
+        prefix: Option<Path>,
+        max_retries: usize,
+        current_stream: BoxStream<'static, object_store::Result<ObjectMeta>>,
+    ) -> Self {
         Self {
             object_store,
             current_stream,

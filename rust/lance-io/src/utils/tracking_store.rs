@@ -500,6 +500,7 @@ impl ObjectStore for IoTrackingStore {
         prefix: Option<&Path>,
         offset: &Path,
     ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+        let _guard = self.stage_guard();
         self.record_read(
             "list_with_offset",
             prefix.cloned().unwrap_or_default(),
@@ -601,5 +602,27 @@ impl Drop for StageGuard {
             let mut stats = self.stats.lock().unwrap();
             stats.num_stages += 1;
         }
+    }
+}
+
+#[cfg(all(test, feature = "test-util"))]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use object_store::ObjectStore as _;
+    use object_store::memory::InMemory;
+    use object_store::path::Path;
+
+    use super::{IoStats, IoTrackingStore};
+
+    #[tokio::test]
+    async fn test_list_with_offset_records_stage() {
+        let stats = Arc::new(Mutex::new(IoStats::default()));
+        let store = IoTrackingStore::new(Arc::new(InMemory::new()), stats.clone());
+
+        let stream = store.list_with_offset(None, &Path::from("offset"));
+        drop(stream);
+
+        assert_eq!(stats.lock().unwrap().num_stages, 1);
     }
 }

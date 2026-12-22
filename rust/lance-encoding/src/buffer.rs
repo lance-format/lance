@@ -60,8 +60,13 @@ impl LanceBuffer {
     }
 
     /// Converts the buffer into a hex string, inserting a space
-    /// between words
+    /// between words.
+    ///
+    /// A zero word size returns the unspaced hex string.
     pub fn as_spaced_hex(&self, bytes_per_word: u32) -> String {
+        if bytes_per_word == 0 {
+            return self.as_hex();
+        }
         let hex = self.as_hex();
         let chars_per_word = bytes_per_word as usize * 2;
         let num_words = hex.len() / chars_per_word;
@@ -549,6 +554,8 @@ mod tests {
     fn test_hex() {
         let buf = LanceBuffer::from(vec![1, 2, 15, 20]);
         assert_eq!("01020F14", buf.as_hex());
+        assert_eq!("01 02 0F 14", buf.as_spaced_hex(1));
+        assert_eq!("01020F14", buf.as_spaced_hex(0));
     }
 
     #[test]

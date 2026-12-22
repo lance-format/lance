@@ -763,11 +763,14 @@ impl DecodeArrayTask for ListDecodeTask {
 // input list is [0, 3, 5, 5, 5, 7] then this will only return
 // 0, 1, 4, or 5.
 fn binary_search_to_end(to_search: &[u64], target: u64) -> u64 {
+    if to_search.is_empty() {
+        return 0;
+    }
     let mut result = match to_search.binary_search(&target) {
         Ok(idx) => idx,
-        Err(idx) => idx - 1,
+        Err(idx) => idx.saturating_sub(1),
     };
-    while result < (to_search.len() - 1) && to_search[result + 1] == target {
+    while result + 1 < to_search.len() && to_search[result + 1] == target {
         result += 1;
     }
     result as u64
@@ -1416,6 +1419,14 @@ mod tests {
 
     use super::*;
     use crate::decoder::{DecoderReady, DrainLimit, LogicalPageDecoder, NextDecodeTask};
+
+    #[test]
+    fn binary_search_to_end_handles_unmatched_and_empty_inputs() {
+        assert_eq!(binary_search_to_end(&[], 0), 0);
+        assert_eq!(binary_search_to_end(&[5], 0), 0);
+        assert_eq!(binary_search_to_end(&[0, 3, 5, 5, 5, 7], 4), 1);
+        assert_eq!(binary_search_to_end(&[0, 3, 5, 5, 5, 7], 5), 4);
+    }
 
     #[test]
     fn oversized_binary_batch_error_is_actionable() {

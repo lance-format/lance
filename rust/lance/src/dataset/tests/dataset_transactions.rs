@@ -948,8 +948,7 @@ async fn test_read_version_transaction_same_version_skips_manifest_read() {
     assert_eq!(same_version.timestamp, ds.version().timestamp);
     assert_eq!(same_version.transaction, expected_transaction);
     assert!(same_version.transaction.is_some());
-    // The session transaction cache is keyed only by version, so it is not
-    // populated: `read_transaction()` still pays its own storage read.
+    // Reading the numbered record leaves the session's transaction cache cold.
     assert_eq!(ds.read_transaction().await.unwrap(), expected_transaction);
     let stats = ds.table_state.object_store.io_stats_incremental();
     assert_eq!(stats.read_iops, yardstick_stats.read_iops);
@@ -1063,21 +1062,24 @@ async fn test_read_version_transaction_same_version_skips_manifest_read() {
     );
 }
 
-/// A table dropped and recreated at the same URI can reuse a version number
-/// that a long-lived session already holds a cached transaction for. Reading
-/// the recreated table's own version must return its transaction, not the
-/// stale cached one.
+#[rstest::rstest]
+#[case::with_etag(true)]
+#[case::without_etag(false)]
 #[tokio::test]
-async fn test_read_version_transaction_after_recreate_at_same_uri() {
+async fn test_read_transaction_after_recreate_at_same_uri(#[case] has_etag: bool) {
     let uri = TempStrDir::default();
-    let first = write_versions(&uri, 1, true).await;
+    let first = write_versions(&uri, 1, has_etag).await;
+    // Explicit V1 version resolution has no ETag or size. V2 resolves both
+    // from the manifest's object metadata.
     let session = Arc::new(Session::default());
-    let old_reader = DatasetBuilder::from_uri(&uri)
+    let reader = DatasetBuilder::from_uri(&uri)
         .with_session(session.clone())
-        .load()
-        .await
-        .unwrap();
+        .with_version(1);
+    let old_reader = reader.clone().load().await.unwrap();
+    assert_eq!(old_reader.manifest_location().e_tag.is_some(), has_etag);
+    old_reader.table_state.object_store.io_stats_incremental();
     let old_tx = old_reader.read_transaction().await.unwrap().unwrap();
+    let old_read = old_reader.table_state.object_store.io_stats_incremental();
     assert_eq!(old_tx, first.read_transaction().await.unwrap().unwrap());
     std::fs::remove_dir_all(uri.as_str()).unwrap();
 
@@ -1093,7 +1095,7 @@ async fn test_read_version_transaction_after_recreate_at_same_uri() {
         RecordBatchIterator::new([Ok(batch)], schema),
         &uri,
         Some(WriteParams {
-            enable_v2_manifest_paths: true,
+            enable_v2_manifest_paths: has_etag,
             ..Default::default()
         }),
     )
@@ -1102,20 +1104,35 @@ async fn test_read_version_transaction_after_recreate_at_same_uri() {
     let expected = recreated.read_transaction().await.unwrap().unwrap();
     assert_ne!(expected.uuid, old_tx.uuid);
 
-    let reopened = DatasetBuilder::from_uri(&uri)
-        .with_session(session)
-        .load()
-        .await
-        .unwrap();
+    let reopened = reader.clone().load().await.unwrap();
     assert_eq!(reopened.version().version, 1);
-    assert_ne!(
-        reopened.table_state.manifest_location.e_tag,
-        old_reader.table_state.manifest_location.e_tag
+    assert_eq!(reopened.manifest_location().e_tag.is_some(), has_etag);
+    if has_etag {
+        assert_ne!(
+            reopened.manifest_location().e_tag,
+            old_reader.manifest_location().e_tag
+        );
+    }
+
+    let record = reopened.read_version_transaction(1).await.unwrap();
+    assert_eq!(record.timestamp, reopened.version().timestamp);
+    assert_eq!(record.transaction.as_ref(), Some(&expected));
+    assert_eq!(
+        reopened.read_transaction().await.unwrap(),
+        Some(expected.clone())
     );
 
-    let actual = reopened.read_version_transaction(1).await.unwrap();
-    assert_eq!(actual.timestamp, reopened.version().timestamp);
-    assert_eq!(actual.transaction.unwrap().uuid, expected.uuid);
+    let another = reader.load().await.unwrap();
+    another.table_state.object_store.io_stats_incremental();
+    assert_eq!(another.read_transaction().await.unwrap(), Some(expected));
+    let new_read = another.table_state.object_store.io_stats_incremental();
+    assert_eq!(old_read.read_iops == 0, has_etag, "inline prefetch");
+    assert_eq!(new_read.read_iops == 0, has_etag, "shared-session reuse");
+    if !has_etag {
+        // Explicit V1 opens also skip the manifest cache because the location
+        // has no size, so a transaction insert would be visible here.
+        assert_eq!(session.metadata_cache_stats().await.num_entries, 0);
+    }
 }
 
 #[tokio::test]

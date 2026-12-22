@@ -466,16 +466,24 @@ pub fn safe_coerce_scalar(value: &ScalarValue, ty: &DataType) -> Option<ScalarVa
             _ => None,
         },
         ScalarValue::Date64(ticks) => match ty {
-            DataType::Date32 => Some(ScalarValue::Date32(ticks.map(|v| (v / MS_PER_DAY) as i32))),
+            DataType::Date32 => match ticks {
+                Some(v) => i32::try_from(v / MS_PER_DAY)
+                    .ok()
+                    .map(|v| ScalarValue::Date32(Some(v))),
+                None => Some(ScalarValue::Date32(None)),
+            },
             DataType::Date64 => Some(value.clone()),
             _ => None,
         },
         ScalarValue::Time32Second(seconds) => {
             match ty {
                 DataType::Time32(TimeUnit::Second) => Some(value.clone()),
-                DataType::Time32(TimeUnit::Millisecond) => {
-                    seconds.map(|val| ScalarValue::Time32Millisecond(Some(val * 1000)))
-                }
+                DataType::Time32(TimeUnit::Millisecond) => match seconds {
+                    Some(val) => val
+                        .checked_mul(1000)
+                        .map(|val| ScalarValue::Time32Millisecond(Some(val))),
+                    None => Some(ScalarValue::Time32Millisecond(None)),
+                },
                 DataType::Time64(TimeUnit::Microsecond) => seconds
                     .map(|val| ScalarValue::Time64Microsecond(Some(i64::from(val) * 1000000))),
                 DataType::Time64(TimeUnit::Nanosecond) => seconds
@@ -497,25 +505,40 @@ pub fn safe_coerce_scalar(value: &ScalarValue, ty: &DataType) -> Option<ScalarVa
             _ => None,
         },
         ScalarValue::Time64Microsecond(micros) => match ty {
-            DataType::Time32(TimeUnit::Second) => {
-                micros.map(|val| ScalarValue::Time32Second(Some((val / 1000000) as i32)))
-            }
-            DataType::Time32(TimeUnit::Millisecond) => {
-                micros.map(|val| ScalarValue::Time32Millisecond(Some((val / 1000) as i32)))
-            }
+            DataType::Time32(TimeUnit::Second) => match micros {
+                Some(val) => i32::try_from(val / 1000000)
+                    .ok()
+                    .map(|val| ScalarValue::Time32Second(Some(val))),
+                None => Some(ScalarValue::Time32Second(None)),
+            },
+            DataType::Time32(TimeUnit::Millisecond) => match micros {
+                Some(val) => i32::try_from(val / 1000)
+                    .ok()
+                    .map(|val| ScalarValue::Time32Millisecond(Some(val))),
+                None => Some(ScalarValue::Time32Millisecond(None)),
+            },
             DataType::Time64(TimeUnit::Microsecond) => Some(value.clone()),
-            DataType::Time64(TimeUnit::Nanosecond) => {
-                micros.map(|val| ScalarValue::Time64Nanosecond(Some(val * 1000)))
-            }
+            DataType::Time64(TimeUnit::Nanosecond) => match micros {
+                Some(val) => val
+                    .checked_mul(1000)
+                    .map(|val| ScalarValue::Time64Nanosecond(Some(val))),
+                None => Some(ScalarValue::Time64Nanosecond(None)),
+            },
             _ => None,
         },
         ScalarValue::Time64Nanosecond(nanos) => match ty {
-            DataType::Time32(TimeUnit::Second) => {
-                nanos.map(|val| ScalarValue::Time32Second(Some((val / 1000000000) as i32)))
-            }
-            DataType::Time32(TimeUnit::Millisecond) => {
-                nanos.map(|val| ScalarValue::Time32Millisecond(Some((val / 1000000) as i32)))
-            }
+            DataType::Time32(TimeUnit::Second) => match nanos {
+                Some(val) => i32::try_from(val / 1000000000)
+                    .ok()
+                    .map(|val| ScalarValue::Time32Second(Some(val))),
+                None => Some(ScalarValue::Time32Second(None)),
+            },
+            DataType::Time32(TimeUnit::Millisecond) => match nanos {
+                Some(val) => i32::try_from(val / 1000000)
+                    .ok()
+                    .map(|val| ScalarValue::Time32Millisecond(Some(val))),
+                None => Some(ScalarValue::Time32Millisecond(None)),
+            },
             DataType::Time64(TimeUnit::Microsecond) => {
                 nanos.map(|val| ScalarValue::Time64Microsecond(Some(val / 1000)))
             }
@@ -984,6 +1007,41 @@ mod tests {
                 &DataType::Duration(TimeUnit::Millisecond),
             ),
             Some(ScalarValue::DurationMillisecond(Some(2)))
+        );
+
+        // Overflowing widenings and out-of-range narrowings are rejected instead of
+        // panicking or silently wrapping.
+        assert_eq!(
+            safe_coerce_scalar(
+                &ScalarValue::Time32Second(Some(3_000_000)),
+                &DataType::Time32(TimeUnit::Millisecond),
+            ),
+            None
+        );
+        assert_eq!(
+            safe_coerce_scalar(
+                &ScalarValue::Time64Microsecond(Some(i64::MAX)),
+                &DataType::Time64(TimeUnit::Nanosecond),
+            ),
+            None
+        );
+        assert_eq!(
+            safe_coerce_scalar(
+                &ScalarValue::Time64Microsecond(Some(i64::MAX)),
+                &DataType::Time32(TimeUnit::Second),
+            ),
+            None
+        );
+        assert_eq!(
+            safe_coerce_scalar(
+                &ScalarValue::Time64Nanosecond(Some(i64::MAX)),
+                &DataType::Time32(TimeUnit::Millisecond),
+            ),
+            None
+        );
+        assert_eq!(
+            safe_coerce_scalar(&ScalarValue::Date64(Some(i64::MAX)), &DataType::Date32),
+            None
         );
     }
 

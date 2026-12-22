@@ -72,8 +72,8 @@ fn validate_compressive_encoding(
     let strategy = PlanarDecompressionStrategy::new(&base);
     let validate = || -> Result<()> {
         match position {
-            // Indexed sparse values use the typed UInt32 block grammar, not the
-            // buffer-backed grammar used for dense levels and dictionary items.
+            // Packed repetition indices and sparse dictionary indices use the
+            // typed UInt32 block grammar with an optional payload.
             EncodingPosition::OptionalPayloadBlock => {
                 create_fixed_width_block_decompressor(encoding, 32).map(|_| ())
             }
@@ -276,6 +276,9 @@ fn validate_page_layout(layout: &metadata::PageLayout) -> Result<()> {
             )?;
             if let Some(dictionary) = miniblock.dictionary.as_ref() {
                 validate_compressive_encoding(dictionary, EncodingPosition::BufferBackedBlock)?;
+            }
+            if let Some(index) = miniblock.repetition_index.as_deref() {
+                validate_compressive_encoding(index, EncodingPosition::OptionalPayloadBlock)?;
             }
             Ok(())
         }
@@ -696,6 +699,37 @@ mod grammar_tests {
             assert!(matches!(error, Error::InvalidInput { .. }));
             assert!(error.to_string().contains("generic block encoding"));
         }
+    }
+
+    #[test]
+    fn packed_repetition_index_rejects_non_u32_block() {
+        let layout = pb23::PlanarLayout {
+            structure: Some(pb23::StructuralPlane {
+                codec: Some(pb23::structural_plane::Codec::Dense(pb23::DenseStructure {
+                    layers: vec![
+                        metadata::RepDefLayer::RepdefAllValidItem as i32,
+                        metadata::RepDefLayer::RepdefAllValidList as i32,
+                    ],
+                })),
+            }),
+            values: Some(pb23::ValuePlane {
+                codec: Some(pb23::value_plane::Codec::Chunked(pb23::ChunkedValues {
+                    compression: Some(flat(32)),
+                    levels: Some(pb23::DenseChunkLevels {
+                        repetition: Some(flat(16)),
+                        repetition_index_depth: 1,
+                        repetition_index: Some(flat(64)),
+                        ..Default::default()
+                    }),
+                    num_buffers: 1,
+                    num_items: 1,
+                    ..Default::default()
+                })),
+            }),
+        };
+        let error = validate_planar_layout(&layout).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("64-bit values, expected 32"));
     }
 
     #[rstest::rstest]

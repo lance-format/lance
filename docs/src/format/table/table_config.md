@@ -49,7 +49,24 @@ full set of metadata maps.
 | `lance.compaction.max_source_rows`               | Non-negative integer                                                     | Maximum number of live source rows (physical rows minus soft-deleted rows) to compact in a single run. Defaults to unlimited.                                                                                                                                                            |
 | `lance.compaction.max_source_bytes`              | Non-negative integer                                                     | Maximum number of source bytes (data files and [data overlay files](data_overlay_file.md), excluding blob v2 payloads) to compact in a single run. Defaults to unlimited.                                                                                                                |
 | `lance.compaction.max_overlays_per_fragment`     | Non-negative integer or `none`                                          | Maximum number of [data overlay files](data_overlay_file.md) a fragment may carry before it is fully compacted (overlays and deletions materialized into the base data). Defaults to `10`. Set to `0` to compact every fragment with any overlay, or `none` to disable the trigger.     |
+| `lance.zone_write_seeds.enabled`                 | Boolean (`true`/`false`)                                                 | If `true`, writers should collect a [zone write seed](../index/scalar/zone_write_seeds.md) for top-level scalar columns that no seeded index already covers, so a ZoneMap index created later can be built from seeds instead of rescanning. Which column types get seeds is up to the writer. Columns covered by a ZoneMap index with `use_seeds=true` keep that index's settings. An index build reads these seeds only when the index uses seeds. Defaults to `false`. |
+| `lance.zone_write_seeds.rows_per_zone`           | Integer (1 to 4,294,967,295)                                             | Rows per seed zone for the columns seeded because of `lance.zone_write_seeds.enabled`. Defaults to `8192`.                                                                                                                                                                              |
+| `lance.zone_write_seeds.store_null_bitmap`       | Boolean (`true`/`false`)                                                 | Whether the seeds collected because of `lance.zone_write_seeds.enabled` record null positions, so they can serve a ZoneMap index that stores a null bitmap. With `false`, those seeds only serve indices that store no null bitmap. Defaults to `true`.                                  |
+| `lance.zone_write_seeds.version`                 | `0` or `1`                                                               | [Zone write seed](../index/scalar/zone_write_seeds.md) format version. A commit that itself writes `1` sets `FLAG_ZONE_WRITE_SEEDS` in both feature flag words; an inherited `1` does not. Once set, the flag stays set and writers emit version 1 seeds unless this key is explicitly `0`. Without the flag, writers emit version 0 seeds. Unset by default. |
 
 </div>
 
 Unrecognized `lance.compaction.*` keys are ignored with a warning; unrecognized keys under other `lance.*` prefixes should likewise be ignored by conforming readers rather than treated as errors.
+
+Zone write seeds are optional metadata. An implementation that does not write
+seeds must preserve every `lance.zone_write_seeds.*` key. `enabled`,
+`rows_per_zone`, and `store_null_bitmap` only choose which seeds a writer
+collects: they must not change what readers need to understand, and must not
+set [`FLAG_ZONE_WRITE_SEEDS`](versioning.md#current-feature-flags). Like any
+table configuration, they are covered by the
+[`FLAG_TABLE_CONFIG`](versioning.md#current-feature-flags) writer flag that a
+non-empty table config sets. The seed version a writer emits, and whether
+`FLAG_ZONE_WRITE_SEEDS` is set, must depend only on
+`lance.zone_write_seeds.version`. A commit that sets one of these keys to an
+invalid value must be rejected. Unknown keys under the
+`lance.zone_write_seeds.` prefix must be preserved, not rejected.

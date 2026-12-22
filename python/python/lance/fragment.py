@@ -51,6 +51,7 @@ from .lance import _Session as Session
 from .progress import FragmentWriteProgress, NoopFragmentWriteProgress
 from .types import _coerce_reader
 from .udf import BatchUDF, normalize_transform
+from .util import _check_take_indices
 
 if TYPE_CHECKING:
     from pyarrow._compute import Expression
@@ -735,6 +736,7 @@ class LanceFragment(pa.dataset.Fragment):
         indices,
         columns: Optional[Union[List[str], Dict[str, str]]] = None,
     ) -> pa.Table:
+        _check_take_indices(indices)
         return pa.Table.from_batches([self._fragment.take(indices, columns=columns)])
 
     def to_batches(

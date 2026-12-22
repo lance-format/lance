@@ -47,6 +47,7 @@ use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 
 use crate::index::DatasetIndexExt;
+use crate::index::append::is_definition_only_segment;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::scalar_logical::scalar_index_fragment_bitmap;
 use crate::index::vector::utils::{
@@ -242,14 +243,12 @@ impl Scanner {
                 if selected_index_segments.is_empty() {
                     None
                 } else {
-                    let index_metric = if self.quantized_refine_factor.is_some()
-                        && self.dataset.fragments().is_empty()
-                    {
+                    let index_metric = if is_definition_only_segment(&selected_index_segments[0]) {
                         // A definition-only index has no files to open.
                         crate::index::vector::details::metric_type_from_index_metadata(
                             &selected_index_segments[0],
                         ).ok_or_else(|| Error::not_supported(format!(
-                            "quantized refinement requires current vector index details for empty segment {}",
+                            "vector search requires current vector index details for definition-only segment {}",
                             selected_index_segments[0].uuid
                         )))?
                     } else {
@@ -481,8 +480,24 @@ impl Scanner {
                     }
                 }
             }
+            // Use the index's metric type
+            q.metric_type = Some(index_metric);
+            validate_distance_type_for(index_metric, &element_type)?;
+
+            if matches!(q.refine_factor, Some(0)) {
+                return Err(Error::invalid_input(
+                    "Refine factor cannot be zero".to_string(),
+                ));
+            }
+            // A definition-only index has no files or candidates, even on a populated table.
+            if index_segments.iter().all(is_definition_only_segment)
+                || (self.quantized_refine_factor.is_some() && self.dataset.fragments().is_empty())
+            {
+                return Ok(Arc::new(EmptyExec::new(knn_empty_result_schema(
+                    self.is_batch_nearest,
+                ))));
+            }
             if self.is_batch_nearest {
-                validate_distance_type_for(index_metric, &element_type)?;
                 return self
                     .batch_indexed_vector_search(
                         filter_plan,
@@ -495,18 +510,6 @@ impl Scanner {
             }
 
             log::trace!("index found for vector search");
-            // Use the index's metric type
-            q.metric_type = Some(index_metric);
-            validate_distance_type_for(index_metric, &element_type)?;
-
-            if matches!(q.refine_factor, Some(0)) {
-                return Err(Error::invalid_input(
-                    "Refine factor cannot be zero".to_string(),
-                ));
-            }
-            if self.quantized_refine_factor.is_some() && self.dataset.fragments().is_empty() {
-                return Ok(Arc::new(EmptyExec::new(knn_empty_result_schema(false))));
-            }
             // Mask data overlay files: compute which row addresses within each segment have
             // been updated by a newer overlay so their ANN entries may be stale.
             // These stale rows are blocked from ANN results via the prefilter and re-scored

@@ -750,7 +750,7 @@ impl Writer {
                 let mut pages = Vec::new();
                 for &(offset, len) in &spill_chunks[col_idx] {
                     let data = reader
-                        .get_range(offset as usize..(offset as usize + len as usize))
+                        .get_range_u64(offset..offset + u64::from(len))
                         .await
                         .map_err(|e| Error::io_source(Box::new(e)))?;
                     pages.extend(decode_spilled_chunk(&data)?);

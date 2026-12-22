@@ -35,7 +35,7 @@ nalgebra.workspace = true
 fst.workspace = true
 futures.workspace = true
 half.workspace = true
-hashbrown = { version = "0.16", default-features = false }
+hashbrown = { version = "0.16", default-features = false, features = ["default-hasher", "inline-more"] }
 hex.workspace = true
 itertools.workspace = true
 jieba-rs = { workspace = true, optional = true }

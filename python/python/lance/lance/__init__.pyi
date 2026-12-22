@@ -68,6 +68,8 @@ from .fragment import (
     RowIdSequence as RowIdSequence,
 )
 from .indices import IndexDescription as IndexDescription
+from .indices import IndexLabelStatistics as IndexLabelStatistics
+from .indices import IndexNGramStatistics as IndexNGramStatistics
 from .indices import IndexScanStatistics as IndexScanStatistics
 from .indices import IndexSegment as IndexSegment
 from .indices import IndexTermStatistics as IndexTermStatistics
@@ -536,6 +538,12 @@ class _Dataset:
     def index_term_statistics(
         self, index_name: str, terms: Sequence[str]
     ) -> list[IndexTermStatistics]: ...
+    def index_label_statistics(
+        self, index_name: str, labels: Sequence[Any]
+    ) -> list[IndexLabelStatistics]: ...
+    def index_ngram_statistics(
+        self, index_name: str, ngrams: Sequence[str]
+    ) -> list[IndexNGramStatistics]: ...
     def serialized_manifest(self) -> bytes: ...
     def base_paths(self) -> Dict[int, DatasetBasePath]: ...
     def describe_indices(self) -> List[IndexDescription]: ...
@@ -744,6 +752,7 @@ class _Dataset:
         metadata: Dict[str, str],
     ) -> None: ...
     def optimize_indices(self, **kwargs): ...
+    def cleanup_frag_reuse_index(self) -> None: ...
     def create_index(
         self,
         columns: List[str],

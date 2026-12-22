@@ -13,10 +13,10 @@ use lance::dataset::Dataset as LanceDataset;
 use lance::index::vector::ivf::builder::write_vector_storage;
 use lance::index::vector::pq::build_pq_model_in_fragments;
 use lance::index::{
-    DatasetIndexExt, IndexScanCoverage, IndexScanEntryCount, IndexScanEntryUnit,
-    IndexScanFtsStatistics, IndexScanHnswStatistics, IndexScanIvfStatistics,
-    IndexScanScalarStatistics, IndexScanSegmentStatistics, IndexScanStatistics, IndexSegment,
-    IndexTermStatistics, IntoIndexSegment,
+    DatasetIndexExt, IndexLabelStatistics, IndexNGramStatistics, IndexScanCoverage,
+    IndexScanEntryCount, IndexScanEntryUnit, IndexScanFtsStatistics, IndexScanHnswStatistics,
+    IndexScanIvfStatistics, IndexScanScalarStatistics, IndexScanSegmentStatistics,
+    IndexScanStatistics, IndexSegment, IndexTermStatistics, IntoIndexSegment,
 };
 use lance::io::ObjectStore;
 use lance_index::progress::NoopIndexBuildProgress;
@@ -1058,6 +1058,10 @@ impl From<IndexScanEntryCount> for PyIndexScanEntryCount {
                 IndexScanEntryUnit::BTreeRow => "btree_row",
                 IndexScanEntryUnit::BitmapRowMembership => "bitmap_row_membership",
                 IndexScanEntryUnit::FtsDocument => "fts_document",
+                IndexScanEntryUnit::LabelListMembership => "label_list_membership",
+                IndexScanEntryUnit::NGramPosting => "ngram_posting",
+                IndexScanEntryUnit::RTreeItem => "rtree_item",
+                IndexScanEntryUnit::MinHashSignature => "minhash_signature",
                 _ => "unknown",
             },
         }
@@ -1138,6 +1142,66 @@ impl PyIndexScanScalarStatistics {
     fn distinct_value_count(&self) -> Option<u64> {
         self.0.distinct_value_count
     }
+
+    #[getter]
+    fn num_labels(&self) -> Option<u64> {
+        self.0.num_labels
+    }
+
+    #[getter]
+    fn has_null_element_bitmap(&self) -> Option<bool> {
+        self.0.has_null_element_bitmap
+    }
+
+    #[getter]
+    fn has_null_list_bitmap(&self) -> Option<bool> {
+        self.0.has_null_list_bitmap
+    }
+
+    #[getter]
+    fn num_ngrams(&self) -> Option<u64> {
+        self.0.num_ngrams
+    }
+
+    #[getter]
+    fn num_items(&self) -> Option<u64> {
+        self.0.num_items
+    }
+
+    #[getter]
+    fn page_size(&self) -> Option<u64> {
+        self.0.page_size
+    }
+
+    #[getter]
+    fn bbox_min(&self) -> Option<[f64; 2]> {
+        self.0.bbox_min
+    }
+
+    #[getter]
+    fn bbox_max(&self) -> Option<[f64; 2]> {
+        self.0.bbox_max
+    }
+
+    #[getter]
+    fn num_hashes(&self) -> Option<u64> {
+        self.0.num_hashes
+    }
+
+    #[getter]
+    fn num_bands(&self) -> Option<u64> {
+        self.0.num_bands
+    }
+
+    #[getter]
+    fn shingle_size(&self) -> Option<u64> {
+        self.0.shingle_size
+    }
+
+    #[getter]
+    fn num_signatures(&self) -> Option<u64> {
+        self.0.num_signatures
+    }
 }
 
 /// Stored full-text corpus measurements, including entries pending maintenance.
@@ -1197,6 +1261,49 @@ impl From<IndexTermStatistics> for PyIndexTermStatistics {
     }
 }
 
+#[pyclass(name = "IndexLabelStatistics", module = "lance.indices", frozen)]
+pub struct PyIndexLabelStatistics(pub IndexLabelStatistics);
+
+#[pymethods]
+impl PyIndexLabelStatistics {
+    #[getter]
+    fn label(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        scalar_value_to_py(py, self.0.label.clone())
+    }
+
+    #[getter]
+    fn row_count(&self) -> Option<u64> {
+        self.0.row_count
+    }
+
+    #[getter]
+    fn serialized_bitmap_bytes(&self) -> Option<u64> {
+        self.0.serialized_bitmap_bytes
+    }
+}
+
+#[pyclass(
+    name = "IndexNGramStatistics",
+    module = "lance.indices",
+    frozen,
+    get_all
+)]
+pub struct PyIndexNGramStatistics {
+    ngram: String,
+    document_frequency: Option<u64>,
+    serialized_posting_bytes: Option<u64>,
+}
+
+impl From<IndexNGramStatistics> for PyIndexNGramStatistics {
+    fn from(stats: IndexNGramStatistics) -> Self {
+        Self {
+            ngram: stats.ngram,
+            document_frequency: stats.document_frequency,
+            serialized_posting_bytes: stats.serialized_posting_bytes,
+        }
+    }
+}
+
 pub fn register_indices(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     let indices = PyModule::new(py, "indices")?;
     indices.add_wrapped(wrap_pyfunction!(train_ivf_model))?;
@@ -1217,6 +1324,8 @@ pub fn register_indices(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     indices.add_class::<PyIndexScanScalarStatistics>()?;
     indices.add_class::<PyIndexScanFtsStatistics>()?;
     indices.add_class::<PyIndexTermStatistics>()?;
+    indices.add_class::<PyIndexLabelStatistics>()?;
+    indices.add_class::<PyIndexNGramStatistics>()?;
     indices.add_class::<PyIndexScanHnswStatistics>()?;
     indices.add_class::<PyIndexScanHnswPartitionStatistics>()?;
     indices.add_class::<PyIndexSegmentDescription>()?;

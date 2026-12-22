@@ -2484,12 +2484,9 @@ async fn unremappable_index_coverage(
     hooks: &CompactionHooks<'_>,
     no_remapper_factory: bool,
 ) -> Result<Vec<(String, RoaringBitmap)>> {
-    // Lance preserves or withdraws stable-row-ID coverage using manifest
-    // metadata. A standalone caller without an index binding holds those
-    // fragments back, since it cannot determine whether coverage can follow.
-    if dataset.manifest.uses_stable_row_ids() && hooks.index.is_some() && !no_remapper_factory {
-        return Ok(Vec::new());
-    }
+    // Stable row IDs do not make an unreadable index safe to rewrite: its
+    // entries may be physical row addresses. Preserve its covered fragments
+    // instead of letting manifest maintenance strip the index's coverage.
     let is_usable = index_usability(hooks.commit_index.as_deref());
     let indices = load_all_indices(dataset, hooks.commit_index.as_deref()).await?;
     let mut coverage = Vec::new();
@@ -2532,8 +2529,8 @@ pub(super) async fn reject_unremappable_rewrite(
                 "compaction would rewrite fragment(s) {:?}, which index {:?} covers. This build \
                  has no reader for that index, so it cannot be remapped onto the rewritten \
                  fragments and the commit would leave it addressing rows that no longer exist. \
-                 Plan with DefaultCompactionPlanner, which holds those fragments back, set \
-                 defer_index_remap, or compact from a build that can read the index.",
+                 Plan with DefaultCompactionPlanner, which holds those fragments back, \
+                 or compact from a build that can read the index.",
                 blocked.iter().collect::<Vec<_>>(),
                 name,
             )));

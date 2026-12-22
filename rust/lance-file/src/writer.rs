@@ -353,6 +353,17 @@ impl FileWriter {
         }
     }
 
+    /// Return the encoded bytes still pending at a position returned by [`Self::tell`].
+    ///
+    /// Fragment size limits include deferred page buffers and their alignment.
+    #[doc(hidden)]
+    pub fn pending_encoded_bytes(&self, position: u64) -> u64 {
+        match self {
+            Self::V2_3(writer) => writer.pending_encoded_bytes(position),
+            _ => 0,
+        }
+    }
+
     /// Return the field-id to physical-column mapping.
     pub fn field_id_to_column_indices(&self) -> &[(u32, u32)] {
         match self {

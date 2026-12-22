@@ -40,8 +40,7 @@ use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 
 use crate::dataset::rowids::{
-    row_id_index_for_translation, translate_row_id_plain_mask_to_row_addrs,
-    translate_row_id_treemap_to_row_addrs,
+    translate_row_id_plain_mask_to_row_addrs, translate_row_id_treemap_to_row_addrs,
 };
 use crate::dataset::{row_offsets_to_row_addresses, versions};
 use crate::datatypes::Schema;
@@ -649,21 +648,14 @@ impl Scanner {
         .boxed()
     }
 
-    // Convert genuine stable row ids into a take input, via the dataset's
-    // row-id index (a batched, amortized id -> address lookup) — the ids
-    // themselves are not a valid `FilteredReadExec` index input, since that
+    // Convert genuine stable row ids into a take input using fragment lookups.
+    // The ids themselves are not a valid `FilteredReadExec` index input, since that
     // node consumes row-address domain exclusively (see `mask_as_take_input`).
     async fn row_ids_as_take_input(
         &self,
         row_ids: RowAddrTreeMap,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        // No stable row ids: the id is the address, nothing to convert.
-        let addrs = match row_id_index_for_translation(&self.dataset).await? {
-            Some(row_id_index) => {
-                translate_row_id_treemap_to_row_addrs(row_id_index.as_ref(), &row_ids)?
-            }
-            None => row_ids,
-        };
+        let addrs = translate_row_id_treemap_to_row_addrs(&self.dataset, &row_ids).await?;
         self.mask_as_take_input(RowAddrMask::from_allowed(addrs))
             .await
     }
@@ -680,13 +672,7 @@ impl Scanner {
             return Ok(None);
         };
         Ok(Some(
-            match row_id_index_for_translation(&self.dataset).await? {
-                Some(row_id_index) => translate_row_id_plain_mask_to_row_addrs(
-                    row_id_index.as_ref(),
-                    external.clone(),
-                )?,
-                None => external.clone(),
-            },
+            translate_row_id_plain_mask_to_row_addrs(&self.dataset, external.clone()).await?,
         ))
     }
 

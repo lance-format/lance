@@ -285,27 +285,14 @@ impl BlobReaderSource {
         self.size
     }
 
-    /// Convert the logical slice into the current reader API's usize-based range.
-    fn reader_range(&self) -> Result<Range<usize>> {
-        let start = usize::try_from(self.start).map_err(|_| {
+    fn reader_range(&self) -> Result<Range<u64>> {
+        let end = self.start.checked_add(self.size).ok_or_else(|| {
             Error::invalid_input(format!(
-                "Blob source position {} does not fit into usize",
-                self.start
-            ))
-        })?;
-        let size = usize::try_from(self.size).map_err(|_| {
-            Error::invalid_input(format!(
-                "Blob source size {} does not fit into usize",
-                self.size
-            ))
-        })?;
-        let end = start.checked_add(size).ok_or_else(|| {
-            Error::invalid_input(format!(
-                "Blob source range overflows usize: position={}, size={}",
+                "Blob source range overflows u64: position={}, size={}",
                 self.start, self.size
             ))
         })?;
-        Ok(start..end)
+        Ok(self.start..end)
     }
 
     /// Materialize the slice into memory for the inline blob path.
@@ -314,7 +301,7 @@ impl BlobReaderSource {
             return Ok(bytes::Bytes::new());
         }
         let range = self.reader_range()?;
-        let data = self.reader.get_range(range).await?;
+        let data = self.reader.get_range_u64(range).await?;
         if data.len() as u64 != self.size {
             return Err(Error::io(format!(
                 "Blob source '{}' returned {} bytes, expected {}",
@@ -959,7 +946,7 @@ impl BlobPreprocessor {
                 })
             }
             (None, None) => {
-                let size = reader.size().await? as u64;
+                let size = reader.size_u64().await?;
                 Ok(BlobReaderSource {
                     reader,
                     start: 0,
@@ -1502,6 +1489,8 @@ mod tests {
         BLOB_PACK_FILE_SIZE_THRESHOLD_META_KEY,
     };
     use rstest::rstest;
+    #[cfg(unix)]
+    use std::os::unix::fs::FileExt;
     use std::sync::atomic::Ordering;
 
     #[rstest]
@@ -1618,6 +1607,51 @@ mod tests {
                 .value(0),
             b""
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ingest_blob_slice_above_4gib() {
+        let offset = 1u64 << 32;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().write_all_at(b"head", 0).unwrap();
+        file.as_file().write_all_at(b"tail", offset).unwrap();
+        let (store, path) = ObjectStore::from_uri(file.path().to_str().unwrap())
+            .await
+            .unwrap();
+        let source = BlobReaderSource {
+            reader: store.open(&path).await.unwrap(),
+            start: offset,
+            size: 4,
+            max_request_size: 3,
+        };
+        assert_eq!(source.read_all().await.unwrap().as_ref(), b"tail");
+
+        let dest = ObjectStore::memory();
+        let path = Path::from("payload");
+        let mut writer = BlobObjectWriter::try_new(dest.clone(), path.clone())
+            .await
+            .unwrap();
+        #[cfg(target_pointer_width = "32")]
+        {
+            let error = writer
+                .write_blob_from_reader(source.reader.as_ref(), 0..offset, 3)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }));
+            assert!(error.to_string().contains("destination size 4294967296"));
+        }
+        let range = writer
+            .write_blob_from_reader(
+                source.reader.as_ref(),
+                source.reader_range().unwrap(),
+                source.max_request_size,
+            )
+            .await
+            .unwrap();
+        assert_eq!((range.offset, range.size), (0, 4));
+        assert_eq!(writer.finish().await.unwrap(), 4);
+        assert_eq!(dest.read_one_all(&path).await.unwrap().as_ref(), b"tail");
     }
 
     #[tokio::test]

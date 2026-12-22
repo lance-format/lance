@@ -5,11 +5,13 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Literal, Optional, TypedDict
+from typing import TYPE_CHECKING, Iterable, Literal, Optional, TypedDict
 
 from ..lance import Compaction, CompactionMetrics
 
 if TYPE_CHECKING:
+    import uuid
+
     from ..dataset import LanceDataset
 
 
@@ -299,6 +301,7 @@ class DatasetOptimizer:
         max_rows_per_task: Optional[int] = None,
         max_rows_per_segment: Optional[int] = None,
         max_rows_to_consolidate: Optional[int] = None,
+        segments_to_consolidate: Optional[Iterable[str | uuid.UUID]] = None,
     ) -> None:
         """Optimizes index performance.
 
@@ -369,12 +372,24 @@ class DatasetOptimizer:
             Cannot be combined with `retrain`, `num_indices_to_merge` or
             `max_rows_per_segment`; `max_rows_per_task` may bound the
             re-encoding tasks, each of which must fit its fragments.
+        segments_to_consolidate: Iterable[str | uuid.UUID], default None
+            Consolidate these physical segments of one vector index, which
+            `index_names` must name exactly, with distinct ids. The output
+            reuses the newest selected segment's model, or is retrained as a
+            whole when the selected segments disagree; selected rows are
+            re-encoded, dropping deleted ones, and selected segments the
+            dataset no longer has are skipped. This is the only option that
+            takes `max_rows_per_segment`, packing the output into several
+            segments and splitting a selected segment larger than the limit.
+            Cannot be combined with `max_rows_to_consolidate`, `retrain`,
+            `num_indices_to_merge` or `enable_partition_rebalancing`.
 
         See :py:class:`lance.optimize.OptimizeIndices` to run the same
         optimization as a plan whose tasks execute on several workers. Options
-        that decide commit-time checks, such as `max_rows_to_consolidate`, also
-        belong to :py:meth:`lance.optimize.OptimizeIndices.commit`, which uses
-        the defaults when they are omitted.
+        that decide commit-time checks, such as `max_rows_to_consolidate` and
+        `segments_to_consolidate`, also belong to
+        :py:meth:`lance.optimize.OptimizeIndices.commit`, which uses the
+        defaults when they are omitted.
         """
         self._dataset._ds.optimize_indices(
             num_indices_to_merge=num_indices_to_merge,
@@ -384,7 +399,53 @@ class DatasetOptimizer:
             max_rows_per_task=max_rows_per_task,
             max_rows_per_segment=max_rows_per_segment,
             max_rows_to_consolidate=max_rows_to_consolidate,
+            segments_to_consolidate=segments_to_consolidate,
         )
+
+    def cleanup_frag_reuse_index(self) -> None:
+        """Prune obsolete generations from the fragment-reuse system index.
+
+        Compaction with ``defer_index_remap=True`` records row-address
+        movements in the ``__lance_frag_reuse`` system index so existing
+        indices can translate old addresses without immediate remapping. Once
+        all user indices have caught up (for example after rebuilding with
+        ``replace=True`` or retraining/merging via :meth:`optimize_indices`),
+        this method trims generations that are no longer needed so opening
+        indices does not keep loading stale remap history.
+
+        This is a no-op if the dataset has no fragment-reuse index or if every
+        recorded generation is still required by at least one index.
+
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            If a concurrent commit modifies the fragment-reuse index or index
+            coverage. Call :meth:`LanceDataset.checkout_latest` and retry when
+            ``retryable`` is ``True``.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> ds = lance.write_dataset(
+        ...     pa.table({"i": range(200)}),
+        ...     "memory://cleanup_frag_reuse",
+        ...     max_rows_per_file=50,
+        ... )
+        >>> ds.create_scalar_index("i", "BTREE")
+        >>> _ = ds.optimize.compact_files(
+        ...     target_rows_per_fragment=200,
+        ...     defer_index_remap=True,
+        ...     num_threads=1,
+        ... )
+        >>> ds.stats.index_stats("__lance_frag_reuse")["num_versions"]
+        1
+        >>> ds.create_scalar_index("i", "BTREE", replace=True)
+        >>> ds.optimize.cleanup_frag_reuse_index()
+        >>> ds.stats.index_stats("__lance_frag_reuse")["num_versions"]
+        0
+        """
+        self._dataset._ds.cleanup_frag_reuse_index()
 
     def enable_auto_cleanup(self, auto_cleanup_config: AutoCleanupConfig, **kwargs):
         """Enable autocleaning for an existing dataset.

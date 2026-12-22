@@ -2788,8 +2788,11 @@ impl DataBlock {
     }
 
     fn from_arrays_impl(arrays: &[ArrayRef], num_values: u64, encoding: bool) -> Self {
-        if arrays.is_empty() || num_values == 0 {
+        if num_values == 0 {
             return Self::AllNull(AllNullDataBlock { num_values: 0 });
+        }
+        if arrays.is_empty() {
+            return Self::AllNull(AllNullDataBlock { num_values });
         }
 
         let data_type = arrays[0].data_type();
@@ -3705,6 +3708,15 @@ mod tests {
         );
         let decoded = make_array(decoded.into_arrow(DataType::Utf8, true).unwrap());
         assert_eq!(decoded.as_ref(), expected.as_ref());
+    }
+
+    #[test]
+    fn test_from_arrays_empty_arrays_preserves_row_count() {
+        let block = DataBlock::from_arrays(&[], 10);
+        match block {
+            DataBlock::AllNull(inner) => assert_eq!(inner.num_values, 10),
+            _ => panic!("expected an all-null block"),
+        }
     }
 
     #[test]

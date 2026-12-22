@@ -9,9 +9,9 @@ use lance_bitpacking::BitPackingUninit;
 use lance_core::{Error, Result};
 use num_traits::PrimInt;
 
-use super::{FixedSizeListLayer, FixedSizeListShape};
+use super::FixedSizeListValues;
 use crate::buffer::LanceBuffer;
-use crate::data::{BlockInfo, DataBlock, FixedWidthDataBlock};
+use crate::data::{BlockInfo, FixedWidthDataBlock};
 use crate::encodings::logical::primitive::miniblock::{
     MAX_MINIBLOCK_VALUES, MiniBlockChunk, MiniBlockCompressed, MiniBlockCompressionContext,
 };
@@ -20,13 +20,6 @@ use crate::encodings::physical::bitpacking::{
 };
 use crate::format::{EncodingUtils, metadata::CompressiveEncoding};
 use crate::statistics::{ComputeStat, GetStat, Stat};
-
-pub struct IntegerListValues<'a> {
-    shape: FixedSizeListShape,
-    validity: Vec<&'a LanceBuffer>,
-    leaf: FixedWidthDataBlock,
-    num_rows: u64,
-}
 
 pub struct InlineListPlan {
     pub(crate) chunks: Vec<MiniBlockChunk>,
@@ -42,59 +35,22 @@ pub struct ZippedListPlan {
     width: u64,
 }
 
-impl<'a> IntegerListValues<'a> {
-    pub(crate) fn try_new(
-        data: &'a DataBlock,
+impl FixedSizeListValues<'_> {
+    pub(crate) fn clear_masked_values(
+        &mut self,
         row_validity: Option<&BooleanBuffer>,
-    ) -> Result<Option<Self>> {
-        let mut shape = FixedSizeListShape::default();
-        let mut validity = Vec::new();
-        let mut child = data;
-        let mut dimension = 1_u64;
-        while let DataBlock::FixedSizeList(list) = child {
-            if list.dimension == 0 {
-                return Ok(None);
-            }
-            dimension = dimension
-                .checked_mul(list.dimension)
-                .ok_or_else(|| Error::invalid_input("FSL dimension product overflows"))?;
-            child = list.child.as_ref();
-            let has_validity = if let DataBlock::Nullable(nullable) = child {
-                validity.push(&nullable.nulls);
-                child = nullable.data.as_ref();
-                true
-            } else {
-                false
-            };
-            shape.layers.push(FixedSizeListLayer {
-                dimension: list.dimension,
-                cumulative_dimension: dimension,
-                has_validity,
-            });
-        }
-        // The regular Flat/Constant writers handle payload-free all-null children.
-        let DataBlock::FixedWidth(leaf) = child else {
-            return Ok(None);
-        };
-        if shape.layers.is_empty() || !matches!(leaf.bits_per_value, 8 | 16 | 32 | 64) {
-            return Ok(None);
-        }
-        let num_rows = leaf.num_values / dimension;
-        if num_rows == 0 {
-            return Ok(None);
-        }
-        if !leaf.num_values.is_multiple_of(dimension)
-            || row_validity.is_some_and(|validity| validity.len() as u64 != num_rows)
-        {
+    ) -> Result<()> {
+        let num_rows = self.num_rows;
+        let dimension = self.shape.dimension();
+        if row_validity.is_some_and(|validity| validity.len() as u64 != num_rows) {
             return Err(Error::internal(format!(
-                "FSL leaf count {} or row mask length {:?} does not match row dimension {dimension}",
-                leaf.num_values,
+                "FSL row mask length {:?} does not match {num_rows} rows",
                 row_validity.map(BooleanBuffer::len),
             )));
         }
+        let leaf = &mut self.leaf;
         let bytes_per_item = (leaf.bits_per_value / 8) as usize;
-        let mut leaf = leaf.clone();
-        if !validity.is_empty()
+        if !self.validity.is_empty()
             || row_validity.is_some_and(|bits| bits.count_set_bits() != bits.len())
         {
             // Only the input to the bitpacker is normalized. The original validity
@@ -107,7 +63,7 @@ impl<'a> IntegerListValues<'a> {
                     dimension as usize * bytes_per_item,
                 );
             }
-            for (layer, bitmap) in shape.validity_layers().zip(&validity) {
+            for (layer, bitmap) in self.shape.validity_layers().zip(&self.validity) {
                 let children = num_rows * layer.cumulative_dimension;
                 let validity =
                     BooleanBuffer::new((*bitmap).clone().into_buffer(), 0, children as usize);
@@ -123,28 +79,7 @@ impl<'a> IntegerListValues<'a> {
             leaf.block_info = BlockInfo::new();
             leaf.compute_stat();
         }
-        Ok(Some(Self {
-            shape,
-            validity,
-            leaf,
-            num_rows,
-        }))
-    }
-
-    fn encoding(&self, leaf: CompressiveEncoding) -> CompressiveEncoding {
-        self.shape
-            .layers
-            .iter()
-            .rev()
-            .fold(leaf, |encoding, layer| {
-                EncodingUtils::fsl(layer.dimension, layer.has_validity, encoding)
-            })
-    }
-
-    fn validity_bytes(&self, rows: u64) -> impl Iterator<Item = u64> + '_ {
-        self.shape
-            .validity_layers()
-            .map(move |layer| rows.saturating_mul(layer.cumulative_dimension).div_ceil(8))
+        Ok(())
     }
 
     fn segment_widths(&self, items_per_chunk: usize) -> Vec<u8> {
@@ -264,29 +199,7 @@ impl<'a> IntegerListValues<'a> {
         &self,
         plan: InlineListPlan,
     ) -> (MiniBlockCompressed, CompressiveEncoding) {
-        let mut validity: Vec<_> = self
-            .validity
-            .iter()
-            .map(|bitmap| Vec::with_capacity(bitmap.len()))
-            .collect();
-        let mut row_offset = 0;
-        for chunk in &plan.chunks {
-            let rows = chunk.num_values(row_offset, self.num_rows);
-            for ((layer, bitmap), output) in self
-                .shape
-                .validity_layers()
-                .zip(&self.validity)
-                .zip(&mut validity)
-            {
-                let dimension = layer.cumulative_dimension;
-                let bitmap = bitmap.bit_slice_le_with_length(
-                    (row_offset * dimension) as usize,
-                    (rows * dimension) as usize,
-                );
-                output.extend_from_slice(&bitmap);
-            }
-            row_offset += rows;
-        }
+        let mut data = self.compress_validity(&plan.chunks);
         let items_per_chunk = (plan.rows_per_chunk * self.shape.dimension()) as usize;
         let payload = match self.leaf.bits_per_value {
             8 => self.pack_inline::<u8>(&plan, items_per_chunk),
@@ -295,12 +208,9 @@ impl<'a> IntegerListValues<'a> {
             64 => self.pack_inline::<u64>(&plan, items_per_chunk),
             _ => unreachable!("Integer FSL word width was checked on construction"),
         };
+        data.push(payload);
         let compressed = MiniBlockCompressed {
-            data: validity
-                .into_iter()
-                .map(LanceBuffer::from)
-                .chain([payload])
-                .collect(),
+            data,
             chunks: plan.chunks,
             num_values: self.num_rows,
         };

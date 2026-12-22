@@ -207,6 +207,7 @@ impl FileReader {
         })
     }
 
+    #[expect(deprecated, reason = "V1 metadata uses pointer-sized file positions")]
     pub async fn read_metadata(
         object_reader: &dyn Reader,
         cache: Option<&LanceCache>,

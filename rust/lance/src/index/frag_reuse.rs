@@ -5810,13 +5810,16 @@ mod tests {
                 .all(|idx| idx.name != FRAG_REUSE_INDEX_NAME)
         );
         let trim_version = dataset.manifest.version;
+        let transaction_key = crate::session::caches::ManifestTransactionKey::new(
+            &dataset.table_state.object_store,
+            dataset.manifest_location(),
+        )
+        .unwrap();
         dataset
             .table_state
             .metadata_cache
             .insert_with_key(
-                &crate::session::caches::TransactionKey {
-                    version: trim_version,
-                },
+                &transaction_key,
                 Arc::new(Transaction::new(
                     trim_version - 1,
                     Operation::ReserveFragments { num_fragments: 0 },

@@ -186,6 +186,12 @@ pub trait CompressionStrategy: Send + Sync + std::fmt::Debug {
         false
     }
 
+    /// Parameters for selecting additional fixed-size-list mini-block leaf codecs.
+    /// `None` leaves the page to its existing layout and codec selection.
+    fn fixed_size_list_miniblock_params(&self, _field: &Field) -> Option<CompressionFieldParams> {
+        None
+    }
+
     /// Whether a full-zip page may store the boolean items of a fixed-size list
     /// as one byte each.
     ///
@@ -260,7 +266,10 @@ fn try_alp_for_mini_block(
     }
 }
 
-fn rle_is_applicable(data: &FixedWidthDataBlock, params: &CompressionFieldParams) -> Option<u128> {
+pub(crate) fn rle_is_applicable(
+    data: &FixedWidthDataBlock,
+    params: &CompressionFieldParams,
+) -> Option<u128> {
     let bits = data.bits_per_value;
     if !matches!(bits, 8 | 16 | 32 | 64) {
         return None;
@@ -288,7 +297,7 @@ fn rle_is_applicable(data: &FixedWidthDataBlock, params: &CompressionFieldParams
 
 /// Every run yields at least one RLE entry, and every entry stores one value and
 /// at least one length byte, so `RunCount` bounds the RLE payload from below.
-fn rle_payload_lower_bound(data: &FixedWidthDataBlock) -> u128 {
+pub(crate) fn rle_payload_lower_bound(data: &FixedWidthDataBlock) -> u128 {
     let run_count = data.expect_single_stat::<UInt64Type>(Stat::RunCount);
     rle_encoded_size_from_entries(run_count, data.bits_per_value, RunLengthWidth::U8)
 }

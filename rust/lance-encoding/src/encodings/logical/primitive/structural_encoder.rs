@@ -64,10 +64,8 @@ use super::{
 };
 use super::{constant, dict, miniblock, planar, sparse};
 
-#[cfg(feature = "bitpacking")]
 mod fixed_size_list;
-#[cfg(feature = "bitpacking")]
-pub(super) use fixed_size_list::{IntegerListLayouts, IntegerListPage};
+pub(super) use fixed_size_list::{FixedSizeListLayouts, FixedSizeListPage};
 
 /// The serialized representation of full-zip data
 struct SerializedFullZip {
@@ -223,7 +221,6 @@ pub struct PrimitiveStructuralEncoder {
 
     max_page_bytes: u64,
     keep_original_array: bool,
-    #[cfg(feature = "bitpacking")]
     buffer_alignment: u64,
     flush_next: bool,
     accumulated_repdefs: Vec<RepDefBuilder>,
@@ -464,7 +461,6 @@ pub(super) struct PrimitiveEncodeContext {
     pub(super) encoding_metadata: Arc<HashMap<String, String>>,
     pub(super) is_simple_validity: bool,
     pub(super) has_repdef_info: bool,
-    #[cfg(feature = "bitpacking")]
     pub(super) buffer_alignment: u64,
 }
 
@@ -489,7 +485,6 @@ impl PrimitiveStructuralEncoder {
             ),
             max_page_bytes: options.max_page_bytes,
             keep_original_array: options.keep_original_array,
-            #[cfg(feature = "bitpacking")]
             buffer_alignment: options.buffer_alignment,
             flush_next: false,
             accumulated_repdefs: Vec::new(),
@@ -2622,7 +2617,6 @@ impl PrimitiveStructuralEncoder {
             encoding_metadata,
             is_simple_validity,
             has_repdef_info,
-            #[cfg(feature = "bitpacking")]
             buffer_alignment,
         } = ctx;
         let PrimitivePageData {
@@ -2913,11 +2907,10 @@ impl PrimitiveStructuralEncoder {
             )
             .map(DensePageEncoding::Encoded);
         }
-        #[cfg(feature = "bitpacking")]
         if dictionary_policy == DictionaryEncodingPolicy::Planar
-            && compression_strategy.default_integer_fsl_bitpacking(&field)
-            && let Some(layouts) = IntegerListLayouts::dense(&data_block, &encoding_metadata)
-            && let Some(encoded) = (IntegerListPage {
+            && matches!(&data_block, DataBlock::FixedSizeList(_))
+            && let Some(layouts) = FixedSizeListLayouts::dense(&data_block, &encoding_metadata)
+            && let Some(encoded) = (FixedSizeListPage {
                 column_idx,
                 field: &field,
                 strategy: compression_strategy.as_ref(),
@@ -3105,7 +3098,6 @@ impl PrimitiveStructuralEncoder {
             encoding_metadata: self.encoding_metadata.clone(),
             is_simple_validity,
             has_repdef_info,
-            #[cfg(feature = "bitpacking")]
             buffer_alignment: self.buffer_alignment,
         };
         for page in pages {

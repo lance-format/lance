@@ -285,7 +285,10 @@ impl TryFrom<pb_actions::ConfigUpdate> for ConfigUpdate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::feature_flags::{FLAG_ZONE_WRITE_SEEDS, ZONE_WRITE_SEEDS_VERSION_KEY};
+    use crate::feature_flags::{
+        FLAG_ZONE_WRITE_SEEDS, ZONE_WRITE_SEEDS_ENABLED_KEY, ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY,
+        ZONE_WRITE_SEEDS_VERSION_KEY,
+    };
     use crate::format::Manifest;
     use crate::transaction::action::test_support::{
         added_field, apply, backed_manifest, footprint, one_column_file, unbacked_manifest,
@@ -629,6 +632,84 @@ mod tests {
     }
 
     #[test]
+    fn test_config_update_rejects_an_invalid_zone_write_seeds_value() {
+        let error = apply(
+            &backed_manifest(),
+            vec![set_config(&[(
+                ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY,
+                Some("0"),
+            )])],
+        )
+        .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains(ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// Only the settings the whole operation leaves are validated, so a later
+    /// update may repair a value an earlier one set.
+    #[test]
+    fn test_config_update_validates_the_zone_write_seeds_settings_it_leaves() {
+        let next = apply(
+            &backed_manifest(),
+            vec![
+                set_config(&[(ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY, Some("0"))]),
+                set_config(&[(ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY, Some("8"))]),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(
+            next.config
+                .get(ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY)
+                .map(String::as_str),
+            Some("8")
+        );
+    }
+
+    #[test]
+    fn test_zone_write_seeds_settings_invalid_before_the_commit_do_not_block_it() {
+        let mut manifest = backed_manifest();
+        manifest
+            .config
+            .insert(ZONE_WRITE_SEEDS_ENABLED_KEY.into(), "yes".into());
+        assert!(crate::feature_flags::validate_zone_write_seeds_config(&manifest).is_err());
+
+        apply(&manifest, vec![set_config(&[("unrelated", Some("1"))])]).unwrap();
+    }
+
+    #[test]
+    fn test_zone_write_seeds_settings_rewritten_unchanged_do_not_block_the_commit() {
+        let mut manifest = backed_manifest();
+        manifest
+            .config
+            .insert(ZONE_WRITE_SEEDS_ENABLED_KEY.into(), "yes".into());
+
+        apply(
+            &manifest,
+            vec![set_config(&[(ZONE_WRITE_SEEDS_ENABLED_KEY, Some("yes"))])],
+        )
+        .unwrap();
+
+        let error = apply(
+            &manifest,
+            vec![set_config(&[(
+                ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY,
+                Some("8"),
+            )])],
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains(ZONE_WRITE_SEEDS_ENABLED_KEY),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
     fn test_config_update_validates_explicit_auto_cleanup_interval() {
         let mut manifest = backed_manifest();
         manifest
@@ -719,6 +800,48 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+    }
+
+    /// Enabling collection alone never activates the version 1 seed flag;
+    /// only an explicit version write does, and the prefix validation accepts
+    /// it alongside the collection settings.
+    #[test]
+    fn test_zone_write_seeds_enabled_does_not_activate_the_flag() {
+        let enabled = apply(
+            &backed_manifest(),
+            vec![set_config(&[(ZONE_WRITE_SEEDS_ENABLED_KEY, Some("true"))])],
+        )
+        .unwrap();
+        assert!(!enabled.has_zone_write_seeds());
+
+        let with_version = apply(
+            &backed_manifest(),
+            vec![set_config(&[
+                (ZONE_WRITE_SEEDS_ENABLED_KEY, Some("true")),
+                (ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY, Some("16")),
+                (ZONE_WRITE_SEEDS_VERSION_KEY, Some("1")),
+            ])],
+        )
+        .unwrap();
+        assert_ne!(with_version.reader_feature_flags & FLAG_ZONE_WRITE_SEEDS, 0);
+        assert_ne!(with_version.writer_feature_flags & FLAG_ZONE_WRITE_SEEDS, 0);
+
+        let with_unknown_key = apply(
+            &backed_manifest(),
+            vec![set_config(&[
+                (ZONE_WRITE_SEEDS_ENABLED_KEY, Some("true")),
+                (ZONE_WRITE_SEEDS_VERSION_KEY, Some("1")),
+                ("lance.zone_write_seeds.unknown", Some("1")),
+            ])],
+        )
+        .unwrap();
+        assert_eq!(
+            with_unknown_key
+                .config
+                .get("lance.zone_write_seeds.unknown")
+                .map(String::as_str),
+            Some("1")
+        );
     }
 
     #[test]

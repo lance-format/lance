@@ -16,6 +16,7 @@ use super::value::Value;
 
 use crate::constants::MAX_DECIMAL128_PRECISION;
 use crate::constants::MAX_DECIMAL256_PRECISION;
+use crate::constants::MAX_UNICODE_ESCAPE_DIGITS;
 
 use crate::constants::INT64_MAX;
 use crate::constants::INT64_MIN;
@@ -688,8 +689,20 @@ impl<'a> Parser<'a> {
                         self.step();
                         let next_c = self.next()?;
                         if next_c == b'{' {
-                            // Extended Unicode format: \u{XXXX}
-                            self.step_by(UNICODE_LEN + 2);
+                            // Extended Unicode format: \u{X} to \u{XXXXXX}. The
+                            // escape ends at the closing brace; one that has
+                            // none within reach is reported, here or by the
+                            // second pass.
+                            let limit =
+                                (self.idx + MAX_UNICODE_ESCAPE_DIGITS + 2).min(self.buf.len());
+                            match self.buf[self.idx..limit].iter().position(|&b| b == b'}') {
+                                Some(end) => self.step_by(end + 1),
+                                None => {
+                                    return Err(
+                                        self.error(ParseErrorCode::UnexpectedEndOfHexEscape)
+                                    );
+                                }
+                            }
                         } else {
                             // Standard Unicode format: \uXXXX
                             self.step_by(UNICODE_LEN);

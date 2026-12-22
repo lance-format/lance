@@ -57,8 +57,8 @@ mod physical;
 
 use physical::collect_physical_statistics;
 pub use physical::{
-    IndexScanEntryCount, IndexScanEntryUnit, IndexScanFtsStatistics, IndexScanScalarStatistics,
-    IndexTermStatistics,
+    IndexLabelStatistics, IndexNGramStatistics, IndexScanEntryCount, IndexScanEntryUnit,
+    IndexScanFtsStatistics, IndexScanScalarStatistics, IndexTermStatistics,
 };
 
 /// Controls how much storage inspection is allowed when collecting index scan statistics.
@@ -102,8 +102,9 @@ impl IndexScanStatisticsOptions {
         self
     }
 
-    /// Inspect native scalar lookups, summaries, and file footers for stored
-    /// structure and exact entry counts where supported.
+    /// Inspect scalar lookups, summaries, file footers, and projected key
+    /// dictionaries for stored structure and exact entry counts where supported.
+    /// Use the keyed lookup methods to read individual posting values.
     pub fn with_scalar_stats(mut self, include_scalar_stats: bool) -> Self {
         self.include_scalar_stats = include_scalar_stats;
         self

@@ -59,6 +59,8 @@ pub(crate) mod lookup_test_util;
 pub mod minhash_lsh;
 pub mod ngram;
 pub mod registry;
+mod scan_postings;
+pub use scan_postings::StoredPostingStatistics;
 #[cfg(test)]
 mod remap_compat_tests;
 pub mod seed;

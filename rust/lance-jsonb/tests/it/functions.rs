@@ -9,7 +9,6 @@ use std::collections::BTreeMap;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
-use std::time::Instant;
 
 use ethnum::I256;
 use lance_jsonb::Date;
@@ -314,61 +313,31 @@ fn test_select_by_path() {
     }
 }
 
-/// An index union is read in one pass that stops at the highest position it
-/// names, in the order and with the multiplicity the indices are written.
 #[test]
-fn test_select_by_index_union_is_one_pass() {
-    let source = Value::Array(
-        (0..10_000u64)
-            .map(|i| Value::Number(Number::UInt64(i)))
-            .collect(),
-    );
-    let source = source.to_vec();
-    let raw_jsonb = RawJsonb::new(&source);
-    let texts = |path: String| {
+fn test_select_by_index_union() {
+    let array: OwnedJsonb = "[0, 1, 2, 3, 4, 5, 6, 7]".parse().unwrap();
+    let texts = |path: &str| {
         let json_path = parse_json_path(path.as_bytes()).unwrap();
-        let values = Selector::new(raw_jsonb).select_values(&json_path).unwrap();
+        let values = Selector::new(array.as_raw())
+            .select_values(&json_path)
+            .unwrap();
         values
             .iter()
             .map(|value| value.as_raw().to_string())
             .collect::<Vec<_>>()
     };
 
-    assert_eq!(texts("$[0, 5, 3]".to_string()), ["0", "5", "3"]);
-    assert_eq!(texts("$[2, 2]".to_string()), ["2", "2"]);
-    assert_eq!(texts("$[0 to 2, 1]".to_string()), ["0", "1", "2", "1"]);
-    assert_eq!(texts("$[last - 1 to last]".to_string()), ["9998", "9999"]);
-    assert_eq!(texts("$[0 to last]".to_string()).len(), 10_000);
-    assert!(texts("$[100000]".to_string()).is_empty());
-    assert!(texts("$[5 to 3]".to_string()).is_empty());
-    assert!(texts("$[0 to -1]".to_string()).is_empty());
-
-    // 500 spread positions across a 10,000-element array: each named once,
-    // stride 20, so the one-pass algorithm reads 500 jentries instead of
-    // 10,000. The old per-member full scan would have read 500 × 10,000.
-    let spread = format!(
-        "$[{}]",
-        (0..500usize)
-            .map(|i| i * 20)
-            .map(|i| i.to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
+    assert_eq!(texts("$[0, 5, 3]"), ["0", "5", "3"]);
+    assert_eq!(texts("$[2, 2]"), ["2", "2"]);
+    assert_eq!(texts("$[0 to 2, 1]"), ["0", "1", "2", "1"]);
+    assert_eq!(texts("$[last - 1 to last]"), ["6", "7"]);
+    assert_eq!(
+        texts("$[0 to last]"),
+        ["0", "1", "2", "3", "4", "5", "6", "7"]
     );
-    let start = Instant::now();
-    assert_eq!(texts(spread).len(), 500);
-    let union_elapsed = start.elapsed();
-
-    let start = Instant::now();
-    assert_eq!(texts("$[*]".to_string()).len(), 10_000);
-    let single_pass = start.elapsed();
-
-    // skip_to reads each jentry it passes over but does not construct a JsonbItem
-    // or push to the queue, so ~9,500 pushes are saved vs the star pass. In practice
-    // the union runs in roughly one-third of the star-pass time.
-    assert!(
-        union_elapsed * 2 < single_pass,
-        "union {union_elapsed:?} vs one pass {single_pass:?}"
-    );
+    assert!(texts("$[8]").is_empty());
+    assert!(texts("$[5 to 3]").is_empty());
+    assert!(texts("$[0 to -1]").is_empty());
 }
 
 #[test]

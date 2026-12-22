@@ -44,6 +44,7 @@ use crate::dataset::{
 };
 use crate::index::vector::VectorIndexParams;
 use crate::index::{DatasetIndexExt, DatasetIndexInternalExt};
+use crate::session::caches::ManifestTransactionKey;
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 
 #[rstest::rstest]
@@ -1666,9 +1667,7 @@ async fn test_bad_concurrent_config_writes() {
     }
 }
 
-/// A CommitHandler that always fails with OtherError, used to simulate
-/// a manifest write failure so we can verify orphaned transaction files
-/// are cleaned up.
+/// The caller sees an I/O error and an absent target manifest.
 #[derive(Debug)]
 struct FailingCommitHandler;
 
@@ -1702,7 +1701,7 @@ fn count_txn_files(uri: &str) -> usize {
 }
 
 #[tokio::test]
-async fn test_transaction_file_cleanup_on_commit_failure() {
+async fn test_absent_manifest_leaves_transaction_file_for_gc() {
     let tmp = TempStrDir::default();
     let uri = tmp.as_str();
 
@@ -1732,14 +1731,7 @@ async fn test_transaction_file_cleanup_on_commit_failure() {
     let result = Dataset::write(reader, uri, Some(params)).await;
     assert!(result.is_err(), "expected commit to fail");
 
-    // The failed commit must not leave any extra transaction files behind.
-    let txn_files_after = count_txn_files(uri);
-    assert_eq!(
-        txn_files_after,
-        txn_files_before,
-        "failed commit left {extra} orphaned transaction file(s)",
-        extra = txn_files_after.saturating_sub(txn_files_before),
-    );
+    assert_eq!(count_txn_files(uri), txn_files_before + 1);
 }
 
 #[tokio::test]
@@ -1983,10 +1975,9 @@ async fn test_append_idempotency_after_recreate_at_same_uri(
     let uri = tmp.as_str();
     let original = create_append_test_dataset(uri).await;
     let old_append = stage_append(original.clone(), -1, "old-job").await;
-    let old_uuid = old_append.uuid.clone();
     let original = CommitBuilder::new(original)
         .with_append_idempotency_property(APPEND_KEY_PROPERTY)
-        .execute(old_append)
+        .execute(old_append.clone())
         .await
         .unwrap();
     let session = original.session.clone();
@@ -1994,8 +1985,10 @@ async fn test_append_idempotency_after_recreate_at_same_uri(
 
     let recreated = create_append_test_dataset(uri).await;
     let mut new_append = stage_append(recreated.clone(), 1, "new-job").await;
-    // A spilled transaction is not prefetched when version 2 is loaded.
-    // This leaves the original table's cached version 2 in the session.
+    let new_uuid = new_append.uuid.clone();
+    assert_ne!(old_append.uuid, new_uuid);
+    // The cold generation must read the spilled transaction from storage.
+    // Manifest loading cannot prefetch it.
     Arc::make_mut(new_append.transaction_properties.as_mut().unwrap())
         .insert("padding".into(), "x".repeat(MAX_INLINE_TRANSACTION_BYTES));
     let recreated = CommitBuilder::new(recreated)
@@ -2014,13 +2007,26 @@ async fn test_append_idempotency_after_recreate_at_same_uri(
             .await
             .unwrap(),
     );
-    let (_, cached) = load_and_sort_new_transactions(&base, TransactionReadSource::SessionCache)
-        .await
-        .unwrap();
+    let (current, cached) =
+        load_and_sort_new_transactions(&base, TransactionReadSource::SessionCache)
+            .await
+            .unwrap();
     assert_eq!(cached.len(), 1);
     assert_eq!(cached[0].0, 2);
-    assert_eq!(cached[0].1.uuid, old_uuid);
+    assert_eq!(cached[0].1.uuid, new_uuid);
 
+    // Even a conflicting entry under the current generation's key must not
+    // affect idempotency, which makes its decision from the recorded history.
+    let cache_key = ManifestTransactionKey::new(
+        &current.table_state.object_store,
+        current.manifest_location(),
+    )
+    .unwrap();
+    current
+        .table_state
+        .metadata_cache
+        .insert_with_key(&cache_key, Arc::new(old_append))
+        .await;
     let append = stage_append(base.clone(), 2, key).await;
     let result = CommitBuilder::new(base)
         .with_append_idempotency_property(APPEND_KEY_PROPERTY)
@@ -2279,12 +2285,10 @@ async fn test_commit_verifies_inline_transaction_without_transaction_file() {
     assert!(manifest.transaction_section.is_some());
 }
 
-/// A commit that errors without landing keeps today's behavior:
-/// verification finds no manifest at the target version, the original
-/// error propagates (not status-unknown), and the orphaned transaction
-/// file is cleaned up.
+/// A delayed PUT can publish a manifest whose only transaction copy lives
+/// in a sidecar, after verification has already returned NotFound.
 #[tokio::test]
-async fn test_commit_definite_failure_cleans_up_and_keeps_error() {
+async fn test_late_manifest_keeps_external_transaction_and_original_error() {
     use crate::utils::test::{AmbiguousCommitHandler, AmbiguousFailure};
 
     let tmp = TempStrDir::default();
@@ -2303,10 +2307,14 @@ async fn test_commit_definite_failure_cleans_up_and_keeps_error() {
     Dataset::write(reader, uri, Some(params)).await.unwrap();
     let txn_files_before = count_txn_files(uri);
 
-    handler.fail_next(AmbiguousFailure::FailOutright);
+    handler.fail_next(AmbiguousFailure::LandAfterError);
     let params = WriteParams {
         mode: WriteMode::Append,
         commit_handler: Some(handler.clone()),
+        transaction_properties: Some(Arc::new(HashMap::from([(
+            "padding".into(),
+            "x".repeat(MAX_INLINE_TRANSACTION_BYTES),
+        )]))),
         ..Default::default()
     };
     let reader = RecordBatchIterator::new(
@@ -2314,16 +2322,22 @@ async fn test_commit_definite_failure_cleans_up_and_keeps_error() {
         schema.clone(),
     );
     let result = Dataset::write(reader, uri, Some(params)).await;
-    let err = result.expect_err("commit that did not land must fail");
-    assert!(
-        !err.is_commit_status_unknown(),
-        "a verified-absent commit is a definite failure, got: {:?}",
-        err
-    );
+    let err = result.expect_err("the original timeout must propagate");
+    assert!(err.to_string().contains("simulated manifest write timeout"));
+    assert_eq!(count_txn_files(uri), txn_files_before + 1);
+    let location = handler.land_delayed_write().await;
+    let committed = DatasetBuilder::from_uri(uri)
+        .with_session(Arc::default())
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(committed.version_id(), location.version);
+    assert!(committed.manifest.transaction_section.is_none());
+    let transaction = committed.read_transaction().await.unwrap().unwrap();
+    assert!(matches!(transaction.operation, Operation::Append { .. }));
     assert_eq!(
-        count_txn_files(uri),
-        txn_files_before,
-        "orphaned transaction file of a definitely-failed commit must be cleaned up"
+        transaction.transaction_properties.unwrap()["padding"].len(),
+        MAX_INLINE_TRANSACTION_BYTES
     );
 }
 

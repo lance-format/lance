@@ -249,6 +249,64 @@ async fn test_index_metadata_cache_does_not_survive_drop_recreate_same_uri() {
 }
 
 #[tokio::test]
+async fn test_recreated_branch_snapshot_does_not_list_new_incarnation_indices() {
+    let schema_metadata = HashMap::from([("large_metadata".to_string(), "x".repeat(128 * 1024))]);
+    let schema = Arc::new(Schema::new_with_metadata(
+        vec![Field::new("x", DataType::Int32, false)],
+        schema_metadata,
+    ));
+    let batch =
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![1, 2]))]).unwrap();
+    let test_dir = TempStrDir::default();
+    let mut main = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        test_dir.as_str(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    async fn branch_with_index(main: &mut Dataset) -> Dataset {
+        let mut dev = main
+            .create_branch("dev", main.version_id(), None)
+            .await
+            .unwrap();
+        dev.create_index(
+            &["x"],
+            IndexType::Bitmap,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+        dev
+    }
+
+    // The large schema metadata keeps the index section outside the tail block read
+    // while opening, so the cold handle lists indices from the manifest path later.
+    let old = branch_with_index(&mut main).await;
+    let old_uuid = old.load_indices().await.unwrap()[0].uuid;
+    let cold = main.checkout_branch("dev").await.unwrap();
+    assert_eq!(cold.version_id(), old.version_id());
+
+    main.delete_branch("dev").await.unwrap();
+    let new = branch_with_index(&mut main).await;
+    assert_eq!(new.version_id(), cold.version_id());
+    let new_uuid = new.load_indices().await.unwrap()[0].uuid;
+    assert_ne!(new_uuid, old_uuid);
+
+    let err = cold.load_indices().await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("branch dev was deleted and recreated"),
+        "{err}"
+    );
+    let fresh = main.checkout_branch("dev").await.unwrap();
+    assert_eq!(fresh.load_indices().await.unwrap()[0].uuid, new_uuid);
+}
+
+#[tokio::test]
 async fn test_load_indices_singleflights_concurrent_cache_misses() {
     let session = Arc::new(Session::default());
     let write_params = WriteParams {

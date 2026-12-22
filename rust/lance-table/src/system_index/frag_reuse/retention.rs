@@ -455,19 +455,13 @@ pub fn compute_tagged_retention(
     let mut retained = vec![false; elements.len()];
     for (position, element) in elements.iter().enumerate() {
         if let TrimRecord::LegacyVersion(version) = &element.record {
-            let check_results = indices
-                .iter()
-                .map(|idx| is_index_remap_caught_up(version, idx, &chain_frag_bitmap))
-                .collect::<Vec<_>>();
-            if check_results
-                .iter()
-                .any(|r| matches!(r, Err(Error::InvalidInput { .. })))
-            {
-                // If the check fails, the reuse version is likely corrupted,
-                // do not retain it (v0 behavior).
-                continue;
-            }
-            if !check_results.into_iter().all(|r| r.unwrap()) {
+            let needs_retention = indices.iter().any(|idx| {
+                !matches!(
+                    is_index_remap_caught_up(version, idx, &chain_frag_bitmap),
+                    Ok(true)
+                )
+            });
+            if needs_retention {
                 retained[position] = true;
             }
         }
@@ -522,6 +516,42 @@ pub fn compute_tagged_retention(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::system_index::frag_reuse::{FragDigest, FragReuseGroup};
+    use uuid::Uuid;
+
+    fn frag_digest(id: u64) -> FragDigest {
+        FragDigest {
+            id,
+            physical_rows: 100,
+            num_deleted_rows: 0,
+        }
+    }
+
+    fn pb_frag_digest(id: u64) -> pb_fri::FragmentDigest {
+        pb_fri::FragmentDigest {
+            id,
+            physical_rows: 100,
+            num_deleted_rows: 0,
+        }
+    }
+
+    fn user_index(name: &str, dataset_version: u64, fragments: &[u32]) -> IndexMetadata {
+        IndexMetadata {
+            uuid: Uuid::new_v4(),
+            fields: vec![0],
+            covering_fields: Vec::new(),
+            name: name.to_string(),
+            dataset_version,
+            fragment_bitmap: Some(fragments.iter().copied().collect()),
+            index_details: None,
+            index_version: 0,
+            created_at: None,
+            base_id: None,
+            files: None,
+            clustering_id: None,
+            metadata: HashMap::new(),
+        }
+    }
 
     fn node(
         sources: impl IntoIterator<Item = u64>,
@@ -590,6 +620,64 @@ mod tests {
             walk.verdicts
                 .iter()
                 .all(|verdict| *verdict == Some(Verdict::Pinned))
+        );
+    }
+
+    #[test]
+    fn straddling_legacy_version_is_retained_with_downstream_transition() {
+        let legacy = FragReuseVersion {
+            dataset_version: 5,
+            groups: vec![
+                FragReuseGroup {
+                    changed_row_addrs: Vec::new(),
+                    old_frags: vec![frag_digest(1), frag_digest(2)],
+                    new_frags: vec![frag_digest(10)],
+                },
+                FragReuseGroup {
+                    changed_row_addrs: Vec::new(),
+                    old_frags: vec![frag_digest(3)],
+                    new_frags: vec![frag_digest(11)],
+                },
+            ],
+        };
+        let downstream = pb_fri::Transition {
+            sources: vec![pb_frag_digest(11)],
+            destinations: vec![pb_frag_digest(21)],
+            mapping: None,
+        };
+        let elements = vec![
+            TrimElement {
+                raw: Vec::new(),
+                record: TrimRecord::LegacyVersion(legacy.clone()),
+            },
+            TrimElement {
+                raw: Vec::new(),
+                record: TrimRecord::Transition(downstream),
+            },
+        ];
+        let live_fragments: RoaringBitmap = [10u32, 21u32].into_iter().collect();
+
+        // Covers only fragment 1 of Group A's [1, 2] rewrite at a newer dataset version,
+        // so it straddles without touching Group B's source 3.
+        let straddling = user_index("i_idx", 6, &[1]);
+        let chain = reuse_chain_frag_bitmap(std::slice::from_ref(&legacy));
+        assert!(matches!(
+            is_index_remap_caught_up(&legacy, &straddling, &chain),
+            Err(Error::InvalidInput { .. })
+        ));
+        assert_eq!(
+            compute_tagged_retention(&elements, &[straddling], &live_fragments, |_| true),
+            vec![true, true]
+        );
+
+        let caught_up = user_index("i_idx", 6, &[10, 21]);
+        assert!(matches!(
+            is_index_remap_caught_up(&legacy, &caught_up, &chain),
+            Ok(true)
+        ));
+        assert_eq!(
+            compute_tagged_retention(&elements, &[caught_up], &live_fragments, |_| true),
+            vec![false, false]
         );
     }
 }

@@ -227,6 +227,7 @@ impl<'a> PlainDecoder<'a> {
 
     /// Decode primitive values, from "offset" to "offset + length".
     ///
+    #[expect(deprecated, reason = "The V1 decoder uses pointer-sized file offsets")]
     async fn decode_primitive(&self, start: usize, end: usize) -> Result<ArrayRef> {
         if end > self.length {
             return Err(Error::invalid_input(format!(
@@ -512,7 +513,7 @@ mod tests {
         let reader = LocalObjectReader::open_local_path(&path, 1024, None)
             .await
             .unwrap();
-        assert!(reader.size().await.unwrap() > 0);
+        assert!(reader.size_u64().await.unwrap() > 0);
         // Expected size is the total of all arrays
         let expected_size = expected.iter().map(|e| e.len()).sum();
         let decoder = PlainDecoder::new(reader.as_ref(), &data_type, 0, expected_size).unwrap();
@@ -682,7 +683,7 @@ mod tests {
         let reader = LocalObjectReader::open_local_path(&path, 2048, None)
             .await
             .unwrap();
-        assert!(reader.size().await.unwrap() > 0);
+        assert!(reader.size_u64().await.unwrap() > 0);
         let decoder =
             PlainDecoder::new(reader.as_ref(), array.data_type(), 0, array.len()).unwrap();
         assert_eq!(
@@ -729,7 +730,7 @@ mod tests {
         let reader = LocalObjectReader::open_local_path(&path, 2048, None)
             .await
             .unwrap();
-        assert!(reader.size().await.unwrap() > 0);
+        assert!(reader.size_u64().await.unwrap() > 0);
         let decoder =
             PlainDecoder::new(reader.as_ref(), array.data_type(), 0, array.len()).unwrap();
 

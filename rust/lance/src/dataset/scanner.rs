@@ -30,7 +30,7 @@ pub use metadata::{
     HitRelation, MetadataAccessError, MetadataExecutionError, MetadataHandle, MetadataRequest,
     QueryMetadata, QueryResult, TotalHits, TrackTotalHits,
 };
-pub use ordered::OrderedIndexMode;
+pub use ordered::{OrderedIndexDecline, OrderedIndexMode};
 pub use source::TakeOperation;
 
 use std::collections::{HashMap, HashSet};

@@ -887,6 +887,7 @@ enum AmbiguousFailureTarget {
     Any,
     Rewrite,
     ReserveFragments,
+    External,
 }
 
 #[derive(Debug)]
@@ -944,6 +945,11 @@ impl AmbiguousCommitHandler {
         *self.fail_next_commit.lock().unwrap() = Some((failure, AmbiguousFailureTarget::Rewrite));
     }
 
+    /// Skip small inline commits (including fragment reservations).
+    pub fn fail_next_external(&self, failure: AmbiguousFailure) {
+        *self.fail_next_commit.lock().unwrap() = Some((failure, AmbiguousFailureTarget::External));
+    }
+
     /// Arm the failure for the next ReserveFragments commit only.
     pub fn fail_next_reserve(&self, failure: AmbiguousFailure) {
         *self.fail_next_commit.lock().unwrap() =
@@ -994,11 +1000,12 @@ impl CommitHandler for AmbiguousCommitHandler {
                 PbOperation::Rewrite(_) => AmbiguousFailureTarget::Rewrite,
                 PbOperation::ReserveFragments(_) => AmbiguousFailureTarget::ReserveFragments,
                 _ => AmbiguousFailureTarget::Any,
-            });
+            })
+            .unwrap_or(AmbiguousFailureTarget::External);
         let failure = {
             let mut armed = self.fail_next_commit.lock().unwrap();
             let matches_target = armed.as_ref().is_some_and(|(_, target)| {
-                *target == AmbiguousFailureTarget::Any || operation == Some(*target)
+                *target == AmbiguousFailureTarget::Any || operation == *target
             });
             matches_target.then(|| armed.take().unwrap().0)
         };

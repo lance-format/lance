@@ -32,7 +32,10 @@ pub mod remapping;
 pub mod repack;
 
 pub use column_layout::FragmentColumnLayoutStats;
-pub use commit::{commit_compaction, commit_compaction_with_hooks};
+pub use commit::{
+    CompactionCommitError, CompactionPhaseOutcome, commit_compaction, commit_compaction_with_hooks,
+    commit_compaction_with_outcome,
+};
 pub use execution::{CompactionMetrics, CompactionTask, RepackedFiles, RewriteResult};
 pub use hooks::{
     CompactionHooks, CompactionIndexHook, CompactionIndexSegment, IndexRemapperFactory,
@@ -152,5 +155,13 @@ pub async fn execute_compaction_plan_with_stages(
         .try_collect()
         .await?;
     execution_stage.complete();
-    commit::commit_compaction_inner(table, results, options, hooks, stages).await
+    commit::commit_compaction_inner(
+        table,
+        results,
+        options,
+        hooks,
+        stages,
+        &mut Default::default(),
+    )
+    .await
 }

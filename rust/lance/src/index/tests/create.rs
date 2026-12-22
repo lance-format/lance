@@ -3,6 +3,7 @@
 
 use super::support::*;
 use super::*;
+use arrow_array::types::UInt64Type;
 
 #[tokio::test]
 async fn test_recreate_index() {
@@ -198,6 +199,102 @@ async fn test_create_index_too_small_for_pq() {
     // up once the column can train.
     let unindexed = dataset.unindexed_fragments("vector_idx").await.unwrap();
     assert_eq!(unindexed.len(), dataset.get_fragments().len());
+}
+
+#[rstest]
+#[case::empty(0, 0, 0)]
+#[case::non_empty(100, 100, 0)]
+#[case::all_null(100, 0, 0)]
+#[case::partly_null(100, 50, 0)]
+#[case::multiple_fragments(50, 50, 50)]
+#[tokio::test]
+async fn test_pinned_scan_of_a_definition_only_segment(
+    #[case] rows: usize,
+    #[case] non_null: usize,
+    #[case] appended_rows: usize,
+    #[values(false, true)] explicit_fragments: bool,
+    #[values(false, true)] fast_search: bool,
+    #[values(false, true)] batch_nearest: bool,
+) {
+    let test_dir = tempfile::tempdir().unwrap();
+    let mut dataset = partly_null_vector_dataset(test_dir.path(), rows, non_null).await;
+    if appended_rows > 0 {
+        dataset = append_vectors(test_dir.path(), appended_rows).await;
+        assert_eq!(dataset.fragments().len(), 2);
+    }
+
+    // Fewer than 256 vectors cannot train this PQ codebook.
+    let params = VectorIndexParams::ivf_pq(1, 8, 4, DistanceType::Dot, 1);
+    dataset
+        .create_index(&["vector"], IndexType::Vector, None, &params, false)
+        .await
+        .unwrap();
+    let indices = dataset.load_indices().await.unwrap();
+    assert!(segment_covers_nothing(&indices[0]));
+
+    let query: arrow_array::ArrayRef = if batch_nearest {
+        Arc::new(
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.5_f32; 32]), 16)
+                .unwrap(),
+        )
+    } else {
+        Arc::new(Float32Array::from(vec![0.5_f32; 16]))
+    };
+    let mut scan = dataset.scan();
+    scan.nearest("vector", query.as_ref(), 5)
+        .unwrap()
+        .with_row_id()
+        .with_index_segments(vec![indices[0].uuid])
+        .unwrap();
+    if explicit_fragments {
+        scan.with_fragments(dataset.fragments().to_vec());
+    }
+    if fast_search {
+        scan.fast_search();
+    }
+    let result = scan.try_into_batch().await.unwrap();
+    assert_eq!(
+        result.schema().field_with_name("query_index").is_ok(),
+        batch_nearest
+    );
+
+    if !explicit_fragments || fast_search || non_null + appended_rows == 0 {
+        assert_eq!(result.num_rows(), 0);
+    } else {
+        // An explicit fragment scope still searches uncovered rows using the
+        // definition's metric, which differs from the column's L2 default.
+        let expected = dataset
+            .scan()
+            .nearest("vector", query.as_ref(), 5)
+            .unwrap()
+            .distance_metric(DistanceType::Dot)
+            .use_index(false)
+            .with_row_id()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let expected_ids = expected["_rowid"].as_primitive::<UInt64Type>();
+        let actual_ids = result["_rowid"].as_primitive::<UInt64Type>();
+        let recalled = expected_ids
+            .values()
+            .iter()
+            .filter(|id| actual_ids.values().contains(id))
+            .count();
+        assert_eq!(recalled as f64 / expected.num_rows() as f64, 1.0);
+        assert_eq!(result, expected);
+    }
+
+    if !explicit_fragments {
+        let error = scan
+            .distance_metric(DistanceType::L2)
+            .try_into_batch()
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains(
+            "with_index_segments requested metric L2 but the selected index segments use Dot"
+        ));
+    }
 }
 
 /// More partitions requested than the data supports trains fewer of them.
