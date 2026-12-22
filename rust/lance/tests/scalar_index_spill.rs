@@ -2,18 +2,13 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 //! End-to-end regression test: training Bitmap, JSON Bitmap and BTree scalar
-//! indices under a small `LANCE_MEM_POOL_SIZE` pool must:
-//! - spill sorted runs and merge them in more than one pass
-//!   (`intermediate_runs_written > 0` and `intermediate_runs_read > 0`) on every
-//!   index type, and
-//! - serve every queried key via `ScalarIndex` with exact `_rowaddr` set
-//!   equality against an independent unindexed scan.
+//! indices under a small `LANCE_MEM_POOL_SIZE` pool must merge spilled sort
+//! runs in more than one pass, and each index must return the same `_rowaddr`s
+//! as an unindexed scan.
 //!
-//! The Bitmap keys are larger than one spill batch, so each one is a run of
-//! its own and the pool seats only a few of them per merge pass. The sort
-//! itself, including 12 MiB keys under the 51.2 MiB pool a 256 MiB cgroup
-//! gets, is unit tested in `lance-datafusion-exec` (`byte_bounded_sort`) and
-//! `lance-index` (`scalar::json`); this test checks that index training is
+//! The sort itself, including 12 MiB keys under the 51.2 MiB pool a 256 MiB
+//! cgroup gets, is unit tested in `lance-datafusion-exec` (`byte_bounded_sort`)
+//! and `lance-index` (`scalar::json`); this test checks that index training is
 //! routed through it.
 //!
 //! This file must stay a single-test integration binary because it sets the
@@ -161,7 +156,12 @@ fn label(filter: &Expr) -> String {
 async fn assert_index_matches_scan(ds: &Dataset, filter: Expr) {
     let indexed = scan_addrs(ds, &filter, true).await;
     let scanned = scan_addrs(ds, &filter, false).await;
-    assert_eq!(indexed.len(), 1);
+    assert_eq!(
+        indexed.len(),
+        1,
+        "expected exactly one match for {}",
+        label(&filter)
+    );
     assert_eq!(
         indexed,
         scanned,
@@ -188,8 +188,9 @@ fn test_scalar_index_training_sort_spills_and_merges_in_passes() {
         // and the test checks nothing.
         std::env::remove_var("LANCE_BYPASS_SPILLING");
     }
-    // Training builds its execution options from the env vars above; fail
-    // loudly if that plumbing changes.
+    // The training scan builds its execution options from the env vars above;
+    // fail loudly if that plumbing ever changes, otherwise the sort would run
+    // against the default (much larger) pool and pass vacuously.
     let options = LanceExecutionOptions {
         use_spilling: true,
         ..Default::default()
