@@ -1079,25 +1079,22 @@ impl CompositionPlanner {
                 .all(|segment| self.classified.contains(&segment.uuid)),
             "coverage of a segment that was not classified"
         );
+        // Classification already excluded every segment the reader cannot
+        // serve, so the rest are passed as translatable and all take part.
         let members: Vec<usize> = (0..segments.len())
             .filter(|&position| !self.exclusions.contains_key(&segments[position].uuid))
             .collect();
-        let provenance: Vec<RoaringBitmap> = members
+        let group: Vec<_> = members
             .iter()
-            .map(|&position| {
-                segments[position]
-                    .fragment_bitmap
-                    .clone()
-                    .unwrap_or_default()
-            })
+            .map(|&position| super::frag_reuse_reader::summary(segments[position], true))
             .collect();
         let mut coverage = vec![RoaringBitmap::new(); segments.len()];
-        let plans = self
+        let member_coverage = self
             .mapping
             .ledger()
-            .segment_plans(&self.mapping.context(), &provenance);
-        for (&position, parts) in members.iter().zip(plans) {
-            coverage[position] = parts.coverage;
+            .effective_coverage(&self.mapping.context(), &group);
+        for (&position, member) in members.iter().zip(member_coverage) {
+            coverage[position] = member;
         }
         coverage
     }
