@@ -455,10 +455,7 @@ pub(super) fn definition(field: &Field) -> (&str, bool, &LogicalType, Vec<i32>) 
     )
 }
 
-pub(super) fn map_of<'m>(
-    manifest: &'m Manifest,
-    map: &ConfigMap,
-) -> Option<&'m HashMap<String, String>> {
+fn map_of<'m>(manifest: &'m Manifest, map: &ConfigMap) -> Option<&'m HashMap<String, String>> {
     match map {
         ConfigMap::Config => Some(&manifest.config),
         ConfigMap::TableMetadata => Some(&manifest.table_metadata),
