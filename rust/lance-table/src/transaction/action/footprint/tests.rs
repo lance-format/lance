@@ -1702,6 +1702,18 @@ fn test_a_compaction_and_a_refresh() {
     assert_eq!(outcome_at(&read, &refresh, &compaction), Conflicts);
 }
 
+/// A legacy update restates the fragment it deletes from, row versions
+/// included, so landing over a restamp would revert it.
+#[test]
+fn test_a_legacy_update_over_a_refresh() {
+    let read = frag_reuse::table(2, true);
+    let mut updated = read.fragments[0].clone();
+    updated.deletion_file = Some(deletion_file(1));
+    let update = legacy_update(vec![updated], vec![]);
+    let refresh = set(vec![refresh(&[0])]);
+    assert_eq!(outcome_at(&read, &update, &refresh), Conflicts);
+}
+
 /// Fragment 0's overlay over `a` and `c` outlives a drop of `c`, tombstoned;
 /// a compaction moving the fragment out carries it as it was, so the two
 /// land.
