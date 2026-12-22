@@ -10,7 +10,7 @@ use arrow_buffer::{BooleanBufferBuilder, NullBuffer};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField};
 use lance_arrow::FieldExt;
 use lance_io::storage::Path;
-use lance_io::storage::{Storage, StorageParams, StorageRegistry, uri_to_url};
+use lance_io::storage::{StorageParams, StorageRegistry, uri_to_url};
 use roaring::RoaringBitmap;
 use url::Url;
 
@@ -68,18 +68,17 @@ impl ExternalBaseResolver {
         let url = uri_to_url(uri)?;
         // A missing provider cannot resolve any registered base. Let controlled
         // reference writes report the session policy instead of a registry error.
-        if self.unregistered_external_blob_policy == UnregisteredExternalBlobPolicy::Deny
-            && self.store_registry.get_provider(url.scheme()).is_none()
-        {
-            return Ok(None);
-        }
-        let uri_path = Storage::extract_path_from_uri(self.store_registry.clone(), uri)?;
-
+        let Some(provider) = self.store_registry.get_provider(url.scheme()) else {
+            if self.unregistered_external_blob_policy == UnregisteredExternalBlobPolicy::Deny {
+                return Ok(None);
+            }
+            return Err(Error::invalid_input(format!(
+                "Unknown scheme: {}",
+                url.scheme()
+            )));
+        };
+        let uri_path = provider.extract_path(&url)?;
         let mut best_match: Option<(usize, ResolvedExternalBase)> = None;
-        let provider = self
-            .store_registry
-            .get_provider(url.scheme())
-            .ok_or_else(|| Error::invalid_input(format!("Unknown scheme: {}", url.scheme())))?;
         for candidate in &self.candidates {
             let Some(uri_store_prefix) = provider.calculate_storage_prefix_for_match(
                 &url,
@@ -463,7 +462,7 @@ mod tests {
     use lance_io::read_budget::{QueryId, ReadMemoryBudget};
     #[cfg(feature = "azure")]
     use lance_io::storage::StorageOptionsAccessor;
-    use lance_io::storage::StorageProvider;
+    use lance_io::storage::{Storage, StorageProvider};
     use rstest::rstest;
 
     use crate::blob::{

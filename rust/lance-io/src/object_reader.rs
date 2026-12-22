@@ -673,39 +673,25 @@ impl SmallReader {
             path: path.clone(),
             options: GetOptions::default(),
         });
-        let reader = Self::from_download(path, expected_size, async move {
-            do_get_with_outer_retry::<Error>(
-                download_retry_count,
-                request,
-                Some(ExpectedBody::WholeObject(expected_size)),
-                None,
-                || "read_all".to_string(),
-                None,
-            )
-            .await
-        });
-        reader.inner.wait(None).await?;
-        Ok(reader)
-    }
-
-    fn from_download(
-        path: Path,
-        size: usize,
-        download: impl std::future::Future<Output = Result<Bytes>> + Send + 'static,
-    ) -> Self {
-        let state = SmallReaderState::Loading(
-            async move { download.await.map_err(CloneableError::new) }
-                .boxed()
-                .shared(),
-        );
-        Self {
+        // No caller can share the reader until validation succeeds. Propagate
+        // the original error so storage can classify a length mismatch.
+        let bytes = do_get_with_outer_retry::<Error>(
+            download_retry_count,
+            request,
+            Some(ExpectedBody::WholeObject(expected_size)),
+            None,
+            || "read_all".to_string(),
+            None,
+        )
+        .await?;
+        Ok(Self {
             inner: Arc::new(SmallReaderInner {
                 path,
-                size,
+                size: expected_size,
                 observe_transport: false,
-                state: std::sync::Mutex::new(state),
+                state: std::sync::Mutex::new(SmallReaderState::Finished(Ok(bytes))),
             }),
-        }
+        })
     }
 }
 
@@ -2248,12 +2234,13 @@ mod tests {
             failed_downloads: 0,
             ..Default::default()
         });
-        let error =
-            SmallReader::open_with_expected_size(store.clone(), Path::from("part"), 3, 1024)
-                .await
-                .unwrap_err();
+        let error = crate::storage::Storage::memory()
+            .with_test_backend(store.clone())
+            .open_with_expected_size(&Path::from("part"), 1024)
+            .await
+            .unwrap_err();
         assert!(
-            matches!(error.find_root(), Error::InvalidInput { .. }),
+            matches!(error, StorageError::InvalidInput { .. }),
             "{error}"
         );
         assert!(
