@@ -1326,6 +1326,28 @@ impl Dataset {
         )
     }
 
+    #[pyo3(signature = (filter, *, index_name, expected_snapshot_identity, scope_fragments, assigned_segments))]
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_assigned_scalar_filter(
+        &self,
+        py: Python<'_>,
+        filter: String,
+        index_name: String,
+        expected_snapshot_identity: &str,
+        scope_fragments: &Bound<'_, PyAny>,
+        assigned_segments: &Bound<'_, PyAny>,
+    ) -> PyResult<crate::indices::scalar::PyScalarIndexEvaluation> {
+        crate::indices::scalar::PyScalarIndexEvaluation::evaluate(
+            py,
+            self.ds.clone(),
+            filter,
+            index_name,
+            expected_snapshot_identity,
+            scope_fragments,
+            assigned_segments,
+        )
+    }
+
     /// Remap row addresses across compactions still recorded in the
     /// fragment-reuse index. Rows a compaction dropped become null. The index
     /// retains only recent rounds (older ones are pruned as index remap catches

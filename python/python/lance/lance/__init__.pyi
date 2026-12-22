@@ -29,6 +29,7 @@ from typing import (
     Tuple,
     Union,
 )
+from uuid import UUID
 
 import pyarrow as pa
 from lance_namespace import LanceNamespace
@@ -75,6 +76,7 @@ from .indices import IndexNGramStatistics as IndexNGramStatistics
 from .indices import IndexScanStatistics as IndexScanStatistics
 from .indices import IndexSegment as IndexSegment
 from .indices import IndexTermStatistics as IndexTermStatistics
+from .indices import ScalarIndexEvaluation as ScalarIndexEvaluation
 from .optimize import (
     Compaction as Compaction,
 )
@@ -603,6 +605,15 @@ class _Dataset:
     def fts_global_statistics(
         self, query: PyFullTextQuery, *, index_name: Optional[str] = None
     ) -> bytes: ...
+    def evaluate_assigned_scalar_filter(
+        self,
+        filter: str,
+        *,
+        index_name: str,
+        expected_snapshot_identity: str,
+        scope_fragments: Bitmap | Sequence[int],
+        assigned_segments: Sequence[str | UUID],
+    ) -> ScalarIndexEvaluation: ...
     def index_statistics(self, index_name: str) -> str: ...
     def checked_indexed_bm25(
         self,
