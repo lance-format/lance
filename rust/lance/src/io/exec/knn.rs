@@ -42,7 +42,9 @@ use datafusion::{
     error::{DataFusionError, Result as DataFusionResult},
     physical_plan::metrics::MetricsSet,
 };
-use datafusion_physical_expr::{Distribution, EquivalenceProperties};
+use datafusion_physical_expr::{
+    Distribution, EquivalenceProperties, LexOrdering, OrderingRequirements, PhysicalSortExpr,
+};
 use datafusion_physical_plan::metrics::{BaselineMetrics, Count, Time};
 use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt, future, stream};
 use itertools::Itertools;
@@ -5092,6 +5094,33 @@ impl ExecutionPlan for MultivectorScoringExec {
             .collect()
     }
 
+    fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {
+        // Each input must arrive closest first: reading stops after the first
+        // `rows_per_input` distinct rows, and the last distance read is taken
+        // as the input's worst one. Without this requirement the optimizer may
+        // drop the sort below this node.
+        self.inputs
+            .iter()
+            .map(|input| {
+                let schema = input.schema();
+                let sort_exprs = [DIST_COL, ROW_ID]
+                    .into_iter()
+                    .map(|name| {
+                        let index = schema.index_of(name).ok()?;
+                        Some(PhysicalSortExpr {
+                            expr: Arc::new(Column::new(name, index)) as Arc<dyn PhysicalExpr>,
+                            options: arrow_schema::SortOptions {
+                                descending: false,
+                                nulls_first: false,
+                            },
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                LexOrdering::new(sort_exprs).map(OrderingRequirements::from)
+            })
+            .collect()
+    }
+
     fn apply_expressions(
         &self,
         _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DataFusionResult<TreeNodeRecursion>,
@@ -8050,6 +8079,59 @@ mod tests {
         assert_eq!(bounded_plan.query().k, bounded_query.k);
         assert_eq!(bounded_plan.query().lower_bound, Some(0.25));
         assert_eq!(bounded_plan.query().upper_bound, Some(0.75));
+    }
+
+    /// The scorer keeps only the first distinct rows of each input, so the sort
+    /// below it must survive DataFusion's physical optimizer.
+    #[tokio::test]
+    async fn test_multivector_scoring_keeps_input_sort_after_optimization() {
+        use datafusion::physical_optimizer::PhysicalOptimizerRule;
+        use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
+        use datafusion::physical_plan::sorts::sort::SortExec;
+
+        let batch = RecordBatch::try_new(
+            KNN_INDEX_SCHEMA.clone(),
+            vec![
+                Arc::new(Float32Array::from(vec![0.9, 0.8, 0.2, 0.1])),
+                Arc::new(UInt64Array::from(vec![0, 1, 2, 3])),
+            ],
+        )
+        .unwrap();
+        let ordering = [DIST_COL, ROW_ID].map(|name| PhysicalSortExpr {
+            expr: datafusion::physical_plan::expressions::col(name, KNN_INDEX_SCHEMA.as_ref())
+                .unwrap(),
+            options: arrow_schema::SortOptions {
+                descending: false,
+                nulls_first: false,
+            },
+        });
+        let input = Arc::new(SortExec::new(
+            ordering.into(),
+            Arc::new(TestingExec::new(vec![batch])),
+        ));
+        let scorer: Arc<dyn ExecutionPlan> = Arc::new(
+            MultivectorScoringExec::try_new(vec![input], base_query())
+                .unwrap()
+                .with_rows_per_input(2),
+        );
+
+        let optimized = EnsureRequirements::new()
+            .optimize(scorer.clone(), &Default::default())
+            .unwrap();
+        for plan in [scorer, optimized] {
+            let batches = plan
+                .execute(0, SessionContext::new().task_ctx())
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let mut row_ids = batches
+                .iter()
+                .flat_map(|batch| batch[ROW_ID].as_primitive::<UInt64Type>().values().to_vec())
+                .collect::<Vec<_>>();
+            row_ids.sort_unstable();
+            assert_eq!(row_ids, vec![2, 3]);
+        }
     }
 
     /// A test dataset for testing the nprobes parameter.
