@@ -1270,7 +1270,7 @@ impl ShardWriter {
             .await?
         };
 
-        Ok(Self {
+        let writer = Self {
             config,
             epoch,
             wal_flusher,
@@ -1278,7 +1278,20 @@ impl ShardWriter {
             manifest_store,
             stats,
             mode,
-        })
+        };
+        if let Some(every) = writer.config.stats_log_interval.filter(|d| !d.is_zero()) {
+            let stats = writer.stats_handle();
+            let backpressure = writer.backpressure().clone();
+            let memory = writer.memory();
+            let shard = shard_id.to_string();
+            writer
+                .task_executor
+                .add_periodic("stats_logger".to_string(), every, move || {
+                    stats.log_periodic_summary(&shard, backpressure.as_ref(), &memory);
+                    std::future::ready(())
+                })?;
+        }
+        Ok(writer)
     }
 
     /// Replay the WAL into memtables, then start the WAL-flush, index-apply,
@@ -2263,9 +2276,13 @@ impl ShardWriter {
     /// Snapshot of the backpressure counters. Both writer modes answer, so a
     /// caller asking "am I throttled" need not know which mode it is in.
     pub fn backpressure_stats(&self) -> BackpressureStatsSnapshot {
+        self.backpressure().stats_snapshot()
+    }
+
+    fn backpressure(&self) -> &Arc<dyn BackpressureController> {
         match &self.mode {
             WriterMode::MemTable { backpressure, .. }
-            | WriterMode::WalOnly { backpressure, .. } => backpressure.stats_snapshot(),
+            | WriterMode::WalOnly { backpressure, .. } => backpressure,
         }
     }
 

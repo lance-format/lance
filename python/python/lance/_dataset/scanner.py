@@ -384,6 +384,26 @@ class ColumnOrdering:
     nulls_first: bool = False
 
 
+def _normalize_orderings(
+    orderings: Optional[Iterable[ColumnOrdering | str]],
+) -> Optional[list[ColumnOrdering]]:
+    if orderings is None:
+        return None
+    if isinstance(orderings, str):
+        raise TypeError("orderings must be a list of column names or ColumnOrdering")
+    normalized = []
+    for order in orderings:
+        if isinstance(order, str):
+            order = ColumnOrdering(order)
+        if not isinstance(order, ColumnOrdering):
+            raise TypeError(
+                f"orderings must contain column names or ColumnOrdering. "
+                f"Got {type(order)} instead."
+            )
+        normalized.append(order)
+    return normalized
+
+
 # Lance decodes the user-defined types PyArrow 16 and later use for these
 # Arrow types, including inside lists, structs and maps.
 _PYARROW_WRITES_ACERO_TYPES = int(pa.__version__.split(".")[0]) >= 16
@@ -1835,23 +1855,7 @@ class ScannerBuilder:
     def order_by(
         self, orderings: Optional[Iterable[ColumnOrdering | str]]
     ) -> ScannerBuilder:
-        if isinstance(orderings, str):
-            raise TypeError(
-                "orderings must be a list of column names or ColumnOrdering"
-            )
-        normalized_orderings = None
-        if orderings is not None:
-            normalized_orderings = []
-            for order in orderings:
-                if isinstance(order, str):
-                    order = ColumnOrdering(order)
-                if not isinstance(order, ColumnOrdering):
-                    raise TypeError(
-                        f"orderings must contain column names or ColumnOrdering. "
-                        f"Got {type(order)} instead."
-                    )
-                normalized_orderings.append(order)
-        self._orderings = normalized_orderings
+        self._orderings = _normalize_orderings(orderings)
         return self
 
     def ordered_results(self, ordered: bool) -> ScannerBuilder:
@@ -2353,6 +2357,9 @@ class LanceScanner(pa.dataset.Scanner):
         -------
         Table
         """
+        ordered_range = (
+            isinstance(indices, range) and indices.step > 0 and indices.start >= 0
+        )
         if isinstance(indices, int):
             indices = [indices]
         elif isinstance(indices, (pa.Array, pa.ChunkedArray)):
@@ -2371,7 +2378,7 @@ class LanceScanner(pa.dataset.Scanner):
             indices = list(indices)
         if not indices:
             raise ValueError("take requires at least one index")
-        if any(
+        if not ordered_range and any(
             not (
                 isinstance(i, int)
                 or (_check_for_numpy(i) and isinstance(i, np.integer))
@@ -2384,7 +2391,9 @@ class LanceScanner(pa.dataset.Scanner):
         # Collect the rows at the requested filtered-relative positions. Rows
         # are gathered in scan order first and re-ordered to the caller's
         # index order at the end, so repeated and unsorted indices work.
-        sorted_unique = sorted({operator.index(i) for i in indices})
+        sorted_unique = (
+            indices if ordered_range else sorted({operator.index(i) for i in indices})
+        )
         max_index = sorted_unique[-1]
         # An index beyond the native integer range still needs the scan's row
         # count for the bounds error. An empty native selection only counts rows.
@@ -2405,6 +2414,9 @@ class LanceScanner(pa.dataset.Scanner):
             return pa.table(
                 {"_": pa.nulls(len(indices))}, metadata=table.schema.metadata
             ).select([])
+        # The native scan already gathered these rows in order, one batch at a time.
+        if indices == sorted_unique:
+            return table
         # rows are in sorted-unique index order; map back to the caller's order.
         row_lookup = {idx: i for i, idx in enumerate(sorted_unique)}
         take_order = [row_lookup[i] for i in indices]

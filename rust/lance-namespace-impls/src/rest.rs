@@ -519,7 +519,45 @@ impl RestNamespaceBuilder {
 /// Convert an object identifier (list of strings) to a delimited string
 fn object_id_str(id: &Option<Vec<String>>, delimiter: &str) -> Result<String> {
     match id {
-        Some(id_parts) if !id_parts.is_empty() => Ok(id_parts.join(delimiter)),
+        Some(id_parts) if !id_parts.is_empty() => {
+            if !delimiter.is_empty() {
+                for (index, part) in id_parts.iter().enumerate() {
+                    if part.is_empty() {
+                        return Err(NamespaceError::InvalidInput {
+                            message: format!("Object ID part at index {index} must not be empty"),
+                        }
+                        .into());
+                    }
+                    // A part that contains the delimiter would be split into more parts
+                    // by the server, so the request would address a different object.
+                    if part.contains(delimiter) {
+                        return Err(NamespaceError::InvalidInput {
+                            message: format!(
+                                "Object ID part '{part}' at index {index} must not contain delimiter '{delimiter}'; configure a different 'delimiter' property"
+                            ),
+                        }
+                        .into());
+                    }
+                }
+            }
+            let joined = id_parts.join(delimiter);
+            // Multi-character delimiters can match earlier across part boundaries
+            // (for example ["sales_", "daily"] with "__" joins to "sales___daily"
+            // and splits back as ["sales", "_daily"]).
+            if !delimiter.is_empty()
+                && !joined
+                    .split(delimiter)
+                    .eq(id_parts.iter().map(String::as_str))
+            {
+                return Err(NamespaceError::InvalidInput {
+                    message: format!(
+                        "Object ID {id_parts:?} cannot be encoded unambiguously with delimiter '{delimiter}'; configure a different 'delimiter' property"
+                    ),
+                }
+                .into());
+            }
+            Ok(joined)
+        }
         Some(_) => Ok(delimiter.to_string()),
         None => Err(NamespaceError::InvalidInput {
             message: "Object ID is required".to_string(),
@@ -1913,6 +1951,7 @@ impl LanceNamespace for RestNamespace {
 mod tests {
     use super::*;
     use bytes::Bytes;
+    use rstest::rstest;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -2758,5 +2797,172 @@ mod tests {
         assert_eq!(requests.len(), 1);
         let body: serde_json::Value = requests[0].body_json().unwrap();
         assert_eq!(body["max_rows_per_fragment"], serde_json::json!(1000));
+    }
+
+    fn assert_invalid_id_error(error: &lance_core::Error, expected: &[&str]) {
+        assert!(
+            matches!(
+                error,
+                lance_core::Error::Namespace { source, .. }
+                    if matches!(source.downcast_ref(), Some(NamespaceError::InvalidInput { .. }))
+            ),
+            "expected NamespaceError::InvalidInput, got: {error:?}"
+        );
+        let message = error.to_string();
+        for needle in expected {
+            assert!(
+                message.contains(needle),
+                "expected error message to contain {needle:?}, got: {message}"
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::drop_table("drop_table")]
+    #[case::drop_table_index("drop_table_index")]
+    #[case::list_table_versions("list_table_versions")]
+    #[case::list_table_tags("list_table_tags")]
+    #[case::list_table_branches("list_table_branches")]
+    #[case::list_namespaces("list_namespaces")]
+    #[case::list_tables("list_tables")]
+    #[tokio::test]
+    async fn test_bodyless_ops_reject_invalid_id_parts(#[case] op: &str) {
+        let mock_server = MockServer::start().await;
+        let namespace = RestNamespaceBuilder::new(mock_server.uri()).build();
+
+        let cases: &[(&[&str], &[&str])] =
+            &[(&["a$b"], &["a$b", "$"]), (&["a", "b$c"], &["b$c", "$"])];
+
+        for (raw_id, expected) in cases {
+            let id = Some(raw_id.iter().map(|part| (*part).to_string()).collect());
+            let error = match op {
+                "drop_table" => namespace
+                    .drop_table(DropTableRequest {
+                        id,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap_err(),
+                "drop_table_index" => namespace
+                    .drop_table_index(DropTableIndexRequest {
+                        id,
+                        index_name: Some("idx".to_string()),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap_err(),
+                "list_table_versions" => namespace
+                    .list_table_versions(ListTableVersionsRequest {
+                        id,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap_err(),
+                "list_table_tags" => namespace
+                    .list_table_tags(ListTableTagsRequest {
+                        id,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap_err(),
+                "list_table_branches" => namespace
+                    .list_table_branches(ListTableBranchesRequest {
+                        id,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap_err(),
+                "list_namespaces" => namespace
+                    .list_namespaces(ListNamespacesRequest {
+                        id,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap_err(),
+                "list_tables" => namespace
+                    .list_tables(ListTablesRequest {
+                        id,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap_err(),
+                other => unreachable!("unexpected operation: {other}"),
+            };
+            assert_invalid_id_error(&error, expected);
+        }
+
+        assert!(
+            mock_server.received_requests().await.unwrap().is_empty(),
+            "invalid IDs must be rejected before sending HTTP requests"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_custom_delimiter_validates_id_parts() {
+        let mock_server = MockServer::start().await;
+        let namespace = RestNamespaceBuilder::new(mock_server.uri())
+            .delimiter(":")
+            .build();
+
+        let err = namespace
+            .drop_table(DropTableRequest {
+                id: Some(vec!["a:b".to_string()]),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_invalid_id_error(&err, &["a:b", ":"]);
+
+        assert!(mock_server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_multi_char_delimiter_boundary_and_empty_parts() {
+        let mock_server = MockServer::start().await;
+        let dunder = RestNamespaceBuilder::new(mock_server.uri())
+            .delimiter("__")
+            .build();
+        let aba = RestNamespaceBuilder::new(mock_server.uri())
+            .delimiter("aba")
+            .build();
+        let default = RestNamespaceBuilder::new(mock_server.uri()).build();
+
+        for (client, parts, expected) in [
+            (&dunder, &["sales_", "daily"][..], &["__"][..]),
+            (&dunder, &["sales_", "_daily"][..], &["__"][..]),
+            (
+                &dunder,
+                &["a", "b__c"][..],
+                &["b__c", "at index 1", "__"][..],
+            ),
+            (&aba, &["ab", "c"][..], &["aba"][..]),
+            (&default, &[""][..], &["at index 0", "empty"][..]),
+            (&default, &["a", ""][..], &["at index 1", "empty"][..]),
+            (&default, &["", "a"][..], &["at index 0", "empty"][..]),
+            (&default, &["", ""][..], &["at index 0", "empty"][..]),
+        ] {
+            let err = client
+                .drop_table(DropTableRequest {
+                    id: Some(parts.iter().map(|s| (*s).to_string()).collect()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert_invalid_id_error(&err, expected);
+        }
+        assert!(mock_server.received_requests().await.unwrap().is_empty());
+
+        assert_eq!(
+            object_id_str(&Some(vec!["sales".into(), "_daily".into()]), "__").unwrap(),
+            "sales___daily"
+        );
+        assert_eq!(
+            object_id_str(&Some(vec!["sales".into(), "daily_".into()]), "__").unwrap(),
+            "sales__daily_"
+        );
+        assert_eq!(
+            object_id_str(&Some(vec!["a".into(), "b".into()]), "").unwrap(),
+            "ab"
+        );
     }
 }

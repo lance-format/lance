@@ -13,12 +13,26 @@
 #  limitations under the License.
 
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 import pyarrow as pa
 
 from .. import _Fragment
 from ..bitmap import Bitmap
+
+class ScalarIndexEvaluation:
+    @property
+    def snapshot_identity(self) -> str: ...
+    @property
+    def scope_fragments(self) -> Bitmap: ...
+    @property
+    def evaluated_fragments(self) -> Bitmap: ...
+    @property
+    def bounds_are_exact(self) -> bool: ...
+    @property
+    def requires_residual(self) -> bool: ...
+    def to_arrow(self) -> pa.RecordBatch: ...
+    def iter_row_addresses(self, *, batch_size: int = 65536) -> Iterator[pa.Array]: ...
 
 class IndexConfig:
     index_type: str
