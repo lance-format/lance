@@ -2140,6 +2140,90 @@ and <code>take_row_addrs</code> remain available for address-based consumers.</p
 reconstruct them from trusted bytes/context. Arrow results own their buffers and
 outlive the context. The default 64 MiB import budget limits encoded bytes and
 native reconstruction checks, not total heap, candidate batches or tie replay.</p>
+<h2 id="assigned-scalar-index-evaluation">Assigned scalar index evaluation<a class="headerlink" href="#assigned-scalar-index-evaluation" title="Permanent link">&para;</a></h2>
+<p>External engines can evaluate a SQL predicate over explicitly assigned segments
+of one logical scalar index without executing a complete scan. The initial
+supported family is B-tree. Segment assignment and output fragment scope are
+separate: disjoint UUID lists do not establish disjoint row ownership, and every
+contributor to an evaluated fragment may be required.</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-80-1"><a id="__codelineno-80-1" name="__codelineno-80-1" href="#__codelineno-80-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">tempfile</span>
+</span><span id="__span-80-2"><a id="__codelineno-80-2" name="__codelineno-80-2" href="#__codelineno-80-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">lance</span>
+</span><span id="__span-80-3"><a id="__codelineno-80-3" name="__codelineno-80-3" href="#__codelineno-80-3"></a><span class="kn">import</span><span class="w"> </span><span class="nn">pyarrow</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">pa</span>
+</span><span id="__span-80-4"><a id="__codelineno-80-4" name="__codelineno-80-4" href="#__codelineno-80-4"></a>
+</span><span id="__span-80-5"><a id="__codelineno-80-5" name="__codelineno-80-5" href="#__codelineno-80-5"></a><span class="k">with</span> <span class="n">tempfile</span><span class="o">.</span><span class="n">TemporaryDirectory</span><span class="p">()</span> <span class="k">as</span> <span class="n">uri</span><span class="p">:</span>
+</span><span id="__span-80-6"><a id="__codelineno-80-6" name="__codelineno-80-6" href="#__codelineno-80-6"></a>    <span class="n">ds</span> <span class="o">=</span> <span class="n">lance</span><span class="o">.</span><span class="n">write_dataset</span><span class="p">(</span>
+</span><span id="__span-80-7"><a id="__codelineno-80-7" name="__codelineno-80-7" href="#__codelineno-80-7"></a>        <span class="n">pa</span><span class="o">.</span><span class="n">table</span><span class="p">({</span><span class="s2">"id"</span><span class="p">:</span> <span class="nb">range</span><span class="p">(</span><span class="mi">4</span><span class="p">),</span> <span class="s2">"value"</span><span class="p">:</span> <span class="p">[</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="kc">None</span><span class="p">,</span> <span class="mi">3</span><span class="p">]}),</span> <span class="n">uri</span><span class="p">,</span>
+</span><span id="__span-80-8"><a id="__codelineno-80-8" name="__codelineno-80-8" href="#__codelineno-80-8"></a>        <span class="n">max_rows_per_file</span><span class="o">=</span><span class="mi">2</span><span class="p">,</span> <span class="n">enable_stable_row_ids</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+</span><span id="__span-80-9"><a id="__codelineno-80-9" name="__codelineno-80-9" href="#__codelineno-80-9"></a>    <span class="p">)</span>
+</span><span id="__span-80-10"><a id="__codelineno-80-10" name="__codelineno-80-10" href="#__codelineno-80-10"></a>    <span class="n">ds</span><span class="o">.</span><span class="n">create_scalar_index</span><span class="p">(</span><span class="s2">"value"</span><span class="p">,</span> <span class="s2">"BTREE"</span><span class="p">,</span> <span class="n">name</span><span class="o">=</span><span class="s2">"value_idx"</span><span class="p">)</span>
+</span><span id="__span-80-11"><a id="__codelineno-80-11" name="__codelineno-80-11" href="#__codelineno-80-11"></a>    <span class="n">pinned</span> <span class="o">=</span> <span class="n">lance</span><span class="o">.</span><span class="n">dataset</span><span class="p">(</span><span class="n">uri</span><span class="p">,</span> <span class="n">version</span><span class="o">=</span><span class="n">ds</span><span class="o">.</span><span class="n">version</span><span class="p">)</span>
+</span><span id="__span-80-12"><a id="__codelineno-80-12" name="__codelineno-80-12" href="#__codelineno-80-12"></a>    <span class="n">identity</span> <span class="o">=</span> <span class="n">pinned</span><span class="o">.</span><span class="n">snapshot_identity</span>
+</span><span id="__span-80-13"><a id="__codelineno-80-13" name="__codelineno-80-13" href="#__codelineno-80-13"></a>    <span class="k">assert</span> <span class="n">identity</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+</span><span id="__span-80-14"><a id="__codelineno-80-14" name="__codelineno-80-14" href="#__codelineno-80-14"></a>    <span class="n">description</span> <span class="o">=</span> <span class="nb">next</span><span class="p">(</span><span class="n">d</span> <span class="k">for</span> <span class="n">d</span> <span class="ow">in</span> <span class="n">pinned</span><span class="o">.</span><span class="n">describe_indices</span><span class="p">()</span> <span class="k">if</span> <span class="n">d</span><span class="o">.</span><span class="n">name</span> <span class="o">==</span> <span class="s2">"value_idx"</span><span class="p">)</span>
+</span><span id="__span-80-15"><a id="__codelineno-80-15" name="__codelineno-80-15" href="#__codelineno-80-15"></a>    <span class="n">result</span> <span class="o">=</span> <span class="n">pinned</span><span class="o">.</span><span class="n">evaluate_assigned_scalar_filter</span><span class="p">(</span>
+</span><span id="__span-80-16"><a id="__codelineno-80-16" name="__codelineno-80-16" href="#__codelineno-80-16"></a>        <span class="s2">"value &gt;= 2"</span><span class="p">,</span> <span class="n">index_name</span><span class="o">=</span><span class="s2">"value_idx"</span><span class="p">,</span> <span class="n">expected_snapshot_identity</span><span class="o">=</span><span class="n">identity</span><span class="p">,</span>
+</span><span id="__span-80-17"><a id="__codelineno-80-17" name="__codelineno-80-17" href="#__codelineno-80-17"></a>        <span class="n">scope_fragments</span><span class="o">=</span><span class="n">pinned</span><span class="o">.</span><span class="n">fragment_ids</span><span class="p">(),</span>
+</span><span id="__span-80-18"><a id="__codelineno-80-18" name="__codelineno-80-18" href="#__codelineno-80-18"></a>        <span class="n">assigned_segments</span><span class="o">=</span><span class="p">[</span><span class="n">s</span><span class="o">.</span><span class="n">uuid</span> <span class="k">for</span> <span class="n">s</span> <span class="ow">in</span> <span class="n">description</span><span class="o">.</span><span class="n">segments</span><span class="p">],</span>
+</span><span id="__span-80-19"><a id="__codelineno-80-19" name="__codelineno-80-19" href="#__codelineno-80-19"></a>    <span class="p">)</span>
+</span><span id="__span-80-20"><a id="__codelineno-80-20" name="__codelineno-80-20" href="#__codelineno-80-20"></a>    <span class="k">assert</span> <span class="n">result</span><span class="o">.</span><span class="n">bounds_are_exact</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">result</span><span class="o">.</span><span class="n">requires_residual</span>
+</span><span id="__span-80-21"><a id="__codelineno-80-21" name="__codelineno-80-21" href="#__codelineno-80-21"></a>    <span class="k">assert</span> <span class="n">result</span><span class="o">.</span><span class="n">evaluated_fragments</span> <span class="o">==</span> <span class="n">result</span><span class="o">.</span><span class="n">scope_fragments</span>
+</span><span id="__span-80-22"><a id="__codelineno-80-22" name="__codelineno-80-22" href="#__codelineno-80-22"></a>    <span class="n">bounds</span> <span class="o">=</span> <span class="n">result</span><span class="o">.</span><span class="n">to_arrow</span><span class="p">()</span>
+</span><span id="__span-80-23"><a id="__codelineno-80-23" name="__codelineno-80-23" href="#__codelineno-80-23"></a>    <span class="k">assert</span> <span class="n">bounds</span><span class="o">.</span><span class="n">num_rows</span> <span class="o">==</span> <span class="mi">2</span>  <span class="c1"># Control records, not two matching rows.</span>
+</span><span id="__span-80-24"><a id="__codelineno-80-24" name="__codelineno-80-24" href="#__codelineno-80-24"></a>    <span class="k">for</span> <span class="n">addresses</span> <span class="ow">in</span> <span class="n">result</span><span class="o">.</span><span class="n">iter_row_addresses</span><span class="p">(</span><span class="n">batch_size</span><span class="o">=</span><span class="mi">1024</span><span class="p">):</span>
+</span><span id="__span-80-25"><a id="__codelineno-80-25" name="__codelineno-80-25" href="#__codelineno-80-25"></a>        <span class="n">rows</span> <span class="o">=</span> <span class="n">pinned</span><span class="o">.</span><span class="n">take_row_addrs</span><span class="p">(</span>
+</span><span id="__span-80-26"><a id="__codelineno-80-26" name="__codelineno-80-26" href="#__codelineno-80-26"></a>            <span class="n">addresses</span><span class="p">,</span> <span class="n">columns</span><span class="o">=</span><span class="p">[</span><span class="s2">"id"</span><span class="p">,</span> <span class="s2">"value"</span><span class="p">],</span> <span class="n">missing_row_policy</span><span class="o">=</span><span class="s2">"error"</span>
+</span><span id="__span-80-27"><a id="__codelineno-80-27" name="__codelineno-80-27" href="#__codelineno-80-27"></a>        <span class="p">)</span>
+</span><span id="__span-80-28"><a id="__codelineno-80-28" name="__codelineno-80-28" href="#__codelineno-80-28"></a>        <span class="k">assert</span> <span class="n">rows</span><span class="p">[</span><span class="s2">"value"</span><span class="p">]</span><span class="o">.</span><span class="n">to_pylist</span><span class="p">()</span> <span class="o">==</span> <span class="p">[</span><span class="mi">2</span><span class="p">,</span> <span class="mi">3</span><span class="p">]</span>
+</span></code></pre></div>
+<p>Keep the original deterministic SQL, URI, version, immutable snapshot identity,
+scope and assignments together. Numeric version alone is not immutable identity.
+Snapshots without an immutable identity are rejected. Resolve query-local values
+such as <code>now()</code> to literals on the coordinator before distributing work; stable
+and volatile functions are rejected before constant folding.</p>
+<p><code>ScalarIndexEvaluation</code> retains native lower/upper membership bounds and index
+evaluation coverage. Its <code>Bitmap</code> scope/coverage properties are independent COW
+handles. Exact empty membership with complete coverage means no matches. Unknown
+membership with empty evaluation coverage means the scope was not safely
+evaluated. Incomplete contributors, partial index coverage or a full predicate
+needing residual evaluation can make the entire requested scope unknown. Empty
+assignments with a nonempty scope never mean exact-empty.</p>
+<p><code>to_arrow()</code> uses the existing tagged TwoMask layout: two control rows with
+<code>mask_domain</code>, <code>lower</code>, <code>upper</code>, and <code>fragments_covered</code> columns. It preserves
+allow/block polarity, compact Full markers and exact-upper omission. Request
+metadata uses the <code>lance.scalar.</code> prefix for <code>contract</code>, <code>snapshot_identity</code>,
+<code>dataset_version</code>, <code>index_name</code>, <code>filter</code>, <code>assigned_segments</code> (JSON UUID array),
+and <code>scope_fragments</code> (<code>roaring-hex:</code> followed by the hex-encoded existing Roaring
+payload). Use compatible native readers; this is not producer authentication or
+an arbitrary cross-release wire-compatibility guarantee. Arrow IPC retains the
+owned bounds and metadata after the producing handle is destroyed.</p>
+<p>The exact address iterator is available only with exact bounds and complete
+evaluation coverage. It yields ascending, non-null UInt64 arrays bounded by the
+requested batch size and the pinned fragments' physical row counts. It does not
+materialize data or expand an entire unknown universe. Even when stable row IDs
+are enabled, these are <strong>physical <code>_rowaddr</code></strong>, not logical <code>_rowid</code>. Materialize
+against the same immutable snapshot with <code>take_row_addrs</code>; do not pass them to
+<code>take_row_ids</code>, <code>get_row_addresses</code>, or the Scanner's logical row-ID mask path.</p>
+<p>The caller owns fragment/output ownership, contributor-complete assignments,
+accepted attempts, global composition and residual completion. For the initial
+unknown B-tree result, apply the full original predicate to the unresolved scope
+using existing fragment reads, without rediscovering unassigned index payloads:</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-81-1"><a id="__codelineno-81-1" name="__codelineno-81-1" href="#__codelineno-81-1"></a><span class="c1"># Given a pinned dataset and a result requiring residual evaluation:</span>
+</span><span id="__span-81-2"><a id="__codelineno-81-2" name="__codelineno-81-2" href="#__codelineno-81-2"></a><span class="k">if</span> <span class="n">result</span><span class="o">.</span><span class="n">requires_residual</span><span class="p">:</span>
+</span><span id="__span-81-3"><a id="__codelineno-81-3" name="__codelineno-81-3" href="#__codelineno-81-3"></a>    <span class="k">for</span> <span class="n">fragment</span> <span class="ow">in</span> <span class="n">pinned</span><span class="o">.</span><span class="n">get_fragments</span><span class="p">():</span>
+</span><span id="__span-81-4"><a id="__codelineno-81-4" name="__codelineno-81-4" href="#__codelineno-81-4"></a>        <span class="k">if</span> <span class="n">fragment</span><span class="o">.</span><span class="n">fragment_id</span> <span class="ow">in</span> <span class="n">result</span><span class="o">.</span><span class="n">scope_fragments</span><span class="p">:</span>
+</span><span id="__span-81-5"><a id="__codelineno-81-5" name="__codelineno-81-5" href="#__codelineno-81-5"></a>            <span class="k">for</span> <span class="n">batch</span> <span class="ow">in</span> <span class="n">fragment</span><span class="o">.</span><span class="n">to_batches</span><span class="p">(</span>
+</span><span id="__span-81-6"><a id="__codelineno-81-6" name="__codelineno-81-6" href="#__codelineno-81-6"></a>                <span class="n">columns</span><span class="o">=</span><span class="p">[</span><span class="s2">"id"</span><span class="p">,</span> <span class="s2">"value"</span><span class="p">],</span> <span class="nb">filter</span><span class="o">=</span><span class="s2">"value &gt;= 2"</span><span class="p">,</span>
+</span><span id="__span-81-7"><a id="__codelineno-81-7" name="__codelineno-81-7" href="#__codelineno-81-7"></a>                <span class="n">use_scalar_index</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="n">with_row_address</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+</span><span id="__span-81-8"><a id="__codelineno-81-8" name="__codelineno-81-8" href="#__codelineno-81-8"></a>            <span class="p">):</span>
+</span><span id="__span-81-9"><a id="__codelineno-81-9" name="__codelineno-81-9" href="#__codelineno-81-9"></a>                <span class="c1"># The external engine accepts and combines each owned scope once.</span>
+</span><span id="__span-81-10"><a id="__codelineno-81-10" name="__codelineno-81-10" href="#__codelineno-81-10"></a>                <span class="k">assert</span> <span class="n">batch</span><span class="p">[</span><span class="s2">"_rowaddr"</span><span class="p">]</span><span class="o">.</span><span class="n">null_count</span> <span class="o">==</span> <span class="mi">0</span>
+</span></code></pre></div>
+<p>Evaluation coverage is not a distributed task completion ledger. Do not compute
+SQL <code>NOT</code> by complementing post-WHERE TRUE rows: NULL information has already
+been removed. Keep full predicate semantics in Lance. Metadata discovery can
+inspect unassigned segments; assigned execution is not a universal zero-metadata-
+I/O promise. No scheduling, task serialization or generic residual executor is
+provided by this index API.</p>
       </article>
 
       <div class="ld-pagenav">
@@ -2188,6 +2272,7 @@ native reconstruction checks, not total heap, candidate batches or tie replay.</
       <a class="ld-toc__h2" href="#choosing-a-data-file-version">Choosing a data file version</a>
       <a class="ld-toc__h3" href="#upgrading-clients-before-mixed-version-writes">Upgrading clients before mixed-version writes</a>
       <a class="ld-toc__h2" href="#checked-indexed-bm25-candidates">Checked indexed BM25 candidates</a>
+      <a class="ld-toc__h2" href="#assigned-scalar-index-evaluation">Assigned scalar index evaluation</a>
     </aside>
   </main>
 
