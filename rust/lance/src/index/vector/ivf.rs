@@ -90,7 +90,7 @@ use lance_index::vector::v3::shuffler::create_owned_ivf_shuffler;
 use lance_index::vector::v3::subindex::{IvfSubIndex, SubIndexType};
 use lance_index::{
     INDEX_AUXILIARY_FILE_NAME, INDEX_FILE_NAME, INDEX_METADATA_SCHEMA_KEY, Index, IndexMetadata,
-    IndexType, MAX_PARTITION_SIZE_FACTOR, MIN_PARTITION_SIZE_PERCENT,
+    IndexType,
     optimize::OptimizeOptions,
     pb,
     vector::{
@@ -105,6 +105,8 @@ use lance_index::{
         },
     },
 };
+#[cfg(test)]
+use lance_index::{MAX_PARTITION_SIZE_FACTOR, MIN_PARTITION_SIZE_PERCENT};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::utils::CachedFileSize;
 use lance_io::{
@@ -146,8 +148,19 @@ mod coreset_algo;
 pub(crate) mod descriptor;
 pub mod io;
 mod partition_serde;
+mod retention;
+pub(crate) use retention::{
+    PlanningModelByteBudget, QuantizerFingerprint, SteadyStateRebalanceAccumulator,
+    VectorQuerySummary, VectorSegmentModelRef, quantizer_dimension,
+    validate_vector_query_summary_against_first, vector_models_match,
+    vector_models_share_merge_model,
+};
 pub(crate) mod search_memory;
 mod shape;
+pub(crate) use shape::{
+    VectorSegmentPlanningInfo, inspect_vector_segment_planning_model,
+    inspect_vector_segment_query_summary,
+};
 mod streaming_hamming;
 pub mod v2;
 
@@ -436,6 +449,7 @@ pub(crate) enum SteadyStateRebalance {
 /// collapse every delta into a handful of partitions. That merge needs the
 /// segments to share one model, so segments with different centroids (whose
 /// partition ids do not even correspond) are never joined.
+#[cfg(test)]
 pub(crate) fn select_steady_state_rebalance(
     logical_index: &LogicalIvfView<'_>,
     compatibility: VectorSegmentCompatibility,
@@ -530,13 +544,7 @@ pub(super) fn vector_index_dimension(index: &dyn VectorIndex) -> usize {
         return ivf_dimension;
     }
 
-    match index.quantizer() {
-        Quantizer::Flat(quantizer) => quantizer.metadata(None).dim,
-        Quantizer::FlatBin(quantizer) => quantizer.metadata(None).dim,
-        Quantizer::Product(quantizer) => quantizer.dimension,
-        Quantizer::Scalar(quantizer) => quantizer.metadata(None).dim,
-        Quantizer::Rabit(quantizer) => quantizer.metadata(None).rotated_dim(),
-    }
+    quantizer_dimension(&index.quantizer())
 }
 
 pub(crate) fn validate_vector_query_compatibility(
@@ -546,7 +554,6 @@ pub(crate) fn validate_vector_query_compatibility(
     let Some(first) = indices.first() else {
         return Ok(());
     };
-
     let reference = compatibility::VectorQueryCompatibility::from_index(first.as_ref());
     for (idx, index) in indices.iter().enumerate().skip(1) {
         let actual = compatibility::VectorQueryCompatibility::from_index(index.as_ref());
@@ -583,6 +590,7 @@ fn vector_model_mismatch(indices: &[Arc<dyn VectorIndex>]) -> Option<VectorModel
     None
 }
 
+#[cfg(test)]
 fn vector_segments_share_merge_model(
     left: (&TableIndexMetadata, &Arc<dyn VectorIndex>),
     right: (&TableIndexMetadata, &Arc<dyn VectorIndex>),
@@ -600,6 +608,7 @@ fn vector_segments_share_merge_model(
 /// segments a rebalancing append sums partition sizes over and merges when a
 /// partition needs adjustment. Zero when the newest segment is in the legacy
 /// format, whose writer keeps the partitions it is given.
+#[cfg(test)]
 pub(crate) fn trailing_shared_model_segments(logical_index: &LogicalIvfView<'_>) -> usize {
     let segments = logical_index.segments().collect::<Vec<_>>();
     let Some(&newest) = segments.last() else {
@@ -663,6 +672,7 @@ pub(crate) fn compaction_vector_segment_merge_groups(
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn vector_segment_compatibility(
     logical_index: &LogicalIvfView<'_>,
     operation: &str,
@@ -2368,18 +2378,24 @@ fn remap_boxed<'a, S: IvfSubIndex + 'static, Q: Quantization + 'static>(
     mut builder: IvfIndexBuilder<S, Q>,
     mapping: &'a RowAddrTranslator,
     owned_fragments: Option<&'a RoaringBitmap>,
+    shared_budget: Option<Arc<super::bounded_partition_stream::SharedDecodedBudget>>,
 ) -> Pin<Box<impl Future<Output = Result<Vec<IndexFile>>> + Send + 'a>> {
-    Box::pin(async move { builder.remap_with(mapping.clone(), owned_fragments).await })
+    Box::pin(async move {
+        builder
+            .remap_with_budget(mapping.clone(), owned_fragments, shared_budget)
+            .await
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn remap_index_file_v3(
+pub(crate) async fn remap_index_file_v3_with_budget(
     dataset: &Dataset,
     new_uuid: &Uuid,
     index: Arc<dyn VectorIndex>,
     mapping: &RowAddrTranslator,
     column: String,
     owned_fragments: Option<&RoaringBitmap>,
+    shared_budget: Option<Arc<super::bounded_partition_stream::SharedDecodedBudget>>,
 ) -> Result<Vec<IndexFile>> {
     let dataset = dataset.clone();
     let index_dir = dataset.indices_dir().join(new_uuid.to_string());
@@ -2393,6 +2409,7 @@ pub(crate) async fn remap_index_file_v3(
                     )?,
                     mapping,
                     owned_fragments,
+                    shared_budget,
                 )
                 .await
             }
@@ -2403,6 +2420,7 @@ pub(crate) async fn remap_index_file_v3(
                     )?,
                     mapping,
                     owned_fragments,
+                    shared_budget,
                 )
                 .await
             }
@@ -2418,6 +2436,7 @@ pub(crate) async fn remap_index_file_v3(
                 )?,
                 mapping,
                 owned_fragments,
+                shared_budget,
             )
             .await
         }
@@ -2428,6 +2447,7 @@ pub(crate) async fn remap_index_file_v3(
                 )?,
                 mapping,
                 owned_fragments,
+                shared_budget,
             )
             .await
         }
@@ -2438,6 +2458,7 @@ pub(crate) async fn remap_index_file_v3(
                 )?,
                 mapping,
                 owned_fragments,
+                shared_budget,
             )
             .await
         }
@@ -2448,6 +2469,7 @@ pub(crate) async fn remap_index_file_v3(
                 )?,
                 mapping,
                 owned_fragments,
+                shared_budget,
             )
             .await
         }
@@ -2458,6 +2480,7 @@ pub(crate) async fn remap_index_file_v3(
                 )?,
                 mapping,
                 owned_fragments,
+                shared_budget,
             )
             .await
         }
@@ -2468,6 +2491,7 @@ pub(crate) async fn remap_index_file_v3(
                 )?,
                 mapping,
                 owned_fragments,
+                shared_budget,
             )
             .await
         }
@@ -2478,6 +2502,7 @@ pub(crate) async fn remap_index_file_v3(
                 )?,
                 mapping,
                 owned_fragments,
+                shared_budget,
             )
             .await
         }
@@ -2489,6 +2514,7 @@ pub(crate) async fn remap_index_file_v3(
                 )?,
                 mapping,
                 owned_fragments,
+                shared_budget,
             )
             .await
         }
@@ -2499,6 +2525,7 @@ pub(crate) async fn remap_index_file_v3(
                 )?,
                 mapping,
                 owned_fragments,
+                shared_budget,
             )
             .await
         }

@@ -680,21 +680,20 @@ impl<'a> CleanupTask<'a> {
                 inspection.mem_wal_skip_blobs_orphan_gc,
             )
             .await?;
-        let old_manifests = inspection.old_manifests.clone();
-        let manifest_files = stream::iter(old_manifests)
+        let manifest_files = stream::iter(&inspection.old_manifests)
             .map(|(path, expired)| async move {
                 let size_bytes = if self.fast_path {
                     expired.size_bytes.unwrap_or_default()
                 } else {
                     expired_manifest_size(
                         &self.dataset.table_state.object_store,
-                        &path,
+                        path,
                         expired.size_bytes,
                     )
                     .await?
                 };
                 Ok::<CleanupFile, Error>(CleanupFile {
-                    path,
+                    path: path.clone(),
                     kind: CleanupFileKind::Manifest,
                     unverified: false,
                     size_bytes,
@@ -726,7 +725,11 @@ impl<'a> CleanupTask<'a> {
             }
         }
         self.forget_versions(&state, &inspection).await?;
-        self.finish_deletion(state, verification_threshold).await
+        let result = self.finish_deletion(state, verification_threshold).await?;
+        if self.action.deletes_files() {
+            self.invalidate_stale_version_caches(&inspection).await;
+        }
+        Ok(result)
     }
 
     // False denotes an empty managed-namespace sweep. It must not prune directories.

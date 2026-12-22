@@ -409,6 +409,19 @@ pub fn shard_identity_field(schema: &LanceSchema) -> Field {
     }
 }
 
+/// Constrained writer cache cap (`limit / 64`) for Phase 2 Flat/SQ merged
+/// auxiliary writers so tight cgroups do not retain default 8 MiB/column caches.
+fn merger_file_writer_options() -> FileWriterOptions {
+    let data_cache_bytes = lance_core::memory::constrained_cgroup_limit_bytes(
+        lance_core::memory::cgroup_memory_limit_bytes(),
+    )
+    .map(|limit| (limit / 64).clamp(1, 32 * 1024 * 1024));
+    FileWriterOptions {
+        data_cache_bytes,
+        ..Default::default()
+    }
+}
+
 /// Create and initialize a unified writer for FLAT storage.
 pub async fn init_writer_for_flat(
     object_store: &lance_io::object_store::ObjectStore,
@@ -435,7 +448,7 @@ pub async fn init_writer_for_flat(
         format_version,
         writer,
         LanceSchema::try_from(&arrow_schema)?,
-        FileWriterOptions::default(),
+        merger_file_writer_options(),
     )?;
     let meta_json = serde_json::to_string(&FlatMetadata { dim: d0 })?;
     init_writer_for_storage(&mut w, dt, &meta_json, "")?;
@@ -517,7 +530,7 @@ pub async fn init_writer_for_sq(
         format_version,
         writer,
         LanceSchema::try_from(&arrow_schema)?,
-        FileWriterOptions::default(),
+        merger_file_writer_options(),
     )?;
     let meta_json = serde_json::to_string(sq_meta)?;
     init_writer_for_storage(&mut w, dt, &meta_json, SQ_METADATA_KEY)?;
@@ -608,6 +621,32 @@ pub async fn write_partition_rows(
     write_partition_rows_with_limits(reader, w, range, batch_rows, readahead).await
 }
 
+/// Target decoded bytes per row-subrange passed to `V2Reader::read_stream`
+/// during large-partition streaming merges so `schedule_structural_ranges`
+/// never eagerly schedules unbounded multi-page partitions while preserving
+/// S3 Standard throughput.
+const CONSTRAINED_STREAM_SUBRANGE_BYTES: usize = 16 * 1024 * 1024;
+const UNCAPPED_STREAM_SUBRANGE_BYTES: usize = 128 * 1024 * 1024;
+
+fn merge_stream_subrange_rows(
+    schema: &ArrowSchema,
+    batch_rows: u32,
+    readahead: u32,
+    memory_limit: Option<u64>,
+) -> usize {
+    let target_bytes = if lance_core::memory::constrained_cgroup_limit_bytes(memory_limit).is_some()
+    {
+        CONSTRAINED_STREAM_SUBRANGE_BYTES
+    } else {
+        UNCAPPED_STREAM_SUBRANGE_BYTES
+    };
+    let row_bytes = estimate_schema_row_bytes(schema).max(1);
+    let min_rows = (batch_rows.max(1) as usize)
+        .saturating_mul((readahead.max(1) as usize).saturating_add(1))
+        .max(1);
+    (target_bytes / row_bytes).max(min_rows).max(1)
+}
+
 async fn write_partition_rows_with_limits(
     reader: &V2Reader,
     w: &mut FileWriter,
@@ -615,18 +654,42 @@ async fn write_partition_rows_with_limits(
     batch_rows: u32,
     readahead: u32,
 ) -> Result<()> {
-    let mut stream = reader
-        .read_stream(
-            lance_io::ReadBatchParams::Range(range),
-            batch_rows.max(1),
-            readahead.max(1),
-            lance_encoding::decoder::FilterExpression::no_filter(),
-        )
-        .await?;
+    let schema: ArrowSchema = reader.schema().as_ref().into();
+    let subrange_rows = merge_stream_subrange_rows(
+        &schema,
+        batch_rows,
+        readahead,
+        lance_core::memory::cgroup_memory_limit_bytes(),
+    );
+    write_partition_rows_with_subrange(reader, w, range, batch_rows, readahead, subrange_rows).await
+}
+
+async fn write_partition_rows_with_subrange(
+    reader: &V2Reader,
+    w: &mut FileWriter,
+    range: Range<usize>,
+    batch_rows: u32,
+    readahead: u32,
+    subrange_rows: usize,
+) -> Result<()> {
     use futures::StreamExt as _;
-    while let Some(rb) = stream.next().await {
-        let rb = rb?;
-        w.write_batch(&rb).await?;
+    let step = subrange_rows.max(1);
+    let mut sub_start = range.start;
+    while sub_start < range.end {
+        let sub_end = sub_start.saturating_add(step).min(range.end);
+        let mut stream = reader
+            .read_stream(
+                lance_io::ReadBatchParams::Range(sub_start..sub_end),
+                batch_rows.max(1),
+                readahead.max(1),
+                lance_encoding::decoder::FilterExpression::no_filter(),
+            )
+            .await?;
+        while let Some(rb) = stream.next().await {
+            let rb = rb?;
+            w.write_batch(&rb).await?;
+        }
+        sub_start = sub_end;
     }
     Ok(())
 }
@@ -640,24 +703,58 @@ async fn write_filtered_partition_rows(
     batch_rows: u32,
     readahead: u32,
 ) -> Result<usize> {
-    let mut stream = reader
-        .read_stream(
-            lance_io::ReadBatchParams::Range(range),
-            batch_rows.max(1),
-            readahead.max(1),
-            lance_encoding::decoder::FilterExpression::no_filter(),
-        )
-        .await?;
+    let schema: ArrowSchema = reader.schema().as_ref().into();
+    let subrange_rows = merge_stream_subrange_rows(
+        &schema,
+        batch_rows,
+        readahead,
+        lance_core::memory::cgroup_memory_limit_bytes(),
+    );
+    write_filtered_partition_rows_with_subrange(
+        reader,
+        w,
+        range,
+        row_filter,
+        batch_rows,
+        readahead,
+        subrange_rows,
+    )
+    .await
+}
+
+async fn write_filtered_partition_rows_with_subrange(
+    reader: &V2Reader,
+    w: &mut FileWriter,
+    range: Range<usize>,
+    row_filter: &OldIndexDataFilter,
+    batch_rows: u32,
+    readahead: u32,
+    subrange_rows: usize,
+) -> Result<usize> {
+    let step = subrange_rows.max(1);
     let mut written_rows = 0usize;
-    while let Some(batch) = stream.next().await {
-        let batch = filter_batch_to_owned_rows(&batch?, row_filter)?;
-        if batch.num_rows() == 0 {
-            continue;
+    let mut sub_start = range.start;
+    while sub_start < range.end {
+        let sub_end = sub_start.saturating_add(step).min(range.end);
+        let mut stream = reader
+            .read_stream(
+                lance_io::ReadBatchParams::Range(sub_start..sub_end),
+                batch_rows.max(1),
+                readahead.max(1),
+                lance_encoding::decoder::FilterExpression::no_filter(),
+            )
+            .await?;
+        while let Some(batch) = stream.next().await {
+            let batch = filter_batch_to_owned_rows(&batch?, row_filter)?;
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            written_rows = written_rows.checked_add(batch.num_rows()).ok_or_else(|| {
+                Error::index("Filtered partition row count exceeds usize capacity".to_string())
+            })?;
+            w.write_batch(&batch).await?;
         }
-        written_rows = written_rows.checked_add(batch.num_rows()).ok_or_else(|| {
-            Error::index("Filtered partition row count exceeds usize capacity".to_string())
-        })?;
-        w.write_batch(&batch).await?;
+        sub_start = sub_end;
     }
     Ok(written_rows)
 }
@@ -4620,5 +4717,211 @@ mod tests {
                 "{label}: merged row count"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_write_partition_rows_and_filtered_multi_subrange_parity() {
+        use futures::TryStreamExt;
+        let object_store = lance_io::object_store::ObjectStore::memory();
+        let dim = 8usize;
+        let num_rows = 30usize;
+        let row_ids: Vec<u64> = (0..num_rows as u64).map(|i| (i % 3) << 32 | i).collect();
+        let vectors: Vec<f32> = (0..num_rows * dim).map(|i| (i as f32) * 0.25).collect();
+        let fsl = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vectors.clone()),
+            dim as i32,
+        )
+        .unwrap();
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            ROW_ID_FIELD.clone(),
+            Field::new(
+                crate::vector::flat::storage::FLAT_COLUMN,
+                fsl.data_type().clone(),
+                true,
+            ),
+        ]));
+        let src_batch = RecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![Arc::new(UInt64Array::from(row_ids.clone())), Arc::new(fsl)],
+        )
+        .unwrap();
+
+        let src_path = Path::from("index/subrange_parity_test/src/auxiliary.idx");
+        let mut src_w = init_writer_for_flat(
+            &object_store,
+            &src_path,
+            dim,
+            &DataType::Float32,
+            DistanceType::L2,
+            ConcreteFileVersion::V2_3,
+            &ROW_ID_FIELD,
+        )
+        .await
+        .unwrap();
+        src_w.write_batch(&src_batch).await.unwrap();
+        src_w.finish().await.unwrap();
+
+        let sched = ScanScheduler::new(
+            Arc::new(object_store.clone()),
+            SchedulerConfig::max_bandwidth(&object_store),
+        );
+        let src_reader = V2Reader::try_open(
+            sched
+                .open_file(&src_path, &CachedFileSize::unknown())
+                .await
+                .unwrap(),
+            None,
+            Arc::default(),
+            &lance_core::cache::LanceCache::no_cache(),
+            V2ReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        // Unfiltered multi-subrange parity with non-divisible subrange=7 across 30 rows.
+        let out_unfiltered = Path::from("index/subrange_parity_test/unfiltered/auxiliary.idx");
+        let mut w_unfiltered = init_writer_for_flat(
+            &object_store,
+            &out_unfiltered,
+            dim,
+            &DataType::Float32,
+            DistanceType::L2,
+            ConcreteFileVersion::V2_3,
+            &ROW_ID_FIELD,
+        )
+        .await
+        .unwrap();
+        write_partition_rows_with_subrange(&src_reader, &mut w_unfiltered, 0..num_rows, 4, 1, 7)
+            .await
+            .unwrap();
+        w_unfiltered.finish().await.unwrap();
+
+        let r_unfiltered = V2Reader::try_open(
+            sched
+                .open_file(&out_unfiltered, &CachedFileSize::unknown())
+                .await
+                .unwrap(),
+            None,
+            Arc::default(),
+            &lance_core::cache::LanceCache::no_cache(),
+            V2ReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        let batches: Vec<RecordBatch> = r_unfiltered
+            .read_stream(
+                lance_io::ReadBatchParams::RangeFull,
+                1024,
+                1,
+                lance_encoding::decoder::FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let merged = arrow::compute::concat_batches(&arrow_schema, &batches).unwrap();
+        assert_eq!(
+            merged
+                .column(0)
+                .as_primitive::<UInt64Type>()
+                .values()
+                .to_vec(),
+            row_ids
+        );
+        assert_eq!(
+            merged
+                .column(1)
+                .as_fixed_size_list()
+                .values()
+                .as_primitive::<Float32Type>()
+                .values()
+                .to_vec(),
+            vectors
+        );
+
+        // Filtered multi-subrange parity (retaining only fragment 0 and 2 rows) across subrange=7.
+        let mut to_keep = roaring::RoaringBitmap::new();
+        to_keep.insert(0);
+        to_keep.insert(2);
+        let filter = OldIndexDataFilter::Fragments {
+            to_keep,
+            to_remove: roaring::RoaringBitmap::new(),
+        };
+        let out_filtered = Path::from("index/subrange_parity_test/filtered/auxiliary.idx");
+        let mut w_filtered = init_writer_for_flat(
+            &object_store,
+            &out_filtered,
+            dim,
+            &DataType::Float32,
+            DistanceType::L2,
+            ConcreteFileVersion::V2_3,
+            &ROW_ID_FIELD,
+        )
+        .await
+        .unwrap();
+        let written = write_filtered_partition_rows_with_subrange(
+            &src_reader,
+            &mut w_filtered,
+            0..num_rows,
+            &filter,
+            4,
+            1,
+            7,
+        )
+        .await
+        .unwrap();
+        w_filtered.finish().await.unwrap();
+
+        let expected_indices: Vec<usize> = (0..num_rows).filter(|i| i % 3 != 1).collect();
+        assert_eq!(written, expected_indices.len());
+        let r_filtered = V2Reader::try_open(
+            sched
+                .open_file(&out_filtered, &CachedFileSize::unknown())
+                .await
+                .unwrap(),
+            None,
+            Arc::default(),
+            &lance_core::cache::LanceCache::no_cache(),
+            V2ReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        let batches: Vec<RecordBatch> = r_filtered
+            .read_stream(
+                lance_io::ReadBatchParams::RangeFull,
+                1024,
+                1,
+                lance_encoding::decoder::FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let merged = arrow::compute::concat_batches(&arrow_schema, &batches).unwrap();
+        let expected_ids: Vec<u64> = expected_indices.iter().map(|&i| row_ids[i]).collect();
+        let expected_vecs: Vec<f32> = expected_indices
+            .iter()
+            .flat_map(|&i| vectors[i * dim..(i + 1) * dim].iter().copied())
+            .collect();
+        assert_eq!(
+            merged
+                .column(0)
+                .as_primitive::<UInt64Type>()
+                .values()
+                .to_vec(),
+            expected_ids
+        );
+        assert_eq!(
+            merged
+                .column(1)
+                .as_fixed_size_list()
+                .values()
+                .as_primitive::<Float32Type>()
+                .values()
+                .to_vec(),
+            expected_vecs
+        );
     }
 }
