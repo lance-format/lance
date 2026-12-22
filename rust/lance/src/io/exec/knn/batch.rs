@@ -326,11 +326,7 @@ impl ExecutionPlan for ANNIvfBatchExec {
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        match &self.prefilter_source {
-            PreFilterSource::None => vec![],
-            PreFilterSource::FilteredRowIds(src) => vec![src],
-            PreFilterSource::ScalarIndexQuery(src) => vec![src],
-        }
+        self.prefilter_source.execution_plan().into_iter().collect()
     }
 
     fn required_input_distribution(&self) -> Vec<Distribution> {
@@ -353,11 +349,8 @@ impl ExecutionPlan for ANNIvfBatchExec {
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         let prefilter_source = match (&self.prefilter_source, children.len()) {
             (PreFilterSource::None, 0) => PreFilterSource::None,
-            (PreFilterSource::FilteredRowIds(_), 1) => {
-                PreFilterSource::FilteredRowIds(children.pop().expect("length checked"))
-            }
-            (PreFilterSource::ScalarIndexQuery(_), 1) => {
-                PreFilterSource::ScalarIndexQuery(children.pop().expect("length checked"))
+            (source, 1) if source.execution_plan().is_some() => {
+                source.with_execution_plan(children.pop().expect("length checked"))?
             }
             _ => {
                 return Err(DataFusionError::Internal(

@@ -64,7 +64,7 @@ pub use rowids::{AddRowAddrExec, AddRowIdExec, AddRowOffsetExec};
 pub(crate) use scan::LanceStream;
 pub use scan::{LanceScanConfig, LanceScanExec};
 pub use take::TakeExec;
-pub use utils::PreFilterSource;
+pub use utils::{FilteredRows, PreFilterSource};
 
 /// The read budget's wait time, recorded into a plan's metrics.
 pub(crate) fn budget_wait_time(

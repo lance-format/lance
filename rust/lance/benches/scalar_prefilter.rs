@@ -80,6 +80,8 @@ fn find_scalar_prefilter(plan: &Arc<dyn ExecutionPlan>) -> Option<(Arc<dyn Execu
     if let Some(scorer) = plan.downcast_ref::<MatchQueryExec>() {
         return match scorer.prefilter_source() {
             PreFilterSource::ScalarIndexQuery(source) => Some((source.clone(), true)),
+            PreFilterSource::FilteredRows(rows) => Some((rows.plan().clone(), false)),
+            #[allow(deprecated)]
             PreFilterSource::FilteredRowIds(source) => Some((source.clone(), false)),
             PreFilterSource::None => None,
         };

@@ -27,7 +27,7 @@ use roaring::RoaringBitmap;
 
 use super::{
     scalar_index::{finalize_to_row_addrs, finalize_to_row_ids},
-    utils::{FilteredRowIdsToPrefilter, InstrumentedRecordBatchStreamAdapter},
+    utils::{FilteredRowIdsToPrefilter, FilteredRows, InstrumentedRecordBatchStreamAdapter},
 };
 use crate::{Dataset, index::prefilter::DatasetPreFilter};
 
@@ -268,17 +268,18 @@ impl ExecutionPlan for PrefilterUnionExec {
         let missing = self
             .missing
             .as_ref()
-            .map(|child| child.execute(0, context))
+            .map(|child| FilteredRows::try_new(child.clone()))
             .transpose()?;
         // A `missing` child that emits row ids forces the scalar mask to join
         // it in that domain. Otherwise nothing here needs row ids, and the mask
-        // stays in the address domain the scalar index produced it in. The
-        // child's domain comes from the same rule its loader tags the mask
-        // with, so the two cannot disagree.
-        let missing_domain = self
-            .missing
-            .as_ref()
-            .map(|child| FilteredRowIdsToPrefilter::domain(&child.schema()))
+        // stays in the address domain the scalar index produced it in.
+        let missing_domain = missing.as_ref().map(FilteredRows::domain);
+        let missing = missing
+            .map(|rows| {
+                rows.plan()
+                    .execute(0, context)
+                    .map(|stream| (stream, rows.domain()))
+            })
             .transpose()?;
         let domain = if missing_domain == Some(MaskDomain::RowId)
             || !self.dataset.manifest().uses_stable_row_ids()
@@ -346,11 +347,13 @@ impl ExecutionPlan for PrefilterUnionExec {
                 match missing {
                     // Its identifiers are in `domain`, or, without stable
                     // row ids, are addresses equal to their row ids.
-                    Some(stream) => FilteredRowIdsToPrefilter::new(stream)
-                        .with_metrics(&metrics, 0)
-                        .load()
-                        .await
-                        .map(|missing| missing.mask),
+                    Some((stream, missing_domain)) => {
+                        FilteredRowIdsToPrefilter::new(stream, missing_domain)
+                            .with_metrics(&metrics, 0)
+                            .load()
+                            .await
+                            .map(|missing| missing.mask)
+                    }
                     None => Ok(Arc::new(RowAddrMask::allow_nothing())),
                 }
             };

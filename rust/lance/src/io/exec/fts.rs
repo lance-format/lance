@@ -1385,9 +1385,10 @@ mod tests {
                 .unwrap();
             PreFilterSource::ScalarIndexQuery(memory_input(batch))
         } else {
-            PreFilterSource::FilteredRowIds(memory_input(
+            PreFilterSource::filtered_rows(memory_input(
                 record_batch!((ROW_ID, UInt64, row_ids)).unwrap(),
             ))
+            .unwrap()
         }
     }
 
@@ -2618,7 +2619,8 @@ mod tests {
         let selected_row_ids = expected_row_ids(&fragment_ids[..2]);
         let selected_row_count = selected_row_ids.len();
         let batch = arrow_array::record_batch!(("_rowid", UInt64, selected_row_ids)).unwrap();
-        let source = PreFilterSource::FilteredRowIds(Arc::new(OneShotExec::from_batch(batch)));
+        let source =
+            PreFilterSource::filtered_rows(Arc::new(OneShotExec::from_batch(batch))).unwrap();
         let mut filtered = CombinedFieldsQueryExec::new(dataset, query, params, source);
         let expected = if restrict_fragments {
             filtered = filtered

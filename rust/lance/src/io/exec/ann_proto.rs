@@ -323,9 +323,12 @@ pub async fn ann_ivf_sub_index_exec_to_proto(
     let indices: Vec<table_pb::IndexMetadata> =
         exec.indices().iter().map(|idx| idx.into()).collect();
 
+    #[allow(deprecated)]
     let prefilter_type = match exec.prefilter_source() {
         PreFilterSource::None => pb::ann_ivf_sub_index_exec_proto::PreFilterType::None as i32,
-        PreFilterSource::FilteredRowIds(_) => {
+        // The wire format records only the plan: decoding reads the domain
+        // from the plan's schema again.
+        PreFilterSource::FilteredRows(_) | PreFilterSource::FilteredRowIds(_) => {
             pb::ann_ivf_sub_index_exec_proto::PreFilterType::FilteredRowIds as i32
         }
         PreFilterSource::ScalarIndexQuery(_) => {
@@ -382,7 +385,7 @@ pub async fn ann_ivf_sub_index_exec_from_proto(
 
     let prefilter_source = match (prefilter_type, prefilter_input) {
         (PreFilterType::None, None) => PreFilterSource::None,
-        (PreFilterType::FilteredRowIds, Some(plan)) => PreFilterSource::FilteredRowIds(plan),
+        (PreFilterType::FilteredRowIds, Some(plan)) => PreFilterSource::filtered_rows(plan)?,
         (PreFilterType::ScalarIndexQuery, Some(plan)) => PreFilterSource::ScalarIndexQuery(plan),
         (PreFilterType::None, Some(_)) => {
             return Err(Error::invalid_input_source(
@@ -834,7 +837,7 @@ mod tests {
         let prefilter_plan = make_dummy_prefilter_plan(row_id_schema.clone());
         let exec = build_sub_index_exec(
             &dataset,
-            PreFilterSource::FilteredRowIds(prefilter_plan.clone()),
+            PreFilterSource::filtered_rows(prefilter_plan.clone()).unwrap(),
         )
         .await;
 
@@ -861,7 +864,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             back.prefilter_source(),
-            PreFilterSource::FilteredRowIds(_)
+            PreFilterSource::FilteredRows(_)
         ));
     }
 

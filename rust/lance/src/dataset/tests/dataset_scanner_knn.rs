@@ -2675,7 +2675,7 @@ async fn test_batch_knn_indexed_exposes_plan_inputs(#[case] filter: Option<&str>
 
     match (filter, batch_exec.prefilter_source()) {
         (None, PreFilterSource::None) => {}
-        (Some(_), PreFilterSource::FilteredRowIds(_)) => {}
+        (Some(_), PreFilterSource::FilteredRows(_)) => {}
         (_, source) => panic!("unexpected prefilter source {source:?} for filter {filter:?}"),
     }
 

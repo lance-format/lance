@@ -1871,7 +1871,6 @@ mod tests {
     };
 
     use crate::index::DatasetIndexExt;
-    use crate::io::exec::PreFilterSource;
     use crate::io::exec::filtered_read::FilteredReadPlan;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 
@@ -2970,10 +2969,10 @@ mod tests {
             )
             .await
             .unwrap();
-        let plan = match source {
-            PreFilterSource::ScalarIndexQuery(plan) | PreFilterSource::FilteredRowIds(plan) => plan,
-            PreFilterSource::None => panic!("an exact filter must retain an empty scope"),
-        };
+        let plan = source
+            .execution_plan()
+            .expect("an exact filter must retain an empty scope")
+            .clone();
         tracker.incremental_stats();
         let batches = plan
             .execute(0, Arc::new(datafusion::execution::TaskContext::default()))

@@ -1040,12 +1040,7 @@ impl ExecutionPlan for WarpExec {
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        match &self.prefilter_source {
-            PreFilterSource::None => vec![],
-            PreFilterSource::FilteredRowIds(src) | PreFilterSource::ScalarIndexQuery(src) => {
-                vec![src]
-            }
-        }
+        self.prefilter_source.execution_plan().into_iter().collect()
     }
 
     fn required_input_distribution(&self) -> Vec<Distribution> {
@@ -1073,12 +1068,9 @@ impl ExecutionPlan for WarpExec {
                 children.len()
             )));
         }
-        let prefilter_source = match (&self.prefilter_source, children.pop()) {
-            (PreFilterSource::FilteredRowIds(_), Some(src)) => PreFilterSource::FilteredRowIds(src),
-            (PreFilterSource::ScalarIndexQuery(_), Some(src)) => {
-                PreFilterSource::ScalarIndexQuery(src)
-            }
-            (source, _) => source.clone(),
+        let prefilter_source = match children.pop() {
+            Some(src) => self.prefilter_source.with_execution_plan(src)?,
+            None => self.prefilter_source.clone(),
         };
         Ok(Arc::new(Self::new(
             self.dataset.clone(),

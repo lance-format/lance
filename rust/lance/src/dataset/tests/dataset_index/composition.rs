@@ -222,7 +222,7 @@ async fn composition_cross_column_state(
         Arc::new(dataset),
         query,
         FtsSearchParams::default().with_limit(Some(3)),
-        PreFilterSource::FilteredRowIds(source),
+        PreFilterSource::filtered_rows(source).unwrap(),
         columns,
     )
     .unwrap()

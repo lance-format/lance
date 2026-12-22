@@ -314,7 +314,7 @@ async fn bm25f_plan_roundtrip_indexed_overrides(#[values(false, true)] stable: b
         Arc::new(dataset),
         CombinedFieldsQuery::try_new("aa bb".into(), vec!["title".into(), "body".into()]).unwrap(),
         FtsSearchParams::default().with_limit(Some(2)),
-        PreFilterSource::FilteredRowIds(source),
+        PreFilterSource::filtered_rows(source).unwrap(),
     )
     .with_covered_fragments(RoaringBitmap::from_iter([1, 2]))
     .with_overlay_block(RowAddrMask::from_block(mask(&[2])))

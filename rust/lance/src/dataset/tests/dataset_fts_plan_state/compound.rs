@@ -139,7 +139,7 @@ async fn compound_leaf_state_masks_and_scorer(
     let input =
         MemorySourceConfig::try_new_exec(&[vec![candidates.clone()]], candidates.schema(), None)
             .unwrap();
-    let prefilter = PreFilterSource::FilteredRowIds(input);
+    let prefilter = PreFilterSource::filtered_rows(input).unwrap();
     let original = match selection {
         Selection::Resolved => CompoundQueryExec::new_with_segments(
             dataset.clone(),
