@@ -367,25 +367,17 @@ fn read_rq_shard_metadata(
 pub async fn rq_shard_stores_row_major_codes(
     object_store: &lance_io::object_store::ObjectStore,
     aux_path: &object_store::path::Path,
+    size_bytes: u64,
 ) -> Result<bool> {
     let sched = ScanScheduler::new(
         Arc::new(object_store.clone()),
         SchedulerConfig::max_bandwidth(object_store),
     );
-    let reader = V2Reader::try_open(
-        sched
-            .open_file(aux_path, &CachedFileSize::unknown())
-            .await?,
-        None,
-        Arc::default(),
-        &lance_core::cache::LanceCache::no_cache(),
-        V2ReaderOptions::default(),
-    )
-    .await?;
-    Ok(
-        read_rq_shard_metadata(&reader.metadata().file_schema.metadata)
-            .is_ok_and(|metadata| !metadata.packed),
-    )
+    let file = sched
+        .open_file(aux_path, &CachedFileSize::new(size_bytes))
+        .await?;
+    let schema = V2Reader::read_schema(&file).await?;
+    Ok(read_rq_shard_metadata(&schema.metadata).is_ok_and(|metadata| !metadata.packed))
 }
 
 /// Initialize schema-level metadata on a writer for a given storage.

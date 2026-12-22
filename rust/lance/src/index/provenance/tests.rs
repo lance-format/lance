@@ -3476,6 +3476,7 @@ async fn stores_row_major_rq_codes(dataset: &Dataset, segment: &IndexMetadata) -
     lance_index::vector::distributed::index_merger::rq_shard_stores_row_major_codes(
         &dataset.table_state.object_store,
         &aux_path,
+        0,
     )
     .await
     .unwrap()

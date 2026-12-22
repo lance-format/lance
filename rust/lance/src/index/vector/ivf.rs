@@ -2698,6 +2698,17 @@ pub(crate) async fn merge_segments(
     dataset: &Dataset,
     segments: Vec<TableIndexMetadata>,
 ) -> Result<TableIndexMetadata> {
+    // A lone distributed RQ shard still stores row-major codes. Pack it into a
+    // new segment the commit can record, as a merge of several shards would.
+    let merge_lone_segment = match segments.as_slice() {
+        [segment] => is_row_major_rq_shard(dataset, segment).await?,
+        _ => false,
+    };
+    // The remapper drops rows by fragment, which only works when row ids are
+    // addresses; with stable row ids the merger's row-id filter does it instead.
+    if merge_lone_segment && !dataset.manifest.uses_stable_row_ids() {
+        return pack_row_major_rq_shard(dataset, segments.into_iter().next().unwrap()).await;
+    }
     let mut row_filters = Vec::with_capacity(segments.len());
     let no_deleted_fragments = RoaringBitmap::new();
     for segment in &segments {
@@ -2726,6 +2737,7 @@ pub(crate) async fn merge_segments(
         segments,
         Some(row_filters),
         lance_index::progress::noop_progress(),
+        merge_lone_segment,
     )
     .await
 }
@@ -2742,6 +2754,7 @@ pub(crate) async fn merge_remapped_segments(
         segments,
         None,
         lance_index::progress::noop_progress(),
+        false,
     )
     .await
 }
@@ -2776,6 +2789,7 @@ pub(crate) async fn merge_segments_with_progress(
         segments,
         Some(row_filters),
         progress,
+        false,
     )
     .await
 }
@@ -2786,6 +2800,7 @@ async fn merge_segments_inner(
     segments: Vec<TableIndexMetadata>,
     row_filters: Option<Vec<lance_index::scalar::OldIndexDataFilter>>,
     progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
+    merge_lone_segment: bool,
 ) -> Result<TableIndexMetadata> {
     if segments.is_empty() {
         return Err(Error::index("No segment metadata was provided".to_string()));
@@ -2799,11 +2814,7 @@ async fn merge_segments_inner(
             aliased.uuid
         )));
     }
-    // A lone distributed RQ shard still stores row-major codes; merging it
-    // packs them into a new segment, as a merge of several shards would.
-    if segments.len() == 1
-        && !is_row_major_rq_shard(object_store, indices_dir, &segments[0]).await?
-    {
+    if segments.len() == 1 && !merge_lone_segment {
         return Ok(segments.into_iter().next().unwrap());
     }
 
@@ -2859,11 +2870,7 @@ async fn merge_segments_inner(
 
 /// Whether `segment` is an IVF_RQ shard still holding row-major codes. HNSW
 /// variants are left out: a lone HNSW shard keeps its graph as built.
-async fn is_row_major_rq_shard(
-    object_store: &ObjectStore,
-    indices_dir: &Path,
-    segment: &TableIndexMetadata,
-) -> Result<bool> {
+async fn is_row_major_rq_shard(dataset: &Dataset, segment: &TableIndexMetadata) -> Result<bool> {
     use lance_index::pb::vector_index_details::Compression;
 
     let is_ivf_rq = match segment.index_details.as_deref() {
@@ -2876,24 +2883,69 @@ async fn is_row_major_rq_shard(
             }),
         None => false,
     };
-    let has_auxiliary_file = segment
+    // A segment in another base is not this dataset's to rewrite.
+    if !is_ivf_rq || segment.base_id.is_some() {
+        return Ok(false);
+    }
+    let Some(auxiliary_file) = segment
         .files
         .iter()
         .flatten()
-        .any(|file| file.path == INDEX_AUXILIARY_FILE_NAME);
-    // `indices_dir` is the dataset's own; a segment in another base is not ours to rewrite.
-    if !is_ivf_rq || !has_auxiliary_file || segment.base_id.is_some() {
+        .find(|file| file.path == INDEX_AUXILIARY_FILE_NAME)
+    else {
         return Ok(false);
-    }
-    let aux_path = indices_dir
-        .clone()
+    };
+    let aux_path = dataset
+        .indices_dir()
         .join(segment.uuid.to_string())
         .join(INDEX_AUXILIARY_FILE_NAME);
     lance_index::vector::distributed::index_merger::rq_shard_stores_row_major_codes(
-        object_store,
+        &dataset.table_state.object_store,
         &aux_path,
+        auxiliary_file.size_bytes,
     )
     .await
+}
+
+/// Packs a lone row-major RQ shard with the remapper that rewrites committed
+/// segments, so it gets their layout. Rows outside the shard's coverage, such
+/// as those of fragments withdrawn before the merge, are dropped.
+async fn pack_row_major_rq_shard(
+    dataset: &Dataset,
+    segment: TableIndexMetadata,
+) -> Result<TableIndexMetadata> {
+    let field_id = *segment
+        .fields
+        .first()
+        .ok_or_else(|| Error::index(format!("Segment '{}' is missing field ids", segment.uuid)))?;
+    let coverage = segment.fragment_bitmap.clone().ok_or_else(|| {
+        Error::index(format!(
+            "Segment '{}' is missing fragment coverage",
+            segment.uuid
+        ))
+    })?;
+    let column = dataset.schema().field_path(field_id)?;
+    let index = dataset
+        .open_vector_index_from_metadata(&column, &segment, &NoOpMetricsCollector)
+        .await?;
+    let uuid = Uuid::new_v4();
+    let files = super::builder::IvfIndexBuilder::<FlatIndex, RabitQuantizer>::new_remapper(
+        dataset.clone(),
+        column,
+        dataset.indices_dir().join(uuid.to_string()),
+        index,
+    )?
+    .remap_with(
+        RowAddrTranslator::sync(RowAddrRemap::empty()),
+        Some(&coverage),
+    )
+    .await?;
+    Ok(TableIndexMetadata {
+        uuid,
+        files: Some(files),
+        created_at: Some(chrono::Utc::now()),
+        ..segment
+    })
 }
 
 /// Merge the selected input segments into `final_dir`.
