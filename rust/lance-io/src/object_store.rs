@@ -2554,7 +2554,11 @@ impl ObjectStore {
                             .tempfile_in(parent)
                     }
                     #[cfg(not(unix))]
-                    tempfile::NamedTempFile::new_in(parent)
+                    {
+                        #[cfg(windows)]
+                        let parent = super::local::tempfile_path(&parent)?;
+                        tempfile::NamedTempFile::new_in(parent)
+                    }
                 })
                 .await
                 .map_err(|e| Error::io(format!("spawn_blocking failed: {}", e)))??;
@@ -4909,6 +4913,18 @@ mod tests {
             store.read_one_all(&path).await.unwrap(),
             b"first".as_slice()
         );
+    }
+
+    #[tokio::test]
+    async fn test_put_long_local_path() {
+        // Longer than MAX_PATH (260) on Windows, with each component under 255.
+        let temp_dir = TempStrDir::default();
+        let path = Path::from(temp_dir.as_str())
+            .join("x".repeat(200).as_str())
+            .join("y".repeat(100).as_str());
+        let store = ObjectStore::local();
+        store.put(&path, b"long").await.unwrap();
+        assert_eq!(store.read_one_all(&path).await.unwrap(), b"long".as_slice());
     }
 
     #[rstest]
