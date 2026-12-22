@@ -624,7 +624,11 @@ impl Planner {
     /// Whether DataFusion compares `expr`, such as `price * 2` on a decimal
     /// column, with `literal` as decimals. Only the coerced expression tells: a
     /// `CASE` whose first branch is a decimal can still compute a float, and
-    /// the widest decimals share no decimal type with every literal.
+    /// the widest decimals share no decimal type with every literal. The common
+    /// type is capped at the variant's precision, so it must also keep every
+    /// integral and fractional digit of both sides: `abs(d)` on a
+    /// `Decimal128(38, 0)` column would otherwise be cast to `Decimal128(38, 20)`
+    /// to meet `0.00000000000000000001`, which overflows past 18 integral digits.
     fn compares_as_decimal(&self, expr: &Expr, literal: &ScalarValue) -> bool {
         let coerced_type = || {
             let schema = Arc::new(DFSchema::try_from(self.schema.as_ref().clone())?);
@@ -636,9 +640,11 @@ impl Planner {
                 .get_type(&schema)
         };
         coerced_type().is_ok_and(|data_type: ArrowDataType| {
+            let literal_type = literal.data_type();
             data_type.is_decimal()
-                && comparison_coercion(&data_type, &literal.data_type())
-                    .is_some_and(|common| common.is_decimal())
+                && comparison_coercion(&data_type, &literal_type).is_some_and(|common| {
+                    decimal_holds(&common, &data_type) && decimal_holds(&common, &literal_type)
+                })
         })
     }
 
@@ -1623,6 +1629,29 @@ impl Planner {
     /// as dotted paths (x.y.z)
     pub fn column_names_in_expr(expr: &Expr) -> Vec<String> {
         lance_datafusion_exec::expr::column_names_in_expr(expr)
+    }
+}
+
+/// The integral and fractional digits of a decimal type.
+fn decimal_digits(data_type: &ArrowDataType) -> Option<(i16, i8)> {
+    let (precision, scale) = match data_type {
+        ArrowDataType::Decimal32(precision, scale)
+        | ArrowDataType::Decimal64(precision, scale)
+        | ArrowDataType::Decimal128(precision, scale)
+        | ArrowDataType::Decimal256(precision, scale) => (*precision, *scale),
+        _ => return None,
+    };
+    Some((i16::from(precision) - i16::from(scale), scale))
+}
+
+/// Whether every value of the decimal type `data_type` fits the decimal type
+/// `common` without losing a digit.
+fn decimal_holds(common: &ArrowDataType, data_type: &ArrowDataType) -> bool {
+    match (decimal_digits(common), decimal_digits(data_type)) {
+        (Some((common_integral, common_scale)), Some((integral, scale))) => {
+            common_integral >= integral && common_scale >= scale
+        }
+        _ => false,
     }
 }
 

@@ -1117,6 +1117,23 @@ mod tests {
         assert_eq!(matches.collect::<Vec<_>>(), [true, false], "{sql}");
     }
 
+    /// A common decimal type is capped at 38 digits, so a computed
+    /// `Decimal128(38, 0)` compared with a literal of a larger scale would be
+    /// cast to fewer integral digits and overflow. Such a comparison stays a
+    /// double. `d` holds `units` and a NULL.
+    #[rstest]
+    #[case::tiny_literal("abs(d) > 0.00000000000000000001", 10_i128.pow(18))]
+    #[case::tiny_literal_not_in("abs(d) NOT IN (0.00000000000000000001, 0.5)", 10_i128.pow(18))]
+    fn computed_decimal_without_room_for_literal_scale(#[case] sql: &str, #[case] units: i128) {
+        let batch = decimal_batch(&DataType::Decimal128(38, 0), units);
+        let planner = Planner::new(batch.schema());
+        let expr = planner.optimize_expr(planner.parse_filter(sql).unwrap());
+        let result = planner.create_physical_expr(&expr.unwrap()).unwrap();
+        let result = result.evaluate(&batch).unwrap().into_array(2).unwrap();
+        let matches = result.as_boolean().iter().map(|value| value == Some(true));
+        assert_eq!(matches.collect::<Vec<_>>(), [true, false], "{sql}");
+    }
+
     /// A `BETWEEN` bound or `IN` item that is not a literal keeps the exact
     /// lowering of the literal ones. `d` holds `units` hundredths and a NULL,
     /// `e` holds `other` hundredths.
