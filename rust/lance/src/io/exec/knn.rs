@@ -121,7 +121,7 @@ pub use batch::{ANNIvfBatchExec, new_knn_batch_exec};
 pub use batch_quantized::QuantizedBatchOptions;
 pub use refine::BatchRefineExec;
 
-use adaptive_probe::AutoProbePolicy;
+use adaptive_probe::{AutoProbePolicy, FilteredProbeBudget};
 
 pub const QUERY_INDEX_COL: &str = "query_index";
 
@@ -211,6 +211,30 @@ pub async fn apply_auto_probe_policy(
 ) -> DataFusionResult<()> {
     let policy = AutoProbePolicy::from_env(query, index, prefilter, segment_prefilter).await?;
     policy.apply(query, centroid_distances, index.metric_type());
+    raise_budget_for_prefilter(
+        query,
+        index,
+        prefilter,
+        segment_prefilter,
+        centroid_distances,
+    )
+    .await
+}
+
+/// Raise the initial probe budget the policy gave `query` to what its prefilter
+/// asks for, waiting for the prefilter if it can matter.
+async fn raise_budget_for_prefilter(
+    query: &mut Query,
+    index: &dyn VectorIndex,
+    prefilter: &dyn PreFilter,
+    segment_prefilter: &dyn PreFilter,
+    centroid_distances: &[f32],
+) -> DataFusionResult<()> {
+    if let Some(budget) =
+        FilteredProbeBudget::from_prefilter(query, index, prefilter, segment_prefilter).await?
+    {
+        budget.apply(query, centroid_distances, index.metric_type());
+    }
     Ok(())
 }
 
@@ -1650,8 +1674,10 @@ impl ExecutionPlan for ANNIvfPartitionExec {
 ///
 /// The sub-index then runs a KNN search on each partition in parallel.
 ///
-/// First, the index will search `minimum_probes` partitions on each delta.  If there are enough results
-/// at that point to satisfy K then the results will be sorted and returned.
+/// First, the index will search `minimum_probes` partitions on each delta.  These are read while the
+/// prefilter is still being evaluated.  Once it is ready, a filter that passes few rows raises the number
+/// of partitions (see [`FilteredProbeBudget`]) and the additional ones are searched too.  If there are
+/// enough results at that point to satisfy K then the results will be sorted and returned.
 ///
 /// If there are not enough results then the prefilter will be consulted to determine how many potential
 /// results exist.  If the number is smaller than K then those additional results will be fetched directly
@@ -3472,6 +3498,85 @@ impl ANNIvfSubIndexExec {
         stream.flatten()
     }
 
+    /// The part of a segment's search that depends on the prefilter: the rest of
+    /// a filtered query's initial budget, then the late search.
+    ///
+    /// [`Self::initial_search_with_rq_context`] reads its partitions while the
+    /// prefilter is still being evaluated, so it covers the budget of an
+    /// unfiltered query. Searching the rest before the late search keeps it ahead
+    /// of the barrier where the deltas add up the rows they found.
+    #[allow(clippy::too_many_arguments)]
+    fn filtered_search_with_rq_context(
+        index: Arc<dyn VectorIndex>,
+        mut query: Query,
+        partitions: Arc<UInt32Array>,
+        q_c_dists: Arc<Float32Array>,
+        prefilter: Arc<dyn PreFilter>,
+        global_prefilter: Arc<DatasetPreFilter>,
+        metrics: Arc<AnnIndexMetrics>,
+        state: Arc<ANNIvfEarlySearchResults>,
+        target_partitions: Option<usize>,
+        seg_mask: Option<Arc<RowAddrMask>>,
+        quantized_refine_factor: Option<u32>,
+        result_cache: Option<Arc<QuantizedRefinementCache>>,
+        rq_query_context: Option<Arc<PreparedRqQuantizedQuery>>,
+        vector_column: Option<(Arc<Dataset>, String)>,
+        memory: Option<SegmentSearchMemory>,
+        address_domain: bool,
+    ) -> impl Stream<Item = DataFusionResult<RecordBatch>> {
+        stream::once(async move {
+            let searched = query.minimum_nprobes.min(partitions.len());
+            raise_budget_for_prefilter(
+                &mut query,
+                index.as_ref(),
+                global_prefilter.as_ref(),
+                prefilter.as_ref(),
+                q_c_dists.values(),
+            )
+            .await?;
+            let additional = query.minimum_nprobes.min(partitions.len()) - searched;
+            let additional_search = (additional > 0).then(|| {
+                let mut query = query.clone();
+                query.minimum_nprobes = additional;
+                Self::initial_search_with_rq_context(
+                    index.clone(),
+                    query,
+                    Arc::new(partitions.slice(searched, additional)),
+                    Arc::new(q_c_dists.slice(searched, additional)),
+                    prefilter.clone(),
+                    metrics.clone(),
+                    state.clone(),
+                    target_partitions,
+                    seg_mask.clone(),
+                    quantized_refine_factor,
+                    result_cache.clone(),
+                    rq_query_context.clone(),
+                    memory.clone(),
+                )
+            });
+            let late_search = Self::late_search_with_rq_context(
+                index,
+                query,
+                partitions,
+                q_c_dists,
+                prefilter,
+                global_prefilter,
+                metrics,
+                state,
+                target_partitions,
+                seg_mask,
+                quantized_refine_factor,
+                result_cache,
+                rq_query_context,
+                vector_column,
+                memory,
+                address_domain,
+            );
+            Ok::<_, DataFusionError>(stream::iter(additional_search).flatten().chain(late_search))
+        })
+        .try_flatten()
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[cfg(test)]
     fn initial_search(
@@ -4185,18 +4290,16 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                     seg.raw_index.as_ref(),
                                     seg.query.clone(),
                                 )?;
-                                let policy = AutoProbePolicy::from_env(
-                                    &seg.query,
+                                // The prefilter is ready, so the first wave covers
+                                // the filtered budget and is priced with it.
+                                apply_auto_probe_policy(
+                                    &mut seg.query,
                                     seg.raw_index.as_ref(),
                                     pre_filter.as_ref(),
                                     seg.segment_pre_filter.as_ref(),
+                                    seg.q_c_dists.values(),
                                 )
                                 .await?;
-                                policy.apply(
-                                    &mut seg.query,
-                                    seg.q_c_dists.values(),
-                                    seg.raw_index.metric_type(),
-                                );
                                 seg.policy_applied = true;
 
                                 let min_probes =
@@ -4645,7 +4748,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                 None,
                                 memory.clone(),
                             );
-                            let late_search = Self::late_search_with_rq_context(
+                            let late_search = Self::filtered_search_with_rq_context(
                                 raw_index.clone(),
                                 query,
                                 part_ids,
@@ -4827,7 +4930,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             rq_query_context.clone(),
                             memory.clone(),
                         );
-                        let late_search = Self::late_search_with_rq_context(
+                        let late_search = Self::filtered_search_with_rq_context(
                             raw_index.clone(),
                             query,
                             part_ids,
@@ -7297,6 +7400,67 @@ mod tests {
             vec![0],
             "only the initial probe may run; the late search must not probe at all"
         );
+    }
+
+    /// The partitions a selective filter adds are searched even when the first
+    /// wave already found `k` rows, since those may not be the nearest matches.
+    /// Late search continues after them, and only while rows are missing.
+    #[rstest]
+    #[case::first_wave_found_k(1, 19..31)]
+    #[case::first_wave_found_nothing(0, 19..41)]
+    #[tokio::test]
+    async fn test_filtered_budget_precedes_late_search(
+        #[case] rows_found: usize,
+        #[case] expected_partitions: std::ops::Range<usize>,
+    ) {
+        // All 64 rows are in partition 40.
+        let mut row_ids = vec![vec![]; 64];
+        row_ids[40] = (0..64).collect();
+        let (index, _prepared, searched_partitions, _threads) = prepared_index_multi(row_ids);
+        // 2 of 64 rows pass, so k = 1 gets the budget of an unfiltered k = 32. Equal
+        // distances select the profile caps: 24 partitions for k = 10 and 38 for
+        // k = 100, which interpolate to 31.
+        let allowed = [40_u64, 50].iter().collect();
+        let prefilter = prefilter_with_mask(Some(RowAddrMask::from_allowed(allowed))).await;
+        let mut query = base_query();
+        query.k = 1;
+        // The budget of the first wave, which did not wait for the prefilter.
+        query.minimum_nprobes = 19;
+        let state = Arc::new(ANNIvfEarlySearchResults::new(1, query.k));
+        state.record_batch(
+            &RecordBatch::try_new(
+                KNN_INDEX_SCHEMA.clone(),
+                vec![
+                    Arc::new(Float32Array::from(vec![0.0; rows_found])),
+                    Arc::new(UInt64Array::from(vec![999; rows_found])),
+                ],
+            )
+            .unwrap(),
+        );
+        ANNIvfSubIndexExec::filtered_search_with_rq_context(
+            index,
+            query,
+            Arc::new(UInt32Array::from_iter_values(0..64)),
+            Arc::new(Float32Array::from(vec![0.1; 64])),
+            prefilter.clone(),
+            prefilter,
+            prepared_metrics(),
+            state,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+        let mut searched_partitions = searched_partitions.lock().unwrap().clone();
+        searched_partitions.sort_unstable();
+        assert_eq!(searched_partitions, expected_partitions.collect::<Vec<_>>());
     }
 
     #[tokio::test]
