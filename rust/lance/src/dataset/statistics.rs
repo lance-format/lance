@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
     future::Future,
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -277,32 +277,47 @@ impl<'a> DatasetStatistics<'a> {
             }
         }
 
-        // Project and drop each opened `Arc<dyn ScalarIndex>` inside its stream
-        // future so caller handle retention stays O(1) while preserving `#13338`'s
-        // bounded concurrency and deterministic open-error ordering.
+        // Reduce extrema into a single shared accumulator while each segment's
+        // admission guard is still held, returning `()` through the ordered
+        // stream so `.buffered(concurrency)` cannot retain large per-segment
+        // extrema behind a slow earlier segment while still preserving `#13338`'s
+        // bounded concurrency and deterministic manifest-ordered open errors.
         // Once any segment poisons the fold (e.g. NaN), skip per-zone scanning of
         // later segments while still opening every segment to preserve open-error
         // precedence.
         let poisoned = AtomicBool::new(false);
-        let folded = try_fold_zonemap_segments(
+        let folded = Mutex::new(SegmentRangeFold::Empty);
+        try_fold_zonemap_segments(
             dataset,
             &segments,
             |_| Ok(field_path.clone()),
-            SegmentRangeFold::Empty,
+            (),
             |_idx, opened| {
                 if poisoned.load(Ordering::Relaxed) {
-                    return Ok(SegmentRangeFold::Poisoned);
+                    return Ok(());
                 }
                 let projected = project_zonemap_range(opened);
                 if matches!(projected, SegmentRangeFold::Poisoned) {
                     poisoned.store(true, Ordering::Relaxed);
                 }
-                Ok(projected)
+                let mut guard = folded
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let prev = std::mem::replace(&mut *guard, SegmentRangeFold::Empty);
+                let next = prev.merge(projected);
+                if matches!(next, SegmentRangeFold::Poisoned) {
+                    poisoned.store(true, Ordering::Relaxed);
+                }
+                *guard = next;
+                Ok(())
             },
-            |acc, projected| Ok(acc.merge(projected?)),
+            |(), projected| projected,
         )
         .await?;
-        Ok(folded.into_option())
+        Ok(folded
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .into_option())
     }
 
     /// Returns per-zone statistics for the ZoneMap index named `index_name`.

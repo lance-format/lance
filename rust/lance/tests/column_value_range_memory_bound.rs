@@ -96,13 +96,22 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator::new();
 
+/// Serializes tests in this integration binary when run under parallel
+/// `cargo test` (e.g. `linux-arm`), where sibling tests share `ALLOC`.
+static ALLOC_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(Debug, Default)]
 struct OpenProbe {
     in_flight: AtomicUsize,
     peak_gets: AtomicUsize,
     total_gets: AtomicUsize,
+    other_completed: AtomicUsize,
+    slow_saw_other_completed: AtomicUsize,
     hold_until: usize,
     hold_ms: u64,
+    slow_uuid: std::sync::Mutex<Option<String>>,
+    slow_ms: u64,
+    slow_on_head: bool,
 }
 
 impl OpenProbe {
@@ -118,6 +127,8 @@ impl OpenProbe {
         self.in_flight.store(0, Ordering::SeqCst);
         self.peak_gets.store(0, Ordering::SeqCst);
         self.total_gets.store(0, Ordering::SeqCst);
+        self.other_completed.store(0, Ordering::SeqCst);
+        self.slow_saw_other_completed.store(0, Ordering::SeqCst);
     }
 }
 
@@ -156,9 +167,29 @@ impl fmt::Display for ProbedStore {
 #[async_trait]
 impl ObjectStore for ProbedStore {
     async fn get_opts(&self, path: &Path, options: GetOptions) -> StoreResult<GetResult> {
-        let is_zonemap = path.filename() == Some(ZONEMAP_INDEX_FILENAME) && !options.head;
+        let is_zonemap_path = path.filename() == Some(ZONEMAP_INDEX_FILENAME);
+        let is_zonemap = is_zonemap_path && !options.head;
+        let is_slow_seg = is_zonemap_path
+            && self
+                .probe
+                .slow_uuid
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|uuid| path.as_ref().contains(uuid));
+        if is_slow_seg && (!options.head || self.probe.slow_on_head) && self.probe.slow_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(self.probe.slow_ms)).await;
+            self.probe.slow_saw_other_completed.fetch_max(
+                self.probe.other_completed.load(Ordering::SeqCst),
+                Ordering::SeqCst,
+            );
+        }
         if !is_zonemap {
-            return self.store.get_opts(path, options).await;
+            let res = self.store.get_opts(path, options).await;
+            if is_zonemap_path && !is_slow_seg {
+                self.probe.other_completed.fetch_add(1, Ordering::SeqCst);
+            }
+            return res;
         }
         self.probe.total_gets.fetch_add(1, Ordering::SeqCst);
         let cur = self.probe.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
@@ -175,6 +206,9 @@ impl ObjectStore for ProbedStore {
         }
         let res = self.store.get_opts(path, options).await;
         self.probe.in_flight.fetch_sub(1, Ordering::SeqCst);
+        if !is_slow_seg {
+            self.probe.other_completed.fetch_add(1, Ordering::SeqCst);
+        }
         res
     }
 
@@ -182,6 +216,20 @@ impl ObjectStore for ProbedStore {
         let is_zonemap = path.filename() == Some(ZONEMAP_INDEX_FILENAME);
         if !is_zonemap {
             return self.store.get_ranges(path, ranges).await;
+        }
+        let is_slow_seg = self
+            .probe
+            .slow_uuid
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|uuid| path.as_ref().contains(uuid));
+        if is_slow_seg && self.probe.slow_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(self.probe.slow_ms)).await;
+            self.probe.slow_saw_other_completed.fetch_max(
+                self.probe.other_completed.load(Ordering::SeqCst),
+                Ordering::SeqCst,
+            );
         }
         self.probe.total_gets.fetch_add(1, Ordering::SeqCst);
         let cur = self.probe.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
@@ -198,6 +246,9 @@ impl ObjectStore for ProbedStore {
         }
         let res = self.store.get_ranges(path, ranges).await;
         self.probe.in_flight.fetch_sub(1, Ordering::SeqCst);
+        if !is_slow_seg {
+            self.probe.other_completed.fetch_add(1, Ordering::SeqCst);
+        }
         res
     }
 
@@ -377,6 +428,7 @@ async fn write_int64_zonemap_dataset(uri: &str, num_segments: usize) -> Dataset 
 /// opened handles simultaneously).
 #[tokio::test]
 async fn test_column_value_range_bounded_heap_across_segment_counts() {
+    let _alloc_guard = ALLOC_TEST_LOCK.lock().await;
     let mut peaks_zero_cache = Vec::new();
     for num_segments in [4usize, 16, 32] {
         let dir = TempStrDir::default();
@@ -453,6 +505,7 @@ async fn test_column_value_range_bounded_heap_across_segment_counts() {
 /// also exercises `limit = 64 MiB` (reads-that-fit).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_paused_scan_overdraft_does_not_block_zonemap_statistics() {
+    let _alloc_guard = ALLOC_TEST_LOCK.lock().await;
     let dir = TempStrDir::default();
     let base = write_int64_zonemap_dataset(dir.as_str(), 4).await;
     let version = base.version_id();
@@ -581,6 +634,7 @@ async fn test_paused_scan_overdraft_does_not_block_zonemap_statistics() {
 /// constrained session budget: combined concurrent cold opens must stay == 1.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_unknown_size_files_none_serialized_across_concurrent_calls() {
+    let _alloc_guard = ALLOC_TEST_LOCK.lock().await;
     let dir = TempStrDir::default();
     let (ds, expected_min, expected_max) =
         write_utf8_zonemap_dataset(dir.as_str(), 4, 64, 128, false, true).await;
@@ -638,6 +692,7 @@ async fn test_unknown_size_files_none_serialized_across_concurrent_calls() {
 /// compressible Utf8 segments.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_concurrent_calls_and_high_compression_respect_shared_constrained_limiter() {
+    let _alloc_guard = ALLOC_TEST_LOCK.lock().await;
     let dir = TempStrDir::default();
     let (ds, expected_min, expected_max) =
         write_utf8_zonemap_dataset(dir.as_str(), 8, 256, 512, true, false).await;
@@ -686,6 +741,7 @@ async fn test_concurrent_calls_and_high_compression_respect_shared_constrained_l
 /// `io_parallelism = 8`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_explicit_large_session_budget_keeps_ample_concurrency() {
+    let _alloc_guard = ALLOC_TEST_LOCK.lock().await;
     let dir = TempStrDir::default();
     let ds = write_int64_zonemap_dataset(dir.as_str(), 12).await;
     let version = ds.version_id();
@@ -740,4 +796,127 @@ async fn test_explicit_large_session_budget_keeps_ample_concurrency() {
     }
     assert_eq!(session.read_budget().unwrap().reserved_bytes(), 0);
     assert!(session.read_budget().unwrap().stats().peak_reserved_bytes > 0);
+}
+
+/// Regression test for head-of-line buffering of large range extrema behind a
+/// slow earlier segment: reducing extrema inside the admitted future must keep
+/// peak heap bounded instead of retaining O(concurrency) owned string pairs in
+/// `.buffered(concurrency)`, while still preserving manifest-ordered open-error
+/// precedence when an earlier slow segment fails after later segments finish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_column_value_range_slow_segment_bounds_buffered_extrema_and_error_order() {
+    let _alloc_guard = ALLOC_TEST_LOCK.lock().await;
+    let dir = TempStrDir::default();
+    let (built, lo, hi) =
+        write_utf8_zonemap_dataset(dir.as_str(), 64, 4, 768 * 1024, true, false).await;
+    let segments = built.load_indices_by_name("s_zonemap").await.unwrap();
+    let version = built.version_id();
+    drop(built);
+
+    let mut peaks = Vec::new();
+    for parallelism in [1usize, 64] {
+        let mut probe = OpenProbe::new(0, 0);
+        probe.slow_ms = 2_000;
+        *probe.slow_uuid.lock().unwrap() = Some(segments[0].uuid.to_string());
+        let probe = Arc::new(probe);
+        let session = Arc::new(
+            Session::new(0, 0, Default::default()).with_read_memory_limit(16 * 1024 * 1024),
+        );
+        let cold = DatasetBuilder::from_uri(dir.as_str())
+            .with_version(version)
+            .with_session(session.clone())
+            .with_store_params(ObjectStoreParams {
+                io_parallelism: Some(parallelism),
+                object_store_wrapper: Some(Arc::new(ProbeWrapper(Arc::clone(&probe)))),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap();
+        let baseline = ALLOC.reset_peak();
+        let result = cold.statistics().column_value_range("s").await.unwrap();
+        peaks.push(ALLOC.peak_delta_since(baseline));
+        assert_eq!(
+            result,
+            Some((
+                ScalarValue::Utf8(Some(lo.clone())),
+                ScalarValue::Utf8(Some(hi.clone())),
+            ))
+        );
+        if parallelism > 1 {
+            assert!(
+                probe.slow_saw_other_completed.load(Ordering::SeqCst) > 0,
+                "expected later segment reads to complete while segment 0 was delayed"
+            );
+        }
+        assert_eq!(session.read_budget().unwrap().reserved_bytes(), 0);
+    }
+    assert!(
+        peaks[1] <= peaks[0] * 3 + 4 * 1024 * 1024,
+        "head-of-line buffered extrema exceeded bound: serial={}, concurrent={}",
+        peaks[0],
+        peaks[1]
+    );
+
+    // Delete both segment 0 and segment 1 files while keeping segment 0 slower
+    // than segment 1 (and all later valid segments): segment 0's manifest-order
+    // NotFound error must still win even though later segments finish first.
+    let ds = DatasetBuilder::from_uri(dir.as_str())
+        .with_version(version)
+        .load()
+        .await
+        .unwrap();
+    let seg0_uuid = segments[0].uuid.to_string();
+    let seg1_uuid = segments[1].uuid.to_string();
+    let seg0_path = ds
+        .indices_dir()
+        .join(seg0_uuid.as_str())
+        .join(ZONEMAP_INDEX_FILENAME);
+    let seg1_path = ds
+        .indices_dir()
+        .join(seg1_uuid.as_str())
+        .join(ZONEMAP_INDEX_FILENAME);
+    let store = ds.object_store(None).await.unwrap();
+    store.delete(&seg0_path).await.unwrap();
+    store.delete(&seg1_path).await.unwrap();
+    drop(ds);
+
+    let mut err_probe = OpenProbe::new(0, 0);
+    err_probe.slow_ms = 500;
+    err_probe.slow_on_head = true;
+    *err_probe.slow_uuid.lock().unwrap() = Some(seg0_uuid.clone());
+    let err_probe = Arc::new(err_probe);
+    let err_session =
+        Arc::new(Session::new(0, 0, Default::default()).with_read_memory_limit(16 * 1024 * 1024));
+    let cold_err = DatasetBuilder::from_uri(dir.as_str())
+        .with_version(version)
+        .with_session(err_session.clone())
+        .with_store_params(ObjectStoreParams {
+            io_parallelism: Some(64),
+            object_store_wrapper: Some(Arc::new(ProbeWrapper(Arc::clone(&err_probe)))),
+            ..Default::default()
+        })
+        .load()
+        .await
+        .unwrap();
+    let err = cold_err
+        .statistics()
+        .column_value_range("s")
+        .await
+        .unwrap_err();
+    assert!(
+        err_probe.slow_saw_other_completed.load(Ordering::SeqCst) > 0,
+        "expected later segment opens to complete while missing segment 0 was delayed"
+    );
+    assert!(err.is_not_found(), "expected NotFound, got {err}");
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains(&seg0_uuid),
+        "expected manifest-first segment 0 UUID ({seg0_uuid}) in error, got {err}"
+    );
+    assert!(
+        !err_msg.contains(&seg1_uuid),
+        "unexpected later segment 1 UUID ({seg1_uuid}) in error: {err}"
+    );
+    assert_eq!(err_session.read_budget().unwrap().reserved_bytes(), 0);
 }
