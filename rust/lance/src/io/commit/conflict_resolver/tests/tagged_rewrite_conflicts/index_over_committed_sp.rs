@@ -559,6 +559,50 @@ async fn index_built_before_a_stable_partition_lands_translating(
     assert_eq!(assert_index_serves(&dataset, "i = 6").await, vec![6]);
 }
 
+/// A commit past the snapshot the segments are carried to is not part of the
+/// replay, so one whose transaction is unavailable does not fail it.
+#[tokio::test]
+#[serial_test::serial(frag_reuse_maintenance)]
+async fn staged_replay_does_not_read_versions_after_its_snapshot() {
+    let dataset = fixture("memory://").await;
+    let (_, segment) = stage(&dataset, "i", IndexType::BTree, vec![0, 1]).await;
+    let snapshot = make_tagged(dataset).await;
+
+    let mut manifest = snapshot.manifest.as_ref().clone();
+    manifest.version += 1;
+    manifest.transaction_file = None;
+    manifest.transaction_section = None;
+    let indices = crate::index::loading::load_all_indices(&snapshot)
+        .await
+        .unwrap();
+    snapshot
+        .table_state
+        .commit_handler
+        .commit(
+            &mut manifest,
+            Some(indices.as_ref().clone()),
+            &snapshot.table_state.base,
+            &snapshot.table_state.object_store,
+            lance_table::io::commit::write_manifest_file_to_path,
+            snapshot.manifest_location().naming_scheme,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        snapshot.latest_version_id().await.unwrap(),
+        snapshot.manifest.version + 1
+    );
+
+    let replayed =
+        crate::index::provenance::replay_staged_segments(&snapshot, vec![segment.clone()])
+            .await
+            .unwrap();
+    assert_eq!(replayed.len(), 1);
+    assert_eq!(replayed[0].uuid, segment.uuid);
+    assert_eq!(replayed[0].fragment_bitmap, segment.fragment_bitmap);
+}
+
 /// The segment covers fragment 0 but not fragment 1, and the rewrite
 /// consumed both: it lands with that provenance and claims nothing for the
 /// partition (the reader scans it), which a later optimize repairs.
