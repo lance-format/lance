@@ -5492,6 +5492,59 @@ mod tests {
         assert_eq!(actual, batch);
     }
 
+    /// Every visible value of the required child is equal, so 2.2 stores a constant
+    /// page. The slots of a null fixed-size list hold valid items, which the page
+    /// must not turn into nulls in the required child.
+    #[rstest]
+    #[case::int32(Arc::new(Int32Array::from(vec![0; 6])))]
+    #[case::boolean(Arc::new(arrow_array::BooleanArray::from(vec![false; 6])))]
+    #[case::utf8(Arc::new(StringArray::from(vec![""; 6])))]
+    #[tokio::test]
+    async fn test_constant_required_child_under_null_fixed_size_list(
+        #[case] values: ArrayRef,
+        #[values(ConcreteFileVersion::V2_2, ConcreteFileVersion::V2_3)]
+        version: ConcreteFileVersion,
+        #[values(false, true)] null_parent_struct: bool,
+        #[values(false, true)] all_null: bool,
+    ) {
+        let validity = Some(NullBuffer::from(vec![false, !all_null, false]));
+        let items = StructArray::new(
+            vec![ArrowField::new("x", values.data_type().clone(), false)].into(),
+            vec![values],
+            None,
+        );
+        let item_field = Arc::new(ArrowField::new("item", items.data_type().clone(), true));
+        let list_validity = validity.clone().filter(|_| !null_parent_struct);
+        let lists = FixedSizeListArray::new(item_field, 2, Arc::new(items), list_validity);
+        let column: ArrayRef = if null_parent_struct {
+            Arc::new(StructArray::new(
+                vec![ArrowField::new("f", lists.data_type().clone(), true)].into(),
+                vec![Arc::new(lists)],
+                validity,
+            ))
+        } else {
+            Arc::new(lists)
+        };
+        let expected = RecordBatch::try_from_iter_with_nullable([("a", column, true)]).unwrap();
+
+        let fs = FsFixture::default();
+        crate::testing::write_lance_file(
+            arrow_array::RecordBatchIterator::new(vec![Ok(expected.clone())], expected.schema()),
+            &fs,
+            version,
+            FileWriterOptions::default(),
+        )
+        .await;
+        let output = crate::testing::read_lance_file(
+            &fs,
+            Arc::<DecoderPlugins>::default(),
+            FilterExpression::no_filter(),
+        )
+        .await;
+        let actual = arrow_select::concat::concat_batches(&expected.schema(), &output).unwrap();
+        assert_eq!(actual, expected);
+    }
+
     fn pq_code_batches(
         arrow_schema: &Arc<Schema>,
         num_batches: u64,
