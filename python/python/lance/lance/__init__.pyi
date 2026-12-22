@@ -29,6 +29,7 @@ from typing import (
     Tuple,
     Union,
 )
+from uuid import UUID
 
 import pyarrow as pa
 from lance_namespace import LanceNamespace
@@ -36,7 +37,8 @@ from lance_namespace import LanceNamespace
 from .._arrow.bf16 import BFloat16Array
 from .._dataset.index import Index
 from .._dataset.merge_insert import MergeInsertAnalysis
-from .._dataset.refs import Branch, Tag, Version, VersionRef
+from .._dataset.refs import Branch, BranchDeletionBlockers, Tag, Version, VersionRef
+from .._dataset.scanner import ColumnOrdering
 from .._dataset.stats import DataStatistics
 from .._dataset.transaction import (
     AlterColumn,
@@ -75,6 +77,7 @@ from .indices import IndexNGramStatistics as IndexNGramStatistics
 from .indices import IndexScanStatistics as IndexScanStatistics
 from .indices import IndexSegment as IndexSegment
 from .indices import IndexTermStatistics as IndexTermStatistics
+from .indices import ScalarIndexEvaluation as ScalarIndexEvaluation
 from .optimize import (
     Compaction as Compaction,
 )
@@ -603,6 +606,15 @@ class _Dataset:
     def fts_global_statistics(
         self, query: PyFullTextQuery, *, index_name: Optional[str] = None
     ) -> bytes: ...
+    def evaluate_assigned_scalar_filter(
+        self,
+        filter: str,
+        *,
+        index_name: str,
+        expected_snapshot_identity: str,
+        scope_fragments: Bitmap | Sequence[int],
+        assigned_segments: Sequence[str | UUID],
+    ) -> ScalarIndexEvaluation: ...
     def index_statistics(self, index_name: str) -> str: ...
     def checked_indexed_bm25(
         self,
@@ -887,6 +899,8 @@ class _Dataset:
         metadata: Dict[str, str],
     ) -> None: ...
     # Branch operations
+    def get_branch(self, branch: str) -> Branch: ...
+    def branch_deletion_blockers(self, branch: str) -> BranchDeletionBlockers: ...
     def branches(self) -> Dict[str, Branch]: ...
     def branches_ordered(self, order: Optional[str]) -> List[Tuple[str, Branch]]: ...
     def create_branch(
@@ -1378,6 +1392,7 @@ class _LsmScanner:
     def latest(dataset: _Dataset) -> _LsmScanner: ...
     def project(self, columns: List[str]) -> Self: ...
     def filter(self, expr: str) -> Self: ...
+    def order_by(self, orderings: Optional[list[ColumnOrdering]]) -> Self: ...
     def full_text_search(self, query: PyFullTextQuery) -> Self: ...
     def limit(self, n: Optional[int] = None, offset: Optional[int] = None) -> Self: ...
     def with_row_address(self) -> Self: ...

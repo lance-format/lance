@@ -54,7 +54,7 @@ use crate::{Dataset, Error};
 const MATRIX: &str = "\
                           | ap dl df ur uc ov dr pj pa mg ma ci rw ow rs cf va vc v+ vn vr vm
 append                    | L  L  L  L  L  L  L  L  R  R  R  L  L  X  X  L  L  L  L  L  L  L
-delete                    | L  R  R  L  R  L  R  L  L  R  R  L  R  X  X  L  L  L  L  R  R  L
+delete                    | L  L  R  L  R  L  R  L  L  R  R  L  R  X  X  L  L  L  L  R  R  L
 delete_whole_fragment     | L  R  R  R  R  R  R  L  L  R  R  L  R  X  X  L  L  L  L  R  R  L
 update_rewrite_rows       | L  L  R  R  R  R  R  L  R  R  R  L  R  X  X  L  L  L  L  R  R  L
 update_rewrite_columns    | L  R  R  R  R  R  R  R  R  R  R  L  R  X  X  L  L  L  L  R  R  L

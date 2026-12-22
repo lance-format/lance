@@ -643,6 +643,46 @@ def _pydantic_table_with_schema(model, data, schema: pa.Schema) -> pa.Table:
     return pa.Table.from_pylist(rows, schema=source_schema).cast(schema)
 
 
+def _use_declared_names(model, schema: pa.Schema) -> bool:
+    """Recognize plain scalar models written back with their inferred schema."""
+    if not _PYDANTIC_V2 or not model.model_config.get("serialize_by_alias"):
+        return False
+    fields = model.model_fields
+    decorators = model.__pydantic_decorators__
+    # A custom serializer can change values as well as names. Nested models
+    # may have their own serialization policy.
+    if (
+        schema.names != list(fields)
+        or model.model_dump is not pydantic.BaseModel.model_dump
+        or model.model_config.get("extra") == "allow"
+        or any(
+            "__get_pydantic_core_schema__" in base.__dict__
+            for base in model.__mro__
+            if base is not pydantic.BaseModel
+        )
+        or decorators.model_serializers
+        or decorators.field_serializers
+        or decorators.computed_fields
+    ):
+        return False
+    for field in fields.values():
+        annotation = _unwrap_optional_annotation(field.annotation) or field.annotation
+        if field.metadata or annotation not in (int, float, bool, str, bytes):
+            return False
+    aliases = [
+        field.serialization_alias
+        for name, field in fields.items()
+        if field.serialization_alias not in (None, name)
+    ]
+    if not aliases or len(set(aliases)) != len(aliases) or fields.keys() & set(aliases):
+        return False
+    try:
+        return schema.equals(pydantic_to_schema(model))
+    except (TypeError, ValueError, NotImplementedError):
+        # An explicit schema may support types that cannot be inferred.
+        return False
+
+
 def pydantic_to_schema(model: Type[pydantic.BaseModel]) -> pa.Schema:
     """Convert a [Pydantic Model][pydantic.BaseModel] to a
        [PyArrow Schema][pyarrow.Schema].
