@@ -1624,29 +1624,31 @@ impl JsonIndexPlugin {
     async fn sort_stream_by_value(
         data: SendableRecordBatchStream,
     ) -> Result<SendableRecordBatchStream> {
-        let has_explicit_pool =
-            std::env::var("LANCE_MEM_POOL_SIZE").is_ok_and(|bytes| bytes.parse::<u64>().is_ok());
+        let explicit_pool = std::env::var("LANCE_MEM_POOL_SIZE")
+            .ok()
+            .and_then(|bytes| bytes.parse::<u64>().ok());
         let (plan, options) =
-            Self::sort_by_value_plan(data, cgroup_memory_limit_bytes(), has_explicit_pool)?;
+            Self::sort_by_value_plan(data, cgroup_memory_limit_bytes(), explicit_pool)?;
         execute_plan(plan, options)
     }
 
     /// Build the plan [`Self::sort_stream_by_value`] executes, given the process
-    /// memory limit and whether `LANCE_MEM_POOL_SIZE` sets the pool explicitly.
+    /// memory limit and the pool size `LANCE_MEM_POOL_SIZE` sets explicitly, if any.
     fn sort_by_value_plan(
         data: SendableRecordBatchStream,
         memory_limit: Option<u64>,
-        has_explicit_pool: bool,
+        explicit_pool: Option<u64>,
     ) -> Result<(Arc<dyn ExecutionPlan>, LanceExecutionOptions)> {
         let mut options = LanceExecutionOptions {
             use_spilling: true,
+            mem_pool_size: explicit_pool,
             ..Default::default()
         };
         let is_constrained = memory_limit
             .and_then(|l| lance_core::memory::constrained_cgroup_limit_bytes(Some(l)))
             .is_some();
         if let Some(limit) = memory_limit
-            && !has_explicit_pool
+            && explicit_pool.is_none()
             && options.use_spilling()
         {
             let pool_cap = if is_constrained {
@@ -1658,7 +1660,7 @@ impl JsonIndexPlugin {
         }
         let mut input: Arc<dyn datafusion_physical_plan::ExecutionPlan> =
             Arc::new(OneShotExec::new(data));
-        if options.use_spilling() && (is_constrained || has_explicit_pool) {
+        if options.use_spilling() && (is_constrained || explicit_pool.is_some()) {
             let effective_pool = options.mem_pool_size();
             let max_input_bytes =
                 usize::try_from((effective_pool / 6).clamp(1, 16 << 20)).unwrap_or(16 << 20);
@@ -4851,7 +4853,7 @@ mod tests {
         let input: SendableRecordBatchStream =
             Box::pin(RecordBatchStreamAdapter::new(schema, stream::iter(batches)));
         let (plan, options) =
-            JsonIndexPlugin::sort_by_value_plan(input, Some(256 * 1024 * 1024), false).unwrap();
+            JsonIndexPlugin::sort_by_value_plan(input, Some(256 * 1024 * 1024), None).unwrap();
         let ctx = new_task_context(&options).unwrap();
         let counts = Arc::new(std::sync::Mutex::new(None));
         let report = Arc::clone(&counts);
