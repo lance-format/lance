@@ -1539,6 +1539,28 @@ impl Dataset {
             .await
     }
 
+    pub(crate) async fn open_vector_index_from_metadata_with_purpose_and_schedulers(
+        &self,
+        column: &str,
+        index_meta: &IndexMetadata,
+        metrics: &dyn MetricsCollector,
+        purpose: frag_reuse::OpenPurpose,
+        shared_schedulers: Option<&VectorOpenSchedulers>,
+    ) -> Result<Arc<dyn VectorIndex>> {
+        self.open_vector_index_from_metadata_with_plan_inner(
+            column,
+            index_meta,
+            None,
+            purpose,
+            metrics,
+            false,
+            shared_schedulers,
+            false,
+            None,
+        )
+        .await
+    }
+
     /// Query-path open that reuses a live reconstructed `Arc<dyn VectorIndex>`
     /// handle cached on this [`Dataset`] snapshot, avoiding per-query
     /// `ScanScheduler` spawning and file reopening on warm searches.
