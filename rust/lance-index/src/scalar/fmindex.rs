@@ -31,6 +31,7 @@ use std::sync::{Arc, LazyLock, OnceLock};
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion_execution::SendableRecordBatchStream;
+use futures::stream::FuturesOrdered;
 use futures::{StreamExt, TryStreamExt};
 use lance_core::cache::{
     CacheCodec, CacheCodecImpl, CacheEntryReader, CacheEntryWriter, CacheKey, CacheKeySchema,
@@ -3310,23 +3311,17 @@ impl FMIndexScalarIndex {
             .metadata
             .get("row_ids")
             .ok_or_else(|| Error::invalid_input("FMIndex partition is missing row_ids"))?;
-        let bytes = hex_decode(encoded)?;
-        let (addresses, remainder) = bytes.as_chunks::<8>();
-        if !remainder.is_empty() {
-            return Err(Error::invalid_input(
-                "FMIndex partition contains a truncated row address",
-            ));
-        }
-        Ok(addresses
+        let bytes = decode_hex_u64_box(
+            encoded,
+            "FMIndex partition contains a truncated row address",
+        )?;
+        Ok(bytes
             .iter()
-            .map(|bytes| {
-                let address = u64::from_le_bytes(*bytes);
-                match &self.fri {
-                    Some(fri) if address != RowAddress::TOMBSTONE_ROW => fri
-                        .remap_row_id(address)
-                        .unwrap_or(RowAddress::TOMBSTONE_ROW),
-                    _ => address,
-                }
+            .map(|&address| match &self.fri {
+                Some(fri) if address != RowAddress::TOMBSTONE_ROW => fri
+                    .remap_row_id(address)
+                    .unwrap_or(RowAddress::TOMBSTONE_ROW),
+                _ => address,
             })
             .collect())
     }
@@ -3408,47 +3403,148 @@ impl FMIndexScalarIndex {
             .stage_start(stage, Some(total), "partitions")
             .await?;
         let mut completed = 0;
-        for (index, filter) in indices.iter().zip(filters) {
-            for partition in index.partitions.iter() {
-                let reader = index.store.open_index_file(&partition.path).await?;
-                let row_addrs = index.row_addresses(reader.as_ref())?;
-                let row_addrs = if let Some(filter) = filter {
-                    let addresses = arrow_array::UInt64Array::from(row_addrs);
-                    let keep = filter.filter_row_ids(&addresses);
-                    addresses
-                        .values()
-                        .iter()
-                        .zip(keep.values().iter())
-                        .map(|(&addr, keep)| {
-                            if keep {
-                                addr
-                            } else {
-                                RowAddress::TOMBSTONE_ROW
-                            }
-                        })
-                        .collect()
-                } else {
-                    row_addrs
-                };
-                if row_addrs
-                    .iter()
-                    .any(|&address| address != RowAddress::TOMBSTONE_ROW)
-                {
-                    let dest_path = fmindex_partition_path(files.len() as u64);
-                    files.push(
-                        index
-                            .write_partition_addresses(
-                                &partition.path,
-                                &dest_path,
-                                reader,
-                                &row_addrs,
-                                dest,
-                            )
-                            .await?,
-                    );
+        let min_io_parallelism = indices
+            .iter()
+            .map(|index| index.io_parallelism)
+            .min()
+            .unwrap_or(1)
+            .min(dest.io_parallelism())
+            .max(1);
+        let concurrency = (min_io_parallelism / 2).max(1).min((total as usize).max(1));
+        let read_conc = concurrency;
+        let write_conc = concurrency;
+        let mut next_part_id = files.len() as u64;
+        let mut idx_pos = 0usize;
+        let mut part_pos = 0usize;
+        let mut readers = FuturesOrdered::new();
+        let mut writers = FuturesOrdered::new();
+
+        loop {
+            if writers.len() >= write_conc || (readers.is_empty() && !writers.is_empty()) {
+                if let Some(write_res) = writers.next().await {
+                    if let Some(file) = write_res? {
+                        files.push(file);
+                    }
+                    completed += 1;
+                    progress.stage_progress(stage, completed).await?;
                 }
-                completed += 1;
-                progress.stage_progress(stage, completed).await?;
+                continue;
+            }
+
+            while readers.len() < read_conc {
+                let next_item = loop {
+                    if idx_pos >= indices.len() {
+                        break None;
+                    }
+                    let index = indices[idx_pos];
+                    if part_pos < index.partitions.len() {
+                        let partition = &index.partitions[part_pos];
+                        let filter = filters[idx_pos].as_ref();
+                        part_pos += 1;
+                        break Some((index, filter, partition));
+                    }
+                    idx_pos += 1;
+                    part_pos = 0;
+                };
+                let Some((index, filter, partition)) = next_item else {
+                    break;
+                };
+                readers.push_back(async move {
+                    let permit = index
+                        .budget
+                        .acquire(FMWorkingSetBudget::metadata_and_doc_map_bytes(
+                            partition.size_bytes,
+                            0,
+                        ))
+                        .await?;
+                    let reader = index.store.open_index_file(&partition.path).await?;
+                    let row_addrs = index.row_addresses(reader.as_ref())?;
+                    let row_addrs = if let Some(filter) = filter {
+                        let addresses = arrow_array::UInt64Array::from(row_addrs);
+                        let keep = filter.filter_row_ids(&addresses);
+                        addresses
+                            .values()
+                            .iter()
+                            .zip(keep.values().iter())
+                            .map(|(&addr, keep)| {
+                                if keep {
+                                    addr
+                                } else {
+                                    RowAddress::TOMBSTONE_ROW
+                                }
+                            })
+                            .collect()
+                    } else {
+                        row_addrs
+                    };
+                    Ok::<_, Error>((permit, index, partition.path.as_str(), reader, row_addrs))
+                });
+            }
+
+            if readers.is_empty() && writers.is_empty() {
+                break;
+            }
+
+            let reader_res = if writers.is_empty() {
+                readers.next().await
+            } else {
+                tokio::select! {
+                    Some(write_res) = writers.next() => {
+                        if let Some(file) = write_res? {
+                            files.push(file);
+                        }
+                        completed += 1;
+                        progress.stage_progress(stage, completed).await?;
+                        continue;
+                    }
+                    res = readers.next() => res,
+                }
+            };
+
+            if let Some(res) = reader_res {
+                match res {
+                    Ok((permit, index, source_path, reader, row_addrs)) => {
+                        let write_job = if row_addrs
+                            .iter()
+                            .any(|&address| address != RowAddress::TOMBSTONE_ROW)
+                        {
+                            let dest_path = fmindex_partition_path(next_part_id);
+                            next_part_id += 1;
+                            Some((permit, index, source_path, dest_path, reader, row_addrs))
+                        } else {
+                            drop(reader);
+                            drop(permit);
+                            None
+                        };
+                        writers.push_back(async move {
+                            let Some((_permit, index, source_path, dest_path, reader, row_addrs)) =
+                                write_job
+                            else {
+                                return Ok::<Option<IndexFile>, Error>(None);
+                            };
+                            index
+                                .write_partition_addresses(
+                                    source_path,
+                                    &dest_path,
+                                    reader,
+                                    &row_addrs,
+                                    dest,
+                                )
+                                .await
+                                .map(Some)
+                        });
+                    }
+                    Err(read_err) => {
+                        while let Some(write_res) = writers.next().await {
+                            if let Some(file) = write_res? {
+                                files.push(file);
+                            }
+                            completed += 1;
+                            progress.stage_progress(stage, completed).await?;
+                        }
+                        return Err(read_err);
+                    }
+                }
             }
         }
         if files.is_empty() {
@@ -3462,50 +3558,68 @@ impl FMIndexScalarIndex {
         })
     }
 
+    async fn remap_partition(
+        &self,
+        partition: &FMIndexPartitionMeta,
+        translator: RowAddrTranslatorRef<'_>,
+        dest: &dyn IndexStore,
+    ) -> Result<Option<IndexFile>> {
+        let _permit = self
+            .budget
+            .acquire(FMWorkingSetBudget::metadata_and_doc_map_bytes(
+                partition.size_bytes,
+                0,
+            ))
+            .await?;
+        let tombstone = RowAddress::TOMBSTONE_ROW;
+        let reader = self.store.open_index_file(&partition.path).await?;
+        let stored = self.row_addresses(reader.as_ref())?;
+        let mapping = translator
+            .resolve(
+                stored
+                    .iter()
+                    .copied()
+                    .filter(|&address| address != tombstone),
+            )
+            .await?;
+        let addresses = stored
+            .iter()
+            .map(|&address| {
+                if address == tombstone {
+                    tombstone
+                } else {
+                    mapping
+                        .get(address)
+                        .unwrap_or(Some(address))
+                        .unwrap_or(tombstone)
+                }
+            })
+            .collect::<Vec<_>>();
+        if addresses.iter().all(|&address| address == tombstone) {
+            return Ok(None);
+        }
+        self.write_partition_addresses(&partition.path, &partition.path, reader, &addresses, dest)
+            .await
+            .map(Some)
+    }
+
     async fn remap_with(
         &self,
         translator: RowAddrTranslatorRef<'_>,
         dest: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
-        let tombstone = RowAddress::TOMBSTONE_ROW;
+        let io_parallelism = self.io_parallelism.min(dest.io_parallelism()).max(1);
+        let concurrency = (io_parallelism / 2)
+            .max(1)
+            .min(self.partitions.len().max(1));
         let mut files = Vec::with_capacity(self.partitions.len());
-        for partition in self.partitions.iter() {
-            let reader = self.store.open_index_file(&partition.path).await?;
-            let stored = self.row_addresses(reader.as_ref())?;
-            let mapping = translator
-                .resolve(
-                    stored
-                        .iter()
-                        .copied()
-                        .filter(|&address| address != tombstone),
-                )
-                .await?;
-            let addresses = stored
-                .iter()
-                .map(|&address| {
-                    if address == tombstone {
-                        tombstone
-                    } else {
-                        mapping
-                            .get(address)
-                            .unwrap_or(Some(address))
-                            .unwrap_or(tombstone)
-                    }
-                })
-                .collect::<Vec<_>>();
-            if addresses.iter().all(|&address| address == tombstone) {
-                continue;
+        let mut stream = futures::stream::iter(0..self.partitions.len())
+            .map(|i| self.remap_partition(&self.partitions[i], translator, dest))
+            .buffered(concurrency);
+        while let Some(res) = stream.next().await {
+            if let Some(file) = res? {
+                files.push(file);
             }
-            files.push(
-                self.write_partition_addresses(
-                    &partition.path,
-                    &partition.path,
-                    reader,
-                    &addresses,
-                    dest,
-                )
-                .await?,
-            );
         }
         if files.is_empty() {
             files.push(write_empty_fmindex_partition(dest).await?);
@@ -3515,6 +3629,27 @@ impl FMIndexScalarIndex {
             index_version: FMINDEX_INDEX_VERSION,
             files,
         })
+    }
+
+    async fn load_partition_frags(
+        &self,
+        partition: &FMIndexPartitionMeta,
+    ) -> Result<RoaringBitmap> {
+        let _permit = self
+            .budget
+            .acquire(FMWorkingSetBudget::metadata_and_doc_map_bytes(
+                partition.size_bytes,
+                0,
+            ))
+            .await?;
+        let reader = self.store.open_index_file(&partition.path).await?;
+        let mut part_frags = RoaringBitmap::new();
+        for address in self.row_addresses(reader.as_ref())? {
+            if address != RowAddress::TOMBSTONE_ROW {
+                part_frags.insert(RowAddress::from(address).fragment_id());
+            }
+        }
+        Ok(part_frags)
     }
 
     fn partition_parallelism(&self) -> usize {
@@ -4045,14 +4180,13 @@ impl Index for FMIndexScalarIndex {
         IndexType::Fm
     }
     async fn calculate_included_frags(&self) -> Result<RoaringBitmap> {
+        let concurrency = self.partition_parallelism();
         let mut frags = RoaringBitmap::new();
-        for partition in self.partitions.iter() {
-            let reader = self.store.open_index_file(&partition.path).await?;
-            for address in self.row_addresses(reader.as_ref())? {
-                if address != RowAddress::TOMBSTONE_ROW {
-                    frags.insert(RowAddress::from(address).fragment_id());
-                }
-            }
+        let mut stream = futures::stream::iter(0..self.partitions.len())
+            .map(|i| self.load_partition_frags(&self.partitions[i]))
+            .buffered(concurrency);
+        while let Some(part_frags) = stream.next().await {
+            frags |= part_frags?;
         }
         Ok(frags)
     }
@@ -7764,5 +7898,649 @@ mod tests {
             max_conc_85 >= 64,
             "typical 85-block hot partitions must sustain >= 64x concurrency, got {max_conc_85}"
         );
+    }
+
+    #[derive(Debug, Default)]
+    struct InFlightTracker {
+        current: std::sync::atomic::AtomicUsize,
+        peak: std::sync::atomic::AtomicUsize,
+    }
+
+    impl InFlightTracker {
+        fn enter(&self) -> InFlightGuard<'_> {
+            let now = self
+                .current
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            self.peak
+                .fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+            InFlightGuard { tracker: self }
+        }
+
+        fn reset(&self) {
+            self.current.store(0, std::sync::atomic::Ordering::SeqCst);
+            self.peak.store(0, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn peak(&self) -> usize {
+            self.peak.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    struct InFlightGuard<'a> {
+        tracker: &'a InFlightTracker,
+    }
+
+    impl Drop for InFlightGuard<'_> {
+        fn drop(&mut self) {
+            self.tracker
+                .current
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct InstrumentedMaintenanceStore {
+        inner: Arc<dyn IndexStore>,
+        io_parallelism: usize,
+        tracker: Arc<InFlightTracker>,
+        open_delay: std::time::Duration,
+        write_delay: std::time::Duration,
+        fail_open: Arc<HashMap<String, (std::time::Duration, String)>>,
+        fail_write: Arc<HashMap<String, (std::time::Duration, String)>>,
+    }
+
+    impl InstrumentedMaintenanceStore {
+        fn new(
+            inner: Arc<dyn IndexStore>,
+            io_parallelism: usize,
+            tracker: Arc<InFlightTracker>,
+        ) -> Self {
+            Self {
+                inner,
+                io_parallelism,
+                tracker,
+                open_delay: std::time::Duration::ZERO,
+                write_delay: std::time::Duration::ZERO,
+                fail_open: Arc::new(HashMap::new()),
+                fail_write: Arc::new(HashMap::new()),
+            }
+        }
+    }
+
+    impl DeepSizeOf for InstrumentedMaintenanceStore {
+        fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+            0
+        }
+    }
+
+    #[lance_derive::async_trait]
+    impl IndexStore for InstrumentedMaintenanceStore {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn clone_arc(&self) -> Arc<dyn IndexStore> {
+            Arc::new(self.clone())
+        }
+
+        fn io_parallelism(&self) -> usize {
+            self.io_parallelism
+        }
+
+        fn with_io_priority(&self, io_priority: u64) -> Arc<dyn IndexStore> {
+            Arc::new(Self {
+                inner: self.inner.with_io_priority(io_priority),
+                ..self.clone()
+            })
+        }
+
+        fn with_io_buffer_size(&self, bytes: u64) -> Arc<dyn IndexStore> {
+            Arc::new(Self {
+                inner: self.inner.with_io_buffer_size(bytes),
+                ..self.clone()
+            })
+        }
+
+        async fn new_index_file(
+            &self,
+            name: &str,
+            schema: Arc<arrow_schema::Schema>,
+        ) -> Result<Box<dyn crate::scalar::IndexWriter>> {
+            let _guard = self.tracker.enter();
+            if let Some((delay, msg)) = self.fail_write.get(name) {
+                if !delay.is_zero() {
+                    tokio::time::sleep(*delay).await;
+                }
+                return Err(Error::execution(msg.clone()));
+            }
+            if !self.write_delay.is_zero() {
+                tokio::time::sleep(self.write_delay).await;
+            }
+            self.inner.new_index_file(name, schema).await
+        }
+
+        async fn open_index_file(&self, name: &str) -> Result<Arc<dyn crate::scalar::IndexReader>> {
+            let _guard = self.tracker.enter();
+            if let Some((delay, msg)) = self.fail_open.get(name) {
+                if !delay.is_zero() {
+                    tokio::time::sleep(*delay).await;
+                }
+                return Err(Error::execution(msg.clone()));
+            }
+            if !self.open_delay.is_zero() {
+                tokio::time::sleep(self.open_delay).await;
+            }
+            self.inner.open_index_file(name).await
+        }
+
+        async fn copy_index_file(
+            &self,
+            name: &str,
+            dest_store: &dyn IndexStore,
+        ) -> Result<IndexFile> {
+            let _guard = self.tracker.enter();
+            if !self.open_delay.is_zero() {
+                tokio::time::sleep(self.open_delay).await;
+            }
+            self.inner.copy_index_file(name, dest_store).await
+        }
+
+        async fn copy_index_file_to(
+            &self,
+            name: &str,
+            dest_name: &str,
+            dest_store: &dyn IndexStore,
+        ) -> Result<IndexFile> {
+            let _guard = self.tracker.enter();
+            let dest_wrapped = dest_store.as_any().downcast_ref::<Self>();
+            let delay = dest_wrapped
+                .map(|d| d.write_delay)
+                .unwrap_or(self.write_delay)
+                .max(self.open_delay);
+            if let Some((fail_delay, msg)) = dest_wrapped
+                .and_then(|d| d.fail_write.get(dest_name))
+                .or_else(|| self.fail_write.get(dest_name))
+            {
+                if !fail_delay.is_zero() {
+                    tokio::time::sleep(*fail_delay).await;
+                }
+                return Err(Error::execution(msg.clone()));
+            }
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let target: &dyn IndexStore =
+                dest_wrapped.map(|d| d.inner.as_ref()).unwrap_or(dest_store);
+            self.inner.copy_index_file_to(name, dest_name, target).await
+        }
+
+        async fn rename_index_file(&self, name: &str, new_name: &str) -> Result<IndexFile> {
+            self.inner.rename_index_file(name, new_name).await
+        }
+
+        async fn delete_index_file(&self, name: &str) -> Result<()> {
+            self.inner.delete_index_file(name).await
+        }
+
+        async fn list_files_with_sizes(&self) -> Result<Vec<IndexFile>> {
+            self.inner.list_files_with_sizes().await
+        }
+    }
+
+    fn offset_row_remap(num_parts: usize, offset: u64) -> RowAddrRemap {
+        let map = (0..num_parts)
+            .flat_map(|part_id| {
+                let frag = (part_id as u32) + 1;
+                [0u32, 1].into_iter().map(move |row| {
+                    let addr = u64::from(RowAddress::new_from_parts(frag, row));
+                    (addr, Some(addr + offset))
+                })
+            })
+            .collect();
+        RowAddrRemap::direct(map)
+    }
+
+    #[tokio::test]
+    async fn test_fmindex_maintenance_concurrency_and_equivalence() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let make_store = |name: &str| {
+            Arc::new(LanceIndexStore::new(
+                Arc::new(ObjectStore::local()),
+                Path::from_filesystem_path(tempdir.path())
+                    .unwrap()
+                    .join(name),
+                Arc::new(LanceCache::no_cache()),
+            ))
+        };
+
+        // 4 partitions with distinct fragment IDs and searchable tokens.
+        let src_raw = make_store("src");
+        let num_parts = 4usize;
+        for part_id in 0..num_parts {
+            let frag = (part_id as u32) + 1;
+            let addr0 = u64::from(RowAddress::new_from_parts(frag, 0));
+            let addr1 = u64::from(RowAddress::new_from_parts(frag, 1));
+            let doc0 = format!("part{part_id}_alpha common");
+            let doc1 = format!("part{part_id}_beta common");
+            let fm = FMIndex::build(&[(addr0, doc0.as_bytes()), (addr1, doc1.as_bytes())]).unwrap();
+            write_fmindex(
+                &fm,
+                src_raw.as_ref(),
+                &fmindex_partition_path(part_id as u64),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+
+        let delay = std::time::Duration::from_millis(12);
+
+        // 1. calculate_included_frags: concurrency=1 vs concurrency=4
+        let t_seq = Arc::new(InFlightTracker::default());
+        let mut s_seq = InstrumentedMaintenanceStore::new(src_raw.clone(), 1, t_seq.clone());
+        s_seq.open_delay = delay;
+        let idx_seq = FMIndexScalarIndex::load(Arc::new(s_seq), None, &LanceCache::no_cache())
+            .await
+            .unwrap();
+        let frags_seq = idx_seq.calculate_included_frags().await.unwrap();
+        assert_eq!(t_seq.peak(), 1);
+
+        let t_par = Arc::new(InFlightTracker::default());
+        let mut s_par = InstrumentedMaintenanceStore::new(src_raw.clone(), 4, t_par.clone());
+        s_par.open_delay = delay;
+        let idx_par = FMIndexScalarIndex::load(Arc::new(s_par), None, &LanceCache::no_cache())
+            .await
+            .unwrap();
+        let frags_par = idx_par.calculate_included_frags().await.unwrap();
+        assert!(
+            t_par.peak() > 1 && t_par.peak() <= 4,
+            "expected calculate_included_frags peak in 2..=4, got {}",
+            t_par.peak()
+        );
+        assert_eq!(frags_seq, frags_par);
+        assert_eq!(frags_par.len(), num_parts as u64);
+
+        // 2. remap_with: concurrency=1 vs concurrency=4 (remap shifts every address by 100)
+        let remap_seq_raw = make_store("remap_seq");
+        let remap_par_raw = make_store("remap_par");
+        let remap = offset_row_remap(num_parts, 100);
+        t_seq.reset();
+        let mut dest_seq =
+            InstrumentedMaintenanceStore::new(remap_seq_raw.clone(), 1, t_seq.clone());
+        dest_seq.write_delay = delay;
+        let created_remap_seq = idx_seq
+            .remap_with(RowAddrTranslatorRef::Sync(&remap), &dest_seq)
+            .await
+            .unwrap();
+        assert_eq!(t_seq.peak(), 1);
+
+        t_par.reset();
+        let mut dest_par =
+            InstrumentedMaintenanceStore::new(remap_par_raw.clone(), 4, t_par.clone());
+        dest_par.write_delay = delay;
+        let created_remap_par = idx_par
+            .remap_with(RowAddrTranslatorRef::Sync(&remap), &dest_par)
+            .await
+            .unwrap();
+        assert!(
+            t_par.peak() > 1 && t_par.peak() <= 2,
+            "expected remap_with peak in 2..=2, got {}",
+            t_par.peak()
+        );
+        assert_eq!(
+            created_remap_seq
+                .files
+                .iter()
+                .map(|f| (&f.path, f.size_bytes))
+                .collect::<Vec<_>>(),
+            created_remap_par
+                .files
+                .iter()
+                .map(|f| (&f.path, f.size_bytes))
+                .collect::<Vec<_>>(),
+        );
+        let remapped_idx = FMIndexScalarIndex::load(remap_par_raw, None, &LanceCache::no_cache())
+            .await
+            .unwrap();
+        let SearchResult::Exact(rows) = remapped_idx
+            .search(
+                &TextQuery::StringContains("common".into()),
+                &crate::metrics::NoOpMetricsCollector,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected exact result");
+        };
+        assert_eq!(rows.len(), Some((num_parts * 2) as u64));
+
+        // 3. merge_segments: filter out partition 1 completely, verify contiguous renaming
+        //    and bounded concurrency.
+        let keep_ids: Vec<u64> = [0, 2, 3]
+            .into_iter()
+            .flat_map(|part_id| {
+                let frag = (part_id as u32) + 1;
+                [
+                    u64::from(RowAddress::new_from_parts(frag, 0)),
+                    u64::from(RowAddress::new_from_parts(frag, 1)),
+                ]
+            })
+            .collect();
+        let merge_seq_raw = make_store("merge_seq");
+        let merge_par_raw = make_store("merge_par");
+        let filter_seq = Some(OldIndexDataFilter::RowIds(
+            keep_ids.iter().copied().collect(),
+        ));
+        let filter_par = Some(OldIndexDataFilter::RowIds(
+            keep_ids.iter().copied().collect(),
+        ));
+
+        t_seq.reset();
+        let mut mdest_seq =
+            InstrumentedMaintenanceStore::new(merge_seq_raw.clone(), 1, t_seq.clone());
+        mdest_seq.write_delay = delay;
+        let created_merge_seq = FMIndexScalarIndex::merge_segments(
+            &[&idx_seq],
+            None,
+            &mdest_seq,
+            &[filter_seq],
+            &NoopIndexBuildProgress,
+        )
+        .await
+        .unwrap();
+        assert_eq!(t_seq.peak(), 1);
+
+        t_par.reset();
+        let mut mdest_par =
+            InstrumentedMaintenanceStore::new(merge_par_raw.clone(), 4, t_par.clone());
+        mdest_par.write_delay = delay;
+        let created_merge_par = FMIndexScalarIndex::merge_segments(
+            &[&idx_par],
+            None,
+            &mdest_par,
+            &[filter_par],
+            &NoopIndexBuildProgress,
+        )
+        .await
+        .unwrap();
+        assert!(
+            t_par.peak() > 1 && t_par.peak() <= 4,
+            "expected merge_segments peak in 2..=4, got {}",
+            t_par.peak()
+        );
+        let expected_paths = vec!["part_0_fm.lance", "part_1_fm.lance", "part_2_fm.lance"];
+        assert_eq!(
+            created_merge_seq
+                .files
+                .iter()
+                .map(|f| f.path.as_str())
+                .collect::<Vec<_>>(),
+            expected_paths
+        );
+        assert_eq!(
+            created_merge_par
+                .files
+                .iter()
+                .map(|f| f.path.as_str())
+                .collect::<Vec<_>>(),
+            expected_paths
+        );
+        assert_eq!(
+            created_merge_seq
+                .files
+                .iter()
+                .map(|f| f.size_bytes)
+                .collect::<Vec<_>>(),
+            created_merge_par
+                .files
+                .iter()
+                .map(|f| f.size_bytes)
+                .collect::<Vec<_>>()
+        );
+        let merged_idx = FMIndexScalarIndex::load(merge_par_raw, None, &LanceCache::no_cache())
+            .await
+            .unwrap();
+        for (pat, expected_len) in [("common", 6), ("part1_alpha", 0), ("part3_beta", 1)] {
+            let SearchResult::Exact(rows) = merged_idx
+                .search(
+                    &TextQuery::StringContains(pat.into()),
+                    &crate::metrics::NoOpMetricsCollector,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected exact result");
+            };
+            assert_eq!(rows.len(), Some(expected_len), "pattern={pat}");
+        }
+
+        // 4. Destination io_parallelism=1 caps remap_with concurrency even when source has 4.
+        t_par.reset();
+        let remap_capped_raw = make_store("remap_capped");
+        let mut dest_capped = InstrumentedMaintenanceStore::new(remap_capped_raw, 1, t_par.clone());
+        dest_capped.write_delay = delay;
+        idx_par
+            .remap_with(RowAddrTranslatorRef::Sync(&remap), &dest_capped)
+            .await
+            .unwrap();
+        assert_eq!(t_par.peak(), 1);
+
+        // 5. Mixed io_parallelism caps merge concurrency at min(indices.io_parallelism, dest).
+        let t_mixed = Arc::new(InFlightTracker::default());
+        let mut s_low = InstrumentedMaintenanceStore::new(src_raw.clone(), 1, t_mixed.clone());
+        s_low.open_delay = delay;
+        let idx_low = FMIndexScalarIndex::load(Arc::new(s_low), None, &LanceCache::no_cache())
+            .await
+            .unwrap();
+        let mut s_high = InstrumentedMaintenanceStore::new(src_raw.clone(), 8, t_mixed.clone());
+        s_high.open_delay = delay;
+        let idx_high = FMIndexScalarIndex::load(Arc::new(s_high), None, &LanceCache::no_cache())
+            .await
+            .unwrap();
+        let mdest_mixed_raw = make_store("merge_mixed");
+        let mut mdest_mixed =
+            InstrumentedMaintenanceStore::new(mdest_mixed_raw, 8, t_mixed.clone());
+        mdest_mixed.write_delay = delay;
+        FMIndexScalarIndex::merge_segments(
+            &[&idx_low, &idx_high],
+            None,
+            &mdest_mixed,
+            &[None, None],
+            &NoopIndexBuildProgress,
+        )
+        .await
+        .unwrap();
+        assert_eq!(t_mixed.peak(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_fmindex_maintenance_error_precedence() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let make_store = |name: &str| {
+            Arc::new(LanceIndexStore::new(
+                Arc::new(ObjectStore::local()),
+                Path::from_filesystem_path(tempdir.path())
+                    .unwrap()
+                    .join(name),
+                Arc::new(LanceCache::no_cache()),
+            ))
+        };
+        let src_raw = make_store("src");
+        for part_id in 0..4usize {
+            let addr = u64::from(RowAddress::new_from_parts((part_id as u32) + 1, 0));
+            let fm = FMIndex::build(&[(addr, b"needle")]).unwrap();
+            write_fmindex(
+                &fm,
+                src_raw.as_ref(),
+                &fmindex_partition_path(part_id as u64),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+
+        // Later partition (part 2) fails immediately; earlier partition (part 1) fails slower.
+        let mut fail_open = HashMap::new();
+        fail_open.insert(
+            "part_1_fm.lance".to_string(),
+            (
+                std::time::Duration::from_millis(40),
+                "err_part_1".to_string(),
+            ),
+        );
+        fail_open.insert(
+            "part_2_fm.lance".to_string(),
+            (std::time::Duration::ZERO, "err_part_2".to_string()),
+        );
+        let tracker = Arc::new(InFlightTracker::default());
+        let mut src = InstrumentedMaintenanceStore::new(src_raw.clone(), 6, tracker.clone());
+        src.fail_open = Arc::new(fail_open);
+        let idx = FMIndexScalarIndex::load(Arc::new(src), None, &LanceCache::no_cache())
+            .await
+            .unwrap();
+
+        let err = idx.calculate_included_frags().await.unwrap_err();
+        assert!(err.to_string().contains("err_part_1"), "got: {err}");
+
+        let dest_raw = make_store("dest");
+        let remap = offset_row_remap(4, 10);
+        let Err(err) = idx
+            .remap_with(RowAddrTranslatorRef::Sync(&remap), dest_raw.as_ref())
+            .await
+        else {
+            panic!("expected remap error");
+        };
+        assert!(err.to_string().contains("err_part_1"), "got: {err}");
+
+        // For merge_segments: Stage 2 write on earlier partition (part 0) fails slower than
+        // Stage 1 read on later partition (part 1). Earlier write error must win.
+        let mut fail_open_merge = HashMap::new();
+        fail_open_merge.insert(
+            "part_1_fm.lance".to_string(),
+            (std::time::Duration::ZERO, "read_err_part_1".to_string()),
+        );
+        let mut fail_write_merge = HashMap::new();
+        fail_write_merge.insert(
+            "part_0_fm.lance".to_string(),
+            (
+                std::time::Duration::from_millis(40),
+                "write_err_part_0".to_string(),
+            ),
+        );
+        let mut src_merge = InstrumentedMaintenanceStore::new(src_raw, 4, tracker.clone());
+        src_merge.fail_open = Arc::new(fail_open_merge);
+        let idx_merge =
+            FMIndexScalarIndex::load(Arc::new(src_merge), None, &LanceCache::no_cache())
+                .await
+                .unwrap();
+        let mut dest_merge = InstrumentedMaintenanceStore::new(dest_raw, 4, tracker);
+        dest_merge.fail_write = Arc::new(fail_write_merge);
+        let Err(err) = FMIndexScalarIndex::merge_segments(
+            &[&idx_merge],
+            None,
+            &dest_merge,
+            &[Some(OldIndexDataFilter::RowIds(
+                [u64::from(RowAddress::new_from_parts(1, 0))]
+                    .into_iter()
+                    .collect(),
+            ))],
+            &NoopIndexBuildProgress,
+        )
+        .await
+        else {
+            panic!("expected merge error");
+        };
+        assert!(
+            err.to_string().contains("write_err_part_0"),
+            "expected earlier write error, got: {err}"
+        );
+
+        // Filtered-out partition 1 with failing stage_progress must not preempt
+        // partition 0's delayed write error.
+        #[derive(Debug)]
+        struct FailProgress;
+        #[async_trait]
+        impl IndexBuildProgress for FailProgress {
+            async fn stage_start(
+                &self,
+                _stage: &str,
+                _total: Option<u64>,
+                _unit: &str,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn stage_progress(&self, _stage: &str, _completed: u64) -> Result<()> {
+                Err(Error::execution("progress_err_part_1".to_string()))
+            }
+            async fn stage_complete(&self, _stage: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+        let mut src_clean = InstrumentedMaintenanceStore::new(
+            make_store("src_clean"),
+            4,
+            Arc::new(InFlightTracker::default()),
+        );
+        for part_id in 0..2usize {
+            let addr = u64::from(RowAddress::new_from_parts((part_id as u32) + 1, 0));
+            let fm = FMIndex::build(&[(addr, b"needle")]).unwrap();
+            write_fmindex(
+                &fm,
+                src_clean.inner.as_ref(),
+                &fmindex_partition_path(part_id as u64),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        src_clean.io_parallelism = 4;
+        let idx_clean =
+            FMIndexScalarIndex::load(Arc::new(src_clean), None, &LanceCache::no_cache())
+                .await
+                .unwrap();
+        let Err(err) = FMIndexScalarIndex::merge_segments(
+            &[&idx_clean],
+            None,
+            &dest_merge,
+            &[Some(OldIndexDataFilter::RowIds(
+                [u64::from(RowAddress::new_from_parts(1, 0))]
+                    .into_iter()
+                    .collect(),
+            ))],
+            &FailProgress,
+        )
+        .await
+        else {
+            panic!("expected merge error");
+        };
+        assert!(
+            err.to_string().contains("write_err_part_0"),
+            "expected earlier write error over progress error, got: {err}"
+        );
+
+        // Non-ASCII UTF-8 hex in row_ids must return Err instead of panicking.
+        let mut bad_meta = HashMap::new();
+        bad_meta.insert("row_ids".to_string(), "a\u{00e9}0".to_string());
+        let bad_schema = Arc::new(arrow_schema::Schema::empty().with_metadata(bad_meta));
+        let bad_reader = crate::scalar::lance_format::LanceIndexStore::new(
+            Arc::new(ObjectStore::local()),
+            Path::from_filesystem_path(tempdir.path())
+                .unwrap()
+                .join("bad_utf8"),
+            Arc::new(LanceCache::no_cache()),
+        );
+        let mut writer = bad_reader
+            .new_index_file(&fmindex_partition_path(0), bad_schema.clone())
+            .await
+            .unwrap();
+        writer
+            .finish_with_metadata(bad_schema.metadata().clone())
+            .await
+            .unwrap();
+        let bad_idx = FMIndexScalarIndex::load(Arc::new(bad_reader), None, &LanceCache::no_cache())
+            .await
+            .unwrap();
+        assert!(bad_idx.calculate_included_frags().await.is_err());
     }
 }
