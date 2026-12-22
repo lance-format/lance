@@ -2668,7 +2668,7 @@ async fn committed_sources_own_their_manifest_bitmap_in_every_plan() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        ownership(&plans[&committed.uuid]).map(|ownership| ownership.stored),
+        ownership(&plans[&committed.uuid]).map(|ownership| ownership.stored().clone()),
         Some(stored.clone()),
         "a committed source owns its manifest bitmap, not the caller's"
     );
@@ -2691,7 +2691,7 @@ async fn committed_sources_own_their_manifest_bitmap_in_every_plan() {
         .await
         .unwrap();
     assert_eq!(
-        ownership(&snapshot.segments[&committed.uuid]).map(|ownership| ownership.stored),
+        ownership(&snapshot.segments[&committed.uuid]).map(|ownership| ownership.stored().clone()),
         Some(stored)
     );
 }

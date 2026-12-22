@@ -295,10 +295,9 @@ impl DeepSizeOf for FriQueryPlan {
                 } => {
                     coverage.serialized_size()
                         + excluded_fragments.serialized_size()
-                        + ownership.as_ref().map_or(0, |ownership| {
-                            ownership.stored.serialized_size()
-                                + ownership.descendants.serialized_size()
-                        })
+                        + ownership
+                            .as_ref()
+                            .map_or(0, |ownership| ownership.serialized_size())
                         + fingerprint.len()
                 }
                 _ => 0,

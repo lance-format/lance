@@ -79,12 +79,28 @@ pub struct TranslationPlan {
 /// Descendant membership admits a row stored at a descendant fragment without
 /// proving it originated from this segment's own source; it exists to keep
 /// segments written by merges of earlier versions readable.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SegmentOwnership {
     /// The segment's stored bitmap in the manifest.
-    pub stored: RoaringBitmap,
+    stored: RoaringBitmap,
     /// Every fragment reachable from `stored` through retained transitions.
-    pub descendants: RoaringBitmap,
+    descendants: RoaringBitmap,
+}
+
+impl SegmentOwnership {
+    /// The segment's stored bitmap in the manifest.
+    pub fn stored(&self) -> &RoaringBitmap {
+        &self.stored
+    }
+
+    /// Every fragment a row of the segment may be stored at.
+    pub fn admitted(&self) -> RoaringBitmap {
+        &self.stored | &self.descendants
+    }
+
+    pub fn serialized_size(&self) -> usize {
+        self.stored.serialized_size() + self.descendants.serialized_size()
+    }
 }
 
 impl FragReuseLedger {

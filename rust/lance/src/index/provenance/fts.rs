@@ -382,11 +382,7 @@ async fn unverified_plain_fts_coverage(
             // format-marker reads, which may fail and be retried between calls.
             Some(tagged) => {
                 let ownership = tagged.ledger().segment_ownership(claimed);
-                rewrite_candidates(
-                    dataset,
-                    index,
-                    &(&ownership.stored | &ownership.descendants),
-                )
+                rewrite_candidates(dataset, index, &ownership.admitted())
             }
             None => rewrite_candidates(dataset, index, claimed),
         };
