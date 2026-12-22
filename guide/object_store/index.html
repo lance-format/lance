@@ -615,7 +615,8 @@ fall back to streaming through Lance.</p>
 base may live in a different bucket, account, or storage provider. A storage option
 key of the form <code>base_&lt;id&gt;.&lt;key&gt;</code> applies <code>&lt;key&gt;</code> only to the base path with that
 manifest id. Every base inherits the unscoped options; base-scoped entries add to or
-override them for that base only.</p>
+override them for that base only, whichever accepted spelling of the S3, Azure or GCS
+option each side uses.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">lance</span>
 </span><span id="__span-9-2"><a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a><span class="n">ds</span> <span class="o">=</span> <span class="n">lance</span><span class="o">.</span><span class="n">dataset</span><span class="p">(</span>
 </span><span id="__span-9-3"><a id="__codelineno-9-3" name="__codelineno-9-3" href="#__codelineno-9-3"></a>    <span class="s2">"az://account-a/path"</span><span class="p">,</span>
