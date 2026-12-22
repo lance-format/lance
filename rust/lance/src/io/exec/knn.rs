@@ -1983,13 +1983,14 @@ impl LateSearchBudget {
     }
 }
 
-/// Those of `identifiers` whose vector in `column` is not null, in their
-/// original order.
+/// Those of `identifiers` whose vector in `column` an index with `metric` can
+/// hold, in their original order.
 ///
-/// A vector index has no entry for a row without a vector, so probing never
+/// A vector index has no entry for a row it could not index, so probing never
 /// reaches one. The fewer-than-k shortcut returns the prefilter rows that
 /// probing has not reached without scoring them, so it must drop these first:
-/// no vector search matches a row that has no vector.
+/// no vector search matches a row the index left out. See
+/// [`indexable_vectors`] for which rows those are.
 ///
 /// `identifiers` are whatever the segment stores, and `address_domain` says
 /// which that is. They are read and joined in that same domain and returned
@@ -2003,6 +2004,7 @@ async fn retain_rows_with_vectors(
     column: &str,
     identifiers: Vec<u64>,
     address_domain: bool,
+    metric: DistanceType,
 ) -> Result<Vec<u64>> {
     if identifiers.is_empty() {
         return Ok(identifiers);
@@ -2032,17 +2034,73 @@ async fn retain_rows_with_vectors(
             ))
         })?
         .as_primitive::<UInt64Type>();
+    let indexable = indexable_vectors(&vectors, metric)?;
     let with_vectors = returned
         .values()
         .iter()
         .enumerate()
-        .filter(|(row, _)| vectors.is_valid(*row))
+        .filter(|(row, _)| indexable[*row])
         .map(|(_, identifier)| *identifier)
         .collect::<HashSet<_>>();
     Ok(identifiers
         .into_iter()
         .filter(|identifier| with_vectors.contains(identifier))
         .collect())
+}
+
+/// For each row of `vectors`, whether an index with `metric` holds an entry
+/// for it.
+///
+/// Index builds drop a row whose vector is null, has a null element or, for
+/// float vectors, a non-finite element (`KeepFiniteVectors`). A cosine index
+/// normalizes first, so a zero vector, whose normalized form is `NaN`, is
+/// dropped as well. Other column types keep the plain null check.
+fn indexable_vectors(vectors: &ArrayRef, metric: DistanceType) -> Result<Vec<bool>> {
+    let Some(fsl) = vectors.as_fixed_size_list_opt() else {
+        return Ok((0..vectors.len())
+            .map(|row| vectors.is_valid(row))
+            .collect());
+    };
+    let is_float = matches!(
+        fsl.value_type(),
+        DataType::Float16 | DataType::Float32 | DataType::Float64
+    );
+    // Normalizing drops element nulls, so those are read from `fsl` itself.
+    let normalized = if is_float && metric == DistanceType::Cosine && fsl.value_length() > 0 {
+        Some(lance_linalg::kernels::normalize_fsl(fsl)?)
+    } else {
+        None
+    };
+    let finite = normalized.as_ref().unwrap_or(fsl);
+    Ok((0..fsl.len())
+        .map(|row| {
+            fsl.is_valid(row)
+                && fsl.value(row).null_count() == 0
+                && (!is_float || is_all_finite(finite.value(row).as_ref()))
+        })
+        .collect())
+}
+
+/// Whether every element of a float vector is finite.
+fn is_all_finite(values: &dyn Array) -> bool {
+    match values.data_type() {
+        DataType::Float16 => values
+            .as_primitive::<arrow::datatypes::Float16Type>()
+            .values()
+            .iter()
+            .all(|v| v.is_finite()),
+        DataType::Float32 => values
+            .as_primitive::<Float32Type>()
+            .values()
+            .iter()
+            .all(|v| v.is_finite()),
+        DataType::Float64 => values
+            .as_primitive::<arrow::datatypes::Float64Type>()
+            .values()
+            .iter()
+            .all(|v| v.is_finite()),
+        _ => true,
+    }
 }
 
 /// Whether an index segment can still produce rows. A segment whose fragments all
@@ -3345,6 +3403,7 @@ impl ANNIvfSubIndexExec {
                                 column,
                                 not_found_addrs,
                                 address_domain,
+                                index.metric_type(),
                             )
                             .await
                             {

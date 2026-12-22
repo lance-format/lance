@@ -1189,8 +1189,9 @@ async fn test_direct_take_declines_unbounded_le_k_mask_and_early_exits_scattered
     // Regression tests for:
     // (1) Tier 1 unbounded `M <= k` exclusion: with k=2 and 2 matching rows (1 NaN + 1 finite),
     //     unbounded query MUST decline O6A (`direct_take_rows == 0`) so standard IVF's
-    //     `LateSearchBudget` unseen-row shortcut preserves 2-row cardinality; adding a distance
-    //     bound disables the shortcut and enables O6A (`direct_take_rows == 2`, 1 finite row).
+    //     `LateSearchBudget` unseen-row shortcut runs, and it leaves out the NaN row the index
+    //     never held; adding a distance bound disables the shortcut and enables O6A
+    //     (`direct_take_rows == 2`, 1 finite row). Both return the same row.
     // (2) Early O(1) scattered rejection: `estimate_take_io` returns `None` as soon as
     //     `distinct_fragments > MAX_DIRECT_TAKE_FRAGMENTS` (5 fragments) and `Some` at 4.
     let dir = TempStrDir::default();
@@ -1295,13 +1296,12 @@ async fn test_direct_take_declines_unbounded_le_k_mask_and_early_exits_scattered
     );
     assert_eq!(
         result.num_rows(),
-        2,
-        "standard IVF unseen-row shortcut must preserve 2-row cardinality (1 finite + 1 +inf)"
+        1,
+        "standard IVF unseen-row shortcut must leave out the NaN row the index never held"
     );
-    assert_eq!(result["id"].as_ref(), &Int32Array::from(vec![4, 2]));
+    assert_eq!(result["id"].as_ref(), &Int32Array::from(vec![4]));
     let distances = result[DIST_COL].as_primitive::<Float32Type>();
     assert!(distances.value(0).is_finite());
-    assert_eq!(distances.value(1), f32::INFINITY);
 
     // Adding an upper distance bound disables the unseen-row shortcut -> O6A fires on cold IVF_RQ!
     let cold_ds2 = Arc::new(
