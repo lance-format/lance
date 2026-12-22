@@ -854,6 +854,7 @@ pub(super) async fn write_partition_stream<S: IvfSubIndex + 'static, Q: Quantiza
         progress: options.progress.clone(),
         shuffle_loss: Some(shuffle_loss),
         write_pipeline_depth: options.merge_write_pipeline_depth,
+        non_colocated_writer_cache_bytes: None,
     };
     let layout = merge_layout::<S, Q>(
         quantizer,
