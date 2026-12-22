@@ -106,8 +106,10 @@ impl SegmentOwnership {
 impl FragReuseLedger {
     /// Whether `segment`'s stored addresses are current. A segment is caught
     /// up with a transition its bitmap does not name, or with one whose
-    /// destinations it names and was built after: a lifted legacy transition
-    /// carries its own version, and a tagged one is bounded by the entry's.
+    /// destinations it names and was built after the history entry. A lifted
+    /// legacy transition's own stamp is not trusted: released writers stamped
+    /// a deferred compaction with the version it read, which can predate an
+    /// index that still holds the sources' addresses.
     ///
     /// A transition the bitmap names is checked even when only its
     /// destinations are named: metadata written by earlier versions can
@@ -122,18 +124,14 @@ impl FragReuseLedger {
         let Some(bitmap) = segment.fragment_bitmap else {
             return false;
         };
-        let built_after = |index: usize| {
-            let version = self.transitions()[index]
-                .legacy_dataset_version()
-                .unwrap_or(context.entry_version);
-            segment.dataset_version > version
-        };
+        let built_after_entry = segment.dataset_version > context.entry_version;
         // A fragment a retained transition retired cannot have been read by a
         // build after it, whatever the stamp says, so the bitmap is not one
         // the build wrote. One deleted outright leaves no transition and only
         // drops out of coverage.
         bitmap.iter().all(|fragment| {
-            self.consumer(fragment).is_none() && self.producer(fragment).is_none_or(built_after)
+            self.consumer(fragment).is_none()
+                && (self.producer(fragment).is_none() || built_after_entry)
         })
     }
 
@@ -788,14 +786,18 @@ mod tests {
         );
     }
 
+    /// Released writers could stamp a legacy record before an index that still
+    /// holds its sources' addresses, so a lifted transition is bounded by the
+    /// entry version, never its own stamp.
     #[rstest]
-    #[case::after_the_legacy_version(4, true)]
-    #[case::at_the_legacy_version(3, false)]
-    fn lifted_transitions_use_their_own_version(
+    #[case::after_the_legacy_version_only(4, false)]
+    #[case::at_the_entry_version(ENTRY_VERSION, false)]
+    #[case::after_the_entry_version(ENTRY_VERSION + 1, true)]
+    fn lifted_transitions_are_bounded_by_the_entry_version(
         #[case] dataset_version: u64,
         #[case] expected: bool,
     ) {
-        // Only the lifted {0, 1} -> {2, 3} is retained.
+        // Only the lifted {0, 1} -> {2, 3}, stamped 3, is retained.
         let content = InlineContent {
             legacy_versions: vec![pb::Version {
                 dataset_version: 3,
