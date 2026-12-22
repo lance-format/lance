@@ -316,7 +316,21 @@ def _pydantic_type_to_arrow_type(tp: Any, field: Any) -> pa.DataType:
         # Constrained types such as PositiveInt are Annotated[int, ...]. Pydantic
         # strips that wrapper from a top-level annotation but keeps it on a type
         # nested inside Optional or List.
-        return _pydantic_type_to_arrow_type(get_args(tp)[0], field)
+        base, *metadata = get_args(tp)
+        # A serializer can change the type of the dumped value, so the base type
+        # no longer describes the data that is written.
+        serializers = tuple(
+            getattr(pydantic, name)
+            for name in ("PlainSerializer", "WrapSerializer")
+            if hasattr(pydantic, name)
+        )
+        if any(isinstance(m, serializers) for m in metadata):
+            raise TypeError(
+                f"Converting Pydantic type to Arrow Type: {tp} has a custom "
+                "serializer, so its Arrow type cannot be inferred. Pass an "
+                "explicit schema when writing."
+            )
+        return _pydantic_type_to_arrow_type(base, field)
 
     if inspect.isclass(tp):
         if _safe_issubclass(tp, pydantic.BaseModel):

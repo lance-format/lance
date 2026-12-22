@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
 from enum import Enum
-from typing import List, Optional
+from typing import Annotated, List, Optional
 
 import pyarrow as pa
 import pytest
@@ -193,6 +193,26 @@ def test_constrained_type_in_optional_and_list():
             pa.field("many_maybe", pa.list_(pa.field("item", pa.int64(), True)), False),
         ]
     )
+
+    row = Constrained(plain=1, maybe=2, many=[3], many_maybe=[4, None]).model_dump()
+    assert pa.Table.from_pylist([row], schema=schema).to_pylist() == [row]
+
+
+def test_nested_type_with_serializer_is_rejected():
+    PlainSerializer = pytest.importorskip("pydantic").PlainSerializer
+    Cents = Annotated[int, PlainSerializer(lambda v: v / 100, return_type=float)]
+
+    class MaybePrice(BaseModel):
+        amount: Optional[Cents] = None
+
+    class Prices(BaseModel):
+        amounts: List[Cents]
+
+    # 175 is dumped as 1.75; an inferred int64 column would store it as 1.
+    assert MaybePrice(amount=175).model_dump() == {"amount": 1.75}
+    for model in (MaybePrice, Prices):
+        with pytest.raises(TypeError, match="custom serializer"):
+            pydantic_to_schema(model)
 
 
 def test_v1_style_field_nullable_vector_overrides_allow_none():
