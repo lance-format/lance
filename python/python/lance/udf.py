@@ -125,13 +125,18 @@ def _cast_may_drop_fields(source: pa.DataType, target: pa.DataType) -> bool:
     return True
 
 
+# PyArrow 14 and 15 lack the list-view predicates.
+_PA_IS_LIST_VIEW = getattr(pa.types, "is_list_view", None)
+_PA_IS_LARGE_LIST_VIEW = getattr(pa.types, "is_large_list_view", None)
+
+
 def _is_list_like(data_type: pa.DataType) -> bool:
     return (
         pa.types.is_list(data_type)
         or pa.types.is_large_list(data_type)
         or pa.types.is_fixed_size_list(data_type)
-        or pa.types.is_list_view(data_type)
-        or pa.types.is_large_list_view(data_type)
+        or (_PA_IS_LIST_VIEW is not None and _PA_IS_LIST_VIEW(data_type))
+        or (_PA_IS_LARGE_LIST_VIEW is not None and _PA_IS_LARGE_LIST_VIEW(data_type))
     )
 
 

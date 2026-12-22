@@ -534,6 +534,12 @@ def test_add_columns_udf_pandas_rejects_other_field_in_extension(tmp_path, in_li
     assert lance.dataset(tmp_path).schema.names == ["a"]
 
 
+# PyArrow 14 to 16 lack pa.opaque.
+requires_opaque = pytest.mark.skipif(
+    not hasattr(pa, "opaque"), reason="pa.opaque needs PyArrow 17 or later"
+)
+
+
 class _WrappedPointExtension(pa.ExtensionType):
     # An extension whose storage is another extension type.
     def __init__(self):
@@ -567,8 +573,10 @@ def _wrapped_point_values():
 @pytest.mark.parametrize(
     "make_values",
     [
-        pytest.param(_opaque_point_values, id="opaque"),
-        pytest.param(_wrapped_point_values, id="extension_storage"),
+        pytest.param(_opaque_point_values, id="opaque", marks=requires_opaque),
+        pytest.param(
+            _wrapped_point_values, id="extension_storage", marks=requires_opaque
+        ),
     ],
 )
 def test_add_columns_udf_pandas_rejects_other_field_in_nested_extension(
@@ -591,6 +599,7 @@ def test_add_columns_udf_pandas_rejects_other_field_in_nested_extension(
     assert lance.dataset(tmp_path).schema.names == ["a"]
 
 
+@requires_opaque
 def test_add_columns_udf_pandas_rejects_other_field_for_opaque_target(tmp_path):
     dataset = lance.write_dataset(pa.table({"a": [0, 1]}), tmp_path)
     declared = pa.opaque(pa.struct([("x", pa.int64())]), "point", "test")
