@@ -199,9 +199,9 @@ fn probe_header(prefix: &[u8], loss_tail: &[u8], len: usize, buffer_start: u64) 
     }
 
     let mut tensor = pb::Tensor::default();
-    // In proto3, `data_type == 0` (`Bfloat16`) is omitted on the wire, so tag 1
-    // may be absent before tag 2 (`shape`). Support canonical `[1, 2, 3]`,
-    // omitted-default `[2, 3]`, and reordered `[2, 1, 3]` headers.
+    // Canonical proto3 field order is `[1, 2, 3]` (`data_type`, `shape`, `data`),
+    // or `[2, 3]` when default `data_type == 0` (`Bfloat16`) is omitted on the wire.
+    // Any other field order or trailing fields after `data` fall back to the full decoder.
     let (first_tag, first_wire) = decode_key(&mut input).ok()?;
     match first_tag {
         1 => {
@@ -220,25 +220,24 @@ fn probe_header(prefix: &[u8], loss_tail: &[u8], len: usize, buffer_start: u64) 
             tensor
                 .merge_field(2, first_wire, &mut input, DecodeContext::default())
                 .ok()?;
-            let mut peek = input;
-            if let Ok((1, wire)) = decode_key(&mut peek) {
-                input = peek;
-                tensor
-                    .merge_field(1, wire, &mut input, DecodeContext::default())
-                    .ok()?;
-            }
         }
         _ => return None,
     }
-    let dtype = match pb::tensor::DataType::try_from(tensor.data_type) {
-        Ok(dt) if dt != pb::tensor::DataType::Bfloat16 => dt,
-        _ => return Some(Probe::UnsupportedDataType(tensor.data_type)),
-    };
     if decode_key(&mut input).ok()? != (3, WireType::LengthDelimited) {
         return None;
     }
     let data_len = usize::try_from(decode_varint(&mut input).ok()?).ok()?;
     let data_offset = prefix.len() - input.len();
+    if data_offset.checked_add(data_len)? != tensor_end {
+        return None;
+    }
+    // Validate partition-array wire syntax before rejecting unsupported dtypes so
+    // corrupt IVF prefixes still route through the full protobuf decoder.
+    let arrays_proto = pb::Ivf::decode(arrays).ok()?;
+    let dtype = match pb::tensor::DataType::try_from(tensor.data_type) {
+        Ok(dt) if dt != pb::tensor::DataType::Bfloat16 => dt,
+        _ => return Some(Probe::UnsupportedDataType(tensor.data_type)),
+    };
     let &[partitions, dimension] = tensor.shape.as_slice() else {
         return None;
     };
@@ -251,11 +250,11 @@ fn probe_header(prefix: &[u8], loss_tail: &[u8], len: usize, buffer_start: u64) 
     let expected = partitions
         .checked_mul(dimension)?
         .checked_mul(centroid_value_type.byte_width())?;
-    if expected != data_len || data_offset.checked_add(data_len)? != tensor_end {
+    if expected != data_len {
         return None;
     }
     // Decode and validate the partition arrays exactly as the model reader does.
-    IvfModel::try_from(pb::Ivf::decode(arrays).ok()?).ok()?;
+    IvfModel::try_from(arrays_proto).ok()?;
     let data_start = buffer_start.checked_add(data_offset as u64)?;
     let data_end = data_start.checked_add(data_len as u64)?;
     Some(Probe::Header(IvfHeaderProbe {
@@ -719,6 +718,62 @@ mod tests {
                     .contains("Unsupported IVF centroid data type"),
                 "unexpected error for {label}: {err}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn ivf_header_probe_routes_noncanonical_tensor_field_orders_to_fallback() {
+        let store = Arc::new(ObjectStore::memory());
+        let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
+
+        // Valid 1x1 FLOAT32 IVF protobufs with noncanonical Tensor field orders:
+        // - `[shape, data, data_type]` (tag 1 trailing after tag 3)
+        // - `[shape, data_type, data]` (tag 2 before tag 1)
+        const SHAPE_DATA_DTYPE: &[u8] =
+            b"\x12\x01\x00\x1a\x01\x01\x22\x0c\x12\x02\x01\x01\x1a\x04\x00\x00\x80\x3f\x08\x02";
+        const SHAPE_DTYPE_DATA: &[u8] =
+            b"\x12\x01\x00\x1a\x01\x01\x22\x0c\x12\x02\x01\x01\x08\x02\x1a\x04\x00\x00\x80\x3f";
+
+        for (label, bytes) in [
+            ("shape_data_dtype", SHAPE_DATA_DTYPE),
+            ("shape_dtype_data", SHAPE_DTYPE_DATA),
+        ] {
+            let path = Path::from(format!("noncanonical_{label}"));
+            store.put(&path, bytes).await.unwrap();
+            let file = scheduler
+                .open_file(&path, &CachedFileSize::new(bytes.len() as u64))
+                .await
+                .unwrap();
+            let buf = BufferDescriptor {
+                position: 0,
+                size: bytes.len() as u64,
+            };
+
+            // Header-only probe and Tier-1 probe must route to fallback (Ok(None)),
+            // never misclassifying omitted leading tag 1 as Bfloat16.
+            assert_eq!(
+                probe_ivf_header_shape(&file, &buf).await.unwrap(),
+                None,
+                "probe_ivf_header_shape should fall back for {label}"
+            );
+            assert!(
+                read_ivf_header_probe(&file, &buf, 8 * 1024 * 1024)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "read_ivf_header_probe (small) should fall back for {label}"
+            );
+            assert!(
+                read_ivf_header_probe(&file, &buf, 8)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "read_ivf_header_probe (over max_fallback_bytes) should fall back for {label}"
+            );
+
+            // Full decoder fallback must decode the 1x1 FLOAT32 centroid cleanly.
+            let (shape, _) = shape_from_bytes(bytes).await;
+            assert_eq!(shape.unwrap(), (1, 1), "read_shape mismatch for {label}");
         }
     }
 }
