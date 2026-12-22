@@ -1757,7 +1757,11 @@ impl Scanner {
                 .filter_map(|s| s.metadata.fragment_bitmap.as_ref())
                 .fold(RoaringBitmap::new(), |acc, bm| acc | bm);
             let prefilter_src = base_scanner
-                .prefilter_source(&filter_plan.expr_filter_plan, all_indexed_frags)
+                .prefilter_source(
+                    &filter_plan.expr_filter_plan,
+                    all_indexed_frags,
+                    MaskDomain::RowId,
+                )
                 .await?;
             // Every accepted segment is in the row-id domain.
             let shared_filter_mask: Option<Arc<RowAddrMask>> = match source_mask_in_domain(

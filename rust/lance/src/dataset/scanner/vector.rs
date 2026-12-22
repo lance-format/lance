@@ -44,7 +44,7 @@ use lance_index::scalar::inverted::DOC_INDEX_COL;
 use lance_index::vector::warp::DEFAULT_WARP_NPROBE;
 use lance_index::vector::{DIST_COL, Query};
 use lance_linalg::distance::MetricType;
-use lance_select::RowAddrMask;
+use lance_select::{MaskDomain, RowAddrMask};
 use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 
@@ -57,6 +57,7 @@ use crate::index::vector::utils::{
     default_distance_type_for, get_vector_dim, get_vector_type, infer_vector_dim,
     validate_distance_type_for,
 };
+use crate::index::vector::vector_segments_are_address_domain;
 use crate::index::visibility::IndexVisibility;
 use crate::io::exec::knn::warp::{WarpExec, WarpParams, warp_supports_segments};
 use crate::io::exec::knn::{
@@ -1791,7 +1792,14 @@ impl Scanner {
                 return Ok(PreFilterSource::None);
             }
         }
-        self.prefilter_source(filter_plan, self.get_indexed_frags(indices))
+        // The search consults the prefilter against the identifiers its
+        // segments store.
+        let domain = if vector_segments_are_address_domain(indices.iter())? {
+            MaskDomain::RowAddress
+        } else {
+            MaskDomain::RowId
+        };
+        self.prefilter_source(filter_plan, self.get_indexed_frags(indices), domain)
             .await
     }
 
@@ -1992,11 +2000,18 @@ impl Scanner {
     /// Create prefilter source from filter plan
     ///
     /// A prefilter is an input to a vector or fts search.  It tells us which rows are eligible
-    /// for the search.  A prefilter is calculated by doing a filtered read of the row id column.
+    /// for the search.  A prefilter is calculated by doing a filtered read of a row identity
+    /// column.
+    ///
+    /// `domain` is the domain the consuming index identifies its rows in. A source that has
+    /// to scan projects the matching identity column, so the mask reaches the index without
+    /// a translation. Where `_rowid` and `_rowaddr` hold the same values (no stable row ids,
+    /// or legacy storage) the scan projects `_rowid` and its mask is tagged `RowId`.
     pub(super) async fn prefilter_source(
         &self,
         filter_plan: &ExprFilterPlan,
         required_frags: RoaringBitmap,
+        domain: MaskDomain,
     ) -> Result<PreFilterSource> {
         if filter_plan.is_empty() {
             let has_full_fragment_coverage = self.fragments.as_ref().is_none_or(|fragments| {
@@ -2037,6 +2052,17 @@ impl Scanner {
             .data_storage_format
             .lance_file_format()
             == lance_file::version::ConcreteFileVersion::V1;
+        // The legacy storage scan keeps identifying its rows by `_rowid`. So
+        // does a dataset without stable row ids: there the two columns hold the
+        // same values, so `_rowaddr` saves nothing, and `_rowid` is the column
+        // executors that predate address-domain prefilters can load.
+        let scan_row_addrs = !is_legacy && self.dataset.manifest.uses_stable_row_ids();
+        let identity_projection = match domain {
+            MaskDomain::RowAddress if scan_row_addrs => {
+                self.dataset.empty_projection().with_row_addr()
+            }
+            _ => self.dataset.empty_projection().with_row_id(),
+        };
         // Keep the legacy storage planner's existing direct-mask eligibility.
         if is_legacy && filter_plan.is_exact_index_search() && self.fragments.is_none() {
             let index_query = filter_plan.index_query.as_ref().expect_ok()?;
@@ -2095,7 +2121,7 @@ impl Scanner {
                     let PlannedFilteredScan { plan, .. } = self
                         .filtered_read(
                             &refine,
-                            self.dataset.empty_projection().with_row_id(),
+                            identity_projection.clone(),
                             false,
                             Some(Arc::new(missing_frags)),
                             None,
@@ -2150,7 +2176,7 @@ impl Scanner {
             }
         }
 
-        // If one of our criteria is not met, we need to do a filtered read of just the row id column
+        // If one of our criteria is not met, we need to do a filtered read of just the identity column
         log::trace!(
             "prefilter is a filtered read of {} fragments",
             fragments.len()
@@ -2158,7 +2184,7 @@ impl Scanner {
         let PlannedFilteredScan { plan, .. } = self
             .filtered_read(
                 filter_plan,
-                self.dataset.empty_projection().with_row_id(),
+                identity_projection,
                 false,
                 Some(fragments),
                 None,
@@ -2240,7 +2266,11 @@ mod tests {
             ExprFilterPlan::default()
         };
         let source = scanner
-            .prefilter_source(&filter, fragments.iter().map(|f| f.id as u32).collect())
+            .prefilter_source(
+                &filter,
+                fragments.iter().map(|f| f.id as u32).collect(),
+                MaskDomain::RowId,
+            )
             .await
             .unwrap();
         assert_eq!(matches!(source, PreFilterSource::None), no_prefilter);

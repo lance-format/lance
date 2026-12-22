@@ -1858,7 +1858,7 @@ mod tests {
     use lance_io::object_store::ObjectStoreParams;
     use lance_io::utils::tracking_store::IOTracker;
     use lance_select::result::IndexExprResultWireFormat;
-    use lance_select::{RowAddrMask, RowAddrTreeMap};
+    use lance_select::{MaskDomain, RowAddrMask, RowAddrTreeMap};
     use rstest::rstest;
 
     use crate::dataset::Dataset;
@@ -2966,6 +2966,7 @@ mod tests {
                     .iter()
                     .map(|fragment| fragment.id as u32)
                     .collect(),
+                MaskDomain::RowAddress,
             )
             .await
             .unwrap();
@@ -3017,15 +3018,21 @@ mod tests {
                 .collect(),
         );
         oracle.filter(predicate).unwrap();
-        oracle.use_scalar_index(false).with_row_id();
+        oracle
+            .use_scalar_index(false)
+            .with_row_id()
+            .with_row_address();
         oracle.project::<&str>(&[]).unwrap();
-        let expected = oracle.try_into_batch().await.unwrap();
-        let expected: BTreeSet<_> = expected[ROW_ID]
-            .as_primitive::<UInt64Type>()
-            .values()
-            .iter()
-            .copied()
-            .collect();
+        let oracle = oracle.try_into_batch().await.unwrap();
+        let expected_in = |identity: &str| -> BTreeSet<_> {
+            oracle[identity]
+                .as_primitive::<UInt64Type>()
+                .values()
+                .iter()
+                .copied()
+                .collect()
+        };
+        let expected = expected_in(ROW_ID);
         if plan.schema() == *IndexExprResultWireFormat::ThreeVariant.schema() {
             assert_eq!(batches.len(), 1);
             let (result, coverage) =
@@ -3051,17 +3058,21 @@ mod tests {
                 ))
             );
         } else {
+            // A scanned source identifies rows the way its consumer asked,
+            // except without stable row ids, where it keeps `_rowid`.
+            let identity = if stable_row_ids { ROW_ADDR } else { ROW_ID };
+            assert!(plan.schema().column_with_name(identity).is_some());
             let actual: BTreeSet<_> = batches
                 .iter()
                 .flat_map(|batch| {
-                    batch[ROW_ID]
+                    batch[identity]
                         .as_primitive::<UInt64Type>()
                         .values()
                         .iter()
                         .copied()
                 })
                 .collect();
-            assert_eq!(actual, expected);
+            assert_eq!(actual, expected_in(identity));
         }
     }
 
