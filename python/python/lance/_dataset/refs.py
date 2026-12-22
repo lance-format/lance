@@ -30,6 +30,13 @@ class Branch(TypedDict):
     metadata: Dict[str, str]
 
 
+class BranchDeletionBlockers(TypedDict):
+    """References and the versions they pin on the branch under inspection."""
+
+    branches: list[tuple[str, int]]
+    tags: list[tuple[str, int]]
+
+
 class Version(TypedDict):
     version: int
     timestamp: int | datetime
@@ -326,6 +333,35 @@ class Branches:
         List all dataset branches ordered by parent version.
         """
         return self._ds.branches_ordered(order)
+
+    def deletion_blockers(self, branch: str) -> BranchDeletionBlockers:
+        """List descendants and tags that prevent deleting a named branch.
+
+        Both lists contain pairs of a name and a version of ``branch``, including
+        indirect descendants. The two metadata listings can observe different
+        instants. An empty result does not guarantee that deletion will succeed.
+
+        Raises
+        ------
+        ValueError
+            If the branch is missing, invalid, or the default branch.
+        OSError
+            If reference metadata cannot be read or records for the same
+            branch name disagree on its ancestry.
+
+        Examples
+        --------
+        >>> import tempfile
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> with tempfile.TemporaryDirectory() as uri:
+        ...     ds = lance.write_dataset(pa.table({"id": [1]}), uri)
+        ...     dev = ds.create_branch("dev")
+        ...     ds.tags.create("release", ("dev", 1))
+        ...     ds.branches.deletion_blockers("dev")
+        {'branches': [], 'tags': [('release', 1)]}
+        """
+        return self._ds.branch_deletion_blockers(branch)
 
     def delete(self, branch: str) -> None:
         """
