@@ -2694,6 +2694,13 @@ class VectorSearchQuery:
         )
         if is_multivector:
             vector_type = vector_type.value_type
+            dim = vector_type.list_size
+            q = inner["q"]
+            if not pa.types.is_nested(q.type) and (len(q) == 0 or len(q) % dim != 0):
+                raise ValueError(
+                    f"Query vector size {len(q)} is not a positive multiple of "
+                    f"the multivector column size {dim}"
+                )
         inner["q"] = _cast_query_to_element_type(inner["q"], vector_type.value_type)
         return inner
 
