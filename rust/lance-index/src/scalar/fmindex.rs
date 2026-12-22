@@ -3416,6 +3416,7 @@ impl FMIndexScalarIndex {
         filters: &[Option<OldIndexDataFilter>],
         progress: &dyn IndexBuildProgress,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("FM index segment merge")?;
         if indices.len() != filters.len() {
             return Err(Error::invalid_input(format!(
                 "FMIndex merge requires one filter per index: indices={}, filters={}",
@@ -3647,6 +3648,7 @@ impl FMIndexScalarIndex {
         translator: RowAddrTranslatorRef<'_>,
         dest: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("FMIndex remap")?;
         let io_parallelism = self.io_parallelism.min(dest.io_parallelism()).max(1);
         let concurrency = (io_parallelism / 2)
             .max(1)
@@ -4281,6 +4283,7 @@ impl ScalarIndex for FMIndexScalarIndex {
         dest: &dyn IndexStore,
         old_data_filter: Option<OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("FM index update")?;
         Self::merge_segments(
             &[self],
             Some(new_data),
@@ -4911,6 +4914,7 @@ impl BasicTrainer for FMIndexPlugin {
         _fids: Option<Vec<u32>>,
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("fmindex trainer")?;
         let files = write_partitioned_fmindex_stream(data, store, progress.as_ref()).await?;
         Ok(CreatedIndex {
             index_details: prost_types::Any::from_msg(&pb::FmIndexDetails {}).unwrap(),

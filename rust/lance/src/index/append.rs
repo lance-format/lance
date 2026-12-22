@@ -2014,6 +2014,11 @@ pub async fn append_vector_segment<'a>(
     fragments: &[Fragment],
     options: &OptimizeOptions,
 ) -> Result<IndexMergeResults<'a>> {
+    options.index_build_options.validate()?;
+    options
+        .index_build_options
+        .require_unbounded("vector segment append")?;
+    lance_index::resources::admission::check_unscoped_index_build("vector segment append")?;
     let reference_logical_index = LogicalVectorIndex::try_new(
         reference_metadata.name.clone(),
         field_path.to_string(),
@@ -2131,6 +2136,7 @@ async fn merge_indices_impl<'a>(
     unindexed: &[Fragment],
     options: &OptimizeOptions,
 ) -> Result<Option<IndexMergeResults<'a>>> {
+    super::optimize::check_build_resources(options)?;
     if old_indices.is_empty() {
         return Err(Error::index(
             "Append index: no previous index found".to_string(),

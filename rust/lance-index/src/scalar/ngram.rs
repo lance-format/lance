@@ -670,6 +670,7 @@ impl NGramIndex {
         frag_reuse_index: Option<Arc<FragReuseIndex>>,
         results_are_row_addresses: bool,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("n-gram merge segments")?;
         let frag_reuse_index = frag_reuse_index
             .map(|index| Arc::new(FragReuseIndexHandle(index)) as Arc<dyn RowIdRemapper>);
         let remappers = vec![frag_reuse_index; segment_stores.len()];
@@ -694,6 +695,9 @@ impl NGramIndex {
         remappers: &[Option<Arc<dyn RowIdRemapper>>],
         results_are_row_addresses: bool,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build(
+            "n-gram merge segments with remapper",
+        )?;
         let mut builder = NGramIndexBuilder::try_new(NGramIndexBuilderOptions::default())?;
         // Pure consolidation has no new rows, so skip `train` (and its
         // worker-per-partition tokenization pipeline) entirely.
@@ -821,6 +825,7 @@ impl NGramIndex {
         mapping: RowAddrTranslatorRef<'_>,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("n-gram remap")?;
         let reader = self.store.open_index_file(POSTINGS_FILENAME).await?;
         let mut writer = dest_store
             .new_index_file(POSTINGS_FILENAME, POSTINGS_SCHEMA.clone())
@@ -970,6 +975,7 @@ impl ScalarIndex for NGramIndex {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<super::OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("n-gram update")?;
         let mut builder = NGramIndexBuilder::try_new(NGramIndexBuilderOptions::default())?;
         let spill_files = builder.train(new_data).await?;
 
@@ -1561,6 +1567,7 @@ impl NGramIndexBuilder {
     }
 
     pub async fn train(&mut self, data: SendableRecordBatchStream) -> Result<Vec<usize>> {
+        crate::resources::admission::check_unscoped_index_build("ngram build")?;
         let schema = data.schema();
         Self::validate_schema(schema.as_ref())?;
 
@@ -1990,6 +1997,7 @@ impl NGramIndexBuilder {
         spill_files: Vec<usize>,
         old_index: Option<Arc<dyn IndexStore>>,
     ) -> Result<IndexFile> {
+        crate::resources::admission::check_unscoped_index_build("n-gram index write")?;
         let mut writer = store
             .new_index_file(POSTINGS_FILENAME, POSTINGS_SCHEMA.clone())
             .await?;
@@ -2235,6 +2243,7 @@ impl NGramIndexPlugin {
         batches_source: SendableRecordBatchStream,
         index_store: &dyn IndexStore,
     ) -> Result<IndexFile> {
+        crate::resources::admission::check_unscoped_index_build("n-gram train ngram index")?;
         Self::train_ngram_index_with_progress(
             batches_source,
             index_store,
@@ -2292,6 +2301,7 @@ impl BasicTrainer for NGramIndexPlugin {
         _fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn crate::progress::IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("ngram trainer")?;
         // `fragment_ids` only scopes the rows scanned into `data`; the builder
         // always writes one canonical file, so a per-fragment build is a segment.
         let file =

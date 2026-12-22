@@ -275,6 +275,17 @@ impl TableSession {
         self.spill_store.as_ref()
     }
 
+    /// Share the configured scratch store with a resource-owned operation.
+    ///
+    /// ```
+    /// # fn example(session: &lance_table_runtime::session::TableSession) {
+    /// let scratch = session.shared_spill_store();
+    /// # }
+    /// ```
+    pub fn shared_spill_store(&self) -> Arc<dyn SpillStore> {
+        self.spill_store.clone()
+    }
+
     /// Set the policy for external blob descriptors without a registered base.
     pub fn with_unregistered_external_blob_policy(
         mut self,

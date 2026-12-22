@@ -1749,6 +1749,7 @@ pub async fn build_ivf_model(
     fragment_ids: Option<&[u32]>,
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
 ) -> Result<IvfModel> {
+    lance_index::resources::admission::check_unscoped_index_build("IVF training")?;
     build_ivf_model_with_options(
         dataset,
         column,
@@ -1915,6 +1916,7 @@ pub async fn train_ivf_model_from_sample(
     params: &IvfBuildParams,
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
 ) -> Result<IvfModel> {
+    lance_index::resources::admission::check_unscoped_index_build("IVF sample training")?;
     train_ivf_model_from_sample_with_options(
         training_data,
         metric_type,
@@ -2135,6 +2137,7 @@ pub async fn build_ivf_pq_index(
     pq_params: &PQBuildParams,
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
 ) -> Result<Vec<IndexFile>> {
+    lance_index::resources::admission::check_unscoped_index_build("IVF PQ build")?;
     let (ivf_model, pq) = build_ivf_model_and_pq(
         dataset,
         column,
@@ -2207,6 +2210,7 @@ pub async fn build_ivf_hnsw_pq_index(
     hnsw_params: &HnswBuildParams,
     pq_params: &PQBuildParams,
 ) -> Result<()> {
+    lance_index::resources::admission::check_unscoped_index_build("IVF HNSW PQ build")?;
     let params = VectorIndexParams::with_ivf_hnsw_pq_params(
         metric_type,
         ivf_params.clone(),
