@@ -520,10 +520,16 @@ impl RestNamespaceBuilder {
 fn object_id_str(id: &Option<Vec<String>>, delimiter: &str) -> Result<String> {
     match id {
         Some(id_parts) if !id_parts.is_empty() => {
-            // A part that contains the delimiter would be split into more parts
-            // by the server, so the request would address a different object.
             if !delimiter.is_empty() {
                 for (index, part) in id_parts.iter().enumerate() {
+                    if part.is_empty() {
+                        return Err(NamespaceError::InvalidInput {
+                            message: format!("Object ID part at index {index} must not be empty"),
+                        }
+                        .into());
+                    }
+                    // A part that contains the delimiter would be split into more parts
+                    // by the server, so the request would address a different object.
                     if part.contains(delimiter) {
                         return Err(NamespaceError::InvalidInput {
                             message: format!(
@@ -534,7 +540,23 @@ fn object_id_str(id: &Option<Vec<String>>, delimiter: &str) -> Result<String> {
                     }
                 }
             }
-            Ok(id_parts.join(delimiter))
+            let joined = id_parts.join(delimiter);
+            // Multi-character delimiters can match earlier across part boundaries
+            // (for example ["sales_", "daily"] with "__" joins to "sales___daily"
+            // and splits back as ["sales", "_daily"]).
+            if !delimiter.is_empty()
+                && !joined
+                    .split(delimiter)
+                    .eq(id_parts.iter().map(String::as_str))
+            {
+                return Err(NamespaceError::InvalidInput {
+                    message: format!(
+                        "Object ID {id_parts:?} cannot be encoded unambiguously with delimiter '{delimiter}'; configure a different 'delimiter' property"
+                    ),
+                }
+                .into());
+            }
+            Ok(joined)
         }
         Some(_) => Ok(delimiter.to_string()),
         None => Err(NamespaceError::InvalidInput {
@@ -2892,5 +2914,55 @@ mod tests {
         assert_invalid_id_error(&err, &["a:b", ":"]);
 
         assert!(mock_server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_multi_char_delimiter_boundary_and_empty_parts() {
+        let mock_server = MockServer::start().await;
+        let dunder = RestNamespaceBuilder::new(mock_server.uri())
+            .delimiter("__")
+            .build();
+        let aba = RestNamespaceBuilder::new(mock_server.uri())
+            .delimiter("aba")
+            .build();
+        let default = RestNamespaceBuilder::new(mock_server.uri()).build();
+
+        for (client, parts, expected) in [
+            (&dunder, &["sales_", "daily"][..], &["__"][..]),
+            (&dunder, &["sales_", "_daily"][..], &["__"][..]),
+            (
+                &dunder,
+                &["a", "b__c"][..],
+                &["b__c", "at index 1", "__"][..],
+            ),
+            (&aba, &["ab", "c"][..], &["aba"][..]),
+            (&default, &[""][..], &["at index 0", "empty"][..]),
+            (&default, &["a", ""][..], &["at index 1", "empty"][..]),
+            (&default, &["", "a"][..], &["at index 0", "empty"][..]),
+            (&default, &["", ""][..], &["at index 0", "empty"][..]),
+        ] {
+            let err = client
+                .drop_table(DropTableRequest {
+                    id: Some(parts.iter().map(|s| (*s).to_string()).collect()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert_invalid_id_error(&err, expected);
+        }
+        assert!(mock_server.received_requests().await.unwrap().is_empty());
+
+        assert_eq!(
+            object_id_str(&Some(vec!["sales".into(), "_daily".into()]), "__").unwrap(),
+            "sales___daily"
+        );
+        assert_eq!(
+            object_id_str(&Some(vec!["sales".into(), "daily_".into()]), "__").unwrap(),
+            "sales__daily_"
+        );
+        assert_eq!(
+            object_id_str(&Some(vec!["a".into(), "b".into()]), "").unwrap(),
+            "ab"
+        );
     }
 }

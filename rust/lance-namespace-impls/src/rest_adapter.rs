@@ -3272,6 +3272,117 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn test_drop_table_preserves_multi_char_delimiter_boundaries() {
+            let fixture = RestServerFixture::new().await;
+            let colon = RestNamespaceBuilder::new(url(&fixture.server_handle))
+                .delimiter(":")
+                .build();
+            let dunder = RestNamespaceBuilder::new(url(&fixture.server_handle))
+                .delimiter("__")
+                .build();
+            for ns in ["sales", "sales_"] {
+                colon
+                    .create_namespace(CreateNamespaceRequest {
+                        id: Some(vec![ns.into()]),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+            }
+
+            let target = vec!["sales".into(), "_daily".into()];
+            let colliding = vec!["sales_".into(), "daily".into()];
+            let single = vec!["a".into()];
+            for id in [&target, &colliding, &single] {
+                colon
+                    .create_table(
+                        CreateTableRequest {
+                            id: Some(id.clone()),
+                            ..Default::default()
+                        },
+                        create_test_arrow_data(),
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            let err = dunder
+                .drop_table(DropTableRequest {
+                    id: Some(colliding.clone()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                lance_core::Error::Namespace { ref source, .. }
+                    if matches!(source.downcast_ref(), Some(NamespaceError::InvalidInput { .. }))
+            ));
+            let err = fixture
+                .namespace
+                .drop_table(DropTableRequest {
+                    id: Some(vec!["a".into(), "".into()]),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                lance_core::Error::Namespace { ref source, .. }
+                    if matches!(source.downcast_ref(), Some(NamespaceError::InvalidInput { .. }))
+            ));
+
+            for id in [&target, &colliding, &single] {
+                assert!(
+                    colon
+                        .table_exists(TableExistsRequest {
+                            id: Some(id.clone()),
+                            ..Default::default()
+                        })
+                        .await
+                        .is_ok(),
+                    "table {id:?} must still exist after rejected drop_table calls"
+                );
+            }
+            assert!(
+                !fixture
+                    .backend
+                    .received
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(op, _, _)| *op == "drop_table"),
+                "rejected drop_table calls must not reach the backend"
+            );
+
+            dunder
+                .drop_table(DropTableRequest {
+                    id: Some(target.clone()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert!(
+                colon
+                    .table_exists(TableExistsRequest {
+                        id: Some(target),
+                        ..Default::default()
+                    })
+                    .await
+                    .is_err()
+            );
+            assert!(
+                colon
+                    .table_exists(TableExistsRequest {
+                        id: Some(colliding),
+                        ..Default::default()
+                    })
+                    .await
+                    .is_ok()
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn test_ids_with_spaces_round_trip() {
             let fixture = RestServerFixture::new().await;
 
