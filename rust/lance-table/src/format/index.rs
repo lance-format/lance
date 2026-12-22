@@ -266,7 +266,12 @@ impl IndexDetailsType {
             // bumps unrelated to domain; see
             // `lance_index::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION`.
             Inverted => Some(4),
-            Vector => None,
+            // Vector's versions 1-3 distinguished vector subtypes from one
+            // another rather than tracking a domain. This build never writes
+            // version 4, but newer builds do, and a writer that took those
+            // segments for stable row ids would extend their coverage to
+            // rewritten rows without remapping them.
+            Vector => Some(4),
         }
     }
 
@@ -1850,6 +1855,9 @@ mod tests {
     #[case::bitmap("type.googleapis.com/lance.table.BitmapIndexDetails", 1, true)]
     #[case::label_list("type.googleapis.com/lance.table.LabelListIndexDetails", 2, true)]
     #[case::inverted("type.googleapis.com/lance.table.InvertedIndexDetails", 4, true)]
+    #[case::vector("type.googleapis.com/lance.index.pb.VectorIndexDetails", 4, false)]
+    #[case::vector_legacy("type.googleapis.com/lance.index.VectorIndexDetails", 4, false)]
+    #[case::vector_table("type.googleapis.com/lance.table.VectorIndexDetails", 4, false)]
     fn test_results_are_row_addrs_is_version_gated(
         #[case] type_url: &str,
         #[case] addr_domain_version: i32,

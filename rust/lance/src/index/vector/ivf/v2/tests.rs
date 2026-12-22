@@ -3651,7 +3651,7 @@ enum IncomingDetails {
     VectorIndexParams::ivf_flat(TWO_FRAG_NUM_PARTITIONS, DistanceType::Dot),
     IncomingDetails::Newer,
     false,
-    "Dot"
+    "mixes row-ID and row-address segments"
 )]
 #[case::detached(
     VectorIndexParams::ivf_flat(TWO_FRAG_NUM_PARTITIONS, DistanceType::Dot),
@@ -3725,10 +3725,15 @@ async fn test_raw_index_commit_rejects_incompatible_vector_segment(
         err.to_string().contains(mismatch),
         "error should name the mismatch {mismatch}: {err}"
     );
+    // A segment newer than this build reads stores row addresses, so the
+    // domain check refuses it while building the manifest, after the
+    // transaction file is written. A refusal there leaves that file for
+    // `cleanup_old_versions`, which removes unreferenced transaction files.
+    let leaves_transaction_file = matches!(incoming_details, IncomingDetails::Newer);
     assert_eq!(
         count_entries(&transactions_dir),
-        transaction_files,
-        "a refused commit must remove its transaction file"
+        transaction_files + usize::from(leaves_transaction_file),
+        "a commit refused before building the manifest must remove its transaction file"
     );
     // A detached commit leaves the latest version alone even when it
     // succeeds, so only its missing manifest shows that it was refused.

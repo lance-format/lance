@@ -8829,8 +8829,86 @@ mod tests {
         assert_eq!(next.fragments[1].files.len(), 1);
     }
 
-    #[test]
-    fn test_update_rewrite_rows_only_registers_pure_update_fragments_in_indices() {
+    /// An eager compaction moves an index that stores stable row ids to the
+    /// new fragment. A v4 vector segment stores row addresses that this build
+    /// cannot remap, so it must drop the rewritten fragments instead.
+    #[rstest]
+    #[case::row_id_vector(3, Some(vec![2]))]
+    #[case::row_addr_vector(4, None)]
+    #[case::newer_row_addr_vector(5, None)]
+    fn test_compaction_moves_only_row_id_vector_coverage(
+        #[case] index_version: i32,
+        #[case] expected_coverage: Option<Vec<u32>>,
+    ) {
+        let make_frag = |id: u64, rows: std::ops::Range<u64>| {
+            let mut fragment =
+                Fragment::new(id).with_physical_rows((rows.end - rows.start) as usize);
+            fragment.add_file(
+                format!("{id}.lance"),
+                vec![0],
+                vec![0],
+                ConcreteFileVersion::V2_0,
+                None,
+            );
+            fragment.row_id_meta = Some(RowIdMeta::Inline(
+                write_row_ids(&RowIdSequence::from(rows)).into(),
+            ));
+            fragment
+        };
+        let mut manifest =
+            make_stable_row_id_manifest(vec![make_frag(0, 0..2), make_frag(1, 2..4)]);
+        manifest.next_row_id = 4;
+
+        let mut idx = sample_index_metadata("vector_idx");
+        idx.fields = vec![0];
+        idx.index_version = index_version;
+        idx.index_details = Some(Arc::new(prost_types::Any {
+            type_url: "type.googleapis.com/lance.index.pb.VectorIndexDetails".to_string(),
+            value: Vec::new(),
+        }));
+        idx.fragment_bitmap = Some(RoaringBitmap::from_iter([0, 1]));
+
+        let txn = Transaction::new(
+            manifest.version,
+            Operation::Rewrite {
+                groups: vec![RewriteGroup {
+                    old_fragments: manifest.fragments.as_ref().clone(),
+                    new_fragments: vec![make_frag(2, 0..4)],
+                }],
+                rewritten_indices: vec![],
+                frag_reuse_index: None,
+            },
+            None,
+        );
+        let config = ManifestBuildConfig::new().with_use_stable_row_ids(true);
+        let (next, next_indices) = txn
+            .build_manifest(Some(&manifest), vec![idx], "compact.txn", &config)
+            .unwrap();
+
+        assert_eq!(
+            next.fragments.iter().map(|f| f.id).collect::<Vec<_>>(),
+            vec![2]
+        );
+        let coverage = next_indices[0]
+            .fragment_bitmap
+            .as_ref()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>();
+        assert_eq!(coverage, expected_coverage.unwrap_or_default());
+    }
+
+    /// v4 vector segments store row addresses, so they must not follow moved
+    /// rows to a new fragment the way row-id segments do.
+    #[rstest]
+    #[case::btree("BTreeIndexDetails", 0, true)]
+    #[case::row_id_vector("VectorIndexDetails", 3, true)]
+    #[case::row_addr_vector("VectorIndexDetails", 4, false)]
+    fn test_update_rewrite_rows_only_registers_pure_update_fragments_in_indices(
+        #[case] details_type: &str,
+        #[case] index_version: i32,
+        #[case] follows_moved_rows: bool,
+    ) {
         let make_frag = |id: u64, name: &str, rows: usize, row_ids: Option<RowIdSequence>| {
             let mut f = Fragment::new(id).with_physical_rows(rows);
             f.add_file(
@@ -8857,13 +8935,13 @@ mod tests {
 
         let mut idx = sample_index_metadata("b_idx");
         idx.fields = vec![1];
-        idx.index_version = 0;
+        idx.index_version = index_version;
         idx.index_details = Some(Arc::new(prost_types::Any {
-            type_url: "type.googleapis.com/lance.table.BTreeIndexDetails".to_string(),
+            type_url: format!("type.googleapis.com/lance.index.pb.{details_type}"),
             value: Vec::new(),
         }));
         idx.fragment_bitmap = Some(RoaringBitmap::from_iter([0]));
-        assert!(idx.can_follow_stable_row_ids());
+        assert_eq!(idx.can_follow_stable_row_ids(), follows_moved_rows);
 
         let pure_update = make_frag(0, "pure_update.lance", 2, Some(RowIdSequence::from(0..2)));
         let mixed = make_frag(0, "mixed.lance", 3, Some(RowIdSequence::from(2..3)));
@@ -8892,7 +8970,11 @@ mod tests {
 
         assert_eq!(next.fragments.len(), 3);
         let bm = next_indices[0].fragment_bitmap.as_ref().unwrap();
-        assert!(bm.contains(1), "pure-update fragment 1 must be indexed");
+        assert_eq!(
+            bm.contains(1),
+            follows_moved_rows,
+            "only an index that follows moved rows may cover pure-update fragment 1"
+        );
         assert!(
             !bm.contains(2),
             "mixed update+insert fragment 2 MUST NOT be registered as indexed"
