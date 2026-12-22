@@ -275,6 +275,28 @@ dataset.create_index(
 
 `model.save()` writes a Lance file. Pass the loaded centroids to `ivf_centroids` as shown above. The separate `ivf_centroids_file` parameter expects a NumPy `.npy` file of shape `(num_partitions, dimension)`.
 
+### Reuse IVF routing across segments (experimental)
+
+When multiple segments use the same ordered centroids and distance metric,
+Lance can rank the centroids once per query and search each segment's own
+partitions. Enable fingerprint generation **before** building the segments:
+
+```python
+dataset.update_config({"lance.vector_index.coarse_quantizer_fingerprint": "true"})
+```
+
+This setting defaults to `"false"`. It affects new builds only. Readers group
+matching fingerprints within a single execution, even after you turn the setting
+off. Segments with missing or unrecognized fingerprints route independently.
+Existing indices are not backfilled. Lance checks externally supplied fingerprints
+against the stored model at commit time.
+
+!!! warning "Writer compatibility"
+    Publishing a fingerprint uses segment metadata and sets the existing
+    `FLAG_OBJECT_METADATA` writer feature. Upgrade all writers to versions
+    supporting object metadata first. Turning the setting off does not clear
+    the flag or restore support for older writers.
+
 ## Tune Search Parameters
 
 Use `search_effort` to choose a calibrated partition-routing target without
