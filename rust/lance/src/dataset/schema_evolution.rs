@@ -3,10 +3,13 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
-use super::fragment::FileFragment;
+use super::fragment::{BaseSchedulers, FileFragment, FragReadConfig};
 use super::hash_joiner::HashJoiner;
 use super::{
     Dataset,
@@ -25,7 +28,7 @@ use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use datafusion::common::Column;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::Expr;
-use futures::stream::{StreamExt, TryStreamExt};
+use futures::stream::{FuturesOrdered, StreamExt, TryStreamExt};
 use lance_arrow::json::convert_lance_json_to_arrow;
 use lance_arrow::{
     ARROW_EXT_META_KEY, ARROW_EXT_NAME_KEY, BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY,
@@ -49,6 +52,7 @@ use lance_encoding::constants::{
 };
 #[cfg(test)]
 use lance_file::version::ConcreteFileVersion;
+use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_table::format::{
     Fragment, apply_column_metadata_alteration, overlay::TOMBSTONE_FIELD_ID,
     plan_metadata_alter_columns,
@@ -352,6 +356,9 @@ pub trait UDFCheckpointStore: Send + Sync {
 pub struct BatchUDF {
     /// Computes the new columns for a batch of existing data. JSON columns are
     /// Arrow JSON text in that batch, as they are in a scan.
+    ///
+    /// Without a checkpoint store, batches from different fragments may be
+    /// mapped out of order. Batches within a fragment stay in input order.
     #[allow(clippy::type_complexity)]
     pub mapper: Box<dyn Fn(&RecordBatch) -> Result<RecordBatch> + Send + Sync>,
     /// The schema of the returned RecordBatch
@@ -991,6 +998,60 @@ fn validate_checkpoint_context(
     }
 }
 
+async fn add_columns_parallelism(
+    fragments: &[FileFragment],
+    read_columns: Option<&[String]>,
+) -> Result<usize> {
+    let [first, _, ..] = fragments else {
+        return Ok(1);
+    };
+    let dataset = first.dataset();
+    // The updater writes to the primary store and may read from registered bases.
+    let mut limit = dataset.table_state.object_store.io_parallelism();
+    if limit == 1 || dataset.manifest.base_paths.is_empty() {
+        return Ok(limit);
+    }
+
+    let mut bases = HashSet::new();
+    let schema = dataset.schema();
+    let projected = if let Some(columns) = read_columns {
+        // A nested projection can read validity and offsets from sibling leaves.
+        let parents = schema.project_or_drop(columns)?.top_level_field_ids();
+        Some(
+            schema
+                .project_by_ids(&parents, true)
+                .field_ids()
+                .into_iter()
+                .collect::<HashSet<_>>(),
+        )
+    } else {
+        None
+    };
+    for fragment in fragments {
+        let meta = fragment.metadata();
+        bases.extend(meta.deletion_file.as_ref().and_then(|file| file.base_id));
+        for file in meta.referenced_lance_files() {
+            if meta.physical_rows.is_none()
+                || meta.has_spilled_row_lineage()
+                || projected.as_ref().is_none_or(|ids| {
+                    ids.is_empty() || file.fields.iter().any(|id| ids.contains(id))
+                })
+            {
+                bases.extend(file.base_id);
+            }
+        }
+    }
+    for base in bases {
+        // Some candidate files, such as sibling leaves, may never be opened.
+        // Let the reader report errors only for bases it actually needs.
+        let Ok(store) = dataset.object_store(Some(base)).await else {
+            return Ok(1);
+        };
+        limit = limit.min(store.io_parallelism());
+    }
+    Ok(limit)
+}
+
 #[allow(clippy::type_complexity)]
 async fn add_columns_impl(
     fragments: &[FileFragment],
@@ -1000,13 +1061,38 @@ async fn add_columns_impl(
     result_cache: Option<(Arc<dyn UDFCheckpointStore>, Arc<ArrowSchema>)>,
     schemas: Option<(Schema, Schema)>,
 ) -> Result<AddColumnFragments> {
+    let Some(first) = fragments.first() else {
+        return Ok(AddColumnFragments {
+            fragments: Vec::new(),
+            fragments_to_cleanup: Vec::new(),
+        });
+    };
     let read_columns_ref = read_columns.as_deref();
     let mapper_ref = mapper.as_ref();
 
-    let mut new_fragments = Vec::with_capacity(fragments.len());
-    let mut fragments_to_cleanup = Vec::with_capacity(fragments.len());
+    // Checkpoint ownership changes and alter_columns casts stay serial.
+    let parallelism = if result_cache.is_some() || schemas.is_some() {
+        1
+    } else {
+        add_columns_parallelism(fragments, read_columns_ref).await?
+    };
 
-    for fragment in fragments {
+    // Share one primary scheduler and one per-base scheduler cache across all
+    // fragments so concurrent updaters stay within store I/O and read-ahead budgets.
+    let store = &first.dataset().table_state.object_store;
+    let scan_scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(store));
+    let base_read_config = FragReadConfig::default()
+        .with_scan_scheduler(scan_scheduler)
+        .with_base_schedulers(BaseSchedulers::max_bandwidth());
+
+    let abort = Arc::new(AtomicBool::new(false));
+    let can_abort = result_cache.is_none();
+    let is_aborted = || can_abort && abort.load(Ordering::Acquire);
+
+    let update = async |(priority, fragment): (usize, &FileFragment)| -> Result<Option<Fragment>> {
+        if is_aborted() {
+            return Ok(None);
+        }
         let result_cache = result_cache
             .as_ref()
             .map(|(cache, schema)| {
@@ -1034,34 +1120,47 @@ async fn add_columns_impl(
                     })
                     .transpose()
             });
-            let fragment = match cached {
-                Ok(fragment) => fragment,
-                Err(e) => {
-                    cleanup_new_column_data_files(fragments, &fragments_to_cleanup).await;
-                    return Err(e);
-                }
-            };
-            if let Some(fragment) = fragment {
-                new_fragments.push(fragment);
-                continue;
+            if let Some(fragment) = cached? {
+                return Ok(Some(fragment));
             }
         }
 
+        if is_aborted() {
+            return Ok(None);
+        }
+        let read_config = base_read_config
+            .clone()
+            .with_reader_priority(u32::try_from(priority).unwrap_or(u32::MAX));
         let mut updater = match fragment
-            .updater(read_columns_ref, schemas.clone(), batch_size, None)
+            .updater_with_read_config(
+                read_columns_ref,
+                schemas.clone(),
+                batch_size,
+                None,
+                read_config,
+            )
             .await
         {
             Ok(updater) => updater,
-            Err(e) => {
-                cleanup_new_column_data_files(fragments, &fragments_to_cleanup).await;
-                return Err(e);
+            Err(error) => {
+                if can_abort {
+                    abort.store(true, Ordering::Release);
+                }
+                return Err(error);
             }
         };
-        let fragment_result = async {
+        let mut uncheckpointed = None;
+        let fragment_result: Result<Option<Fragment>> = async {
             let mut batch_index = 0;
+            if is_aborted() {
+                return Ok(None);
+            }
             // TODO: the structure of the updater prevents batch-level parallelism here,
             //       but there is no reason why we couldn't do this in parallel.
             while let Some(batch) = updater.next().await? {
+                if is_aborted() {
+                    return Ok(None);
+                }
                 let batch_info = BatchInfo {
                     fragment_id: fragment.id() as u32,
                     batch_index,
@@ -1108,17 +1207,20 @@ async fn add_columns_impl(
                     mapper_ref(batch)?
                 };
 
+                if is_aborted() {
+                    return Ok(None);
+                }
                 updater.update(new_batch).await?;
                 batch_index += 1;
             }
 
+            if is_aborted() {
+                return Ok(None);
+            }
             let new_fragment = updater.finish().await?;
-            fragments_to_cleanup.push(new_fragment.clone());
-
             if let Some((cache, context)) = &result_cache {
-                // Once the checkpoint store owns this fragment, retries may load
-                // it back instead of rewriting it. Removing it from the cleanup
-                // set avoids deleting data that has already been checkpointed.
+                // A failed checkpoint insert leaves this file owned by the updater.
+                uncheckpointed = Some(new_fragment.clone());
                 let mut cached = new_fragment.clone();
                 let marker =
                     serde_json::to_string(&(context, cached.metadata.get(UDF_CHECKPOINT_CONTEXT)))?;
@@ -1126,25 +1228,62 @@ async fn add_columns_impl(
                     .metadata
                     .insert(UDF_CHECKPOINT_CONTEXT.to_owned(), marker);
                 cache.insert_fragment(cached)?;
-                fragments_to_cleanup.pop();
             }
 
-            Ok::<_, Error>(new_fragment)
+            Ok(Some(new_fragment))
         }
         .await;
 
-        match fragment_result {
-            Ok(new_fragment) => {
-                new_fragments.push(new_fragment);
+        if !matches!(fragment_result, Ok(Some(_))) {
+            if can_abort && fragment_result.is_err() {
+                abort.store(true, Ordering::Release);
             }
-            Err(e) => {
-                updater.cleanup_unfinished_writer().await;
-                cleanup_new_column_data_files(fragments, &fragments_to_cleanup).await;
-                return Err(e);
+            updater.cleanup_unfinished_writer().await;
+            if let Some(staged) = uncheckpointed {
+                cleanup_new_column_data_files(std::slice::from_ref(fragment), &[staged]).await;
             }
+        }
+        fragment_result
+    };
+
+    let mut new_fragments = Vec::with_capacity(fragments.len());
+    let mut remaining = fragments.iter().enumerate();
+    let mut pending = FuturesOrdered::new();
+    for item in remaining.by_ref().take(parallelism) {
+        pending.push_back(update(item));
+    }
+    while let Some(result) = pending.next().await {
+        match result {
+            Ok(Some(fragment)) => new_fragments.push(fragment),
+            Ok(None) => continue,
+            Err(error) => {
+                // Dropping a future can strand its writer. Signal in-flight
+                // updates to abort cooperatively, stop scheduling, and drain
+                // started updates before removing all files we own.
+                if can_abort {
+                    abort.store(true, Ordering::Release);
+                    while let Some(result) = pending.next().await {
+                        if let Ok(Some(fragment)) = result {
+                            new_fragments.push(fragment);
+                        }
+                    }
+                    cleanup_new_column_data_files(fragments, &new_fragments).await;
+                }
+                return Err(error);
+            }
+        }
+        if !is_aborted()
+            && let Some(item) = remaining.next()
+        {
+            pending.push_back(update(item));
         }
     }
 
+    let fragments_to_cleanup = if result_cache.is_some() {
+        Vec::new()
+    } else {
+        new_fragments.clone()
+    };
     Ok(AddColumnFragments {
         fragments: new_fragments,
         fragments_to_cleanup,
