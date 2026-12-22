@@ -1927,8 +1927,17 @@ impl ScanScheduler {
         self.stats.snapshot()
     }
 
-    #[cfg(test)]
-    fn uses_lite_scheduler(&self) -> bool {
+    /// Whether this scheduler uses the lite queue, which cannot admit payload
+    /// reads against a [`PayloadReadBudget`].
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance_io::{object_store::ObjectStore, scheduler::{ScanScheduler, SchedulerConfig}};
+    /// let config = SchedulerConfig::default_for_testing().with_lite_scheduler();
+    /// let scheduler = ScanScheduler::new(Arc::new(ObjectStore::memory()), config);
+    /// assert!(scheduler.uses_lite_scheduler());
+    /// ```
+    pub fn uses_lite_scheduler(&self) -> bool {
         matches!(self.io_queue, IoQueueType::Lite(_))
     }
 }
@@ -3863,7 +3872,13 @@ mod tests {
         let store = Arc::new(ObjectStore::memory());
         let path = Path::from("test");
         let reader: Arc<dyn Reader> = store.open(&path).await.unwrap().into();
-        let scheduler = ScanScheduler::new(store, SchedulerConfig::default_for_testing());
+        let scheduler = ScanScheduler::new(
+            store,
+            SchedulerConfig {
+                use_lite_scheduler: Some(false),
+                ..SchedulerConfig::default_for_testing()
+            },
+        );
         let file = scheduler.open_reader(reader.clone());
         for error in [
             file.submit_single(range.clone(), 0).await.unwrap_err(),
@@ -5770,23 +5785,30 @@ mod tests {
 
     #[tokio::test]
     async fn test_object_store_selects_scheduler() {
-        // A memory:// store should use the standard scheduler when config is None
-        let memory_store = Arc::new(ObjectStore::memory());
-        assert!(!memory_store.prefers_lite_scheduler());
-        let config = SchedulerConfig {
-            io_buffer_size_bytes: 256 * 1024 * 1024,
-            use_lite_scheduler: None,
-        };
-        let scheduler = ScanScheduler::new(memory_store.clone(), config);
-        assert!(!scheduler.uses_lite_scheduler());
+        // Memory reads complete when issued, so memory stores use the lite
+        // scheduler when config is None
+        for uri in ["memory://", "shared-memory://scheduler-selection"] {
+            let (memory_store, _) = ObjectStore::from_uri(uri).await.unwrap();
+            assert!(memory_store.prefers_lite_scheduler());
+            let config = SchedulerConfig {
+                io_buffer_size_bytes: 256 * 1024 * 1024,
+                use_lite_scheduler: None,
+            };
+            let scheduler = ScanScheduler::new(memory_store.clone(), config);
+            assert!(scheduler.uses_lite_scheduler());
 
-        // Explicit Some(true) overrides a memory:// store's preference
-        let config = SchedulerConfig {
-            io_buffer_size_bytes: 256 * 1024 * 1024,
-            use_lite_scheduler: Some(true),
-        };
-        let scheduler = ScanScheduler::new(memory_store, config);
-        assert!(scheduler.uses_lite_scheduler());
+            // Explicit Some(false) overrides a memory store's preference
+            let config = SchedulerConfig {
+                io_buffer_size_bytes: 256 * 1024 * 1024,
+                use_lite_scheduler: Some(false),
+            };
+            let scheduler = ScanScheduler::new(memory_store, config);
+            assert!(!scheduler.uses_lite_scheduler());
+        }
+
+        // A local file:// store keeps the standard scheduler
+        let local_store = Arc::new(ObjectStore::local());
+        assert!(!local_store.prefers_lite_scheduler());
 
         // Only the built-in file provider declares io_uring, and it registers
         // its file+uring:// scheme on Linux alone.
@@ -5827,7 +5849,7 @@ mod tests {
         // Only one request will be allowed in
         let config = SchedulerConfig {
             io_buffer_size_bytes: 1,
-            use_lite_scheduler: None,
+            use_lite_scheduler: Some(false),
         };
         let scan_scheduler = ScanScheduler::new(obj_store.clone(), config);
         let file_scheduler = scan_scheduler
@@ -6263,7 +6285,13 @@ mod tests {
         });
 
         let store = Arc::new(ObjectStore::memory());
-        let scheduler = ScanScheduler::new(store, SchedulerConfig::new(64 * 1024));
+        let scheduler = ScanScheduler::new(
+            store,
+            SchedulerConfig {
+                use_lite_scheduler: Some(false),
+                ..SchedulerConfig::new(64 * 1024)
+            },
+        );
         let lifecycle = Arc::new(LifecycleCountingStats::default());
         let file = scheduler
             .open_reader(reader)
@@ -6309,7 +6337,13 @@ mod tests {
         });
 
         let store = Arc::new(ObjectStore::memory());
-        let scheduler = ScanScheduler::new(store, SchedulerConfig::new(64 * 1024));
+        let scheduler = ScanScheduler::new(
+            store,
+            SchedulerConfig {
+                use_lite_scheduler: Some(false),
+                ..SchedulerConfig::new(64 * 1024)
+            },
+        );
         let lifecycle = Arc::new(LifecycleCountingStats::default());
         let file = scheduler
             .open_reader(reader)
@@ -6355,7 +6389,13 @@ mod tests {
         });
 
         let store = Arc::new(ObjectStore::memory());
-        let scheduler = ScanScheduler::new(store, SchedulerConfig::new(0));
+        let scheduler = ScanScheduler::new(
+            store,
+            SchedulerConfig {
+                use_lite_scheduler: Some(false),
+                ..SchedulerConfig::new(0)
+            },
+        );
         let file = scheduler.open_reader(reader).with_block_size(1);
 
         // Exactly MAX_SYNC_IOP_BYTES -> sync hit.
