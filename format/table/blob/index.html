@@ -916,23 +916,35 @@ must be established before deletion; failures reading required manifests or
 descriptors must stop cleanup. Referencing another dataset's base does not grant
 deletion authority, and a missing source manifest does not prove descendant
 branches have released their references.</p>
-<p>On a table with a <a href="../mem_wal/">MemWAL index</a>, uncompacted writes may reference
+<p>On a table with a <a href="../mem_wal/">MemWAL index</a>, MemWAL writes may reference
 Managed payloads under <code>_blobs/</code> before those references appear in any
-base-table manifest. Before scanning base-table manifests, cleanup computes a
-<code>_blobs/</code> age watermark from the initiating snapshot's MemWAL compaction state:
-the minimum of <code>oldest_write_millis</code> across live (uncompacted) SSTables, the
-modification times of unflushed WAL entries across all shards, and the run's
-discovery start time, minus a 5-minute margin. The 5-minute margin absorbs
-writer/storage clock skew and the bounded delay between completing a <code>_blobs/</code>
-upload and persisting its referencing WAL entry; MemWAL writers emitting
-<code>_blobs/</code> payloads must keep WAL flush buffering plus clock skew within that
-5-minute window. Unverified <code>_blobs/</code> objects with modification time at or after
-this watermark are retained even when <code>delete_unverified</code> is enabled. If any
-live SSTable lacks <code>oldest_write_millis</code>, any shard manifest or unflushed WAL
-entry cannot be inspected, or a retained manifest newer than the initiating
-snapshot introduces an uninspected MemWAL <code>dir_id</code>, cleanup fails closed and skips unverified <code>_blobs/</code> orphan
-collection for that run while still collecting verified objects from expired
-base-table manifests and non-<code>_blobs/</code> files.</p>
+base-table manifest, and a reader may still fetch a payload through an SSTable
+in the shard manifest after compaction. Before scanning base-table manifests,
+cleanup computes a <code>_blobs/</code> age watermark from the initiating snapshot's
+MemWAL state: the minimum of <code>oldest_write_millis</code> across every SSTable in each
+shard manifest (compacted or not), the <code>oldest_write_millis</code> of the first
+unflushed WAL entry of each shard, and the run's discovery start time, minus
+the table's Blob v2 upload deadline. The WAL read skips fence sentinels and,
+when WAL PUTs are pipelined, reads past up to <code>max_in_flight_wal_puts</code> absent
+positions. <code>_blobs/</code> objects with modification time at or after this watermark
+are retained even when <code>delete_unverified</code> is enabled and even when only an
+expired manifest references them; this applies on the fast path too.</p>
+<p>The deadline, <code>blob_upload_deadline_ms</code> in <code>writer_config_defaults</code> (default 5
+minutes), bounds how long a Blob v2 upload can take to reach a durable WAL
+entry: the entry must be durable within the deadline after the earliest Blob
+v2 put it holds began. A writer times out a WAL PUT at that point and poisons
+itself instead. Every writer uses the table's value. Clock skew between
+writers, cleanup runners and the object store is assumed to be small next to
+the deadline.
+Without a MemWAL index, the run's discovery start less the default deadline
+still protects recent <code>_blobs/</code> uploads, in case a MemWAL is enabled during the
+run.</p>
+<p>If any SSTable or first unflushed WAL entry lacks <code>oldest_write_millis</code>, any
+shard manifest or unflushed WAL entry cannot be inspected, the writer
+configuration is invalid, or a retained manifest newer than the initiating
+snapshot introduces an uninspected MemWAL <code>dir_id</code>, cleanup fails closed and
+keeps every <code>_blobs/</code> object for that run while still collecting
+non-<code>_blobs/</code> files.</p>
 <h3 id="clones">Clones<a class="headerlink" href="#clones" title="Permanent link">&para;</a></h3>
 <p>A shallow clone preserves source locations, including kind 4's implicit base
 through <code>DataFile.base_id</code>. It relies on continued source retention, such as a
