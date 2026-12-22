@@ -335,10 +335,11 @@ pub(in crate::scalar::inverted) fn score<'a, const SHARED: bool, D: WandDocument
             if upper < min_score {
                 break;
             }
+            // The physical sources are fixed for this partition. Unused rows
+            // stay zero, so a single OR can test for any optional hit without
+            // branching on the number or order of the sources.
             if base_upper < min_score
-                && frequencies[..optional.len()]
-                    .iter()
-                    .all(|freqs| freqs[index] == 0)
+                && frequencies.iter().fold(0, |hits, row| hits | row[index]) == 0
             {
                 continue;
             }
