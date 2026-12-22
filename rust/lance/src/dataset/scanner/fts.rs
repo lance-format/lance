@@ -33,7 +33,7 @@ use datafusion_physical_plan::empty::EmptyExec;
 use datafusion_physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion_physical_plan::projection::ProjectionExec;
 use lance_arrow::SchemaExt as ArrowSchemaExt;
-use lance_core::datatypes::OnMissing;
+use lance_core::datatypes::{OnMissing, format_field_path_minimal};
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::pbold::InvertedIndexDetails;
@@ -3171,8 +3171,6 @@ impl Scanner {
 
         match fts_query {
             FtsQuery::Match(match_query) => {
-                let schema = Arc::new((input.schema()).try_with_column(SCORE_FIELD.clone())?);
-
                 let column = match_query
                     .column
                     .as_ref()
@@ -3185,25 +3183,13 @@ impl Scanner {
                 })?;
                 let resolved =
                     resolve_fts_field(self.dataset.schema(), &column, document_granularity)?;
-                let scan_column = if resolved.has_lists() {
-                    resolved.root_column.clone()
-                } else {
-                    resolved.canonical_path.clone()
-                };
-                let input = if schema.column_with_name(&scan_column).is_none() {
-                    let projection = self
-                        .dataset
-                        .empty_projection()
-                        .union_column(&scan_column, OnMissing::Error)?;
-                    let input = self.take(input, projection)?;
-                    if resolved.has_lists() {
-                        input
-                    } else {
-                        self.ensure_column_alias(input, &scan_column)?
-                    }
-                } else {
-                    input
-                };
+                // The filter walks from the complete root column to the text, so
+                // take whatever part of it the input does not carry yet.
+                let root_projection = self.dataset.empty_projection().union_column(
+                    format_field_path_minimal(&[&resolved.root_column]),
+                    OnMissing::Error,
+                )?;
+                let input = self.take(input, root_projection)?;
 
                 let mut exec = FlatMatchFilterExec::new_with_resolved_field(
                     input,
