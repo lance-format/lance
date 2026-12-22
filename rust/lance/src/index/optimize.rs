@@ -1864,10 +1864,7 @@ async fn merge_vector_segments(
         // drops postings from fragments retired at the plan's read version.
         fragment_bitmap: Some(covered_fragments & dataset.table_state.fragment_bitmap.as_ref()),
         index_details: Some(Arc::new(with_fingerprint(
-            last.index_details
-                .as_deref()
-                .cloned()
-                .unwrap_or_else(super::vector::details::vector_index_details_default),
+            last.index_details.as_deref(),
             output.coarse_quantizer_fingerprint,
         )?)),
         index_version: last.index_version,

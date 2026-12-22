@@ -2869,18 +2869,11 @@ async fn merge_segments_inner(
         })?;
         fragment_bitmap |= source_fragment_bitmap.clone();
     }
-    let mut index_details = crate::index::vector::details::vector_index_details_default();
-    for segment in &segments {
-        if let Some(details) = segment.index_details.as_deref() {
-            let details = details.clone();
-            if !details.value.is_empty() {
-                index_details = details;
-                break;
-            }
-        }
-    }
-
-    index_details = with_fingerprint(index_details, common_fingerprint(&segments))?;
+    let index_details = segments
+        .iter()
+        .filter_map(|segment| segment.index_details.as_deref())
+        .find(|details| !details.value.is_empty());
+    let index_details = with_fingerprint(index_details, common_fingerprint(&segments))?;
     let index_version = infer_source_index_version(&segments)?;
     let segment_uuid = Uuid::new_v4();
     let final_dir = indices_dir.clone().join(segment_uuid.to_string());

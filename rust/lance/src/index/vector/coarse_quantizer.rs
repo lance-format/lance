@@ -58,15 +58,18 @@ impl CoarseQuantizerFingerprint {
 
 /// Replace the persisted identity while preserving all other vector details.
 pub fn with_fingerprint(
-    details: prost_types::Any,
+    details: Option<&prost_types::Any>,
     fingerprint: Option<CoarseQuantizerFingerprint>,
 ) -> Result<prost_types::Any> {
-    let mut details = details.to_msg::<VectorIndexDetails>().map_err(|error| {
-        Error::index(format!(
-            "Failed to decode VectorIndexDetails while setting coarse quantizer fingerprint: {error}"
-        ))
-    })?;
-    details.coarse_quantizer_fingerprint = fingerprint.map(|value| value.to_bytes());
+    let mut details = match details {
+        Some(details) => details.to_msg::<VectorIndexDetails>().map_err(|error| {
+            Error::index(format!(
+                "Failed to decode VectorIndexDetails while setting coarse quantizer fingerprint: {error}"
+            ))
+        })?,
+        None => VectorIndexDetails::default(),
+    };
+    details.coarse_quantizer_fingerprint = fingerprint.map(CoarseQuantizerFingerprint::to_bytes);
     prost_types::Any::from_msg(&details).map_err(|error| {
         Error::index(format!(
             "Failed to encode VectorIndexDetails with coarse quantizer fingerprint: {error}"
@@ -196,6 +199,26 @@ mod tests {
         assert_ne!(
             fingerprint,
             CoarseQuantizerFingerprint::from_model(&f64_model, DistanceType::L2).unwrap()
+        );
+    }
+
+    #[test]
+    fn fingerprint_update_preserves_details() {
+        let fp = CoarseQuantizerFingerprint([1; FINGERPRINT_SIZE]);
+        let mut details = with_fingerprint(None, Some(fp))
+            .unwrap()
+            .to_msg::<VectorIndexDetails>()
+            .unwrap();
+        assert_eq!(details.coarse_quantizer_fingerprint, Some(fp.to_bytes()));
+        details.target_partition_size = 4096;
+        let encoded = prost_types::Any::from_msg(&details).unwrap();
+        details.coarse_quantizer_fingerprint = None;
+        assert_eq!(
+            with_fingerprint(Some(&encoded), None)
+                .unwrap()
+                .to_msg::<VectorIndexDetails>()
+                .unwrap(),
+            details
         );
     }
 

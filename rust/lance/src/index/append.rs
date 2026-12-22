@@ -57,7 +57,6 @@ use crate::index::scalar::{
 };
 use crate::index::vector::builder::rename_identity_column_to_row_id;
 use crate::index::vector::coarse_quantizer::with_fingerprint;
-use crate::index::vector::details::vector_index_details_default;
 
 #[derive(Debug, Clone)]
 pub struct IndexMergeResults<'a> {
@@ -1976,11 +1975,7 @@ pub async fn append_vector_segment<'a>(
         // domain for a segment appended to a row-id-domain index.
         new_index_version: reference_metadata.index_version,
         new_index_details: with_fingerprint(
-            reference_metadata
-                .index_details
-                .as_deref()
-                .cloned()
-                .unwrap_or_else(vector_index_details_default),
+            reference_metadata.index_details.as_deref(),
             output.coarse_quantizer_fingerprint,
         )?,
         files: output.summary.files,
@@ -2384,11 +2379,7 @@ async fn merge_indices_impl<'a>(
                     new_fragment_bitmap,
                     (
                         with_fingerprint(
-                            removed_segment
-                                .index_details
-                                .as_deref()
-                                .cloned()
-                                .unwrap_or_else(vector_index_details_default),
+                            removed_segment.index_details.as_deref(),
                             output.coarse_quantizer_fingerprint,
                         )?,
                         removed_segment.index_version as u32,
@@ -2474,17 +2465,14 @@ async fn merge_indices_impl<'a>(
                 let index_details = removed_indices
                     .iter()
                     .rev()
-                    .filter_map(|idx| idx.index_details.as_ref())
+                    .filter_map(|idx| idx.index_details.as_deref())
                     .find(|d| !d.value.is_empty())
-                    .map(|d| d.as_ref().clone())
                     .or_else(|| {
                         reference_metadata
                             .index_details
                             .as_deref()
                             .filter(|details| !details.value.is_empty())
-                            .cloned()
-                    })
-                    .unwrap_or_else(vector_index_details_default);
+                    });
                 let index_details =
                     with_fingerprint(index_details, output.coarse_quantizer_fingerprint)?;
                 // The merged segment replaces the sources it absorbed and

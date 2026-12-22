@@ -21,10 +21,12 @@ use rstest::rstest;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::time::timeout;
 
+use super::tests::StatsHolder;
 use super::*;
 use crate::dataset::WriteParams;
 use crate::index::DatasetIndexExt;
 use crate::index::vector::VectorIndexParams;
+use crate::index::vector::coarse_quantizer::with_fingerprint;
 
 #[derive(Debug)]
 struct OpenGate {
@@ -164,8 +166,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    async fn new(models: [usize; 3]) -> Self {
-        let dir = TempStrDir::default();
+    async fn build_segments(dir: &TempStrDir, models: [usize; 3]) -> (Dataset, Vec<IndexMetadata>) {
         let reader = lance_datagen::gen_batch()
             .col("vector", array::rand_vec::<Float32Type>(2.into()))
             .into_reader_rows(RowCount::from(8), BatchCount::from(3));
@@ -179,7 +180,7 @@ impl Fixture {
         )
         .await
         .unwrap();
-        let mut indices = Vec::new();
+        let mut indices = Vec::with_capacity(models.len());
         for (fragment, model) in dataset.get_fragments().iter().zip(models) {
             let values = if model == 0 {
                 vec![1.0, 0.0, -1.0, 0.0]
@@ -203,6 +204,13 @@ impl Fixture {
                     .unwrap(),
             );
         }
+        assert_eq!(indices.len(), models.len());
+        (dataset, indices)
+    }
+
+    async fn new(models: [usize; 3]) -> Self {
+        let dir = TempStrDir::default();
+        let (mut dataset, indices) = Self::build_segments(&dir, models).await;
         crate::index::frag_reuse_reader::tests::persist_fixture(&mut dataset, indices.clone())
             .await;
         let dataset = Dataset::open(dir.as_str()).await.unwrap();
@@ -267,48 +275,84 @@ impl Fixture {
             .release
             .add_permits(1);
     }
+}
 
-    async fn assert_recall(&self) {
-        let query = Float32Array::from(vec![0.4, 0.6]);
-        let actual = self
-            .dataset
-            .scan()
-            .nearest("vector", &query, 3)
-            .unwrap()
-            .minimum_nprobes(2)
-            .maximum_nprobes(2)
-            .project(&Vec::<String>::new())
-            .unwrap()
-            .with_row_id()
-            .try_into_batch()
-            .await
-            .unwrap();
-        let expected = self
-            .dataset
-            .scan()
-            .nearest("vector", &query, 3)
-            .unwrap()
-            .use_index(false)
-            .project(&Vec::<String>::new())
-            .unwrap()
-            .with_row_id()
-            .try_into_batch()
-            .await
-            .unwrap();
-        assert_eq!(actual.num_rows(), 3);
-        assert_eq!(
-            actual[ROW_ID].as_primitive::<UInt64Type>().values(),
-            expected[ROW_ID].as_primitive::<UInt64Type>().values()
-        );
-        for (actual, expected) in actual[DIST_COL]
-            .as_primitive::<Float32Type>()
-            .values()
-            .iter()
-            .zip(expected[DIST_COL].as_primitive::<Float32Type>().values())
-        {
-            assert!((actual - expected).abs() <= 1e-5);
-        }
+async fn assert_recall(dataset: &Dataset, k: usize, ranked: usize) {
+    let stats_holder = StatsHolder::default();
+    let query = Float32Array::from(vec![0.4, 0.6]);
+    let actual = dataset
+        .scan()
+        .nearest("vector", &query, k)
+        .unwrap()
+        .minimum_nprobes(2)
+        .maximum_nprobes(2)
+        .project(&Vec::<String>::new())
+        .unwrap()
+        .with_row_id()
+        .scan_stats_callback(stats_holder.get_setter())
+        .try_into_batch()
+        .await
+        .unwrap();
+    let expected = dataset
+        .scan()
+        .nearest("vector", &query, k)
+        .unwrap()
+        .use_index(false)
+        .project(&Vec::<String>::new())
+        .unwrap()
+        .with_row_id()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(actual.num_rows(), k);
+    assert_eq!(
+        actual[ROW_ID].as_primitive::<UInt64Type>().values(),
+        expected[ROW_ID].as_primitive::<UInt64Type>().values()
+    );
+    for (actual, expected) in actual[DIST_COL]
+        .as_primitive::<Float32Type>()
+        .values()
+        .iter()
+        .zip(expected[DIST_COL].as_primitive::<Float32Type>().values())
+    {
+        assert!((actual - expected).abs() <= 1e-5);
     }
+    let stats = stats_holder.consume();
+    assert_eq!(stats.all_counts[PARTITIONS_RANKED_METRIC], ranked);
+    assert_eq!(stats.all_counts[PARTITIONS_SEARCHED_METRIC], 6);
+}
+
+#[rstest]
+#[case::legacy_details(2, false)]
+#[case::unknown_scheme(2, true)]
+#[case::equal_unknown_digests(1, true)]
+#[tokio::test]
+async fn reopened_mixed_segments(#[case] valid: usize, #[case] unknown_scheme: bool) {
+    let dir = TempStrDir::default();
+    let (mut dataset, mut segments) = Fixture::build_segments(&dir, [0; 3]).await;
+    let expected = CoarseQuantizerFingerprint::from_metadata(&segments[0]).unwrap();
+    for segment in &mut segments[valid..] {
+        segment.index_details = if unknown_scheme {
+            let mut any = with_fingerprint(segment.index_details.as_deref(), None).unwrap();
+            // An unknown field must not identify a group, even for equal digests.
+            prost::encoding::bytes::encode(1000, &expected.to_bytes(), &mut any.value);
+            Some(Arc::new(any))
+        } else {
+            None
+        };
+    }
+    crate::index::frag_reuse_reader::tests::persist_fixture(&mut dataset, segments).await;
+    let dataset = Dataset::open(dir.as_str()).await.unwrap();
+    let segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    assert_eq!(segments.len(), 3);
+    for (i, segment) in segments.iter().enumerate() {
+        assert_eq!(
+            CoarseQuantizerFingerprint::from_metadata(segment),
+            (i < valid).then_some(expected)
+        );
+    }
+    // One ranking for the valid group and one per unidentified segment.
+    assert_recall(&dataset, 10, 2 * (1 + segments.len() - valid)).await;
 }
 
 fn context(concurrency: usize) -> Arc<TaskContext> {
@@ -417,7 +461,7 @@ async fn cold_opens_are_bounded_and_emit_before_the_group_finishes(
         .unwrap();
     assert_eq!(batches.len(), 3);
     assert_eq!(metric(&exec, PARTITIONS_RANKED_METRIC), 2 * ranked);
-    fixture.assert_recall().await;
+    assert_recall(&fixture.dataset, 3, ranked).await;
 }
 
 #[tokio::test]
@@ -450,7 +494,7 @@ async fn cold_opens_preserve_segment_order_when_a_later_member_ranks_first() {
             .collect::<Vec<_>>()
     );
     assert_eq!(metric(&exec, PARTITIONS_RANKED_METRIC), 2);
-    fixture.assert_recall().await;
+    assert_recall(&fixture.dataset, 3, 2).await;
 }
 
 #[tokio::test]
@@ -480,7 +524,7 @@ async fn cold_open_failure_is_not_silently_skipped() {
     fixture.opens.gates[&failed]
         .fail
         .store(false, Ordering::SeqCst);
-    fixture.assert_recall().await;
+    assert_recall(&fixture.dataset, 3, 2).await;
 }
 
 #[tokio::test]
@@ -523,7 +567,7 @@ async fn routing_errors_are_shared_without_retry_and_do_not_escape_the_execution
         3
     );
     assert_eq!(metric(&exec, PARTITIONS_RANKED_METRIC), 4);
-    fixture.assert_recall().await;
+    assert_recall(&fixture.dataset, 3, 2).await;
 }
 
 #[tokio::test]
@@ -566,7 +610,7 @@ async fn dropping_the_stream_cancels_routing_while_cold_reads_drain() {
         3
     );
     assert_eq!(metric(&exec, PARTITIONS_RANKED_METRIC), 2);
-    fixture.assert_recall().await;
+    assert_recall(&fixture.dataset, 3, 2).await;
 }
 
 #[tokio::test]
@@ -588,5 +632,5 @@ async fn uuid_only_plan_ranks_each_segment_independently() {
         exec.index_uuids
     );
     assert_eq!(metric(&exec, PARTITIONS_RANKED_METRIC), 6);
-    fixture.assert_recall().await;
+    assert_recall(&fixture.dataset, 3, 2).await;
 }

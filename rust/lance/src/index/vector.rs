@@ -3214,11 +3214,7 @@ pub async fn initialize_vector_index(
 
     let fragment_bitmap = Some(target_dataset.table_state.fragment_bitmap.as_ref().clone());
     let index_details = with_fingerprint(
-        source_index
-            .index_details
-            .as_deref()
-            .cloned()
-            .unwrap_or_else(details::vector_index_details_default),
+        source_index.index_details.as_deref(),
         output.coarse_quantizer_fingerprint,
     )?;
 
