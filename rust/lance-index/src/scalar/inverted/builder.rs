@@ -5280,7 +5280,7 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_worker_memory_limit_uses_default_when_unset() {
+    fn test_worker_memory_limit_uses_default_when_unset() {
         let params = InvertedIndexParams::default();
         assert_eq!(
             FtsBuildMemoryInputs::capture(&params)
@@ -5313,7 +5313,7 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_worker_memory_limit_splits_total_memory_limit() {
+    fn test_worker_memory_limit_splits_total_memory_limit() {
         let params = InvertedIndexParams::default().memory_limit_mb(4096);
         assert_eq!(
             FtsBuildMemoryInputs::capture(&params)
