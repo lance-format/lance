@@ -209,19 +209,22 @@ fn check(case: &Case) -> Finding {
         window: Window::new(&read, &latest, vec![]),
         footprint: &footprint,
     };
-    let mut violations = vec![];
-    let mut exceptions = vec![];
+    let mut report = Report::default();
     for part in diff.universe() {
         if !diff.window.changed(&part) {
             continue;
         }
         match diff.covered(&part) {
-            Ok(Some(exception)) => exceptions.push(exception),
+            Ok(Some(exception)) => report.excuse(exception),
             Ok(None) => {}
-            Err(()) => violations.push(Violation::Undeclared(part)),
+            Err(()) => report.violations.push(Violation::Undeclared(part)),
         }
     }
-    diff.check_did(&mut violations, &mut exceptions);
+    diff.check_did(&mut report);
+    let Report {
+        mut violations,
+        mut exceptions,
+    } = report;
     violations.retain(|violation| {
         !KNOWN_GAPS.iter().any(|gap| {
             gap.cases.iter().any(|name| case.names.contains(name))
@@ -233,6 +236,24 @@ fn check(case: &Case) -> Finding {
     Finding::Stated {
         violations,
         exceptions,
+    }
+}
+
+/// What checking a footprint against a manifest diff turned up.
+#[derive(Default)]
+struct Report {
+    violations: Vec<Violation>,
+    exceptions: Vec<Exception>,
+}
+
+impl Report {
+    fn missing(&mut self, fact: &'static str, detail: String) {
+        self.violations
+            .push(Violation::MissingFact { fact, detail });
+    }
+
+    fn excuse(&mut self, exception: Exception) {
+        self.exceptions.push(exception);
     }
 }
 
@@ -737,7 +758,7 @@ impl Diff<'_> {
 
     /// Checks that each exclusive write is recorded as a [`Forbid`] too, so
     /// that it collides with a concurrent one in either order.
-    fn check_exclusive_writes(&self, violations: &mut Vec<Violation>) {
+    fn check_exclusive_writes(&self, report: &mut Report) {
         let did = &self.footprint.did;
         let forbids = |wanted: Forbid| {
             self.footprint
@@ -745,17 +766,14 @@ impl Diff<'_> {
                 .iter()
                 .any(|(forbid, _)| *forbid == wanted)
         };
-        let mut missing = |fact: &'static str, detail: String| {
-            violations.push(Violation::MissingFact { fact, detail });
-        };
         for write in &did.index_writes {
             if !forbids(Forbid::IndexWrite(write.clone())) {
-                missing("Forbid.IndexWrite", write.name.clone());
+                report.missing("Forbid.IndexWrite", write.name.clone());
             }
         }
         for segment in &did.edited_segments {
             if !forbids(Forbid::SegmentEdit(*segment)) {
-                missing("Forbid.SegmentEdit", segment.to_string());
+                report.missing("Forbid.SegmentEdit", segment.to_string());
             }
         }
         let mut claimed = RoaringTreemap::new();
@@ -765,7 +783,7 @@ impl Diff<'_> {
             }
         }
         if !did.supplied_row_ids.is_subset(&claimed) {
-            missing(
+            report.missing(
                 "Forbid.RowIds",
                 format!("{:?}", &did.supplied_row_ids - &claimed),
             );
@@ -773,21 +791,48 @@ impl Diff<'_> {
     }
 
     /// Checks the facts of [`Did`] a manifest diff shows.
-    ///
-    /// Not checked, because a diff cannot show them: `relocated_rows_from` (a
-    /// removed fragment and a new one do not say whether rows moved between
-    /// them), `inserted_keys` (key values live in data files), `reset_table`,
-    /// and `opaque`, which skips the check.
-    fn check_did(&self, violations: &mut Vec<Violation>, exceptions: &mut Vec<Exception>) {
-        self.check_exclusive_writes(violations);
-        let did = &self.footprint.did;
-        if did.reset_table {
-            exceptions.push(Exception::Reset);
+    fn check_did(&self, report: &mut Report) {
+        // Listed without `..`, so that a new fact has to be placed here.
+        let Did {
+            // Checked by `check_new_rows`.
+            inserted_rows: _,
+            supplied_row_ids: _,
+            // By `check_committed_fragments`.
+            modified_deletions: _,
+            wrote_values: _,
+            superseded_overlays: _,
+            // By `check_schema_facts`.
+            removed_fields: _,
+            adds_field: _,
+            added_fields: _,
+            redefines_fields: _,
+            has_schema_changes: _,
+            // By `check_index_facts`.
+            index_writes: _,
+            edited_segments: _,
+            // Not shown by a diff: a removed fragment and a new one do not say
+            // whether rows moved between them, and key values live in data
+            // files.
+            relocated_rows_from: _,
+            inserted_keys: _,
+            reset_table,
+            // `check` returns before this.
+            opaque: _,
+        } = &self.footprint.did;
+        self.check_exclusive_writes(report);
+        if *reset_table {
+            report.excuse(Exception::Reset);
             return;
         }
-        let mut missing = |fact: &'static str, detail: String| {
-            violations.push(Violation::MissingFact { fact, detail });
-        };
+        self.check_new_rows(report);
+        self.check_committed_fragments(report);
+        self.check_schema_facts(report);
+        self.check_index_facts(report);
+    }
+
+    /// Rows and row ids that arrive in new fragments.
+    fn check_new_rows(&self, report: &mut Report) {
+        let did = &self.footprint.did;
         let read_ids: HashSet<u64> = self
             .read
             .fragments
@@ -826,9 +871,9 @@ impl Diff<'_> {
                 !matches!(action, Action::AddFragment(_)) || !action.is_data_change()
             }));
             if claims_moved {
-                exceptions.push(Exception::MovedRowsTrusted);
+                report.excuse(Exception::MovedRowsTrusted);
             } else {
-                missing(
+                report.missing(
                     "Did.inserted_rows",
                     format!("{arrived} rows arrived, {left} left"),
                 );
@@ -847,14 +892,17 @@ impl Diff<'_> {
                 .filter(|id| !assigned.contains(id))
                 .collect();
             if !supplied.is_subset(&did.supplied_row_ids) {
-                missing(
+                report.missing(
                     "Did.supplied_row_ids",
                     format!("fragment {} carries {supplied:?}", fragment.id),
                 );
             }
         }
+    }
 
-        // Values written into committed fragments.
+    /// Deletions, values and overlays written into committed fragments.
+    fn check_committed_fragments(&self, report: &mut Report) {
+        let did = &self.footprint.did;
         let writes_base_values = match self.operation {
             Operation::CompositeOperation(set) => set.iter_actions().all(|action| {
                 !matches!(
@@ -872,7 +920,7 @@ impl Diff<'_> {
             };
             if was.deletion_file != now.deletion_file && !did.modified_deletions.contains(&fragment)
             {
-                missing("Did.modified_deletions", format!("fragment {fragment}"));
+                report.missing("Did.modified_deletions", format!("fragment {fragment}"));
             }
             for field in self.read_fields() {
                 if !self.in_latest(field) {
@@ -884,7 +932,7 @@ impl Diff<'_> {
                 let rebacked =
                     writes_base_values && self.window.changed(&Part::FieldData { fragment, field });
                 if (overlaid || rebacked) && !did.wrote_values.contains(&field) {
-                    missing(
+                    report.missing(
                         "Did.wrote_values",
                         format!("field {field} in fragment {fragment}"),
                     );
@@ -898,10 +946,8 @@ impl Diff<'_> {
                 });
                 if superseded && !did.superseded_overlays.contains(&(fragment, field)) {
                     match self.overlay_exception(fragment, field) {
-                        Some(exception @ Exception::NewerOverlaysKept) => {
-                            exceptions.push(exception)
-                        }
-                        _ => missing(
+                        Some(exception @ Exception::NewerOverlaysKept) => report.excuse(exception),
+                        _ => report.missing(
                             "Did.superseded_overlays",
                             format!("field {field} in fragment {fragment}"),
                         ),
@@ -909,7 +955,11 @@ impl Diff<'_> {
                 }
             }
         }
+    }
 
+    /// Fields added, removed and redefined.
+    fn check_schema_facts(&self, report: &mut Report) {
+        let did = &self.footprint.did;
         let latest_fields: HashSet<i32> = self
             .latest
             .schema
@@ -918,35 +968,33 @@ impl Diff<'_> {
             .collect();
         for field in self.read_fields() {
             if !latest_fields.contains(&field) && !did.removed_fields.contains(&field) {
-                missing("Did.removed_fields", format!("field {field}"));
+                report.missing("Did.removed_fields", format!("field {field}"));
             }
         }
         let read_fields: HashSet<i32> = self.read_fields().into_iter().collect();
         if !latest_fields.is_subset(&read_fields) && !did.adds_field {
-            missing("Did.adds_field", String::new());
+            report.missing("Did.adds_field", String::new());
         }
         // An action set's adds have no ids until it lands.
         if !matches!(self.operation, Operation::CompositeOperation(_)) {
             for field in latest_fields.difference(&read_fields) {
                 if !did.added_fields.contains(field) {
-                    missing("Did.added_fields", format!("field {field}"));
+                    report.missing("Did.added_fields", format!("field {field}"));
                 }
             }
         }
         for field in self.read_fields() {
             if self.window.changed(&Part::FieldDefinition(field)) && !did.redefines_fields {
                 if self.only_gained_children(field) {
-                    exceptions.push(Exception::ChildRedefinesNothing);
+                    report.excuse(Exception::ChildRedefinesNothing);
                 } else {
-                    missing("Did.redefines_fields", format!("field {field}"));
+                    report.missing("Did.redefines_fields", format!("field {field}"));
                 }
             }
         }
         if self.window.changed(&Part::Schema) && !did.has_schema_changes {
-            missing("Did.has_schema_changes", String::new());
+            report.missing("Did.has_schema_changes", String::new());
         }
-
-        self.check_index_facts(&mut missing, exceptions);
     }
 
     /// The segment a legacy rewrite replaced with `segment`, if it declares
@@ -972,11 +1020,8 @@ impl Diff<'_> {
             })?
     }
 
-    fn check_index_facts(
-        &self,
-        missing: &mut impl FnMut(&'static str, String),
-        exceptions: &mut Vec<Exception>,
-    ) {
+    /// Index segments added, edited and dropped, and the coverage they gain.
+    fn check_index_facts(&self, report: &mut Report) {
         let did = &self.footprint.did;
         let any_write = |name: &str, holds: &dyn Fn(&IndexWrite) -> bool| {
             did.index_writes
@@ -986,17 +1031,17 @@ impl Diff<'_> {
         let logical = |index: &&IndexMetadata| index.name != FRAG_REUSE_INDEX_NAME;
         let history = |indices: &[IndexMetadata]| indices.iter().any(|index| !logical(&index));
         if history(self.read_indices) || history(self.latest_indices) {
-            exceptions.push(Exception::FragReuseHistory);
+            report.excuse(Exception::FragReuseHistory);
         }
         for now in self.latest_indices.iter().filter(logical) {
             let replaced = self.remapped_from(now.uuid);
             if replaced.is_some() {
-                exceptions.push(Exception::RemappedSegment);
+                report.excuse(Exception::RemappedSegment);
             }
             let was =
                 replaced.or_else(|| self.read_indices.iter().find(|was| was.uuid == now.uuid));
             if was.is_none() && !any_write(&now.name, &|_| true) {
-                missing(
+                report.missing(
                     "Did.index_writes",
                     format!("segment {} of {}", now.uuid, now.name),
                 );
@@ -1019,7 +1064,7 @@ impl Diff<'_> {
                         .is_none_or(|adds| adds.contains(&fragment))
                 });
                 if !declared {
-                    missing(
+                    report.missing(
                         "Did.index_writes.adds",
                         format!("fragment {fragment} under {}", now.name),
                     );
@@ -1066,8 +1111,8 @@ impl Diff<'_> {
                 (None, _) => None,
             };
             match derived {
-                Some(exception) => exceptions.push(exception),
-                None => missing(
+                Some(exception) => report.excuse(exception),
+                None => report.missing(
                     "Did.edited_segments",
                     format!("segment {} of {}", was.uuid, was.name),
                 ),
